@@ -1,0 +1,548 @@
+package tui
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"charm.land/bubbles/v2/viewport"
+	tea "charm.land/bubbletea/v2"
+
+	"github.com/maverick/agent-hud/internal/domain/hud"
+	"github.com/maverick/agent-hud/internal/port"
+)
+
+const inspectPollInterval = 1 * time.Second
+
+type inspectPollTickMsg time.Time
+
+func scheduleInspectPoll() tea.Cmd {
+	return tea.Tick(inspectPollInterval, func(t time.Time) tea.Msg {
+		return inspectPollTickMsg(t)
+	})
+}
+
+// InspectOptions configures the Inspect overflow detail popup.
+type InspectOptions struct {
+	CWD           string
+	Host          string
+	SessionID     string
+	Env           map[string]string
+	ReducedMotion bool
+}
+
+// InspectModel implements a single-key-quit Bubble Tea v2 popup showing unclipped session details,
+// multi-session switching, 0-5 section filtering, 1s auto-polling, and empty-snapshot fallback.
+type InspectModel struct {
+	deps          Deps
+	opts          InspectOptions
+	styles        ThemeStyles
+	reducedMotion bool
+	locale        string
+
+	width      int
+	height     int
+	filter     int // 0=All, 1=Summary, 2=Tools, 3=Tasks, 4=Subagents, 5=Quota/Cost/Env
+	sessionIdx int
+	autoPoll   bool
+	pollStep   int
+	report     port.InspectReport
+	vp         viewport.Model
+}
+
+// NewInspectModel fetches the initial InspectReport and constructs InspectModel.
+func NewInspectModel(deps Deps, opts InspectOptions) *InspectModel {
+	reduced := opts.ReducedMotion || IsReducedMotion(opts.Env)
+	loc := "en"
+	if deps.Translator != nil {
+		loc = deps.Translator.ResolveLocale("auto", opts.Env)
+	}
+
+	vp := viewport.New()
+	vp.SetWidth(116)
+	vp.SetHeight(24)
+
+	m := &InspectModel{
+		deps:          deps,
+		opts:          opts,
+		styles:        NewThemeStyles(opts.Env),
+		reducedMotion: reduced,
+		locale:        loc,
+		width:         120,
+		height:        34,
+		filter:        0,
+		autoPoll:      !reduced,
+		vp:            vp,
+	}
+	m.refresh(opts.Host, opts.SessionID)
+	return m
+}
+
+func (m *InspectModel) refresh(host, sessionID string) {
+	if m.deps.Inspect == nil {
+		return
+	}
+	rep, err := m.deps.Inspect.Inspect(context.Background(), port.InspectRequest{
+		HostID:    host,
+		SessionID: sessionID,
+		CWD:       m.opts.CWD,
+		Env:       m.opts.Env,
+	})
+	if err != nil {
+		return
+	}
+	m.report = rep
+	for i, s := range rep.Sessions {
+		if s.HostID == rep.HostID && s.SessionID == rep.SessionID {
+			m.sessionIdx = i
+			break
+		}
+	}
+	m.syncViewportContent()
+}
+
+func (m *InspectModel) syncViewportContent() {
+	bodyW := m.width - 4
+	if bodyW < 40 {
+		bodyW = 40
+	}
+	vpH := m.height - 9
+	if vpH < 8 {
+		vpH = 8
+	}
+	m.vp.SetWidth(bodyW)
+	m.vp.SetHeight(vpH)
+	m.vp.SetContent(m.renderSections(bodyW))
+}
+
+// ActiveFilter returns the active section filter index (0..5).
+func (m *InspectModel) ActiveFilter() int { return m.filter }
+
+// AutoPolling reports whether 1s auto-refresh polling is currently active.
+func (m *InspectModel) AutoPolling() bool { return m.autoPoll }
+
+// ActiveHost returns the active inspected session's host ID.
+func (m *InspectModel) ActiveHost() string { return m.report.HostID }
+
+// ActiveSessionID returns the active inspected session's ID.
+func (m *InspectModel) ActiveSessionID() string { return m.report.SessionID }
+
+// Init schedules the 1s auto-polling tick when enabled.
+func (m *InspectModel) Init() tea.Cmd {
+	if m.autoPoll && !m.reducedMotion {
+		return scheduleInspectPoll()
+	}
+	return nil
+}
+
+// Update handles single-key quit, 0-5 filtering, left/right session switch, j/k scrolling, p polling, and r refresh.
+func (m *InspectModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		if msg.Width > 0 {
+			m.width = msg.Width
+		}
+		if msg.Height > 0 {
+			m.height = msg.Height
+		}
+		m.syncViewportContent()
+		return m, nil
+
+	case inspectPollTickMsg:
+		if !m.autoPoll || m.reducedMotion {
+			return m, nil
+		}
+		m.pollStep++
+		m.refresh(m.report.HostID, m.report.SessionID)
+		return m, scheduleInspectPoll()
+
+	case tea.KeyPressMsg:
+		key := msg.String()
+		switch key {
+		case "q", "esc", "enter", "ctrl+c":
+			return m, tea.Quit
+		case "0", "1", "2", "3", "4", "5":
+			m.filter = int(key[0] - '0')
+			m.vp.GotoTop()
+			m.syncViewportContent()
+			return m, nil
+		case "left":
+			if len(m.report.Sessions) > 1 {
+				m.sessionIdx = (m.sessionIdx - 1 + len(m.report.Sessions)) % len(m.report.Sessions)
+				sel := m.report.Sessions[m.sessionIdx]
+				m.refresh(sel.HostID, sel.SessionID)
+			}
+			return m, nil
+		case "right":
+			if len(m.report.Sessions) > 1 {
+				m.sessionIdx = (m.sessionIdx + 1) % len(m.report.Sessions)
+				sel := m.report.Sessions[m.sessionIdx]
+				m.refresh(sel.HostID, sel.SessionID)
+			}
+			return m, nil
+		case "p":
+			if !m.reducedMotion {
+				m.autoPoll = !m.autoPoll
+				if m.autoPoll {
+					return m, scheduleInspectPoll()
+				}
+			}
+			return m, nil
+		case "r":
+			m.refresh(m.report.HostID, m.report.SessionID)
+			return m, nil
+		case "j", "down":
+			m.vp.ScrollDown(1)
+			return m, nil
+		case "k", "up":
+			m.vp.ScrollUp(1)
+			return m, nil
+		case "pgdown":
+			m.vp.HalfPageDown()
+			return m, nil
+		case "pgup":
+			m.vp.HalfPageUp()
+			return m, nil
+		}
+	}
+	return m, nil
+}
+
+// View renders the inspect popup header, session switcher, 0-5 filter bar, scrollable cards, and footer.
+func (m *InspectModel) View() tea.View {
+	tr := m.deps.Translator
+	loc := m.locale
+	w := m.width
+	if w <= 0 {
+		w = 120
+	}
+
+	pollBadge := m.styles.ChipLocked.Render(tText(tr, loc, "inspect.polling.off", "Auto-Refresh 1s: PAUSED"))
+	if m.autoPoll && !m.reducedMotion {
+		spin := spinnerFrames[m.pollStep%len(spinnerFrames)]
+		pollBadge = m.styles.BadgeAccent.Render(spin + " " + tText(tr, loc, "inspect.polling.on", "Auto-Refresh 1s: ON"))
+	}
+	ageText := fmt.Sprintf("%s: %ds", tText(tr, loc, "inspect.age", "Snapshot Age"), m.report.AgeSec)
+	if m.report.FallbackEmpty {
+		ageText = tText(tr, loc, "inspect.empty.title", "No Rendered Session Snapshot Yet")
+	}
+
+	header := m.styles.HeaderBar.Width(w).MaxWidth(w).Render(
+		m.styles.Title.Render(tText(tr, loc, "inspect.title", "agent-hud Session Inspector")) +
+			"  " + pollBadge + "  " + m.styles.Muted.Render(ageText),
+	)
+
+	// Recent sessions bar
+	var sessPills []string
+	for i, s := range m.report.Sessions {
+		lbl := fmt.Sprintf("%s:%s (%ds)", s.HostID, truncateVisible(s.SessionID, 12), s.AgeSec)
+		if i == m.sessionIdx && !m.report.FallbackEmpty {
+			sessPills = append(sessPills, m.styles.ChipActive.Render(lbl))
+		} else {
+			sessPills = append(sessPills, m.styles.Chip.Render(lbl))
+		}
+	}
+	sessBar := m.styles.Muted.Render("(live local workspace fallback)")
+	if len(sessPills) > 0 {
+		sessBar = wrapChips(sessPills, w-2)
+	}
+
+	// 0-5 filter strip
+	filterKeys := []string{
+		"inspect.filter.0", "inspect.filter.1", "inspect.filter.2",
+		"inspect.filter.3", "inspect.filter.4", "inspect.filter.5",
+	}
+	var filterPills []string
+	for i, fk := range filterKeys {
+		lbl := tText(tr, loc, fk, fmt.Sprintf("[%d]", i))
+		if i == m.filter {
+			filterPills = append(filterPills, m.styles.ChipActive.Render(lbl))
+		} else {
+			filterPills = append(filterPills, m.styles.Chip.Render(lbl))
+		}
+	}
+	filterBar := wrapChips(filterPills, w-2)
+
+	footer := m.styles.Footer.Width(w).Render(
+		truncateVisible(tText(tr, loc, "inspect.footer", "[0-5] Filter  [←/→] Session  [j/k] Scroll  [p] Poll  [r] Refresh  [q/Esc/Enter] Close"), w-2),
+	)
+
+	viewStr := strings.Join([]string{
+		header,
+		sessBar,
+		filterBar,
+		m.vp.View(),
+		footer,
+	}, "\n")
+
+	v := tea.NewView(viewStr)
+	v.AltScreen = true
+	return v
+}
+
+func (m *InspectModel) renderSections(cardW int) string {
+	tr := m.deps.Translator
+	loc := m.locale
+	rep := m.report
+	st := rep.State
+	boxW := cardW - 2
+	if boxW < 34 {
+		boxW = 34
+	}
+
+	var cards []string
+
+	if rep.FallbackEmpty {
+		banner := m.styles.Warn.Render("ⓘ "+tText(tr, loc, "inspect.empty.title", "No Rendered Session Snapshot Yet")) +
+			"\n" + tText(tr, loc, "inspect.empty.desc", "Showing live local workspace probe and cached cost/quota snapshots.")
+		cards = append(cards, m.styles.LockBanner.Width(boxW).Render(banner))
+	}
+
+	// 1. Summary & Model (skip empty session cards in FallbackEmpty mode when filter == 0)
+	if (!rep.FallbackEmpty && m.filter == 0) || m.filter == 1 {
+		model := st.Model.DisplayName
+		if model == "" {
+			model = st.Model.ID
+		}
+		if model == "" {
+			model = "-"
+		}
+		var rows []string
+		rows = append(rows, m.styles.Accent.Render(tText(tr, loc, "inspect.sec.summary", "Session Summary & Model")))
+		rows = append(rows, fmt.Sprintf("Host: %s  |  Session: %s  |  Model: %s", nonEmptyOr(rep.HostID, "-"), nonEmptyOr(rep.SessionID, "-"), model))
+		rows = append(rows, fmt.Sprintf("Context: %.0f%% (%d / %d)  |  Status: %s", st.Context.UsedPct, st.Context.Used, st.Context.Limit, nonEmptyOr(st.Status.State, "-")))
+		if st.Tokens != nil {
+			rows = append(rows, fmt.Sprintf("Tokens: total=%d  in=%d  out=%d  speed=%.1f tok/s", st.Tokens.Total, st.Tokens.Input, st.Tokens.Output, st.Tokens.SpeedTokSec))
+		}
+		cards = append(cards, m.styles.RowCard.Width(boxW).Render(strings.Join(rows, "\n")))
+	}
+
+	// 2. Tools
+	if (!rep.FallbackEmpty && m.filter == 0) || m.filter == 2 {
+		var rows []string
+		rows = append(rows, m.styles.Accent.Render(tText(tr, loc, "inspect.sec.tools", "Tools")))
+		if len(st.Tools) == 0 {
+			rows = append(rows, m.styles.Muted.Render("  (no tool activity recorded)"))
+		} else {
+			for _, tc := range st.Tools {
+				stateTag := m.styles.OK.Render("✓")
+				if tc.Running {
+					stateTag = m.styles.Accent.Render("▸ RUNNING")
+				} else if tc.HasError {
+					stateTag = m.styles.Critical.Render("✗ ERR")
+				}
+				line := fmt.Sprintf("  %s %s", stateTag, tc.Name)
+				if tc.Target != "" {
+					line += "  →  " + tc.Target
+				}
+				if tc.Count > 0 && !tc.Running {
+					line += fmt.Sprintf("  (×%d)", tc.Count)
+				}
+				rows = append(rows, line)
+			}
+		}
+		cards = append(cards, m.styles.RowCard.Width(boxW).Render(strings.Join(rows, "\n")))
+	}
+
+	// 3. Tasks
+	if (!rep.FallbackEmpty && m.filter == 0) || m.filter == 3 {
+		var rows []string
+		rows = append(rows, m.styles.Accent.Render(tText(tr, loc, "inspect.sec.tasks", "Tasks & Todos")))
+		if st.Tasks == nil || (st.Tasks.Total == 0 && len(st.Tasks.Items) == 0) {
+			rows = append(rows, m.styles.Muted.Render("  (no tasks recorded)"))
+		} else {
+			rows = append(rows, fmt.Sprintf("  Progress: %d / %d", st.Tasks.Done, st.Tasks.Total))
+			for _, it := range st.Tasks.Items {
+				mark := "[ ]"
+				if it.Done {
+					mark = m.styles.OK.Render("[✓]")
+				}
+				rows = append(rows, fmt.Sprintf("  %s %s", mark, it.Text))
+			}
+		}
+		cards = append(cards, m.styles.RowCard.Width(boxW).Render(strings.Join(rows, "\n")))
+	}
+
+	// 4. Subagents
+	if (!rep.FallbackEmpty && m.filter == 0) || m.filter == 4 {
+		var rows []string
+		rows = append(rows, m.styles.Accent.Render(tText(tr, loc, "inspect.sec.agents", "Subagents")))
+		if st.Agents == nil || (st.Agents.Total == 0 && len(st.Agents.Items) == 0) {
+			rows = append(rows, m.styles.Muted.Render("  (no subagents recorded)"))
+		} else {
+			rows = append(rows, fmt.Sprintf("  Running: %d / Total: %d", st.Agents.Running, st.Agents.Total))
+			for _, ag := range st.Agents.Items {
+				tag := m.styles.OK.Render("done")
+				if ag.Running {
+					tag = m.styles.Accent.Render("running")
+				}
+				rows = append(rows, fmt.Sprintf("  • %s  [%s]", ag.Role, tag))
+			}
+		}
+		cards = append(cards, m.styles.RowCard.Width(boxW).Render(strings.Join(rows, "\n")))
+	}
+
+	// 5. Quota, Cost Ledger & Workspace Env/Git/Memory
+	if m.filter == 0 || m.filter == 5 {
+		var qRows []string
+		qRows = append(qRows, m.styles.Accent.Render(tText(tr, loc, "inspect.sec.quota", "Quota Snapshots & Spend Ledger")))
+		qRows = append(qRows, m.styles.Muted.Render("  "+tText(tr, loc, "inspect.quota.note", "Native host push + 5m local snapshot.")))
+		qRows = append(qRows, fmt.Sprintf("  Ledger: Today $%.2f  |  7-Day $%.2f  (%d sessions)", rep.Ledger.TodayUSD, rep.Ledger.WeekUSD, rep.Ledger.SessionCount))
+		staleLbl := tText(tr, loc, "inspect.quota.stale", "STALE")
+		if len(rep.Quotas) == 0 && len(st.Quotas) == 0 {
+			qRows = append(qRows, m.styles.Muted.Render("  (no cached quota snapshots)"))
+		}
+		for _, qs := range rep.Quotas {
+			tag := ""
+			if qs.Stale {
+				tag = " [" + m.styles.Warn.Render(staleLbl) + "]"
+			}
+			var parts []string
+			for _, b := range qs.Quotas {
+				parts = append(parts, fmt.Sprintf("%s %.0f%%", nonEmptyOr(b.Label, b.ID), b.Ratio.UsedPct))
+			}
+			qRows = append(qRows, fmt.Sprintf("  %s%s: %s", qs.ScopeKey, tag, strings.Join(parts, " | ")))
+		}
+		cards = append(cards, m.styles.RowCard.Width(boxW).Render(strings.Join(qRows, "\n")))
+
+		var eRows []string
+		eRows = append(eRows, m.styles.Accent.Render(tText(tr, loc, "inspect.sec.env", "Workspace Environment, Git & Memory")))
+		eRows = append(eRows, fmt.Sprintf("  CWD: %s", nonEmptyOr(rep.CWD, st.Workspace.CWD)))
+		if st.Git != nil {
+			eRows = append(eRows, fmt.Sprintf("  Git: %s  (staged:%d mod:%d ahead:%d +%d/-%d)",
+				st.Git.Branch, st.Git.Staged, st.Git.Modified, st.Git.Ahead, st.Git.AddedLines, st.Git.DelLines))
+		}
+		if st.Env != nil {
+			eRows = append(eRows, fmt.Sprintf("  Env: sandbox=%v (known=%v)  rules=%d  hooks=%d",
+				st.Env.SandboxOn, st.Env.SandboxKnown, st.Env.RuleFiles, st.Env.HookCount))
+		}
+		if st.MCP != nil {
+			eRows = append(eRows, fmt.Sprintf("  MCP: servers=%d  errors=%d", st.MCP.ServerCount, st.MCP.ErrorCount))
+		}
+		if st.Memory != nil {
+			eRows = append(eRows, fmt.Sprintf("  Memory: %.1f%% (%d/%d %s)", st.Memory.UsedPct, st.Memory.Used, st.Memory.Limit, st.Memory.Unit))
+		}
+		cards = append(cards, m.styles.RowCard.Width(boxW).Render(strings.Join(eRows, "\n")))
+	}
+
+	return strings.Join(cards, "\n")
+}
+
+// RunInspect runs the interactive single-key-quit Inspect popup.
+func RunInspect(ctx context.Context, deps Deps, opts InspectOptions, in io.Reader, out io.Writer) error {
+	model := NewInspectModel(deps, opts)
+	progOpts := []tea.ProgramOption{tea.WithContext(ctx)}
+	if in != nil {
+		progOpts = append(progOpts, tea.WithInput(in))
+	}
+	if out != nil {
+		progOpts = append(progOpts, tea.WithOutput(out))
+	}
+	p := tea.NewProgram(model, progOpts...)
+	_, err := p.Run()
+	return err
+}
+
+// FormatInspectPlain formats an InspectReport into structured ANSI-free text for non-TTY / --plain output.
+func FormatInspectPlain(report port.InspectReport, tr port.Translator, locale string) string {
+	if locale == "" {
+		locale = "en"
+	}
+	var b strings.Builder
+	b.WriteString(tText(tr, locale, "inspect.title", "agent-hud Session Inspector"))
+	b.WriteByte('\n')
+
+	if report.FallbackEmpty {
+		b.WriteString("Status: " + tText(tr, locale, "inspect.empty.title", "No Rendered Session Snapshot Yet") + "\n")
+		b.WriteString(tText(tr, locale, "inspect.empty.desc", "Showing live local workspace probe and cached cost/quota snapshots.") + "\n")
+	} else {
+		fmt.Fprintf(&b, "Session: %s:%s (age %ds)\n", report.HostID, report.SessionID, report.AgeSec)
+	}
+	if report.CWD != "" {
+		fmt.Fprintf(&b, "CWD: %s\n", report.CWD)
+	}
+
+	st := report.State
+	if st.Model.DisplayName != "" || st.Model.ID != "" {
+		fmt.Fprintf(&b, "Model: %s\n", nonEmptyOr(st.Model.DisplayName, st.Model.ID))
+	}
+	if st.Context.HasPct || st.Context.HasLimit {
+		fmt.Fprintf(&b, "Context: %.0f%% (%d/%d)\n", st.Context.UsedPct, st.Context.Used, st.Context.Limit)
+	}
+	if len(st.Tools) > 0 {
+		b.WriteString("\n" + tText(tr, locale, "inspect.sec.tools", "Tools") + ":\n")
+		for _, tc := range st.Tools {
+			state := "done"
+			if tc.Running {
+				state = "running"
+			}
+			fmt.Fprintf(&b, "  - [%s] %s %s\n", state, tc.Name, tc.Target)
+		}
+	}
+	if st.Tasks != nil && (st.Tasks.Total > 0 || len(st.Tasks.Items) > 0) {
+		fmt.Fprintf(&b, "\n%s (%d/%d):\n", tText(tr, locale, "inspect.sec.tasks", "Tasks"), st.Tasks.Done, st.Tasks.Total)
+		for _, it := range st.Tasks.Items {
+			mark := "[ ]"
+			if it.Done {
+				mark = "[x]"
+			}
+			fmt.Fprintf(&b, "  %s %s\n", mark, it.Text)
+		}
+	}
+	if st.Agents != nil && (st.Agents.Total > 0 || len(st.Agents.Items) > 0) {
+		fmt.Fprintf(&b, "\n%s (%d/%d):\n", tText(tr, locale, "inspect.sec.agents", "Subagents"), st.Agents.Running, st.Agents.Total)
+		for _, ag := range st.Agents.Items {
+			state := "done"
+			if ag.Running {
+				state = "running"
+			}
+			fmt.Fprintf(&b, "  - %s (%s)\n", ag.Role, state)
+		}
+	}
+
+	b.WriteString("\n" + tText(tr, locale, "inspect.sec.quota", "Quota Snapshots & Spend Ledger") + ":\n")
+	fmt.Fprintf(&b, "  Ledger: today=$%.2f week=$%.2f sessions=%d\n", report.Ledger.TodayUSD, report.Ledger.WeekUSD, report.Ledger.SessionCount)
+	for _, qs := range report.Quotas {
+		staleTag := ""
+		if qs.Stale {
+			staleTag = " [" + tText(tr, locale, "inspect.quota.stale", "STALE") + "]"
+		}
+		var parts []string
+		for _, q := range qs.Quotas {
+			parts = append(parts, formatQuotaPlain(q))
+		}
+		fmt.Fprintf(&b, "  Quota %s%s: %s\n", qs.ScopeKey, staleTag, strings.Join(parts, ", "))
+	}
+
+	if st.Git != nil || st.Env != nil || st.Memory != nil {
+		b.WriteString("\n" + tText(tr, locale, "inspect.sec.env", "Workspace Environment, Git & Memory") + ":\n")
+		if st.Git != nil {
+			fmt.Fprintf(&b, "  Git: %s (staged=%d mod=%d ahead=%d)\n", st.Git.Branch, st.Git.Staged, st.Git.Modified, st.Git.Ahead)
+		}
+		if st.Env != nil {
+			fmt.Fprintf(&b, "  Env: sandbox=%v rules=%d hooks=%d\n", st.Env.SandboxOn, st.Env.RuleFiles, st.Env.HookCount)
+		}
+		if st.Memory != nil {
+			fmt.Fprintf(&b, "  Memory: %.1f%% (%d/%d %s)\n", st.Memory.UsedPct, st.Memory.Used, st.Memory.Limit, st.Memory.Unit)
+		}
+	}
+
+	return b.String()
+}
+
+func formatQuotaPlain(q hud.QuotaBucket) string {
+	lbl := nonEmptyOr(q.Label, q.ID)
+	if q.ResetText != "" {
+		return fmt.Sprintf("%s=%.0f%% (reset %s)", lbl, q.Ratio.UsedPct, q.ResetText)
+	}
+	return fmt.Sprintf("%s=%.0f%%", lbl, q.Ratio.UsedPct)
+}
+
+func nonEmptyOr(a, fallback string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return fallback
+}

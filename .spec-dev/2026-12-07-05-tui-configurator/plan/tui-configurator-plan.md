@@ -280,35 +280,37 @@
   - `tui.RunInspect(ctx context.Context, deps Deps, opts InspectOptions, in io.Reader, out io.Writer) error`
   - `tui.FormatInspectPlain(report port.InspectReport, tr port.Translator, locale string) string`
 
-- [ ] **步骤 1：写失败测试**（测试名对齐 Scenario）
+- [x] **步骤 1：写失败测试**（测试名对齐 Scenario）
 
   - 在 `internal/adapter/inbound/tui/wizard_test.go` 编写 `TestWizardFiveStepFlowDetectedPreselectAndForeignConfirm`：注入隔离 `DoctorUseCase`/`WireUseCase`/`ConfigUseCase`（仅 `claude` `Detected=true, Wired=false`、`agy` `Detected=true, ForeignOwner=true`，`pi`/`codex` `Detected=false`），Step 1 切 `zh-CN` 验证全步骤实时翻译；Step 5 断言默认仅预勾选 `claude`；手动勾选 `agy` 提交触发第三方冲突二次确认，验证“拒绝”分支仅绑定 `claude` 不传 `Replace: true`，“确认”分支对 `agy` 传 `Replace: true` 且落盘含 `$schema`；另测首步跳过直进 Config Studio（`OpenStudio=true`）。
   - 在 `internal/adapter/inbound/tui/inspect_test.go` 编写 `TestInspectPopupSingleKeyFilterSessionSwitchPollingAndQuit`：注入含 `claude` 与 `codex` 两份快照的 `InspectUseCase`，依次发送 `2`（仅工具区）、`→`（切至 `codex`）、`p`（暂停 1s 自动轮询）、`r`（强制刷新）、`q`（及独立子测试 `Esc`、`Enter`）验证立即返回 `tea.Quit`；另测 `FallbackEmpty=true` 降级卡片渲染与 `FormatInspectPlain` 非空结构化输出。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`CGO_ENABLED=0 go test -race -v ./internal/adapter/inbound/tui -run 'TestWizardFiveStepFlowDetectedPreselectAndForeignConfirm|TestInspectPopupSingleKeyFilterSessionSwitchPollingAndQuit'`
   预期：目标断言失败。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   - 实现 `wizard.go`：使用 `charm.land/huh/v2` 构建嵌入式 5 步表单并在外层 `Bubble Tea v2` 模型组合进度条、顶部实时 HUD 预览与 Step 5 `ForeignOwner` 二次确认弹窗，保存时调用 `SaveDraft` 生成带 `$schema` 的 `config.jsonc` 并按确认结果调用 `WireWithOptions`。
   - 实现 `inspect.go`：实现 `InspectModel`（1s `tea.Tick` 自动轮询、`0-5` 过滤、`←/→` 会话切换、`j/k` viewport 滚动、`p` 启停轮询、`r` 强制重载、`q`/`Esc`/`Enter` 单键退出、空降级视图）及 `FormatInspectPlain`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`CGO_ENABLED=0 go test -race -v ./internal/adapter/inbound/tui -run 'TestWizardFiveStepFlowDetectedPreselectAndForeignConfirm|TestInspectPopupSingleKeyFilterSessionSwitchPollingAndQuit' && go vet ./...`
   预期：全部通过，`go vet ./...` 零报错。
 
-- [ ] **步骤 5：还原自查**
+- [x] **步骤 5：还原自查**
 
   分别渲染 `WizardModel` 5 步 + 第三方冲突框与 `InspectModel` 活跃态/过滤态/空降级态（120×36 与 80×28 视口），逐项对照 `.spec-dev/2026-12-07-05-tui-configurator/spec/assets/final-setup-wizard-v5/index.html` 与 `final-inspect-popup-v5/index.html` 及 `final-tui-v5-mapping.md`，记录核对与修正到执行记录。
 
-- [ ] **步骤 6：提交**
+- [x] **步骤 6：提交**
 
   `git commit -m "feat(T05): implement Huh v2 5-step setup wizard and auto-polling inspect popup"`
 
 红转绿记录：
+- 红：7 项子测试均在目标行为断言失败（`SelectedHosts` 为空、无二次确认弹窗、`Inspect` 初始宿主为空与无 `FormatInspectPlain` 输出）。
+- 绿：实现 `wizard.go`（同步绑定 `Huh v2` 5 步表单避免 `TitleFunc` 首帧空白）与 `inspect.go`（修复顶栏 `MaxWidth` ANSI 截断及 `FallbackEmpty` 优先展示配额/账本/环境卡片），全部 10 项测试与 `go vet ./...` 通过。
 
 ---
 
@@ -365,3 +367,7 @@
   - 对照屏：`final-config-studio-v5/index.html` 与 `final-tui-v5-mapping.md`，实测 130×40、80×36、120×26 视口及 `zh-CN`/`en`/`ja` 渲染帧。
   - 发现并修正：① `studio_layout.go` 行标题重复打印行号（`第 1 1` → 修正为 `行 1`）；② 80 列窄终端下 `PreviewDock` 顶部控制栏超宽 7 列（`maxW=87` → 改用 `wrapChips` 后 `overflows=0`）；③ 120×26 矮屏折页签模式 `renderCanvas` 未扣除边框+内边距 4 列导致 HUD 行尾换行 → 扣除 4 列后单行完整显示；④ 同步五语 `tui.layout.action_bar` 快捷键提示与实际按键一致（`[+/-]`、`[[]/[]]`、`[Tab]`）。
   - 剩余差异：浏览器原型与真实终端字体渲染细节差异（已列于映射表已知偏差）。
+- **T05 还原自查（Setup Wizard & Inspect Popup）**：
+  - 对照屏：`final-setup-wizard-v5/index.html`、`final-inspect-popup-v5/index.html` 与 `final-tui-v5-mapping.md`，实测 120×36 与 80×28 视口下向导 Step 1 / 第三方冲突二次确认框 / Inspect 活跃态 / `2` 过滤态 / 空降级态。
+  - 发现并修正：① `wizard.go` 初始使用 `Huh v2` 异步 `TitleFunc`/`OptionsFunc` 导致首帧表单主体出现空白 `┃` → 改为按当前语言同步构造 `Title`/`Description`/`Options` 并在语言切换时同步刷新；② `inspect.go` 顶栏在着色后调用 `truncateVisible` 截断 ANSI 转义序列 → 改为 `lipgloss.Style.MaxWidth(w)` 保持 ANSI 安全；③ `FallbackEmpty` 空降级模式隐藏空占位卡片，首屏直接呈现配额（含 `STALE` 标注）、费用账本与本机工作区探针；全部视口实测 `overflows=0`。
+  - 剩余差异：仅终端字体与浏览器原型差异（见映射表已知偏差）。
