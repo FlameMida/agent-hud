@@ -400,10 +400,14 @@ func TestDaemonMultiSessionConcurrentRenderFaultIsolationAndHotConfig(t *testing
 			errs <- fmt.Errorf("bad client expected type:error, got %q", string(line))
 			return
 		}
-		// Now send >1 MiB line to test line-size DoS guard.
+		// Now send >1 MiB line to test line-size DoS guard and verify payload_too_large error.
 		oversized := strings.Repeat("a", (1<<20)+1024) + "\n"
 		_, _ = conn.Write([]byte(oversized))
-		_, _ = r.ReadBytes('\n')
+		overResp, _ := r.ReadBytes('\n')
+		if len(overResp) > 0 && !strings.Contains(string(overResp), `"payload_too_large"`) {
+			errs <- fmt.Errorf("expected payload_too_large error, got %q", string(overResp))
+			return
+		}
 	}()
 
 	wg.Wait()
@@ -442,6 +446,46 @@ func TestDaemonMultiSessionConcurrentRenderFaultIsolationAndHotConfig(t *testing
 	}
 	if _, err := os.Stat(pwnFile); err == nil {
 		t.Fatalf("workspace customSegment executed inside daemon!")
+	}
+
+	cancel()
+	<-done
+}
+
+func TestDaemonProbeCancelledNotStaleAndProtocolErrors(t *testing.T) {
+	sockPath, cacheDir, _, renderSvc, ledger := newTestDaemonEnv(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		srv := daemon.NewServer(daemon.ServerConfig{
+			SocketPath:  sockPath,
+			CacheDir:    cacheDir,
+			IdleTimeout: 1 * time.Second,
+			Version:     "0.2.0-test",
+			Render:      renderSvc,
+			Ledger:      ledger,
+		})
+		done <- srv.Run(ctx)
+	}()
+	waitForDaemonReady(t, sockPath)
+
+	// Medium #1: Dial error from cancelled ctx on a LIVE socket MUST NOT be misclassified as StaleSocket!
+	cancelledCtx, cCancel := context.WithCancel(context.Background())
+	cCancel()
+	probeRes, _ := daemon.Probe(cancelledCtx, sockPath, 150*time.Millisecond)
+	if probeRes.StaleSocket {
+		t.Fatalf("cancelled dial on live socket misclassified as StaleSocket: %+v", probeRes)
+	}
+
+	// Verify unsupported_protocol and unknown request type return structured error responses.
+	badProto := dialAndRoundTrip(t, sockPath, map[string]any{"id": "up1", "type": "hello", "protocol": 99})
+	if badProto["type"] != "error" || badProto["code"] != "unsupported_protocol" {
+		t.Fatalf("expected unsupported_protocol error, got %+v", badProto)
+	}
+	badType := dialAndRoundTrip(t, sockPath, map[string]any{"id": "ut1", "type": "snapshot"})
+	if badType["type"] != "error" || badType["code"] != "invalid_request" {
+		t.Fatalf("expected invalid_request for unknown type, got %+v", badType)
 	}
 
 	cancel()

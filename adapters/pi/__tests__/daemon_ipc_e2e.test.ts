@@ -75,8 +75,49 @@ test("超长 POSIX 路径下 Go 与 TypeScript 计算出一致短路径并跨语
     assert.match(plain, /Sonnet E2E/);
     assert.match(plain, /50%/);
 
-    // Disconnect client and wait for Go daemon idle auto-shutdown + socket unlink ("关窗即净").
+    // Second render reuses the SAME daemon PID (persistent connection).
+    const firstPid = client.getStatus().pid;
+    assert.ok(firstPid > 0, "daemon pid should be populated from hello_ok");
+    const result2 = await client.render({
+      sessionId: "e2e-pi-1",
+      width: 100,
+      cwd: workDir,
+      payload: {
+        session_id: "e2e-pi-1",
+        cwd: workDir,
+        terminal_width: 100,
+        model: { provider: "anthropic", id: "claude-sonnet-4-5", display_name: "Sonnet Reuse" },
+      },
+    });
+    assert.ok(result2 && result2.ok);
+    assert.equal(client.getStatus().pid, firstPid, "second render must reuse same live daemon process");
+
+    // Simulate abrupt daemon crash (SIGKILL) -> client cleans stale socket via Go daemon respawn & recovers!
+    process.kill(firstPid, "SIGKILL");
+    await new Promise((r) => setTimeout(r, 80));
+    const recoveredClient = new DaemonClient({
+      binaryPath: binPath,
+      idleTimeout: "250ms",
+      spawnCooldownMs: 0,
+      env,
+    });
+    const recovered = await recoveredClient.render({
+      sessionId: "e2e-pi-1",
+      width: 100,
+      cwd: workDir,
+      payload: {
+        session_id: "e2e-pi-1",
+        cwd: workDir,
+        terminal_width: 100,
+        model: { provider: "anthropic", id: "claude-sonnet-4-5", display_name: "Sonnet Recovered" },
+      },
+    });
+    assert.ok(recovered && recovered.ok, "client must recover cleanly after daemon SIGKILL");
+    assert.notEqual(recoveredClient.getStatus().pid, firstPid, "recovered daemon must have a new PID");
+
+    // Disconnect clients and wait for Go daemon idle auto-shutdown + socket unlink ("关窗即净").
     client.disconnect();
+    recoveredClient.disconnect();
     const deadline = Date.now() + 2500;
     while (Date.now() < deadline && existsSync(sockPath)) {
       await new Promise((r) => setTimeout(r, 40));

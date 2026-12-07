@@ -45,7 +45,7 @@ func dialLocal(ctx context.Context, pipePath string, timeout time.Duration) (net
 	return winio.DialPipeContext(dialCtx, pipePath)
 }
 
-func isStaleSocketPath(_ string) bool {
+func isStaleSocketPath(_ string, _ error) bool {
 	return false
 }
 

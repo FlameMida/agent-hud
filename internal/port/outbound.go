@@ -60,10 +60,10 @@ type LedgerStore interface {
 	Flush(now time.Time) error
 }
 
-// QuotaSnapshotStore persists and retrieves recent local quota snapshots.
+// QuotaSnapshotStore persists and retrieves recent local quota snapshots by scope key (provider or host).
 type QuotaSnapshotStore interface {
-	Save(hostID string, quotas []hud.QuotaBucket, now time.Time) error
-	LoadFresh(hostID string, now time.Time) ([]hud.QuotaBucket, bool)
+	Save(scopeKey string, quotas []hud.QuotaBucket, now time.Time) error
+	LoadFresh(scopeKey string, now time.Time) ([]hud.QuotaBucket, bool)
 }
 
 // HostWireStatus summarizes the current statusLine wiring state of a host settings file.

@@ -110,3 +110,35 @@ func TestCostLedgerHostIsolationCapAndFlush(t *testing.T) {
 		t.Fatalf("diskTotal = %.4f, want %.4f (overflow must preserve total spend)", diskTotal, wantTotal)
 	}
 }
+
+func TestCostLedgerOverflowNoDoubleCountOnRepeatReports(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 7, 16, 0, 0, 0, time.UTC)
+	ledger := cache.NewCostLedger(dir)
+
+	// Fill all 512 distinct session slots with $0.01 each ($5.12 total).
+	for i := 0; i < 512; i++ {
+		if _, _, err := ledger.RecordAndSummarize(fmt.Sprintf("claude:base-%03d", i), 0.01, now); err != nil {
+			t.Fatalf("fill slot %d: %v", i, err)
+		}
+	}
+
+	// Report the SAME 513th overflow session 5 times with cumulative USD: 0.10, 0.25, 0.25, 0.40, 0.40.
+	// Only positive deltas should be added -> total overflow MUST be 0.40 (total today = 5.52), NOT 1.40!
+	var today float64
+	for idx, cum := range []float64{0.10, 0.25, 0.25, 0.40, 0.40} {
+		var err error
+		today, _, err = ledger.RecordAndSummarize("pi:active-overflow", cum, now.Add(time.Duration(idx+1)*time.Second))
+		if err != nil {
+			t.Fatalf("overflow report %d: %v", idx, err)
+		}
+	}
+	if err := ledger.Flush(now.Add(10 * time.Second)); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	wantToday := 5.12 + 0.40
+	if math.Abs(today-wantToday) > 1e-4 {
+		t.Fatalf("todayUSD after repeated cumulative overflow reports = %.4f, want %.4f (double-counted overflow!)", today, wantToday)
+	}
+}

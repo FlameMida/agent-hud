@@ -219,11 +219,10 @@ test("骤窄缩放下同步渲染永不溢出 width 且透传第三方 setStatus
   // Wait for debounced resize dispatch and resolve async response -> tui.requestRender() must fire.
   await new Promise((r) => setTimeout(r, 40));
   const beforeCalls = host.getRequestRenderCalls();
-  if (resolveSecondRender) {
-    resolveSecondRender({ ok: true, width: 1, elapsedMs: 1, lines: ["S"] });
-    await new Promise((r) => setTimeout(r, 20));
-    assert.ok(host.getRequestRenderCalls() > beforeCalls, "async response must trigger tui.requestRender()");
-  }
+  assert.ok(resolveSecondRender, "debounced resize render must have been dispatched");
+  resolveSecondRender({ ok: true, width: 1, elapsedMs: 1, lines: ["S"] });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(host.getRequestRenderCalls() > beforeCalls, "async response must trigger tui.requestRender()");
 
   await host.emit("session_shutdown", { reason: "quit" });
 });

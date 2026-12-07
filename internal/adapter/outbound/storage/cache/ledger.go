@@ -18,16 +18,19 @@ const (
 	ledgerWriteWindow  = 30 * time.Second
 	ledgerRetainDays   = 14
 	maxSessionsPerDay  = 512
+	maxOverflowTracked = 2048
 	overflowSessionKey = "_overflow"
 )
 
 // CostLedger maintains cross-session daily and weekly spend totals with O_EXCL file locking,
-// bounded daily session cardinality, 30-second write throttling, and explicit Flush for long-lived daemons.
+// bounded daily session cardinality, delta-tracked overflow watermarks, 30-second write throttling,
+// and explicit Flush for long-lived daemons.
 type CostLedger struct {
 	cacheDir      string
 	writeThrottle time.Duration
 	mu            sync.Mutex
 	mem           *ledgerPayload
+	overflowSeen  map[string]map[string]float64 // day -> sessionID -> max cumulative USD folded into _overflow
 	dirty         bool
 }
 
@@ -78,10 +81,12 @@ func (l *CostLedger) RecordAndSummarize(sessionID string, sessionUSD float64, no
 	isBrandNewSession := !existed
 
 	if !existed && sessionID != overflowSessionKey && countNonOverflowKeys(dayMap) >= maxSessionsPerDay {
-		// Day reached max distinct session cardinality; fold additional spend into _overflow.
+		// Day reached max distinct session cardinality; apply ONLY the positive delta over
+		// this session's watermark so repeated cumulative reports never double-count.
 		isBrandNewSession = false
-		if sessionUSD >= 1e-6 {
-			dayMap[overflowSessionKey] += sessionUSD
+		delta := l.overflowDeltaUnlocked(dayKey, sessionID, sessionUSD)
+		if delta >= 1e-6 {
+			dayMap[overflowSessionKey] += delta
 			changed = true
 		}
 	} else {
@@ -93,8 +98,9 @@ func (l *CostLedger) RecordAndSummarize(sessionID string, sessionUSD float64, no
 		changed = !existed || math.Abs(newVal-prev) >= 1e-6
 	}
 
-	capAllDays(data.Days, maxSessionsPerDay)
+	l.capAllDaysUnlocked(data.Days, dayKey, sessionID, maxSessionsPerDay)
 	pruneOldDays(data.Days, now.UTC(), ledgerRetainDays)
+	pruneOldDays(l.overflowSeen, now.UTC(), ledgerRetainDays)
 
 	todayUSD, weekUSD = summarizeDays(data.Days, now.UTC())
 	l.mem = cloneLedger(data)
@@ -108,7 +114,7 @@ func (l *CostLedger) RecordAndSummarize(sessionID string, sessionUSD float64, no
 	shouldFlush := isBrandNewSession || (changed && (data.LastWriteUnix == 0 || elapsed >= l.writeThrottle))
 
 	if shouldFlush {
-		if flushedToday, flushedWeek, ok := l.flushUnlocked(ledgerPath, now); ok {
+		if flushedToday, flushedWeek, pErr := l.persistUnlocked(ledgerPath, now, 100*time.Millisecond, dayKey, sessionID); pErr == nil {
 			todayUSD, weekUSD = flushedToday, flushedWeek
 		}
 	}
@@ -129,49 +135,56 @@ func (l *CostLedger) Flush(now time.Time) error {
 		return nil
 	}
 	ledgerPath := filepath.Join(l.cacheDir, ledgerFileName)
-	unlock, err := paths.AcquireFileLock(ledgerPath+".lock", ledgerLockStaleAge, 250*time.Millisecond)
+	_, _, err := l.persistUnlocked(ledgerPath, now, 250*time.Millisecond, "", "")
+	return err
+}
+
+func (l *CostLedger) persistUnlocked(ledgerPath string, now time.Time, lockWait time.Duration, protectDay, protectKey string) (float64, float64, error) {
+	unlock, err := paths.AcquireFileLock(ledgerPath+".lock", ledgerLockStaleAge, lockWait)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
 	defer unlock()
 
 	disk := l.loadFromDisk(ledgerPath)
 	mergeLedgerDays(disk.Days, l.mem.Days)
-	capAllDays(disk.Days, maxSessionsPerDay)
+	l.capAllDaysUnlocked(disk.Days, protectDay, protectKey, maxSessionsPerDay)
 	pruneOldDays(disk.Days, now.UTC(), ledgerRetainDays)
+	pruneOldDays(l.overflowSeen, now.UTC(), ledgerRetainDays)
 	disk.LastWriteUnix = now.UTC().Unix()
+
 	encoded, err := json.Marshal(disk)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
 	if err := writeAtomic0600(ledgerPath, encoded); err != nil {
-		return err
+		return 0, 0, err
 	}
 	l.mem = cloneLedger(disk)
 	l.dirty = false
-	return nil
+	todayUSD, weekUSD := summarizeDays(disk.Days, now.UTC())
+	return todayUSD, weekUSD, nil
 }
 
-func (l *CostLedger) flushUnlocked(ledgerPath string, now time.Time) (float64, float64, bool) {
-	unlock, err := paths.AcquireFileLock(ledgerPath+".lock", ledgerLockStaleAge, 100*time.Millisecond)
-	if err != nil {
-		return 0, 0, false
+func (l *CostLedger) overflowDeltaUnlocked(dayKey, sessionID string, sessionUSD float64) float64 {
+	if l.overflowSeen == nil {
+		l.overflowSeen = make(map[string]map[string]float64)
 	}
-	defer unlock()
-
-	disk := l.loadFromDisk(ledgerPath)
-	mergeLedgerDays(disk.Days, l.mem.Days)
-	capAllDays(disk.Days, maxSessionsPerDay)
-	pruneOldDays(disk.Days, now.UTC(), ledgerRetainDays)
-	disk.LastWriteUnix = now.UTC().Unix()
-	if encoded, mErr := json.Marshal(disk); mErr == nil {
-		if wErr := writeAtomic0600(ledgerPath, encoded); wErr == nil {
-			l.dirty = false
-		}
+	seenDay := l.overflowSeen[dayKey]
+	if seenDay == nil {
+		seenDay = make(map[string]float64)
+		l.overflowSeen[dayKey] = seenDay
 	}
-	todayUSD, weekUSD := summarizeDays(disk.Days, now.UTC())
-	l.mem = cloneLedger(disk)
-	return todayUSD, weekUSD, true
+	prev := seenDay[sessionID]
+	if sessionUSD <= prev {
+		return 0
+	}
+	if _, existed := seenDay[sessionID]; !existed && len(seenDay) >= maxOverflowTracked {
+		// Bound in-memory watermark table against pathological infinite-session-ID callers.
+		return 0
+	}
+	seenDay[sessionID] = sessionUSD
+	return sessionUSD - prev
 }
 
 func (l *CostLedger) loadUnlocked(path string) *ledgerPayload {
@@ -218,29 +231,48 @@ func countNonOverflowKeys(dayMap map[string]float64) int {
 	return n
 }
 
-func capAllDays(days map[string]map[string]float64, limit int) {
+func (l *CostLedger) capAllDaysUnlocked(days map[string]map[string]float64, protectDay, protectKey string, limit int) {
 	if limit <= 0 {
 		return
 	}
-	for _, dayMap := range days {
+	for day, dayMap := range days {
 		if countNonOverflowKeys(dayMap) <= limit {
 			continue
 		}
 		keys := make([]string, 0, len(dayMap))
 		for k := range dayMap {
-			if k != overflowSessionKey {
-				keys = append(keys, k)
+			if k == overflowSessionKey {
+				continue
 			}
+			if day == protectDay && k == protectKey {
+				continue
+			}
+			keys = append(keys, k)
 		}
 		sort.Strings(keys)
-		for _, k := range keys[limit:] {
-			dayMap[overflowSessionKey] += dayMap[k]
+		keepLimit := limit
+		if day == protectDay && protectKey != "" && protectKey != overflowSessionKey {
+			if _, has := dayMap[protectKey]; has && keepLimit > 0 {
+				keepLimit--
+			}
+		}
+		if len(keys) <= keepLimit {
+			continue
+		}
+		for _, k := range keys[keepLimit:] {
+			delta := l.overflowDeltaUnlocked(day, k, dayMap[k])
+			if delta > 0 {
+				dayMap[overflowSessionKey] += delta
+			}
 			delete(dayMap, k)
 		}
 	}
 }
 
 func pruneOldDays(days map[string]map[string]float64, now time.Time, retain int) {
+	if len(days) == 0 {
+		return
+	}
 	cutoff := now.AddDate(0, 0, -retain).Format("2006-01-02")
 	for day := range days {
 		if day < cutoff {

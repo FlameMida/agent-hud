@@ -359,3 +359,12 @@
 - **偏差与任务外发现**：
   - 小偏差 1（T05）：为使 `node --test` 在无 `node_modules` 的零依赖环境下直接运行，将扩展核心逻辑抽至 `adapters/pi/extension.ts`，`adapters/pi/index.ts` 保留极薄入口静态导入 `@mariozechner/pi-tui` 的 `truncateToWidth` 并传入核心工厂；`package.json` 增补 `"type": "module"` 消除 Node ESM 重复解析告警。
   - 小偏差 2（T05 跨语言联调发现）：在 `internal/adapter/inbound/daemon/server.go` 为每次 `render` 请求的独立 `effEnv` 覆盖 `effEnv["PWD"] = req.CWD`，确保多窗口不同工作区请求在省略 `payload.cwd` 时不会回退到 Daemon 启动目录；并将 TS 连接退避扩至 ~1.5s 且支持 `disconnect()` 立即取消等待，兼容 macOS/Windows 冷启动二进制首次校验延迟。
+- **独立双审查修复记录**：
+  - 修复高危 #1：`extension.ts` `ensureClient()` 不再调用 `reconnect()` 掐断健康长连接，拆出 `DaemonClient.resume()`，`/agent-hud reload` 重置 `client` 与 `binaryResolved`。
+  - 修复高危 #2：`extension.ts` 以 `binaryResolved` 避免缺失二进制时同步 `render(width)` 重复扫盘/`$PATH`。
+  - 修复高危 #3：`client.ts` 在 `tryConnectOnce`/`performHello` 后复检 `this.closed` 消除断连孤儿 Socket 竞态，并为 `sleepAbortable` 补 `unref()`。
+  - 修复中危 #1：`transport_unix.go` 仅在 `errors.Is(dialErr, syscall.ECONNREFUSED)` 时判定僵尸 Socket；`daemon.Probe` 直接返回 `port.DaemonCheck` 并对超长响应报错。
+  - 修复中危 #2：`ledger.go` 统一 `persistUnlocked` 避免写失败推进节流窗，新增 `overflowSeen` 水位表杜绝超 512 会话重复累计计费。
+  - 修复中危 #3：`pi_settings.go` 仅在最后一个 `/` 后剥离 `@ref`/`#ref`（修复 `ssh://git@...`），并在本地路径识别前做 `expandTildePath`。
+  - 修复中危 #4 与低危项：补齐 `payload_too_large`/`unsupported_protocol`/CLI `wire`/`unwire --host pi`/`VersionMismatch`/真实 `SIGKILL` 恢复/Web `Headers`/精确 `toolCallId`/`agentWorking` 恢复测试与修复。
+- **Requirement 对账**：Spec 共 7 条 Requirement（5 条 ADDED + 2 条 MODIFIED）与 14 个 Scenario 均已实现并有定向 TDD 测试覆盖；全量回归、验收与合并待询问门用户确认。

@@ -167,6 +167,12 @@ export class DaemonClient {
     this.teardownSocket();
   }
 
+  /** Re-enables a previously disconnected client without disturbing an already healthy socket. */
+  resume(): void {
+    this.closed = false;
+  }
+
+  /** Forces socket teardown and allows re-establishing a fresh connection on next render. */
   reconnect(): void {
     this.closed = false;
     this.teardownSocket();
@@ -215,8 +221,16 @@ export class DaemonClient {
     // 1. Try existing live daemon first.
     const existing = await this.tryConnectOnce(300);
     if (existing) {
+      if (this.closed) {
+        existing.destroy();
+        return null;
+      }
       this.attachSocket(existing);
       await this.performHello(existing, sessionId);
+      if (this.closed || existing.destroyed) {
+        this.teardownSocket();
+        return null;
+      }
       return existing;
     }
 
@@ -236,8 +250,16 @@ export class DaemonClient {
       if (this.closed) return null;
       const sock = await this.tryConnectOnce(300);
       if (sock) {
+        if (this.closed) {
+          sock.destroy();
+          return null;
+        }
         this.attachSocket(sock);
         await this.performHello(sock, sessionId);
+        if (this.closed || sock.destroyed) {
+          this.teardownSocket();
+          return null;
+        }
         return sock;
       }
     }
@@ -253,6 +275,7 @@ export class DaemonClient {
         resolve();
       };
       const timer = setTimeout(done, ms);
+      timer.unref?.();
       const cancel = () => {
         clearTimeout(timer);
         done();

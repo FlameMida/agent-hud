@@ -10,16 +10,22 @@ const ALLOWLIST_EXACT = new Set(["retry-after"]);
 
 /**
  * Strictly filters provider HTTP response headers to allowlisted rate-limit headers only.
+ * Supports plain Record<string, string> objects and Fetch Headers / iterable entries().
  * Sensitive headers (authorization, set-cookie, x-api-key, etc.) are dropped immediately.
  */
 export function filterRateLimitHeaders(
-  headers: Record<string, string> | undefined | null,
+  headers: Record<string, string> | { entries(): IterableIterator<[string, string]> } | undefined | null,
 ): Record<string, string> {
   const out: Record<string, string> = {};
   if (!headers || typeof headers !== "object") return out;
 
-  for (const [rawKey, rawVal] of Object.entries(headers)) {
-    const key = rawKey.trim().toLowerCase();
+  const entries: Iterable<[string, unknown]> =
+    typeof (headers as any).entries === "function"
+      ? (headers as { entries(): IterableIterator<[string, string]> }).entries()
+      : Object.entries(headers);
+
+  for (const [rawKey, rawVal] of entries) {
+    const key = String(rawKey).trim().toLowerCase();
     if (!key) continue;
     const allowed =
       ALLOWLIST_EXACT.has(key) ||
@@ -69,6 +75,7 @@ export class PiSessionState {
   runState: "ready" | "working" | "confirm" = "ready";
   pendingConfirmations = 0;
   activeThinking = false;
+  private agentWorking = false;
 
   model: ModelSnapshot = {
     id: "",
@@ -100,6 +107,7 @@ export class PiSessionState {
   resetForSession(ctx: any, pi: any): void {
     this.sessionStartMs = Date.now();
     this.runState = "ready";
+    this.agentWorking = false;
     this.pendingConfirmations = 0;
     this.activeThinking = false;
     this.tools = [];
@@ -273,12 +281,14 @@ export class PiSessionState {
   }
 
   onAgentStart(): void {
+    this.agentWorking = true;
     if (this.pendingConfirmations === 0) {
       this.runState = "working";
     }
   }
 
   onAgentSettled(): void {
+    this.agentWorking = false;
     this.activeThinking = false;
     if (this.pendingConfirmations === 0) {
       this.runState = "ready";
@@ -293,7 +303,7 @@ export class PiSessionState {
   onUiPromptEnd(): void {
     if (this.pendingConfirmations > 0) this.pendingConfirmations--;
     if (this.pendingConfirmations === 0) {
-      this.runState = "working";
+      this.runState = this.agentWorking ? "working" : "ready";
     }
   }
 
@@ -354,7 +364,10 @@ export class PiSessionState {
   }
 
   onToolExecutionEnd(toolCallId: string, toolName: string, isError: boolean, durationMs?: number): void {
-    const idx = this.tools.findIndex((t) => t.id === toolCallId || (t.running && t.name === toolName));
+    let idx = toolCallId ? this.tools.findIndex((t) => t.id === toolCallId) : -1;
+    if (idx < 0) {
+      idx = this.tools.findIndex((t) => t.running && t.name === toolName);
+    }
     if (idx >= 0) {
       const entry = this.tools[idx]!;
       entry.running = false;

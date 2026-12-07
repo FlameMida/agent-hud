@@ -140,3 +140,76 @@ func TestPiSettingsWireUnwirePreservesObjectsAndCustomDir(t *testing.T) {
 		t.Fatalf("theme key lost after unwire: %s", string(rawUnwired))
 	}
 }
+
+func TestPiSettingsSSHUserInfoTildeAndObjectUpdate(t *testing.T) {
+	tmp := t.TempDir()
+	piDir := filepath.Join(tmp, "pi-agent")
+	dataDir := filepath.Join(tmp, "data")
+	tildeDir := filepath.Join(tmp, "my-tilde-checkout")
+	if err := os.MkdirAll(piDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(tildeDir, "adapters", "pi"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tildeDir, "package.json"), []byte(`{"name":"agent-hud","pi":{"extensions":["./adapters/pi/index.ts"]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	env := map[string]string{
+		"HOME":                tmp,
+		"PI_CODING_AGENT_DIR": piDir,
+		"XDG_DATA_HOME":       dataDir,
+	}
+	store := settings.NewJSONSettingsStore(settings.WithEnv(env))
+	sp := filepath.Join(piDir, "settings.json")
+
+	// Case 1: ssh://git@github.com/maverick/agent-hud.git & https://user@github.com/maverick/agent-hud.git@v1 & ~/my-tilde-checkout
+	for _, src := range []string{
+		"ssh://git@github.com/maverick/agent-hud.git",
+		"https://user@github.com/maverick/agent-hud.git@v1",
+		"~/my-tilde-checkout",
+	} {
+		if err := os.WriteFile(sp, []byte(`{"packages":["`+src+`","npm:other-pkg"]}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		insp, err := store.Inspect("pi")
+		if err != nil {
+			t.Fatalf("Inspect(%q): %v", src, err)
+		}
+		if !insp.Wired {
+			t.Fatalf("Inspect(%q) = Wired:false, want Wired:true", src)
+		}
+		if _, err := store.Unwire("pi"); err != nil {
+			t.Fatalf("Unwire(%q): %v", src, err)
+		}
+		raw, _ := os.ReadFile(sp)
+		var doc struct {
+			Packages []string `json:"packages"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Packages) != 1 || doc.Packages[0] != "npm:other-pkg" {
+			t.Fatalf("Unwire(%q) failed to remove entry cleanly: %s", src, string(raw))
+		}
+	}
+
+	// Case 2: Existing object form agent-hud entry preserves its filter fields (e.g. "skills": []) on wire update.
+	if err := os.WriteFile(sp, []byte(`{"packages":[{"source":"npm:agent-hud@0.1.0","skills":[]}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.WireWithOptions("pi", filepath.Join(dataDir, "bin", "agent-hud"), port.WireOptions{
+		PackageDir: tildeDir,
+	}); err != nil {
+		t.Fatalf("Wire object update failed: %v", err)
+	}
+	rawObj, _ := os.ReadFile(sp)
+	var docObj struct {
+		Packages []struct {
+			Source string   `json:"source"`
+			Skills []string `json:"skills"`
+		} `json:"packages"`
+	}
+	if err := json.Unmarshal(rawObj, &docObj); err != nil || len(docObj.Packages) != 1 ||
+		docObj.Packages[0].Source != tildeDir || docObj.Packages[0].Skills == nil || len(docObj.Packages[0].Skills) != 0 {
+		t.Fatalf("object entry update lost filter fields: %s", string(rawObj))
+	}
+}

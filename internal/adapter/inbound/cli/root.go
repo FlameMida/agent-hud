@@ -103,16 +103,7 @@ func NewDefaultRunner(env map[string]string) *Runner {
 	configSvc := app.NewConfigService(cfgStore)
 	doctorSvc := app.NewDoctorService(Version, cfgStore, renderSvc, settingsStore)
 	doctorSvc.SetDaemonProber(daemonProberFunc(func(ctx context.Context) (port.DaemonCheck, error) {
-		sockPath := paths.RuntimeSocketPath(env)
-		res, err := daemon.Probe(ctx, sockPath, 150*time.Millisecond)
-		return port.DaemonCheck{
-			Running:           res.Running,
-			SocketPath:        res.SocketPath,
-			Version:           res.Version,
-			PID:               res.PID,
-			ActiveConnections: res.ActiveConnections,
-			StaleSocket:       res.StaleSocket,
-		}, err
+		return daemon.Probe(ctx, paths.RuntimeSocketPath(env), 150*time.Millisecond)
 	}))
 	wireSvc := app.NewWireService(settingsStore, binPath)
 

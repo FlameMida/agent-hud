@@ -88,8 +88,9 @@ func (s *JSONSettingsStore) inspectPi() (port.HostWireStatus, error) {
 		return st, err
 	}
 	settingsDir := filepath.Dir(sp)
+	home := paths.HomeDir(s.env)
 	for _, entry := range pkgs {
-		if matched, _, src := matchAgentHUDPiEntry(entry, settingsDir, recorded); matched {
+		if matched, _, src := matchAgentHUDPiEntry(entry, settingsDir, home, recorded); matched {
 			st.Wired = true
 			st.Command = src
 			break
@@ -138,10 +139,11 @@ func (s *JSONSettingsStore) wirePi(binaryPath string, opts port.WireOptions) (po
 
 	recorded := s.readPiWireRecord()
 	settingsDir := filepath.Dir(sp)
+	home := paths.HomeDir(s.env)
 	updated := make([]json.RawMessage, 0, len(pkgs)+1)
 	inserted := false
 	for _, entry := range pkgs {
-		matched, isObj, _ := matchAgentHUDPiEntry(entry, settingsDir, recorded)
+		matched, isObj, _ := matchAgentHUDPiEntry(entry, settingsDir, home, recorded)
 		if !matched {
 			updated = append(updated, entry)
 			continue
@@ -227,9 +229,10 @@ func (s *JSONSettingsStore) unwirePi() (port.UnwireResult, error) {
 
 	recorded := s.readPiWireRecord()
 	settingsDir := filepath.Dir(sp)
+	home := paths.HomeDir(s.env)
 	kept := make([]json.RawMessage, 0, len(pkgs))
 	for _, entry := range pkgs {
-		if matched, _, _ := matchAgentHUDPiEntry(entry, settingsDir, recorded); matched {
+		if matched, _, _ := matchAgentHUDPiEntry(entry, settingsDir, home, recorded); matched {
 			continue
 		}
 		kept = append(kept, entry)
@@ -345,23 +348,23 @@ func parsePackagesArray(raw json.RawMessage) ([]json.RawMessage, error) {
 	return list, nil
 }
 
-func matchAgentHUDPiEntry(entry json.RawMessage, settingsDir, recordedSource string) (matched bool, isObj bool, source string) {
+func matchAgentHUDPiEntry(entry json.RawMessage, settingsDir, home, recordedSource string) (matched bool, isObj bool, source string) {
 	var str string
 	if json.Unmarshal(entry, &str) == nil {
 		source = strings.TrimSpace(str)
-		return isAgentHUDPiSource(source, settingsDir, recordedSource), false, source
+		return isAgentHUDPiSource(source, settingsDir, home, recordedSource), false, source
 	}
 	var obj struct {
 		Source string `json:"source"`
 	}
 	if json.Unmarshal(entry, &obj) == nil && strings.TrimSpace(obj.Source) != "" {
 		source = strings.TrimSpace(obj.Source)
-		return isAgentHUDPiSource(source, settingsDir, recordedSource), true, source
+		return isAgentHUDPiSource(source, settingsDir, home, recordedSource), true, source
 	}
 	return false, false, ""
 }
 
-func isAgentHUDPiSource(source, settingsDir, recordedSource string) bool {
+func isAgentHUDPiSource(source, settingsDir, home, recordedSource string) bool {
 	if source == "" {
 		return false
 	}
@@ -377,18 +380,20 @@ func isAgentHUDPiSource(source, settingsDir, recordedSource string) bool {
 	}
 	if isRemotePiSource(low) {
 		noRef := low
-		if idx := strings.Index(noRef, "@"); idx > strings.Index(noRef, ":") {
-			noRef = noRef[:idx]
+		// Strip trailing @ref or #ref ONLY after the final "/" so user@host or @scope is preserved.
+		lastSlash := strings.LastIndex(noRef, "/")
+		if lastAt := strings.LastIndex(noRef, "@"); lastAt > lastSlash {
+			noRef = noRef[:lastAt]
+		}
+		if lastHash := strings.LastIndex(noRef, "#"); lastHash > lastSlash {
+			noRef = noRef[:lastHash]
 		}
 		noRef = strings.TrimSuffix(strings.TrimRight(noRef, "/"), ".git")
-		if strings.HasSuffix(noRef, "/agent-hud") {
-			return true
-		}
-		return false
+		return strings.HasSuffix(noRef, "/agent-hud")
 	}
 
-	// Local path: check basename first, then inspect package.json (Tier 2).
-	localPath := source
+	// Local path: expand "~/" before resolving relative to settingsDir, then check basename & Tier 2 package.json.
+	localPath := expandTildePath(source, home)
 	if !filepath.IsAbs(localPath) && settingsDir != "" {
 		localPath = filepath.Join(settingsDir, localPath)
 	}

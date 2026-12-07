@@ -164,3 +164,86 @@ func TestCLIDoctorAllHostsSmokeAndReadOnlyDaemonProbe(t *testing.T) {
 	cancel()
 	<-srvDone
 }
+
+func TestCLIWireUnwireHostPiAndDoctorVersionMismatch(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "ahcli-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "d.sock")
+
+	tmp := t.TempDir()
+	piDir := filepath.Join(tmp, "pi-agent")
+	pkgDir := filepath.Join(tmp, "custom-pkg")
+	if err := os.MkdirAll(filepath.Join(pkgDir, "adapters", "pi"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "package.json"), []byte(`{"name":"agent-hud","pi":{"extensions":["./adapters/pi/index.ts"]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	env := map[string]string{
+		"HOME":                tmp,
+		"XDG_CONFIG_HOME":     filepath.Join(tmp, "cfg"),
+		"XDG_CACHE_HOME":      filepath.Join(tmp, "cache"),
+		"XDG_DATA_HOME":       filepath.Join(tmp, "data"),
+		"PI_CODING_AGENT_DIR": piDir,
+		"AGENT_HUD_SOCKET":    sockPath,
+		"PWD":                 tmp,
+	}
+
+	var out, errBuf bytes.Buffer
+	code := cli.NewDefaultRunner(env).Run(context.Background(), []string{"wire", "--host", "pi", "--package-dir", "./custom-pkg"}, nil, &out, &errBuf, env)
+	if code != 0 || !strings.Contains(out.String(), pkgDir) {
+		t.Fatalf("cli wire --host pi failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	// Start daemon with older version -> doctor reports versionMismatch=true non-blocking exit 0.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srvDone := make(chan error, 1)
+	go func() {
+		srv := daemon.NewServer(daemon.ServerConfig{
+			SocketPath:  sockPath,
+			CacheDir:    env["XDG_CACHE_HOME"],
+			IdleTimeout: 2 * time.Second,
+			Version:     "0.0.1-old",
+		})
+		srvDone <- srv.Run(ctx)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if pr, pErr := daemon.Probe(context.Background(), sockPath, 100*time.Millisecond); pErr == nil && pr.Running {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = cli.NewDefaultRunner(env).Run(context.Background(), []string{"doctor", "--host", "pi", "--json"}, nil, &out, &errBuf, env)
+	if code != 0 {
+		t.Fatalf("doctor version mismatch exit code = %d, want 0", code)
+	}
+	var rep port.DoctorReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Hosts) != 1 || !rep.Hosts[0].Wired {
+		t.Fatalf("expected pi wired=true after cli wire, got %+v", rep.Hosts)
+	}
+	if rep.Daemon == nil || !rep.Daemon.Running || !rep.Daemon.VersionMismatch || rep.Daemon.Warning == "" {
+		t.Fatalf("expected versionMismatch warning, got %+v", rep.Daemon)
+	}
+
+	cancel()
+	<-srvDone
+
+	out.Reset()
+	errBuf.Reset()
+	code = cli.NewDefaultRunner(env).Run(context.Background(), []string{"unwire", "--host", "pi"}, nil, &out, &errBuf, env)
+	if code != 0 {
+		t.Fatalf("cli unwire --host pi failed: code=%d err=%q", code, errBuf.String())
+	}
+}

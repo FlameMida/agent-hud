@@ -41,16 +41,6 @@ type ServerConfig struct {
 	MaxConcurrentRender int
 }
 
-// ProbeResult describes a read-only probe of a daemon IPC endpoint.
-type ProbeResult struct {
-	Running           bool
-	SocketPath        string
-	Version           string
-	PID               int
-	ActiveConnections int
-	StaleSocket       bool
-}
-
 // Server serves concurrent NDJSON render/hello/ping requests over a local IPC socket or Windows Named Pipe.
 type Server struct {
 	cfg     ServerConfig
@@ -445,18 +435,18 @@ func mergeEnv(base, overlay map[string]string) map[string]string {
 }
 
 // Probe performs a read-only ping check against socketPath without spawning or modifying a daemon.
-func Probe(ctx context.Context, socketPath string, timeout time.Duration) (ProbeResult, error) {
+func Probe(ctx context.Context, socketPath string, timeout time.Duration) (port.DaemonCheck, error) {
 	if timeout <= 0 {
 		timeout = defaultProbeTimeout
 	}
-	res := ProbeResult{SocketPath: socketPath}
+	res := port.DaemonCheck{SocketPath: socketPath}
 	if strings.TrimSpace(socketPath) == "" {
 		return res, errors.New("empty socket path")
 	}
 
 	conn, err := dialLocal(ctx, socketPath, timeout)
 	if err != nil {
-		if isStaleSocketPath(socketPath) {
+		if isStaleSocketPath(socketPath, err) {
 			res.StaleSocket = true
 		}
 		return res, err
@@ -471,7 +461,10 @@ func Probe(ctx context.Context, socketPath string, timeout time.Duration) (Probe
 
 	r := bufio.NewReaderSize(conn, 8*1024)
 	line, oversized, rErr := readBoundedLine(r, 64*1024)
-	if oversized || rErr != nil {
+	if oversized {
+		return res, errors.New("oversized probe response")
+	}
+	if rErr != nil {
 		return res, rErr
 	}
 

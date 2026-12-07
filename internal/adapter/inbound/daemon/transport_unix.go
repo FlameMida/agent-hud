@@ -4,6 +4,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -69,7 +70,10 @@ func dialLocal(ctx context.Context, socketPath string, timeout time.Duration) (n
 	return d.DialContext(ctx, "unix", socketPath)
 }
 
-func isStaleSocketPath(socketPath string) bool {
+func isStaleSocketPath(socketPath string, dialErr error) bool {
+	if !errors.Is(dialErr, syscall.ECONNREFUSED) {
+		return false
+	}
 	fi, err := os.Lstat(socketPath)
 	if err != nil {
 		return false

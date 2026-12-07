@@ -12,6 +12,7 @@ export interface ExtensionClientLike {
     payload: Record<string, unknown>;
   }): Promise<RenderResult | null>;
   disconnect(): void;
+  resume?(): void;
   reconnect?(): void;
   isConnected(): boolean;
   getStatus(): DaemonClientStatus;
@@ -92,8 +93,8 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
     const state = new PiSessionState();
     let surface: SurfaceMode = parseInitialSurface(env);
     let binaryPath: string | null = null;
+    let binaryResolved = false;
     let client: ExtensionClientLike | null = null;
-    let activeCtx: any = null;
     let activeTui: any = null;
     let activeFooterData: any = null;
 
@@ -111,16 +112,19 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
       }
     }
 
+    function resolveBinaryOnce(): string | null {
+      if (!binaryResolved) {
+        binaryPath = resolveBin(env);
+        binaryResolved = true;
+      }
+      return binaryPath;
+    }
+
     function ensureClient(): ExtensionClientLike | null {
       if (surface === "off" || !isTuiActive) return null;
-      if (binaryPath === null) {
-        binaryPath = resolveBin(env);
-      }
       if (!binaryPath) return null;
       if (!client) {
         client = createClient({ binaryPath, env });
-      } else {
-        client.reconnect?.();
       }
       return client;
     }
@@ -134,8 +138,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
     }
 
     function scheduleRender(delayMs = NORMAL_DEBOUNCE_MS): void {
-      if (!isTuiActive || surface === "off") return;
-      if (!ensureClient()) return;
+      if (!isTuiActive || surface === "off" || !binaryPath) return;
 
       if (inFlight) {
         dirty = true;
@@ -152,7 +155,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
     }
 
     async function dispatchRender(): Promise<void> {
-      if (!isTuiActive || surface === "off") return;
+      if (!isTuiActive || surface === "off" || !binaryPath) return;
       const c = ensureClient();
       if (!c) return;
 
@@ -189,13 +192,13 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
 
     function renderSyncLines(width: number, footerData?: any): string[] {
       if (width <= 0) return [];
+      if (!binaryPath) {
+        lastWidth = width;
+        return [safeTruncate(OFFLINE_BINARY_HINT, width)];
+      }
       if (width !== lastWidth) {
         lastWidth = width;
         scheduleRender(NORMAL_DEBOUNCE_MS);
-      }
-
-      if (!binaryPath) {
-        return [safeTruncate(OFFLINE_BINARY_HINT, width)];
       }
 
       const out: string[] = [];
@@ -227,7 +230,6 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
 
     function mountSurface(ctx: any): void {
       if (!ctx?.ui || ctx.mode !== "tui") return;
-      activeCtx = ctx;
 
       if (surface === "off") {
         disconnectClient();
@@ -238,8 +240,12 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
         return;
       }
 
-      binaryPath = resolveBin(env);
-      ensureClient();
+      resolveBinaryOnce();
+      if (client) {
+        client.resume?.();
+      } else {
+        ensureClient();
+      }
 
       if (surface === "footer") {
         ctx.ui.setWidget(WIDGET_KEY, undefined);
@@ -300,8 +306,10 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
           return;
         }
         if (arg === "reload") {
-          binaryPath = resolveBin(env);
-          client?.reconnect?.();
+          disconnectClient();
+          client = null;
+          binaryResolved = false;
+          binaryPath = null;
           if (ctx?.mode === "tui") {
             isTuiActive = true;
             state.hydrateFromContext(ctx, pi);
