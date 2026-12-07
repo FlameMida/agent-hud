@@ -14,7 +14,10 @@ import (
 	"github.com/maverick/agent-hud/internal/domain/hud"
 )
 
-const prefixHashSize = 4096
+const (
+	prefixHashSize   = 4096
+	maxInspectDetail = 32
+)
 
 // CursorState stores incremental scan state for a single transcript file.
 type CursorState struct {
@@ -33,20 +36,26 @@ type CursorState struct {
 	MCPErrors        int                     `json:"mcpErrors"`
 	ActiveTools      map[string]hud.ToolChip `json:"activeTools,omitempty"`
 	CompletedTools   map[string]int          `json:"completedTools,omitempty"`
+	CompletedTargets map[string]string       `json:"completedTargets,omitempty"`
 	AgentRunning     int                     `json:"agentRunning"`
 	AgentTotal       int                     `json:"agentTotal"`
 	AgentRoles       []string                `json:"agentRoles,omitempty"`
+	AgentItems       []hud.AgentItem         `json:"agentItems,omitempty"`
+	AgentIDIndex     map[string]int          `json:"agentIdIndex,omitempty"`
 	TodosDone        int                     `json:"todosDone"`
 	TodosTotal       int                     `json:"todosTotal"`
+	TodoItems        []hud.TaskItem          `json:"todoItems,omitempty"`
 	LatestModel      string                  `json:"latestModel,omitempty"`
 }
 
 func newEmptyCursor(inode uint64, prefixSHA string) CursorState {
 	return CursorState{
-		Inode:          inode,
-		PrefixSHA256:   prefixSHA,
-		ActiveTools:    make(map[string]hud.ToolChip),
-		CompletedTools: make(map[string]int),
+		Inode:            inode,
+		PrefixSHA256:     prefixSHA,
+		ActiveTools:      make(map[string]hud.ToolChip),
+		CompletedTools:   make(map[string]int),
+		CompletedTargets: make(map[string]string),
+		AgentIDIndex:     make(map[string]int),
 	}
 }
 
@@ -129,6 +138,12 @@ func (cs *CursorState) applyLine(line []byte) {
 	if cs.CompletedTools == nil {
 		cs.CompletedTools = make(map[string]int)
 	}
+	if cs.CompletedTargets == nil {
+		cs.CompletedTargets = make(map[string]string)
+	}
+	if cs.AgentIDIndex == nil {
+		cs.AgentIDIndex = make(map[string]int)
+	}
 
 	var rec rawTranscriptLine
 	if err := json.Unmarshal([]byte(trimmed), &rec); err != nil {
@@ -201,15 +216,28 @@ func (cs *CursorState) applyLine(line []byte) {
 					if strings.EqualFold(blk.Name, "Agent") || strings.EqualFold(blk.Name, "Task") || strings.EqualFold(blk.Name, "invoke_subagent") {
 						cs.AgentTotal++
 						cs.AgentRunning++
-						if role := extractField(blk.Input, "role", "subagent_type", "description"); role != "" {
+						role := extractField(blk.Input, "role", "subagent_type", "description")
+						if role != "" {
 							cs.AgentRoles = appendUniqueLimited(cs.AgentRoles, role, 3)
+						}
+						if len(cs.AgentItems) < maxInspectDetail {
+							itemRole := role
+							if itemRole == "" {
+								itemRole = blk.Name
+							}
+							cs.AgentIDIndex[id] = len(cs.AgentItems)
+							cs.AgentItems = append(cs.AgentItems, hud.AgentItem{
+								Role:    itemRole,
+								Running: true,
+							})
 						}
 					}
 					if strings.EqualFold(blk.Name, "TodoWrite") {
-						done, total := extractTodoCounts(blk.Input)
+						done, total, items := extractTodoDetails(blk.Input)
 						if total > 0 {
 							cs.TodosDone = done
 							cs.TodosTotal = total
+							cs.TodoItems = items
 						}
 					}
 
@@ -217,12 +245,21 @@ func (cs *CursorState) applyLine(line []byte) {
 					if active, ok := cs.ActiveTools[blk.ToolUseID]; ok {
 						delete(cs.ActiveTools, blk.ToolUseID)
 						cs.CompletedTools[active.Name]++
+						if active.Target != "" {
+							cs.CompletedTargets[active.Name] = active.Target
+						}
 						if strings.HasPrefix(strings.ToLower(active.Name), "mcp__") && blk.IsError {
 							cs.MCPErrors++
 						}
 						if strings.EqualFold(active.Name, "Agent") || strings.EqualFold(active.Name, "Task") || strings.EqualFold(active.Name, "invoke_subagent") {
 							if cs.AgentRunning > 0 {
 								cs.AgentRunning--
+							}
+							if idx, ok := cs.AgentIDIndex[blk.ToolUseID]; ok {
+								if idx >= 0 && idx < len(cs.AgentItems) {
+									cs.AgentItems[idx].Running = false
+								}
+								delete(cs.AgentIDIndex, blk.ToolUseID)
 							}
 						}
 					} else if blk.IsError && strings.HasPrefix(strings.ToLower(blk.Name), "mcp__") {
@@ -303,6 +340,7 @@ func (cs *CursorState) applyToState(state *hud.CanonicalState, transcriptPath st
 		for _, name := range names {
 			tools = append(tools, hud.ToolChip{
 				Name:    name,
+				Target:  cs.CompletedTargets[name],
 				Running: false,
 				Count:   cs.CompletedTools[name],
 			})
@@ -321,6 +359,7 @@ func (cs *CursorState) applyToState(state *hud.CanonicalState, transcriptPath st
 			Running: cs.AgentRunning,
 			Total:   tot,
 			Roles:   append([]string(nil), cs.AgentRoles...),
+			Items:   append([]hud.AgentItem(nil), cs.AgentItems...),
 		}
 	}
 
@@ -328,6 +367,7 @@ func (cs *CursorState) applyToState(state *hud.CanonicalState, transcriptPath st
 		state.Tasks = &hud.TaskCounts{
 			Done:  cs.TodosDone,
 			Total: cs.TodosTotal,
+			Items: append([]hud.TaskItem(nil), cs.TodoItems...),
 		}
 	}
 
@@ -431,22 +471,48 @@ func extractField(input json.RawMessage, keys ...string) string {
 	return ""
 }
 
-func extractTodoCounts(input json.RawMessage) (done, total int) {
+func extractTodoDetails(input json.RawMessage) (done, total int, items []hud.TaskItem) {
 	var body struct {
 		Todos []struct {
-			Status string `json:"status"`
+			Content string `json:"content"`
+			Title   string `json:"title"`
+			Text    string `json:"text"`
+			Status  string `json:"status"`
 		} `json:"todos"`
 	}
 	if err := json.Unmarshal(input, &body); err != nil {
-		return 0, 0
+		return 0, 0, nil
 	}
 	total = len(body.Todos)
+	capLen := total
+	if capLen > maxInspectDetail {
+		capLen = maxInspectDetail
+	}
+	if capLen > 0 {
+		items = make([]hud.TaskItem, 0, capLen)
+	}
 	for _, td := range body.Todos {
-		if strings.EqualFold(td.Status, "completed") || strings.EqualFold(td.Status, "done") {
+		isDone := strings.EqualFold(td.Status, "completed") || strings.EqualFold(td.Status, "done")
+		if isDone {
 			done++
 		}
+		if len(items) < maxInspectDetail {
+			txt := strings.TrimSpace(td.Content)
+			if txt == "" {
+				txt = strings.TrimSpace(td.Title)
+			}
+			if txt == "" {
+				txt = strings.TrimSpace(td.Text)
+			}
+			if txt != "" {
+				items = append(items, hud.TaskItem{
+					Text: txt,
+					Done: isDone,
+				})
+			}
+		}
 	}
-	return done, total
+	return done, total, items
 }
 
 func appendUniqueLimited(list []string, val string, max int) []string {

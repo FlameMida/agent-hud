@@ -66,6 +66,7 @@ func (s *JSONSettingsStore) inspectPi() (port.HostWireStatus, error) {
 	st := port.HostWireStatus{
 		Host:         "pi",
 		SettingsPath: sp,
+		Detected:     s.detectHost(sp, hostBinaries("pi")...),
 	}
 	recorded := s.readPiWireRecord()
 	if recorded != "" {

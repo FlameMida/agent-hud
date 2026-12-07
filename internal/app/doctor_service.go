@@ -89,6 +89,7 @@ func (s *DoctorService) Diagnose(ctx context.Context, hostFilter string, cwd str
 			}
 			report.Hosts = append(report.Hosts, port.HostCheck{
 				Host:          st.Host,
+				Detected:      st.Detected,
 				Wired:         st.Wired,
 				SettingsPath:  st.SettingsPath,
 				Command:       st.Command,
@@ -125,6 +126,7 @@ func (s *DoctorService) Diagnose(ctx context.Context, hostFilter string, cwd str
 				RawStdin:      smokePayloadForHost(h),
 				WidthOverride: 100,
 				CWD:           cwd,
+				SkipSnapshot:  true,
 			}
 			if h == "codex" {
 				req.Format = "uitree"

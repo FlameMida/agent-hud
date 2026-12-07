@@ -196,6 +196,10 @@ func (s *spyLedger) Flush(_ time.Time) error {
 	return nil
 }
 
+func (s *spyLedger) Summarize(_ time.Time) (float64, float64, int) {
+	return 0, 0, 0
+}
+
 func TestMCPSlowCollectorSubSecondDegradeMalformedMetaAndFlushOnEOF(t *testing.T) {
 	tmp := t.TempDir()
 	cfgStore := jsonc.NewStore(filepath.Join(tmp, "cfg"))

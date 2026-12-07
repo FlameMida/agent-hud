@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/maverick/agent-hud/internal/domain/config"
+	"github.com/maverick/agent-hud/internal/domain/hud"
 )
 
 // ErrForeignStatusLine indicates an existing third-party statusLine configuration
@@ -32,6 +33,7 @@ type RenderRequest struct {
 	ConfigPath    string
 	CWD           string
 	Format        string // "", "ansi", or "uitree" (empty auto-selects "uitree" for codex, "ansi" otherwise)
+	SkipSnapshot  bool   // When true (e.g. doctor smoke render), skips persisting SessionSnapshot
 }
 
 // RenderUseCase renders a normalized HUD statusline for a host.
@@ -41,15 +43,17 @@ type RenderUseCase interface {
 
 // PreviewRequest configures an offline HUD preview render.
 type PreviewRequest struct {
-	HostID    string
-	Width     int
-	Preset    string
-	Locale    string
-	HUDLocale string
-	Icons     string
-	Format    string // "", "ansi", or "uitree"
-	CWD       string
-	Env       map[string]string
+	HostID        string
+	Width         int
+	Preset        string
+	Locale        string
+	HUDLocale     string
+	Icons         string
+	Format        string // "", "ansi", or "uitree"
+	CWD           string
+	Env           map[string]string
+	DraftProfile  *config.Profile
+	StateOverride *hud.CanonicalState
 }
 
 // PreviewUseCase renders a sample HUD preview for visual inspection.
@@ -72,6 +76,7 @@ type ConfigUseCase interface {
 // HostCheck reports binding and health status for a single Agent CLI host.
 type HostCheck struct {
 	Host          string `json:"host"`
+	Detected      bool   `json:"detected"`
 	Wired         bool   `json:"wired"`
 	SettingsPath  string `json:"settingsPath,omitempty"`
 	Command       string `json:"command,omitempty"`
@@ -137,4 +142,49 @@ type WireUseCase interface {
 	Wire(ctx context.Context, host string, replace bool) (WireResult, error)
 	WireWithOptions(ctx context.Context, host string, opts WireOptions) (WireResult, error)
 	Unwire(ctx context.Context, host string) (UnwireResult, error)
+}
+
+// InspectRequest selects a target session snapshot for inspection.
+type InspectRequest struct {
+	HostID    string
+	SessionID string
+	CWD       string
+	Env       map[string]string
+}
+
+// SessionSummary summarizes one cached session snapshot for selection lists.
+type SessionSummary struct {
+	HostID         string `json:"hostId"`
+	SessionID      string `json:"sessionId"`
+	CWD            string `json:"cwd,omitempty"`
+	Model          string `json:"model,omitempty"`
+	CapturedAtUnix int64  `json:"capturedAtUnix"`
+	AgeSec         int64  `json:"ageSec"`
+}
+
+// CostLedgerSummary summarizes local cross-session daily and weekly spend.
+type CostLedgerSummary struct {
+	TodayUSD     float64 `json:"todayUsd"`
+	WeekUSD      float64 `json:"weekUsd"`
+	SessionCount int     `json:"sessionCount"`
+}
+
+// InspectReport is the complete unclipped detail view returned by InspectUseCase.
+type InspectReport struct {
+	FallbackEmpty  bool                  `json:"fallbackEmpty"`
+	CapturedAtUnix int64                 `json:"capturedAtUnix,omitempty"`
+	AgeSec         int64                 `json:"ageSec,omitempty"`
+	HostID         string                `json:"hostId,omitempty"`
+	SessionID      string                `json:"sessionId,omitempty"`
+	CWD            string                `json:"cwd,omitempty"`
+	State          hud.CanonicalState    `json:"state"`
+	Quotas         []ScopedQuotaSnapshot `json:"quotas,omitempty"`
+	Ledger         CostLedgerSummary     `json:"ledger"`
+	Sessions       []SessionSummary      `json:"sessions,omitempty"`
+}
+
+// InspectUseCase inspects full unclipped session details and recent cached sessions.
+type InspectUseCase interface {
+	Inspect(ctx context.Context, req InspectRequest) (InspectReport, error)
+	ListSessions(ctx context.Context) ([]SessionSummary, error)
 }

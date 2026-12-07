@@ -154,6 +154,7 @@ func (s *JSONSettingsStore) inspectCodex() (port.HostWireStatus, error) {
 	st := port.HostWireStatus{
 		Host:         "codex",
 		SettingsPath: sp,
+		Detected:     s.detectHost(sp, hostBinaries("codex")...),
 	}
 	if _, bErr := os.Stat(s.codexBackupPath()); bErr == nil {
 		st.BackupExists = true

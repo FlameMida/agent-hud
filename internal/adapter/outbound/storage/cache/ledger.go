@@ -139,6 +139,39 @@ func (l *CostLedger) Flush(now time.Time) error {
 	return err
 }
 
+// Summarize returns read-only daily and 7-day rolling spend totals plus distinct session count.
+func (l *CostLedger) Summarize(now time.Time) (todayUSD, weekUSD float64, sessionCount int) {
+	if l == nil || l.cacheDir == "" {
+		return 0, 0, 0
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	ledgerPath := filepath.Join(l.cacheDir, ledgerFileName)
+	data := l.loadUnlocked(ledgerPath)
+	nowUTC := now.UTC()
+	todayUSD, weekUSD = summarizeDays(data.Days, nowUTC)
+
+	todayKey := nowUTC.Format("2006-01-02")
+	weekCutoff := nowUTC.AddDate(0, 0, -6).Format("2006-01-02")
+	uniqueSessions := make(map[string]struct{})
+	for day, sessions := range data.Days {
+		if day < weekCutoff || day > todayKey {
+			continue
+		}
+		for sid := range sessions {
+			if sid == overflowSessionKey {
+				continue
+			}
+			uniqueSessions[sid] = struct{}{}
+		}
+	}
+	return todayUSD, weekUSD, len(uniqueSessions)
+}
+
 func (l *CostLedger) persistUnlocked(ledgerPath string, now time.Time, lockWait time.Duration, protectDay, protectKey string) (float64, float64, error) {
 	unlock, err := paths.AcquireFileLock(ledgerPath+".lock", ledgerLockStaleAge, lockWait)
 	if err != nil {

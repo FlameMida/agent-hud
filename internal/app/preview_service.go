@@ -74,11 +74,17 @@ func (s *PreviewService) Preview(_ context.Context, req port.PreviewRequest) ([]
 		width = 120
 	}
 
-	// Start from user's effective config.jsonc when available.
-	prof, _ := config.PresetProfile("full")
-	if s.cfgStore != nil {
-		if loaded, _, err := s.cfgStore.LoadEffective(req.CWD, ""); err == nil {
-			prof = loaded
+	// Start from DraftProfile (zero disk I/O) or user's effective config.jsonc when available.
+	var prof config.Profile
+	if req.DraftProfile != nil {
+		base, _ := config.PresetProfile("full")
+		prof = applyDraftProfile(base, *req.DraftProfile)
+	} else {
+		prof, _ = config.PresetProfile("full")
+		if s.cfgStore != nil {
+			if loaded, _, err := s.cfgStore.LoadEffective(req.CWD, ""); err == nil {
+				prof = loaded
+			}
 		}
 	}
 
@@ -118,9 +124,64 @@ func (s *PreviewService) Preview(_ context.Context, req port.PreviewRequest) ([]
 		}
 	}
 
-	state := sampleState(hostID, width)
+	var state hud.CanonicalState
+	if req.StateOverride != nil {
+		state = *req.StateOverride
+		if state.HostID == "" {
+			state.HostID = hostID
+		}
+		if state.WidthBudget <= 0 {
+			state.WidthBudget = width
+		}
+	} else {
+		state = sampleState(hostID, width)
+	}
+	if len(effProf.CustomSegments) > 0 {
+		if state.Custom == nil {
+			state.Custom = make(map[string]string, len(effProf.CustomSegments))
+		}
+		for k, spec := range effProf.CustomSegments {
+			if strings.TrimSpace(state.Custom[k]) == "" {
+				if strings.TrimSpace(spec.Label) != "" {
+					state.Custom[k] = "ok"
+				} else {
+					state.Custom[k] = k
+				}
+			}
+		}
+	}
 	ir := s.builder.Build(state, effProf, width)
 	return targetEmitter.Emit(ir, effProf.EffectiveTheme(), width)
+}
+
+func applyDraftProfile(base, draft config.Profile) config.Profile {
+	merged, _ := config.MergeWorkspaceOverlay(base, draft, false)
+	if len(draft.CustomSegments) > 0 {
+		merged.CustomSegments = make(map[string]config.CustomSegmentSpec, len(draft.CustomSegments))
+		for k, v := range draft.CustomSegments {
+			merged.CustomSegments[k] = v
+		}
+	}
+	if len(draft.HostOverrides) > 0 {
+		for h, ov := range draft.HostOverrides {
+			if ov != nil && len(ov.CustomSegments) > 0 {
+				if merged.HostOverrides == nil {
+					merged.HostOverrides = make(map[string]*config.Profile)
+				}
+				if merged.HostOverrides[h] == nil {
+					cp := config.CloneProfile(*ov)
+					merged.HostOverrides[h] = &cp
+				} else {
+					cs := make(map[string]config.CustomSegmentSpec, len(ov.CustomSegments))
+					for k, v := range ov.CustomSegments {
+						cs[k] = v
+					}
+					merged.HostOverrides[h].CustomSegments = cs
+				}
+			}
+		}
+	}
+	return merged
 }
 
 func sampleState(hostID string, width int) hud.CanonicalState {
@@ -198,24 +259,52 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 			HasSession: true,
 			TodayUSD:   3.20,
 			HasToday:   true,
+			WeekUSD:    14.80,
+			HasWeek:    true,
 		},
 		DurationSec: 840, // 14m
 		Tools: []hud.ToolChip{
 			{Name: "Bash", Target: "go test ./...", Running: true, DurationMs: 1200},
-			{Name: "Read", Running: false, Count: 4},
+			{Name: "Read", Target: "builder.go", Running: false, Count: 4},
 		},
 		Agents: &hud.AgentCounts{
 			Running: 2,
 			Total:   3,
 			Roles:   []string{"researcher", "reviewer"},
+			Items: []hud.AgentItem{
+				{Role: "researcher", Running: true},
+				{Role: "reviewer", Running: true},
+				{Role: "planner", Running: false},
+			},
 		},
 		Tasks: &hud.TaskCounts{
 			Done:  3,
 			Total: 5,
+			Items: []hud.TaskItem{
+				{Text: "Design hexagonal ports", Done: true},
+				{Text: "Implement JSONC patcher", Done: true},
+				{Text: "Verify 5-language catalog", Done: true},
+				{Text: "Build Config Studio TUI", Done: false},
+				{Text: "Wire CLI entrypoints", Done: false},
+			},
+		},
+		MCP: &hud.MCPInfo{
+			ServerCount: 3,
+			ErrorCount:  0,
 		},
 		Env: &hud.EnvInfo{
 			SandboxKnown: true,
 			SandboxOn:    true,
+			RuleFiles:    2,
+			HookCount:    1,
+		},
+		Memory: &hud.MetricRatio{
+			Used:     10_000,
+			Limit:    16_000,
+			HasLimit: true,
+			UsedPct:  62.5,
+			HasPct:   true,
+			Unit:     "MB",
 		},
 		Session: &hud.SessionMeta{
 			Title:       "六边形分层设计",

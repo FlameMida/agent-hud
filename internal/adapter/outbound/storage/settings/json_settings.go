@@ -104,6 +104,7 @@ func (s *JSONSettingsStore) Inspect(host string) (port.HostWireStatus, error) {
 	st := port.HostWireStatus{
 		Host:         h,
 		SettingsPath: sp,
+		Detected:     s.detectHost(sp, hostBinaries(h)...),
 	}
 	if _, bErr := os.Stat(s.backupPath(h)); bErr == nil {
 		st.BackupExists = true
@@ -326,6 +327,64 @@ func (s *JSONSettingsStore) Unwire(host string) (port.UnwireResult, error) {
 		Host:         h,
 		SettingsPath: sp,
 	}, nil
+}
+
+func hostBinaries(host string) []string {
+	switch host {
+	case "claude":
+		return []string{"claude"}
+	case "agy":
+		return []string{"agy", "antigravity"}
+	case "pi":
+		return []string{"pi"}
+	case "codex":
+		return []string{"codex"}
+	default:
+		return nil
+	}
+}
+
+func (s *JSONSettingsStore) detectHost(settingsPath string, binaries ...string) bool {
+	if settingsPath != "" {
+		if _, err := os.Stat(settingsPath); err == nil {
+			return true
+		}
+		if dir := filepath.Dir(settingsPath); dir != "" && dir != "." {
+			if info, err := os.Stat(dir); err == nil && info.IsDir() {
+				return true
+			}
+		}
+	}
+	return s.hasBinaryInPath(binaries...)
+}
+
+func (s *JSONSettingsStore) hasBinaryInPath(names ...string) bool {
+	pathEnv := s.envVal("PATH")
+	if strings.TrimSpace(pathEnv) == "" || len(names) == 0 {
+		return false
+	}
+	exts := []string{""}
+	if runtime.GOOS == "windows" {
+		exts = []string{"", ".exe", ".cmd", ".bat"}
+	}
+	for _, dir := range filepath.SplitList(pathEnv) {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		for _, name := range names {
+			for _, ext := range exts {
+				cand := filepath.Join(dir, name+ext)
+				info, err := os.Stat(cand)
+				if err != nil || info.IsDir() {
+					continue
+				}
+				if runtime.GOOS == "windows" || info.Mode().Perm()&0o111 != 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func formatRenderCommand(binaryPath, host string) string {

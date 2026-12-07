@@ -4,10 +4,13 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/paths"
 	"github.com/maverick/agent-hud/internal/domain/hud"
+	"github.com/maverick/agent-hud/internal/port"
 )
 
 type hostQuotaSnapshot struct {
@@ -70,4 +73,77 @@ func (s *QuotaSnapshotStore) LoadFresh(hostID string, now time.Time) ([]hud.Quot
 		return nil, false
 	}
 	return append([]hud.QuotaBucket(nil), snap.Quotas...), true
+}
+
+// ListAll returns all locally cached quota snapshots (deduped across claude/provider-anthropic) with Stale metadata.
+func (s *QuotaSnapshotStore) ListAll(now time.Time) []port.ScopedQuotaSnapshot {
+	if s == nil || s.cacheDir == "" {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	entries, err := os.ReadDir(s.cacheDir)
+	if err != nil {
+		return nil
+	}
+
+	const prefix = "quota-snapshot-"
+	const suffix = ".json"
+	byScope := make(map[string]port.ScopedQuotaSnapshot)
+
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, suffix) {
+			continue
+		}
+		scopeKey := strings.TrimSuffix(strings.TrimPrefix(name, prefix), suffix)
+		if scopeKey == "" {
+			continue
+		}
+		raw, rErr := os.ReadFile(filepath.Join(s.cacheDir, name))
+		if rErr != nil {
+			continue
+		}
+		var snap hostQuotaSnapshot
+		if json.Unmarshal(raw, &snap) != nil || len(snap.Quotas) == 0 {
+			continue
+		}
+		age := now.UTC().Sub(time.Unix(snap.SavedAtUnix, 0).UTC())
+		stale := age < 0 || age > s.ttl
+		byScope[scopeKey] = port.ScopedQuotaSnapshot{
+			ScopeKey:    scopeKey,
+			SavedAtUnix: snap.SavedAtUnix,
+			Stale:       stale,
+			Quotas:      append([]hud.QuotaBucket(nil), snap.Quotas...),
+		}
+	}
+
+	// Deduplicate dual-written "claude" and "provider-anthropic" snapshots.
+	if provSnap, hasProv := byScope["provider-anthropic"]; hasProv {
+		if claudeSnap, hasClaude := byScope["claude"]; hasClaude {
+			if claudeSnap.SavedAtUnix > provSnap.SavedAtUnix {
+				provSnap.SavedAtUnix = claudeSnap.SavedAtUnix
+				provSnap.Stale = claudeSnap.Stale
+				provSnap.Quotas = claudeSnap.Quotas
+				byScope["provider-anthropic"] = provSnap
+			}
+			delete(byScope, "claude")
+		}
+	}
+
+	out := make([]port.ScopedQuotaSnapshot, 0, len(byScope))
+	for _, snap := range byScope {
+		out = append(out, snap)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].SavedAtUnix != out[j].SavedAtUnix {
+			return out[i].SavedAtUnix > out[j].SavedAtUnix
+		}
+		return out[i].ScopeKey < out[j].ScopeKey
+	})
+	return out
 }

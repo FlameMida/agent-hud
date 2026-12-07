@@ -117,7 +117,7 @@
   - `port.QuotaSnapshotStore`: 新增 `ListAll(now time.Time) []ScopedQuotaSnapshot`
   - `port.InspectUseCase`: `Inspect(ctx context.Context, req InspectRequest) (InspectReport, error)`、`ListSessions(ctx context.Context) ([]SessionSummary, error)`
 
-- [ ] **步骤 1：写失败测试**（测试名对齐 Scenario）
+- [x] **步骤 1：写失败测试**（测试名对齐 Scenario）
 
   - 在 `internal/app/preview_draft_and_inspect_test.go` 编写：
     - `TestPreviewDraftZeroDiskWriteCoversAll18ModulesAndCustom`：传入启用 `memory`/`mcp`/`custom:k8s`/`cost.showWeekly=true` 的 `DraftProfile`，分别在 `width=120`、`width=80`、`host="codex", format="uitree"` 调用 `PreviewService.Preview`，断言全部内容渲染且磁盘 `config.jsonc` 逐字节未改。
@@ -125,27 +125,29 @@
   - 在 `internal/adapter/outbound/storage/cache/session_snapshot_test.go` 编写 `TestSessionSnapshotDedupeCap20AndPrune24h`：验证 5s 内同内容哈希跳过写盘、超过 20 条保留最新 20 条、超 24h 自动清理且不触碰 `buckets/`/`daily-cost.json`。
   - 在 `internal/adapter/outbound/storage/settings/detected_test.go` 编写 `TestHostSettingsInspectDetectedFlag`：隔离 `HOME`/`CODEX_HOME`/`PATH` 下，仅存在 `~/.claude/settings.json` 时验证 `claude` `Detected=true` 而 `agy`/`pi`/`codex` `Detected=false`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`CGO_ENABLED=0 go test -race -v ./internal/app ./internal/adapter/outbound/storage/cache ./internal/adapter/outbound/storage/settings -run 'TestPreviewDraftZeroDiskWriteCoversAll18ModulesAndCustom|TestSessionSnapshotDedupeDoctorNoPollutionSupplementAndEmptyFallback|TestSessionSnapshotDedupeCap20AndPrune24h|TestHostSettingsInspectDetectedFlag'`
   预期：目标断言失败（缺内存草稿渲染、无快照持久化、`Detected` 为假或误报）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   - 扩展 `domain/hud/state.go` 与 `transcript/cursor.go`；实现 `cache.SessionSnapshotStore`、`CostLedger.Summarize`、`QuotaSnapshotStore.ListAll`（对 `claude`/`provider-anthropic` 去重并附 `Stale`）；在 3 个 settings 存储中实现 `Detected` 只读检测（配置目录/文件存在或二进制在 `PATH`）。
   - 扩展 `PreviewService.Preview`（支持 `DraftProfile`、`StateOverride`、补齐样例 `Cost.HasWeek`/`MCP`/`Memory`/`Custom`）；在 `RenderService` 注入可选 `SetSessionSnapshotStore` 并在 `!req.SkipSnapshot && !ctxCanceled` 时静默原子持久化快照；在 `DoctorService` 对所有冒烟请求置 `SkipSnapshot: true` 并透传 `HostCheck.Detected`。
   - 实现 `app.InspectService`（加载快照 + 并发补采 `git`/`workspace`/`sysmem`/`transcript` + 聚合费用/配额 + 空快照降级）。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`CGO_ENABLED=0 go test -race -v ./internal/app ./internal/adapter/outbound/storage/cache ./internal/adapter/outbound/storage/settings -run 'TestPreviewDraftZeroDiskWriteCoversAll18ModulesAndCustom|TestSessionSnapshotDedupeDoctorNoPollutionSupplementAndEmptyFallback|TestSessionSnapshotDedupeCap20AndPrune24h|TestHostSettingsInspectDetectedFlag' && go vet ./...`
   预期：全部通过，`go vet ./...` 零报错。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T02): add draft preview, deduped session snapshots, host detection, and inspect service"`
 
 红转绿记录：
+- 红：4 个目标测试均失败（`Detected=false`、`LoadLatest` 返回空、草稿预览缺 `mem`/`mcp`/`k8s`/`Week`、`Inspect` 未返回真实会话）。
+- 绿：完成 `hud` 扩展、`transcript/cursor.go` 逐项提取、`SessionSnapshotStore`、`Ledger.Summarize`、`QuotaSnapshotStore.ListAll` 去重、`Detected` 检测、`PreviewService` 草稿/覆写、`RenderService` 非冒烟落盘、`DoctorService.SkipSnapshot=true` 及 `InspectService`，全部 4 个测试与 `go vet ./...` 通过。
 
 ---
 

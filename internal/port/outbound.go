@@ -60,17 +60,45 @@ type CustomSegmentRunner interface {
 type LedgerStore interface {
 	RecordAndSummarize(sessionID string, sessionUSD float64, now time.Time) (todayUSD, weekUSD float64, err error)
 	Flush(now time.Time) error
+	Summarize(now time.Time) (todayUSD, weekUSD float64, sessionCount int)
+}
+
+// ScopedQuotaSnapshot represents a cached local quota snapshot for a host or provider scope.
+type ScopedQuotaSnapshot struct {
+	ScopeKey    string            `json:"scopeKey"`
+	SavedAtUnix int64             `json:"savedAtUnix"`
+	Stale       bool              `json:"stale"`
+	Quotas      []hud.QuotaBucket `json:"quotas"`
 }
 
 // QuotaSnapshotStore persists and retrieves recent local quota snapshots by scope key (provider or host).
 type QuotaSnapshotStore interface {
 	Save(scopeKey string, quotas []hud.QuotaBucket, now time.Time) error
 	LoadFresh(scopeKey string, now time.Time) ([]hud.QuotaBucket, bool)
+	ListAll(now time.Time) []ScopedQuotaSnapshot
+}
+
+// SessionSnapshot stores a persisted render snapshot for agent-hud inspect.
+type SessionSnapshot struct {
+	SchemaVersion  int                `json:"schemaVersion"`
+	CapturedAtUnix int64              `json:"capturedAtUnix"`
+	HostID         string             `json:"hostId"`
+	SessionID      string             `json:"sessionId"`
+	CWD            string             `json:"cwd,omitempty"`
+	State          hud.CanonicalState `json:"state"`
+}
+
+// SessionSnapshotStore persists and retrieves recent render snapshots.
+type SessionSnapshotStore interface {
+	SaveIfChanged(snap SessionSnapshot, now time.Time) error
+	LoadLatest(hostFilter, sessionID string) (SessionSnapshot, bool)
+	List(now time.Time) []SessionSnapshot
 }
 
 // HostWireStatus summarizes the current statusLine wiring state of a host settings file.
 type HostWireStatus struct {
 	Host          string `json:"host"`
+	Detected      bool   `json:"detected"`
 	SettingsPath  string `json:"settingsPath"`
 	Wired         bool   `json:"wired"`
 	ForeignOwner  bool   `json:"foreignOwner"`

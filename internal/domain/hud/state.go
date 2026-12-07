@@ -2,162 +2,176 @@ package hud
 
 // AgentStatus represents normalized agent execution status.
 type AgentStatus struct {
-	State          string // "ready", "working", "confirm", ""
-	PendingCount   int
-	CycleMode      string
-	VimMode        string
-	OutputStyle    string
-	ActiveThinking bool
+	State          string `json:"state,omitempty"` // "ready", "working", "confirm", ""
+	PendingCount   int    `json:"pendingCount,omitempty"`
+	CycleMode      string `json:"cycleMode,omitempty"`
+	VimMode        string `json:"vimMode,omitempty"`
+	OutputStyle    string `json:"outputStyle,omitempty"`
+	ActiveThinking bool   `json:"activeThinking,omitempty"`
 }
 
 // ModelInfo holds normalized model metadata.
 type ModelInfo struct {
-	ID          string
-	DisplayName string
-	Provider    string
-	Effort      string
-	Thinking    string
-	FastMode    bool
-	RouteTag    string
+	ID          string `json:"id,omitempty"`
+	DisplayName string `json:"displayName,omitempty"`
+	Provider    string `json:"provider,omitempty"`
+	Effort      string `json:"effort,omitempty"`
+	Thinking    string `json:"thinking,omitempty"`
+	FastMode    bool   `json:"fastMode,omitempty"`
+	RouteTag    string `json:"routeTag,omitempty"`
 }
 
 // MetricRatio represents a ratio or capacity metric (context, quota, cache, memory).
 type MetricRatio struct {
-	Used     int64
-	Limit    int64
-	HasLimit bool
-	UsedPct  float64 // 0..100
-	HasPct   bool
-	LeftText string
-	Unit     string
+	Used     int64   `json:"used,omitempty"`
+	Limit    int64   `json:"limit,omitempty"`
+	HasLimit bool    `json:"hasLimit,omitempty"`
+	UsedPct  float64 `json:"usedPct,omitempty"` // 0..100
+	HasPct   bool    `json:"hasPct,omitempty"`
+	LeftText string  `json:"leftText,omitempty"`
+	Unit     string  `json:"unit,omitempty"`
 }
 
 // WorkspaceInfo holds normalized workspace/session file paths.
 type WorkspaceInfo struct {
-	CWD            string
-	ProjectName    string
-	ProjectDir     string
-	ExtraDirCount  int
-	TranscriptPath string
-	SessionID      string
+	CWD            string `json:"cwd,omitempty"`
+	ProjectName    string `json:"projectName,omitempty"`
+	ProjectDir     string `json:"projectDir,omitempty"`
+	ExtraDirCount  int    `json:"extraDirCount,omitempty"`
+	TranscriptPath string `json:"transcriptPath,omitempty"`
+	SessionID      string `json:"sessionId,omitempty"`
 }
 
 // QuotaBucket represents a single rate-limit or quota window.
 type QuotaBucket struct {
-	ID         string
-	Label      string
-	Ratio      MetricRatio
-	ResetInSec int64
-	ResetText  string
+	ID         string      `json:"id,omitempty"`
+	Label      string      `json:"label,omitempty"`
+	Ratio      MetricRatio `json:"ratio"`
+	ResetInSec int64       `json:"resetInSec,omitempty"`
+	ResetText  string      `json:"resetText,omitempty"`
 }
 
 // GitInfo holds read-only repository status and diff stats.
 type GitInfo struct {
-	Branch     string
-	Tag        string
-	Staged     int
-	Modified   int
-	Deleted    int
-	Untracked  int
-	Ahead      int
-	Behind     int
-	Stashed    int
-	AddedLines int
-	DelLines   int
-	IsWorktree bool
-	PRNumber   int
-	Dirty      bool
+	Branch     string `json:"branch,omitempty"`
+	Tag        string `json:"tag,omitempty"`
+	Staged     int    `json:"staged,omitempty"`
+	Modified   int    `json:"modified,omitempty"`
+	Deleted    int    `json:"deleted,omitempty"`
+	Untracked  int    `json:"untracked,omitempty"`
+	Ahead      int    `json:"ahead,omitempty"`
+	Behind     int    `json:"behind,omitempty"`
+	Stashed    int    `json:"stashed,omitempty"`
+	AddedLines int    `json:"addedLines,omitempty"`
+	DelLines   int    `json:"delLines,omitempty"`
+	IsWorktree bool   `json:"isWorktree,omitempty"`
+	PRNumber   int    `json:"prNumber,omitempty"`
+	Dirty      bool   `json:"dirty,omitempty"`
 }
 
 // TokenStats holds cumulative and turn token metrics.
 type TokenStats struct {
-	Total       int64
-	Input       int64
-	Output      int64
-	CacheRead   int64
-	CacheWrite  int64
-	TurnDelta   int64
-	SpeedTokSec float64
-	CacheHot    bool
-	CacheRatio  *MetricRatio
+	Total       int64        `json:"total,omitempty"`
+	Input       int64        `json:"input,omitempty"`
+	Output      int64        `json:"output,omitempty"`
+	CacheRead   int64        `json:"cacheRead,omitempty"`
+	CacheWrite  int64        `json:"cacheWrite,omitempty"`
+	TurnDelta   int64        `json:"turnDelta,omitempty"`
+	SpeedTokSec float64      `json:"speedTokSec,omitempty"`
+	CacheHot    bool         `json:"cacheHot,omitempty"`
+	CacheRatio  *MetricRatio `json:"cacheRatio,omitempty"`
 }
 
 // CostInfo holds session and aggregated ledger spend.
 type CostInfo struct {
-	SessionUSD float64
-	HasSession bool
-	TodayUSD   float64
-	HasToday   bool
-	WeekUSD    float64
-	HasWeek    bool
+	SessionUSD float64 `json:"sessionUsd,omitempty"`
+	HasSession bool    `json:"hasSession,omitempty"`
+	TodayUSD   float64 `json:"todayUsd,omitempty"`
+	HasToday   bool    `json:"hasToday,omitempty"`
+	WeekUSD    float64 `json:"weekUsd,omitempty"`
+	HasWeek    bool    `json:"hasWeek,omitempty"`
 }
 
 // ToolChip represents an active or recently completed tool call.
 type ToolChip struct {
-	Name       string
-	Target     string
-	Running    bool
-	DurationMs int64
-	Count      int
-	HasError   bool
+	Name       string `json:"name"`
+	Target     string `json:"target,omitempty"`
+	Running    bool   `json:"running,omitempty"`
+	DurationMs int64  `json:"durationMs,omitempty"`
+	Count      int    `json:"count,omitempty"`
+	HasError   bool   `json:"hasError,omitempty"`
+}
+
+// AgentItem represents a single subagent execution entry for unclipped inspect details.
+type AgentItem struct {
+	Role    string `json:"role"`
+	Running bool   `json:"running"`
 }
 
 // AgentCounts summarizes subagent activity.
 type AgentCounts struct {
-	Running int
-	Total   int
-	Roles   []string
+	Running int         `json:"running,omitempty"`
+	Total   int         `json:"total,omitempty"`
+	Roles   []string    `json:"roles,omitempty"`
+	Items   []AgentItem `json:"items,omitempty"`
+}
+
+// TaskItem represents a single task/todo item for unclipped inspect details.
+type TaskItem struct {
+	Text string `json:"text"`
+	Done bool   `json:"done"`
 }
 
 // TaskCounts summarizes task/todo/artifact progress.
 type TaskCounts struct {
-	Done          int
-	Total         int
-	Background    int
-	ArtifactCount int
+	Done          int        `json:"done,omitempty"`
+	Total         int        `json:"total,omitempty"`
+	Background    int        `json:"background,omitempty"`
+	ArtifactCount int        `json:"artifactCount,omitempty"`
+	Items         []TaskItem `json:"items,omitempty"`
 }
 
 // MCPInfo summarizes MCP servers and errors.
 type MCPInfo struct {
-	ServerCount int
-	ErrorCount  int
+	ServerCount int `json:"serverCount,omitempty"`
+	ErrorCount  int `json:"errorCount,omitempty"`
 }
 
 // EnvInfo summarizes workspace sandbox, rules, and hooks.
 type EnvInfo struct {
-	SandboxKnown bool
-	SandboxOn    bool
-	RuleFiles    int
-	HookCount    int
+	SandboxKnown bool `json:"sandboxKnown,omitempty"`
+	SandboxOn    bool `json:"sandboxOn,omitempty"`
+	RuleFiles    int  `json:"ruleFiles,omitempty"`
+	HookCount    int  `json:"hookCount,omitempty"`
 }
 
 // SessionMeta summarizes session title, version, plan, and compactions.
 type SessionMeta struct {
-	Title       string
-	HostVersion string
-	PlanTier    string
-	Compactions int
+	Title       string `json:"title,omitempty"`
+	HostVersion string `json:"hostVersion,omitempty"`
+	PlanTier    string `json:"planTier,omitempty"`
+	Compactions int    `json:"compactions,omitempty"`
 }
 
 // CanonicalState is the host-agnostic session snapshot aggregate.
 type CanonicalState struct {
-	HostID      string
-	WidthBudget int
-	Status      AgentStatus
-	Model       ModelInfo
-	Context     MetricRatio
-	Workspace   WorkspaceInfo
-	Quotas      []QuotaBucket
-	Git         *GitInfo
-	Tokens      *TokenStats
-	Cost        *CostInfo
-	DurationSec int64
-	Tools       []ToolChip
-	Agents      *AgentCounts
-	Tasks       *TaskCounts
-	MCP         *MCPInfo
-	Env         *EnvInfo
-	Memory      *MetricRatio
-	Session     *SessionMeta
-	Custom      map[string]string
+	HostID      string            `json:"hostId,omitempty"`
+	WidthBudget int               `json:"widthBudget,omitempty"`
+	Status      AgentStatus       `json:"status"`
+	Model       ModelInfo         `json:"model"`
+	Context     MetricRatio       `json:"context"`
+	Workspace   WorkspaceInfo     `json:"workspace"`
+	Quotas      []QuotaBucket     `json:"quotas,omitempty"`
+	Git         *GitInfo          `json:"git,omitempty"`
+	Tokens      *TokenStats       `json:"tokens,omitempty"`
+	Cost        *CostInfo         `json:"cost,omitempty"`
+	DurationSec int64             `json:"durationSec,omitempty"`
+	Tools       []ToolChip        `json:"tools,omitempty"`
+	Agents      *AgentCounts      `json:"agents,omitempty"`
+	Tasks       *TaskCounts       `json:"tasks,omitempty"`
+	MCP         *MCPInfo          `json:"mcp,omitempty"`
+	Env         *EnvInfo          `json:"env,omitempty"`
+	Memory      *MetricRatio      `json:"memory,omitempty"`
+	Session     *SessionMeta      `json:"session,omitempty"`
+	Custom      map[string]string `json:"custom,omitempty"`
 }

@@ -22,6 +22,7 @@ type RenderService struct {
 	customRunner  port.CustomSegmentRunner
 	ledger        port.LedgerStore
 	quotaSnap     port.QuotaSnapshotStore
+	sessionSnap   port.SessionSnapshotStore
 	builder       *layout.Builder
 	emitter       port.TargetEmitter
 	namedEmitters map[string]port.TargetEmitter
@@ -59,6 +60,11 @@ func NewRenderService(
 // SetCustomSegmentRunner configures a dynamic global custom segment runner.
 func (s *RenderService) SetCustomSegmentRunner(r port.CustomSegmentRunner) {
 	s.customRunner = r
+}
+
+// SetSessionSnapshotStore configures optional lightweight render snapshot persistence.
+func (s *RenderService) SetSessionSnapshotStore(store port.SessionSnapshotStore) {
+	s.sessionSnap = store
 }
 
 // SetNamedEmitter registers an additional named TargetEmitter (e.g., "uitree", "ansi").
@@ -329,6 +335,19 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 		}
 	}
 
+	// Persist lightweight session snapshot for `agent-hud inspect` on non-smoke renders.
+	// Any persistence error is silently ignored so render never fails or blocks.
+	if s.sessionSnap != nil && !req.SkipSnapshot && !ctxCanceled {
+		_ = s.sessionSnap.SaveIfChanged(port.SessionSnapshot{
+			SchemaVersion:  1,
+			CapturedAtUnix: now.UTC().Unix(),
+			HostID:         hostID,
+			SessionID:      state.Workspace.SessionID,
+			CWD:            state.Workspace.CWD,
+			State:          state,
+		}, now)
+	}
+
 	// 7. Build LayoutIR and attach config recovery notice if global/workspace JSONC was corrupted.
 	ir := s.builder.Build(state, effProfile, widthBudget)
 	if configCorrupted {
@@ -434,13 +453,20 @@ func mergeCollectorResult(dst, src *hud.CanonicalState) {
 	if len(src.Tools) > 0 {
 		dst.Tools = append([]hud.ToolChip(nil), src.Tools...)
 	}
-	if dst.Agents == nil && src.Agents != nil {
-		a := *src.Agents
-		dst.Agents = &a
+	if src.Agents != nil {
+		if dst.Agents == nil || (len(dst.Agents.Items) == 0 && len(src.Agents.Items) > 0) {
+			a := *src.Agents
+			a.Roles = append([]string(nil), src.Agents.Roles...)
+			a.Items = append([]hud.AgentItem(nil), src.Agents.Items...)
+			dst.Agents = &a
+		}
 	}
-	if dst.Tasks == nil && src.Tasks != nil {
-		t := *src.Tasks
-		dst.Tasks = &t
+	if src.Tasks != nil {
+		if dst.Tasks == nil || (len(dst.Tasks.Items) == 0 && len(src.Tasks.Items) > 0) {
+			t := *src.Tasks
+			t.Items = append([]hud.TaskItem(nil), src.Tasks.Items...)
+			dst.Tasks = &t
+		}
 	}
 	if src.MCP != nil {
 		if dst.MCP == nil {
