@@ -6,11 +6,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"path/filepath"
 	"time"
 
 	"github.com/maverick/agent-hud/internal/adapter/outbound/emitter/ansi"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/host/agy"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/host/claude"
+	"github.com/maverick/agent-hud/internal/adapter/outbound/i18n"
 	"github.com/maverick/agent-hud/internal/app"
 	"github.com/maverick/agent-hud/internal/domain/layout"
 	"github.com/maverick/agent-hud/internal/port"
@@ -47,12 +49,25 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		"agy":    agy.NewNormalizer(),
 	}
 	emitter := ansi.NewEmitter()
-	builder := layout.NewBuilder(nil)
+	tr, _ := i18n.NewEmbedTranslator(resolveCustomLocalesDir(env))
+	builder := layout.NewBuilder(tr)
 	r := NewRunner(Deps{
 		Render:  app.NewRenderService(hosts, emitter),
-		Preview: app.NewPreviewService(builder, emitter, nil),
+		Preview: app.NewPreviewService(builder, emitter, tr),
 	})
 	return r.Run(ctx, args, stdin, stdout, stderr, env)
+}
+
+func resolveCustomLocalesDir(env map[string]string) string {
+	if env != nil {
+		if xdg := env["XDG_CONFIG_HOME"]; xdg != "" {
+			return filepath.Join(xdg, "agent-hud", "locales")
+		}
+		if home := env["HOME"]; home != "" {
+			return filepath.Join(home, ".config", "agent-hud", "locales")
+		}
+	}
+	return ""
 }
 
 // Run executes the parsed command against the configured use cases.

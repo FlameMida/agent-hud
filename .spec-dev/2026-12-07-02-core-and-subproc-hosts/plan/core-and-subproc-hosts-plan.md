@@ -209,34 +209,35 @@
   - `port.Translator`：`Text(locale, key string, data map[string]any) string`; `HUD(locale, hudLocale, key string, data map[string]any) string`; `ResolveLocale(configured string, env map[string]string) string`
   - `i18n.NewEmbedTranslator(customLocalesDir string) (*i18n.EmbedTranslator, error)`
 
-- [ ] **步骤 1：写失败测试**（测试名 = Scenario 名）
+- [x] **步骤 1：写失败测试**（测试名 = Scenario 名）
 
   在 `internal/adapter/outbound/i18n/translator_test.go` 编写 `TestDecoupledHudLocaleWithCJKWidthAndExternalPackFallback`：在临时目录写入仅含 `hud.ctx = "contexto"` 的 `pt-BR.json`，固定 `locale = "zh-CN"`，分别以 `hudLocale = "en"`、`"ja"`、`"ko"`、`"pt-BR"` 调用 `Builder.Build(..., widthBudget=80)` + `AnsiEmitter.Emit`，断言：① `Translator.Text("zh-CN", ...)` 始终输出简体中文；② HUD 状态栏分别出现英文 `ctx`、日语 `文脈`、韩语 `컨텍스트` 及葡语 `contexto`（未翻译的键回退英文 `tok`）；③ 所有输出行剥离 ANSI 后经 `uniseg` 测得的终端列宽均 `<= 80`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`go test -v ./internal/adapter/outbound/i18n -run '^TestDecoupledHudLocaleWithCJKWidthAndExternalPackFallback$'`
   预期：断言失败（词条尚未接入或外部语言包未实现键级回退）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. 引入 `github.com/nicksnyder/go-i18n/v2/i18n` 与 `golang.org/x/text/language`（或轻量嵌入式 JSON bundle + 语言标签规范化映射 `zh_CN.UTF-8 -> zh-CN`、`ja_JP -> ja`、`ko_KR -> ko`），用 `//go:embed locales/*.json` 内嵌五语完整词条表。
   2. 实现 `customLocalesDir/*.json` 按需叠加读取及 `targetLocale -> baseLang -> en` 三级回退链，实现 `hudLocale == "inherit" || hudLocale == ""` 时自动跟随 `locale`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`go test -v ./internal/adapter/outbound/i18n -run '^TestDecoupledHudLocaleWithCJKWidthAndExternalPackFallback$' && go vet ./...`
   预期：全部通过。
 
-- [ ] **步骤 5：还原自查**
+- [x] **步骤 5：还原自查**
 
   依次运行 `go run ./cmd/agent-hud preview --width 80 --locale zh-CN`、`--locale zh-TW`、`--locale ja`、`--locale ko`，与定稿 `final-hud-v1/index.html` 切换对应语言及 80 列窄屏的状态 1~3 并排核对标签文案与右对齐边界无折行错位。
 
-- [ ] **步骤 6：提交**
+- [x] **步骤 6：提交**
 
   `git commit -m "feat(T03): add 5-language embedded i18n, custom pack fallback, and CJK alignment"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：
+- `TestDecoupledHudLocaleWithCJKWidthAndExternalPackFallback` | 红：`EmbedTranslator` 桩直接返回键名且 `ResolveLocale` 恒返回 `en` | `feat(T03): add 5-language embedded i18n, custom pack fallback, and CJK alignment`
 
 ---
 
@@ -527,4 +528,5 @@
 - **任务外发现**：无
 - **界面还原自查**：
   - T02：终端运行 `preview --preset full --width 120/80`、`compact/minimal/zen --width 120` 及 `--icons ascii`，对照定稿 `final-hud-v1/index.html` 状态 1/4；发现 `compact` 第 2 行在 120 列下 `tasks` 被截断，已补充宽屏纯左行 `compact` 降噪回退，修正后全部 4 档预设行序、10/5 格进度条、分隔符与右对齐均与定稿一致，无残留差异。
+  - T03：终端运行 `preview --width 80 --locale en|zh-CN|zh-TW|ja|ko`，核对五语短标签与定稿 `final-hud-v1/index.html` 一致（`运行中`/`執行中`/`実行中`/`실행중`、`上下文`/`文脈`/`컨텍스트` 等），80 列窄屏下 CJK 双宽行自动拆行且零溢出，无差异。
 - **交付方式**：待收尾询问门确认
