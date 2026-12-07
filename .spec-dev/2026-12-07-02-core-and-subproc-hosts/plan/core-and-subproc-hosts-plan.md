@@ -268,31 +268,33 @@
   - `port.ConfigStore`：`LoadEffective(cwd string, overridePath string) (config.Profile, []config.SecurityWarning, error)`; `Set(targetProject bool, cwd string, kvs map[string]string) error`; `Unset(targetProject bool, cwd string, keys []string) error`; `Undo(targetProject bool, cwd string) error`; `Reset(targetProject bool, cwd string) error`; `SchemaJSON() []byte`
   - `port.ConfigUseCase`：`Get(cwd, dotPath string) (string, error)`; `Set(cwd string, project bool, assignments []string) error`; `Unset(cwd string, project bool, keys []string) error`; `Undo(cwd string, project bool) error`; `Reset(cwd string, project bool) error`; `Schema() []byte`
 
-- [ ] **步骤 1：写失败测试**（测试名 = Scenario 名）
+- [x] **步骤 1：写失败测试**（测试名 = Scenario 名）
 
   1. 在 `internal/adapter/outbound/storage/jsonc/store_test.go` 编写 `TestConfigSetPreservesCommentsAndSupportsUndo`：准备含头部/行内/尾部三处 `// 中文注释` 及自定义空行的 `config.jsonc`，通过 `cli.Run` 执行 `config set theme.colors.model=#7aa2f7 metrics.default.valueFormat=fraction`，断言更新后的文件仍逐字包含全部三处 `// 中文注释` 且新键值生效；再执行 `config set unknown.key=1` 断言返回退出码 `2` 且原文件字节未变；最后执行 `config undo` 断言文件字节与初始内容 100% 一致。
   2. 在 `internal/domain/config/merge_test.go` 编写 `TestRejectWorkspaceCustomSegmentCommands`：准备含 `preset: "compact"` 与 `customSegments.pwn.command = "touch /tmp/pwned"` 的工作区 `.agent-hud.jsonc`，调用 `LoadEffective` 断言 `Profile.Preset == "compact"`、`Profile.CustomSegments` 中不含 `pwn` 且返回一条 `SecurityWarning`；同时调用 `cli.Run` 执行 `config set --project customSegments.pwn.command=id` 断言拒绝写入并返回退出码 `2`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`go test -v ./internal/domain/config ./internal/adapter/outbound/storage/jsonc -run '^(TestConfigSetPreservesCommentsAndSupportsUndo|TestRejectWorkspaceCustomSegmentCommands)$'`
   预期：断言失败（`ConfigStore` 与 `MergeWorkspaceOverlay` 尚未实现注释保留 AST 编辑与项目级 `customSegments` 拦截）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. 引入 `github.com/tailscale/hujson`，实现基于 `hujson.Parse` AST 节点定位与原地替换（保留 `BeforeExtra` / `AfterExtra` 中的全部注释与空行），写前将旧文件原子拷贝为 `config.undo.jsonc`（权限 `0600`），通过临时文件 `rename` 原子落盘。
   2. 实现强类型点路径校验器 `validate.go`（校验预设枚举、颜色格式 `#RRGGBB` / `0-255` / 16 色名、指标枚举、阈值范围）、`MergeWorkspaceOverlay` 安全剥离规则及 `schemas/config.schema.json`（用 `//go:embed` 提供给 `config schema`）。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`go test -v ./internal/domain/config ./internal/adapter/outbound/storage/jsonc -run '^(TestConfigSetPreservesCommentsAndSupportsUndo|TestRejectWorkspaceCustomSegmentCommands)$' && go vet ./...`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T04): implement comment-preserving JSONC config store, undo, and workspace command guard"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：
+- `TestConfigSetPreservesCommentsAndSupportsUndo` | 红：`cli.Run` 返回 `unknown command: config` | `feat(T04): implement comment-preserving JSONC config store, undo, and workspace command guard`
+- `TestRejectWorkspaceCustomSegmentCommands` | 红：领域层 `MergeWorkspaceOverlay` 未合并 `compact` 且未返回告警，存储层 `LoadEffective` 返回 `not implemented` | `feat(T04): implement comment-preserving JSONC config store, undo, and workspace command guard`
 
 ---
 

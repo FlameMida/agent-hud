@@ -1,0 +1,155 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/maverick/agent-hud/schemas/config.schema.json",
+  "title": "agent-hud Configuration",
+  "description": "Configuration schema for agent-hud global config.jsonc and workspace .agent-hud.jsonc",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "preset": {
+      "type": "string",
+      "enum": ["full", "compact", "minimal", "zen"],
+      "default": "full"
+    },
+    "locale": { "type": "string", "default": "en" },
+    "hudLocale": { "type": "string", "default": "inherit" },
+    "layout": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rows": { "$ref": "#/$defs/rows" },
+        "horizontalPadding": { "type": "integer", "minimum": 0, "maximum": 20 },
+        "narrow": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "breakpoint": { "type": "integer", "minimum": 40, "maximum": 300, "default": 100 },
+            "rows": { "$ref": "#/$defs/rows" },
+            "hideSegments": {
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "default": { "$ref": "#/$defs/metricDisplaySpec" },
+        "modules": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/metricDisplaySpec" }
+        }
+      }
+    },
+    "theme": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "icons": { "type": "string", "enum": ["nerd", "unicode", "ascii"], "default": "unicode" },
+        "separator": { "type": "string" },
+        "colors": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ok": { "$ref": "#/$defs/color" },
+            "warn": { "$ref": "#/$defs/color" },
+            "critical": { "$ref": "#/$defs/color" },
+            "model": { "$ref": "#/$defs/color" },
+            "project": { "$ref": "#/$defs/color" },
+            "git": { "$ref": "#/$defs/color" },
+            "muted": { "$ref": "#/$defs/color" },
+            "accent": { "$ref": "#/$defs/color" },
+            "separator": { "$ref": "#/$defs/color" },
+            "number": { "$ref": "#/$defs/color" }
+          }
+        }
+      }
+    },
+    "thresholds": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "context": { "$ref": "#/$defs/thresholdPair" },
+        "quota": { "$ref": "#/$defs/thresholdPair" },
+        "memory": { "$ref": "#/$defs/thresholdPair" }
+      }
+    },
+    "cost": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "currency": { "type": "string", "enum": ["$", "¥", "both"], "default": "$" },
+        "fxRateCNY": { "type": "number", "exclusiveMinimum": 0, "default": 7.2 },
+        "showDaily": { "type": "boolean", "default": true },
+        "showWeekly": { "type": "boolean", "default": false }
+      }
+    },
+    "customSegments": {
+      "type": "object",
+      "description": "User-global custom command segments. Ignored and blocked in workspace .agent-hud.jsonc.",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "command": { "type": "string" },
+          "timeoutMs": { "type": "integer", "minimum": 50, "maximum": 5000 },
+          "cacheTTLMs": { "type": "integer", "minimum": 0, "maximum": 300000 },
+          "label": { "type": "string" }
+        }
+      }
+    },
+    "hostOverrides": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#" }
+    }
+  },
+  "$defs": {
+    "rows": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "left": { "type": "array", "items": { "type": "string" } },
+              "right": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        ]
+      }
+    },
+    "metricDisplaySpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "valueFormat": { "type": "string", "enum": ["percent", "fraction", "both", "none"] },
+        "barStyle": { "type": "string", "enum": ["none", "bar", "blocks"] },
+        "barWidth": { "type": "integer", "minimum": 1, "maximum": 40 },
+        "narrowBarWidth": { "type": "integer", "minimum": 1, "maximum": 20 },
+        "barFilled": { "type": "string" },
+        "barEmpty": { "type": "string" }
+      }
+    },
+    "thresholdPair": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "warn": { "type": "number", "minimum": 0, "maximum": 100 },
+        "critical": { "type": "number", "minimum": 0, "maximum": 100 }
+      }
+    },
+    "color": {
+      "type": "string",
+      "description": "ANSI 16 color name, 256-color index (0-255), or #RRGGBB hex code"
+    }
+  }
+}

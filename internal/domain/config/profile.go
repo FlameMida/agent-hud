@@ -1,6 +1,9 @@
 package config
 
-import "strings"
+import (
+	"encoding/json"
+	"strings"
+)
 
 // ColorPalette defines semantic color tokens supporting ANSI 16 names, 256 indices, or #RRGGBB.
 type ColorPalette struct {
@@ -40,9 +43,27 @@ type MetricsConfig struct {
 }
 
 // RowSpec defines a 2D row with left-aligned and right-aligned segment IDs.
+// UnmarshalJSON also supports string-array shorthand ["status", "model"] equivalent to {left: [...]}.
 type RowSpec struct {
 	Left  []string `json:"left,omitempty"`
 	Right []string `json:"right,omitempty"`
+}
+
+// UnmarshalJSON supports both object form {"left":[...],"right":[...]} and shorthand array ["a","b"].
+func (r *RowSpec) UnmarshalJSON(data []byte) error {
+	var arr []string
+	if err := json.Unmarshal(data, &arr); err == nil {
+		r.Left = arr
+		r.Right = nil
+		return nil
+	}
+	type alias RowSpec
+	var obj alias
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return err
+	}
+	*r = RowSpec(obj)
+	return nil
 }
 
 // NarrowSpec configures narrow viewport overrides below Breakpoint columns.

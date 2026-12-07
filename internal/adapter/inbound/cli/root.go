@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/maverick/agent-hud/internal/adapter/outbound/emitter/ansi"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/host/agy"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/host/claude"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/i18n"
+	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/jsonc"
 	"github.com/maverick/agent-hud/internal/app"
 	"github.com/maverick/agent-hud/internal/domain/layout"
 	"github.com/maverick/agent-hud/internal/port"
@@ -30,6 +32,7 @@ var Version = "0.1.0-dev"
 type Deps struct {
 	Render  port.RenderUseCase
 	Preview port.PreviewUseCase
+	Config  port.ConfigUseCase
 }
 
 // Runner dispatches agent-hud CLI subcommands.
@@ -49,22 +52,25 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		"agy":    agy.NewNormalizer(),
 	}
 	emitter := ansi.NewEmitter()
-	tr, _ := i18n.NewEmbedTranslator(resolveCustomLocalesDir(env))
+	cfgDir := resolveConfigDir(env)
+	tr, _ := i18n.NewEmbedTranslator(filepath.Join(cfgDir, "locales"))
+	cfgStore := jsonc.NewStore(cfgDir)
 	builder := layout.NewBuilder(tr)
 	r := NewRunner(Deps{
 		Render:  app.NewRenderService(hosts, emitter),
 		Preview: app.NewPreviewService(builder, emitter, tr),
+		Config:  app.NewConfigService(cfgStore),
 	})
 	return r.Run(ctx, args, stdin, stdout, stderr, env)
 }
 
-func resolveCustomLocalesDir(env map[string]string) string {
+func resolveConfigDir(env map[string]string) string {
 	if env != nil {
 		if xdg := env["XDG_CONFIG_HOME"]; xdg != "" {
-			return filepath.Join(xdg, "agent-hud", "locales")
+			return filepath.Join(xdg, "agent-hud")
 		}
 		if home := env["HOME"]; home != "" {
-			return filepath.Join(home, ".config", "agent-hud", "locales")
+			return filepath.Join(home, ".config", "agent-hud")
 		}
 	}
 	return ""
@@ -85,6 +91,8 @@ func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		return r.runRender(ctx, args[1:], stdin, stdout, env)
 	case "preview":
 		return r.runPreview(ctx, args[1:], stdout, stderr, env)
+	case "config":
+		return r.runConfig(args[1:], stdout, stderr, env)
 	default:
 		_, _ = fmt.Fprintf(stderr, "unknown command: %s\n", args[0])
 		return 2
@@ -166,6 +174,103 @@ func (r *Runner) runPreview(ctx context.Context, args []string, stdout, stderr i
 		_, _ = stdout.Write(out)
 	}
 	return 0
+}
+
+func (r *Runner) runConfig(args []string, stdout, stderr io.Writer, env map[string]string) int {
+	if r.deps.Config == nil {
+		_, _ = fmt.Fprintln(stderr, "config service unavailable")
+		return 1
+	}
+	if len(args) == 0 {
+		_, _ = fmt.Fprintln(stderr, "usage: agent-hud config <get|set|unset|undo|reset|schema> [--project] [args...]")
+		return 2
+	}
+
+	sub := args[0]
+	var rest []string
+	project := false
+	for _, arg := range args[1:] {
+		if arg == "--project" || arg == "-project" {
+			project = true
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
+			_, _ = fmt.Fprintf(stderr, "unknown flag %q\n", arg)
+			return 2
+		}
+		rest = append(rest, arg)
+	}
+
+	cwd := ""
+	if env != nil {
+		cwd = env["PWD"]
+	}
+
+	switch sub {
+	case "get":
+		dotPath := ""
+		if len(rest) > 1 {
+			_, _ = fmt.Fprintln(stderr, "usage: agent-hud config get [path]")
+			return 2
+		}
+		if len(rest) == 1 {
+			dotPath = rest[0]
+		}
+		val, err := r.deps.Config.Get(cwd, dotPath)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 2
+		}
+		_, _ = fmt.Fprintln(stdout, val)
+		return 0
+
+	case "set":
+		if err := r.deps.Config.Set(cwd, project, rest); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 2
+		}
+		return 0
+
+	case "unset":
+		if err := r.deps.Config.Unset(cwd, project, rest); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 2
+		}
+		return 0
+
+	case "undo":
+		if len(rest) > 0 {
+			_, _ = fmt.Fprintln(stderr, "usage: agent-hud config undo [--project]")
+			return 2
+		}
+		if err := r.deps.Config.Undo(cwd, project); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 2
+		}
+		return 0
+
+	case "reset":
+		if len(rest) > 0 {
+			_, _ = fmt.Fprintln(stderr, "usage: agent-hud config reset [--project]")
+			return 2
+		}
+		if err := r.deps.Config.Reset(cwd, project); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 2
+		}
+		return 0
+
+	case "schema":
+		data := r.deps.Config.Schema()
+		if len(data) > 0 && stdout != nil {
+			_, _ = stdout.Write(data)
+		}
+		return 0
+
+	default:
+		_, _ = fmt.Fprintf(stderr, "unknown config subcommand: %s\n", sub)
+		return 2
+	}
 }
 
 func readStdinBounded(ctx context.Context, stdin io.Reader, firstByteTimeout time.Duration, maxBytes int64) []byte {

@@ -1,6 +1,10 @@
 package port
 
-import "context"
+import (
+	"context"
+
+	"github.com/maverick/agent-hud/internal/domain/config"
+)
 
 // RenderRequest carries host-provided input for a single HUD render pass.
 type RenderRequest struct {
@@ -32,3 +36,16 @@ type PreviewRequest struct {
 type PreviewUseCase interface {
 	Preview(ctx context.Context, req PreviewRequest) ([]byte, error)
 }
+
+// ConfigUseCase manages comment-preserving JSONC configuration operations.
+type ConfigUseCase interface {
+	Get(cwd, dotPath string) (string, error)
+	Set(cwd string, project bool, assignments []string) error
+	Unset(cwd string, project bool, keys []string) error
+	Undo(cwd string, project bool) error
+	Reset(cwd string, project bool) error
+	Schema() []byte
+}
+
+// Ensure config import stays referenced for future inbound DTOs if needed.
+var _ = config.SecurityWarning{}

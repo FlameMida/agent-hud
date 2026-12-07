@@ -20,3 +20,13 @@ type HostNormalizer interface {
 type TargetEmitter interface {
 	Emit(ir layout.LayoutIR, theme config.ThemeSpec, widthBudget int) ([]byte, error)
 }
+
+// ConfigStore reads and losslessly edits JSONC configuration files.
+type ConfigStore interface {
+	LoadEffective(cwd string, overridePath string) (config.Profile, []config.SecurityWarning, error)
+	Set(targetProject bool, cwd string, kvs map[string]string) error
+	Unset(targetProject bool, cwd string, keys []string) error
+	Undo(targetProject bool, cwd string) error
+	Reset(targetProject bool, cwd string) error
+	SchemaJSON() []byte
+}
