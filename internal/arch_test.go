@@ -54,11 +54,12 @@ func TestASTArchitectureBoundaries(t *testing.T) {
 			imports = append(imports, unquoted)
 		}
 
-		// Rule 2: internal/domain/... must have zero IO/OS/exec/net and never depend on app or adapter.
+		// Rule 2: internal/domain/... must have zero IO/OS/exec/net and never depend on app, adapter, or charm.land.
 		if strings.HasPrefix(slashPath, "domain/") {
 			forbidden := []string{
 				modulePrefix + "internal/adapter",
 				modulePrefix + "internal/app",
+				"charm.land",
 				"os/exec",
 				"net",
 				"net/http",
@@ -75,20 +76,22 @@ func TestASTArchitectureBoundaries(t *testing.T) {
 			}
 		}
 
-		// Rule 3: internal/port/... must never depend on app or adapter.
+		// Rule 3: internal/port/... must never depend on app, adapter, or charm.land.
 		if strings.HasPrefix(slashPath, "port/") && !isTest {
 			for _, imp := range imports {
 				if strings.HasPrefix(imp, modulePrefix+"internal/adapter") ||
-					strings.HasPrefix(imp, modulePrefix+"internal/app") {
+					strings.HasPrefix(imp, modulePrefix+"internal/app") ||
+					imp == "charm.land" || strings.HasPrefix(imp, "charm.land/") {
 					violations = append(violations, slashPath+": port layer forbids import "+imp)
 				}
 			}
 		}
 
-		// Rule 4: internal/app/... must never depend on internal/adapter/...
+		// Rule 4: internal/app/... must never depend on internal/adapter/... or charm.land.
 		if strings.HasPrefix(slashPath, "app/") && !isTest {
 			for _, imp := range imports {
-				if strings.HasPrefix(imp, modulePrefix+"internal/adapter") {
+				if strings.HasPrefix(imp, modulePrefix+"internal/adapter") ||
+					imp == "charm.land" || strings.HasPrefix(imp, "charm.land/") {
 					violations = append(violations, slashPath+": app layer forbids import "+imp)
 				}
 			}

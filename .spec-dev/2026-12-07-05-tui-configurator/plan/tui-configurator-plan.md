@@ -165,32 +165,34 @@
 - 消费：既有 `i18n.NewEmbedTranslator`、`internal/arch_test.go`
 - 产出：5 份内嵌 JSON 词典中完整一致的 `tui.*`、`wizard.*`、`inspect.*`、`module.*`、`color.*` 键集合、`arch_test.go` 对 `charm.land/` 渗透拦截规则
 
-- [ ] **步骤 1：写失败测试**（测试名对齐 Scenario）
+- [x] **步骤 1：写失败测试**（测试名对齐 Scenario）
 
   - 在 `internal/adapter/outbound/i18n/translator_test.go` 编写 `TestFiveLanguageTUICatalogKeyParityAndNonEmpty`：解析 5 份嵌入语言 JSON，断言所有必需的 `tui.*`/`wizard.*`/`inspect.*`/`module.*`（18 项）/`color.*`（10 项）键均存在、5 份文件键集合完全一致且无空值。
   - 在 `internal/arch_test.go` 补充 `TestASTArchitectureBoundaries` 规则：检查 `domain/`、`port/`、`app/` 禁止导入 `charm.land` 前缀包。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`CGO_ENABLED=0 go test -race -v ./internal/adapter/outbound/i18n -run 'TestFiveLanguageTUICatalogKeyParityAndNonEmpty'`
   预期：目标断言失败，报告缺少 `tui.*`/`wizard.*`/`inspect.*`/`module.*`/`color.*` 词条。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   - 执行 `go get charm.land/bubbletea/v2@v2.2.0 charm.land/lipgloss/v2@v2.1.1 charm.land/bubbles/v2@v2.2.2 charm.land/huh/v2@v2.0.3`（验证纯 Go `CGO_ENABLED=0`）。
   - 完整补齐 `en.json`、`zh-CN.json`、`zh-TW.json`、`ja.json`、`ko.json` 五份词典的全部 TUI / 向导 / 弹窗 / 18 模块名 / 10 色槽名键与地道译文。
   - 更新 `internal/arch_test.go` 增加 `charm.land` 静态禁令。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`CGO_ENABLED=0 go test -race -v ./internal ./internal/adapter/outbound/i18n -run 'TestFiveLanguageTUICatalogKeyParityAndNonEmpty|TestASTArchitectureBoundaries' && go vet ./...`
   预期：全部通过，`go vet ./...` 零报错。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T03): add Charm v2 deps, complete 5-language TUI catalogs, and tighten AST arch guard"`
 
 红转绿记录：
+- 红：`TestFiveLanguageTUICatalogKeyParityAndNonEmpty` 报告 5 份语言词典缺失全部 `tui.*`/`wizard.*`/`inspect.*`/`module.*`/`color.*` 键。
+- 绿：`go get` 引入 Charm v2 四件套（`bubbletea/v2 v2.2.0`、`lipgloss/v2 v2.1.1`、`bubbles/v2 v2.2.2`、`huh/v2 v2.0.3`）、补齐 5 语全量词典并升级 `arch_test.go` 拦截 `charm.land/`，目标测试与 `go vet ./...` 全绿。
 
 ---
 

@@ -1,9 +1,11 @@
 package i18n_test
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 
@@ -123,5 +125,101 @@ func TestDecoupledHudLocaleWithCJKWidthAndExternalPackFallback(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestFiveLanguageTUICatalogKeyParityAndNonEmpty(t *testing.T) {
+	langs := []string{"en", "zh-CN", "zh-TW", "ja", "ko"}
+	requiredKeys := []string{
+		// Studio chrome & 7 sections
+		"tui.title", "tui.scope.global", "tui.scope.project", "tui.dirty", "tui.saved",
+		"tui.preview.title", "tui.preview.wide", "tui.preview.narrow", "tui.preview.uitree",
+		"tui.preview.host", "tui.preview.motion_on", "tui.preview.motion_off",
+		"tui.sec.1", "tui.sec.2", "tui.sec.3", "tui.sec.4", "tui.sec.5", "tui.sec.6", "tui.sec.7",
+		"tui.sec.1.desc", "tui.sec.2.desc", "tui.sec.3.desc", "tui.sec.4.desc", "tui.sec.5.desc", "tui.sec.6.desc", "tui.sec.7.desc",
+		// Layout composer & single-use palette
+		"tui.layout.action_bar", "tui.layout.palette_title", "tui.layout.palette_used",
+		"tui.layout.target_wide", "tui.layout.target_narrow", "tui.layout.row_label", "tui.layout.left", "tui.layout.right",
+		// Fields & modals & project lock
+		"tui.field.preset", "tui.field.locale", "tui.field.hud_locale",
+		"tui.field.rows_target", "tui.field.horizontal_padding", "tui.field.narrow_breakpoint", "tui.field.hide_segments",
+		"tui.field.metric_scope", "tui.field.value_format", "tui.field.bar_style", "tui.field.bar_width",
+		"tui.field.narrow_bar_width", "tui.field.bar_filled", "tui.field.bar_empty",
+		"tui.field.icons", "tui.field.separator", "tui.field.colors",
+		"tui.field.thresh_context", "tui.field.thresh_quota", "tui.field.thresh_memory",
+		"tui.field.currency", "tui.field.fx_rate", "tui.field.show_daily", "tui.field.show_weekly",
+		"tui.field.host_target", "tui.field.host_override_clear",
+		"tui.field.custom_segments",
+		"tui.project_lock.title", "tui.project_lock.body",
+		"tui.modal.conflict.title", "tui.modal.conflict.body", "tui.modal.conflict.reload", "tui.modal.conflict.force", "tui.modal.conflict.cancel",
+		"tui.modal.quit.title", "tui.modal.quit.body", "tui.modal.quit.save", "tui.modal.quit.discard", "tui.modal.quit.cancel",
+		"tui.modal.help.title", "tui.modal.help.body",
+		"tui.footer",
+		// All 18 built-in module names
+		"module.status", "module.model", "module.context", "module.project", "module.git",
+		"module.duration", "module.cost", "module.quota", "module.cache", "module.tokens",
+		"module.speed", "module.tools", "module.agents", "module.tasks", "module.mcp",
+		"module.environment", "module.session", "module.memory",
+		// All 10 semantic color slots
+		"color.ok", "color.warn", "color.critical", "color.model", "color.project",
+		"color.git", "color.muted", "color.accent", "color.separator", "color.number",
+		// Setup wizard
+		"wizard.title", "wizard.step.1", "wizard.step.2", "wizard.step.3", "wizard.step.4", "wizard.step.5",
+		"wizard.step.1.desc", "wizard.step.2.desc", "wizard.step.3.desc", "wizard.step.4.desc", "wizard.step.5.desc",
+		"wizard.skip_to_studio", "wizard.footer", "wizard.done",
+		"wizard.host.detected", "wizard.host.not_detected", "wizard.host.wired", "wizard.host.foreign",
+		"wizard.foreign_confirm.title", "wizard.foreign_confirm.body", "wizard.foreign_confirm.accept", "wizard.foreign_confirm.decline",
+		// Inspect popup
+		"inspect.title", "inspect.empty.title", "inspect.empty.desc",
+		"inspect.polling.on", "inspect.polling.off", "inspect.age",
+		"inspect.quota.note", "inspect.quota.stale",
+		"inspect.filter.0", "inspect.filter.1", "inspect.filter.2", "inspect.filter.3", "inspect.filter.4", "inspect.filter.5",
+		"inspect.sec.summary", "inspect.sec.tools", "inspect.sec.tasks", "inspect.sec.agents", "inspect.sec.quota", "inspect.sec.env",
+		"inspect.footer",
+	}
+
+	catalogs := make(map[string]map[string]string, len(langs))
+	for _, lang := range langs {
+		raw, err := os.ReadFile(filepath.Join("locales", lang+".json"))
+		if err != nil {
+			t.Fatalf("read locales/%s.json: %v", lang, err)
+		}
+		var m map[string]string
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("parse locales/%s.json: %v", lang, err)
+		}
+		catalogs[lang] = m
+		for _, reqKey := range requiredKeys {
+			val, ok := m[reqKey]
+			if !ok || strings.TrimSpace(val) == "" {
+				t.Errorf("locale %s missing or empty required key %q", lang, reqKey)
+			}
+		}
+		for k, v := range m {
+			if strings.TrimSpace(v) == "" {
+				t.Errorf("locale %s has empty value for key %q", lang, k)
+			}
+		}
+	}
+
+	// Verify exact key parity across all 5 language files.
+	enKeys := make([]string, 0, len(catalogs["en"]))
+	for k := range catalogs["en"] {
+		enKeys = append(enKeys, k)
+	}
+	sort.Strings(enKeys)
+
+	for _, lang := range langs[1:] {
+		m := catalogs[lang]
+		for _, k := range enKeys {
+			if _, ok := m[k]; !ok {
+				t.Errorf("locale %s missing key %q present in en.json", lang, k)
+			}
+		}
+		for k := range m {
+			if _, ok := catalogs["en"][k]; !ok {
+				t.Errorf("locale %s has extra key %q missing in en.json", lang, k)
+			}
+		}
 	}
 }
