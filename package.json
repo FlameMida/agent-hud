@@ -1,7 +1,7 @@
 {
   "name": "agent-hud",
   "version": "0.1.0",
-  "description": "Zero-dependency Go multi-host HUD statusline engine for Claude Code, Antigravity CLI, Pi, and future agent CLIs.",
+  "description": "Zero-dependency Go multi-host HUD statusline engine for Claude Code, Antigravity CLI, Pi, and Codex CLI.",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -15,6 +15,7 @@
     "claude-code",
     "antigravity",
     "pi",
+    "codex",
     "cli"
   ],
   "pi": {
@@ -28,6 +29,9 @@
   "files": [
     ".claude-plugin",
     ".antigravity-plugin",
+    ".codex-plugin",
+    ".mcp.codex.json",
+    ".agents",
     "adapters",
     "schemas",
     "scripts",

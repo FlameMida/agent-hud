@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "agent-hud": {
+      "command": "agent-hud",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}

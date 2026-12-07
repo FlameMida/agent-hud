@@ -285,7 +285,7 @@
 - 消费：`agent-hud mcp`、`skills/hud/SKILL.md`
 - 产出：`.codex-plugin/plugin.json`、`.mcp.codex.json`、`.agents/plugins/marketplace.json`
 
-- [ ] **步骤 1：写失败测试**（测试名对齐 Scenario）
+- [x] **步骤 1：写失败测试**（测试名对齐 Scenario）
 
   1. `internal/adapter/inbound/cli/codex_manifest_test.go`：
      - `TestCodexPluginManifestsAndMultiHostCoexistence`：读取仓库根 `.codex-plugin/plugin.json`、`.mcp.codex.json`、`.agents/plugins/marketplace.json` 与 `package.json`，断言：
@@ -295,26 +295,27 @@
        - 根 `package.json` `files` 含 `.codex-plugin`、`.mcp.codex.json`、`.agents` 且仍零 `dependencies`；
        - `skills/hud/SKILL.md` 包含 `--host codex` 与 `/statusline` 说明。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`CGO_ENABLED=0 go test -race -v ./internal/adapter/inbound/cli -run 'TestCodexPluginManifestsAndMultiHostCoexistence'`
   预期：因 `.codex-plugin/plugin.json` 等文件尚未创建而测试失败。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. 创建 `.codex-plugin/plugin.json`、`.mcp.codex.json`、`.agents/plugins/marketplace.json`。
   2. 更新 `package.json` `files` 与 `skills/hud/SKILL.md`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`CGO_ENABLED=0 go test -race -v ./internal/adapter/inbound/cli -run 'TestCodexPluginManifestsAndMultiHostCoexistence' && node --test adapters/pi/__tests__/state_and_manifest.test.ts && CGO_ENABLED=0 go test -race -v ./internal -run TestASTArchitectureBoundaries && go vet ./... && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/agent-hud`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T05): add codex plugin and marketplace manifests, coexistence tests, and skill docs"`
 
 红转绿记录：
+- `TestCodexPluginManifestsAndMultiHostCoexistence` | 红：缺少 `.codex-plugin/plugin.json` | 绿：`feat(T05)` 通过（含 Pi 清单校验、`arch_test`、`go vet` 与 Windows 交叉编译）
 
 ---
 
