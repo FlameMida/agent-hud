@@ -184,7 +184,7 @@
   - `daemon.Probe(ctx context.Context, socketPath string, timeout time.Duration) (daemon.ProbeResult, error)`
   - CLI `agent-hud daemon [--socket <path>] [--idle-timeout <dur>]`
 
-- [ ] **步骤 1：写失败测试**（测试名对齐 Scenario）
+- [x] **步骤 1：写失败测试**（测试名对齐 Scenario）
 
   1. `internal/adapter/outbound/storage/paths/socket_test.go`：`TestRuntimeSocketPathCrossPlatformAndLongFallback` 验证 `AGENT_HUD_SOCKET` 优先、POSIX `XDG_RUNTIME_DIR` -> `CacheDir` -> `>= 96` 字节回退 `/tmp/ahud-<uid>/d-<sha256[:8]>.sock`、Windows `\\.\pipe\agent-hud-<sha256[:12]>` 且尾随斜杠归一化后哈希一致。
   2. `internal/adapter/outbound/collector/git/singleflight_test.go`：`TestGitCollectorConcurrentSameRepoSingleflight` 并发 3 个 goroutine 对同一冷缓存 Git 仓库调用 `Collect`，用 `WithExecHook` 计数断言仅执行 1 次 `git status` 子进程且 3 个调用方均拿到有效 `GitInfo`。
@@ -194,12 +194,12 @@
      - `TestDaemonZeroConnIdleAndLastConnDisconnectFlush`：验证 0 连接启动满 `--idle-timeout 150ms` 自动退出清理 Socket；另启实例先后建连 2 条（连接 2 上报节流窗内新费用），断连接 1 保持存活、断连接 2 满空闲超时退出清理 Socket 且 `daily-cost.json` 已落盘。
      - `TestDaemonMultiSessionConcurrentRenderFaultIsolationAndHotConfig`：4 个并发连接渲染不同工作区/模型/宽度的 Pi 请求互不串态，同时第 5 连接发畸形 JSON 与 `>1 MiB` 超长行收到 `error`/断连而不影响前 4 连接；随后修改全局 `config.jsonc` 切 `minimal` 并增全局 `customSegments`（并在仓库写 `.agent-hud.jsonc` 含恶意 `customSegments`），不重启 Daemon 次轮渲染生效且项目命令未执行。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`CGO_ENABLED=0 go test -race -v ./internal/adapter/outbound/storage/paths ./internal/adapter/outbound/collector/git -run 'TestRuntimeSocketPathCrossPlatformAndLongFallback|TestGitCollectorConcurrentSameRepoSingleflight' && CGO_ENABLED=0 go test -race -v ./internal/adapter/inbound/daemon`
   预期：目标断言失败（先建最小骨架以使测试编译执行至断言失败）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. 引入 `github.com/Microsoft/go-winio@v0.6.4`（`go get` / `go mod tidy`）。
   2. 实现 `paths/socket.go` 确定性跨平台端点公式（UTF-8 小写十六进制 SHA-256，去除尾随分隔符）。
@@ -207,16 +207,19 @@
   4. 实现 `daemon/protocol.go`（`bufio.Reader` 严格 `1 MiB` 行限长防内存放大、`hello`/`render`/`ping`/`error`）、`transport_unix.go`（`0700` 目录 + UID 属主校验 + `0600` Socket + `staleSocket` 识别）、`transport_windows.go`（`winio.ListenPipe` + `GetCurrentProcessToken().GetTokenUser()` SDDL `D:P(A;;GA;;;<SID>)(A;;GA;;;SY)` + `winio.DialPipeContext`）与 `server.go`（启动锁、0 连接即启空闲定时器、退出前 `LedgerStore.Flush`、仅删除自身持有的 Socket、全局并发信号量与单连接写互斥）。
   5. 在 `cli/root.go` 注册 `daemon` 子命令并校验 `--idle-timeout > 0`（及 `AGENT_HUD_DAEMON_IDLE_TIMEOUT`）。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`CGO_ENABLED=0 go test -race -v ./internal/adapter/outbound/storage/paths ./internal/adapter/outbound/collector/git ./internal/adapter/inbound/daemon && go vet ./... && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/agent-hud`
   预期：`-race` 全绿，`go vet` 与 Windows `CGO_ENABLED=0` 交叉编译零错误。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T03): add cross-platform companion IPC daemon, socket paths, and git singleflight"`
 
-红转绿记录：[执行时填写]
+红转绿记录：
+- `TestRuntimeSocketPathCrossPlatformAndLongFallback` | 红：桩函数返回 `""` 断言失败 | 绿：`feat(T03)` 通过
+- `TestGitCollectorConcurrentSameRepoSingleflight` | 红：并发 3 协程触发 3 次 `git status`（期望 1 次） | 绿：`feat(T03)` 通过
+- `TestDaemon*` (4 用例) & `TestCLIDaemonRejectsNonPositiveIdleTimeout` | 红：桩函数返回 `not implemented` | 绿：`feat(T03)` `-race` 全绿 + `GOOS=windows` 交叉编译通过
 
 ---
 

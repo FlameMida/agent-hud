@@ -1,0 +1,449 @@
+package daemon_test
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/maverick/agent-hud/internal/adapter/inbound/daemon"
+	"github.com/maverick/agent-hud/internal/adapter/outbound/collector/custom"
+	"github.com/maverick/agent-hud/internal/adapter/outbound/emitter/ansi"
+	"github.com/maverick/agent-hud/internal/adapter/outbound/host/pi"
+	"github.com/maverick/agent-hud/internal/adapter/outbound/i18n"
+	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/cache"
+	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/jsonc"
+	"github.com/maverick/agent-hud/internal/app"
+	"github.com/maverick/agent-hud/internal/domain/layout"
+	"github.com/maverick/agent-hud/internal/port"
+)
+
+var daemonAnsiRe = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]|\x1b\]8;;[^\x07]*\x07`)
+
+func newTestDaemonEnv(t *testing.T) (sockPath, cacheDir, cfgDir string, renderSvc *app.RenderService, ledger *cache.CostLedger) {
+	t.Helper()
+	// Keep temp socket path short for macOS sun_path (<104B).
+	sockDir, err := os.MkdirTemp("/tmp", "ahd-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath = filepath.Join(sockDir, "d.sock")
+
+	tmp := t.TempDir()
+	cacheDir = filepath.Join(tmp, "cache")
+	cfgDir = filepath.Join(tmp, "cfg")
+	fileCache := cache.NewFileCache(cacheDir)
+	ledger = cache.NewCostLedger(cacheDir)
+	quotaSnap := cache.NewQuotaSnapshotStore(cacheDir, 5*time.Minute)
+	cfgStore := jsonc.NewStore(cfgDir)
+	tr, _ := i18n.NewEmbedTranslator("")
+
+	renderSvc = app.NewRenderService(
+		map[string]port.HostNormalizer{"pi": pi.NewNormalizer()},
+		cfgStore,
+		nil,
+		ledger,
+		quotaSnap,
+		layout.NewBuilder(tr),
+		ansi.NewEmitter(),
+		tr,
+	)
+	renderSvc.SetCustomSegmentRunner(custom.NewRunner(fileCache))
+	return sockPath, cacheDir, cfgDir, renderSvc, ledger
+}
+
+func dialAndRoundTrip(t *testing.T, sockPath string, req map[string]any) map[string]any {
+	t.Helper()
+	conn, err := net.DialTimeout("unix", sockPath, time.Second)
+	if err != nil {
+		t.Fatalf("dial %s: %v", sockPath, err)
+	}
+	defer func() { _ = conn.Close() }()
+	return connRoundTrip(t, conn, req)
+}
+
+func connRoundTrip(t *testing.T, conn net.Conn, req map[string]any) map[string]any {
+	t.Helper()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	b, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write(append(b, '\n')); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	r := bufio.NewReader(conn)
+	line, err := r.ReadBytes('\n')
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(line, &resp); err != nil {
+		t.Fatalf("unmarshal %q: %v", string(line), err)
+	}
+	return resp
+}
+
+func waitForDaemonReady(t *testing.T, sockPath string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		res, err := daemon.Probe(context.Background(), sockPath, 150*time.Millisecond)
+		if err == nil && res.Running {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("daemon did not become ready on %s", sockPath)
+}
+
+func TestDaemonConcurrentStartupConvergesToSingleInstance(t *testing.T) {
+	sockPath, cacheDir, _, renderSvc, ledger := newTestDaemonEnv(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	const n = 5
+	errCh := make(chan error, n)
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		go func() {
+			<-start
+			srv := daemon.NewServer(daemon.ServerConfig{
+				SocketPath:  sockPath,
+				CacheDir:    cacheDir,
+				IdleTimeout: 500 * time.Millisecond,
+				Version:     "0.2.0-test",
+				Render:      renderSvc,
+				Ledger:      ledger,
+			})
+			errCh <- srv.Run(ctx)
+		}()
+	}
+	close(start)
+
+	waitForDaemonReady(t, sockPath)
+
+	// 4 losers must exit quickly with nil error while 1 winner stays alive.
+	exitedEarly := 0
+	timeout := time.After(1500 * time.Millisecond)
+	for exitedEarly < n-1 {
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Fatalf("concurrent starter returned error: %v", err)
+			}
+			exitedEarly++
+		case <-timeout:
+			t.Fatalf("only %d/%d duplicate starters exited early", exitedEarly, n-1)
+		}
+	}
+
+	resp := dialAndRoundTrip(t, sockPath, map[string]any{"id": "p1", "type": "ping"})
+	if resp["type"] != "pong" || resp["version"] != "0.2.0-test" {
+		t.Fatalf("unexpected ping response: %+v", resp)
+	}
+
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("winner shutdown error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("winner daemon did not shut down on cancel")
+	}
+}
+
+func TestDaemonCleansStaleSocketAndServesHelloPing(t *testing.T) {
+	sockPath, cacheDir, _, renderSvc, ledger := newTestDaemonEnv(t)
+
+	// Create a real dead Unix socket file (listen then close listener without removing path).
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen dummy: %v", err)
+	}
+	if uln, ok := ln.(*net.UnixListener); ok {
+		uln.SetUnlinkOnClose(false)
+	}
+	_ = ln.Close()
+
+	// Probe before startup MUST recognize stale socket without deleting it.
+	preProbe, _ := daemon.Probe(context.Background(), sockPath, 150*time.Millisecond)
+	if preProbe.Running || !preProbe.StaleSocket {
+		t.Fatalf("preProbe = %+v, want Running=false StaleSocket=true", preProbe)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		srv := daemon.NewServer(daemon.ServerConfig{
+			SocketPath:  sockPath,
+			CacheDir:    cacheDir,
+			IdleTimeout: 500 * time.Millisecond,
+			Version:     "0.2.0-test",
+			Render:      renderSvc,
+			Ledger:      ledger,
+		})
+		done <- srv.Run(ctx)
+	}()
+
+	waitForDaemonReady(t, sockPath)
+
+	resp := dialAndRoundTrip(t, sockPath, map[string]any{
+		"id": "h1", "type": "hello", "protocol": 1, "host": "pi", "sessionId": "s1", "clientPid": os.Getpid(),
+	})
+	if resp["type"] != "hello_ok" || resp["version"] != "0.2.0-test" {
+		t.Fatalf("unexpected hello response: %+v", resp)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("daemon run returned error: %v", err)
+	}
+}
+
+func TestDaemonZeroConnIdleAndLastConnDisconnectFlush(t *testing.T) {
+	// Part A: 0-connection idle exit.
+	sockA, cacheA, _, renderA, ledgerA := newTestDaemonEnv(t)
+	doneA := make(chan error, 1)
+	go func() {
+		srv := daemon.NewServer(daemon.ServerConfig{
+			SocketPath:  sockA,
+			CacheDir:    cacheA,
+			IdleTimeout: 120 * time.Millisecond,
+			Version:     "0.2.0-test",
+			Render:      renderA,
+			Ledger:      ledgerA,
+		})
+		doneA <- srv.Run(context.Background())
+	}()
+
+	select {
+	case err := <-doneA:
+		if err != nil {
+			t.Fatalf("zero-conn daemon exited with error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("zero-conn daemon did not auto-exit after idle timeout")
+	}
+	if _, err := os.Stat(sockA); !os.IsNotExist(err) {
+		t.Fatalf("zero-conn daemon left socket file behind: %v", err)
+	}
+
+	// Part B: 2 connections -> disconnect 1 stays alive -> disconnect 2 exits & flushes throttled ledger cost.
+	sockB, cacheB, _, renderB, ledgerB := newTestDaemonEnv(t)
+	doneB := make(chan error, 1)
+	go func() {
+		srv := daemon.NewServer(daemon.ServerConfig{
+			SocketPath:  sockB,
+			CacheDir:    cacheB,
+			IdleTimeout: 150 * time.Millisecond,
+			Version:     "0.2.0-test",
+			Render:      renderB,
+			Ledger:      ledgerB,
+		})
+		doneB <- srv.Run(context.Background())
+	}()
+	waitForDaemonReady(t, sockB)
+
+	conn1, err := net.DialTimeout("unix", sockB, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn2, err := net.DialTimeout("unix", sockB, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Render twice on conn2 so second spend update (2.75) sits inside 30s throttle window!
+	_ = connRoundTrip(t, conn2, map[string]any{
+		"id": "r1", "type": "render", "host": "pi", "sessionId": "flush-sess", "width": 120,
+		"payload": map[string]any{
+			"session_id": "flush-sess",
+			"model":      map[string]any{"display_name": "Sonnet"},
+			"usage":      map[string]any{"total_cost_usd": 1.00},
+		},
+	})
+	_ = connRoundTrip(t, conn2, map[string]any{
+		"id": "r2", "type": "render", "host": "pi", "sessionId": "flush-sess", "width": 120,
+		"payload": map[string]any{
+			"session_id": "flush-sess",
+			"model":      map[string]any{"display_name": "Sonnet"},
+			"usage":      map[string]any{"total_cost_usd": 2.75},
+		},
+	})
+
+	// Close conn1, wait > idleTimeout: daemon MUST stay alive because conn2 is still open.
+	_ = conn1.Close()
+	time.Sleep(240 * time.Millisecond)
+	pong := connRoundTrip(t, conn2, map[string]any{"id": "p-alive", "type": "ping"})
+	if pong["type"] != "pong" {
+		t.Fatalf("daemon died while conn2 was open: %+v", pong)
+	}
+
+	// Close conn2: daemon MUST exit cleanly after idle timeout, remove socket, and flush 2.75 to daily-cost.json.
+	_ = conn2.Close()
+	select {
+	case err := <-doneB:
+		if err != nil {
+			t.Fatalf("daemon B exit error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("daemon B did not exit after last connection closed")
+	}
+	if _, err := os.Stat(sockB); !os.IsNotExist(err) {
+		t.Fatalf("daemon B left socket file behind: %v", err)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(cacheB, "daily-cost.json"))
+	if err != nil {
+		t.Fatalf("daily-cost.json missing after daemon exit: %v", err)
+	}
+	if !strings.Contains(string(raw), "2.75") {
+		t.Fatalf("daily-cost.json did not flush throttled 2.75 spend: %s", string(raw))
+	}
+}
+
+func TestDaemonMultiSessionConcurrentRenderFaultIsolationAndHotConfig(t *testing.T) {
+	sockPath, cacheDir, cfgDir, renderSvc, ledger := newTestDaemonEnv(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		srv := daemon.NewServer(daemon.ServerConfig{
+			SocketPath:  sockPath,
+			CacheDir:    cacheDir,
+			IdleTimeout: 1 * time.Second,
+			Version:     "0.2.0-test",
+			Render:      renderSvc,
+			Ledger:      ledger,
+		})
+		done <- srv.Run(ctx)
+	}()
+	waitForDaemonReady(t, sockPath)
+
+	// 4 concurrent valid sessions + 1 bad client sending malformed JSON and >1MiB line.
+	const goodClients = 4
+	var wg sync.WaitGroup
+	errs := make(chan error, goodClients+1)
+	for i := 0; i < goodClients; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			conn, err := net.DialTimeout("unix", sockPath, time.Second)
+			if err != nil {
+				errs <- err
+				return
+			}
+			defer func() { _ = conn.Close() }()
+
+			modelName := fmt.Sprintf("Model-%d", idx)
+			reqID := fmt.Sprintf("req-%d", idx)
+			resp := connRoundTrip(t, conn, map[string]any{
+				"id":        reqID,
+				"type":      "render",
+				"host":      "pi",
+				"sessionId": fmt.Sprintf("sess-%d", idx),
+				"width":     80 + idx*10,
+				"cwd":       t.TempDir(),
+				"payload": map[string]any{
+					"session_id": fmt.Sprintf("sess-%d", idx),
+					"model":      map[string]any{"display_name": modelName},
+				},
+			})
+			if resp["id"] != reqID || resp["type"] != "render_result" || resp["ok"] != true {
+				errs <- fmt.Errorf("client %d unexpected resp: %+v", idx, resp)
+				return
+			}
+			lines, _ := resp["lines"].([]any)
+			joined := ""
+			for _, l := range lines {
+				if s, ok := l.(string); ok {
+					joined += daemonAnsiRe.ReplaceAllString(s, "") + "\n"
+				}
+			}
+			if !strings.Contains(joined, modelName) {
+				errs <- fmt.Errorf("client %d missing own model %q in %q", idx, modelName, joined)
+			}
+		}(i)
+	}
+
+	// 5th bad client: sends malformed JSON then >1MiB oversized frame.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		conn, err := net.DialTimeout("unix", sockPath, time.Second)
+		if err != nil {
+			errs <- err
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = conn.Write([]byte("{not-json\n"))
+		r := bufio.NewReader(conn)
+		line, err := r.ReadBytes('\n')
+		if err != nil {
+			errs <- fmt.Errorf("bad client expected error frame, got err: %v", err)
+			return
+		}
+		if !strings.Contains(string(line), `"type":"error"`) {
+			errs <- fmt.Errorf("bad client expected type:error, got %q", string(line))
+			return
+		}
+		// Now send >1 MiB line to test line-size DoS guard.
+		oversized := strings.Repeat("a", (1<<20)+1024) + "\n"
+		_, _ = conn.Write([]byte(oversized))
+		_, _ = r.ReadBytes('\n')
+	}()
+
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Hot-reload global config.jsonc + block workspace .agent-hud.jsonc customSegments without restarting daemon.
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	repoDir := t.TempDir()
+	pwnFile := filepath.Join(repoDir, "pwned")
+	globalCfg := `{
+		"preset": "minimal",
+		"layout": {"rows": [{"left": ["model", "custom:hot", "custom:pwn"]}]},
+		"customSegments": {"hot": {"command": "echo HOT_DAEMON_OK"}}
+	}`
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.jsonc"), []byte(globalCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, ".agent-hud.jsonc"), []byte(`{"customSegments":{"pwn":{"command":"touch `+pwnFile+`"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	hotResp := dialAndRoundTrip(t, sockPath, map[string]any{
+		"id": "hot1", "type": "render", "host": "pi", "sessionId": "hot-sess", "width": 120, "cwd": repoDir,
+		"payload": map[string]any{"cwd": repoDir, "model": map[string]any{"display_name": "HotModel"}},
+	})
+	rawLines, _ := json.Marshal(hotResp["lines"])
+	if !strings.Contains(string(rawLines), "HOT_DAEMON_OK") {
+		t.Fatalf("daemon did not hot-reload global customSegment: %s", string(rawLines))
+	}
+	if _, err := os.Stat(pwnFile); err == nil {
+		t.Fatalf("workspace customSegment executed inside daemon!")
+	}
+
+	cancel()
+	<-done
+}

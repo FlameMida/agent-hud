@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/maverick/agent-hud/internal/domain/hud"
@@ -47,13 +48,21 @@ func WithExecHook(fn func(args []string)) Option {
 	return func(c *Collector) { c.onExec = fn }
 }
 
-// Collector gathers read-only Git status and diff stats with hard timeouts and cache invalidation.
+type gitFlight struct {
+	done chan struct{}
+	info *hud.GitInfo
+}
+
+// Collector gathers read-only Git status and diff stats with hard timeouts, cache invalidation,
+// and per-repository in-flight singleflight deduplication for concurrent multi-window renders.
 type Collector struct {
-	cache   port.CacheStore
-	timeout time.Duration
-	ttl     time.Duration
-	gitBin  string
-	onExec  func(args []string)
+	cache    port.CacheStore
+	timeout  time.Duration
+	ttl      time.Duration
+	gitBin   string
+	onExec   func(args []string)
+	flightMu sync.Mutex
+	flights  map[string]*gitFlight
 }
 
 // NewCollector constructs a read-only Git Collector.
@@ -115,8 +124,40 @@ func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) erro
 		}
 	}
 
-	// 2. Run read-only lock-free git status within hard deadline.
-	deadlineCtx, cancel := context.WithTimeout(ctx, c.timeout)
+	// 2. Deduplicate concurrent probes for the same repository (singleflight).
+	flightKey := filepath.Clean(gitDir) + "|" + fp
+	c.flightMu.Lock()
+	if c.flights == nil {
+		c.flights = make(map[string]*gitFlight)
+	}
+	if existing, ok := c.flights[flightKey]; ok {
+		c.flightMu.Unlock()
+		select {
+		case <-existing.done:
+			if existing.info != nil {
+				cp := *existing.info
+				state.Git = &cp
+			}
+		case <-ctx.Done():
+		}
+		return nil
+	}
+	flight := &gitFlight{done: make(chan struct{})}
+	c.flights[flightKey] = flight
+	c.flightMu.Unlock()
+
+	// Run git probe under its own bounded timeout so one caller cancelling early
+	// does not poison peer waiters sharing this singleflight probe.
+	var probeResult *hud.GitInfo
+	defer func() {
+		flight.info = probeResult
+		close(flight.done)
+		c.flightMu.Lock()
+		delete(c.flights, flightKey)
+		c.flightMu.Unlock()
+	}()
+
+	deadlineCtx, cancel := context.WithTimeout(context.Background(), c.timeout)
 	defer cancel()
 
 	statusArgs := []string{
@@ -131,10 +172,12 @@ func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) erro
 	if err != nil {
 		// Timeout or failure: gracefully degrade by reading .git/HEAD directly.
 		if branch := readHeadBranch(gitDir); branch != "" {
-			state.Git = &hud.GitInfo{
+			probeResult = &hud.GitInfo{
 				Branch:     branch,
 				IsWorktree: isWorktree,
 			}
+			cp := *probeResult
+			state.Git = &cp
 		}
 		return nil
 	}
@@ -160,7 +203,9 @@ func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) erro
 		}
 	}
 
-	state.Git = &info
+	probeResult = &info
+	cp := info
+	state.Git = &cp
 
 	// 4. Persist to atomic file cache.
 	if c.cache != nil {

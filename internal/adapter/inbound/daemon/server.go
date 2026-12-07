@@ -1,0 +1,482 @@
+package daemon
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/paths"
+	"github.com/maverick/agent-hud/internal/port"
+)
+
+const (
+	defaultIdleTimeout       = 15 * time.Second
+	defaultProbeTimeout      = 150 * time.Millisecond
+	defaultRenderReqTimeout  = 850 * time.Millisecond
+	defaultStartupLockStale  = 3 * time.Second
+	defaultStartupLockWait   = 2 * time.Second
+	defaultShutdownDrainWait = 500 * time.Millisecond
+)
+
+// ServerConfig configures the local companion IPC daemon.
+type ServerConfig struct {
+	SocketPath          string
+	CacheDir            string
+	IdleTimeout         time.Duration
+	Version             string
+	Render              port.RenderUseCase
+	Ledger              port.LedgerStore
+	Env                 map[string]string
+	MaxConcurrentRender int
+}
+
+// ProbeResult describes a read-only probe of a daemon IPC endpoint.
+type ProbeResult struct {
+	Running           bool
+	SocketPath        string
+	Version           string
+	PID               int
+	ActiveConnections int
+	StaleSocket       bool
+}
+
+// Server serves concurrent NDJSON render/hello/ping requests over a local IPC socket or Windows Named Pipe.
+type Server struct {
+	cfg     ServerConfig
+	started time.Time
+
+	stateMu      sync.Mutex
+	activeConns  int64
+	inFlight     int64
+	shuttingDown bool
+	idleTimer    *time.Timer
+
+	activeGauge atomic.Int64
+	renderSem   chan struct{}
+}
+
+// NewServer creates a companion daemon server.
+func NewServer(cfg ServerConfig) *Server {
+	maxConc := cfg.MaxConcurrentRender
+	if maxConc <= 0 {
+		maxConc = runtime.NumCPU() * 2
+		if maxConc < 8 {
+			maxConc = 8
+		}
+	}
+	return &Server{
+		cfg:       cfg,
+		renderSem: make(chan struct{}, maxConc),
+	}
+}
+
+// Run starts the companion daemon with startup-lock singleton convergence, stale socket recovery,
+// zero-connection idle protection, bounded concurrent rendering, and clean ledger flush + unlink on exit.
+func (s *Server) Run(ctx context.Context) error {
+	if s.cfg.IdleTimeout <= 0 {
+		return fmt.Errorf("idle timeout must be > 0 (got %v)", s.cfg.IdleTimeout)
+	}
+	sockPath := strings.TrimSpace(s.cfg.SocketPath)
+	if sockPath == "" {
+		sockPath = paths.RuntimeSocketPath(s.cfg.Env)
+	}
+	if sockPath == "" {
+		return errors.New("cannot resolve daemon socket path")
+	}
+
+	lockDir := strings.TrimSpace(s.cfg.CacheDir)
+	if lockDir == "" {
+		lockDir = filepath.Dir(sockPath)
+	}
+	lockPath := filepath.Join(lockDir, "daemon-start.lock")
+
+	unlock, err := paths.AcquireFileLock(lockPath, defaultStartupLockStale, defaultStartupLockWait)
+	if err != nil {
+		return fmt.Errorf("acquire daemon startup lock: %w", err)
+	}
+
+	// Inside startup lock: probe existing endpoint to converge concurrent startups or clean stale sockets.
+	probeRes, _ := Probe(ctx, sockPath, defaultProbeTimeout)
+	if probeRes.Running {
+		unlock()
+		return nil
+	}
+	if probeRes.StaleSocket {
+		if rmErr := removeStaleSocketPath(sockPath); rmErr != nil {
+			unlock()
+			return fmt.Errorf("clean stale socket %s: %w", sockPath, rmErr)
+		}
+	}
+
+	ln, cleanupSock, err := listenLocal(sockPath)
+	if err != nil {
+		// One last race check in case another instance finished binding just before our listen.
+		if retryRes, _ := Probe(ctx, sockPath, defaultProbeTimeout); retryRes.Running {
+			unlock()
+			return nil
+		}
+		unlock()
+		return fmt.Errorf("listen %s: %w", sockPath, err)
+	}
+	unlock()
+
+	s.started = time.Now()
+	serveCtx, serveCancel := context.WithCancel(ctx)
+	defer serveCancel()
+
+	var closeOnce sync.Once
+	closeListener := func() {
+		closeOnce.Do(func() {
+			_ = ln.Close()
+		})
+	}
+
+	// Arm idle timer immediately upon listen so zero-connection orphaned launches auto-exit too.
+	s.stateMu.Lock()
+	s.idleTimer = time.AfterFunc(s.cfg.IdleTimeout, func() {
+		s.stateMu.Lock()
+		if s.activeConns == 0 && s.inFlight == 0 && !s.shuttingDown {
+			s.shuttingDown = true
+			s.stateMu.Unlock()
+			serveCancel()
+			closeListener()
+			return
+		}
+		s.stateMu.Unlock()
+	})
+	s.stateMu.Unlock()
+
+	// Cancel watcher closes listener immediately when parent ctx is cancelled (e.g. SIGINT/SIGTERM).
+	go func() {
+		<-serveCtx.Done()
+		s.stateMu.Lock()
+		s.shuttingDown = true
+		if s.idleTimer != nil {
+			s.idleTimer.Stop()
+		}
+		s.stateMu.Unlock()
+		closeListener()
+	}()
+
+	var connWG sync.WaitGroup
+	for {
+		conn, aErr := ln.Accept()
+		if aErr != nil {
+			if serveCtx.Err() != nil || errors.Is(aErr, net.ErrClosed) {
+				break
+			}
+			// Transient accept error: brief pause unless shutting down.
+			select {
+			case <-serveCtx.Done():
+			case <-time.After(10 * time.Millisecond):
+				continue
+			}
+			break
+		}
+
+		s.stateMu.Lock()
+		if s.shuttingDown {
+			s.stateMu.Unlock()
+			_ = conn.Close()
+			break
+		}
+		s.activeConns++
+		s.activeGauge.Store(s.activeConns)
+		if s.idleTimer != nil {
+			s.idleTimer.Stop()
+		}
+		s.stateMu.Unlock()
+
+		connWG.Add(1)
+		go func(c net.Conn) {
+			defer connWG.Done()
+			defer s.onConnClosed()
+			s.handleConn(serveCtx, c)
+		}(conn)
+	}
+
+	// Bounded graceful drain of in-flight connections.
+	drainDone := make(chan struct{})
+	go func() {
+		connWG.Wait()
+		close(drainDone)
+	}()
+	select {
+	case <-drainDone:
+	case <-time.After(defaultShutdownDrainWait):
+	}
+
+	// Flush any buffered 30s-throttled ledger updates before exit.
+	if s.cfg.Ledger != nil {
+		_ = s.cfg.Ledger.Flush(time.Now())
+	}
+	cleanupSock()
+	return nil
+}
+
+func (s *Server) onConnClosed() {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.activeConns > 0 {
+		s.activeConns--
+	}
+	s.activeGauge.Store(s.activeConns)
+	if s.activeConns == 0 && s.inFlight == 0 && !s.shuttingDown && s.idleTimer != nil {
+		s.idleTimer.Reset(s.cfg.IdleTimeout)
+	}
+}
+
+func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
+	defer func() { _ = conn.Close() }()
+
+	// Close connection proactively when daemon shuts down so blocked readers unblock cleanly.
+	stopWatch := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
+	defer stopWatch()
+
+	reader := bufio.NewReaderSize(conn, 64*1024)
+	var writeMu sync.Mutex
+	writeJSON := func(v any) error {
+		encoded, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		encoded = append(encoded, '\n')
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		_, err = conn.Write(encoded)
+		return err
+	}
+
+	for {
+		line, oversized, err := readBoundedLine(reader, MaxLineBytes)
+		if oversized {
+			_ = writeJSON(ErrorResponse{
+				Type:    "error",
+				Code:    "payload_too_large",
+				Message: "NDJSON frame exceeds 1 MiB limit",
+			})
+			return
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			return
+		}
+		if len(line) == 0 {
+			continue
+		}
+
+		var req Request
+		if uErr := json.Unmarshal(line, &req); uErr != nil {
+			if wErr := writeJSON(ErrorResponse{
+				Type:    "error",
+				Code:    "invalid_request",
+				Message: "malformed JSON request",
+			}); wErr != nil {
+				return
+			}
+			continue
+		}
+
+		switch strings.ToLower(strings.TrimSpace(req.Type)) {
+		case "hello":
+			if req.Protocol != 0 && req.Protocol != ProtocolVersion {
+				if wErr := writeJSON(ErrorResponse{
+					ID:      req.ID,
+					Type:    "error",
+					Code:    "unsupported_protocol",
+					Message: fmt.Sprintf("unsupported protocol version %d (supported: %d)", req.Protocol, ProtocolVersion),
+				}); wErr != nil {
+					return
+				}
+				continue
+			}
+			if wErr := writeJSON(HelloResponse{
+				ID:           req.ID,
+				Type:         "hello_ok",
+				Protocol:     ProtocolVersion,
+				Version:      s.cfg.Version,
+				PID:          os.Getpid(),
+				Capabilities: []string{"render", "ping"},
+			}); wErr != nil {
+				return
+			}
+
+		case "ping":
+			uptime := int64(time.Since(s.started).Seconds())
+			if uptime < 0 {
+				uptime = 0
+			}
+			if wErr := writeJSON(PongResponse{
+				ID:                req.ID,
+				Type:              "pong",
+				Version:           s.cfg.Version,
+				PID:               os.Getpid(),
+				ActiveConnections: s.activeGauge.Load(),
+				UptimeSec:         uptime,
+			}); wErr != nil {
+				return
+			}
+
+		case "render":
+			resp := s.executeRender(ctx, req)
+			if wErr := writeJSON(resp); wErr != nil {
+				return
+			}
+
+		default:
+			if wErr := writeJSON(ErrorResponse{
+				ID:      req.ID,
+				Type:    "error",
+				Code:    "invalid_request",
+				Message: fmt.Sprintf("unknown request type %q", req.Type),
+			}); wErr != nil {
+				return
+			}
+		}
+	}
+}
+
+func (s *Server) executeRender(ctx context.Context, req Request) RenderResponse {
+	start := time.Now()
+	resp := RenderResponse{
+		ID:    req.ID,
+		Type:  "render_result",
+		OK:    true,
+		Lines: []string{},
+		Width: req.Width,
+	}
+	if s.cfg.Render == nil {
+		return resp
+	}
+
+	// Track in-flight render count and acquire bounded worker concurrency semaphore.
+	s.stateMu.Lock()
+	s.inFlight++
+	if s.idleTimer != nil {
+		s.idleTimer.Stop()
+	}
+	s.stateMu.Unlock()
+	defer func() {
+		s.stateMu.Lock()
+		if s.inFlight > 0 {
+			s.inFlight--
+		}
+		if s.activeConns == 0 && s.inFlight == 0 && !s.shuttingDown && s.idleTimer != nil {
+			s.idleTimer.Reset(s.cfg.IdleTimeout)
+		}
+		s.stateMu.Unlock()
+	}()
+
+	renderCtx, cancel := context.WithTimeout(ctx, defaultRenderReqTimeout)
+	defer cancel()
+
+	select {
+	case s.renderSem <- struct{}{}:
+		defer func() { <-s.renderSem }()
+	case <-renderCtx.Done():
+		resp.OK = false
+		resp.ElapsedMs = time.Since(start).Milliseconds()
+		return resp
+	}
+
+	hostID := strings.TrimSpace(req.Host)
+	if hostID == "" {
+		hostID = "pi"
+	}
+	effEnv := mergeEnv(s.cfg.Env, req.Env)
+	cwd := strings.TrimSpace(req.CWD)
+	if cwd == "" && effEnv != nil {
+		cwd = effEnv["PWD"]
+	}
+
+	out, err := s.cfg.Render.Render(renderCtx, port.RenderRequest{
+		HostID:        hostID,
+		RawStdin:      req.Payload,
+		Env:           effEnv,
+		WidthOverride: req.Width,
+		ConfigPath:    req.ConfigPath,
+		CWD:           cwd,
+	})
+	resp.ElapsedMs = time.Since(start).Milliseconds()
+	if err != nil {
+		resp.OK = false
+		return resp
+	}
+	trimmed := strings.TrimSuffix(string(out), "\n")
+	if trimmed != "" {
+		resp.Lines = strings.Split(trimmed, "\n")
+	}
+	return resp
+}
+
+func mergeEnv(base, overlay map[string]string) map[string]string {
+	if len(base) == 0 && len(overlay) == 0 {
+		return nil
+	}
+	merged := make(map[string]string, len(base)+len(overlay))
+	for k, v := range base {
+		merged[k] = v
+	}
+	for k, v := range overlay {
+		merged[k] = v
+	}
+	return merged
+}
+
+// Probe performs a read-only ping check against socketPath without spawning or modifying a daemon.
+func Probe(ctx context.Context, socketPath string, timeout time.Duration) (ProbeResult, error) {
+	if timeout <= 0 {
+		timeout = defaultProbeTimeout
+	}
+	res := ProbeResult{SocketPath: socketPath}
+	if strings.TrimSpace(socketPath) == "" {
+		return res, errors.New("empty socket path")
+	}
+
+	conn, err := dialLocal(ctx, socketPath, timeout)
+	if err != nil {
+		if isStaleSocketPath(socketPath) {
+			res.StaleSocket = true
+		}
+		return res, err
+	}
+	defer func() { _ = conn.Close() }()
+
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	pingBytes, _ := json.Marshal(Request{ID: "probe", Type: "ping"})
+	if _, wErr := conn.Write(append(pingBytes, '\n')); wErr != nil {
+		return res, wErr
+	}
+
+	r := bufio.NewReaderSize(conn, 8*1024)
+	line, oversized, rErr := readBoundedLine(r, 64*1024)
+	if oversized || rErr != nil {
+		return res, rErr
+	}
+
+	var pong PongResponse
+	if uErr := json.Unmarshal(line, &pong); uErr != nil || pong.Type != "pong" {
+		return res, errors.New("invalid pong response")
+	}
+	res.Running = true
+	res.Version = pong.Version
+	res.PID = pong.PID
+	res.ActiveConnections = int(pong.ActiveConnections)
+	return res, nil
+}

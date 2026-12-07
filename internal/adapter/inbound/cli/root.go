@@ -8,9 +8,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
+
+	"github.com/maverick/agent-hud/internal/adapter/inbound/daemon"
 
 	"github.com/maverick/agent-hud/internal/adapter/outbound/collector/custom"
 	gitcol "github.com/maverick/agent-hud/internal/adapter/outbound/collector/git"
@@ -119,7 +124,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 // Run executes the parsed command against the configured use cases.
 func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
 	if len(args) == 0 {
-		_, _ = fmt.Fprintln(stderr, "usage: agent-hud <render|preview|config|wire|unwire|doctor> [flags]")
+		_, _ = fmt.Fprintln(stderr, "usage: agent-hud <render|preview|config|wire|unwire|doctor|daemon> [flags]")
 		return 2
 	}
 
@@ -139,6 +144,8 @@ func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		return r.runWire(ctx, args[1:], stdout, stderr, env)
 	case "unwire":
 		return r.runUnwire(ctx, args[1:], stdout, stderr, env)
+	case "daemon":
+		return r.runDaemon(ctx, args[1:], stderr, env)
 	default:
 		_, _ = fmt.Fprintf(stderr, "unknown command: %s\n", args[0])
 		return 2
@@ -490,6 +497,54 @@ func (r *Runner) runUnwire(ctx context.Context, args []string, stdout, stderr io
 		_, _ = fmt.Fprintf(stdout, "unwired %s and restored previous statusLine: %s\n", res.Host, res.RestoredCommand)
 	} else {
 		_, _ = fmt.Fprintf(stdout, "unwired %s (%s)\n", res.Host, res.SettingsPath)
+	}
+	return 0
+}
+
+func (r *Runner) runDaemon(ctx context.Context, args []string, stderr io.Writer, env map[string]string) int {
+	defaultIdle := "15s"
+	if env != nil && strings.TrimSpace(env["AGENT_HUD_DAEMON_IDLE_TIMEOUT"]) != "" {
+		defaultIdle = strings.TrimSpace(env["AGENT_HUD_DAEMON_IDLE_TIMEOUT"])
+	}
+
+	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	sockPath := fs.String("socket", "", "IPC socket or Windows named pipe path")
+	idleRaw := fs.String("idle-timeout", defaultIdle, "idle shutdown duration after last client disconnects (must be > 0)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		_, _ = fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	idleDur, err := time.ParseDuration(strings.TrimSpace(*idleRaw))
+	if err != nil || idleDur <= 0 {
+		_, _ = fmt.Fprintf(stderr, "invalid --idle-timeout %q (must be a positive duration like 15s)\n", *idleRaw)
+		return 2
+	}
+
+	resolvedSock := strings.TrimSpace(*sockPath)
+	if resolvedSock == "" {
+		resolvedSock = paths.RuntimeSocketPath(env)
+	}
+
+	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	srv := daemon.NewServer(daemon.ServerConfig{
+		SocketPath:  resolvedSock,
+		CacheDir:    paths.CacheDir(env),
+		IdleTimeout: idleDur,
+		Version:     Version,
+		Render:      r.deps.Render,
+		Ledger:      r.deps.Ledger,
+		Env:         env,
+	})
+	if err := srv.Run(sigCtx); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
 	}
 	return 0
 }
