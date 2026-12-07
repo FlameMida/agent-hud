@@ -21,6 +21,7 @@ import (
 	"github.com/maverick/agent-hud/internal/adapter/outbound/emitter/ansi"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/host/agy"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/host/claude"
+	"github.com/maverick/agent-hud/internal/adapter/outbound/host/pi"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/i18n"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/cache"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/jsonc"
@@ -70,6 +71,7 @@ func NewDefaultRunner(env map[string]string) *Runner {
 	hosts := map[string]port.HostNormalizer{
 		"claude": claude.NewNormalizer(),
 		"agy":    agy.NewNormalizer(),
+		"pi":     pi.NewNormalizer(),
 	}
 	cfgDir := paths.ConfigDir(env)
 	cacheDir := paths.CacheDir(env)
@@ -168,7 +170,7 @@ func (r *Runner) runRender(ctx context.Context, args []string, stdin io.Reader, 
 
 	fs := flag.NewFlagSet("render", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	host := fs.String("host", "claude", "host identifier (claude|agy)")
+	host := fs.String("host", "claude", "host identifier (claude|agy|pi)")
 	width := fs.Int("width", 0, "override terminal width")
 	cfgPath := fs.String("config", "", "override config path")
 	locale := fs.String("locale", "", "override locale")
@@ -208,7 +210,7 @@ func (r *Runner) runRender(ctx context.Context, args []string, stdin io.Reader, 
 func (r *Runner) runPreview(ctx context.Context, args []string, stdout, stderr io.Writer, env map[string]string) int {
 	fs := flag.NewFlagSet("preview", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	host := fs.String("host", "claude", "host identifier (claude|agy)")
+	host := fs.String("host", "claude", "host identifier (claude|agy|pi)")
 	width := fs.Int("width", 120, "preview width in columns")
 	preset := fs.String("preset", "", "override preset name (full|compact|minimal|zen)")
 	locale := fs.String("locale", "", "override locale")

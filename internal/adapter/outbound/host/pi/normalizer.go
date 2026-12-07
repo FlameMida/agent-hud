@@ -1,0 +1,580 @@
+package pi
+
+import (
+	"encoding/json"
+	"math"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/maverick/agent-hud/internal/domain/hud"
+)
+
+const defaultWidth = 120
+
+// Normalizer adapts Pi session payloads and allowlisted rate-limit headers into CanonicalState.
+type Normalizer struct {
+	nowFn func() time.Time
+}
+
+// NewNormalizer creates a Pi host normalizer.
+func NewNormalizer() *Normalizer {
+	return &Normalizer{nowFn: time.Now}
+}
+
+// ID returns the canonical host identifier.
+func (n *Normalizer) ID() string {
+	return "pi"
+}
+
+type widthProbe struct {
+	TerminalWidth int `json:"terminal_width"`
+}
+
+// DetectWidth prefers terminal_width from Pi payload, falling back to COLUMNS or 120.
+func (n *Normalizer) DetectWidth(rawStdin []byte, env map[string]string, horizPadding int) int {
+	if len(rawStdin) > 0 {
+		var probe widthProbe
+		if err := json.Unmarshal(rawStdin, &probe); err == nil && probe.TerminalWidth > 0 {
+			w := probe.TerminalWidth - 2*horizPadding
+			if w < 20 {
+				return 20
+			}
+			return w
+		}
+	}
+	if env != nil {
+		if raw, ok := env["COLUMNS"]; ok && strings.TrimSpace(raw) != "" {
+			if cols, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && cols > 0 {
+				w := cols - 2*horizPadding
+				if w < 20 {
+					return 20
+				}
+				return w
+			}
+		}
+	}
+	w := defaultWidth - 2*horizPadding
+	if w < 20 {
+		return 20
+	}
+	return w
+}
+
+type payload struct {
+	SessionID     string `json:"session_id"`
+	SessionName   string `json:"session_name"`
+	CWD           string `json:"cwd"`
+	TerminalWidth int    `json:"terminal_width"`
+	HostVersion   string `json:"host_version"`
+	GitBranch     string `json:"git_branch"`
+	DurationSec   int64  `json:"duration_sec"`
+	Compactions   int    `json:"compactions"`
+
+	Status *struct {
+		State                string `json:"state"`
+		PendingConfirmations int    `json:"pending_confirmations"`
+		ActiveThinking       bool   `json:"active_thinking"`
+		VimMode              string `json:"vim_mode"`
+	} `json:"status"`
+
+	Model *struct {
+		ID            string `json:"id"`
+		DisplayName   string `json:"display_name"`
+		Name          string `json:"name"`
+		Provider      string `json:"provider"`
+		ThinkingLevel string `json:"thinking_level"`
+		Effort        string `json:"effort"`
+		FastMode      bool   `json:"fast_mode"`
+		RouteTag      string `json:"route_tag"`
+	} `json:"model"`
+
+	Context *struct {
+		UsedTokens     *int64   `json:"used_tokens"`
+		MaxTokens      int64    `json:"max_tokens"`
+		UsedPercentage *float64 `json:"used_percentage"`
+	} `json:"context"`
+
+	Usage *struct {
+		InputTokens      int64    `json:"input_tokens"`
+		OutputTokens     int64    `json:"output_tokens"`
+		CacheReadTokens  int64    `json:"cache_read_tokens"`
+		CacheWriteTokens int64    `json:"cache_write_tokens"`
+		TotalTokens      int64    `json:"total_tokens"`
+		TurnDelta        int64    `json:"turn_delta"`
+		TotalCostUSD     *float64 `json:"total_cost_usd"`
+		SpeedTokSec      float64  `json:"speed_tok_sec"`
+	} `json:"usage"`
+
+	Tools []struct {
+		Name       string `json:"name"`
+		Target     string `json:"target"`
+		Running    bool   `json:"running"`
+		DurationMs int64  `json:"duration_ms"`
+		Count      int    `json:"count"`
+		HasError   bool   `json:"has_error"`
+	} `json:"tools"`
+
+	MCP *struct {
+		ServerCount int `json:"server_count"`
+		ErrorCount  int `json:"error_count"`
+	} `json:"mcp"`
+
+	RateLimitStatus  int               `json:"rate_limit_status"`
+	RateLimitHeaders map[string]string `json:"rate_limit_headers"`
+}
+
+// Normalize translates Pi JSON payload and allowlisted rate-limit headers into CanonicalState.
+func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.CanonicalState, error) {
+	nowFn := n.nowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+
+	state := hud.CanonicalState{
+		HostID:      n.ID(),
+		WidthBudget: n.DetectWidth(rawStdin, env, 0),
+	}
+	if env != nil && env["PWD"] != "" {
+		state.Workspace.CWD = env["PWD"]
+		state.Workspace.ProjectName = baseName(env["PWD"])
+	}
+	if len(strings.TrimSpace(string(rawStdin))) == 0 {
+		return state, nil
+	}
+
+	var p payload
+	if err := json.Unmarshal(rawStdin, &p); err != nil {
+		return state, err
+	}
+
+	// Workspace (TranscriptPath intentionally omitted for Pi; live telemetry comes from payload).
+	cwd := strings.TrimSpace(p.CWD)
+	if cwd == "" && env != nil {
+		cwd = env["PWD"]
+	}
+	state.Workspace = hud.WorkspaceInfo{
+		CWD:         cwd,
+		ProjectName: baseName(cwd),
+		SessionID:   strings.TrimSpace(p.SessionID),
+	}
+
+	// Status
+	if p.Status != nil {
+		state.Status = hud.AgentStatus{
+			State:          strings.ToLower(strings.TrimSpace(p.Status.State)),
+			PendingCount:   p.Status.PendingConfirmations,
+			ActiveThinking: p.Status.ActiveThinking,
+			VimMode:        shortVimMode(p.Status.VimMode),
+		}
+	}
+
+	// Model
+	if p.Model != nil {
+		displayName := strings.TrimSpace(p.Model.DisplayName)
+		if displayName == "" {
+			displayName = strings.TrimSpace(p.Model.Name)
+		}
+		if displayName == "" {
+			displayName = strings.TrimSpace(p.Model.ID)
+		}
+		effort := strings.TrimSpace(p.Model.Effort)
+		if effort == "" {
+			effort = strings.TrimSpace(p.Model.ThinkingLevel)
+		}
+		if strings.EqualFold(effort, "off") {
+			effort = ""
+		}
+		state.Model = hud.ModelInfo{
+			ID:          strings.TrimSpace(p.Model.ID),
+			DisplayName: displayName,
+			Provider:    strings.TrimSpace(p.Model.Provider),
+			Effort:      effort,
+			Thinking:    strings.TrimSpace(p.Model.ThinkingLevel),
+			FastMode:    p.Model.FastMode,
+			RouteTag:    strings.TrimSpace(p.Model.RouteTag),
+		}
+	}
+
+	// Context window (tolerate null tokens/percent right after compaction).
+	if p.Context != nil {
+		var used int64
+		if p.Context.UsedTokens != nil && *p.Context.UsedTokens > 0 {
+			used = *p.Context.UsedTokens
+		}
+		limit := p.Context.MaxTokens
+		var usedPct float64
+		var hasPct bool
+		if p.Context.UsedPercentage != nil {
+			usedPct = clampPct(*p.Context.UsedPercentage)
+			hasPct = true
+		} else if limit > 0 && used > 0 {
+			usedPct = clampPct(float64(used) * 100.0 / float64(limit))
+			hasPct = true
+		}
+		if used == 0 && hasPct && limit > 0 {
+			used = int64(math.Round(usedPct / 100.0 * float64(limit)))
+		}
+		state.Context = hud.MetricRatio{
+			Used:     used,
+			Limit:    limit,
+			HasLimit: limit > 0,
+			UsedPct:  usedPct,
+			HasPct:   hasPct,
+			Unit:     "tokens",
+		}
+	}
+
+	// Usage: tokens, cache ratio, speed, and cost
+	if p.Usage != nil {
+		total := p.Usage.TotalTokens
+		if total == 0 {
+			total = p.Usage.InputTokens + p.Usage.OutputTokens
+		}
+		if total > 0 || p.Usage.InputTokens > 0 || p.Usage.OutputTokens > 0 || p.Usage.SpeedTokSec > 0 || p.Usage.CacheReadTokens > 0 {
+			ts := &hud.TokenStats{
+				Total:       total,
+				Input:       p.Usage.InputTokens,
+				Output:      p.Usage.OutputTokens,
+				CacheRead:   p.Usage.CacheReadTokens,
+				CacheWrite:  p.Usage.CacheWriteTokens,
+				TurnDelta:   p.Usage.TurnDelta,
+				SpeedTokSec: p.Usage.SpeedTokSec,
+			}
+			denom := p.Usage.InputTokens + p.Usage.CacheReadTokens + p.Usage.CacheWriteTokens
+			if denom > 0 && p.Usage.CacheReadTokens > 0 {
+				pct := clampPct(float64(p.Usage.CacheReadTokens) * 100.0 / float64(denom))
+				ts.CacheHot = true
+				ts.CacheRatio = &hud.MetricRatio{
+					Used:     p.Usage.CacheReadTokens,
+					Limit:    denom,
+					HasLimit: false,
+					UsedPct:  pct,
+					HasPct:   true,
+				}
+			}
+			state.Tokens = ts
+		}
+		if p.Usage.TotalCostUSD != nil {
+			state.Cost = &hud.CostInfo{
+				SessionUSD: *p.Usage.TotalCostUSD,
+				HasSession: true,
+			}
+		}
+	}
+
+	// Duration
+	if p.DurationSec > 0 {
+		state.DurationSec = p.DurationSec
+	}
+
+	// Tools
+	if len(p.Tools) > 0 {
+		state.Tools = make([]hud.ToolChip, 0, len(p.Tools))
+		for _, t := range p.Tools {
+			name := strings.TrimSpace(t.Name)
+			if name == "" {
+				continue
+			}
+			state.Tools = append(state.Tools, hud.ToolChip{
+				Name:       name,
+				Target:     t.Target,
+				Running:    t.Running,
+				DurationMs: t.DurationMs,
+				Count:      t.Count,
+				HasError:   t.HasError,
+			})
+		}
+	}
+
+	// MCP (host-authoritative read-only count from pi.getMcpServers())
+	if p.MCP != nil && (p.MCP.ServerCount > 0 || p.MCP.ErrorCount > 0) {
+		state.MCP = &hud.MCPInfo{
+			ServerCount: p.MCP.ServerCount,
+			ErrorCount:  p.MCP.ErrorCount,
+		}
+	}
+
+	// Inline Git branch fallback (overridden by GitCollector when active)
+	if branch := strings.TrimSpace(p.GitBranch); branch != "" {
+		state.Git = &hud.GitInfo{Branch: branch}
+	}
+
+	// Session metadata
+	title := strings.TrimSpace(p.SessionName)
+	ver := strings.TrimSpace(p.HostVersion)
+	if title != "" || ver != "" || p.Compactions > 0 {
+		state.Session = &hud.SessionMeta{
+			Title:       title,
+			HostVersion: ver,
+			Compactions: p.Compactions,
+		}
+	}
+
+	// Rate-limit headers -> normalized Quotas by explicit family precedence.
+	if len(p.RateLimitHeaders) > 0 {
+		state.Quotas = parseRateLimitHeaders(p.RateLimitHeaders, p.RateLimitStatus, now)
+	}
+
+	return state, nil
+}
+
+// parseRateLimitHeaders parses allowlisted rate-limit headers by explicit family precedence:
+//  1. Anthropic unified windows (0..1 fraction scale)
+//  2. Codex primary/secondary windows (0..100 percentage scale)
+//  3. Generic x-ratelimit-* / legacy anthropic-ratelimit-{requests,tokens}-*
+//  4. retry-after supplements missing ResetInSec, or synthesizes a 100% bucket ONLY on HTTP 429.
+func parseRateLimitHeaders(rawHeaders map[string]string, status int, now time.Time) []hud.QuotaBucket {
+	h := make(map[string]string, len(rawHeaders))
+	for k, v := range rawHeaders {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk != "" {
+			h[lk] = strings.TrimSpace(v)
+		}
+	}
+
+	var quotas []hud.QuotaBucket
+
+	// Family 1: Anthropic unified windows (strictly 0..1 fraction).
+	if b, ok := parseAnthropicUnifiedBucket(h, "5h", "anthropic-ratelimit-unified-5h-utilization", "anthropic-ratelimit-unified-5h-reset", now); ok {
+		quotas = append(quotas, b)
+	}
+	if b, ok := parseAnthropicUnifiedBucket(h, "7d", "anthropic-ratelimit-unified-7d-utilization", "anthropic-ratelimit-unified-7d-reset", now); ok {
+		quotas = append(quotas, b)
+	}
+
+	// Family 2: Codex primary/secondary windows (strictly 0..100 percent).
+	if len(quotas) == 0 {
+		if b, ok := parseCodexBucket(h, "5h", "x-codex-primary-used-percent", "x-codex-primary-reset-after-seconds", "x-codex-primary-reset-at", now); ok {
+			quotas = append(quotas, b)
+		}
+		if b, ok := parseCodexBucket(h, "7d", "x-codex-secondary-used-percent", "x-codex-secondary-reset-after-seconds", "x-codex-secondary-reset-at", now); ok {
+			quotas = append(quotas, b)
+		}
+	}
+
+	// Family 3: Generic x-ratelimit-* / legacy anthropic-ratelimit-{requests,tokens}-*.
+	if len(quotas) == 0 {
+		if b, ok := parseRemainingLimitBucket(h, "req",
+			[]string{"x-ratelimit-limit-requests", "anthropic-ratelimit-requests-limit"},
+			[]string{"x-ratelimit-remaining-requests", "anthropic-ratelimit-requests-remaining"},
+			[]string{"x-ratelimit-reset-requests", "anthropic-ratelimit-requests-reset"},
+			now,
+		); ok {
+			quotas = append(quotas, b)
+		}
+		if b, ok := parseRemainingLimitBucket(h, "tok",
+			[]string{"x-ratelimit-limit-tokens", "anthropic-ratelimit-tokens-limit"},
+			[]string{"x-ratelimit-remaining-tokens", "anthropic-ratelimit-tokens-remaining"},
+			[]string{"x-ratelimit-reset-tokens", "anthropic-ratelimit-tokens-reset"},
+			now,
+		); ok {
+			quotas = append(quotas, b)
+		}
+	}
+
+	// Supplement / 429 fallback: retry-after.
+	retrySec := parseRetryAfter(h["retry-after"], now)
+	if retrySec > 0 {
+		if len(quotas) > 0 {
+			for i := range quotas {
+				if quotas[i].ResetInSec <= 0 {
+					quotas[i].ResetInSec = retrySec
+				}
+			}
+		} else if status == 429 {
+			quotas = append(quotas, hud.QuotaBucket{
+				ID:    "limit",
+				Label: "limit",
+				Ratio: hud.MetricRatio{
+					UsedPct: 100,
+					HasPct:  true,
+				},
+				ResetInSec: retrySec,
+			})
+		}
+	}
+
+	return quotas
+}
+
+func parseAnthropicUnifiedBucket(h map[string]string, id, utilKey, resetKey string, now time.Time) (hud.QuotaBucket, bool) {
+	raw, ok := h[utilKey]
+	if !ok || raw == "" {
+		return hud.QuotaBucket{}, false
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return hud.QuotaBucket{}, false
+	}
+	if v < 0 {
+		v = 0
+	}
+	if v > 1 {
+		v = 1
+	}
+	return hud.QuotaBucket{
+		ID:    id,
+		Label: id,
+		Ratio: hud.MetricRatio{
+			UsedPct: clampPct(v * 100.0),
+			HasPct:  true,
+		},
+		ResetInSec: parseResetValue(h[resetKey], now),
+	}, true
+}
+
+func parseCodexBucket(h map[string]string, id, pctKey, resetAfterKey, resetAtKey string, now time.Time) (hud.QuotaBucket, bool) {
+	raw, ok := h[pctKey]
+	if !ok || raw == "" {
+		return hud.QuotaBucket{}, false
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return hud.QuotaBucket{}, false
+	}
+	resetSec := parseResetValue(h[resetAfterKey], now)
+	if resetSec <= 0 {
+		resetSec = parseResetValue(h[resetAtKey], now)
+	}
+	return hud.QuotaBucket{
+		ID:    id,
+		Label: id,
+		Ratio: hud.MetricRatio{
+			UsedPct: clampPct(v),
+			HasPct:  true,
+		},
+		ResetInSec: resetSec,
+	}, true
+}
+
+func parseRemainingLimitBucket(h map[string]string, id string, limitKeys, remKeys, resetKeys []string, now time.Time) (hud.QuotaBucket, bool) {
+	limitStr := firstHeader(h, limitKeys)
+	remStr := firstHeader(h, remKeys)
+	if limitStr == "" || remStr == "" {
+		return hud.QuotaBucket{}, false
+	}
+	limit, err1 := strconv.ParseFloat(limitStr, 64)
+	rem, err2 := strconv.ParseFloat(remStr, 64)
+	if err1 != nil || err2 != nil || limit <= 0 || rem < 0 || math.IsNaN(limit) || math.IsNaN(rem) {
+		return hud.QuotaBucket{}, false
+	}
+	used := limit - rem
+	if used < 0 {
+		used = 0
+	}
+	pct := clampPct((used / limit) * 100.0)
+	resetSec := parseResetValue(firstHeader(h, resetKeys), now)
+	return hud.QuotaBucket{
+		ID:    id,
+		Label: id,
+		Ratio: hud.MetricRatio{
+			UsedPct: pct,
+			HasPct:  true,
+		},
+		ResetInSec: resetSec,
+	}, true
+}
+
+func firstHeader(h map[string]string, keys []string) string {
+	for _, k := range keys {
+		if v := h[k]; v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// parseResetValue parses duration strings ("1m30s"), numeric seconds ("600"),
+// Unix epoch timestamps (> 1e9), or RFC3339 timestamps into positive seconds remaining.
+func parseResetValue(raw string, now time.Time) int64 {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+		if f <= 0 {
+			return 0
+		}
+		if f > 1_000_000_000 {
+			// Unix epoch seconds (or milliseconds if > 1e12).
+			sec := int64(f)
+			if f > 1_000_000_000_000 {
+				sec = int64(f / 1000)
+			}
+			d := time.Unix(sec, 0).Sub(now)
+			if d > 0 {
+				return int64(math.Round(d.Seconds()))
+			}
+			return 0
+		}
+		return int64(math.Round(f))
+	}
+	if d, err := time.ParseDuration(s); err == nil && d > 0 {
+		return int64(math.Round(d.Seconds()))
+	}
+	if ts, err := time.Parse(time.RFC3339, s); err == nil {
+		if d := ts.Sub(now); d > 0 {
+			return int64(math.Round(d.Seconds()))
+		}
+		return 0
+	}
+	return 0
+}
+
+func parseRetryAfter(raw string, now time.Time) int64 {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
+		return n
+	}
+	for _, layout := range []string{time.RFC1123, time.RFC1123Z, time.RFC850, time.ANSIC} {
+		if ts, err := time.Parse(layout, s); err == nil {
+			if d := ts.Sub(now); d > 0 {
+				return int64(math.Round(d.Seconds()))
+			}
+			return 0
+		}
+	}
+	return 0
+}
+
+func clampPct(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return math.Round(v*10) / 10
+}
+
+func baseName(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	b := filepath.Base(p)
+	if b == "." || b == "/" || b == `\` {
+		return path.Base(strings.ReplaceAll(p, `\`, `/`))
+	}
+	return b
+}
+
+func shortVimMode(m string) string {
+	switch strings.ToUpper(strings.TrimSpace(m)) {
+	case "NORMAL", "N":
+		return "N"
+	case "INSERT", "I":
+		return "I"
+	case "VISUAL", "V":
+		return "V"
+	default:
+		return strings.TrimSpace(m)
+	}
+}

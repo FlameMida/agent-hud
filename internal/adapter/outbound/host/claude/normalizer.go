@@ -165,6 +165,7 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 	state.Model = hud.ModelInfo{
 		ID:          p.Model.ID,
 		DisplayName: displayName,
+		Provider:    "anthropic",
 		Effort:      p.Model.Effort,
 		Thinking:    p.Model.Thinking,
 		FastMode:    p.Model.FastMode,

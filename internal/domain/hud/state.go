@@ -14,6 +14,7 @@ type AgentStatus struct {
 type ModelInfo struct {
 	ID          string
 	DisplayName string
+	Provider    string
 	Effort      string
 	Thinking    string
 	FastMode    bool

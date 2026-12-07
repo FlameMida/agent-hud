@@ -61,7 +61,7 @@
   - `pi.NewNormalizer() *pi.Normalizer`（实现 `port.HostNormalizer`，`ID() == "pi"`）
   - CLI `agent-hud render --host pi`
 
-- [ ] **步骤 1：写失败测试**（测试名对齐 Scenario）
+- [x] **步骤 1：写失败测试**（测试名对齐 Scenario）
 
   1. `internal/domain/hud/provider_test.go`：`TestCanonicalProviderMapping` 验证 `agy -> ""`、`claude -> "anthropic"`、`pi` 显式传 `"anthropic"` / `"openai"` / `"openai-codex"` / `"openrouter"`（即使 `modelID` 为 `anthropic/claude-sonnet-4` 也必须返回 `"openrouter"`，绝不并入 `"anthropic"`）以及 `explicitProvider == ""` 且 `modelID == "claude-sonnet-4"` 回退 `"anthropic"`。
   2. `internal/adapter/outbound/host/pi/normalizer_test.go`：`TestPiNormalizerRateLimitFamiliesAndRetryAfter` 验证：
@@ -72,27 +72,30 @@
      - 会话状态、模型、thinking level、context（含 `null` 安全降级）、usage/cost/speed/cache、tools、compactions、mcp、git_branch 完整归一化，非法 JSON 降级不报错崩溃。
   3. `internal/adapter/inbound/cli/pi_render_cli_test.go`：`TestCLIRenderHostPiEndToEnd` 通过 `cli.NewDefaultRunner(env).Run(...)` 传入 Pi JSON 执行 `render --host pi --width 100`，断言退出码 `0`、输出包含模型名、上下文、配额与工具芯片且每行可见宽 `<= 100`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`CGO_ENABLED=0 go test -race -v ./internal/domain/hud ./internal/adapter/outbound/host/pi && CGO_ENABLED=0 go test -race -v -run 'TestCLIRenderHostPiEndToEnd' ./internal/adapter/inbound/cli`
   预期：测试因缺少 `CanonicalProvider` / `host/pi` 或 `render --host pi` 找不到归一化器产出空输出而失败（若包未建先放空桩确保编译运行到断言失败验证有效红）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. 在 `internal/domain/hud/state.go` 为 `ModelInfo` 增加 `Provider string`；在 `internal/domain/hud/provider.go` 实现纯函数 `CanonicalProvider`（零 IO）。
   2. 在 `internal/adapter/outbound/host/pi/normalizer.go` 实现 `Normalizer`（`ID`、`DetectWidth`、`Normalize` 与按家族优先级的响应头解析，保留 `Workspace.TranscriptPath == ""` 避免重复扫 Pi v3 JSONL）。
   3. 在 `internal/adapter/outbound/host/claude/normalizer.go` 设置 `state.Model.Provider = "anthropic"`；在 `internal/adapter/inbound/cli/root.go` 注册 `"pi": pi.NewNormalizer()`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`CGO_ENABLED=0 go test -race -v ./internal/domain/hud ./internal/adapter/outbound/host/pi && CGO_ENABLED=0 go test -race -v -run 'TestCLIRenderHostPiEndToEnd' ./internal/adapter/inbound/cli && CGO_ENABLED=0 go test -race -v ./internal -run TestASTArchitectureBoundaries && go vet ./...`
   预期：全部通过，架构门禁零违例。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T01): add pi host normalizer, canonical provider mapping, and family-based rate-limit parser"`
 
-红转绿记录：[执行时填写]
+红转绿记录：
+- `TestCanonicalProviderMapping` | 红：桩函数恒返回 `""`，8 项子断言失败 | 绿：`feat(T01)` 10/10 通过
+- `TestPiNormalizerRateLimitFamiliesAndRetryAfter` & `TestPiNormalizerSessionStateAndGracefulDegradation` | 红：桩函数返回空 `CanonicalState` 断言失败 | 绿：`feat(T01)` 6/6 通过
+- `TestCLIRenderHostPiEndToEnd` | 红：`render --host pi` 未注册输出 `model:--` 缺少 `Sonnet 4.5` | 绿：`feat(T01)` 通过（含 `arch_test` 与 `go vet`）
 
 ---
 
