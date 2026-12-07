@@ -318,32 +318,33 @@
   - `cache.NewFileCache(rootDir string) *cache.FileCache`
   - `git.NewCollector(cache port.CacheStore, cmdTimeout time.Duration, opts ...git.Option) *git.Collector`
 
-- [ ] **步骤 1：写失败测试**（测试名 = Scenario 名）
+- [x] **步骤 1：写失败测试**（测试名 = Scenario 名）
 
   在 `internal/adapter/outbound/collector/git/collector_test.go` 编写 `TestMalformedInputOrGitTimeoutDegradesZeroExitWithoutIndexLock`：
   1. 在临时真实 Git 仓库制造 staged (`+`)、modified (`!`)、untracked (`?`) 文件，验证首次采集解析出分支名、状态位与增删行数，且 `.git/index.lock` 不存在；验证 `2s` 内未改动时直接命中缓存（注入计数包装器确认 `git` 调用次数不增加），一旦 stage 新文件导致 `.git/index` 变化则立即失效重采。
   2. 注入一个 `sleep 2` 的慢速假 `git` 可执行文件并将 `cmdTimeout` 设为 `200ms`，验证 `Collect` 在 `< 500ms` 内超时降级返回（回退直读 `.git/HEAD` 分支名且不抛致命错误）。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`go test -v ./internal/adapter/outbound/collector/git -run '^TestMalformedInputOrGitTimeoutDegradesZeroExitWithoutIndexLock$'`
   预期：断言失败（缓存命中失效或超时回退尚未实现）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. 实现 `FileCache`（目录 `0700`、临时文件 `0600` + `os.Rename` 原子替换、24h 节流清理 `>7d` 陈旧缓存）。
   2. 实现 `git.Collector`：通过 `context.WithTimeout(ctx, 200*time.Millisecond)` 运行 `git -c core.fsmonitor=false -c protocol.allow=never --no-optional-locks status --porcelain=v2 --branch --show-stash` 与 `git --no-optional-locks diff-index --numstat HEAD`（进程组超时强杀防僵尸子进程），缓存键绑定 `cwd` 并比对 `.git/HEAD` 内容与 `.git/index` 的 `ModTime().UnixNano() + Size()`；超时则直读 `.git/HEAD` 提取分支短名优雅降级。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`go test -v ./internal/adapter/outbound/collector/git -run '^TestMalformedInputOrGitTimeoutDegradesZeroExitWithoutIndexLock$' && go vet ./...`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T05): add atomic file cache and lock-free 200ms-bounded git collector"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：
+- `TestMalformedInputOrGitTimeoutDegradesZeroExitWithoutIndexLock` | 红：`git.Collector` 桩未采集仓库状态导致 `state.Git == nil` | `feat(T05): add atomic file cache and lock-free 200ms-bounded git collector`
 
 ---
 

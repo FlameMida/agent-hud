@@ -1,6 +1,9 @@
 package port
 
 import (
+	"context"
+	"time"
+
 	"github.com/maverick/agent-hud/internal/domain/config"
 	"github.com/maverick/agent-hud/internal/domain/hud"
 	"github.com/maverick/agent-hud/internal/domain/layout"
@@ -29,4 +32,18 @@ type ConfigStore interface {
 	Undo(targetProject bool, cwd string) error
 	Reset(targetProject bool, cwd string) error
 	SchemaJSON() []byte
+}
+
+// CacheStore provides atomic local file caching with permission hygiene and pruning.
+type CacheStore interface {
+	Read(bucket, key string) ([]byte, time.Time, bool)
+	WriteAtomic(bucket, key string, data []byte) error
+	PruneOlderThan(maxAge time.Duration) error
+}
+
+// Collector populates one or more segments of CanonicalState on demand.
+type Collector interface {
+	Name() string
+	RequiredBy() []string
+	Collect(ctx context.Context, state *hud.CanonicalState) error
 }

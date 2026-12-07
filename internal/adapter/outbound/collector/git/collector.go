@@ -1,0 +1,323 @@
+package git
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/maverick/agent-hud/internal/domain/hud"
+	"github.com/maverick/agent-hud/internal/port"
+)
+
+const (
+	defaultCmdTimeout = 200 * time.Millisecond
+	defaultCacheTTL   = 2 * time.Second
+	cacheBucketGit    = "git"
+)
+
+// Option configures a Git Collector.
+type Option func(*Collector)
+
+// WithGitBinary overrides the git executable path.
+func WithGitBinary(path string) Option {
+	return func(c *Collector) {
+		if path != "" {
+			c.gitBin = path
+		}
+	}
+}
+
+// WithTTL overrides the cache TTL (defaults to 2s).
+func WithTTL(d time.Duration) Option {
+	return func(c *Collector) {
+		if d > 0 {
+			c.ttl = d
+		}
+	}
+}
+
+// WithExecHook registers an observer invoked before each git command execution.
+func WithExecHook(fn func(args []string)) Option {
+	return func(c *Collector) { c.onExec = fn }
+}
+
+// Collector gathers read-only Git status and diff stats with hard timeouts and cache invalidation.
+type Collector struct {
+	cache   port.CacheStore
+	timeout time.Duration
+	ttl     time.Duration
+	gitBin  string
+	onExec  func(args []string)
+}
+
+// NewCollector constructs a read-only Git Collector.
+func NewCollector(cache port.CacheStore, cmdTimeout time.Duration, opts ...Option) *Collector {
+	if cmdTimeout <= 0 {
+		cmdTimeout = defaultCmdTimeout
+	}
+	c := &Collector{
+		cache:   cache,
+		timeout: cmdTimeout,
+		ttl:     defaultCacheTTL,
+		gitBin:  "git",
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
+}
+
+// Name returns the collector name.
+func (c *Collector) Name() string { return "git" }
+
+// RequiredBy returns the segment IDs that depend on this collector.
+func (c *Collector) RequiredBy() []string { return []string{"git"} }
+
+type cachedGitEntry struct {
+	Fingerprint string      `json:"fingerprint"`
+	Info        hud.GitInfo `json:"info"`
+}
+
+// Collect populates state.Git safely without holding index locks or exceeding cmdTimeout.
+func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) error {
+	if state == nil {
+		return nil
+	}
+	cwd := strings.TrimSpace(state.Workspace.CWD)
+	if cwd == "" {
+		return nil
+	}
+
+	gitDir, isWorktree, ok := findGitDir(cwd)
+	if !ok {
+		return nil
+	}
+
+	fp := repoFingerprint(gitDir)
+
+	// 1. Check 2s TTL + (.git/HEAD + .git/index) fingerprint cache.
+	if c.cache != nil {
+		if raw, modTime, hit := c.cache.Read(cacheBucketGit, cwd); hit && time.Since(modTime) < c.ttl {
+			var entry cachedGitEntry
+			if err := json.Unmarshal(raw, &entry); err == nil && entry.Fingerprint == fp {
+				info := entry.Info
+				state.Git = &info
+				return nil
+			}
+		}
+	}
+
+	// 2. Run read-only lock-free git status within hard deadline.
+	deadlineCtx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+
+	statusArgs := []string{
+		"-c", "core.fsmonitor=false",
+		"-c", "protocol.allow=never",
+		"-c", "filter.lfs.smudge=",
+		"-c", "filter.lfs.process=",
+		"--no-optional-locks",
+		"status", "--porcelain=v2", "--branch", "--show-stash",
+	}
+	statusOut, err := c.runGit(deadlineCtx, cwd, statusArgs)
+	if err != nil {
+		// Timeout or failure: gracefully degrade by reading .git/HEAD directly.
+		if branch := readHeadBranch(gitDir); branch != "" {
+			state.Git = &hud.GitInfo{
+				Branch:     branch,
+				IsWorktree: isWorktree,
+			}
+		}
+		return nil
+	}
+
+	info := parsePorcelainV2(string(statusOut))
+	info.IsWorktree = isWorktree
+	if info.Branch == "" {
+		info.Branch = readHeadBranch(gitDir)
+	}
+
+	// 3. Collect line stats using lock-free diff-index within remaining deadline budget.
+	if deadlineCtx.Err() == nil {
+		diffArgs := []string{
+			"-c", "core.fsmonitor=false",
+			"-c", "protocol.allow=never",
+			"--no-optional-locks",
+			"diff-index", "--numstat", "HEAD",
+		}
+		if diffOut, dErr := c.runGit(deadlineCtx, cwd, diffArgs); dErr == nil {
+			added, deleted := parseNumstat(string(diffOut))
+			info.AddedLines = added
+			info.DelLines = deleted
+		}
+	}
+
+	state.Git = &info
+
+	// 4. Persist to atomic file cache.
+	if c.cache != nil {
+		if encoded, mErr := json.Marshal(cachedGitEntry{
+			Fingerprint: fp,
+			Info:        info,
+		}); mErr == nil {
+			_ = c.cache.WriteAtomic(cacheBucketGit, cwd, encoded)
+		}
+	}
+	return nil
+}
+
+func (c *Collector) runGit(ctx context.Context, dir string, args []string) ([]byte, error) {
+	if c.onExec != nil {
+		c.onExec(args)
+	}
+	cmd := exec.CommandContext(ctx, c.gitBin, args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0")
+	configureProcessGroup(cmd)
+	return cmd.Output()
+}
+
+func findGitDir(start string) (gitDir string, isWorktree bool, ok bool) {
+	dir, err := filepath.Abs(start)
+	if err != nil {
+		return "", false, false
+	}
+	for {
+		cand := filepath.Join(dir, ".git")
+		fi, sErr := os.Stat(cand)
+		if sErr == nil {
+			if fi.IsDir() {
+				return cand, false, true
+			}
+			// Worktree or submodule: .git is a text file containing "gitdir: <path>".
+			raw, rErr := os.ReadFile(cand)
+			if rErr == nil {
+				line := strings.TrimSpace(string(raw))
+				if strings.HasPrefix(line, "gitdir:") {
+					target := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+					if !filepath.IsAbs(target) {
+						target = filepath.Join(dir, target)
+					}
+					return filepath.Clean(target), true, true
+				}
+			}
+			return "", false, false
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false, false
+		}
+		dir = parent
+	}
+}
+
+func repoFingerprint(gitDir string) string {
+	headBytes, _ := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	var idxMtime, idxSize int64
+	if fi, err := os.Stat(filepath.Join(gitDir, "index")); err == nil {
+		idxMtime = fi.ModTime().UnixNano()
+		idxSize = fi.Size()
+	}
+	return fmt.Sprintf("%s|%d|%d", strings.TrimSpace(string(headBytes)), idxMtime, idxSize)
+}
+
+func readHeadBranch(gitDir string) string {
+	raw, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	if err != nil {
+		return ""
+	}
+	s := strings.TrimSpace(string(raw))
+	const refPrefix = "ref: refs/heads/"
+	if strings.HasPrefix(s, refPrefix) {
+		return strings.TrimPrefix(s, refPrefix)
+	}
+	if strings.HasPrefix(s, "ref: ") {
+		return filepath.Base(strings.TrimPrefix(s, "ref: "))
+	}
+	if len(s) >= 7 {
+		return s[:7]
+	}
+	return s
+}
+
+func parsePorcelainV2(out string) hud.GitInfo {
+	var info hud.GitInfo
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "# branch.head "):
+			head := strings.TrimSpace(strings.TrimPrefix(line, "# branch.head "))
+			if head != "(detached)" {
+				info.Branch = head
+			}
+		case strings.HasPrefix(line, "# branch.oid "):
+			if info.Branch == "" {
+				oid := strings.TrimSpace(strings.TrimPrefix(line, "# branch.oid "))
+				if oid != "(initial)" && len(oid) >= 7 {
+					info.Branch = oid[:7]
+				}
+			}
+		case strings.HasPrefix(line, "# branch.ab "):
+			fields := strings.Fields(strings.TrimPrefix(line, "# branch.ab "))
+			for _, f := range fields {
+				if strings.HasPrefix(f, "+") {
+					info.Ahead, _ = strconv.Atoi(strings.TrimPrefix(f, "+"))
+				} else if strings.HasPrefix(f, "-") {
+					info.Behind, _ = strconv.Atoi(strings.TrimPrefix(f, "-"))
+				}
+			}
+		case strings.HasPrefix(line, "# stash "):
+			info.Stashed, _ = strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "# stash ")))
+		case strings.HasPrefix(line, "1 ") || strings.HasPrefix(line, "2 "):
+			fields := strings.Fields(line)
+			if len(fields) >= 2 && len(fields[1]) == 2 {
+				x, y := fields[1][0], fields[1][1]
+				if x != '.' {
+					info.Staged++
+					info.Dirty = true
+				}
+				if y == 'D' {
+					info.Deleted++
+					info.Dirty = true
+				} else if y != '.' {
+					info.Modified++
+					info.Dirty = true
+				}
+			}
+		case strings.HasPrefix(line, "u "):
+			info.Modified++
+			info.Dirty = true
+		case strings.HasPrefix(line, "? "):
+			info.Untracked++
+			info.Dirty = true
+		}
+	}
+	return info
+}
+
+func parseNumstat(out string) (added, deleted int) {
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Split(line, "\t")
+		if len(fields) < 3 {
+			continue
+		}
+		if a, err := strconv.Atoi(strings.TrimSpace(fields[0])); err == nil {
+			added += a
+		}
+		if d, err := strconv.Atoi(strings.TrimSpace(fields[1])); err == nil {
+			deleted += d
+		}
+	}
+	return added, deleted
+}
