@@ -336,4 +336,6 @@
 
 ## 执行记录
 
-（执行时填写：工作区与分支、偏差、任务外发现、Requirement 对账、交付方式）
+- **隔离工作区**：`/Users/maverick/workspace/agent-hud/.worktrees/plan/2026-12-07-03-daemon-and-pi-adapter`
+- **分支**：`plan/2026-12-07-03-daemon-and-pi-adapter`（起点提交：`5f0c9e8`）
+- **偏差与任务外发现**：（无）
