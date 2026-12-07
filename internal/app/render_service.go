@@ -16,16 +16,17 @@ const collectorBudget = 700 * time.Millisecond
 
 // RenderService orchestrates host normalization, lazy collector scheduling, layout building, and emission.
 type RenderService struct {
-	hosts        map[string]port.HostNormalizer
-	cfgStore     port.ConfigStore
-	collectors   []port.Collector
-	customRunner port.CustomSegmentRunner
-	ledger       port.LedgerStore
-	quotaSnap    port.QuotaSnapshotStore
-	builder      *layout.Builder
-	emitter      port.TargetEmitter
-	tr           port.Translator
-	nowFn        func() time.Time
+	hosts         map[string]port.HostNormalizer
+	cfgStore      port.ConfigStore
+	collectors    []port.Collector
+	customRunner  port.CustomSegmentRunner
+	ledger        port.LedgerStore
+	quotaSnap     port.QuotaSnapshotStore
+	builder       *layout.Builder
+	emitter       port.TargetEmitter
+	namedEmitters map[string]port.TargetEmitter
+	tr            port.Translator
+	nowFn         func() time.Time
 }
 
 // NewRenderService constructs a RenderService with explicit port dependencies.
@@ -58,6 +59,42 @@ func NewRenderService(
 // SetCustomSegmentRunner configures a dynamic global custom segment runner.
 func (s *RenderService) SetCustomSegmentRunner(r port.CustomSegmentRunner) {
 	s.customRunner = r
+}
+
+// SetNamedEmitter registers an additional named TargetEmitter (e.g., "uitree", "ansi").
+func (s *RenderService) SetNamedEmitter(format string, e port.TargetEmitter) {
+	key := strings.ToLower(strings.TrimSpace(format))
+	if key == "" || e == nil {
+		return
+	}
+	if s.namedEmitters == nil {
+		s.namedEmitters = make(map[string]port.TargetEmitter)
+	}
+	s.namedEmitters[key] = e
+}
+
+func (s *RenderService) selectEmitter(hostID, requestedFormat string) port.TargetEmitter {
+	fmtKey := strings.ToLower(strings.TrimSpace(requestedFormat))
+	if fmtKey == "" {
+		if hostID == "codex" {
+			fmtKey = "uitree"
+		} else {
+			fmtKey = "ansi"
+		}
+	}
+	if e, ok := s.namedEmitters[fmtKey]; ok && e != nil {
+		return e
+	}
+	if fmtKey == "ansi" {
+		return s.emitter
+	}
+	// Fallback for unrecognized format on render: prefer host's natural emitter.
+	if hostID == "codex" {
+		if e, ok := s.namedEmitters["uitree"]; ok && e != nil {
+			return e
+		}
+	}
+	return s.emitter
 }
 
 // Render executes a single HUD render pass with narrow-aware lazy collector pruning and zero-failure fallback.
@@ -234,10 +271,11 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 		ir.Notice = notice
 	}
 
-	if s.emitter == nil {
+	targetEmitter := s.selectEmitter(hostID, req.Format)
+	if targetEmitter == nil {
 		return nil, nil
 	}
-	out, err := s.emitter.Emit(ir, effProfile.EffectiveTheme(), widthBudget)
+	out, err := targetEmitter.Emit(ir, effProfile.EffectiveTheme(), widthBudget)
 	if err != nil {
 		return nil, nil
 	}

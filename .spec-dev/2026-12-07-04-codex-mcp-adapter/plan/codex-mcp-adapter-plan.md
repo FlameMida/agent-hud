@@ -125,7 +125,7 @@
   - `uitree.MeasureTree(rawJSON []byte) (TreeStats, error)`（校验/统计 JSON 字节、非空节点数、最大深度、叶子 UTF-8 字节）
   - `RenderService.SetNamedEmitter(format string, e port.TargetEmitter)` / `PreviewService.SetNamedEmitter(format string, e port.TargetEmitter)`
 
-- [ ] **步骤 1：写失败测试**（测试名对齐 Scenario）
+- [x] **步骤 1：写失败测试**（测试名对齐 Scenario）
 
   1. `internal/adapter/outbound/emitter/uitree/emitter_test.go`：
      - `TestUiTreeVersionGatedColAndLegacyWrapFallback`：2 行（首行含 `Left`+`Right`）+ `Notice`，分别用 `"0.174.0"`、`"0.174.0-alpha.1"`、`"0.173.9"`、`""` 断言仅 `"0.174.0"` 输出根 `col(gap=0)`，其余输出根 `row(wrap="wrap")` 且树中不含 `col`，且均含 `Notice` 警告文本与首行 `justify=="between"`。
@@ -134,26 +134,30 @@
   2. `internal/adapter/inbound/cli/codex_render_preview_test.go`：
      - `TestCLIRenderAndPreviewHostCodexFormats`：测试 `render --host codex`、`render --host codex --format ansi`、`render --host codex --format bad`（均退出 `0`）与 `preview --host codex --width 120`、`preview --host codex --format uitree`（含 `col` 根）、`preview --host codex --format bad`（退出 `2`）。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`CGO_ENABLED=0 go test -race -v ./internal/adapter/outbound/emitter/uitree ./internal/adapter/inbound/cli -run 'TestUiTree|TestCLIRenderAndPreviewHostCodexFormats'`
   预期：`uitree` 桩返回空 / CLI 拒绝 `codex` 或缺少 `--format` 导致断言失败。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. 实现 `uitree/color.go`、`uitree/limits.go`、`uitree/emitter.go`（合并相邻同样式 `Span`、处理 `Notice`、`http(s)` 校验 `<= 8192B`、确定性四项硬上限裁剪）。
   2. 在 `port/inbound.go` 为 `RenderRequest`/`PreviewRequest` 加 `Format`；更新 `RenderService` 与 `PreviewService` 支持命名发射器与 `codex` 样例状态（`HostVersion="0.174.0"`）；在 `cli/root.go` 注入 `uitree.NewEmitter()` 与 `--format`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`CGO_ENABLED=0 go test -race -v ./internal/adapter/outbound/emitter/uitree ./internal/adapter/inbound/cli -run 'TestUiTree|TestCLIRenderAndPreviewHostCodexFormats' && CGO_ENABLED=0 go test -race -v ./internal -run TestASTArchitectureBoundaries && go vet ./... && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/agent-hud`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T02): add version-gated UiTreeEmitter, hard-limit guard, and codex render/preview formats"`
 
 红转绿记录：
+- `TestUiTreeVersionGatedColAndLegacyWrapFallback` | 红：桩返回 `null` | 绿：`feat(T02)` 通过
+- `TestUiTreeThemeAdaptiveAndExplicitColorOverrides` | 红：桩返回 `null` | 绿：`feat(T02)` 通过（测 `Git="bright_green"` 偏离默认值转 `#55FF55`）
+- `TestUiTreeLinkGuardSanitizationAndHardLimits` | 红：桩返回 `null` | 绿：`feat(T02)` 通过
+- `TestCLIRenderAndPreviewHostCodexFormats` | 红：`render --host codex` 输出 ANSI 非 JSON | 绿：`feat(T02)` 通过（含 `arch_test`/`go vet`/Windows 交叉编译）
 
 ---
 

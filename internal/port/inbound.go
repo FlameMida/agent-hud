@@ -19,6 +19,7 @@ type RenderRequest struct {
 	WidthOverride int
 	ConfigPath    string
 	CWD           string
+	Format        string // "", "ansi", or "uitree" (empty auto-selects "uitree" for codex, "ansi" otherwise)
 }
 
 // RenderUseCase renders a normalized HUD statusline for a host.
@@ -34,6 +35,7 @@ type PreviewRequest struct {
 	Locale    string
 	HUDLocale string
 	Icons     string
+	Format    string // "", "ansi", or "uitree"
 	CWD       string
 	Env       map[string]string
 }

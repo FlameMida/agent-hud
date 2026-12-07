@@ -13,10 +13,11 @@ import (
 
 // PreviewService renders deterministic sample states using effective config.jsonc plus CLI overrides.
 type PreviewService struct {
-	cfgStore port.ConfigStore
-	builder  *layout.Builder
-	emitter  port.TargetEmitter
-	tr       port.Translator
+	cfgStore      port.ConfigStore
+	builder       *layout.Builder
+	emitter       port.TargetEmitter
+	namedEmitters map[string]port.TargetEmitter
+	tr            port.Translator
 }
 
 // NewPreviewService constructs a PreviewService.
@@ -29,6 +30,18 @@ func NewPreviewService(cfgStore port.ConfigStore, builder *layout.Builder, emitt
 	}
 }
 
+// SetNamedEmitter registers an additional named TargetEmitter (e.g., "uitree").
+func (s *PreviewService) SetNamedEmitter(format string, e port.TargetEmitter) {
+	key := strings.ToLower(strings.TrimSpace(format))
+	if key == "" || e == nil {
+		return
+	}
+	if s.namedEmitters == nil {
+		s.namedEmitters = make(map[string]port.TargetEmitter)
+	}
+	s.namedEmitters[key] = e
+}
+
 // Preview renders a sample HUD honoring config.jsonc (locale, hudLocale, preset, theme, metrics)
 // overridden by any explicitly provided CLI request flags.
 func (s *PreviewService) Preview(_ context.Context, req port.PreviewRequest) ([]byte, error) {
@@ -36,8 +49,21 @@ func (s *PreviewService) Preview(_ context.Context, req port.PreviewRequest) ([]
 	if hostID == "" {
 		hostID = "claude"
 	}
-	if hostID != "claude" && hostID != "agy" && hostID != "pi" {
-		return nil, fmt.Errorf("invalid host %q (expected claude, agy, or pi)", req.HostID)
+	if hostID != "claude" && hostID != "agy" && hostID != "pi" && hostID != "codex" {
+		return nil, fmt.Errorf("invalid host %q (expected claude, agy, pi, or codex)", req.HostID)
+	}
+
+	targetEmitter := s.emitter
+	if fmtReq := strings.ToLower(strings.TrimSpace(req.Format)); fmtReq != "" && fmtReq != "ansi" {
+		if fmtReq == "uitree" {
+			if e, ok := s.namedEmitters["uitree"]; ok && e != nil {
+				targetEmitter = e
+			} else {
+				return nil, fmt.Errorf("uitree emitter unavailable")
+			}
+		} else {
+			return nil, fmt.Errorf("invalid format %q (expected ansi or uitree)", req.Format)
+		}
 	}
 
 	if req.Width < 0 {
@@ -91,12 +117,13 @@ func (s *PreviewService) Preview(_ context.Context, req port.PreviewRequest) ([]
 
 	state := sampleState(hostID, width)
 	ir := s.builder.Build(state, prof, width)
-	return s.emitter.Emit(ir, prof.EffectiveTheme(), width)
+	return targetEmitter.Emit(ir, prof.EffectiveTheme(), width)
 }
 
 func sampleState(hostID string, width int) hud.CanonicalState {
 	modelName := "Opus 4.6"
 	provider := "anthropic"
+	hostVersion := ""
 	switch hostID {
 	case "agy":
 		modelName = "Gemini 4 Carbon"
@@ -104,6 +131,10 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 	case "pi":
 		modelName = "Sonnet 4.5"
 		provider = "anthropic"
+	case "codex":
+		modelName = "GPT-5.4"
+		provider = "openai"
+		hostVersion = "0.174.0"
 	}
 	return hud.CanonicalState{
 		HostID:      hostID,
@@ -184,7 +215,8 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 			SandboxOn:    true,
 		},
 		Session: &hud.SessionMeta{
-			Title: "六边形分层设计",
+			Title:       "六边形分层设计",
+			HostVersion: hostVersion,
 		},
 	}
 }

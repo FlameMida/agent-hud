@@ -1,0 +1,279 @@
+package uitree
+
+import (
+	"net/url"
+	"strings"
+
+	"github.com/maverick/agent-hud/internal/domain/config"
+	"github.com/maverick/agent-hud/internal/domain/layout"
+)
+
+type element struct {
+	Type     string `json:"type"`
+	Props    any    `json:"props,omitempty"`
+	Children []any  `json:"children"`
+}
+
+type rowProps struct {
+	Gap     int    `json:"gap"`
+	Wrap    string `json:"wrap,omitempty"`
+	Justify string `json:"justify,omitempty"`
+}
+
+type colProps struct {
+	Gap int `json:"gap"`
+}
+
+type textProps struct {
+	Color  string `json:"color,omitempty"`
+	Weight string `json:"weight,omitempty"`
+}
+
+type linkProps struct {
+	Href string `json:"href"`
+}
+
+// Emitter serializes LayoutIR into Codex CLI UiTree JSON.
+type Emitter struct{}
+
+// NewEmitter creates a Codex UiTree target emitter.
+func NewEmitter() *Emitter {
+	return &Emitter{}
+}
+
+// Emit serializes LayoutIR into Codex UiTree JSON constrained by Codex version gates and hard limits.
+func (e *Emitter) Emit(ir layout.LayoutIR, theme config.ThemeSpec, _ int) ([]byte, error) {
+	if theme.Colors == (config.ColorPalette{}) {
+		theme.Colors = config.DefaultTheme().Colors
+	}
+	ascii := strings.EqualFold(theme.Icons, "ascii")
+	sep := ir.Separator
+	if sep == "" {
+		sep = theme.Separator
+	}
+	if sep == "" {
+		if ascii {
+			sep = " | "
+		} else {
+			sep = " │ "
+		}
+	}
+	sep = layout.SanitizeText(sep)
+
+	ellipsis := "…"
+	if ascii {
+		ellipsis = "."
+	}
+
+	var rows []*element
+	for _, r := range ir.Rows {
+		leftSpans := joinCleanedSegments(r.Left, sep)
+		rightSpans := joinCleanedSegments(r.Right, sep)
+		if len(leftSpans) == 0 && len(rightSpans) == 0 {
+			continue
+		}
+
+		leftKids := spansToChildren(leftSpans, theme)
+		rightKids := spansToChildren(rightSpans, theme)
+		if len(leftKids) == 0 && len(rightKids) == 0 {
+			continue
+		}
+
+		switch {
+		case len(leftKids) > 0 && len(rightKids) > 0:
+			leftRow := &element{
+				Type:     "row",
+				Props:    &rowProps{Gap: 0, Wrap: "wrap"},
+				Children: leftKids,
+			}
+			rightRow := &element{
+				Type:     "row",
+				Props:    &rowProps{Gap: 0, Wrap: "wrap"},
+				Children: rightKids,
+			}
+			rows = append(rows, &element{
+				Type:     "row",
+				Props:    &rowProps{Gap: 1, Justify: "between", Wrap: "wrap"},
+				Children: []any{leftRow, rightRow},
+			})
+		case len(rightKids) > 0:
+			rows = append(rows, &element{
+				Type:     "row",
+				Props:    &rowProps{Gap: 0, Justify: "end", Wrap: "wrap"},
+				Children: rightKids,
+			})
+		default:
+			rows = append(rows, &element{
+				Type:     "row",
+				Props:    &rowProps{Gap: 0, Wrap: "wrap"},
+				Children: leftKids,
+			})
+		}
+	}
+
+	if notice := layout.SanitizeText(strings.TrimSpace(ir.Notice)); notice != "" {
+		prefix := "⚠ "
+		if ascii {
+			prefix = "! "
+		}
+		noticeColor := resolveColor(layout.RoleWarn, theme)
+		var noticeChild any = prefix + notice
+		if noticeColor != "" {
+			noticeChild = &element{
+				Type:     "text",
+				Props:    &textProps{Color: noticeColor},
+				Children: []any{prefix + notice},
+			}
+		}
+		rows = append(rows, &element{
+			Type:     "row",
+			Props:    &rowProps{Gap: 0, Wrap: "wrap"},
+			Children: []any{noticeChild},
+		})
+	}
+
+	if len(rows) == 0 {
+		return []byte("null"), nil
+	}
+
+	var root *element
+	if len(rows) == 1 {
+		root = rows[0]
+	} else {
+		rowAnys := make([]any, len(rows))
+		for i, r := range rows {
+			rowAnys[i] = r
+		}
+		if SupportsCol(ir.HostVersion) {
+			root = &element{
+				Type:     "col",
+				Props:    &colProps{Gap: 0},
+				Children: rowAnys,
+			}
+		} else {
+			root = &element{
+				Type:     "row",
+				Props:    &rowProps{Gap: 3, Wrap: "wrap"},
+				Children: rowAnys,
+			}
+		}
+	}
+
+	return enforceLimits(root, ellipsis)
+}
+
+func joinCleanedSegments(segs []layout.SegmentNode, sep string) []layout.Span {
+	var out []layout.Span
+	first := true
+	for _, seg := range segs {
+		var cleaned []layout.Span
+		for _, sp := range seg.Spans {
+			txt := layout.SanitizeText(sp.Text)
+			if txt == "" {
+				continue
+			}
+			cp := sp
+			cp.Text = txt
+			cleaned = append(cleaned, cp)
+		}
+		if len(cleaned) == 0 {
+			continue
+		}
+		if !first && sep != "" {
+			out = append(out, layout.Span{
+				Kind: layout.SpanText,
+				Text: sep,
+				Role: layout.RoleSeparator,
+			})
+		}
+		out = append(out, cleaned...)
+		first = false
+	}
+	return out
+}
+
+type styledRun struct {
+	text  string
+	color string
+	bold  bool
+	href  string
+}
+
+func spansToChildren(spans []layout.Span, theme config.ThemeSpec) []any {
+	var runs []styledRun
+	for _, sp := range spans {
+		if sp.Text == "" {
+			continue
+		}
+		col := resolveColor(sp.Role, theme)
+		href := ""
+		if sp.Kind == layout.SpanLink && sp.URL != "" {
+			href = sanitizeCodexLinkHref(sp.URL)
+		}
+
+		if len(runs) > 0 {
+			last := &runs[len(runs)-1]
+			if last.color == col && last.bold == sp.Bold && last.href == href {
+				last.text += sp.Text
+				continue
+			}
+		}
+		runs = append(runs, styledRun{
+			text:  sp.Text,
+			color: col,
+			bold:  sp.Bold,
+			href:  href,
+		})
+	}
+
+	out := make([]any, 0, len(runs))
+	for _, r := range runs {
+		if r.text == "" {
+			continue
+		}
+		var inner any = r.text
+		if r.color != "" || r.bold {
+			tp := &textProps{Color: r.color}
+			if r.bold {
+				tp.Weight = "bold"
+			}
+			inner = &element{
+				Type:     "text",
+				Props:    tp,
+				Children: []any{r.text},
+			}
+		}
+		if r.href != "" {
+			out = append(out, &element{
+				Type:     "link",
+				Props:    &linkProps{Href: r.href},
+				Children: []any{inner},
+			})
+		} else {
+			out = append(out, inner)
+		}
+	}
+	return out
+}
+
+// sanitizeCodexLinkHref enforces Codex LinkHref rules:
+// absolute HTTP(S) URL without control characters, at most 8 KiB in UTF-8.
+func sanitizeCodexLinkHref(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > MaxLinkHrefBytes {
+		return ""
+	}
+	cleaned := layout.SanitizeText(trimmed)
+	if cleaned != trimmed || len(cleaned) > MaxLinkHrefBytes {
+		return ""
+	}
+	parsed, err := url.Parse(cleaned)
+	if err != nil || parsed.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	return cleaned
+}

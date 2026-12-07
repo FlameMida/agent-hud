@@ -23,6 +23,7 @@ import (
 	"github.com/maverick/agent-hud/internal/adapter/outbound/collector/transcript"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/collector/workspace"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/emitter/ansi"
+	"github.com/maverick/agent-hud/internal/adapter/outbound/emitter/uitree"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/host/agy"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/host/claude"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/host/codex"
@@ -84,6 +85,7 @@ func NewDefaultRunner(env map[string]string) *Runner {
 	binPath := paths.StableBinaryPath(env)
 
 	emitter := ansi.NewEmitter()
+	uiEmitter := uitree.NewEmitter()
 	tr, _ := i18n.NewEmbedTranslator(filepath.Join(cfgDir, "locales"))
 	cfgStore := jsonc.NewStore(cfgDir)
 	settingsStore := settings.NewJSONSettingsStore(settings.WithEnv(env))
@@ -101,7 +103,9 @@ func NewDefaultRunner(env map[string]string) *Runner {
 
 	renderSvc := app.NewRenderService(hosts, cfgStore, collectors, ledger, quotaSnap, builder, emitter, tr)
 	renderSvc.SetCustomSegmentRunner(custom.NewRunner(fileCache))
+	renderSvc.SetNamedEmitter("uitree", uiEmitter)
 	previewSvc := app.NewPreviewService(cfgStore, builder, emitter, tr)
+	previewSvc.SetNamedEmitter("uitree", uiEmitter)
 	configSvc := app.NewConfigService(cfgStore)
 	doctorSvc := app.NewDoctorService(Version, cfgStore, renderSvc, settingsStore)
 	doctorSvc.SetDaemonProber(daemonProberFunc(func(ctx context.Context) (port.DaemonCheck, error) {
@@ -169,10 +173,11 @@ func (r *Runner) runRender(ctx context.Context, args []string, stdin io.Reader, 
 
 	fs := flag.NewFlagSet("render", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	host := fs.String("host", "claude", "host identifier (claude|agy|pi)")
+	host := fs.String("host", "claude", "host identifier (claude|agy|pi|codex)")
 	width := fs.Int("width", 0, "override terminal width")
 	cfgPath := fs.String("config", "", "override config path")
 	locale := fs.String("locale", "", "override locale")
+	format := fs.String("format", "", "output format (ansi|uitree)")
 	_ = fs.Parse(args)
 
 	rawStdin := readStdinBounded(renderCtx, stdin, stdinFirstByteTimeout, stdinTotalTimeout, maxStdinBytes)
@@ -199,6 +204,7 @@ func (r *Runner) runRender(ctx context.Context, args []string, stdin io.Reader, 
 		WidthOverride: *width,
 		ConfigPath:    *cfgPath,
 		CWD:           cwd,
+		Format:        *format,
 	})
 	if err == nil && len(out) > 0 && stdout != nil {
 		_, _ = stdout.Write(out)
@@ -209,12 +215,13 @@ func (r *Runner) runRender(ctx context.Context, args []string, stdin io.Reader, 
 func (r *Runner) runPreview(ctx context.Context, args []string, stdout, stderr io.Writer, env map[string]string) int {
 	fs := flag.NewFlagSet("preview", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	host := fs.String("host", "claude", "host identifier (claude|agy|pi)")
+	host := fs.String("host", "claude", "host identifier (claude|agy|pi|codex)")
 	width := fs.Int("width", 120, "preview width in columns")
 	preset := fs.String("preset", "", "override preset name (full|compact|minimal|zen)")
 	locale := fs.String("locale", "", "override locale")
 	hudLocale := fs.String("hud-locale", "", "override HUD short-label locale")
 	icons := fs.String("icons", "", "override icon set (nerd|unicode|ascii)")
+	format := fs.String("format", "ansi", "output format (ansi|uitree)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -238,6 +245,7 @@ func (r *Runner) runPreview(ctx context.Context, args []string, stdout, stderr i
 		Locale:    *locale,
 		HUDLocale: *hudLocale,
 		Icons:     *icons,
+		Format:    *format,
 		CWD:       cwd,
 		Env:       env,
 	})
