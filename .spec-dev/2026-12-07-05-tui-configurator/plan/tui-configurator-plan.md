@@ -373,3 +373,12 @@
   - 对照屏：`final-setup-wizard-v5/index.html`、`final-inspect-popup-v5/index.html` 与 `final-tui-v5-mapping.md`，实测 120×36 与 80×28 视口下向导 Step 1 / 第三方冲突二次确认框 / Inspect 活跃态 / `2` 过滤态 / 空降级态。
   - 发现并修正：① `wizard.go` 初始使用 `Huh v2` 异步 `TitleFunc`/`OptionsFunc` 导致首帧表单主体出现空白 `┃` → 改为按当前语言同步构造 `Title`/`Description`/`Options` 并在语言切换时同步刷新；② `inspect.go` 顶栏在着色后调用 `truncateVisible` 截断 ANSI 转义序列 → 改为 `lipgloss.Style.MaxWidth(w)` 保持 ANSI 安全；③ `FallbackEmpty` 空降级模式隐藏空占位卡片，首屏直接呈现配额（含 `STALE` 标注）、费用账本与本机工作区探针；全部视口实测 `overflows=0`。
   - 剩余差异：仅终端字体与浏览器原型差异（见映射表已知偏差）。
+- **独立双子代理评审与修复（TDD 红转绿）**：
+  - 评审范围：`git diff 86474b7...0760fd6`（由独立只读 Correctness & Spec Reviewer 与 Quality & UI Restoration Reviewer 共同评审）。
+  - 全部确认的高/中级问题已先补充复现测试（`review_fixes_test.go`、`inspect_review_fixes_test.go`、`tui_review_fixes_test.go`）确认红后修复转绿（41 项定向测试与 `go vet ./...` 通过，未改任何既有提交测试断言）：
+    1. **[High] Studio AltScreen 高度越界与弹窗折行**：右侧编辑区接入 `bubbles/v2/viewport` 并将总高度严格限制在 `<= terminal height`，弹窗改为 `lipgloss.Place` 居中叠加且按钮使用 `wrapChips` 自动折行（实测 120×38 / 80×36 / 120×26 全 7 分区零越界、零水平溢出）。
+    2. **[High] Studio 完整 Schema 与编排控制**：Section 2 补齐 `J/K`（及 `Shift+Up/Down`）整行上下移动与 `layout.rows[i]`/`layout.narrow.rows[i]` 路径标注；Section 6 实现真实宿主编辑层（`base`/`claude`/`agy`/`pi`/`codex`），顶栏展示 `hostOverrides.<host>` 徽标并将第 1–5 分区编辑路由到对应宿主覆写层，归零覆写自动清除空对象；Section 7 补齐 `command`/`label`/`timeoutMs`/`cacheTTLMs` 全字段编辑与校验，删除自定义分段同步清理 `layout.rows` 与 `layout.narrow.rows` 引用。
+    3. **[High] Wizard 错误吞没、`Esc` 死循环与损坏配置守卫**：`finalizeAndSave` 返回错误且失败时不静默退出；`foreignConfirmOpen` 按 `Esc` 重建 Step 5 表单（带 `WithHeight`/`MultiSelect.Height`）彻底消除重复弹窗死循环，并展示具体备份文件路径；`setup` 与 `config --wizard` 均增加损坏 `config.jsonc` 退出 `2` 守卫；语言切换返回重建表单 `Init()`，过滤输入态不劫持 `g`/`esc`，向导预览条隐藏未绑定快捷键。
+    4. **[Med] 五语完整补齐与配置语言传递**：拆分 Section 5 六组独立警告/危急阈值文案键并迁移全部剩余硬编码文案至 5 套语言包（100% 键对齐）；`cli` 将 `config.jsonc` 生效 `locale` 透传至 `InspectOptions.Locale` 与 `WizardOptions.Locale`。
+    5. **[Med] Inspect 轮询防倍增、异步刷新与补充采集修复**：引入单调 `pollGen` 代际号与异步 `tea.Cmd` 刷新防 `p` 反复切换导致计时器翻倍及阻塞按键；补充 `State.Quotas` 回退、`ResetText` 与 `SessionUSD` 展示；修复 `mergeCollectorResult` 中 `MCP.ErrorCount` 累加翻倍及 `Tasks`/`Agents` 陈旧问题；`SessionSnapshotStore.LoadLatest` 补齐 `>24h` 过期过滤。
+    6. **[Med] Studio 导航栏宽度、`--project` 合并阈值与 `go.mod`**：`NavRail` 调宽至 `26`（内文 `navW-4`）杜绝侧栏折行；`saveDraft` 校验 `--project` 合并全局及 `hostOverrides` 阈值、`warn` 下限钳制至 `1`、`fxRateCNY` 拦截 `NaN/Inf`、脏态跳转向导前先弹窗保护；运行 `go mod tidy` 移除 4 个直接 Charm v2 依赖与 `charmbracelet/x/term` 的 `// indirect` 标记，并用 `term.IsTerminal` 替代 `ModeCharDevice`。

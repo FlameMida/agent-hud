@@ -2,8 +2,10 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -15,9 +17,15 @@ import (
 
 const wizardSchemaURL = "https://github.com/maverick/agent-hud/schemas/config.schema.json"
 
+type filteringField interface {
+	GetFiltering() bool
+}
+
 // WizardOptions configures the 5-step Huh v2 Setup Wizard.
 type WizardOptions struct {
 	CWD           string
+	Locale        string
+	BackupDir     string
 	Env           map[string]string
 	ReducedMotion bool
 }
@@ -62,15 +70,22 @@ type WizardModel struct {
 	pendingForeign     []string
 	result             WizardResult
 	errMsg             string
+	saveErr            error
 }
 
-// NewWizardModel inspects本机 hosts via DoctorUseCase (only pre-selecting Detected && !Wired && !ForeignOwner)
+// NewWizardModel inspects local hosts via DoctorUseCase (only pre-selecting Detected && !Wired && !ForeignOwner)
 // and constructs the embedded 5-step Huh v2 Setup Wizard.
 func NewWizardModel(deps Deps, opts WizardOptions) *WizardModel {
 	reduced := opts.ReducedMotion || IsReducedMotion(opts.Env)
 	initLocale := "en"
+	reqLocale := strings.TrimSpace(opts.Locale)
+	if reqLocale == "" {
+		reqLocale = "auto"
+	}
 	if deps.Translator != nil {
-		initLocale = deps.Translator.ResolveLocale("auto", opts.Env)
+		initLocale = deps.Translator.ResolveLocale(reqLocale, opts.Env)
+	} else if reqLocale != "auto" {
+		initLocale = reqLocale
 	}
 
 	m := &WizardModel{
@@ -124,6 +139,10 @@ func (m *WizardModel) resolvedLocale() string {
 }
 
 func (m *WizardModel) buildHuhForm() {
+	m.buildHuhFormAtGroup(0)
+}
+
+func (m *WizardModel) buildHuhFormAtGroup(targetGroup int) {
 	loc := m.resolvedLocale()
 	tr := m.deps.Translator
 
@@ -246,6 +265,7 @@ func (m *WizardModel) buildHuhForm() {
 		Title(tText(tr, loc, "wizard.step.5", "Step 5/5 · Host Wiring")).
 		Description(tText(tr, loc, "wizard.step.5.desc", "Optionally wire detected Agent CLI hosts.")).
 		Options(hostOpts...).
+		Height(len(hostOpts) + 2).
 		Value(&m.selectedHosts)
 
 	form := huh.NewForm(
@@ -258,8 +278,36 @@ func (m *WizardModel) buildHuhForm() {
 	if m.width > 8 {
 		form = form.WithWidth(m.width - 4)
 	}
+	formH := m.height - 14
+	if formH < 10 {
+		formH = 10
+	}
+	form = form.WithHeight(formH)
 	m.form = form
 	m.formInit = m.form.Init()
+	if targetGroup > 0 {
+		m.stepIdx = targetGroup
+		var cmds []tea.Cmd
+		if m.formInit != nil {
+			cmds = append(cmds, m.formInit)
+		}
+		for i := 0; i < targetGroup; i++ {
+			if nextCmd := m.form.NextGroup(); nextCmd != nil {
+				if msg := nextCmd(); msg != nil {
+					mdl, follow := m.form.Update(msg)
+					if f, ok := mdl.(*huh.Form); ok {
+						m.form = f
+					}
+					if follow != nil {
+						cmds = append(cmds, follow)
+					}
+				}
+			}
+		}
+		if len(cmds) > 0 {
+			m.formInit = tea.Batch(cmds...)
+		}
+	}
 }
 
 func (m *WizardModel) buildDraftProfile() config.Profile {
@@ -334,6 +382,13 @@ func (m *WizardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.Height > 0 {
 			m.height = msg.Height
+			if m.form != nil {
+				formH := m.height - 14
+				if formH < 10 {
+					formH = 10
+				}
+				m.form.WithHeight(formH)
+			}
 		}
 		return m, nil
 
@@ -355,25 +410,40 @@ func (m *WizardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			switch strings.ToLower(key) {
 			case "y":
 				m.foreignConfirmOpen = false
-				m.finalizeAndSave(true)
+				if err := m.finalizeAndSave(true); err != nil {
+					return m, nil
+				}
 				return m, tea.Quit
 			case "n":
 				m.foreignConfirmOpen = false
-				m.finalizeAndSave(false)
+				if err := m.finalizeAndSave(false); err != nil {
+					return m, nil
+				}
 				return m, tea.Quit
 			case "esc":
 				m.foreignConfirmOpen = false
-				return m, nil
+				m.errMsg = ""
+				m.saveErr = nil
+				m.buildHuhFormAtGroup(4)
+				return m, m.formInit
 			}
 			return m, nil
 		}
 
+		// Respect active Huh filter typing before intercepting global shortcuts.
+		isFiltering := false
+		if m.form != nil {
+			if ff, ok := m.form.GetFocusedField().(filteringField); ok && ff.GetFiltering() {
+				isFiltering = true
+			}
+		}
+
 		// Shortcut 'g': skip directly to full Config Studio without saving config.
-		if key == "g" {
+		if !isFiltering && key == "g" {
 			m.result.OpenStudio = true
 			return m, tea.Quit
 		}
-		if key == "esc" {
+		if !isFiltering && key == "esc" {
 			return m, tea.Quit
 		}
 	}
@@ -384,7 +454,10 @@ func (m *WizardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if f, ok := mdl.(*huh.Form); ok {
 			m.form = f
 		}
-		m.syncStepAndLiveLocale(prevLoc)
+		rebuiltCmd := m.syncStepAndLiveLocale(prevLoc)
+		if rebuiltCmd != nil {
+			cmd = tea.Batch(cmd, rebuiltCmd)
+		}
 
 		if m.form.State == huh.StateAborted {
 			return m, tea.Quit
@@ -398,9 +471,9 @@ func (m *WizardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *WizardModel) syncStepAndLiveLocale(prevLoc string) {
+func (m *WizardModel) syncStepAndLiveLocale(prevLoc string) tea.Cmd {
 	if m.form == nil {
-		return
+		return nil
 	}
 	if focused := m.form.GetFocusedField(); focused != nil {
 		switch focused.GetKey() {
@@ -424,7 +497,9 @@ func (m *WizardModel) syncStepAndLiveLocale(prevLoc string) {
 	if m.localeVal != prevLoc {
 		// Rebuild embedded form synchronously with updated locale strings while remaining on Step 1.
 		m.buildHuhForm()
+		return m.formInit
 	}
+	return nil
 }
 
 func (m *WizardModel) foreignSelectedHosts() []string {
@@ -450,14 +525,23 @@ func (m *WizardModel) handleStep5Submit() tea.Cmd {
 		m.foreignConfirmOpen = true
 		return nil
 	}
-	m.finalizeAndSave(false)
+	if err := m.finalizeAndSave(false); err != nil {
+		return nil
+	}
 	return tea.Quit
 }
 
-func (m *WizardModel) finalizeAndSave(allowForeignReplace bool) {
+func (m *WizardModel) finalizeAndSave(allowForeignReplace bool) error {
+	m.errMsg = ""
+	m.saveErr = nil
 	draft := m.buildDraftProfile()
 	if m.deps.Config != nil {
-		ed, _ := m.deps.Config.LoadEditable(m.opts.CWD, false)
+		ed, err := m.deps.Config.LoadEditable(m.opts.CWD, false)
+		if err != nil {
+			m.errMsg = err.Error()
+			m.saveErr = err
+			return err
+		}
 		// Merge wizard selections onto any existing global profile without clobbering unrelated fields.
 		merged := config.CloneProfile(ed.Profile)
 		merged.Schema = wizardSchemaURL
@@ -471,7 +555,8 @@ func (m *WizardModel) finalizeAndSave(allowForeignReplace bool) {
 
 		if _, err := m.deps.Config.SaveDraft(m.opts.CWD, false, ed.Profile, merged, ed.RawSHA256, false); err != nil {
 			m.errMsg = err.Error()
-			return
+			m.saveErr = err
+			return err
 		}
 		m.result.Saved = true
 	}
@@ -483,6 +568,7 @@ func (m *WizardModel) finalizeAndSave(allowForeignReplace bool) {
 				foreignSet[hc.Host] = true
 			}
 		}
+		var wireErrs []string
 		for _, h := range m.selectedHosts {
 			isForeign := foreignSet[h]
 			if isForeign && !allowForeignReplace {
@@ -491,11 +577,36 @@ func (m *WizardModel) finalizeAndSave(allowForeignReplace bool) {
 			if _, err := m.deps.Wire.WireWithOptions(context.Background(), h, port.WireOptions{
 				Replace: isForeign && allowForeignReplace,
 				CWD:     m.opts.CWD,
-			}); err == nil {
+			}); err != nil {
+				wireErrs = append(wireErrs, fmt.Sprintf("%s: %v", h, err))
+			} else {
 				m.result.WiredHosts = append(m.result.WiredHosts, h)
 			}
 		}
+		if len(wireErrs) > 0 {
+			err := errors.New(strings.Join(wireErrs, "; "))
+			m.errMsg = err.Error()
+			m.saveErr = err
+			return err
+		}
 	}
+	return nil
+}
+
+func (m *WizardModel) backupHintForHosts(hosts []string) string {
+	dir := strings.TrimSpace(m.opts.BackupDir)
+	if dir == "" {
+		dir = "~/.local/share/agent-hud/backups"
+	}
+	var paths []string
+	for _, h := range hosts {
+		name := strings.ToLower(h) + "-statusline.json"
+		if strings.EqualFold(h, "pi") {
+			name = "pi-wire.json"
+		}
+		paths = append(paths, filepath.Join(dir, name))
+	}
+	return strings.Join(paths, ", ")
 }
 
 // View renders the 5-step progress strip, live HUD preview, embedded Huh v2 form, and foreign confirm modal.
@@ -544,18 +655,20 @@ func (m *WizardModel) View() tea.View {
 
 	var body string
 	if m.foreignConfirmOpen {
-		boxW := minInt(w-6, 72)
+		boxW := minInt(w-6, 76)
 		if boxW < 36 {
 			boxW = 36
 		}
 		content := strings.Join([]string{
 			m.styles.ModalTitle.Render("⚠ " + tText(tr, loc, "wizard.foreign_confirm.title", "Confirm Replacing Third-Party Status Line")),
 			"",
-			fmt.Sprintf("Hosts: %s", strings.Join(m.pendingForeign, ", ")),
+			fmt.Sprintf("%s: %s", tText(tr, loc, "wizard.foreign_confirm.hosts", "Affected Hosts"), strings.Join(m.pendingForeign, ", ")),
+			fmt.Sprintf("%s: %s", tText(tr, loc, "wizard.foreign_confirm.backup_hint", "Backup Path"), m.backupHintForHosts(m.pendingForeign)),
 			tText(tr, loc, "wizard.foreign_confirm.body", "Selected host(s) already have a third-party statusLine/status_line_provider."),
 			"",
 			m.styles.Warn.Render(tText(tr, loc, "wizard.foreign_confirm.accept", "[Y] Backup & Replace")),
 			m.styles.ChipActive.Render(tText(tr, loc, "wizard.foreign_confirm.decline", "[N] Keep Untouched")),
+			m.styles.Chip.Render(tText(tr, loc, "wizard.foreign_confirm.back", "[Esc] Back to Step 5")),
 		}, "\n")
 		body = m.styles.ModalBox.Width(boxW).Render(content)
 	} else if m.form != nil {
@@ -591,7 +704,7 @@ func RunWizard(ctx context.Context, deps Deps, opts WizardOptions, in io.Reader,
 		return WizardResult{}, err
 	}
 	if wm, ok := finalModel.(*WizardModel); ok {
-		return wm.Result(), nil
+		return wm.Result(), wm.saveErr
 	}
-	return model.Result(), nil
+	return model.Result(), model.saveErr
 }

@@ -115,11 +115,19 @@ func (d PreviewDock) Render(
 		motionBadge = styles.Chip.Render("▶ " + tText(tr, locale, "tui.preview.motion_off", "Live Load: OFF"))
 	}
 
-	metaTokens := []string{
-		styles.Accent.Render(tText(tr, locale, "tui.preview.title", "Live HUD Preview")),
-		styles.Muted.Render(tText(tr, locale, "tui.preview.host", "Host")+":") + " " + strings.Join(hostPills, " "),
-		"[f] " + styles.Chip.Render(fmtLabel),
-		"[a] " + motionBadge,
+	var metaTokens []string
+	if singleLineCompact {
+		metaTokens = []string{
+			styles.Accent.Render(tText(tr, locale, "tui.preview.title", "Live HUD Preview")),
+			styles.ChipActive.Render(host),
+		}
+	} else {
+		metaTokens = []string{
+			styles.Accent.Render(tText(tr, locale, "tui.preview.title", "Live HUD Preview")),
+			styles.Muted.Render(tText(tr, locale, "tui.preview.host", "Host")+":") + " " + strings.Join(hostPills, " "),
+			"[f] " + styles.Chip.Render(fmtLabel),
+			"[a] " + motionBadge,
+		}
 	}
 	metaLine := wrapChips(metaTokens, termWidth-2)
 
@@ -157,7 +165,13 @@ func (d PreviewDock) Render(
 	var sections []string
 	sections = append(sections, metaLine)
 
-	if compactHeight {
+	if singleLineCompact {
+		w := minInt(120, innerW-4)
+		if w < 40 {
+			w = 40
+		}
+		sections = append(sections, styles.PreviewBox.Width(innerW).Render(renderCanvas(host, w, "ansi")))
+	} else if compactHeight {
 		// Auto-collapsed single-tab preview bar for terminals < 32 rows.
 		tabs := []string{
 			tText(tr, locale, "tui.preview.wide", "Wide 120"),

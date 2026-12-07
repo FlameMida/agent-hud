@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"charm.land/bubbles/v2/textinput"
+	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
@@ -49,6 +50,8 @@ type StudioModel struct {
 	height        int
 	activeSection int // 0..6
 	fieldIdx      int
+	editorVP      viewport.Model
+	manualScroll  bool
 
 	// Section 2 (Layout & Row Composer) state
 	editingNarrowRows bool
@@ -59,9 +62,10 @@ type StudioModel struct {
 	layoutSettingIdx  int
 	hideSegCursor     int
 
-	// Section 3 & Section 6 selectors
+	// Section 3, Section 6 & Section 7 selectors
 	metricScopeIdx  int
-	hostOverrideIdx int
+	hostOverrideIdx int // 0="base", 1..4=SupportedHosts
+	customSubField  int // 0=command, 1=label, 2=timeoutMs, 3=cacheTTLMs
 
 	// Inline text editing
 	editingText bool
@@ -73,15 +77,19 @@ type StudioModel struct {
 	preview PreviewDock
 
 	// Modals & status feedback
-	activeModal string // "", "conflict", "quit", "help"
-	toast       string
-	toastIsErr  bool
-	openWizard  bool
+	activeModal   string // "", "conflict", "quit", "help"
+	toast         string
+	toastIsErr    bool
+	openWizard    bool
+	pendingWizard bool
 }
 
 // NewStudioModel loads the target single-scope editable config and initializes StudioModel.
 func NewStudioModel(deps Deps, opts StudioOptions) (*StudioModel, error) {
 	reduced := opts.ReducedMotion || IsReducedMotion(opts.Env)
+	vp := viewport.New()
+	vp.SetWidth(88)
+	vp.SetHeight(20)
 	m := &StudioModel{
 		deps:          deps,
 		opts:          opts,
@@ -89,6 +97,7 @@ func NewStudioModel(deps Deps, opts StudioOptions) (*StudioModel, error) {
 		reducedMotion: reduced,
 		width:         120,
 		height:        38,
+		editorVP:      vp,
 		preview:       NewPreviewDock(reduced),
 		textInput:     textinput.New(),
 	}
@@ -158,6 +167,64 @@ func (m *StudioModel) previewProfile() config.Profile {
 		return merged
 	}
 	return m.draft
+}
+
+// activeEditHost returns "" when editing the base profile layer, or a host ID ("claude"|"agy"|"pi"|"codex")
+// when editing a hostOverrides.<host> layer.
+func (m *StudioModel) activeEditHost() string {
+	if m.hostOverrideIdx <= 0 || m.hostOverrideIdx > len(SupportedHosts) {
+		return ""
+	}
+	return SupportedHosts[m.hostOverrideIdx-1]
+}
+
+func (m *StudioModel) readEditTarget() config.Profile {
+	if h := m.activeEditHost(); h != "" {
+		if m.draft.HostOverrides != nil && m.draft.HostOverrides[h] != nil {
+			return *m.draft.HostOverrides[h]
+		}
+		return config.Profile{}
+	}
+	return m.draft
+}
+
+func (m *StudioModel) effectiveEditProfile() config.Profile {
+	eff := m.previewProfile()
+	if h := m.activeEditHost(); h != "" {
+		return eff.WithHostOverride(h)
+	}
+	return eff
+}
+
+func (m *StudioModel) mutateEditTarget(fn func(p *config.Profile)) {
+	if h := m.activeEditHost(); h != "" {
+		ov := m.ensureHostOverride(h)
+		fn(ov)
+		m.cleanupHostOverride(h)
+		m.preview.SetHost(h)
+	} else {
+		fn(&m.draft)
+	}
+	m.recomputeDirty()
+}
+
+func (m *StudioModel) cleanupHostOverride(host string) {
+	if m.draft.HostOverrides == nil || m.draft.HostOverrides[host] == nil {
+		return
+	}
+	if len(config.DiffProfile(config.Profile{}, *m.draft.HostOverrides[host])) == 0 {
+		delete(m.draft.HostOverrides, host)
+		if len(m.draft.HostOverrides) == 0 {
+			m.draft.HostOverrides = nil
+		}
+	}
+}
+
+func (m *StudioModel) propPath(rel string) string {
+	if h := m.activeEditHost(); h != "" {
+		return "hostOverrides." + h + "." + rel
+	}
+	return rel
 }
 
 // Draft returns a deep copy of the current in-memory draft Profile.
@@ -281,11 +348,23 @@ func (m *StudioModel) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "1", "2", "3", "4", "5", "6", "7":
 		m.activeSection = int(key[0] - '1')
 		m.fieldIdx = 0
+		m.customSubField = 0
+		m.manualScroll = false
+		m.editorVP.GotoTop()
 		m.toast = ""
+		return m, nil
+	case "pgdown":
+		m.editorVP.HalfPageDown()
+		m.manualScroll = true
+		return m, nil
+	case "pgup":
+		m.editorVP.HalfPageUp()
+		m.manualScroll = true
 		return m, nil
 	}
 
 	// 4. Section-specific navigation & mutations.
+	m.manualScroll = false
 	var handled bool
 	switch m.activeSection {
 	case 0:
@@ -324,23 +403,38 @@ func (m *StudioModel) handleModalKey(key string) (tea.Model, tea.Cmd) {
 		case "f":
 			if m.saveDraft(true) {
 				m.activeModal = ""
+				if m.pendingWizard {
+					m.pendingWizard = false
+					m.openWizard = true
+					return m, tea.Quit
+				}
 			}
 		case "esc", "c":
 			m.activeModal = ""
+			m.pendingWizard = false
 		}
 	case "quit":
 		switch strings.ToLower(key) {
 		case "s":
 			if m.saveDraft(false) {
 				m.activeModal = ""
+				if m.pendingWizard {
+					m.pendingWizard = false
+					m.openWizard = true
+				}
 				return m, tea.Quit
 			}
 			// If SaveDraft triggered conflict, activeModal is now "conflict".
 		case "d":
 			m.activeModal = ""
+			if m.pendingWizard {
+				m.pendingWizard = false
+				m.openWizard = true
+			}
 			return m, tea.Quit
 		case "esc", "c":
 			m.activeModal = ""
+			m.pendingWizard = false
 		}
 	case "help":
 		if key == "esc" || key == "?" || key == "enter" || key == "q" {
@@ -348,6 +442,12 @@ func (m *StudioModel) handleModalKey(key string) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, nil
+}
+
+func checkThresholdPairs(th config.ThresholdsSpec) bool {
+	return th.Context.Warn <= th.Context.Critical &&
+		th.Quota.Warn <= th.Quota.Critical &&
+		th.Memory.Warn <= th.Memory.Critical
 }
 
 func (m *StudioModel) saveDraft(force bool) bool {
@@ -359,13 +459,20 @@ func (m *StudioModel) saveDraft(force bool) bool {
 		m.setToast(err.Error(), true)
 		return false
 	}
-	// Validate merged effective thresholds so setting only one side never violates warn <= critical.
-	effTh := m.draft.EffectiveThresholds()
-	if effTh.Context.Warn > effTh.Context.Critical ||
-		effTh.Quota.Warn > effTh.Quota.Critical ||
-		effTh.Memory.Warn > effTh.Memory.Critical {
+	// Validate merged effective thresholds (including --project global overlay & hostOverrides)
+	// so setting only one side never violates warn <= critical.
+	eff := m.previewProfile()
+	if !checkThresholdPairs(m.draft.EffectiveThresholds()) || !checkThresholdPairs(eff.EffectiveThresholds()) {
 		m.setToast("thresholds warn must be <= critical", true)
 		return false
+	}
+	for _, h := range SupportedHosts {
+		if eff.HostOverrides != nil && eff.HostOverrides[h] != nil {
+			if !checkThresholdPairs(eff.WithHostOverride(h).EffectiveThresholds()) {
+				m.setToast(fmt.Sprintf("hostOverrides.%s thresholds warn must be <= critical", h), true)
+				return false
+			}
+		}
 	}
 
 	newSHA, err := m.deps.Config.SaveDraft(m.opts.CWD, m.opts.Project, m.base, m.draft, m.editable.RawSHA256, force)
@@ -400,7 +507,14 @@ func (m *StudioModel) undoFromDisk() {
 	m.setToast("↺ "+tText(m.deps.Translator, m.locale, "config.undone", "Configuration restored from undo backup."), false)
 }
 
-// View renders the full-screen Option A Config Studio view (AltScreen=true).
+func blockLines(s string) int {
+	if s == "" {
+		return 0
+	}
+	return strings.Count(s, "\n") + 1
+}
+
+// View renders the full-screen Option A Config Studio view (AltScreen=true) bounded to terminal height.
 func (m *StudioModel) View() tea.View {
 	tr := m.deps.Translator
 	loc := m.locale
@@ -408,8 +522,12 @@ func (m *StudioModel) View() tea.View {
 	if w <= 0 {
 		w = 120
 	}
+	h := m.height
+	if h <= 0 {
+		h = 38
+	}
 
-	// 1. Header bar: Title + Scope Pill + Dirty/Saved Pill
+	// 1. Header bar: Title + Scope Pill + Optional Host Layer Pill + Dirty/Saved Pill
 	scopePill := m.styles.BadgeGlobal.Render(tText(tr, loc, "tui.scope.global", "Global Config"))
 	if m.opts.Project {
 		scopePill = m.styles.BadgeProject.Render(tText(tr, loc, "tui.scope.project", "Workspace Config (--project)"))
@@ -418,9 +536,17 @@ func (m *StudioModel) View() tea.View {
 	if m.dirty {
 		statusPill = m.styles.BadgeDirty.Render("● " + tText(tr, loc, "tui.dirty", "UNSAVED"))
 	}
-	header := m.styles.HeaderBar.Width(w).Render(
-		m.styles.Title.Render(tText(tr, loc, "tui.title", "agent-hud Config Studio")) + "  " + scopePill + "  " + statusPill,
-	)
+	headerParts := []string{
+		m.styles.Title.Render(tText(tr, loc, "tui.title", "agent-hud Config Studio")),
+		scopePill,
+	}
+	if editHost := m.activeEditHost(); editHost != "" {
+		headerParts = append(headerParts, m.styles.BadgeAccent.Render(
+			tText(tr, loc, "tui.layer.override_badge", "Layer")+": hostOverrides."+editHost,
+		))
+	}
+	headerParts = append(headerParts, statusPill)
+	header := m.styles.HeaderBar.Width(w).MaxWidth(w).Render(strings.Join(headerParts, "  "))
 
 	// 2. Top Full-Width Live Preview Dock (Option A)
 	previewStr := m.preview.Render(
@@ -431,13 +557,67 @@ func (m *StudioModel) View() tea.View {
 		loc,
 		m.previewProfile(),
 		w,
-		m.height,
+		h,
 		false,
 	)
 
-	// 3. Bottom Workspace: Left 7-Section Nav Rail (or compact strip on <90 cols) + Right Editor Pane
+	// 3. Bottom chrome: optional inline edit bar, optional toast, and footer
+	var bottomParts []string
+	if m.editingText {
+		editBar := m.styles.ActionBar.Width(w - 2).Render(
+			fmt.Sprintf("%s %s: %s  %s  %s",
+				tText(tr, loc, "tui.edit.bar", "Edit"),
+				m.editProp,
+				m.textInput.View(),
+				tText(tr, loc, "tui.edit.apply", "[Enter] Apply"),
+				tText(tr, loc, "tui.edit.cancel", "[Esc] Cancel"),
+			),
+		)
+		bottomParts = append(bottomParts, editBar)
+	}
+	if m.toast != "" {
+		toastLine := truncateVisible(" "+m.toast, w-2)
+		if m.toastIsErr {
+			bottomParts = append(bottomParts, m.styles.ToastErr.Render(toastLine))
+		} else {
+			bottomParts = append(bottomParts, m.styles.ToastOK.Render(toastLine))
+		}
+	}
+	footer := m.styles.Footer.Width(w).MaxWidth(w).Render(
+		truncateVisible(tText(tr, loc, "tui.footer", "[1-7] Sections  [Ctrl+S] Save  [Ctrl+Z] Undo  [?] Help  [q] Quit"), w-2),
+	)
+	bottomParts = append(bottomParts, footer)
+	bottomBlock := strings.Join(bottomParts, "\n")
+	bottomH := blockLines(bottomBlock)
+
+	// 4. Active modal overlay: centered inside remaining AltScreen viewport without ever clipping!
+	if m.activeModal != "" {
+		modalBox := renderModalOverlay(tr, m.styles, loc, m.activeModal, w)
+		modalLines := blockLines(modalBox)
+		availWithPreview := h - blockLines(header) - blockLines(previewStr) - bottomH
+		var parts []string
+		if availWithPreview >= modalLines {
+			parts = append(parts, header, previewStr, lipgloss.Place(w, availWithPreview, lipgloss.Center, lipgloss.Center, modalBox), bottomBlock)
+		} else {
+			availNoPreview := h - blockLines(header) - bottomH
+			if availNoPreview < modalLines {
+				availNoPreview = modalLines
+			}
+			parts = append(parts, header, lipgloss.Place(w, availNoPreview, lipgloss.Center, lipgloss.Center, modalBox), bottomBlock)
+		}
+		v := tea.NewView(strings.Join(parts, "\n"))
+		v.AltScreen = true
+		return v
+	}
+
+	// 5. Bottom Workspace: Left 7-Section Nav Rail (or compact strip on <90 cols) + Scrollable Right Editor Viewport
 	secKeys := []string{"tui.sec.1", "tui.sec.2", "tui.sec.3", "tui.sec.4", "tui.sec.5", "tui.sec.6", "tui.sec.7"}
 	secDescKeys := []string{"tui.sec.1.desc", "tui.sec.2.desc", "tui.sec.3.desc", "tui.sec.4.desc", "tui.sec.5.desc", "tui.sec.6.desc", "tui.sec.7.desc"}
+
+	bodyH := h - blockLines(header) - blockLines(previewStr) - bottomH
+	if bodyH < 4 {
+		bodyH = 4
+	}
 
 	var workspace string
 	if w < 90 {
@@ -453,17 +633,22 @@ func (m *StudioModel) View() tea.View {
 				navPills = append(navPills, m.styles.NavItem.Render(lbl))
 			}
 		}
-		editorBody := m.renderActiveSection(secKeys[m.activeSection], secDescKeys[m.activeSection], w-2)
-		workspace = wrapChips(navPills, w-2) + "\n\n" + editorBody
+		navStrip := wrapChips(navPills, w-2)
+		vpH := bodyH - blockLines(navStrip) - 1
+		if vpH < 3 {
+			vpH = 3
+		}
+		rawSec := m.renderActiveSection(secKeys[m.activeSection], secDescKeys[m.activeSection], w-2)
+		workspace = navStrip + "\n\n" + m.renderEditorViewport(rawSec, w-2, vpH)
 	} else {
-		const navW = 24
+		const navW = 26
 		var navLines []string
 		for i, k := range secKeys {
 			lbl := tText(tr, loc, k, fmt.Sprintf("%d", i+1))
 			if i == 6 && m.opts.Project {
 				lbl += " 🔒"
 			}
-			lbl = padRightVisible(truncateVisible(lbl, navW-3), navW-3)
+			lbl = padRightVisible(truncateVisible(lbl, navW-4), navW-4)
 			if i == m.activeSection {
 				navLines = append(navLines, m.styles.NavActive.Render(lbl))
 			} else {
@@ -471,41 +656,82 @@ func (m *StudioModel) View() tea.View {
 			}
 		}
 		navCol := m.styles.NavRail.Width(navW).Render(strings.Join(navLines, "\n"))
+		if nl := strings.Split(navCol, "\n"); len(nl) > bodyH {
+			navCol = strings.Join(nl[:bodyH], "\n")
+		}
 		editorW := w - navW - 2
 		if editorW < 40 {
 			editorW = 40
 		}
-		editorCol := lipgloss.NewStyle().Width(editorW).PaddingLeft(1).Render(
-			m.renderActiveSection(secKeys[m.activeSection], secDescKeys[m.activeSection], editorW-2),
-		)
+		rawSec := m.renderActiveSection(secKeys[m.activeSection], secDescKeys[m.activeSection], editorW-2)
+		vpView := m.renderEditorViewport(rawSec, editorW-2, bodyH)
+		editorCol := lipgloss.NewStyle().Width(editorW).PaddingLeft(1).Render(vpView)
 		workspace = lipgloss.JoinHorizontal(lipgloss.Top, navCol, editorCol)
 	}
 
-	// 4. Inline text edit bar or status toast + footer
-	parts := []string{header, previewStr, workspace}
-	if m.editingText {
-		editBar := m.styles.ActionBar.Width(w - 2).Render(
-			fmt.Sprintf("Edit %s: %s  [Enter] Apply  [Esc] Cancel", m.editProp, m.textInput.View()),
-		)
-		parts = append(parts, editBar)
-	}
-	if m.toast != "" {
-		if m.toastIsErr {
-			parts = append(parts, m.styles.ToastErr.Render(" "+m.toast))
-		} else {
-			parts = append(parts, m.styles.ToastOK.Render(" "+m.toast))
-		}
-	}
-	if m.activeModal != "" {
-		parts = append(parts, "", renderModalOverlay(tr, m.styles, loc, m.activeModal, w))
-	}
-	parts = append(parts, m.styles.Footer.Width(w).Render(
-		truncateVisible(tText(tr, loc, "tui.footer", "[1-7] Sections  [Ctrl+S] Save  [Ctrl+Z] Undo  [?] Help  [q] Quit"), w-2),
-	))
-
+	parts := []string{header, previewStr, workspace, bottomBlock}
 	v := tea.NewView(strings.Join(parts, "\n"))
 	v.AltScreen = true
 	return v
+}
+
+func (m *StudioModel) renderEditorViewport(rawSection string, vpW, vpH int) string {
+	if vpW < 24 {
+		vpW = 24
+	}
+	if vpH < 2 {
+		vpH = 2
+	}
+	m.editorVP.SetWidth(vpW)
+	m.editorVP.SetHeight(vpH)
+	m.editorVP.SetContent(rawSection)
+
+	if !m.manualScroll {
+		focusLine := m.findFocusedLine(rawSection)
+		yOff := m.editorVP.YOffset()
+		if focusLine < yOff {
+			m.editorVP.SetYOffset(focusLine)
+		} else if focusLine+3 >= yOff+vpH {
+			target := focusLine - vpH + 5
+			if target < 0 {
+				target = 0
+			}
+			m.editorVP.SetYOffset(target)
+		}
+	}
+	return m.editorVP.View()
+}
+
+func (m *StudioModel) findFocusedLine(rawSection string) int {
+	lines := strings.Split(stripANSISeq(rawSection), "\n")
+	if m.activeSection == 1 {
+		switch m.layoutFocus {
+		case layoutFocusRows:
+			if m.selectedRow <= 0 {
+				return 0
+			}
+			needle := fmt.Sprintf("[%d]", m.selectedRow)
+			for i, ln := range lines {
+				if strings.Contains(ln, needle) && strings.Contains(ln, "rows") {
+					return i
+				}
+			}
+			return 0
+		case layoutFocusPalette:
+			needle := tText(m.deps.Translator, m.locale, "tui.layout.palette_title", "Available Module Palette")
+			for i, ln := range lines {
+				if strings.Contains(ln, needle) {
+					return i
+				}
+			}
+		}
+	}
+	for i, ln := range lines {
+		if strings.HasPrefix(ln, "▸ ") || strings.HasPrefix(ln, "  ▸ ") {
+			return i
+		}
+	}
+	return 0
 }
 
 func (m *StudioModel) renderActiveSection(titleKey, descKey string, editorW int) string {

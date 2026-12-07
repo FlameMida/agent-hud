@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -130,8 +131,9 @@ func wrapChipLines(chips []string, maxW int) []string {
 func (m *StudioModel) renderSection1(editorW int) string {
 	tr := m.deps.Translator
 	loc := m.locale
+	eff := m.effectiveEditProfile()
 
-	curPreset := m.draft.Preset
+	curPreset := eff.Preset
 	if curPreset == "" {
 		curPreset = "full"
 	}
@@ -141,7 +143,7 @@ func (m *StudioModel) renderSection1(editorW int) string {
 		presetChips = append(presetChips, m.chipStyled(lbl, curPreset == p))
 	}
 
-	curLocale := m.draft.Locale
+	curLocale := eff.Locale
 	if curLocale == "" {
 		curLocale = "auto"
 	}
@@ -158,7 +160,7 @@ func (m *StudioModel) renderSection1(editorW int) string {
 		localeChips = append(localeChips, m.chipStyled(localeLabels[l], curLocale == l))
 	}
 
-	curHUDLocale := m.draft.HUDLocale
+	curHUDLocale := eff.HUDLocale
 	if curHUDLocale == "" {
 		curHUDLocale = "inherit"
 	}
@@ -176,9 +178,9 @@ func (m *StudioModel) renderSection1(editorW int) string {
 	}
 
 	return strings.Join([]string{
-		m.renderFormRow(tText(tr, loc, "tui.field.preset", "Layout Preset"), "preset", presetChips, editorW, m.fieldIdx == 0),
-		m.renderFormRow(tText(tr, loc, "tui.field.locale", "UI Language"), "locale", localeChips, editorW, m.fieldIdx == 1),
-		m.renderFormRow(tText(tr, loc, "tui.field.hud_locale", "HUD Short-Label Language"), "hudLocale", hudChips, editorW, m.fieldIdx == 2),
+		m.renderFormRow(tText(tr, loc, "tui.field.preset", "Layout Preset"), m.propPath("preset"), presetChips, editorW, m.fieldIdx == 0),
+		m.renderFormRow(tText(tr, loc, "tui.field.locale", "UI Language"), m.propPath("locale"), localeChips, editorW, m.fieldIdx == 1),
+		m.renderFormRow(tText(tr, loc, "tui.field.hud_locale", "HUD Short-Label Language"), m.propPath("hudLocale"), hudChips, editorW, m.fieldIdx == 2),
 		m.renderFormRow(tText(tr, loc, "tui.field.setup_wizard", "Guided Setup Wizard"), "agent-hud setup",
 			[]string{m.chipStyled(tText(tr, loc, "tui.opt.run_wizard", "Open Setup Wizard →"), m.fieldIdx == 3)},
 			editorW, m.fieldIdx == 3),
@@ -202,35 +204,43 @@ func (m *StudioModel) handleSection1Key(key string) bool {
 		if key == "left" {
 			delta = -1
 		}
+		eff := m.effectiveEditProfile()
 		switch m.fieldIdx {
 		case 0: // preset
-			cur := m.draft.Preset
+			cur := eff.Preset
 			if cur == "" {
 				cur = "full"
 			}
-			m.draft.Preset = cycleOption(PresetOptions, cur, delta)
-			m.recomputeDirty()
+			next := cycleOption(PresetOptions, cur, delta)
+			m.mutateEditTarget(func(p *config.Profile) { p.Preset = next })
 			return true
 		case 1: // locale
-			cur := m.draft.Locale
+			cur := eff.Locale
 			if cur == "" {
 				cur = "auto"
 			}
-			m.draft.Locale = cycleOption(LocaleOptions, cur, delta)
-			m.refreshLocale()
-			m.recomputeDirty()
+			next := cycleOption(LocaleOptions, cur, delta)
+			m.mutateEditTarget(func(p *config.Profile) { p.Locale = next })
+			if m.activeEditHost() == "" {
+				m.refreshLocale()
+			}
 			return true
 		case 2: // hudLocale
-			cur := m.draft.HUDLocale
+			cur := eff.HUDLocale
 			if cur == "" {
 				cur = "inherit"
 			}
-			m.draft.HUDLocale = cycleOption(HUDLocaleOptions, cur, delta)
-			m.recomputeDirty()
+			next := cycleOption(HUDLocaleOptions, cur, delta)
+			m.mutateEditTarget(func(p *config.Profile) { p.HUDLocale = next })
 			return true
-		case 3: // open setup wizard
+		case 3: // open setup wizard (guard dirty changes first)
 			if key == "enter" || key == " " || key == "space" {
-				m.openWizard = true
+				if m.dirty {
+					m.pendingWizard = true
+					m.activeModal = "quit"
+				} else {
+					m.openWizard = true
+				}
 				return true
 			}
 		}
@@ -249,36 +259,45 @@ func (m *StudioModel) activeMetricScope() string {
 
 func (m *StudioModel) currentMetricSpec() config.MetricDisplaySpec {
 	scope := m.activeMetricScope()
+	target := m.readEditTarget()
 	if scope == "default" {
-		return m.draft.Metrics.Default
+		return target.Metrics.Default
 	}
-	if m.draft.Metrics.Modules != nil {
-		return m.draft.Metrics.Modules[scope]
+	if target.Metrics.Modules != nil {
+		return target.Metrics.Modules[scope]
 	}
 	return config.MetricDisplaySpec{}
 }
 
 func (m *StudioModel) mutateCurrentMetricSpec(fn func(spec *config.MetricDisplaySpec)) {
 	scope := m.activeMetricScope()
-	if scope == "default" {
-		fn(&m.draft.Metrics.Default)
-	} else {
-		if m.draft.Metrics.Modules == nil {
-			m.draft.Metrics.Modules = make(map[string]config.MetricDisplaySpec)
+	m.mutateEditTarget(func(p *config.Profile) {
+		if scope == "default" {
+			fn(&p.Metrics.Default)
+		} else {
+			if p.Metrics.Modules == nil {
+				p.Metrics.Modules = make(map[string]config.MetricDisplaySpec)
+			}
+			spec := p.Metrics.Modules[scope]
+			fn(&spec)
+			if spec == (config.MetricDisplaySpec{}) {
+				delete(p.Metrics.Modules, scope)
+				if len(p.Metrics.Modules) == 0 {
+					p.Metrics.Modules = nil
+				}
+			} else {
+				p.Metrics.Modules[scope] = spec
+			}
 		}
-		spec := m.draft.Metrics.Modules[scope]
-		fn(&spec)
-		m.draft.Metrics.Modules[scope] = spec
-	}
-	m.recomputeDirty()
+	})
 }
 
 func (m *StudioModel) metricPropPrefix() string {
 	scope := m.activeMetricScope()
 	if scope == "default" {
-		return "metrics.default"
+		return m.propPath("metrics.default")
 	}
-	return "metrics.modules." + scope
+	return m.propPath("metrics.modules." + scope)
 }
 
 func (m *StudioModel) renderSection3(editorW int) string {
@@ -286,6 +305,8 @@ func (m *StudioModel) renderSection3(editorW int) string {
 	loc := m.locale
 	scope := m.activeMetricScope()
 	spec := m.currentMetricSpec()
+	effSpec := m.effectiveEditProfile().MetricSpecFor(scope)
+	target := m.readEditTarget()
 	prefix := m.metricPropPrefix()
 
 	var scopeChips []string
@@ -293,7 +314,7 @@ func (m *StudioModel) renderSection3(editorW int) string {
 		lbl := tText(tr, loc, "tui.opt.metric_default", "Global Default") + " (default)"
 		if sc != "default" {
 			lbl = fmt.Sprintf("%s (%s)", moduleDisplayName(tr, loc, sc), sc)
-			if modSpec, ok := m.draft.Metrics.Modules[sc]; ok && modSpec != (config.MetricDisplaySpec{}) {
+			if modSpec, ok := target.Metrics.Modules[sc]; ok && modSpec != (config.MetricDisplaySpec{}) {
 				lbl = "● " + lbl
 			}
 		}
@@ -301,7 +322,7 @@ func (m *StudioModel) renderSection3(editorW int) string {
 	}
 
 	valOpts := ValueFormatOptions
-	if scope != "default" {
+	if scope != "default" || m.activeEditHost() != "" {
 		valOpts = append([]string{""}, ValueFormatOptions...)
 	}
 	var valChips []string
@@ -310,12 +331,12 @@ func (m *StudioModel) renderSection3(editorW int) string {
 		if opt != "" {
 			lbl = fmt.Sprintf("%s (%s)", tText(tr, loc, "tui.opt.val."+opt, opt), opt)
 		}
-		active := spec.ValueFormat == opt || (scope == "default" && spec.ValueFormat == "" && opt == "both")
+		active := spec.ValueFormat == opt || (scope == "default" && m.activeEditHost() == "" && spec.ValueFormat == "" && opt == "both")
 		valChips = append(valChips, m.chipStyled(lbl, active))
 	}
 
 	barOpts := BarStyleOptions
-	if scope != "default" {
+	if scope != "default" || m.activeEditHost() != "" {
 		barOpts = append([]string{""}, BarStyleOptions...)
 	}
 	var barChips []string
@@ -324,19 +345,19 @@ func (m *StudioModel) renderSection3(editorW int) string {
 		if opt != "" {
 			lbl = fmt.Sprintf("%s (%s)", tText(tr, loc, "tui.opt.bar."+opt, opt), opt)
 		}
-		active := spec.BarStyle == opt || (scope == "default" && spec.BarStyle == "" && opt == "bar")
+		active := spec.BarStyle == opt || (scope == "default" && m.activeEditHost() == "" && spec.BarStyle == "" && opt == "bar")
 		barChips = append(barChips, m.chipStyled(lbl, active))
 	}
 
 	bw := spec.BarWidth
 	bwLbl := fmt.Sprintf("%d", bw)
 	if bw == 0 {
-		bwLbl = tText(tr, loc, "tui.opt.inherit", "Inherit") + " (10)"
+		bwLbl = fmt.Sprintf("%s (%d)", tText(tr, loc, "tui.opt.inherit", "Inherit"), effSpec.BarWidth)
 	}
 	nbw := spec.NarrowBarWidth
 	nbwLbl := fmt.Sprintf("%d", nbw)
 	if nbw == 0 {
-		nbwLbl = tText(tr, loc, "tui.opt.inherit", "Inherit") + " (5)"
+		nbwLbl = fmt.Sprintf("%s (%d)", tText(tr, loc, "tui.opt.inherit", "Inherit"), effSpec.NarrowBarWidth)
 	}
 
 	filledLbl := spec.BarFilled
@@ -400,12 +421,12 @@ func (m *StudioModel) handleSection3Key(key string) bool {
 			return true
 		case 1: // valueFormat
 			opts := ValueFormatOptions
-			if scope != "default" {
+			if scope != "default" || m.activeEditHost() != "" {
 				opts = append([]string{""}, ValueFormatOptions...)
 			}
 			m.mutateCurrentMetricSpec(func(s *config.MetricDisplaySpec) {
 				cur := s.ValueFormat
-				if scope == "default" && cur == "" {
+				if scope == "default" && m.activeEditHost() == "" && cur == "" {
 					cur = "both"
 				}
 				s.ValueFormat = cycleOption(opts, cur, delta)
@@ -413,22 +434,23 @@ func (m *StudioModel) handleSection3Key(key string) bool {
 			return true
 		case 2: // barStyle
 			opts := BarStyleOptions
-			if scope != "default" {
+			if scope != "default" || m.activeEditHost() != "" {
 				opts = append([]string{""}, BarStyleOptions...)
 			}
 			m.mutateCurrentMetricSpec(func(s *config.MetricDisplaySpec) {
 				cur := s.BarStyle
-				if scope == "default" && cur == "" {
+				if scope == "default" && m.activeEditHost() == "" && cur == "" {
 					cur = "bar"
 				}
 				s.BarStyle = cycleOption(opts, cur, delta)
 			})
 			return true
 		case 3: // barWidth 1..40
+			effW := m.effectiveEditProfile().MetricSpecFor(scope).BarWidth
 			m.mutateCurrentMetricSpec(func(s *config.MetricDisplaySpec) {
 				w := s.BarWidth
 				if w == 0 {
-					w = 10
+					w = effW
 				}
 				w += delta
 				if w < 1 {
@@ -441,10 +463,11 @@ func (m *StudioModel) handleSection3Key(key string) bool {
 			})
 			return true
 		case 4: // narrowBarWidth 1..20
+			effNW := m.effectiveEditProfile().MetricSpecFor(scope).NarrowBarWidth
 			m.mutateCurrentMetricSpec(func(s *config.MetricDisplaySpec) {
 				w := s.NarrowBarWidth
 				if w == 0 {
-					w = 5
+					w = effNW
 				}
 				w += delta
 				if w < 1 {
@@ -478,11 +501,12 @@ func (m *StudioModel) handleSection3Key(key string) bool {
 			return true
 		case 7: // reset module override
 			if scope != "default" && (key == "enter" || key == " " || key == "space") {
-				delete(m.draft.Metrics.Modules, scope)
-				if len(m.draft.Metrics.Modules) == 0 {
-					m.draft.Metrics.Modules = nil
-				}
-				m.recomputeDirty()
+				m.mutateEditTarget(func(p *config.Profile) {
+					delete(p.Metrics.Modules, scope)
+					if len(p.Metrics.Modules) == 0 {
+						p.Metrics.Modules = nil
+					}
+				})
 				return true
 			}
 		}
@@ -493,7 +517,7 @@ func (m *StudioModel) handleSection3Key(key string) bool {
 // ── Section 4: Theme & 10 Semantic Colors ──────────────────────────────────────
 
 func (m *StudioModel) getColorSlot(slot string) string {
-	c := m.draft.Theme.Colors
+	c := m.readEditTarget().Theme.Colors
 	switch slot {
 	case "ok":
 		return c.OK
@@ -520,36 +544,37 @@ func (m *StudioModel) getColorSlot(slot string) string {
 }
 
 func (m *StudioModel) setColorSlot(slot, val string) {
-	c := &m.draft.Theme.Colors
-	switch slot {
-	case "ok":
-		c.OK = val
-	case "warn":
-		c.Warn = val
-	case "critical":
-		c.Critical = val
-	case "model":
-		c.Model = val
-	case "project":
-		c.Project = val
-	case "git":
-		c.Git = val
-	case "muted":
-		c.Muted = val
-	case "accent":
-		c.Accent = val
-	case "separator":
-		c.Separator = val
-	case "number":
-		c.Number = val
-	}
-	m.recomputeDirty()
+	m.mutateEditTarget(func(p *config.Profile) {
+		c := &p.Theme.Colors
+		switch slot {
+		case "ok":
+			c.OK = val
+		case "warn":
+			c.Warn = val
+		case "critical":
+			c.Critical = val
+		case "model":
+			c.Model = val
+		case "project":
+			c.Project = val
+		case "git":
+			c.Git = val
+		case "muted":
+			c.Muted = val
+		case "accent":
+			c.Accent = val
+		case "separator":
+			c.Separator = val
+		case "number":
+			c.Number = val
+		}
+	})
 }
 
 func (m *StudioModel) renderSection4(editorW int) string {
 	tr := m.deps.Translator
 	loc := m.locale
-	effTheme := m.draft.EffectiveTheme()
+	effTheme := m.effectiveEditProfile().EffectiveTheme()
 
 	var iconChips []string
 	for _, ic := range IconOptions {
@@ -561,35 +586,35 @@ func (m *StudioModel) renderSection4(editorW int) string {
 	for _, sep := range SeparatorPresets {
 		sepChips = append(sepChips, m.chipStyled(fmt.Sprintf("%q", sep), effTheme.Separator == sep))
 	}
-	sepChips = append(sepChips, m.chipStyled("[Enter] Custom", false))
+	sepChips = append(sepChips, m.chipStyled(tText(tr, loc, "tui.opt.custom", "[Enter] Custom"), false))
 
 	var rows []string
-	rows = append(rows, m.renderFormRow(tText(tr, loc, "tui.field.icons", "Icon Style"), "theme.icons", iconChips, editorW, m.fieldIdx == 0))
-	rows = append(rows, m.renderFormRow(tText(tr, loc, "tui.field.separator", "Separator"), "theme.separator", sepChips, editorW, m.fieldIdx == 1))
+	rows = append(rows, m.renderFormRow(tText(tr, loc, "tui.field.icons", "Icon Style"), m.propPath("theme.icons"), iconChips, editorW, m.fieldIdx == 0))
+	rows = append(rows, m.renderFormRow(tText(tr, loc, "tui.field.separator", "Separator"), m.propPath("theme.separator"), sepChips, editorW, m.fieldIdx == 1))
 
-	defColors := config.DefaultTheme().Colors
-	defValFor := func(slot string) string {
+	effColors := effTheme.Colors
+	effValFor := func(slot string) string {
 		switch slot {
 		case "ok":
-			return defColors.OK
+			return effColors.OK
 		case "warn":
-			return defColors.Warn
+			return effColors.Warn
 		case "critical":
-			return defColors.Critical
+			return effColors.Critical
 		case "model":
-			return defColors.Model
+			return effColors.Model
 		case "project":
-			return defColors.Project
+			return effColors.Project
 		case "git":
-			return defColors.Git
+			return effColors.Git
 		case "muted":
-			return defColors.Muted
+			return effColors.Muted
 		case "accent":
-			return defColors.Accent
+			return effColors.Accent
 		case "separator":
-			return defColors.Separator
+			return effColors.Separator
 		case "number":
-			return defColors.Number
+			return effColors.Number
 		}
 		return "default"
 	}
@@ -598,7 +623,7 @@ func (m *StudioModel) renderSection4(editorW int) string {
 		val := m.getColorSlot(slot)
 		eff := val
 		if eff == "" {
-			eff = defValFor(slot)
+			eff = effValFor(slot)
 		}
 		swatch := "■"
 		if !m.styles.NoColor {
@@ -607,7 +632,7 @@ func (m *StudioModel) renderSection4(editorW int) string {
 		display := fmt.Sprintf("%s %s [←/→ · Enter]", swatch, eff)
 		rows = append(rows, m.renderFormRow(
 			colorSlotDisplayName(tr, loc, slot),
-			"theme.colors."+slot,
+			m.propPath("theme.colors."+slot),
 			[]string{m.chipStyled(display, m.fieldIdx == i+2)},
 			editorW,
 			m.fieldIdx == i+2,
@@ -635,26 +660,26 @@ func (m *StudioModel) handleSection4Key(key string) bool {
 			delta = -1
 		}
 		if m.fieldIdx == 0 {
-			cur := m.draft.EffectiveTheme().Icons
-			m.draft.Theme.Icons = cycleOption(IconOptions, cur, delta)
-			m.recomputeDirty()
+			cur := m.effectiveEditProfile().EffectiveTheme().Icons
+			next := cycleOption(IconOptions, cur, delta)
+			m.mutateEditTarget(func(p *config.Profile) { p.Theme.Icons = next })
 			return true
 		}
 		if m.fieldIdx == 1 {
 			if key == "enter" {
-				m.startTextEdit("separator", "theme.separator", m.draft.EffectiveTheme().Separator)
+				m.startTextEdit("separator", m.propPath("theme.separator"), m.effectiveEditProfile().EffectiveTheme().Separator)
 				return true
 			}
-			cur := m.draft.EffectiveTheme().Separator
-			m.draft.Theme.Separator = cycleOption(SeparatorPresets, cur, delta)
-			m.recomputeDirty()
+			cur := m.effectiveEditProfile().EffectiveTheme().Separator
+			next := cycleOption(SeparatorPresets, cur, delta)
+			m.mutateEditTarget(func(p *config.Profile) { p.Theme.Separator = next })
 			return true
 		}
 		slotIdx := m.fieldIdx - 2
 		if slotIdx >= 0 && slotIdx < len(ColorSlots) {
 			slot := ColorSlots[slotIdx]
 			if key == "enter" {
-				m.startTextEdit("color:"+slot, "theme.colors."+slot, m.getColorSlot(slot))
+				m.startTextEdit("color:"+slot, m.propPath("theme.colors."+slot), m.getColorSlot(slot))
 				return true
 			}
 			cur := m.getColorSlot(slot)
@@ -670,9 +695,10 @@ func (m *StudioModel) handleSection4Key(key string) bool {
 func (m *StudioModel) renderSection5(editorW int) string {
 	tr := m.deps.Translator
 	loc := m.locale
-	effTh := m.draft.EffectiveThresholds()
+	eff := m.effectiveEditProfile()
+	effTh := eff.EffectiveThresholds()
 
-	curCurrency := m.draft.Cost.Currency
+	curCurrency := eff.Cost.Currency
 	if curCurrency == "" {
 		curCurrency = "$"
 	}
@@ -686,7 +712,7 @@ func (m *StudioModel) renderSection5(editorW int) string {
 		currChips = append(currChips, m.chipStyled(currLabels[c], curCurrency == c))
 	}
 
-	fx := m.draft.Cost.FXRateCNY
+	fx := eff.Cost.FXRateCNY
 	if fx <= 0 {
 		fx = 7.2
 	}
@@ -694,25 +720,25 @@ func (m *StudioModel) renderSection5(editorW int) string {
 	offLbl := tText(tr, loc, "tui.opt.bool.off", "Disabled") + " (false)"
 
 	return strings.Join([]string{
-		m.renderFormRow(tText(tr, loc, "tui.field.thresh_context", "Context Warn %"), "thresholds.context.warn",
+		m.renderFormRow(tText(tr, loc, "tui.field.thresh_context_warn", "Context Warn %"), m.propPath("thresholds.context.warn"),
 			[]string{m.chipStyled(fmt.Sprintf("%.0f%% [←/→]", effTh.Context.Warn), m.fieldIdx == 0)}, editorW, m.fieldIdx == 0),
-		m.renderFormRow(tText(tr, loc, "tui.field.thresh_context", "Context Critical %"), "thresholds.context.critical",
+		m.renderFormRow(tText(tr, loc, "tui.field.thresh_context_crit", "Context Critical %"), m.propPath("thresholds.context.critical"),
 			[]string{m.chipStyled(fmt.Sprintf("%.0f%% [←/→]", effTh.Context.Critical), m.fieldIdx == 1)}, editorW, m.fieldIdx == 1),
-		m.renderFormRow(tText(tr, loc, "tui.field.thresh_quota", "Quota Warn %"), "thresholds.quota.warn",
+		m.renderFormRow(tText(tr, loc, "tui.field.thresh_quota_warn", "Quota Warn %"), m.propPath("thresholds.quota.warn"),
 			[]string{m.chipStyled(fmt.Sprintf("%.0f%% [←/→]", effTh.Quota.Warn), m.fieldIdx == 2)}, editorW, m.fieldIdx == 2),
-		m.renderFormRow(tText(tr, loc, "tui.field.thresh_quota", "Quota Critical %"), "thresholds.quota.critical",
+		m.renderFormRow(tText(tr, loc, "tui.field.thresh_quota_crit", "Quota Critical %"), m.propPath("thresholds.quota.critical"),
 			[]string{m.chipStyled(fmt.Sprintf("%.0f%% [←/→]", effTh.Quota.Critical), m.fieldIdx == 3)}, editorW, m.fieldIdx == 3),
-		m.renderFormRow(tText(tr, loc, "tui.field.thresh_memory", "Memory Warn %"), "thresholds.memory.warn",
+		m.renderFormRow(tText(tr, loc, "tui.field.thresh_memory_warn", "Memory Warn %"), m.propPath("thresholds.memory.warn"),
 			[]string{m.chipStyled(fmt.Sprintf("%.0f%% [←/→]", effTh.Memory.Warn), m.fieldIdx == 4)}, editorW, m.fieldIdx == 4),
-		m.renderFormRow(tText(tr, loc, "tui.field.thresh_memory", "Memory Critical %"), "thresholds.memory.critical",
+		m.renderFormRow(tText(tr, loc, "tui.field.thresh_memory_crit", "Memory Critical %"), m.propPath("thresholds.memory.critical"),
 			[]string{m.chipStyled(fmt.Sprintf("%.0f%% [←/→]", effTh.Memory.Critical), m.fieldIdx == 5)}, editorW, m.fieldIdx == 5),
-		m.renderFormRow(tText(tr, loc, "tui.field.currency", "Currency"), "cost.currency", currChips, editorW, m.fieldIdx == 6),
-		m.renderFormRow(tText(tr, loc, "tui.field.fx_rate", "USD -> CNY Rate"), "cost.fxRateCNY",
+		m.renderFormRow(tText(tr, loc, "tui.field.currency", "Currency"), m.propPath("cost.currency"), currChips, editorW, m.fieldIdx == 6),
+		m.renderFormRow(tText(tr, loc, "tui.field.fx_rate", "USD -> CNY Rate"), m.propPath("cost.fxRateCNY"),
 			[]string{m.chipStyled(fmt.Sprintf("%.2f [←/→ · Enter]", fx), m.fieldIdx == 7)}, editorW, m.fieldIdx == 7),
-		m.renderFormRow(tText(tr, loc, "tui.field.show_daily", "Show Daily Spend"), "cost.showDaily",
-			[]string{m.chipStyled(onLbl, m.draft.ShowDailyEnabled()), m.chipStyled(offLbl, !m.draft.ShowDailyEnabled())}, editorW, m.fieldIdx == 8),
-		m.renderFormRow(tText(tr, loc, "tui.field.show_weekly", "Show Weekly Spend"), "cost.showWeekly",
-			[]string{m.chipStyled(onLbl, m.draft.ShowWeeklyEnabled()), m.chipStyled(offLbl, !m.draft.ShowWeeklyEnabled())}, editorW, m.fieldIdx == 9),
+		m.renderFormRow(tText(tr, loc, "tui.field.show_daily", "Show Daily Spend"), m.propPath("cost.showDaily"),
+			[]string{m.chipStyled(onLbl, eff.ShowDailyEnabled()), m.chipStyled(offLbl, !eff.ShowDailyEnabled())}, editorW, m.fieldIdx == 8),
+		m.renderFormRow(tText(tr, loc, "tui.field.show_weekly", "Show Weekly Spend"), m.propPath("cost.showWeekly"),
+			[]string{m.chipStyled(onLbl, eff.ShowWeeklyEnabled()), m.chipStyled(offLbl, !eff.ShowWeeklyEnabled())}, editorW, m.fieldIdx == 9),
 	}, "")
 }
 
@@ -736,15 +762,14 @@ func (m *StudioModel) adjustThreshold(pair *config.ThresholdPair, eff config.Thr
 		pair.Critical = crit
 	} else {
 		warn += delta
-		if warn < 0 {
-			warn = 0
+		if warn < 1 {
+			warn = 1
 		}
 		if warn > crit {
 			warn = crit
 		}
 		pair.Warn = warn
 	}
-	m.recomputeDirty()
 }
 
 func (m *StudioModel) handleSection5Key(key string) bool {
@@ -764,44 +789,57 @@ func (m *StudioModel) handleSection5Key(key string) bool {
 		if key == "left" {
 			delta = -1
 		}
-		eff := m.draft.EffectiveThresholds()
+		effProf := m.effectiveEditProfile()
+		eff := effProf.EffectiveThresholds()
 		switch m.fieldIdx {
 		case 0:
-			m.adjustThreshold(&m.draft.Thresholds.Context, eff.Context, false, float64(delta*5))
+			m.mutateEditTarget(func(p *config.Profile) {
+				m.adjustThreshold(&p.Thresholds.Context, eff.Context, false, float64(delta*5))
+			})
 			return true
 		case 1:
-			m.adjustThreshold(&m.draft.Thresholds.Context, eff.Context, true, float64(delta*5))
+			m.mutateEditTarget(func(p *config.Profile) {
+				m.adjustThreshold(&p.Thresholds.Context, eff.Context, true, float64(delta*5))
+			})
 			return true
 		case 2:
-			m.adjustThreshold(&m.draft.Thresholds.Quota, eff.Quota, false, float64(delta*5))
+			m.mutateEditTarget(func(p *config.Profile) {
+				m.adjustThreshold(&p.Thresholds.Quota, eff.Quota, false, float64(delta*5))
+			})
 			return true
 		case 3:
-			m.adjustThreshold(&m.draft.Thresholds.Quota, eff.Quota, true, float64(delta*5))
+			m.mutateEditTarget(func(p *config.Profile) {
+				m.adjustThreshold(&p.Thresholds.Quota, eff.Quota, true, float64(delta*5))
+			})
 			return true
 		case 4:
-			m.adjustThreshold(&m.draft.Thresholds.Memory, eff.Memory, false, float64(delta*5))
+			m.mutateEditTarget(func(p *config.Profile) {
+				m.adjustThreshold(&p.Thresholds.Memory, eff.Memory, false, float64(delta*5))
+			})
 			return true
 		case 5:
-			m.adjustThreshold(&m.draft.Thresholds.Memory, eff.Memory, true, float64(delta*5))
+			m.mutateEditTarget(func(p *config.Profile) {
+				m.adjustThreshold(&p.Thresholds.Memory, eff.Memory, true, float64(delta*5))
+			})
 			return true
 		case 6:
-			cur := m.draft.Cost.Currency
+			cur := effProf.Cost.Currency
 			if cur == "" {
 				cur = "$"
 			}
-			m.draft.Cost.Currency = cycleOption(CurrencyOptions, cur, delta)
-			m.recomputeDirty()
+			next := cycleOption(CurrencyOptions, cur, delta)
+			m.mutateEditTarget(func(p *config.Profile) { p.Cost.Currency = next })
 			return true
 		case 7:
 			if key == "enter" {
-				fx := m.draft.Cost.FXRateCNY
+				fx := effProf.Cost.FXRateCNY
 				if fx <= 0 {
 					fx = 7.2
 				}
-				m.startTextEdit("fxRateCNY", "cost.fxRateCNY", fmt.Sprintf("%.2f", fx))
+				m.startTextEdit("fxRateCNY", m.propPath("cost.fxRateCNY"), fmt.Sprintf("%.2f", fx))
 				return true
 			}
-			fx := m.draft.Cost.FXRateCNY
+			fx := effProf.Cost.FXRateCNY
 			if fx <= 0 {
 				fx = 7.2
 			}
@@ -809,18 +847,15 @@ func (m *StudioModel) handleSection5Key(key string) bool {
 			if fx < 0.1 {
 				fx = 0.1
 			}
-			m.draft.Cost.FXRateCNY = fx
-			m.recomputeDirty()
+			m.mutateEditTarget(func(p *config.Profile) { p.Cost.FXRateCNY = fx })
 			return true
 		case 8:
-			v := !m.draft.ShowDailyEnabled()
-			m.draft.Cost.ShowDaily = &v
-			m.recomputeDirty()
+			v := !effProf.ShowDailyEnabled()
+			m.mutateEditTarget(func(p *config.Profile) { p.Cost.ShowDaily = &v })
 			return true
 		case 9:
-			v := !m.draft.ShowWeeklyEnabled()
-			m.draft.Cost.ShowWeekly = &v
-			m.recomputeDirty()
+			v := !effProf.ShowWeeklyEnabled()
+			m.mutateEditTarget(func(p *config.Profile) { p.Cost.ShowWeekly = &v })
 			return true
 		}
 	}
@@ -828,13 +863,6 @@ func (m *StudioModel) handleSection5Key(key string) bool {
 }
 
 // ── Section 6: Per-Host Overrides ──────────────────────────────────────────────
-
-func (m *StudioModel) activeHostOverrideID() string {
-	if m.hostOverrideIdx < 0 || m.hostOverrideIdx >= len(SupportedHosts) {
-		return "claude"
-	}
-	return SupportedHosts[m.hostOverrideIdx]
-}
 
 func (m *StudioModel) getHostOverride(host string) *config.Profile {
 	if m.draft.HostOverrides == nil {
@@ -856,19 +884,35 @@ func (m *StudioModel) ensureHostOverride(host string) *config.Profile {
 func (m *StudioModel) renderSection6(editorW int) string {
 	tr := m.deps.Translator
 	loc := m.locale
-	host := m.activeHostOverrideID()
-	ov := m.getHostOverride(host)
-	prefix := "hostOverrides." + host
+	editHost := m.activeEditHost()
 
-	var hostChips []string
+	layerChips := []string{
+		m.chipStyled(tText(tr, loc, "tui.layer.base", "Base Layer")+" (base)", editHost == ""),
+	}
 	for _, h := range SupportedHosts {
 		lbl := h
 		if sub := m.getHostOverride(h); sub != nil {
 			lbl = "● " + h
 		}
-		hostChips = append(hostChips, m.chipStyled(lbl, h == host))
+		layerChips = append(layerChips, m.chipStyled(lbl, h == editHost))
 	}
 
+	targetProp := "hostOverrides"
+	if editHost != "" {
+		targetProp = "hostOverrides." + editHost
+	}
+
+	rows := []string{
+		m.renderFormRow(tText(tr, loc, "tui.field.host_target", "Active Host Layer"), targetProp, layerChips, editorW, m.fieldIdx == 0),
+		m.styles.Muted.Render("  "+tText(tr, loc, "tui.sec.6.hint", "Selecting a host layer routes Sections 1–5 edits directly into hostOverrides.<host>.")) + "\n\n",
+	}
+
+	if editHost == "" {
+		return strings.Join(rows, "")
+	}
+
+	ov := m.getHostOverride(editHost)
+	prefix := "hostOverrides." + editHost
 	inheritLbl := tText(tr, loc, "tui.opt.inherit", "Inherit Global")
 	curPreset := ""
 	curIcons := ""
@@ -906,18 +950,22 @@ func (m *StudioModel) renderSection6(editorW int) string {
 		bChips = append(bChips, m.chipStyled(lbl, curBar == bs))
 	}
 
-	return strings.Join([]string{
-		m.renderFormRow(tText(tr, loc, "tui.field.host_target", "Active Host Layer"), prefix, hostChips, editorW, m.fieldIdx == 0),
+	rows = append(rows,
 		m.renderFormRow(tText(tr, loc, "tui.field.host_override_preset", "Host Preset Override"), prefix+".preset", pChips, editorW, m.fieldIdx == 1),
 		m.renderFormRow(tText(tr, loc, "tui.field.host_override_icons", "Host Icon Override"), prefix+".theme.icons", iChips, editorW, m.fieldIdx == 2),
 		m.renderFormRow(tText(tr, loc, "tui.field.host_override_bar", "Host Bar Style Override"), prefix+".metrics.default.barStyle", bChips, editorW, m.fieldIdx == 3),
 		m.renderFormRow(tText(tr, loc, "tui.field.host_override_clear", "Clear Host Override"), prefix,
 			[]string{m.chipStyled("× "+tText(tr, loc, "tui.field.host_override_clear", "Clear Host Override"), m.fieldIdx == 4)},
 			editorW, m.fieldIdx == 4),
-	}, "")
+	)
+	return strings.Join(rows, "")
 }
 
 func (m *StudioModel) handleSection6Key(key string) bool {
+	maxField := 0
+	if m.activeEditHost() != "" {
+		maxField = 4
+	}
 	switch key {
 	case "up", "k":
 		if m.fieldIdx > 0 {
@@ -925,7 +973,7 @@ func (m *StudioModel) handleSection6Key(key string) bool {
 		}
 		return true
 	case "down", "j":
-		if m.fieldIdx < 4 {
+		if m.fieldIdx < maxField {
 			m.fieldIdx++
 		}
 		return true
@@ -934,27 +982,39 @@ func (m *StudioModel) handleSection6Key(key string) bool {
 		if key == "left" {
 			delta = -1
 		}
-		host := m.activeHostOverrideID()
-		switch m.fieldIdx {
-		case 0:
-			m.hostOverrideIdx = (m.hostOverrideIdx + delta + len(SupportedHosts)) % len(SupportedHosts)
-			m.preview.SetHost(m.activeHostOverrideID())
+		layerCount := len(SupportedHosts) + 1 // 0="base", 1..4=SupportedHosts
+		if m.fieldIdx == 0 {
+			m.hostOverrideIdx = (m.hostOverrideIdx + delta + layerCount) % layerCount
+			if h := m.activeEditHost(); h != "" {
+				m.preview.SetHost(h)
+			} else if m.fieldIdx > 0 {
+				m.fieldIdx = 0
+			}
 			return true
+		}
+		host := m.activeEditHost()
+		if host == "" {
+			return false
+		}
+		switch m.fieldIdx {
 		case 1:
 			ov := m.ensureHostOverride(host)
 			ov.Preset = cycleOption(append([]string{""}, PresetOptions...), ov.Preset, delta)
+			m.cleanupHostOverride(host)
 			m.preview.SetHost(host)
 			m.recomputeDirty()
 			return true
 		case 2:
 			ov := m.ensureHostOverride(host)
 			ov.Theme.Icons = cycleOption(append([]string{""}, IconOptions...), ov.Theme.Icons, delta)
+			m.cleanupHostOverride(host)
 			m.preview.SetHost(host)
 			m.recomputeDirty()
 			return true
 		case 3:
 			ov := m.ensureHostOverride(host)
 			ov.Metrics.Default.BarStyle = cycleOption(append([]string{""}, BarStyleOptions...), ov.Metrics.Default.BarStyle, delta)
+			m.cleanupHostOverride(host)
 			m.preview.SetHost(host)
 			m.recomputeDirty()
 			return true
@@ -986,6 +1046,62 @@ func (m *StudioModel) sortedCustomKeys() []string {
 	return keys
 }
 
+func pruneModuleFromRows(rows []config.RowSpec, target string) []config.RowSpec {
+	for i := range rows {
+		if len(rows[i].Left) > 0 {
+			var next []string
+			for _, id := range rows[i].Left {
+				if id != target {
+					next = append(next, id)
+				}
+			}
+			rows[i].Left = next
+		}
+		if len(rows[i].Right) > 0 {
+			var next []string
+			for _, id := range rows[i].Right {
+				if id != target {
+					next = append(next, id)
+				}
+			}
+			rows[i].Right = next
+		}
+	}
+	return rows
+}
+
+func pruneModuleFromProfile(p *config.Profile, target string) {
+	if p == nil {
+		return
+	}
+	if len(p.Layout.Rows) > 0 {
+		p.Layout.Rows = pruneModuleFromRows(p.Layout.Rows, target)
+	}
+	if len(p.Layout.Narrow.Rows) > 0 {
+		p.Layout.Narrow.Rows = pruneModuleFromRows(p.Layout.Narrow.Rows, target)
+	}
+	if len(p.Layout.Narrow.HideSegments) > 0 {
+		next := make([]string, 0, len(p.Layout.Narrow.HideSegments))
+		for _, id := range p.Layout.Narrow.HideSegments {
+			if id != target {
+				next = append(next, id)
+			}
+		}
+		p.Layout.Narrow.HideSegments = next
+	}
+}
+
+func (m *StudioModel) pruneCustomSegmentFromLayouts(name string) {
+	target := "custom:" + name
+	pruneModuleFromProfile(&m.draft, target)
+	for h, ov := range m.draft.HostOverrides {
+		if ov != nil {
+			pruneModuleFromProfile(ov, target)
+			m.cleanupHostOverride(h)
+		}
+	}
+}
+
 func (m *StudioModel) renderSection7(editorW int) string {
 	tr := m.deps.Translator
 	loc := m.locale
@@ -1008,26 +1124,37 @@ func (m *StudioModel) renderSection7(editorW int) string {
 		[]string{
 			m.chipStyled("[n] "+tText(tr, loc, "tui.opt.add_custom", "+ Add Custom Segment"), false),
 			m.chipStyled("[x/Del] "+tText(tr, loc, "tui.opt.del_custom", "Delete Selected"), false),
-			m.chipStyled("[Enter] Edit Command", false),
+			m.chipStyled(tText(tr, loc, "tui.custom.actions_hint", "[←/→] Field  [Enter] Edit  [n] Add  [x/Del] Delete"), false),
 		},
 		editorW,
 		false,
 	))
 
 	if len(keys) == 0 {
-		lines = append(lines, m.styles.Muted.Render("  (no custom segments defined — press [n] to add)"))
+		lines = append(lines, m.styles.Muted.Render("  "+tText(tr, loc, "tui.custom.empty", "(no custom segments defined — press [n] to add)")))
 		return strings.Join(lines, "\n")
 	}
 
+	subProps := []string{"command", "label", "timeoutMs", "cacheTTLMs"}
 	for i, k := range keys {
 		seg := m.draft.CustomSegments[k]
-		info := fmt.Sprintf("cmd=%q  label=%q  timeoutMs=%d  cacheTTLMs=%d", seg.Command, seg.Label, seg.TimeoutMs, seg.CacheTTLMs)
+		isRow := m.fieldIdx == i
+		chips := []string{
+			m.chipStyled(fmt.Sprintf("command=%q", seg.Command), isRow && m.customSubField == 0),
+			m.chipStyled(fmt.Sprintf("label=%q", seg.Label), isRow && m.customSubField == 1),
+			m.chipStyled(fmt.Sprintf("timeoutMs=%d", seg.TimeoutMs), isRow && m.customSubField == 2),
+			m.chipStyled(fmt.Sprintf("cacheTTLMs=%d", seg.CacheTTLMs), isRow && m.customSubField == 3),
+		}
+		prop := "customSegments." + k
+		if isRow && m.customSubField >= 0 && m.customSubField < len(subProps) {
+			prop += "." + subProps[m.customSubField]
+		}
 		lines = append(lines, m.renderFormRow(
 			fmt.Sprintf("custom:%s", k),
-			"customSegments."+k,
-			[]string{m.chipStyled(info, m.fieldIdx == i)},
+			prop,
+			chips,
 			editorW,
-			m.fieldIdx == i,
+			isRow,
 		))
 	}
 	return strings.Join(lines, "")
@@ -1050,12 +1177,22 @@ func (m *StudioModel) handleSection7Key(key string) bool {
 			m.fieldIdx++
 		}
 		return true
+	case "left":
+		if m.customSubField > 0 {
+			m.customSubField--
+		}
+		return true
+	case "right", "l":
+		if m.customSubField < 3 {
+			m.customSubField++
+		}
+		return true
 	case "n":
 		if m.draft.CustomSegments == nil {
 			m.draft.CustomSegments = make(map[string]config.CustomSegmentSpec)
 		}
-		name := "custom1"
-		for i := 1; i < 100; i++ {
+		var name string
+		for i := 1; ; i++ {
 			cand := fmt.Sprintf("custom%d", i)
 			if _, exists := m.draft.CustomSegments[cand]; !exists {
 				name = cand
@@ -1068,15 +1205,24 @@ func (m *StudioModel) handleSection7Key(key string) bool {
 			CacheTTLMs: 5000,
 			Label:      name,
 		}
+		for idx, k := range m.sortedCustomKeys() {
+			if k == name {
+				m.fieldIdx = idx
+				break
+			}
+		}
+		m.customSubField = 0
 		m.recomputeDirty()
 		m.startTextEdit("custom_cmd:"+name, "customSegments."+name+".command", "echo ok")
 		return true
 	case "x", "delete", "backspace":
 		if m.fieldIdx >= 0 && m.fieldIdx < len(keys) {
-			delete(m.draft.CustomSegments, keys[m.fieldIdx])
+			k := keys[m.fieldIdx]
+			delete(m.draft.CustomSegments, k)
 			if len(m.draft.CustomSegments) == 0 {
 				m.draft.CustomSegments = nil
 			}
+			m.pruneCustomSegmentFromLayouts(k)
 			if m.fieldIdx > 0 && m.fieldIdx >= len(m.draft.CustomSegments) {
 				m.fieldIdx--
 			}
@@ -1086,7 +1232,17 @@ func (m *StudioModel) handleSection7Key(key string) bool {
 	case "enter":
 		if m.fieldIdx >= 0 && m.fieldIdx < len(keys) {
 			k := keys[m.fieldIdx]
-			m.startTextEdit("custom_cmd:"+k, "customSegments."+k+".command", m.draft.CustomSegments[k].Command)
+			seg := m.draft.CustomSegments[k]
+			switch m.customSubField {
+			case 0:
+				m.startTextEdit("custom_cmd:"+k, "customSegments."+k+".command", seg.Command)
+			case 1:
+				m.startTextEdit("custom_label:"+k, "customSegments."+k+".label", seg.Label)
+			case 2:
+				m.startTextEdit("custom_timeout:"+k, "customSegments."+k+".timeoutMs", strconv.Itoa(seg.TimeoutMs))
+			case 3:
+				m.startTextEdit("custom_ttl:"+k, "customSegments."+k+".cacheTTLMs", strconv.Itoa(seg.CacheTTLMs))
+			}
 			return true
 		}
 	}
@@ -1107,8 +1263,7 @@ func (m *StudioModel) commitTextEdit(val string) error {
 		m.mutateCurrentMetricSpec(func(s *config.MetricDisplaySpec) { s.BarEmpty = val })
 		return nil
 	case target == "separator":
-		m.draft.Theme.Separator = val
-		m.recomputeDirty()
+		m.mutateEditTarget(func(p *config.Profile) { p.Theme.Separator = val })
 		return nil
 	case strings.HasPrefix(target, "color:"):
 		slot := strings.TrimPrefix(target, "color:")
@@ -1121,19 +1276,62 @@ func (m *StudioModel) commitTextEdit(val string) error {
 		return nil
 	case target == "fxRateCNY":
 		f, err := strconv.ParseFloat(trimmed, 64)
-		if err != nil || f <= 0 {
-			return fmt.Errorf("cost.fxRateCNY must be > 0")
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f <= 0 {
+			return fmt.Errorf("cost.fxRateCNY must be a finite number > 0")
 		}
-		m.draft.Cost.FXRateCNY = f
-		m.recomputeDirty()
+		m.mutateEditTarget(func(p *config.Profile) { p.Cost.FXRateCNY = f })
 		return nil
 	case strings.HasPrefix(target, "custom_cmd:"):
 		if m.opts.Project {
 			return fmt.Errorf("ADR-0003: workspace config cannot modify customSegments")
 		}
+		if trimmed == "" {
+			return fmt.Errorf("custom segment command must not be empty")
+		}
 		name := strings.TrimPrefix(target, "custom_cmd:")
 		if seg, ok := m.draft.CustomSegments[name]; ok {
 			seg.Command = trimmed
+			m.draft.CustomSegments[name] = seg
+			m.recomputeDirty()
+		}
+		return nil
+	case strings.HasPrefix(target, "custom_label:"):
+		if m.opts.Project {
+			return fmt.Errorf("ADR-0003: workspace config cannot modify customSegments")
+		}
+		name := strings.TrimPrefix(target, "custom_label:")
+		if seg, ok := m.draft.CustomSegments[name]; ok {
+			seg.Label = trimmed
+			m.draft.CustomSegments[name] = seg
+			m.recomputeDirty()
+		}
+		return nil
+	case strings.HasPrefix(target, "custom_timeout:"):
+		if m.opts.Project {
+			return fmt.Errorf("ADR-0003: workspace config cannot modify customSegments")
+		}
+		n, err := strconv.Atoi(trimmed)
+		if err != nil || n < 50 || n > 5000 {
+			return fmt.Errorf("timeoutMs must be an integer between 50 and 5000")
+		}
+		name := strings.TrimPrefix(target, "custom_timeout:")
+		if seg, ok := m.draft.CustomSegments[name]; ok {
+			seg.TimeoutMs = n
+			m.draft.CustomSegments[name] = seg
+			m.recomputeDirty()
+		}
+		return nil
+	case strings.HasPrefix(target, "custom_ttl:"):
+		if m.opts.Project {
+			return fmt.Errorf("ADR-0003: workspace config cannot modify customSegments")
+		}
+		n, err := strconv.Atoi(trimmed)
+		if err != nil || n < 0 || n > 300000 {
+			return fmt.Errorf("cacheTTLMs must be an integer between 0 and 300000")
+		}
+		name := strings.TrimPrefix(target, "custom_ttl:")
+		if seg, ok := m.draft.CustomSegments[name]; ok {
+			seg.CacheTTLMs = n
 			m.draft.CustomSegments[name] = seg
 			m.recomputeDirty()
 		}

@@ -125,16 +125,20 @@ func (s *SessionSnapshotStore) SaveIfChanged(snap port.SessionSnapshot, now time
 	return nil
 }
 
-// LoadLatest returns the most recent snapshot matching optional hostFilter and sessionID.
+// LoadLatest returns the most recent non-expired snapshot matching optional hostFilter and sessionID.
 func (s *SessionSnapshotStore) LoadLatest(hostFilter, sessionID string) (port.SessionSnapshot, bool) {
 	if s == nil || s.cacheDir == "" {
 		return port.SessionSnapshot{}, false
 	}
 	hf := strings.ToLower(strings.TrimSpace(hostFilter))
 	sf := strings.TrimSpace(sessionID)
+	nowUTC := time.Now().UTC()
 
 	records := s.readAllSorted()
 	for _, rec := range records {
+		if rec.snap.CapturedAtUnix > 0 && nowUTC.Sub(time.Unix(rec.snap.CapturedAtUnix, 0).UTC()) > sessionRetentionMaxAge {
+			continue
+		}
 		if hf != "" && !strings.EqualFold(rec.snap.HostID, hf) {
 			continue
 		}

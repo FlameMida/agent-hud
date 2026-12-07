@@ -17,10 +17,15 @@ const (
 )
 
 func (m *StudioModel) activeWideRows() []config.RowSpec {
-	if len(m.draft.Layout.Rows) > 0 {
-		return m.draft.Layout.Rows
+	target := m.readEditTarget()
+	if len(target.Layout.Rows) > 0 {
+		return target.Layout.Rows
 	}
-	preset := m.draft.Preset
+	eff := m.effectiveEditProfile()
+	if len(eff.Layout.Rows) > 0 {
+		return eff.Layout.Rows
+	}
+	preset := eff.Preset
 	if preset == "" {
 		preset = "full"
 	}
@@ -32,8 +37,13 @@ func (m *StudioModel) activeWideRows() []config.RowSpec {
 
 func (m *StudioModel) activeMatrixRows() []config.RowSpec {
 	if m.editingNarrowRows {
-		if len(m.draft.Layout.Narrow.Rows) > 0 {
-			return m.draft.Layout.Narrow.Rows
+		target := m.readEditTarget()
+		if len(target.Layout.Narrow.Rows) > 0 {
+			return target.Layout.Narrow.Rows
+		}
+		eff := m.effectiveEditProfile()
+		if len(eff.Layout.Narrow.Rows) > 0 {
+			return eff.Layout.Narrow.Rows
 		}
 		return m.activeWideRows()
 	}
@@ -41,9 +51,16 @@ func (m *StudioModel) activeMatrixRows() []config.RowSpec {
 }
 
 func (m *StudioModel) ensureEditableMatrix() *[]config.RowSpec {
+	var target *config.Profile
+	if h := m.activeEditHost(); h != "" {
+		target = m.ensureHostOverride(h)
+		m.preview.SetHost(h)
+	} else {
+		target = &m.draft
+	}
 	if m.editingNarrowRows {
-		if len(m.draft.Layout.Narrow.Rows) == 0 {
-			src := m.activeWideRows()
+		if len(target.Layout.Narrow.Rows) == 0 {
+			src := m.activeMatrixRows()
 			cp := make([]config.RowSpec, len(src))
 			for i, r := range src {
 				cp[i] = config.RowSpec{
@@ -51,11 +68,11 @@ func (m *StudioModel) ensureEditableMatrix() *[]config.RowSpec {
 					Right: append([]string(nil), r.Right...),
 				}
 			}
-			m.draft.Layout.Narrow.Rows = cp
+			target.Layout.Narrow.Rows = cp
 		}
-		return &m.draft.Layout.Narrow.Rows
+		return &target.Layout.Narrow.Rows
 	}
-	if len(m.draft.Layout.Rows) == 0 {
+	if len(target.Layout.Rows) == 0 {
 		src := m.activeWideRows()
 		cp := make([]config.RowSpec, len(src))
 		for i, r := range src {
@@ -64,9 +81,9 @@ func (m *StudioModel) ensureEditableMatrix() *[]config.RowSpec {
 				Right: append([]string(nil), r.Right...),
 			}
 		}
-		m.draft.Layout.Rows = cp
+		target.Layout.Rows = cp
 	}
-	return &m.draft.Layout.Rows
+	return &target.Layout.Rows
 }
 
 // ModulePlacement returns the 0-based row index and side ("L" or "R") if modID is placed anywhere in the active matrix.
@@ -268,6 +285,26 @@ func (m *StudioModel) deleteCurrentLayoutRow() {
 	m.recomputeDirty()
 }
 
+func (m *StudioModel) moveLayoutRow(delta int) bool {
+	rowsPtr := m.ensureEditableMatrix()
+	rows := *rowsPtr
+	if len(rows) < 2 {
+		return false
+	}
+	if m.selectedRow < 0 || m.selectedRow >= len(rows) {
+		m.selectedRow = 0
+	}
+	target := m.selectedRow + delta
+	if target < 0 || target >= len(rows) {
+		return false
+	}
+	rows[m.selectedRow], rows[target] = rows[target], rows[m.selectedRow]
+	*rowsPtr = rows
+	m.selectedRow = target
+	m.recomputeDirty()
+	return true
+}
+
 func (m *StudioModel) toggleHideSegment(modID string) {
 	// Initialize from effective list when nil so toggling reflects current preset behavior.
 	cur := m.effectiveHideSegments()
@@ -292,15 +329,21 @@ func (m *StudioModel) toggleHideSegment(modID string) {
 	if next == nil {
 		next = []string{}
 	}
-	m.draft.Layout.Narrow.HideSegments = next
-	m.recomputeDirty()
+	m.mutateEditTarget(func(p *config.Profile) {
+		p.Layout.Narrow.HideSegments = next
+	})
 }
 
 func (m *StudioModel) effectiveHideSegments() []string {
-	if m.draft.Layout.Narrow.HideSegments != nil {
-		return m.draft.Layout.Narrow.HideSegments
+	target := m.readEditTarget()
+	if target.Layout.Narrow.HideSegments != nil {
+		return target.Layout.Narrow.HideSegments
 	}
-	preset := m.draft.Preset
+	eff := m.effectiveEditProfile()
+	if eff.Layout.Narrow.HideSegments != nil {
+		return eff.Layout.Narrow.HideSegments
+	}
+	preset := eff.Preset
 	if preset == "" {
 		preset = "full"
 	}
@@ -328,6 +371,12 @@ func (m *StudioModel) handleLayoutSectionKey(key string) bool {
 		return true
 	case "-":
 		m.deleteCurrentLayoutRow()
+		return true
+	case "J", "shift+down":
+		m.moveLayoutRow(1)
+		return true
+	case "K", "shift+up":
+		m.moveLayoutRow(-1)
 		return true
 	}
 
@@ -414,18 +463,22 @@ func (m *StudioModel) handleLayoutSectionKey(key string) bool {
 		case "left":
 			switch m.layoutSettingIdx {
 			case 0: // horizontalPadding
-				if m.draft.Layout.HorizontalPadding > 0 {
-					m.draft.Layout.HorizontalPadding--
-					m.recomputeDirty()
+				effPad := m.effectiveEditProfile().Layout.HorizontalPadding
+				if effPad > 0 {
+					m.mutateEditTarget(func(p *config.Profile) {
+						p.Layout.HorizontalPadding = effPad - 1
+					})
 				}
 			case 1: // narrow.breakpoint
-				bp := m.draft.NarrowBreakpoint()
+				bp := m.effectiveEditProfile().NarrowBreakpoint()
 				if bp > 40 {
-					m.draft.Layout.Narrow.Breakpoint = bp - 5
-					if m.draft.Layout.Narrow.Breakpoint < 40 {
-						m.draft.Layout.Narrow.Breakpoint = 40
+					nextBP := bp - 5
+					if nextBP < 40 {
+						nextBP = 40
 					}
-					m.recomputeDirty()
+					m.mutateEditTarget(func(p *config.Profile) {
+						p.Layout.Narrow.Breakpoint = nextBP
+					})
 				}
 			case 2: // hideSegments cursor
 				if m.hideSegCursor > 0 {
@@ -436,18 +489,22 @@ func (m *StudioModel) handleLayoutSectionKey(key string) bool {
 		case "right", "l":
 			switch m.layoutSettingIdx {
 			case 0: // horizontalPadding
-				if m.draft.Layout.HorizontalPadding < 20 {
-					m.draft.Layout.HorizontalPadding++
-					m.recomputeDirty()
+				effPad := m.effectiveEditProfile().Layout.HorizontalPadding
+				if effPad < 20 {
+					m.mutateEditTarget(func(p *config.Profile) {
+						p.Layout.HorizontalPadding = effPad + 1
+					})
 				}
 			case 1: // narrow.breakpoint
-				bp := m.draft.NarrowBreakpoint()
+				bp := m.effectiveEditProfile().NarrowBreakpoint()
 				if bp < 300 {
-					m.draft.Layout.Narrow.Breakpoint = bp + 5
-					if m.draft.Layout.Narrow.Breakpoint > 300 {
-						m.draft.Layout.Narrow.Breakpoint = 300
+					nextBP := bp + 5
+					if nextBP > 300 {
+						nextBP = 300
 					}
-					m.recomputeDirty()
+					m.mutateEditTarget(func(p *config.Profile) {
+						p.Layout.Narrow.Breakpoint = nextBP
+					})
 				}
 			case 2: // hideSegments cursor
 				mods := m.AllPaletteModules()
@@ -473,10 +530,10 @@ func (m *StudioModel) renderLayoutSection(editorW int) string {
 	tr := m.deps.Translator
 	loc := m.locale
 
-	targetProp := "layout.rows"
+	targetProp := m.propPath("layout.rows")
 	targetLabel := tText(tr, loc, "tui.layout.target_wide", "Wide Rows")
 	if m.editingNarrowRows {
-		targetProp = "layout.narrow.rows"
+		targetProp = m.propPath("layout.narrow.rows")
 		targetLabel = tText(tr, loc, "tui.layout.target_narrow", "Narrow Rows")
 	}
 
@@ -506,14 +563,16 @@ func (m *StudioModel) renderLayoutSection(editorW int) string {
 	if barW < 36 {
 		barW = 36
 	}
-	actionText := selSummary + "\n" + tText(tr, loc, "tui.layout.action_bar", "Actions: [←/→] Select  [[]/[]] Reorder  [r] Flip L/R  [x/Del] Remove  [+/-] Row  [m] Wide/Narrow")
+	actionText := selSummary + "\n" + tText(tr, loc, "tui.layout.action_bar", "Actions: [←/→] Select  [[]/[]] Reorder  [r] Flip L/R  [x/Del] Remove  [J/K] Move Row  [+/-] Row  [m] Wide/Narrow")
 	lines = append(lines, m.styles.ActionBar.Width(barW).Render(actionText))
 
-	// Row cards with clean button-free module chips (localized name + ID only).
+	// Row cards with clean button-free module chips (localized name + ID only) + exact JSONC row path caption.
 	rows := m.activeMatrixRows()
 	leftLbl := tText(tr, loc, "tui.layout.left", "Left")
 	rightLbl := tText(tr, loc, "tui.layout.right", "Right")
 	rowLbl := tText(tr, loc, "tui.layout.row_label", "Row")
+	emptyLbl := tText(tr, loc, "tui.layout.empty", "(empty)")
+	colsUnit := tText(tr, loc, "tui.layout.cols_unit", "cols")
 
 	for rIdx, r := range rows {
 		var leftChips, rightChips []string
@@ -535,17 +594,19 @@ func (m *StudioModel) renderLayoutSection(editorW int) string {
 			}
 		}
 
-		leftStr := m.styles.Muted.Render("(empty)")
+		leftStr := m.styles.Muted.Render(emptyLbl)
 		if len(leftChips) > 0 {
 			leftStr = wrapChips(leftChips, barW-14)
 		}
-		rightStr := m.styles.Muted.Render("(empty)")
+		rightStr := m.styles.Muted.Render(emptyLbl)
 		if len(rightChips) > 0 {
 			rightStr = wrapChips(rightChips, barW-14)
 		}
 
-		body := fmt.Sprintf("%s\n  %s: %s\n  %s: %s",
+		rowProp := fmt.Sprintf("%s[%d]", targetProp, rIdx)
+		body := fmt.Sprintf("%s  %s\n  %s: %s\n  %s: %s",
 			m.styles.FieldLabel.Render(fmt.Sprintf("%s %d", rowLbl, rIdx+1)),
+			m.styles.FieldProp.Render(rowProp),
 			m.styles.Muted.Render(leftLbl), leftStr,
 			m.styles.Muted.Render(rightLbl), rightStr,
 		)
@@ -580,17 +641,18 @@ func (m *StudioModel) renderLayoutSection(editorW int) string {
 	lines = append(lines, m.styles.PaletteBox.Width(barW).Render(palContent))
 
 	// Layout numeric & narrow hideSegments settings using deterministic 2-column form grid.
+	effLayout := m.effectiveEditProfile()
 	lines = append(lines, m.renderFormRow(
 		tText(tr, loc, "tui.field.horizontal_padding", "Horizontal Padding"),
-		"layout.horizontalPadding",
-		[]string{m.chipStyled(fmt.Sprintf("%d", m.draft.Layout.HorizontalPadding), m.layoutFocus == layoutFocusSettings && m.layoutSettingIdx == 0)},
+		m.propPath("layout.horizontalPadding"),
+		[]string{m.chipStyled(fmt.Sprintf("%d", effLayout.Layout.HorizontalPadding), m.layoutFocus == layoutFocusSettings && m.layoutSettingIdx == 0)},
 		editorW,
 		m.layoutFocus == layoutFocusSettings && m.layoutSettingIdx == 0,
 	))
 	lines = append(lines, m.renderFormRow(
 		tText(tr, loc, "tui.field.narrow_breakpoint", "Narrow Breakpoint"),
-		"layout.narrow.breakpoint",
-		[]string{m.chipStyled(fmt.Sprintf("%d cols", m.draft.NarrowBreakpoint()), m.layoutFocus == layoutFocusSettings && m.layoutSettingIdx == 1)},
+		m.propPath("layout.narrow.breakpoint"),
+		[]string{m.chipStyled(fmt.Sprintf("%d %s", effLayout.NarrowBreakpoint(), colsUnit), m.layoutFocus == layoutFocusSettings && m.layoutSettingIdx == 1)},
 		editorW,
 		m.layoutFocus == layoutFocusSettings && m.layoutSettingIdx == 1,
 	))
@@ -610,7 +672,7 @@ func (m *StudioModel) renderLayoutSection(editorW int) string {
 	}
 	lines = append(lines, m.renderFormRow(
 		tText(tr, loc, "tui.field.hide_segments", "Narrow Hidden Segments"),
-		"layout.narrow.hideSegments",
+		m.propPath("layout.narrow.hideSegments"),
 		hideChips,
 		editorW,
 		m.layoutFocus == layoutFocusSettings && m.layoutSettingIdx == 2,

@@ -454,7 +454,7 @@ func mergeCollectorResult(dst, src *hud.CanonicalState) {
 		dst.Tools = append([]hud.ToolChip(nil), src.Tools...)
 	}
 	if src.Agents != nil {
-		if dst.Agents == nil || (len(dst.Agents.Items) == 0 && len(src.Agents.Items) > 0) {
+		if dst.Agents == nil || len(src.Agents.Items) > 0 || src.Agents.Total > dst.Agents.Total || src.Agents.Running != dst.Agents.Running {
 			a := *src.Agents
 			a.Roles = append([]string(nil), src.Agents.Roles...)
 			a.Items = append([]hud.AgentItem(nil), src.Agents.Items...)
@@ -462,7 +462,7 @@ func mergeCollectorResult(dst, src *hud.CanonicalState) {
 		}
 	}
 	if src.Tasks != nil {
-		if dst.Tasks == nil || (len(dst.Tasks.Items) == 0 && len(src.Tasks.Items) > 0) {
+		if dst.Tasks == nil || len(src.Tasks.Items) > 0 || src.Tasks.Total > dst.Tasks.Total || src.Tasks.Done > dst.Tasks.Done {
 			t := *src.Tasks
 			t.Items = append([]hud.TaskItem(nil), src.Tasks.Items...)
 			dst.Tasks = &t
@@ -472,11 +472,11 @@ func mergeCollectorResult(dst, src *hud.CanonicalState) {
 		if dst.MCP == nil {
 			dst.MCP = &hud.MCPInfo{}
 		}
-		if dst.MCP.ServerCount == 0 && src.MCP.ServerCount > 0 {
+		if src.MCP.ServerCount > 0 {
 			dst.MCP.ServerCount = src.MCP.ServerCount
 		}
-		if src.MCP.ErrorCount > 0 {
-			dst.MCP.ErrorCount += src.MCP.ErrorCount
+		if src.MCP.ErrorCount > dst.MCP.ErrorCount {
+			dst.MCP.ErrorCount = src.MCP.ErrorCount
 		}
 	}
 	if src.Env != nil {

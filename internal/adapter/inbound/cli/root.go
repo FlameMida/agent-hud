@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/charmbracelet/x/term"
+
 	"github.com/maverick/agent-hud/internal/adapter/inbound/daemon"
 	"github.com/maverick/agent-hud/internal/adapter/inbound/mcp"
 	"github.com/maverick/agent-hud/internal/adapter/inbound/tui"
@@ -304,24 +306,24 @@ func isInteractiveTTY(in io.Reader, out io.Writer) bool {
 	if !okIn || !okOut || inFile == nil || outFile == nil {
 		return false
 	}
-	inInfo, err := inFile.Stat()
-	if err != nil || (inInfo.Mode()&os.ModeCharDevice) == 0 {
-		return false
-	}
-	outInfo, err := outFile.Stat()
-	if err != nil || (outInfo.Mode()&os.ModeCharDevice) == 0 {
-		return false
-	}
-	return true
+	return term.IsTerminal(inFile.Fd()) && term.IsTerminal(outFile.Fd())
 }
 
 func (r *Runner) launchWizard(ctx context.Context, cwd string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
+	if r.deps.Config != nil {
+		if _, err := r.deps.Config.LoadEditable(cwd, false); err != nil {
+			_, _ = fmt.Fprintf(stderr, "config file is corrupted (%v); fix the JSONC syntax or run 'agent-hud config reset' before running setup wizard.\n", err)
+			return 2
+		}
+	}
 	wizFn := r.deps.RunWizard
 	if wizFn == nil {
 		wizFn = tui.RunWizard
 	}
 	res, err := wizFn(ctx, r.tuiDeps(), tui.WizardOptions{
 		CWD:           cwd,
+		Locale:        r.resolveConfiguredLocale(cwd, env),
+		BackupDir:     filepath.Join(paths.DataDir(env), "backups"),
 		Env:           env,
 		ReducedMotion: tui.IsReducedMotion(env),
 	}, stdin, stdout)
@@ -600,6 +602,7 @@ func (r *Runner) runInspect(ctx context.Context, args []string, stdin io.Reader,
 		CWD:           cwd,
 		Host:          h,
 		SessionID:     strings.TrimSpace(*session),
+		Locale:        r.resolveConfiguredLocale(cwd, env),
 		Env:           env,
 		ReducedMotion: tui.IsReducedMotion(env),
 	}, stdin, stdout); err != nil {

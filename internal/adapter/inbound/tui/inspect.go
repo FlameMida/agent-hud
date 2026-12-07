@@ -16,11 +16,20 @@ import (
 
 const inspectPollInterval = 1 * time.Second
 
-type inspectPollTickMsg time.Time
+type inspectPollTickMsg struct {
+	gen uint64
+	at  time.Time
+}
 
-func scheduleInspectPoll() tea.Cmd {
+type inspectLoadedMsg struct {
+	gen    uint64
+	report port.InspectReport
+	err    error
+}
+
+func scheduleInspectPoll(gen uint64) tea.Cmd {
 	return tea.Tick(inspectPollInterval, func(t time.Time) tea.Msg {
-		return inspectPollTickMsg(t)
+		return inspectPollTickMsg{gen: gen, at: t}
 	})
 }
 
@@ -29,6 +38,7 @@ type InspectOptions struct {
 	CWD           string
 	Host          string
 	SessionID     string
+	Locale        string
 	Env           map[string]string
 	ReducedMotion bool
 }
@@ -47,6 +57,7 @@ type InspectModel struct {
 	filter     int // 0=All, 1=Summary, 2=Tools, 3=Tasks, 4=Subagents, 5=Quota/Cost/Env
 	sessionIdx int
 	autoPoll   bool
+	pollGen    uint64
 	pollStep   int
 	report     port.InspectReport
 	vp         viewport.Model
@@ -56,13 +67,24 @@ type InspectModel struct {
 func NewInspectModel(deps Deps, opts InspectOptions) *InspectModel {
 	reduced := opts.ReducedMotion || IsReducedMotion(opts.Env)
 	loc := "en"
+	reqLocale := strings.TrimSpace(opts.Locale)
+	if reqLocale == "" {
+		reqLocale = "auto"
+	}
 	if deps.Translator != nil {
-		loc = deps.Translator.ResolveLocale("auto", opts.Env)
+		loc = deps.Translator.ResolveLocale(reqLocale, opts.Env)
+	} else if reqLocale != "auto" {
+		loc = reqLocale
 	}
 
 	vp := viewport.New()
 	vp.SetWidth(116)
 	vp.SetHeight(24)
+
+	initGen := uint64(0)
+	if !reduced {
+		initGen = 1
+	}
 
 	m := &InspectModel{
 		deps:          deps,
@@ -74,10 +96,22 @@ func NewInspectModel(deps Deps, opts InspectOptions) *InspectModel {
 		height:        34,
 		filter:        0,
 		autoPoll:      !reduced,
+		pollGen:       initGen,
 		vp:            vp,
 	}
 	m.refresh(opts.Host, opts.SessionID)
 	return m
+}
+
+func (m *InspectModel) applyReport(rep port.InspectReport) {
+	m.report = rep
+	for i, s := range rep.Sessions {
+		if s.HostID == rep.HostID && s.SessionID == rep.SessionID {
+			m.sessionIdx = i
+			break
+		}
+	}
+	m.syncViewportContent()
 }
 
 func (m *InspectModel) refresh(host, sessionID string) {
@@ -93,14 +127,25 @@ func (m *InspectModel) refresh(host, sessionID string) {
 	if err != nil {
 		return
 	}
-	m.report = rep
-	for i, s := range rep.Sessions {
-		if s.HostID == rep.HostID && s.SessionID == rep.SessionID {
-			m.sessionIdx = i
-			break
-		}
+	m.applyReport(rep)
+}
+
+func (m *InspectModel) fetchInspectCmd(gen uint64, host, sessionID string) tea.Cmd {
+	svc := m.deps.Inspect
+	cwd := m.opts.CWD
+	env := m.opts.Env
+	if svc == nil {
+		return nil
 	}
-	m.syncViewportContent()
+	return func() tea.Msg {
+		rep, err := svc.Inspect(context.Background(), port.InspectRequest{
+			HostID:    host,
+			SessionID: sessionID,
+			CWD:       cwd,
+			Env:       env,
+		})
+		return inspectLoadedMsg{gen: gen, report: rep, err: err}
+	}
 }
 
 func (m *InspectModel) syncViewportContent() {
@@ -129,10 +174,13 @@ func (m *InspectModel) ActiveHost() string { return m.report.HostID }
 // ActiveSessionID returns the active inspected session's ID.
 func (m *InspectModel) ActiveSessionID() string { return m.report.SessionID }
 
+// PollGen returns the current poll generation counter used to drop stale timers.
+func (m *InspectModel) PollGen() uint64 { return m.pollGen }
+
 // Init schedules the 1s auto-polling tick when enabled.
 func (m *InspectModel) Init() tea.Cmd {
 	if m.autoPoll && !m.reducedMotion {
-		return scheduleInspectPoll()
+		return scheduleInspectPoll(m.pollGen)
 	}
 	return nil
 }
@@ -151,12 +199,20 @@ func (m *InspectModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case inspectPollTickMsg:
-		if !m.autoPoll || m.reducedMotion {
+		if !m.autoPoll || m.reducedMotion || msg.gen != m.pollGen {
 			return m, nil
 		}
 		m.pollStep++
-		m.refresh(m.report.HostID, m.report.SessionID)
-		return m, scheduleInspectPoll()
+		return m, tea.Batch(
+			m.fetchInspectCmd(msg.gen, m.report.HostID, m.report.SessionID),
+			scheduleInspectPoll(m.pollGen),
+		)
+
+	case inspectLoadedMsg:
+		if msg.err == nil && (msg.gen == 0 || msg.gen == m.pollGen) {
+			m.applyReport(msg.report)
+		}
+		return m, nil
 
 	case tea.KeyPressMsg:
 		key := msg.String()
@@ -184,9 +240,10 @@ func (m *InspectModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "p":
 			if !m.reducedMotion {
+				m.pollGen++
 				m.autoPoll = !m.autoPoll
 				if m.autoPoll {
-					return m, scheduleInspectPoll()
+					return m, scheduleInspectPoll(m.pollGen)
 				}
 			}
 			return m, nil
@@ -244,7 +301,7 @@ func (m *InspectModel) View() tea.View {
 			sessPills = append(sessPills, m.styles.Chip.Render(lbl))
 		}
 	}
-	sessBar := m.styles.Muted.Render("(live local workspace fallback)")
+	sessBar := m.styles.Muted.Render(tText(tr, loc, "inspect.fallback_bar", "(live local workspace fallback)"))
 	if len(sessPills) > 0 {
 		sessBar = wrapChips(sessPills, w-2)
 	}
@@ -311,10 +368,19 @@ func (m *InspectModel) renderSections(cardW int) string {
 		}
 		var rows []string
 		rows = append(rows, m.styles.Accent.Render(tText(tr, loc, "inspect.sec.summary", "Session Summary & Model")))
-		rows = append(rows, fmt.Sprintf("Host: %s  |  Session: %s  |  Model: %s", nonEmptyOr(rep.HostID, "-"), nonEmptyOr(rep.SessionID, "-"), model))
-		rows = append(rows, fmt.Sprintf("Context: %.0f%% (%d / %d)  |  Status: %s", st.Context.UsedPct, st.Context.Used, st.Context.Limit, nonEmptyOr(st.Status.State, "-")))
+		rows = append(rows, fmt.Sprintf("%s: %s  |  %s: %s  |  %s: %s",
+			tText(tr, loc, "inspect.label.host", "Host"), nonEmptyOr(rep.HostID, "-"),
+			tText(tr, loc, "inspect.label.session", "Session"), nonEmptyOr(rep.SessionID, "-"),
+			tText(tr, loc, "inspect.label.model", "Model"), model,
+		))
+		rows = append(rows, fmt.Sprintf("%s: %.0f%% (%d / %d)  |  %s: %s",
+			tText(tr, loc, "inspect.label.context", "Context"), st.Context.UsedPct, st.Context.Used, st.Context.Limit,
+			tText(tr, loc, "inspect.label.status", "Status"), nonEmptyOr(st.Status.State, "-"),
+		))
 		if st.Tokens != nil {
-			rows = append(rows, fmt.Sprintf("Tokens: total=%d  in=%d  out=%d  speed=%.1f tok/s", st.Tokens.Total, st.Tokens.Input, st.Tokens.Output, st.Tokens.SpeedTokSec))
+			rows = append(rows, fmt.Sprintf("%s: total=%d  in=%d  out=%d  speed=%.1f tok/s",
+				tText(tr, loc, "inspect.label.tokens", "Tokens"), st.Tokens.Total, st.Tokens.Input, st.Tokens.Output, st.Tokens.SpeedTokSec,
+			))
 		}
 		cards = append(cards, m.styles.RowCard.Width(boxW).Render(strings.Join(rows, "\n")))
 	}
@@ -324,12 +390,12 @@ func (m *InspectModel) renderSections(cardW int) string {
 		var rows []string
 		rows = append(rows, m.styles.Accent.Render(tText(tr, loc, "inspect.sec.tools", "Tools")))
 		if len(st.Tools) == 0 {
-			rows = append(rows, m.styles.Muted.Render("  (no tool activity recorded)"))
+			rows = append(rows, m.styles.Muted.Render("  "+tText(tr, loc, "inspect.no_tools", "(no tool activity recorded)")))
 		} else {
 			for _, tc := range st.Tools {
 				stateTag := m.styles.OK.Render("✓")
 				if tc.Running {
-					stateTag = m.styles.Accent.Render("▸ RUNNING")
+					stateTag = m.styles.Accent.Render("▸ " + tText(tr, loc, "inspect.label.running", "Running"))
 				} else if tc.HasError {
 					stateTag = m.styles.Critical.Render("✗ ERR")
 				}
@@ -351,9 +417,9 @@ func (m *InspectModel) renderSections(cardW int) string {
 		var rows []string
 		rows = append(rows, m.styles.Accent.Render(tText(tr, loc, "inspect.sec.tasks", "Tasks & Todos")))
 		if st.Tasks == nil || (st.Tasks.Total == 0 && len(st.Tasks.Items) == 0) {
-			rows = append(rows, m.styles.Muted.Render("  (no tasks recorded)"))
+			rows = append(rows, m.styles.Muted.Render("  "+tText(tr, loc, "inspect.no_tasks", "(no tasks recorded)")))
 		} else {
-			rows = append(rows, fmt.Sprintf("  Progress: %d / %d", st.Tasks.Done, st.Tasks.Total))
+			rows = append(rows, fmt.Sprintf("  %s: %d / %d", tText(tr, loc, "inspect.label.progress", "Progress"), st.Tasks.Done, st.Tasks.Total))
 			for _, it := range st.Tasks.Items {
 				mark := "[ ]"
 				if it.Done {
@@ -370,13 +436,16 @@ func (m *InspectModel) renderSections(cardW int) string {
 		var rows []string
 		rows = append(rows, m.styles.Accent.Render(tText(tr, loc, "inspect.sec.agents", "Subagents")))
 		if st.Agents == nil || (st.Agents.Total == 0 && len(st.Agents.Items) == 0) {
-			rows = append(rows, m.styles.Muted.Render("  (no subagents recorded)"))
+			rows = append(rows, m.styles.Muted.Render("  "+tText(tr, loc, "inspect.no_agents", "(no subagents recorded)")))
 		} else {
-			rows = append(rows, fmt.Sprintf("  Running: %d / Total: %d", st.Agents.Running, st.Agents.Total))
+			rows = append(rows, fmt.Sprintf("  %s: %d / %s: %d",
+				tText(tr, loc, "inspect.label.running", "Running"), st.Agents.Running,
+				tText(tr, loc, "inspect.label.total", "Total"), st.Agents.Total,
+			))
 			for _, ag := range st.Agents.Items {
-				tag := m.styles.OK.Render("done")
+				tag := m.styles.OK.Render(tText(tr, loc, "inspect.label.done", "done"))
 				if ag.Running {
-					tag = m.styles.Accent.Render("running")
+					tag = m.styles.Accent.Render(tText(tr, loc, "inspect.label.running", "running"))
 				}
 				rows = append(rows, fmt.Sprintf("  • %s  [%s]", ag.Role, tag))
 			}
@@ -386,13 +455,38 @@ func (m *InspectModel) renderSections(cardW int) string {
 
 	// 5. Quota, Cost Ledger & Workspace Env/Git/Memory
 	if m.filter == 0 || m.filter == 5 {
+		resetLbl := tText(tr, loc, "inspect.label.reset", "reset")
+		formatBucket := func(b hud.QuotaBucket) string {
+			s := fmt.Sprintf("%s %.0f%%", nonEmptyOr(b.Label, b.ID), b.Ratio.UsedPct)
+			if strings.TrimSpace(b.ResetText) != "" {
+				s += fmt.Sprintf(" (%s %s)", resetLbl, b.ResetText)
+			}
+			return s
+		}
+
 		var qRows []string
 		qRows = append(qRows, m.styles.Accent.Render(tText(tr, loc, "inspect.sec.quota", "Quota Snapshots & Spend Ledger")))
 		qRows = append(qRows, m.styles.Muted.Render("  "+tText(tr, loc, "inspect.quota.note", "Native host push + 5m local snapshot.")))
-		qRows = append(qRows, fmt.Sprintf("  Ledger: Today $%.2f  |  7-Day $%.2f  (%d sessions)", rep.Ledger.TodayUSD, rep.Ledger.WeekUSD, rep.Ledger.SessionCount))
+		ledgerLine := fmt.Sprintf("  %s: %s $%.2f  |  %s $%.2f  (%d %s)",
+			tText(tr, loc, "inspect.label.ledger", "Ledger"),
+			tText(tr, loc, "inspect.label.today", "Today"), rep.Ledger.TodayUSD,
+			tText(tr, loc, "inspect.label.week", "7-Day"), rep.Ledger.WeekUSD,
+			rep.Ledger.SessionCount, tText(tr, loc, "inspect.label.sessions_unit", "sessions"),
+		)
+		if st.Cost != nil && st.Cost.HasSession {
+			ledgerLine = fmt.Sprintf("  %s: %s $%.2f  |  %s $%.2f  |  %s $%.2f  (%d %s)",
+				tText(tr, loc, "inspect.label.ledger", "Ledger"),
+				tText(tr, loc, "inspect.label.session_cost", "Session"), st.Cost.SessionUSD,
+				tText(tr, loc, "inspect.label.today", "Today"), rep.Ledger.TodayUSD,
+				tText(tr, loc, "inspect.label.week", "7-Day"), rep.Ledger.WeekUSD,
+				rep.Ledger.SessionCount, tText(tr, loc, "inspect.label.sessions_unit", "sessions"),
+			)
+		}
+		qRows = append(qRows, ledgerLine)
+
 		staleLbl := tText(tr, loc, "inspect.quota.stale", "STALE")
 		if len(rep.Quotas) == 0 && len(st.Quotas) == 0 {
-			qRows = append(qRows, m.styles.Muted.Render("  (no cached quota snapshots)"))
+			qRows = append(qRows, m.styles.Muted.Render("  "+tText(tr, loc, "inspect.no_quotas", "(no cached quota snapshots)")))
 		}
 		for _, qs := range rep.Quotas {
 			tag := ""
@@ -401,28 +495,36 @@ func (m *InspectModel) renderSections(cardW int) string {
 			}
 			var parts []string
 			for _, b := range qs.Quotas {
-				parts = append(parts, fmt.Sprintf("%s %.0f%%", nonEmptyOr(b.Label, b.ID), b.Ratio.UsedPct))
+				parts = append(parts, formatBucket(b))
 			}
 			qRows = append(qRows, fmt.Sprintf("  %s%s: %s", qs.ScopeKey, tag, strings.Join(parts, " | ")))
+		}
+		if len(rep.Quotas) == 0 && len(st.Quotas) > 0 {
+			var parts []string
+			for _, b := range st.Quotas {
+				parts = append(parts, formatBucket(b))
+			}
+			qRows = append(qRows, fmt.Sprintf("  %s: %s", nonEmptyOr(rep.HostID, "session"), strings.Join(parts, " | ")))
 		}
 		cards = append(cards, m.styles.RowCard.Width(boxW).Render(strings.Join(qRows, "\n")))
 
 		var eRows []string
 		eRows = append(eRows, m.styles.Accent.Render(tText(tr, loc, "inspect.sec.env", "Workspace Environment, Git & Memory")))
-		eRows = append(eRows, fmt.Sprintf("  CWD: %s", nonEmptyOr(rep.CWD, st.Workspace.CWD)))
+		eRows = append(eRows, fmt.Sprintf("  %s: %s", tText(tr, loc, "inspect.label.cwd", "CWD"), nonEmptyOr(rep.CWD, st.Workspace.CWD)))
 		if st.Git != nil {
 			eRows = append(eRows, fmt.Sprintf("  Git: %s  (staged:%d mod:%d ahead:%d +%d/-%d)",
 				st.Git.Branch, st.Git.Staged, st.Git.Modified, st.Git.Ahead, st.Git.AddedLines, st.Git.DelLines))
 		}
 		if st.Env != nil {
-			eRows = append(eRows, fmt.Sprintf("  Env: sandbox=%v (known=%v)  rules=%d  hooks=%d",
-				st.Env.SandboxOn, st.Env.SandboxKnown, st.Env.RuleFiles, st.Env.HookCount))
+			eRows = append(eRows, fmt.Sprintf("  %s: sandbox=%v (known=%v)  rules=%d  hooks=%d",
+				tText(tr, loc, "inspect.label.env", "Env"), st.Env.SandboxOn, st.Env.SandboxKnown, st.Env.RuleFiles, st.Env.HookCount))
 		}
 		if st.MCP != nil {
 			eRows = append(eRows, fmt.Sprintf("  MCP: servers=%d  errors=%d", st.MCP.ServerCount, st.MCP.ErrorCount))
 		}
 		if st.Memory != nil {
-			eRows = append(eRows, fmt.Sprintf("  Memory: %.1f%% (%d/%d %s)", st.Memory.UsedPct, st.Memory.Used, st.Memory.Limit, st.Memory.Unit))
+			eRows = append(eRows, fmt.Sprintf("  %s: %.1f%% (%d/%d %s)",
+				tText(tr, loc, "inspect.label.memory", "Memory"), st.Memory.UsedPct, st.Memory.Used, st.Memory.Limit, st.Memory.Unit))
 		}
 		cards = append(cards, m.styles.RowCard.Width(boxW).Render(strings.Join(eRows, "\n")))
 	}
@@ -503,7 +605,11 @@ func FormatInspectPlain(report port.InspectReport, tr port.Translator, locale st
 	}
 
 	b.WriteString("\n" + tText(tr, locale, "inspect.sec.quota", "Quota Snapshots & Spend Ledger") + ":\n")
-	fmt.Fprintf(&b, "  Ledger: today=$%.2f week=$%.2f sessions=%d\n", report.Ledger.TodayUSD, report.Ledger.WeekUSD, report.Ledger.SessionCount)
+	if st.Cost != nil && st.Cost.HasSession {
+		fmt.Fprintf(&b, "  Ledger: session=$%.2f today=$%.2f week=$%.2f sessions=%d\n", st.Cost.SessionUSD, report.Ledger.TodayUSD, report.Ledger.WeekUSD, report.Ledger.SessionCount)
+	} else {
+		fmt.Fprintf(&b, "  Ledger: today=$%.2f week=$%.2f sessions=%d\n", report.Ledger.TodayUSD, report.Ledger.WeekUSD, report.Ledger.SessionCount)
+	}
 	for _, qs := range report.Quotas {
 		staleTag := ""
 		if qs.Stale {
@@ -514,6 +620,13 @@ func FormatInspectPlain(report port.InspectReport, tr port.Translator, locale st
 			parts = append(parts, formatQuotaPlain(q))
 		}
 		fmt.Fprintf(&b, "  Quota %s%s: %s\n", qs.ScopeKey, staleTag, strings.Join(parts, ", "))
+	}
+	if len(report.Quotas) == 0 && len(st.Quotas) > 0 {
+		var parts []string
+		for _, q := range st.Quotas {
+			parts = append(parts, formatQuotaPlain(q))
+		}
+		fmt.Fprintf(&b, "  Quota %s: %s\n", nonEmptyOr(report.HostID, "session"), strings.Join(parts, ", "))
 	}
 
 	if st.Git != nil || st.Env != nil || st.Memory != nil {

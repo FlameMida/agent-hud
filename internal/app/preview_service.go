@@ -137,18 +137,20 @@ func (s *PreviewService) Preview(_ context.Context, req port.PreviewRequest) ([]
 		state = sampleState(hostID, width)
 	}
 	if len(effProf.CustomSegments) > 0 {
-		if state.Custom == nil {
-			state.Custom = make(map[string]string, len(effProf.CustomSegments))
+		clonedCustom := make(map[string]string, len(state.Custom)+len(effProf.CustomSegments))
+		for k, v := range state.Custom {
+			clonedCustom[k] = v
 		}
 		for k, spec := range effProf.CustomSegments {
-			if strings.TrimSpace(state.Custom[k]) == "" {
+			if strings.TrimSpace(clonedCustom[k]) == "" {
 				if strings.TrimSpace(spec.Label) != "" {
-					state.Custom[k] = "ok"
+					clonedCustom[k] = "ok"
 				} else {
-					state.Custom[k] = k
+					clonedCustom[k] = k
 				}
 			}
 		}
+		state.Custom = clonedCustom
 	}
 	ir := s.builder.Build(state, effProf, width)
 	return targetEmitter.Emit(ir, effProf.EffectiveTheme(), width)

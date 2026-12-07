@@ -41,7 +41,7 @@ func renderModalOverlay(tr port.Translator, styles ThemeStyles, locale, kind str
 		title = tText(tr, locale, "tui.modal.help.title", "Keyboard Shortcuts")
 		body = tText(tr, locale, "tui.modal.help.body", "1-7: Switch section | Ctrl+S: Save | Ctrl+Z: Undo | q: Quit")
 		actions = []string{
-			styles.ChipActive.Render("[Esc / ? / Enter] Close"),
+			styles.ChipActive.Render(tText(tr, locale, "tui.modal.help.close", "[Esc / ? / Enter] Close")),
 		}
 	default:
 		return ""
@@ -52,12 +52,8 @@ func renderModalOverlay(tr port.Translator, styles ThemeStyles, locale, kind str
 		"",
 		lipgloss.NewStyle().Width(boxW - 6).Render(body),
 		"",
-		strings.Join(actions, "  "),
+		wrapChips(actions, boxW-6),
 	}, "\n")
 
-	box := styles.ModalBox.Width(boxW).Render(content)
-	if width > boxW {
-		return lipgloss.PlaceHorizontal(width, lipgloss.Center, box)
-	}
-	return box
+	return styles.ModalBox.Width(boxW).Render(content)
 }
