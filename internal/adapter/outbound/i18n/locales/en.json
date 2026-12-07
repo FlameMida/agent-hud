@@ -54,7 +54,7 @@
   "tui.sec.6.desc": "Override preset, icons, or metrics for a specific host (Claude, Agy, Pi, Codex).",
   "tui.sec.7.desc": "Manage user-global shell command segments (locked in --project per ADR-0003).",
 
-  "tui.layout.action_bar": "Actions: [←/→] Reorder  [r] Flip Left/Right  [x/Del] Remove to Palette  [a] Add Row  [d] Del Row  [m] Switch Wide/Narrow  [Enter/Space] Pick Palette",
+  "tui.layout.action_bar": "Actions: [←/→] Select  [[]/[]] Reorder  [r] Flip L/R  [x/Del] Remove  [+/-] Row  [m] Wide/Narrow  [Tab] Palette",
   "tui.layout.palette_title": "Available Module Palette (Single-Use Across Matrix)",
   "tui.layout.palette_used": "Placed",
   "tui.layout.target_wide": "Wide Rows",

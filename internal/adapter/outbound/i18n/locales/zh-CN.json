@@ -54,12 +54,12 @@
   "tui.sec.6.desc": "为特定宿主（Claude / Agy / Pi / Codex）配置独立覆写层。",
   "tui.sec.7.desc": "管理用户全局自定义命令分段（--project 模式按 ADR-0003 安全锁定）。",
 
-  "tui.layout.action_bar": "操作提示：[←/→] 调整顺序  [r] 切换左/右对齐  [x/Del] 移回模块库  [a] 新增行  [d] 删除行  [m] 切换宽/窄屏行  [Enter/Space] 从模块库添加",
+  "tui.layout.action_bar": "操作提示：[←/→] 选中模块  [[]/[]] 调整顺序  [r] 切左/右对齐  [x/Del] 移回模块库  [+/-] 增删行  [m] 宽/窄屏行  [Tab] 切模块库",
   "tui.layout.palette_title": "完整可用模块库（全版面单次唯一，已放置自动锁定）",
   "tui.layout.palette_used": "已放置",
   "tui.layout.target_wide": "宽屏行布局",
   "tui.layout.target_narrow": "窄屏专属行布局",
-  "tui.layout.row_label": "第",
+  "tui.layout.row_label": "行",
   "tui.layout.left": "左侧",
   "tui.layout.right": "右侧",
 

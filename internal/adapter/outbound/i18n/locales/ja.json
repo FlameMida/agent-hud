@@ -54,7 +54,7 @@
   "tui.sec.6.desc": "特定ホスト (Claude / Agy / Pi / Codex) 専用の上書き設定を構成します。",
   "tui.sec.7.desc": "ユーザーグローバルのカスタムコマンドを管理します (--project では ADR-0003 によりロック)。",
 
-  "tui.layout.action_bar": "操作: [←/→] 並べ替え  [r] 左右切替  [x/Del] パレットへ戻す  [a] 行追加  [d] 行削除  [m] ワイド/ナロー切替  [Enter/Space] パレットから追加",
+  "tui.layout.action_bar": "操作: [←/→] 選択  [[]/[]] 並べ替え  [r] 左右切替  [x/Del] パレットへ戻す  [+/-] 行増減  [m] ワイド/ナロー  [Tab] パレット",
   "tui.layout.palette_title": "利用可能なモジュール一覧（重複配置不可・配置済みはロック）",
   "tui.layout.palette_used": "配置済み",
   "tui.layout.target_wide": "ワイド行構成",

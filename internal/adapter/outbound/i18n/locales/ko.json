@@ -54,7 +54,7 @@
   "tui.sec.6.desc": "특정 호스트 (Claude / Agy / Pi / Codex) 전용 재정의 레이어를 설정합니다.",
   "tui.sec.7.desc": "전역 사용자 정의 명령 세그먼트를 관리합니다 (--project에서는 ADR-0003에 따라 잠금).",
 
-  "tui.layout.action_bar": "작업: [←/→] 순서 변경  [r] 좌/우 전환  [x/Del] 팔레트로 이동  [a] 행 추가  [d] 행 삭제  [m] 와이드/내로우 전환  [Enter/Space] 팔레트에서 추가",
+  "tui.layout.action_bar": "작업: [←/→] 선택  [[]/[]] 순서 변경  [r] 좌/우 전환  [x/Del] 팔레트로 이동  [+/-] 행 추가/삭제  [m] 와이드/내로우  [Tab] 팔레트",
   "tui.layout.palette_title": "사용 가능한 모듈 팔레트 (중복 배치 불가 · 배치된 모듈 잠금)",
   "tui.layout.palette_used": "배치됨",
   "tui.layout.target_wide": "와이드 행 배치",

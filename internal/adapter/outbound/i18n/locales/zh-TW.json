@@ -54,12 +54,12 @@
   "tui.sec.6.desc": "為特定宿主（Claude / Agy / Pi / Codex）設定獨立覆寫層。",
   "tui.sec.7.desc": "管理使用者全域自訂命令分段（--project 模式依 ADR-0003 安全鎖定）。",
 
-  "tui.layout.action_bar": "操作提示：[←/→] 調整順序  [r] 切換左/右對齊  [x/Del] 移回模組庫  [a] 新增行  [d] 刪除行  [m] 切換寬/窄螢幕行  [Enter/Space] 從模組庫加入",
+  "tui.layout.action_bar": "操作提示：[←/→] 選取模組  [[]/[]] 調整順序  [r] 切左/右對齊  [x/Del] 移回模組庫  [+/-] 增刪行  [m] 寬/窄螢幕行  [Tab] 切模組庫",
   "tui.layout.palette_title": "完整可用模組庫（全版面單次唯一，已放置自動鎖定）",
   "tui.layout.palette_used": "已放置",
   "tui.layout.target_wide": "寬螢幕行佈局",
   "tui.layout.target_narrow": "窄螢幕專屬行佈局",
-  "tui.layout.row_label": "第",
+  "tui.layout.row_label": "列",
   "tui.layout.left": "左側",
   "tui.layout.right": "右側",
 

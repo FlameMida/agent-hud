@@ -219,36 +219,38 @@
   - `tui.RunStudio(ctx context.Context, deps Deps, opts StudioOptions, in io.Reader, out io.Writer) (openWizard bool, err error)`
   - `tui.PreviewDock`、`tui.IsReducedMotion(env map[string]string) bool`、`tui.ThemeStyles`
 
-- [ ] **步骤 1：写失败测试**（测试名对齐 Scenario）
+- [x] **步骤 1：写失败测试**（测试名对齐 Scenario）
 
   - 在 `internal/adapter/inbound/tui/studio_test.go` 编写：
     - `TestStudioLiveDraftPreviewFiveLangSingleUseLayoutAndPerModuleMetric`：构造 `StudioModel`（130×40 视口），① 切换 `locale="ja"` 断言 `View().Content` 全量切为日文且每字段保留下方属性路径；② 切到分区 2 断言模块芯片无内嵌操作按钮、上方有单行操作提示条、将 `context` 按 `x` 移回模块库后成功重新加入 `Row 2`，尝试对已在 `Row 1` 的 `git` 重复添加被拦截（全矩阵无重复 ID），并测试切换编辑 `layout.narrow.rows`；③ 切到分区 3 为 `quota` 设 `barStyle="blocks"` 而全局保持 `bar`，断言顶部预览同时呈现水平条与 `▰▱` 且磁盘 `config.jsonc` 零修改；④ 测试 130×26 矮屏自动折页签与 80×40 窄屏统一切堆叠。
     - `TestStudioProjectLockConflictModalDirtyQuitAndReducedMotion`：① `Project=true` 时分区 7 渲染 `ADR-0003` 安全锁定横幅并拒绝新增/删除自定义段；② 修改 `preset` 后按 `q` 弹出脏退出确认框；③ 外部改盘后按 `Ctrl+S` 捕获 `port.ErrConfigConflict` 弹出三选一冲突框并验证 `[R]` 重载与 `[F]` 强存；④ `AGENT_HUD_REDUCED_MOTION=1` 与 `NO_COLOR=1` 下动画关闭、tick 不驱动动态负载变化。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`CGO_ENABLED=0 go test -race -v ./internal/adapter/inbound/tui -run 'TestStudioLiveDraftPreviewFiveLangSingleUseLayoutAndPerModuleMetric|TestStudioProjectLockConflictModalDirtyQuitAndReducedMotion'`
   预期：目标断言失败（先建最小导出签名桩，确认行为断言红）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   - 实现 `theme.go`、`motion.go`（`IsReducedMotion`、`LoadAnimator` 160ms tick 驱动平滑上下文/配额波动跨越阈值）、`preview_dock.go`（调用 `PreviewUseCase.Preview` 渲染 Wide 120 + Narrow 80 + 4 宿主 + `UiTree`，`<32` 行自动折页签）。
   - 实现 `studio.go`、`studio_layout.go`（`RowComposer` + 单行 `ActionHintBar` + 单次唯一 `ModulePalette` + `layout.rows`/`layout.narrow.rows` 切换 + `horizontalPadding` + 全 18+ `hideSegments`）、`studio_forms.go`（7 分区全量 Schema 字段、稳定双列网格、双行本地化名+属性名、单模块指标覆写+`barFilled`/`barEmpty`、10 色槽实时校验、阈值 `warn <= critical` + 费用、宿主覆写层、全局 `customSegments` CRUD 及 `--project` 锁定）、`modals.go`（`ConflictModal` / `QuitModal` / 帮助框）与 `run.go`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`CGO_ENABLED=0 go test -race -v ./internal/adapter/inbound/tui -run 'TestStudioLiveDraftPreviewFiveLangSingleUseLayoutAndPerModuleMetric|TestStudioProjectLockConflictModalDirtyQuitAndReducedMotion' && go vet ./...`
   预期：全部通过，`go vet ./...` 零报错。
 
-- [ ] **步骤 5：还原自查**
+- [x] **步骤 5：还原自查**
 
   通过离线渲染 `StudioModel.View().Content` 在 3 个视口（130×40 标准宽屏、80×36 窄终端、120×26 矮屏）及多语言（`zh-CN`、`en`、`ja`）和弹窗态对照 `.spec-dev/2026-12-07-05-tui-configurator/spec/assets/final-config-studio-v5/index.html` 与 `final-tui-v5-mapping.md` 逐项核查（双列对齐、双行属性路径、单行操作条、单模块唯一性、无超宽截断），记录发现与修正到执行记录。
 
-- [ ] **步骤 6：提交**
+- [x] **步骤 6：提交**
 
   `git commit -m "feat(T04): implement full-screen Bubble Tea v2 Config Studio with live dual-width preview"`
 
 红转绿记录：
+- 红：5 项子测试均在目标行为断言失败（`locale` 切换、`ADR-0003` 锁定、脏退出/冲突弹窗、`IsReducedMotion` 均为未实现）。
+- 绿：实现完整 8 文件 `Config Studio`；首跑捕获长属性路径 `metrics.modules.quota.barStyle` 在 `leftColW=30` 处被截断，扩宽 `leftColW=34..38` 后全部 5 项测试与 `go vet ./...` 通过。
 
 ---
 
@@ -359,3 +361,7 @@
 - **隔离工作区**：`/Users/maverick/workspace/agent-hud/.worktrees/plan/2026-12-07-05-tui-configurator`
 - **特性分支**：`plan/2026-12-07-05-tui-configurator`（起点提交：`86474b7`）
 - **依赖就绪**：Go 模块缓存可用（T03 引入 Charm v2 依赖），开工前未运行测试。
+- **T04 还原自查（Config Studio）**：
+  - 对照屏：`final-config-studio-v5/index.html` 与 `final-tui-v5-mapping.md`，实测 130×40、80×36、120×26 视口及 `zh-CN`/`en`/`ja` 渲染帧。
+  - 发现并修正：① `studio_layout.go` 行标题重复打印行号（`第 1 1` → 修正为 `行 1`）；② 80 列窄终端下 `PreviewDock` 顶部控制栏超宽 7 列（`maxW=87` → 改用 `wrapChips` 后 `overflows=0`）；③ 120×26 矮屏折页签模式 `renderCanvas` 未扣除边框+内边距 4 列导致 HUD 行尾换行 → 扣除 4 列后单行完整显示；④ 同步五语 `tui.layout.action_bar` 快捷键提示与实际按键一致（`[+/-]`、`[[]/[]]`、`[Tab]`）。
+  - 剩余差异：浏览器原型与真实终端字体渲染细节差异（已列于映射表已知偏差）。
