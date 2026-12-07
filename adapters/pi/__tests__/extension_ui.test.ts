@@ -1,0 +1,350 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import { createAgentHudExtension } from "../extension.ts";
+
+// Minimal ANSI-stripping CJK-aware visibleWidth & truncateToWidth matching Pi's invariant for standalone tests.
+const ANSI_RE = /\x1b\[[0-9;]*[a-zA-Z]|\x1b\]8;;[^\x07]*\x07/g;
+
+function charWidth(cp: number): number {
+  if (cp < 0x20 || (cp >= 0x7f && cp < 0xa0)) return 0;
+  // Common CJK / fullwidth ranges
+  if (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    (cp >= 0x2e80 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f300 && cp <= 0x1faff)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+function visibleWidth(line: string): number {
+  const plain = line.replace(ANSI_RE, "");
+  let w = 0;
+  for (const ch of plain) {
+    w += charWidth(ch.codePointAt(0) ?? 0);
+  }
+  return w;
+}
+
+function testTruncateToWidth(line: string, maxWidth: number, ellipsis = ""): string {
+  if (maxWidth <= 0) return "";
+  if (visibleWidth(line) <= maxWidth) return line;
+  const plain = line.replace(ANSI_RE, "");
+  const ellW = visibleWidth(ellipsis);
+  const budget = Math.max(0, maxWidth - ellW);
+  let out = "";
+  let w = 0;
+  for (const ch of plain) {
+    const cw = charWidth(ch.codePointAt(0) ?? 0);
+    if (w + cw > budget) break;
+    out += ch;
+    w += cw;
+  }
+  return ellW <= maxWidth ? out + ellipsis : out;
+}
+
+function makeMockPiHost(mode: "tui" | "print" = "tui") {
+  const handlers = new Map<string, Array<(ev: any, ctx: any) => any>>();
+  const commands = new Map<string, (args: string, ctx: any) => Promise<void> | void>();
+  let footerFactory: any = undefined;
+  let footerInstance: any = undefined;
+  const widgets = new Map<string, { factory: any; placement?: string; instance?: any }>();
+  let requestRenderCalls = 0;
+  const branchListeners: Array<() => void> = [];
+  const extStatuses = new Map<string, string>();
+  const notifications: Array<{ msg: string; level?: string }> = [];
+
+  const tui = {
+    requestRender() {
+      requestRenderCalls++;
+    },
+  };
+  const footerData = {
+    getGitBranch: () => "feat/daemon",
+    getExtensionStatuses: () => extStatuses,
+    onBranchChange: (cb: () => void) => {
+      branchListeners.push(cb);
+      return () => {};
+    },
+  };
+
+  const ctx: any = {
+    mode,
+    hasUI: mode === "tui",
+    cwd: "/workspace/agent-hud",
+    model: { provider: "anthropic", id: "claude-sonnet-4", name: "Sonnet 4" },
+    thinkingLevel: "high",
+    isIdle: () => true,
+    getContextUsage: () => ({ tokens: 100000, contextWindow: 1000000, percent: 10 }),
+    sessionManager: {
+      getSessionId: () => "pi-ui-test-1",
+      getSessionName: () => "中文会话标题",
+      getBranch: () => [],
+      getEntries: () => [],
+      getHeader: () => ({ timestamp: new Date().toISOString() }),
+    },
+    ui: {
+      setFooter(factory: any) {
+        footerInstance?.dispose?.();
+        footerFactory = factory;
+        footerInstance = factory ? factory(tui, {}, footerData) : undefined;
+      },
+      setWidget(key: string, content: any, options?: { placement?: string }) {
+        const prev = widgets.get(key);
+        prev?.instance?.dispose?.();
+        if (content === undefined) {
+          widgets.delete(key);
+          return;
+        }
+        const instance = typeof content === "function" ? content(tui, {}) : content;
+        widgets.set(key, { factory: content, placement: options?.placement ?? "aboveEditor", instance });
+      },
+      notify(msg: string, level?: string) {
+        notifications.push({ msg, level });
+      },
+    },
+  };
+
+  const pi: any = {
+    on(event: string, fn: any) {
+      const list = handlers.get(event) ?? [];
+      list.push(fn);
+      handlers.set(event, list);
+      return () => {};
+    },
+    registerCommand(name: string, opts: any) {
+      commands.set(name, opts.handler);
+    },
+    getMcpServers: () => [{ name: "docs" }, { name: "git" }],
+    getThinkingLevel: () => "high",
+    getSessionName: () => "中文会话标题",
+  };
+
+  return {
+    pi,
+    ctx,
+    handlers,
+    commands,
+    extStatuses,
+    notifications,
+    widgets,
+    getFooter: () => ({ factory: footerFactory, instance: footerInstance }),
+    getRequestRenderCalls: () => requestRenderCalls,
+    async emit(event: string, payload: any = {}) {
+      for (const fn of handlers.get(event) ?? []) {
+        await fn({ type: event, ...payload }, ctx);
+      }
+    },
+    async runCommand(name: string, args: string) {
+      const h = commands.get(name);
+      assert.ok(h, `command /${name} not registered`);
+      await h(args, ctx);
+    },
+  };
+}
+
+test("骤窄缩放下同步渲染永不溢出 width 且透传第三方 setStatus", async () => {
+  const renderCalls: Array<{ width: number }> = [];
+  let resolveSecondRender: ((val: any) => void) | undefined;
+
+  const mockClient = {
+    connected: true,
+    async render(req: { width: number }) {
+      renderCalls.push({ width: req.width });
+      if (renderCalls.length === 1) {
+        return {
+          ok: true,
+          width: req.width,
+          elapsedMs: 2,
+          lines: [
+            "\x1b[1;94mSonnet 4 (high)\x1b[0m │ \x1b[32mctx ████░░░░░░ 10% (100k/1M)\x1b[0m │ 中文项目路径很长很长很长很长 │ ⎇ feat/daemon",
+            "\x1b[33m5h 75%\x1b[0m │ \x1b[36m▸ bash(go test ./...) 1.2s\x1b[0m │ 额外超宽中文信息展示测试",
+          ],
+        };
+      }
+      return await new Promise((resolve) => {
+        resolveSecondRender = resolve;
+      });
+    },
+    disconnect() {
+      this.connected = false;
+    },
+    isConnected() {
+      return this.connected;
+    },
+    getStatus() {
+      return { connected: this.connected, socketPath: "/tmp/mock.sock", version: "0.2.0", pid: 42, binaryMissing: false };
+    },
+  };
+
+  const host = makeMockPiHost("tui");
+  host.extStatuses.set("tasks", "\x1b[36m任务进度 3/5 进行中 超长第三方扩展状态文本\x1b[0m\n第二行恶意换行");
+
+  const ext = createAgentHudExtension({
+    truncateToWidth: testTruncateToWidth,
+    clientFactory: () => mockClient,
+    resolveBinary: () => "/usr/local/bin/agent-hud",
+  });
+  ext(host.pi);
+
+  await host.emit("session_start", { reason: "startup" });
+  const footer = host.getFooter().instance;
+  assert.ok(footer, "default mode must mount footer via setFooter");
+
+  // Trigger initial render at 120 cols and let async response populate cache.
+  footer.render(120);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(renderCalls.length >= 1, "initial async render should have fired");
+
+  // Sudden shrink to 40, 10, 1 while next async daemon render is still pending -> sync render MUST NOT block or exceed width!
+  for (const w of [40, 10, 1]) {
+    const lines: string[] = footer.render(w);
+    assert.ok(lines.length >= 2, `expected cached lines + status line at width ${w}`);
+    for (const line of lines) {
+      assert.equal(line.includes("\n"), false, "rendered line must never contain raw newline");
+      assert.ok(
+        visibleWidth(line) <= w,
+        `line visibleWidth(${visibleWidth(line)}) exceeded terminal width ${w}: ${JSON.stringify(line)}`,
+      );
+    }
+  }
+
+  // Wait for debounced resize dispatch and resolve async response -> tui.requestRender() must fire.
+  await new Promise((r) => setTimeout(r, 40));
+  const beforeCalls = host.getRequestRenderCalls();
+  if (resolveSecondRender) {
+    resolveSecondRender({ ok: true, width: 1, elapsedMs: 1, lines: ["S"] });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(host.getRequestRenderCalls() > beforeCalls, "async response must trigger tui.requestRender()");
+  }
+
+  await host.emit("session_shutdown", { reason: "quit" });
+});
+
+test("/agent-hud 槽位切换、off 立即断连与非 TUI 模式静默跳过", async () => {
+  let disconnectCount = 0;
+  let clientCreatedForPrint = false;
+
+  // 1. Non-TUI print mode MUST skip UI registration and MUST NOT spawn or create daemon client.
+  const printHost = makeMockPiHost("print");
+  const printExt = createAgentHudExtension({
+    truncateToWidth: testTruncateToWidth,
+    clientFactory: () => {
+      clientCreatedForPrint = true;
+      return { render: async () => null, disconnect() {}, isConnected: () => false, getStatus: () => ({}) };
+    },
+    resolveBinary: () => "/usr/local/bin/agent-hud",
+  });
+  printExt(printHost.pi);
+  assert.equal(printHost.handlers.has("mcp_servers_change"), false, "MUST NEVER subscribe to mcp_servers_change");
+  await printHost.emit("session_start", { reason: "startup" });
+  assert.equal(printHost.getFooter().factory, undefined);
+  assert.equal(printHost.widgets.size, 0);
+  assert.equal(clientCreatedForPrint, false);
+
+  // 2. TUI mode: switch below -> above -> off (disconnect!) -> footer.
+  const mockClient = {
+    connected: true,
+    async render(req: { width: number }) {
+      return { ok: true, width: req.width, elapsedMs: 1, lines: ["Sonnet 4 │ ctx 10%"] };
+    },
+    disconnect() {
+      disconnectCount++;
+      this.connected = false;
+    },
+    isConnected() {
+      return this.connected;
+    },
+    getStatus() {
+      return { connected: this.connected, socketPath: "/tmp/mock.sock", version: "0.2.0", pid: 42, binaryMissing: false };
+    },
+  };
+
+  const tuiHost = makeMockPiHost("tui");
+  const tuiExt = createAgentHudExtension({
+    truncateToWidth: testTruncateToWidth,
+    clientFactory: () => mockClient,
+    resolveBinary: () => "/usr/local/bin/agent-hud",
+  });
+  tuiExt(tuiHost.pi);
+  assert.equal(tuiHost.handlers.has("mcp_servers_change"), false, "MUST NEVER subscribe to mcp_servers_change");
+
+  await tuiHost.emit("session_start", { reason: "startup" });
+  assert.ok(tuiHost.getFooter().factory, "starts in footer mode");
+
+  await tuiHost.runCommand("agent-hud", "below");
+  assert.equal(tuiHost.getFooter().factory, undefined, "below widget mode restores built-in footer");
+  assert.equal(tuiHost.widgets.get("agent-hud")?.placement, "belowEditor");
+
+  await tuiHost.runCommand("agent-hud", "above");
+  assert.equal(tuiHost.widgets.get("agent-hud")?.placement, "aboveEditor");
+
+  await tuiHost.runCommand("agent-hud", "off");
+  assert.equal(tuiHost.getFooter().factory, undefined, "off restores built-in footer");
+  assert.equal(tuiHost.widgets.size, 0, "off removes widget");
+  assert.ok(disconnectCount >= 1, "off MUST immediately disconnect daemon IPC socket");
+
+  await tuiHost.runCommand("agent-hud", "footer");
+  assert.ok(tuiHost.getFooter().factory, "footer command re-mounts custom footer");
+  await tuiHost.emit("session_shutdown", { reason: "quit" });
+});
+
+test("二进制缺失或 Daemon 异常断开时优雅离线降级与受控重连", async () => {
+  // Case A: binary missing -> renders offline setup hint within width, never throws.
+  const hostA = makeMockPiHost("tui");
+  const extA = createAgentHudExtension({
+    truncateToWidth: testTruncateToWidth,
+    resolveBinary: () => null,
+  });
+  extA(hostA.pi);
+  await hostA.emit("session_start", { reason: "startup" });
+  const footerA = hostA.getFooter().instance;
+  assert.ok(footerA);
+
+  const linesWide: string[] = footerA.render(100);
+  assert.equal(linesWide.length, 1);
+  assert.match(linesWide[0], /agent-hud.*(\/hud|ensure-binary)/i);
+  assert.ok(visibleWidth(linesWide[0]) <= 100);
+
+  const linesTiny: string[] = footerA.render(12);
+  assert.equal(linesTiny.length, 1);
+  assert.ok(visibleWidth(linesTiny[0]) <= 12);
+
+  // Case B: transient daemon failure recovers cleanly on next call without throwing.
+  let attempts = 0;
+  const flakyClient = {
+    async render(req: { width: number }) {
+      attempts++;
+      if (attempts === 1) return null; // simulates killed daemon disconnect
+      return { ok: true, width: req.width, elapsedMs: 2, lines: ["RECOVERED_HUD"] };
+    },
+    disconnect() {},
+    isConnected: () => attempts > 1,
+    getStatus: () => ({ connected: attempts > 1, socketPath: "/tmp/s", version: "0.2.0", pid: 9, binaryMissing: false }),
+  };
+
+  const hostB = makeMockPiHost("tui");
+  const extB = createAgentHudExtension({
+    truncateToWidth: testTruncateToWidth,
+    clientFactory: () => flakyClient,
+    resolveBinary: () => "/usr/local/bin/agent-hud",
+  });
+  extB(hostB.pi);
+  await hostB.emit("session_start", { reason: "startup" });
+  const footerB = hostB.getFooter().instance;
+  footerB.render(80);
+  await new Promise((r) => setTimeout(r, 40));
+
+  await hostB.emit("turn_end", {});
+  await new Promise((r) => setTimeout(r, 40));
+  const recovered: string[] = footerB.render(80);
+  assert.ok(recovered.some((l) => l.includes("RECOVERED_HUD")), `expected recovered HUD lines, got ${JSON.stringify(recovered)}`);
+  await hostB.emit("session_shutdown", { reason: "quit" });
+});

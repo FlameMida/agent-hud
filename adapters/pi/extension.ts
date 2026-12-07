@@ -1,0 +1,476 @@
+import { resolveAgentHudBinary } from "./binary.ts";
+import { DaemonClient, type DaemonClientOptions, type DaemonClientStatus, type RenderResult } from "./client.ts";
+import { PiSessionState } from "./state.ts";
+
+export type SurfaceMode = "footer" | "below" | "above" | "off";
+
+export interface ExtensionClientLike {
+  render(req: {
+    sessionId: string;
+    width: number;
+    cwd: string;
+    payload: Record<string, unknown>;
+  }): Promise<RenderResult | null>;
+  disconnect(): void;
+  reconnect?(): void;
+  isConnected(): boolean;
+  getStatus(): DaemonClientStatus;
+}
+
+export interface ExtensionDeps {
+  truncateToWidth?: (text: string, maxWidth: number, ellipsis?: string, pad?: boolean) => string;
+  clientFactory?: (opts: DaemonClientOptions) => ExtensionClientLike;
+  resolveBinary?: (env?: NodeJS.ProcessEnv) => string | null;
+  env?: NodeJS.ProcessEnv;
+}
+
+const OFFLINE_BINARY_HINT = "agent-hud: binary not found — run /hud or scripts/ensure-binary.sh";
+const NORMAL_DEBOUNCE_MS = 16;
+const STREAM_THROTTLE_MS = 150;
+const WIDGET_KEY = "agent-hud";
+
+// Strip non-SGR control escapes (CSI cursor/clear, OSC-52, DCS/APC, raw CR/LF) while keeping SGR colors.
+const NON_SGR_ESCAPE_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-ln-z]|\x1b[PX^_][\s\S]*?\x1b\\/g;
+
+function fallbackTruncateToWidth(text: string, maxWidth: number): string {
+  if (maxWidth <= 0) return "";
+  const clean = text.replace(/\x1b\[[0-9;]*m/g, "");
+  let out = "";
+  let w = 0;
+  for (const ch of clean) {
+    const cp = ch.codePointAt(0) ?? 0;
+    const cw =
+      (cp >= 0x1100 && cp <= 0x115f) ||
+      (cp >= 0x2e80 && cp <= 0xa4cf) ||
+      (cp >= 0xac00 && cp <= 0xd7a3) ||
+      (cp >= 0xf900 && cp <= 0xfaff) ||
+      (cp >= 0xff00 && cp <= 0xff60) ||
+      (cp >= 0x1f300 && cp <= 0x1faff)
+        ? 2
+        : 1;
+    if (w + cw > maxWidth) break;
+    out += ch;
+    w += cw;
+  }
+  return out;
+}
+
+function parseInitialSurface(env: NodeJS.ProcessEnv): SurfaceMode {
+  const raw = env.AGENT_HUD_PI_SURFACE?.trim().toLowerCase();
+  if (raw === "below" || raw === "beloweditor") return "below";
+  if (raw === "above" || raw === "aboveeditor") return "above";
+  if (raw === "off") return "off";
+  return "footer";
+}
+
+function sanitizeSingleLine(raw: string): string {
+  return raw
+    .replace(NON_SGR_ESCAPE_RE, "")
+    .replace(/[\r\n]+/g, " ")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f]/g, "")
+    .trim();
+}
+
+/**
+ * Factory creating the Pi extension handler.
+ * Accepts injectable truncateToWidth / DaemonClient for deterministic zero-dependency testing.
+ */
+export function createAgentHudExtension(deps: ExtensionDeps = {}) {
+  const truncate = deps.truncateToWidth ?? fallbackTruncateToWidth;
+  const env = deps.env ?? process.env;
+  const resolveBin = deps.resolveBinary ?? ((e?: NodeJS.ProcessEnv) => resolveAgentHudBinary(e));
+  const createClient =
+    deps.clientFactory ?? ((opts: DaemonClientOptions) => new DaemonClient(opts));
+
+  function safeTruncate(line: string, width: number): string {
+    if (width <= 0) return "";
+    const noNewline = line.replace(/[\r\n]+/g, " ");
+    return truncate(noNewline, width, "");
+  }
+
+  return function agentHudPiExtension(pi: any): void {
+    const state = new PiSessionState();
+    let surface: SurfaceMode = parseInitialSurface(env);
+    let binaryPath: string | null = null;
+    let client: ExtensionClientLike | null = null;
+    let activeCtx: any = null;
+    let activeTui: any = null;
+    let activeFooterData: any = null;
+
+    let cachedLines: string[] = [];
+    let lastWidth = 120;
+    let renderTimer: ReturnType<typeof setTimeout> | undefined;
+    let inFlight = false;
+    let dirty = false;
+    let isTuiActive = false;
+
+    function clearTimer(): void {
+      if (renderTimer !== undefined) {
+        clearTimeout(renderTimer);
+        renderTimer = undefined;
+      }
+    }
+
+    function ensureClient(): ExtensionClientLike | null {
+      if (surface === "off" || !isTuiActive) return null;
+      if (binaryPath === null) {
+        binaryPath = resolveBin(env);
+      }
+      if (!binaryPath) return null;
+      if (!client) {
+        client = createClient({ binaryPath, env });
+      } else {
+        client.reconnect?.();
+      }
+      return client;
+    }
+
+    function disconnectClient(): void {
+      clearTimer();
+      dirty = false;
+      if (client) {
+        client.disconnect();
+      }
+    }
+
+    function scheduleRender(delayMs = NORMAL_DEBOUNCE_MS): void {
+      if (!isTuiActive || surface === "off") return;
+      if (!ensureClient()) return;
+
+      if (inFlight) {
+        dirty = true;
+        return;
+      }
+      if (renderTimer !== undefined) {
+        return;
+      }
+      renderTimer = setTimeout(() => {
+        renderTimer = undefined;
+        void dispatchRender();
+      }, delayMs);
+      renderTimer.unref?.();
+    }
+
+    async function dispatchRender(): Promise<void> {
+      if (!isTuiActive || surface === "off") return;
+      const c = ensureClient();
+      if (!c) return;
+
+      if (inFlight) {
+        dirty = true;
+        return;
+      }
+      inFlight = true;
+      dirty = false;
+
+      const reqWidth = lastWidth > 0 ? lastWidth : 120;
+      const gitBranch = activeFooterData?.getGitBranch?.() ?? null;
+      const payload = state.toPayload(reqWidth, gitBranch);
+
+      try {
+        const res = await c.render({
+          sessionId: state.sessionId,
+          width: reqWidth,
+          cwd: state.cwd,
+          payload,
+        });
+        if (res && res.ok && res.lines.length > 0) {
+          cachedLines = res.lines;
+          activeTui?.requestRender?.();
+        }
+      } finally {
+        inFlight = false;
+        if (dirty && isTuiActive && surface !== "off") {
+          dirty = false;
+          scheduleRender(NORMAL_DEBOUNCE_MS);
+        }
+      }
+    }
+
+    function renderSyncLines(width: number, footerData?: any): string[] {
+      if (width <= 0) return [];
+      if (width !== lastWidth) {
+        lastWidth = width;
+        scheduleRender(NORMAL_DEBOUNCE_MS);
+      }
+
+      if (!binaryPath) {
+        return [safeTruncate(OFFLINE_BINARY_HINT, width)];
+      }
+
+      const out: string[] = [];
+      for (const line of cachedLines) {
+        out.push(safeTruncate(line, width));
+      }
+
+      // In footer mode, pass through third-party extension setStatus entries on one sanitized clamped line.
+      if (surface === "footer" && footerData?.getExtensionStatuses) {
+        const statusMap: ReadonlyMap<string, string> | undefined = footerData.getExtensionStatuses();
+        if (statusMap && statusMap.size > 0) {
+          const parts: string[] = [];
+          for (const rawVal of statusMap.values()) {
+            const cleaned = sanitizeSingleLine(String(rawVal ?? ""));
+            if (cleaned) parts.push(cleaned);
+          }
+          if (parts.length > 0) {
+            out.push(safeTruncate(parts.join(" · "), width));
+          }
+        }
+      }
+
+      if (out.length === 0) {
+        const modelLabel = state.model.displayName || state.model.id || "agent-hud";
+        out.push(safeTruncate(modelLabel, width));
+      }
+      return out;
+    }
+
+    function mountSurface(ctx: any): void {
+      if (!ctx?.ui || ctx.mode !== "tui") return;
+      activeCtx = ctx;
+
+      if (surface === "off") {
+        disconnectClient();
+        activeFooterData = null;
+        activeTui = null;
+        ctx.ui.setWidget(WIDGET_KEY, undefined);
+        ctx.ui.setFooter(undefined);
+        return;
+      }
+
+      binaryPath = resolveBin(env);
+      ensureClient();
+
+      if (surface === "footer") {
+        ctx.ui.setWidget(WIDGET_KEY, undefined);
+        ctx.ui.setFooter((tui: any, _theme: any, footerData: any) => {
+          activeTui = tui;
+          activeFooterData = footerData;
+          const unsubBranch = footerData?.onBranchChange?.(() => {
+            scheduleRender(NORMAL_DEBOUNCE_MS);
+          });
+          return {
+            dispose() {
+              unsubBranch?.();
+              if (activeTui === tui) activeTui = null;
+              if (activeFooterData === footerData) activeFooterData = null;
+            },
+            invalidate() {},
+            render(width: number): string[] {
+              return renderSyncLines(width, footerData);
+            },
+          };
+        });
+      } else {
+        const placement = surface === "above" ? "aboveEditor" : "belowEditor";
+        activeFooterData = null;
+        ctx.ui.setFooter(undefined);
+        ctx.ui.setWidget(
+          WIDGET_KEY,
+          (tui: any) => {
+            activeTui = tui;
+            return {
+              dispose() {
+                if (activeTui === tui) activeTui = null;
+              },
+              invalidate() {},
+              render(width: number): string[] {
+                return renderSyncLines(width);
+              },
+            };
+          },
+          { placement },
+        );
+      }
+
+      scheduleRender(NORMAL_DEBOUNCE_MS);
+    }
+
+    // ── Slash command: /agent-hud [footer|below|above|off|status|reload] ──
+    pi.registerCommand?.("agent-hud", {
+      description: "Control agent-hud surface (footer|below|above|off|status|reload)",
+      handler: async (rawArgs: string, ctx: any) => {
+        const arg = (rawArgs ?? "").trim().toLowerCase();
+        if (arg === "status") {
+          const st = client?.getStatus();
+          const summary = st
+            ? `agent-hud surface=${surface} connected=${st.connected} pid=${st.pid} version=${st.version || "-"} socket=${st.socketPath}`
+            : `agent-hud surface=${surface} binary=${binaryPath ?? "missing"}`;
+          ctx?.ui?.notify?.(summary, "info");
+          return;
+        }
+        if (arg === "reload") {
+          binaryPath = resolveBin(env);
+          client?.reconnect?.();
+          if (ctx?.mode === "tui") {
+            isTuiActive = true;
+            state.hydrateFromContext(ctx, pi);
+            mountSurface(ctx);
+          }
+          ctx?.ui?.notify?.("agent-hud reloaded", "info");
+          return;
+        }
+        if (arg === "footer" || arg === "below" || arg === "above" || arg === "off") {
+          surface = arg;
+          if (ctx?.mode === "tui") {
+            isTuiActive = true;
+            mountSurface(ctx);
+          }
+          ctx?.ui?.notify?.(`agent-hud surface set to ${surface}`, "info");
+          return;
+        }
+        ctx?.ui?.notify?.("Usage: /agent-hud <footer|below|above|off|status|reload>", "info");
+      },
+    });
+
+    // ── Lifecycle Events (NOTE: intentionally NEVER subscribes to mcp_servers_change) ──
+    pi.on("session_start", (_event: any, ctx: any) => {
+      if (ctx?.mode !== "tui") {
+        isTuiActive = false;
+        return;
+      }
+      isTuiActive = true;
+      state.resetForSession(ctx, pi);
+      mountSurface(ctx);
+    });
+
+    pi.on("session_shutdown", () => {
+      isTuiActive = false;
+      disconnectClient();
+    });
+
+    pi.on("session_info_changed", (event: any) => {
+      if (!isTuiActive) return;
+      state.onSessionNameChanged(event?.name);
+      scheduleRender(NORMAL_DEBOUNCE_MS);
+    });
+
+    pi.on("session_tree", (_event: any, ctx: any) => {
+      if (!isTuiActive) return;
+      state.hydrateFromContext(ctx, pi);
+      scheduleRender(NORMAL_DEBOUNCE_MS);
+    });
+
+    pi.on("session_before_compact", () => {
+      if (!isTuiActive) return;
+      state.onAgentStart();
+      scheduleRender(NORMAL_DEBOUNCE_MS);
+    });
+
+    pi.on("session_compact", (_event: any, ctx: any) => {
+      if (!isTuiActive) return;
+      state.hydrateFromContext(ctx, pi);
+      scheduleRender(NORMAL_DEBOUNCE_MS);
+    });
+
+    pi.on("session_compact_failed", (_event: any, ctx: any) => {
+      if (!isTuiActive) return;
+      state.refreshContextUsage(ctx);
+      scheduleRender(NORMAL_DEBOUNCE_MS);
+    });
+
+    pi.on("model_select", (event: any, ctx: any) => {
+      if (!isTuiActive) return;
+      state.onModelSelect(event?.model ?? ctx?.model);
+      state.refreshContextUsage(ctx);
+      scheduleRender(NORMAL_DEBOUNCE_MS);
+    });
+
+    pi.on("thinking_level_select", (event: any) => {
+      if (!isTuiActive) return;
+      state.onThinkingLevelSelect(event?.level);
+      scheduleRender(NORMAL_DEBOUNCE_MS);
+    });
+
+    pi.on("after_provider_response", (event: any) => {
+      if (!isTuiActive) return;
+      state.onProviderResponse(Number(event?.status ?? 0), event?.headers ?? {});
+      scheduleRender(NORMAL_DEBOUNCE_MS);
+    });
+
+    pi.on("agent_start", (_event: any, ctx: any) => {
+      if (!isTuiActive) return;
+      state.onAgentStart();
+      state.refreshMcpReadOnly(pi);
+      state.refreshContextUsage(ctx);
+      scheduleRender(NORMAL_DEBOUNCE_MS);
+    });
+
+    pi.on("agent_end", (_event: any, ctx: any) => {
+      if (!isTuiActive) return;
+      state.refreshUsageFromBranch(ctx);
+      state.refreshContextUsage(ctx);
+      scheduleRender(NORMAL_DEBOUNCE_MS);
+    });
+
+    pi.on("agent_settled", (_event: any, ctx: any) => {
+      if (!isTuiActive) return;
+      state.onAgentSettled();
+      state.refreshUsageFromBranch(ctx);
+      state.refreshContextUsage(ctx);
+      scheduleRender(NORMAL_DEBOUNCE_MS);
+    });
+
+    pi.on("turn_start", (_event: any, ctx: any) => {
+      if (!isTuiActive) return;
+      state.refreshMcpReadOnly(pi);
+      state.refreshContextUsage(ctx);
+      scheduleRender(NORMAL_DEBOUNCE_MS);
+    });
+
+    pi.on("turn_end", (_event: any, ctx: any) => {
+      if (!isTuiActive) return;
+      state.refreshUsageFromBranch(ctx);
+      state.refreshContextUsage(ctx);
+      scheduleRender(NORMAL_DEBOUNCE_MS);
+    });
+
+    pi.on("message_start", (event: any) => {
+      if (!isTuiActive) return;
+      state.onMessageStart(event?.message?.role);
+      scheduleRender(NORMAL_DEBOUNCE_MS);
+    });
+
+    pi.on("message_update", (event: any) => {
+      if (!isTuiActive) return;
+      if (state.onMessageUpdate(event?.message?.role, event?.assistantMessageEvent)) {
+        scheduleRender(STREAM_THROTTLE_MS);
+      }
+    });
+
+    pi.on("message_end", (event: any, ctx: any) => {
+      if (!isTuiActive) return;
+      state.onMessageEnd(event?.message, ctx);
+      scheduleRender(NORMAL_DEBOUNCE_MS);
+    });
+
+    pi.on("tool_execution_start", (event: any) => {
+      if (!isTuiActive) return;
+      state.onToolExecutionStart(event?.toolCallId ?? "", event?.toolName ?? "", event?.args);
+      scheduleRender(NORMAL_DEBOUNCE_MS);
+    });
+
+    pi.on("tool_execution_end", (event: any) => {
+      if (!isTuiActive) return;
+      state.onToolExecutionEnd(
+        event?.toolCallId ?? "",
+        event?.toolName ?? "",
+        Boolean(event?.isError),
+        event?.durationMs,
+      );
+      scheduleRender(NORMAL_DEBOUNCE_MS);
+    });
+
+    pi.on("ui_prompt_start", () => {
+      if (!isTuiActive) return;
+      state.onUiPromptStart();
+      scheduleRender(NORMAL_DEBOUNCE_MS);
+    });
+
+    pi.on("ui_prompt_end", () => {
+      if (!isTuiActive) return;
+      state.onUiPromptEnd();
+      scheduleRender(NORMAL_DEBOUNCE_MS);
+    });
+  };
+}

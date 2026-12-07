@@ -401,7 +401,12 @@ func (s *Server) executeRender(ctx context.Context, req Request) RenderResponse 
 	}
 	effEnv := mergeEnv(s.cfg.Env, req.Env)
 	cwd := strings.TrimSpace(req.CWD)
-	if cwd == "" && effEnv != nil {
+	if cwd != "" {
+		if effEnv == nil {
+			effEnv = make(map[string]string, 1)
+		}
+		effEnv["PWD"] = cwd
+	} else if effEnv != nil {
 		cwd = effEnv["PWD"]
 	}
 

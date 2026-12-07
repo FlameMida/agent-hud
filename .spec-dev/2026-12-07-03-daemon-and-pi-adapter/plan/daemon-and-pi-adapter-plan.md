@@ -309,7 +309,7 @@
   - `adapters/pi/binary.ts`（`resolveAgentHudBinary(env, pkgRoot)`）
   - `package.json` Pi 包清单
 
-- [ ] **步骤 1：写失败测试**（测试名对齐 Scenario）
+- [x] **步骤 1：写失败测试**（测试名对齐 Scenario）
 
   1. `adapters/pi/__tests__/state_and_manifest.test.ts`：
      - `TS 响应头白名单过滤严禁敏感头进入 IPC 且切模型立即清缓存`：输入含 `authorization`/`set-cookie`/`x-api-key` + `anthropic-ratelimit-unified-5h-utilization: "0.75"` 的 `after_provider_response`，断言负载仅含白名单头；随后调用 `onModelSelect` 切至 `openai/gpt-5`，断言缓存立刻清空。
@@ -321,12 +321,12 @@
   3. `adapters/pi/__tests__/daemon_ipc_e2e.test.ts`：
      - `超长 POSIX 路径下 Go 与 TypeScript 计算出一致短路径并跨语言互通`：临时编译真实 Go `agent-hud` 二进制，设置长度 `> 100` 字节的 `XDG_CACHE_HOME` 且清空 `XDG_RUNTIME_DIR`，不传 `--socket` 通过 `DaemonClient` 自动拉起 Go `agent-hud daemon`、完成 `hello` + `render` 拿到非空消毒 ANSI 行，随后 `disconnect()` 并验证 Daemon 在 `--idle-timeout` 后干净退场且 Socket 文件被删除。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`node --test adapters/pi/__tests__/state_and_manifest.test.ts adapters/pi/__tests__/extension_ui.test.ts adapters/pi/__tests__/daemon_ipc_e2e.test.ts`
   预期：测试因目标实现缺失或断言未满足而失败。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. 更新根目录 `package.json` 声明 Pi 包清单与双生态可选 `peerDependencies`。
   2. 实现 `adapters/pi/binary.ts`（`AGENT_HUD_BIN` -> `@agent-hud/<platform>-<arch>` -> 稳定数据目录 -> `PATH`，零网络）。
@@ -335,19 +335,27 @@
   5. 实现 `adapters/pi/index.ts`（`setFooter` 默认 + `/agent-hud` 命令 + `truncateToWidth(line, width, "")` 逐行强制限宽 + 第三方 `setStatus` 单行清洗截断透传 + 非 TUI 跳过 + 严禁订阅 `mcp_servers_change`）。
   6. 更新 `skills/hud/SKILL.md` 补充 Pi 安装、`wire`/`unwire --host pi`、`doctor --host pi`、`daemon` 与 `/agent-hud` 指引。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`node --test adapters/pi/__tests__/state_and_manifest.test.ts adapters/pi/__tests__/extension_ui.test.ts adapters/pi/__tests__/daemon_ipc_e2e.test.ts && go vet ./...`
   预期：全部 TS 单元测试与真实 Go Daemon 跨语言 IPC 集成测试通过，且无残留后台 Daemon 进程。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T05): add pi native package manifest, zero-dep TS bridge, cross-language IPC tests, and skill docs"`
 
-红转绿记录：[执行时填写]
+红转绿记录：
+- `TS 响应头白名单过滤严禁敏感头进入 IPC 且切模型立即清缓存` | 红：桩函数返回 `{}` | 绿：`feat(T05)` 通过
+- `校验 Pi 包清单零宿主运行依赖告警` | 红：`package.json` 缺少 `pi-package` 与 `pi` 清单 | 绿：`feat(T05)` 通过
+- `骤窄缩放下同步渲染永不溢出 width 且透传第三方 setStatus` | 红：桩扩展未挂载 `setFooter` | 绿：`feat(T05)` 通过
+- `/agent-hud 槽位切换、off 立即断连与非 TUI 模式静默跳过` | 红：桩扩展未挂载 `setFooter` | 绿：`feat(T05)` 通过
+- `二进制缺失或 Daemon 异常断开时优雅离线降级与受控重连` | 红：桩扩展未挂载 `setFooter` | 绿：`feat(T05)` 通过
+- `超长 POSIX 路径下 Go 与 TypeScript 计算出一致短路径并跨语言互通` | 红：桩函数返回 `""` | 绿：`feat(T05)` 真实 Go `agent-hud daemon` 跨语言联调与空闲清理通过
 
 ## 执行记录
 
 - **隔离工作区**：`/Users/maverick/workspace/agent-hud/.worktrees/plan/2026-12-07-03-daemon-and-pi-adapter`
 - **分支**：`plan/2026-12-07-03-daemon-and-pi-adapter`（起点提交：`5f0c9e8`）
-- **偏差与任务外发现**：（无）
+- **偏差与任务外发现**：
+  - 小偏差 1（T05）：为使 `node --test` 在无 `node_modules` 的零依赖环境下直接运行，将扩展核心逻辑抽至 `adapters/pi/extension.ts`，`adapters/pi/index.ts` 保留极薄入口静态导入 `@mariozechner/pi-tui` 的 `truncateToWidth` 并传入核心工厂；`package.json` 增补 `"type": "module"` 消除 Node ESM 重复解析告警。
+  - 小偏差 2（T05 跨语言联调发现）：在 `internal/adapter/inbound/daemon/server.go` 为每次 `render` 请求的独立 `effEnv` 覆盖 `effEnv["PWD"] = req.CWD`，确保多窗口不同工作区请求在省略 `payload.cwd` 时不会回退到 Daemon 启动目录；并将 TS 连接退避扩至 ~1.5s 且支持 `disconnect()` 立即取消等待，兼容 macOS/Windows 冷启动二进制首次校验延迟。
