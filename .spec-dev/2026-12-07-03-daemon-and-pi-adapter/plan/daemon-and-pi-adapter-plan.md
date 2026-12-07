@@ -367,4 +367,6 @@
   - 修复中危 #2：`ledger.go` 统一 `persistUnlocked` 避免写失败推进节流窗，新增 `overflowSeen` 水位表杜绝超 512 会话重复累计计费。
   - 修复中危 #3：`pi_settings.go` 仅在最后一个 `/` 后剥离 `@ref`/`#ref`（修复 `ssh://git@...`），并在本地路径识别前做 `expandTildePath`。
   - 修复中危 #4 与低危项：补齐 `payload_too_large`/`unsupported_protocol`/CLI `wire`/`unwire --host pi`/`VersionMismatch`/真实 `SIGKILL` 恢复/Web `Headers`/精确 `toolCallId`/`agentWorking` 恢复测试与修复。
-- **Requirement 对账**：Spec 共 7 条 Requirement（5 条 ADDED + 2 条 MODIFIED）与 14 个 Scenario 均已实现并有定向 TDD 测试覆盖；全量回归、验收与合并待询问门用户确认。
+- **Requirement 对账**：Spec 共 7 条 Requirement（5 条 ADDED + 2 条 MODIFIED）与 14 个 Scenario 均已实现并有定向 TDD 测试覆盖。
+- **全量回归（2026-12-07）**：`CGO_ENABLED=0 go test -race -count=1 ./...`（`85 passed in 25 packages`）+ `node --test adapters/pi/__tests__/*.test.ts`（`9 passed, 0 failed`）全部通过。
+- **验收结果（2026-12-07）**：见 `.spec-dev/2026-12-07-03-daemon-and-pi-adapter/acceptance/acceptance-report.md`——A1（6 平台静态构建 + 双端插件校验）、A2（真实二进制 CLI/Wire/Doctor/Daemon 冒烟）、A3（本机 Pi `1.8.0` 真实 `DefaultResourceLoader` + `visibleWidth` 不变量 + 默认 15s 关窗即净）全部 `pass`；Windows Named Pipe 真机运行时因本机为 macOS 标为 `unverified`。
