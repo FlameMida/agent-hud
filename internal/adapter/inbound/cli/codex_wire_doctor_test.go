@@ -1,0 +1,105 @@
+package cli_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/maverick/agent-hud/internal/adapter/inbound/cli"
+	"github.com/maverick/agent-hud/internal/port"
+)
+
+func TestCLIDoctorAllHostsAndCodexFeatureFlagDiagnostics(t *testing.T) {
+	tmp := t.TempDir()
+	codexHome := filepath.Join(tmp, "codex-home")
+	if err := os.MkdirAll(codexHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	env := map[string]string{
+		"HOME":               tmp,
+		"XDG_CONFIG_HOME":    filepath.Join(tmp, "cfg"),
+		"XDG_CACHE_HOME":     filepath.Join(tmp, "cache"),
+		"XDG_DATA_HOME":      filepath.Join(tmp, "data"),
+		"PI_CODING_AGENT_DIR": filepath.Join(tmp, "pi"),
+		"CODEX_HOME":         codexHome,
+		"PWD":                tmp,
+	}
+
+	// 1. Wire codex via CLI.
+	var out, errBuf bytes.Buffer
+	code := cli.Run(context.Background(), []string{"wire", "--host", "codex"}, nil, &out, &errBuf, env)
+	if code != 0 {
+		t.Fatalf("wire --host codex exit = %d, want 0; stderr=%s", code, errBuf.String())
+	}
+
+	// 2. doctor --host all --json must include claude, agy, pi, codex (4 hosts) and smokeRenderOk=true.
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(context.Background(), []string{"doctor", "--host", "all", "--json"}, nil, &out, &errBuf, env)
+	if code != 0 {
+		t.Fatalf("doctor --host all exit = %d, want 0; stderr=%s", code, errBuf.String())
+	}
+	var rep port.DoctorReport
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal doctor report: %v\n%s", err, out.String())
+	}
+	if len(rep.Hosts) != 4 || rep.Hosts[0].Host != "claude" || rep.Hosts[1].Host != "agy" || rep.Hosts[2].Host != "pi" || rep.Hosts[3].Host != "codex" {
+		t.Fatalf("doctor --host all hosts = %+v, want [claude agy pi codex]", rep.Hosts)
+	}
+	if !rep.SmokeRenderOK || !rep.OK {
+		t.Fatalf("doctor expected SmokeRenderOK=true OK=true, got %+v", rep)
+	}
+	if !rep.Hosts[3].Wired {
+		t.Fatalf("codex host expected Wired=true, got %+v", rep.Hosts[3])
+	}
+
+	// 3. Disable features.tui_extensions_statusline -> doctor --host codex reports Wired=false + clear StatusMessage.
+	cfgPath := filepath.Join(codexHome, "config.toml")
+	raw, _ := os.ReadFile(cfgPath)
+	disabledFlag := strings.Replace(string(raw), "tui_extensions_statusline = true", "tui_extensions_statusline = false", 1)
+	if err := os.WriteFile(cfgPath, []byte(disabledFlag), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(context.Background(), []string{"doctor", "--host", "codex", "--json"}, nil, &out, &errBuf, env)
+	if code != 0 {
+		t.Fatalf("doctor --host codex exit = %d, want 0", code)
+	}
+	var repFlag port.DoctorReport
+	if err := json.Unmarshal(out.Bytes(), &repFlag); err != nil {
+		t.Fatalf("unmarshal doctor codex: %v", err)
+	}
+	if len(repFlag.Hosts) != 1 || repFlag.Hosts[0].Wired {
+		t.Fatalf("codex with feature flag off should be Wired=false: %+v", repFlag.Hosts)
+	}
+	if !strings.Contains(repFlag.Hosts[0].StatusMessage, "tui_extensions_statusline") {
+		t.Fatalf("expected statusMessage mentioning tui_extensions_statusline, got %q", repFlag.Hosts[0].StatusMessage)
+	}
+
+	// 4. Unwire via CLI.
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(context.Background(), []string{"unwire", "--host", "codex"}, nil, &out, &errBuf, env)
+	if code != 0 {
+		t.Fatalf("unwire --host codex exit = %d, want 0; stderr=%s", code, errBuf.String())
+	}
+
+	// 5. Foreign provider conflict via CLI returns exit code 3.
+	foreignCfg := "[tui]\nstatus_line_provider = { server = \"other\", tool = \"statusline\" }\n"
+	if err := os.WriteFile(cfgPath, []byte(foreignCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(context.Background(), []string{"wire", "--host", "codex"}, nil, &out, &errBuf, env)
+	if code != 3 {
+		t.Fatalf("wire --host codex conflict exit = %d, want 3; stderr=%s", code, errBuf.String())
+	}
+}

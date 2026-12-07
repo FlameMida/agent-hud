@@ -379,7 +379,7 @@ func (r *Runner) runDoctor(ctx context.Context, args []string, stdout, stderr io
 	}
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	host := fs.String("host", "all", "host filter (claude|agy|pi|all)")
+	host := fs.String("host", "all", "host filter (claude|agy|pi|codex|all)")
 	asJSON := fs.Bool("json", false, "output report as JSON")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -461,14 +461,14 @@ func (r *Runner) runWire(ctx context.Context, args []string, stdout, stderr io.W
 	}
 	fs := flag.NewFlagSet("wire", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	host := fs.String("host", "", "host identifier (claude|agy|pi)")
+	host := fs.String("host", "", "host identifier (claude|agy|pi|codex)")
 	replace := fs.Bool("replace", false, "back up and replace existing third-party statusLine")
 	pkgDir := fs.String("package-dir", "", "local package path or source for pi wiring")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if fs.NArg() > 0 || strings.TrimSpace(*host) == "" {
-		_, _ = fmt.Fprintln(stderr, "usage: agent-hud wire --host <claude|agy|pi> [--package-dir <path>] [--replace]")
+		_, _ = fmt.Fprintln(stderr, "usage: agent-hud wire --host <claude|agy|pi|codex> [--package-dir <path>] [--replace]")
 		return 2
 	}
 
@@ -507,12 +507,12 @@ func (r *Runner) runUnwire(ctx context.Context, args []string, stdout, stderr io
 	}
 	fs := flag.NewFlagSet("unwire", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	host := fs.String("host", "", "host identifier (claude|agy|pi)")
+	host := fs.String("host", "", "host identifier (claude|agy|pi|codex)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if fs.NArg() > 0 || strings.TrimSpace(*host) == "" {
-		_, _ = fmt.Fprintln(stderr, "usage: agent-hud unwire --host <claude|agy|pi>")
+		_, _ = fmt.Fprintln(stderr, "usage: agent-hud unwire --host <claude|agy|pi|codex>")
 		return 2
 	}
 

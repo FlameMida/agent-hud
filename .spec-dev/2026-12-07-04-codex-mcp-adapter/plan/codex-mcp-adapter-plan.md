@@ -234,7 +234,7 @@
   - `settings.JSONSettingsStore` 对 `host="codex"` 的 `Wire`/`WireWithOptions`/`Unwire`/`Inspect`
   - `doctor --host all|codex` 四宿主报告
 
-- [ ] **步骤 1：写失败测试**（测试名对齐 Scenario）
+- [x] **步骤 1：写失败测试**（测试名对齐 Scenario）
 
   1. `internal/adapter/outbound/storage/settings/codex_settings_test.go`：
      - `TestCodexWireUnwirePreservesCommentsProtectsForeignAndRestoresBackup`：预置 `0600` 带 `#` 注释、空行、`[profiles.work]` 与第三方 `status_line_provider = { server = "other-hud", tool = "statusline" }` 的 `config.toml`；验证首次 `Wire` 返回 `ErrForeignStatusLine` 且原文件逐字节未改；`--replace` 后注释/权限/`[profiles.work]` 完整且 `toml.Decode` 三处配置正确；`Unwire` 恢复 `other-hud` 并删 `[mcp_servers.agent-hud]`；若事后改第三方再 `Unwire` 返回 `ErrForeignStatusLine`；另测 `status_line_provider = "default"` 无冲突直接绑定。
@@ -242,27 +242,30 @@
   2. `internal/adapter/inbound/cli/codex_wire_doctor_test.go`：
      - `TestCLIDoctorAllHostsAndCodexFeatureFlagDiagnostics`：验证 `wire --host codex` / `unwire --host codex`（含第三方冲突退出码 `3`）、`doctor --host all --json` 含 4 宿主且 `smokeRenderOk == true`，以及 `features.tui_extensions_statusline = false` 或 `enabled = false` 时 `codex.wired == false` 且 `statusMessage` 明确指出原因。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`CGO_ENABLED=0 go test -race -v ./internal/adapter/outbound/storage/settings ./internal/adapter/inbound/cli -run 'TestCodex|TestCLIDoctorAllHostsAndCodex'`
   预期：因不支持 `host="codex"` 而断言失败。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. 添加依赖 `github.com/BurntSushi/toml v1.6.0`。
   2. 实现 `internal/adapter/outbound/storage/settings/codex_settings.go`（支持 `${CODEX_HOME:-~/.codex}/config.toml`、文件锁、软链/权限保留、词法扫描跳过多行/基本/字面字符串与注释、替换/删除表段与键值、`${DataDir}/backups/codex-statusline.json` 备份与恢复、写前与写后 `toml.Decode` 校验）。
   3. 更新 `port/outbound.go`（`HostWireStatus.StatusMessage`）、`json_settings.go`、`wire_service.go`、`doctor_service.go` 与 `cli/root.go`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`CGO_ENABLED=0 go test -race -v ./internal/adapter/outbound/storage/settings ./internal/adapter/inbound/cli -run 'TestCodex|TestCLIDoctorAllHostsAndCodex' && CGO_ENABLED=0 go test -race -v ./internal -run TestASTArchitectureBoundaries && go vet ./... && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/agent-hud`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T04): add comment-preserving codex config.toml wire/unwire and 4-host doctor"`
 
 红转绿记录：
+- `TestCodexWireUnwirePreservesCommentsProtectsForeignAndRestoresBackup` | 红：`unsupported host "codex"` | 绿：`feat(T04)` 通过
+- `TestCodexTomlMultilineFakeHeaderQuotedTablesSubtablesAndCorruptGuard` | 红：`unsupported host "codex"` | 绿：`feat(T04)` 通过
+- `TestCLIDoctorAllHostsAndCodexFeatureFlagDiagnostics` | 红：`invalid host "codex"` | 绿：`feat(T04)` 通过（同时更新 `pi_wire_doctor_preview_test.go` 对齐 MODIFIED 4 宿主契约，32/32 通过）
 
 ---
 

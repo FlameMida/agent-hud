@@ -91,8 +91,8 @@ func TestCLIDoctorAllHostsSmokeAndReadOnlyDaemonProbe(t *testing.T) {
 	if !rep.OK || !rep.SmokeRenderOK {
 		t.Fatalf("doctor report not OK: %+v", rep)
 	}
-	if len(rep.Hosts) != 3 || rep.Hosts[0].Host != "claude" || rep.Hosts[1].Host != "agy" || rep.Hosts[2].Host != "pi" {
-		t.Fatalf("doctor hosts = %+v, want [claude agy pi]", rep.Hosts)
+	if len(rep.Hosts) != 4 || rep.Hosts[0].Host != "claude" || rep.Hosts[1].Host != "agy" || rep.Hosts[2].Host != "pi" || rep.Hosts[3].Host != "codex" {
+		t.Fatalf("doctor hosts = %+v, want [claude agy pi codex]", rep.Hosts)
 	}
 	if rep.Daemon == nil || rep.Daemon.Running || rep.Daemon.SocketPath != sockPath {
 		t.Fatalf("doctor daemon = %+v, want Running=false SocketPath=%q", rep.Daemon, sockPath)

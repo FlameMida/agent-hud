@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -32,7 +33,7 @@ func (s *DoctorService) SetDaemonProber(p port.DaemonProber) {
 	s.daemonProber = p
 }
 
-// Diagnose runs diagnostic checks for the given hostFilter ("claude", "agy", "pi", or "all") and workspace cwd.
+// Diagnose runs diagnostic checks for the given hostFilter ("claude", "agy", "pi", "codex", or "all") and workspace cwd.
 func (s *DoctorService) Diagnose(ctx context.Context, hostFilter string, cwd string) (port.DoctorReport, error) {
 	filter := strings.ToLower(strings.TrimSpace(hostFilter))
 	if filter == "" {
@@ -42,11 +43,11 @@ func (s *DoctorService) Diagnose(ctx context.Context, hostFilter string, cwd str
 	var hostsToCheck []string
 	switch filter {
 	case "all":
-		hostsToCheck = []string{"claude", "agy", "pi"}
-	case "claude", "agy", "pi":
+		hostsToCheck = []string{"claude", "agy", "pi", "codex"}
+	case "claude", "agy", "pi", "codex":
 		hostsToCheck = []string{filter}
 	default:
-		return port.DoctorReport{}, fmt.Errorf("invalid host filter %q (expected claude, agy, pi, or all)", hostFilter)
+		return port.DoctorReport{}, fmt.Errorf("invalid host filter %q (expected claude, agy, pi, codex, or all)", hostFilter)
 	}
 
 	report := port.DoctorReport{
@@ -76,11 +77,14 @@ func (s *DoctorService) Diagnose(ctx context.Context, hostFilter string, cwd str
 				})
 				continue
 			}
-			msg := "not wired"
-			if st.Wired {
-				msg = "wired"
-			} else if st.ForeignOwner {
-				msg = "foreign statusLine configured"
+			msg := strings.TrimSpace(st.StatusMessage)
+			if msg == "" {
+				msg = "not wired"
+				if st.Wired {
+					msg = "wired"
+				} else if st.ForeignOwner {
+					msg = "foreign statusLine configured"
+				}
 			}
 			report.Hosts = append(report.Hosts, port.HostCheck{
 				Host:          st.Host,
@@ -115,13 +119,21 @@ func (s *DoctorService) Diagnose(ctx context.Context, hostFilter string, cwd str
 	if s.renderSvc != nil {
 		allSmokeOK := true
 		for _, h := range hostsToCheck {
-			out, err := s.renderSvc.Render(ctx, port.RenderRequest{
+			req := port.RenderRequest{
 				HostID:        h,
 				RawStdin:      smokePayloadForHost(h),
 				WidthOverride: 100,
 				CWD:           cwd,
-			})
+			}
+			if h == "codex" {
+				req.Format = "uitree"
+			}
+			out, err := s.renderSvc.Render(ctx, req)
 			if err != nil || len(out) == 0 {
+				allSmokeOK = false
+				continue
+			}
+			if h == "codex" && !json.Valid(out) {
 				allSmokeOK = false
 			}
 		}
@@ -136,6 +148,8 @@ func smokePayloadForHost(host string) []byte {
 	switch host {
 	case "pi":
 		return []byte(`{"model":{"provider":"anthropic","id":"claude-sonnet-4","display_name":"SmokeCheck"},"context":{"used_tokens":1000,"max_tokens":100000,"used_percentage":1}}`)
+	case "codex":
+		return []byte(`{"app":{"cli_version":"0.174.0","display_mode":"standard"},"account":{"rate_limits":[]},"config":{"statusline_items":[]},"thread":{"id":"smoke","agent":{"state":"ready"},"model":{"provider":"openai","id":"gpt-5.4","display_name":"SmokeCheck"},"workspace":{"cwd":"."},"usage":{"context":{"used_tokens":1000,"context_window_size":100000,"used_percentage":1}}}}`)
 	default:
 		return []byte(`{"model":{"display_name":"SmokeCheck"}}`)
 	}

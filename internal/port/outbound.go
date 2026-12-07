@@ -68,12 +68,13 @@ type QuotaSnapshotStore interface {
 
 // HostWireStatus summarizes the current statusLine wiring state of a host settings file.
 type HostWireStatus struct {
-	Host         string `json:"host"`
-	SettingsPath string `json:"settingsPath"`
-	Wired        bool   `json:"wired"`
-	ForeignOwner bool   `json:"foreignOwner"`
-	Command      string `json:"command,omitempty"`
-	BackupExists bool   `json:"backupExists"`
+	Host          string `json:"host"`
+	SettingsPath  string `json:"settingsPath"`
+	Wired         bool   `json:"wired"`
+	ForeignOwner  bool   `json:"foreignOwner"`
+	Command       string `json:"command,omitempty"`
+	BackupExists  bool   `json:"backupExists"`
+	StatusMessage string `json:"statusMessage,omitempty"`
 }
 
 // DaemonProber performs read-only companion daemon health probes without starting a daemon.

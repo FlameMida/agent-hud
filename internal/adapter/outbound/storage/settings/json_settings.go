@@ -88,11 +88,14 @@ func (s *JSONSettingsStore) backupPath(host string) string {
 	return filepath.Join(paths.DataDir(s.env), "backups", strings.ToLower(host)+"-statusline.json")
 }
 
-// Inspect inspects a host's settings.json without mutating it.
+// Inspect inspects a host's settings file without mutating it.
 func (s *JSONSettingsStore) Inspect(host string) (port.HostWireStatus, error) {
 	h := strings.ToLower(strings.TrimSpace(host))
 	if h == "pi" {
 		return s.inspectPi()
+	}
+	if h == "codex" {
+		return s.inspectCodex()
 	}
 	sp, err := s.settingsPath(h)
 	if err != nil {
@@ -140,6 +143,9 @@ func (s *JSONSettingsStore) WireWithOptions(host string, binaryPath string, opts
 	h := strings.ToLower(strings.TrimSpace(host))
 	if h == "pi" {
 		return s.wirePi(binaryPath, opts)
+	}
+	if h == "codex" {
+		return s.wireCodex(binaryPath, opts)
 	}
 	replace := opts.Replace
 	sp, err := s.settingsPath(h)
@@ -246,6 +252,9 @@ func (s *JSONSettingsStore) Unwire(host string) (port.UnwireResult, error) {
 	h := strings.ToLower(strings.TrimSpace(host))
 	if h == "pi" {
 		return s.unwirePi()
+	}
+	if h == "codex" {
+		return s.unwireCodex()
 	}
 	sp, err := s.settingsPath(h)
 	if err != nil {

@@ -30,8 +30,8 @@ func (s *WireService) Wire(ctx context.Context, host string, replace bool) (port
 // WireWithOptions validates the target host and applies host wiring options.
 func (s *WireService) WireWithOptions(_ context.Context, host string, opts port.WireOptions) (port.WireResult, error) {
 	h := strings.ToLower(strings.TrimSpace(host))
-	if h != "claude" && h != "agy" && h != "pi" {
-		return port.WireResult{}, fmt.Errorf("invalid host %q (expected claude, agy, or pi)", host)
+	if h != "claude" && h != "agy" && h != "pi" && h != "codex" {
+		return port.WireResult{}, fmt.Errorf("invalid host %q (expected claude, agy, pi, or codex)", host)
 	}
 	if s.store == nil {
 		return port.WireResult{}, fmt.Errorf("host settings store unavailable")
@@ -42,8 +42,8 @@ func (s *WireService) WireWithOptions(_ context.Context, host string, opts port.
 // Unwire removes agent-hud from host settings or restores any backed-up third-party statusLine.
 func (s *WireService) Unwire(_ context.Context, host string) (port.UnwireResult, error) {
 	h := strings.ToLower(strings.TrimSpace(host))
-	if h != "claude" && h != "agy" && h != "pi" {
-		return port.UnwireResult{}, fmt.Errorf("invalid host %q (expected claude, agy, or pi)", host)
+	if h != "claude" && h != "agy" && h != "pi" && h != "codex" {
+		return port.UnwireResult{}, fmt.Errorf("invalid host %q (expected claude, agy, pi, or codex)", host)
 	}
 	if s.store == nil {
 		return port.UnwireResult{}, fmt.Errorf("host settings store unavailable")
