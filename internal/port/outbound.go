@@ -6,6 +6,9 @@ import (
 	"github.com/maverick/agent-hud/internal/domain/layout"
 )
 
+// Translator is the outbound localization port shared cleanly with the layout domain.
+type Translator = layout.Translator
+
 // HostNormalizer translates host-specific stdin JSON and terminal width into CanonicalState.
 type HostNormalizer interface {
 	ID() string

@@ -146,37 +146,40 @@
   - `layout.NewBuilder(tr port.Translator) *layout.Builder` 及 `(*Builder).Build(state hud.CanonicalState, profile config.Profile, widthBudget int) layout.LayoutIR`
   - `port.PreviewUseCase`：`Preview(ctx context.Context, req port.PreviewRequest) ([]byte, error)`
 
-- [ ] **步骤 1：写失败测试**（测试名 = Scenario 名）
+- [x] **步骤 1：写失败测试**（测试名 = Scenario 名）
 
   1. 在 `internal/domain/layout/metric_test.go` 编写 `TestContextMetricOrthogonalFormatsAndMissingDenominatorFallback`：给定 `Used=100_000, Limit=1_000_000` 的 `context` 与仅有 `UsedPct=40, HasLimit=false` 的 `quota`，断言 `fraction + blocks` 产出 `▰▱▱▱▱▱▱▱▱▱ 100k/1M`（`quota` 自动回退 `▰▰▰▰▱▱▱▱▱▱ 40%`），`fraction + none` 产出纯文本 `100k/1M`，`both + bar` 产出 `█░░░░░░░░░ 10% (100k/1M)`，`asciiIcons=true` 时进度条字符退化为 `#---------`。
   2. 在 `internal/domain/layout/builder_test.go` 编写 `TestTwoColumnRightAlignFallsBackOnNarrowTerminal`：配置第 1 行 `Left: ["model","project","git"]`、`Right: ["duration","cost"]`（可见总宽 `90` 列），断言 `widthBudget=120` 时输出单行且 `Left + 空白填充 + Right == 120` 列；`widthBudget=75` 时自动回退拆行或裁剪，输出每一行 `MeasureVisibleWidth(line) <= 75`，且全空行（如无 `tools`/`agents`/`tasks` 时的第 3 行）不出现在结果切片中。
   3. 在 `internal/adapter/inbound/cli/preview_cli_test.go` 编写 `TestPreviewPresetsAndInvalidFlagExitCode`：验证 `preview --preset full|compact|minimal|zen --width 120` 与 `--width 80` 退出码 `0` 且行数匹配预设，未知 `--preset unknown` 返回退出码 `2`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`go test -v ./internal/domain/layout ./internal/adapter/inbound/cli -run '^(TestContextMetricOrthogonalFormatsAndMissingDenominatorFallback|TestTwoColumnRightAlignFallsBackOnNarrowTerminal|TestPreviewPresetsAndInvalidFlagExitCode)$'`
   预期：断言失败（`FormatMetric` / `Builder` 尚未实现分母回退、窄屏右对齐拆行及 `preview` 子命令）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. 实现 `MeasureVisibleWidth` 与 `TruncateVisible`（基于 `uniseg.NewGraphemes` 累加列宽）。
   2. 实现 `FormatMetric` 紧凑单位换算（`k`/`M`）与四类 `ValueFormat` × 三类 `BarStyle` 组合及无分母回退。
   3. 实现 18 个内置模块的纯函数渲染器 `segments.go`、`presets.go`（方案 A `full` 三行及 `compact`/`minimal`/`zen`）与 `Builder.Build`，接入 `preview` 子命令。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`go test -v ./internal/domain/layout ./internal/adapter/inbound/cli -run '^(TestContextMetricOrthogonalFormatsAndMissingDenominatorFallback|TestTwoColumnRightAlignFallsBackOnNarrowTerminal|TestPreviewPresetsAndInvalidFlagExitCode)$' && go vet ./...`
   预期：全部通过。
 
-- [ ] **步骤 5：还原自查**
+- [x] **步骤 5：还原自查**
 
   在终端构建并运行 `go run ./cmd/agent-hud preview --preset full --width 120`、`go run ./cmd/agent-hud preview --preset full --width 80` 及 `--preset compact|minimal|zen`，打开归档定稿 `.spec-dev/2026-12-07-02-core-and-subproc-hosts/spec/assets/final-hud-v1/index.html` 并排对照状态 1、2、3、4 的分隔符、右对齐位置、5 格窄屏条与空行折叠行为，修正任何排版偏差。
 
-- [ ] **步骤 6：提交**
+- [x] **步骤 6：提交**
 
   `git commit -m "feat(T02): add orthogonal metric bars, 2D row layout, and 4 presets"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：
+- `TestContextMetricOrthogonalFormatsAndMissingDenominatorFallback` | 红：`FormatMetric` 桩返回空串 | `feat(T02): add orthogonal metric bars, 2D row layout, and 4 presets`
+- `TestTwoColumnRightAlignFallsBackOnNarrowTerminal` | 红：`PresetProfile` 返回 `not implemented` | `feat(T02): add orthogonal metric bars, 2D row layout, and 4 presets`
+- `TestPreviewPresetsAndInvalidFlagExitCode` | 红：`cli.Run` 返回 `unknown command: preview` (exit 2) | `feat(T02): add orthogonal metric bars, 2D row layout, and 4 presets`
 
 ---
 
@@ -519,7 +522,9 @@
 
 - **隔离工作区**：`/Users/maverick/workspace/agent-hud/.worktrees/plan/2026-12-07-02-core-and-subproc-hosts`
 - **分支与起点**：`plan/2026-12-07-02-core-and-subproc-hosts`（起点 `b196fd3`）
-- **偏差记录**：无
+- **偏差记录**：
+  - T02 小偏差：为避免 `internal/port -> internal/domain/layout -> internal/port` 循环依赖，在 `internal/domain/layout` 定义 `Translator` 接口并在 `internal/port/outbound.go` 以 `type Translator = layout.Translator` 导出同类型别名，保持单向六边形依赖且完全兼容计划签名。
 - **任务外发现**：无
-- **界面还原自查**：待执行（T02、T03、T07）
+- **界面还原自查**：
+  - T02：终端运行 `preview --preset full --width 120/80`、`compact/minimal/zen --width 120` 及 `--icons ascii`，对照定稿 `final-hud-v1/index.html` 状态 1/4；发现 `compact` 第 2 行在 120 列下 `tasks` 被截断，已补充宽屏纯左行 `compact` 降噪回退，修正后全部 4 档预设行序、10/5 格进度条、分隔符与右对齐均与定稿一致，无残留差异。
 - **交付方式**：待收尾询问门确认

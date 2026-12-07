@@ -12,6 +12,7 @@ import (
 	"github.com/maverick/agent-hud/internal/adapter/outbound/host/agy"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/host/claude"
 	"github.com/maverick/agent-hud/internal/app"
+	"github.com/maverick/agent-hud/internal/domain/layout"
 	"github.com/maverick/agent-hud/internal/port"
 )
 
@@ -25,7 +26,8 @@ var Version = "0.1.0-dev"
 
 // Deps holds explicitly injected use cases for the CLI inbound adapter.
 type Deps struct {
-	Render port.RenderUseCase
+	Render  port.RenderUseCase
+	Preview port.PreviewUseCase
 }
 
 // Runner dispatches agent-hud CLI subcommands.
@@ -44,8 +46,11 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		"claude": claude.NewNormalizer(),
 		"agy":    agy.NewNormalizer(),
 	}
+	emitter := ansi.NewEmitter()
+	builder := layout.NewBuilder(nil)
 	r := NewRunner(Deps{
-		Render: app.NewRenderService(hosts, ansi.NewEmitter()),
+		Render:  app.NewRenderService(hosts, emitter),
+		Preview: app.NewPreviewService(builder, emitter, nil),
 	})
 	return r.Run(ctx, args, stdin, stdout, stderr, env)
 }
@@ -63,6 +68,8 @@ func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		return 0
 	case "render":
 		return r.runRender(ctx, args[1:], stdin, stdout, env)
+	case "preview":
+		return r.runPreview(ctx, args[1:], stdout, stderr, env)
 	default:
 		_, _ = fmt.Fprintf(stderr, "unknown command: %s\n", args[0])
 		return 2
@@ -101,6 +108,46 @@ func (r *Runner) runRender(ctx context.Context, args []string, stdin io.Reader, 
 		CWD:           cwd,
 	})
 	if err == nil && len(out) > 0 && stdout != nil {
+		_, _ = stdout.Write(out)
+	}
+	return 0
+}
+
+func (r *Runner) runPreview(ctx context.Context, args []string, stdout, stderr io.Writer, env map[string]string) int {
+	fs := flag.NewFlagSet("preview", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	host := fs.String("host", "claude", "host identifier (claude|agy)")
+	width := fs.Int("width", 120, "preview width in columns")
+	preset := fs.String("preset", "full", "preset name (full|compact|minimal|zen)")
+	locale := fs.String("locale", "", "override locale")
+	hudLocale := fs.String("hud-locale", "", "override HUD short-label locale")
+	icons := fs.String("icons", "", "override icon set (nerd|unicode|ascii)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		_, _ = fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+	if r.deps.Preview == nil {
+		_, _ = fmt.Fprintln(stderr, "preview service unavailable")
+		return 1
+	}
+
+	out, err := r.deps.Preview.Preview(ctx, port.PreviewRequest{
+		HostID:    *host,
+		Width:     *width,
+		Preset:    *preset,
+		Locale:    *locale,
+		HUDLocale: *hudLocale,
+		Icons:     *icons,
+		Env:       env,
+	})
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 2
+	}
+	if len(out) > 0 && stdout != nil {
 		_, _ = stdout.Write(out)
 	}
 	return 0

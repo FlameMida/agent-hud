@@ -1,0 +1,705 @@
+package layout
+
+import (
+	"fmt"
+	"math"
+	"strings"
+
+	"github.com/maverick/agent-hud/internal/domain/config"
+	"github.com/maverick/agent-hud/internal/domain/hud"
+)
+
+type renderCtx struct {
+	state      hud.CanonicalState
+	profile    config.Profile
+	theme      config.ThemeSpec
+	thresholds config.ThresholdsSpec
+	narrow     bool
+	compact    bool
+	ascii      bool
+	tr         Translator
+}
+
+func (rc renderCtx) hudLabel(key, fallback string) string {
+	if rc.tr == nil {
+		return fallback
+	}
+	val := rc.tr.HUD(rc.profile.Locale, rc.profile.HUDLocale, key, nil)
+	if val == "" || val == key {
+		return fallback
+	}
+	return val
+}
+
+func (rc renderCtx) icon(unicode, ascii string) string {
+	if rc.ascii {
+		return ascii
+	}
+	return unicode
+}
+
+func renderSegment(id string, rc renderCtx) (SegmentNode, bool) {
+	if strings.HasPrefix(id, "custom:") {
+		return renderCustomSegment(strings.TrimPrefix(id, "custom:"), rc)
+	}
+	switch id {
+	case "status":
+		return renderStatus(rc)
+	case "model":
+		return renderModel(rc)
+	case "context":
+		return renderContext(rc)
+	case "project":
+		return renderProject(rc)
+	case "git":
+		return renderGit(rc)
+	case "quota":
+		return renderQuota(rc)
+	case "cache":
+		return renderCache(rc)
+	case "tokens":
+		return renderTokens(rc)
+	case "speed":
+		return renderSpeed(rc)
+	case "cost":
+		return renderCost(rc)
+	case "duration":
+		return renderDuration(rc)
+	case "tools":
+		return renderTools(rc)
+	case "agents":
+		return renderAgents(rc)
+	case "tasks":
+		return renderTasks(rc)
+	case "mcp":
+		return renderMCP(rc)
+	case "environment":
+		return renderEnvironment(rc)
+	case "memory":
+		return renderMemory(rc)
+	case "session":
+		return renderSession(rc)
+	default:
+		return SegmentNode{}, false
+	}
+}
+
+func renderStatus(rc renderCtx) (SegmentNode, bool) {
+	st := rc.state.Status
+	var spans []Span
+
+	switch strings.ToLower(st.State) {
+	case "working":
+		spans = append(spans, Span{
+			Kind: SpanBadge,
+			Text: rc.icon("⚙", "*") + " " + rc.hudLabel("hud.status.working", "WORKING"),
+			Role: RoleAccent,
+			Bold: true,
+		})
+	case "ready":
+		spans = append(spans, Span{
+			Kind: SpanBadge,
+			Text: rc.icon("●", "o") + " " + rc.hudLabel("hud.status.ready", "READY"),
+			Role: RoleOK,
+			Bold: true,
+		})
+	case "confirm":
+		lbl := rc.hudLabel("hud.status.confirm", "CONFIRM")
+		if st.PendingCount > 0 {
+			lbl = fmt.Sprintf("%s (+%d)", lbl, st.PendingCount)
+		}
+		spans = append(spans, Span{
+			Kind: SpanBadge,
+			Text: rc.icon("⚠", "!") + " " + lbl,
+			Role: RoleWarn,
+			Bold: true,
+		})
+	default:
+		if st.ActiveThinking {
+			spans = append(spans, Span{
+				Kind: SpanBadge,
+				Text: rc.icon("⚙", "*") + " " + rc.hudLabel("hud.status.working", "WORKING"),
+				Role: RoleAccent,
+				Bold: true,
+			})
+		} else if st.OutputStyle != "" && !strings.EqualFold(st.OutputStyle, "default") {
+			spans = append(spans, Span{
+				Kind: SpanBadge,
+				Text: st.OutputStyle,
+				Role: RoleAccent,
+			})
+		}
+	}
+
+	if !rc.narrow && !rc.compact {
+		var extras []string
+		if st.CycleMode != "" {
+			extras = append(extras, strings.ToUpper(st.CycleMode))
+		}
+		if st.VimMode != "" {
+			extras = append(extras, "["+st.VimMode+"]")
+		}
+		if len(extras) > 0 {
+			if len(spans) > 0 {
+				spans = append(spans, Span{Kind: SpanText, Text: " "})
+			}
+			spans = append(spans, Span{
+				Kind: SpanText,
+				Text: strings.Join(extras, " "),
+				Role: RoleMuted,
+			})
+		}
+	} else if len(spans) == 0 && st.VimMode != "" {
+		spans = append(spans, Span{Kind: SpanBadge, Text: "[" + st.VimMode + "]", Role: RoleMuted})
+	}
+
+	if len(spans) == 0 {
+		return SegmentNode{}, false
+	}
+	return SegmentNode{ID: "status", Spans: spans}, true
+}
+
+func renderModel(rc renderCtx) (SegmentNode, bool) {
+	m := rc.state.Model
+	name := m.DisplayName
+	if name == "" {
+		name = m.ID
+	}
+	if name == "" {
+		name = "model:--"
+	}
+	text := name
+	if !rc.narrow && !rc.compact {
+		if m.Effort != "" {
+			text += " (" + m.Effort + ")"
+		}
+		if m.FastMode {
+			text += " [FAST]"
+		} else if m.RouteTag != "" {
+			text += " [" + m.RouteTag + "]"
+		}
+	}
+	return SegmentNode{
+		ID: "model",
+		Spans: []Span{{
+			Kind: SpanText,
+			Text: text,
+			Role: RoleModel,
+			Bold: true,
+		}},
+	}, true
+}
+
+func renderContext(rc renderCtx) (SegmentNode, bool) {
+	spec := rc.profile.MetricSpecFor("context")
+	node := FormatMetric(rc.state.Context, spec, rc.narrow, rc.ascii)
+	role := thresholdColor(rc.state.Context.UsedPct, rc.thresholds.Context)
+
+	spans := []Span{{
+		Kind: SpanText,
+		Text: rc.hudLabel("hud.ctx", "ctx") + " ",
+		Role: RoleMuted,
+	}}
+	spans = append(spans, node.ApplyRole(role)...)
+	return SegmentNode{ID: "context", Spans: spans}, true
+}
+
+func renderProject(rc renderCtx) (SegmentNode, bool) {
+	ws := rc.state.Workspace
+	name := ws.ProjectName
+	if name == "" {
+		return SegmentNode{}, false
+	}
+	if rc.narrow {
+		name = TruncateVisible(name, 16, rc.icon("…", "."))
+	}
+	sp := Span{
+		Kind: SpanText,
+		Text: name,
+		Role: RoleProject,
+	}
+	dir := ws.ProjectDir
+	if dir == "" {
+		dir = ws.CWD
+	}
+	if strings.HasPrefix(dir, "/") {
+		sp.Kind = SpanLink
+		sp.URL = "file://" + dir
+	}
+	spans := []Span{sp}
+	if !rc.narrow && ws.ExtraDirCount > 0 {
+		spans = append(spans, Span{
+			Kind: SpanText,
+			Text: fmt.Sprintf(" (+%d)", ws.ExtraDirCount),
+			Role: RoleMuted,
+		})
+	}
+	return SegmentNode{ID: "project", Spans: spans}, true
+}
+
+func renderGit(rc renderCtx) (SegmentNode, bool) {
+	g := rc.state.Git
+	if g == nil || (g.Branch == "" && g.Tag == "") {
+		return SegmentNode{}, false
+	}
+	ref := g.Branch
+	if ref == "" {
+		ref = g.Tag
+	}
+	prefix := rc.icon("⎇ ", "git:")
+
+	if rc.narrow || rc.compact {
+		maxLen := 14
+		if rc.compact && !rc.narrow {
+			maxLen = 20
+		}
+		shortRef := TruncateVisible(ref, maxLen, rc.icon("…", "."))
+		if g.Dirty || g.Staged > 0 || g.Modified > 0 || g.Deleted > 0 || g.Untracked > 0 {
+			shortRef += "*"
+		}
+		return SegmentNode{
+			ID: "git",
+			Spans: []Span{{
+				Kind: SpanText,
+				Text: prefix + shortRef,
+				Role: RoleGit,
+			}},
+		}, true
+	}
+
+	var badges []string
+	if g.Staged > 0 {
+		badges = append(badges, fmt.Sprintf("+%d", g.Staged))
+	}
+	if g.Modified > 0 {
+		badges = append(badges, fmt.Sprintf("!%d", g.Modified))
+	}
+	if g.Deleted > 0 {
+		badges = append(badges, fmt.Sprintf("%s%d", rc.icon("✘", "x"), g.Deleted))
+	}
+	if g.Untracked > 0 {
+		badges = append(badges, fmt.Sprintf("?%d", g.Untracked))
+	}
+	if g.Ahead > 0 {
+		badges = append(badges, fmt.Sprintf("%s%d", rc.icon("↑", "^"), g.Ahead))
+	}
+	if g.Behind > 0 {
+		badges = append(badges, fmt.Sprintf("%s%d", rc.icon("↓", "v"), g.Behind))
+	}
+	if g.Stashed > 0 {
+		badges = append(badges, fmt.Sprintf("$%d", g.Stashed))
+	}
+
+	mainText := prefix + ref
+	if len(badges) > 0 {
+		mainText += " [" + strings.Join(badges, " ") + "]"
+	}
+	spans := []Span{{Kind: SpanText, Text: mainText, Role: RoleGit}}
+
+	if g.AddedLines > 0 {
+		spans = append(spans, Span{Kind: SpanText, Text: fmt.Sprintf(" +%d", g.AddedLines), Role: RoleOK})
+	}
+	if g.DelLines > 0 {
+		spans = append(spans, Span{Kind: SpanText, Text: fmt.Sprintf(" -%d", g.DelLines), Role: RoleCritical})
+	}
+	if g.IsWorktree {
+		spans = append(spans, Span{Kind: SpanBadge, Text: " wt", Role: RoleMuted})
+	}
+	if g.PRNumber > 0 {
+		spans = append(spans, Span{Kind: SpanBadge, Text: fmt.Sprintf(" PR#%d", g.PRNumber), Role: RoleAccent})
+	}
+
+	return SegmentNode{ID: "git", Spans: spans}, true
+}
+
+func renderQuota(rc renderCtx) (SegmentNode, bool) {
+	if len(rc.state.Quotas) == 0 {
+		return SegmentNode{}, false
+	}
+	spec := rc.profile.MetricSpecFor("quota")
+	sep := rc.theme.Separator
+	if sep == "" {
+		sep = rc.icon(" │ ", " | ")
+	}
+
+	var spans []Span
+	for i, q := range rc.state.Quotas {
+		if i > 0 {
+			spans = append(spans, Span{Kind: SpanText, Text: sep, Role: RoleSeparator})
+		}
+		label := quotaLabel(q, rc)
+		spans = append(spans, Span{Kind: SpanText, Text: label + " ", Role: RoleMuted})
+		role := thresholdColor(q.Ratio.UsedPct, rc.thresholds.Quota)
+
+		qSpec := spec
+		if rc.compact || (rc.narrow && i > 0) {
+			// Compact percentage when space-constrained or for secondary quota buckets on narrow viewports.
+			qSpec.BarStyle = "none"
+			qSpec.ValueFormat = "percent"
+		}
+		node := FormatMetric(q.Ratio, qSpec, rc.narrow, rc.ascii)
+		spans = append(spans, node.ApplyRole(role)...)
+
+		if !rc.narrow && !rc.compact {
+			resetStr := q.ResetText
+			if resetStr == "" && q.ResetInSec > 0 {
+				resetStr = formatDurationShort(q.ResetInSec)
+			}
+			if resetStr != "" {
+				spans = append(spans, Span{Kind: SpanText, Text: " (" + resetStr + ")", Role: RoleMuted})
+			}
+		}
+	}
+	return SegmentNode{ID: "quota", Spans: spans}, true
+}
+
+func quotaLabel(q hud.QuotaBucket, rc renderCtx) string {
+	switch strings.ToLower(q.ID) {
+	case "5h", "five_hour":
+		return rc.hudLabel("hud.q5h", "5h")
+	case "7d", "seven_day":
+		return rc.hudLabel("hud.q7d", "7d")
+	default:
+		if q.Label != "" {
+			return q.Label
+		}
+		return q.ID
+	}
+}
+
+func renderCache(rc renderCtx) (SegmentNode, bool) {
+	if rc.state.Tokens == nil || rc.state.Tokens.CacheRatio == nil {
+		return SegmentNode{}, false
+	}
+	spec := rc.profile.MetricSpecFor("cache")
+	// Cache uses compact 5-cell bar in wide view (matching final-hud-v1 mockup).
+	node := FormatMetric(*rc.state.Tokens.CacheRatio, spec, true, rc.ascii)
+	spans := []Span{{Kind: SpanText, Text: rc.hudLabel("hud.cache", "cache") + " ", Role: RoleMuted}}
+	spans = append(spans, node.ApplyRole(RoleOK)...)
+	return SegmentNode{ID: "cache", Spans: spans}, true
+}
+
+func renderTokens(rc renderCtx) (SegmentNode, bool) {
+	if rc.state.Tokens == nil {
+		return SegmentNode{}, false
+	}
+	tok := rc.state.Tokens
+	spans := []Span{
+		{Kind: SpanText, Text: rc.hudLabel("hud.tok", "tok") + " ", Role: RoleMuted},
+		{Kind: SpanText, Text: FormatCompactCount(tok.Total), Role: RoleNumber, Bold: true},
+	}
+	if !rc.narrow && (tok.Input > 0 || tok.Output > 0) {
+		up := rc.icon("↑", "^")
+		down := rc.icon("↓", "v")
+		spans = append(spans, Span{
+			Kind: SpanText,
+			Text: fmt.Sprintf(" (%s%s %s%s)", FormatCompactCount(tok.Input), up, FormatCompactCount(tok.Output), down),
+			Role: RoleMuted,
+		})
+	}
+	return SegmentNode{ID: "tokens", Spans: spans}, true
+}
+
+func renderSpeed(rc renderCtx) (SegmentNode, bool) {
+	if rc.state.Tokens == nil || rc.state.Tokens.SpeedTokSec <= 0 {
+		return SegmentNode{}, false
+	}
+	return SegmentNode{
+		ID: "speed",
+		Spans: []Span{{
+			Kind: SpanText,
+			Text: fmt.Sprintf("%.0f tok/s", math.Round(rc.state.Tokens.SpeedTokSec)),
+			Role: RoleAccent,
+		}},
+	}, true
+}
+
+func renderCost(rc renderCtx) (SegmentNode, bool) {
+	c := rc.state.Cost
+	if c == nil || !c.HasSession {
+		return SegmentNode{}, false
+	}
+	role := RoleWarn
+	if c.SessionUSD >= 5.0 {
+		role = RoleCritical
+	}
+	spans := []Span{{
+		Kind: SpanText,
+		Text: formatMoney(c.SessionUSD, rc.profile.Cost),
+		Role: role,
+		Bold: true,
+	}}
+	if !rc.narrow && !rc.compact {
+		var parts []string
+		if rc.profile.ShowDailyEnabled() && c.HasToday {
+			parts = append(parts, rc.hudLabel("hud.today", "Today")+" "+formatMoney(c.TodayUSD, rc.profile.Cost))
+		}
+		if rc.profile.ShowWeeklyEnabled() && c.HasWeek {
+			parts = append(parts, rc.hudLabel("hud.week", "Week")+" "+formatMoney(c.WeekUSD, rc.profile.Cost))
+		}
+		if len(parts) > 0 {
+			spans = append(spans, Span{
+				Kind: SpanText,
+				Text: " (" + strings.Join(parts, ", ") + ")",
+				Role: RoleMuted,
+			})
+		}
+	}
+	return SegmentNode{ID: "cost", Spans: spans}, true
+}
+
+func formatMoney(usd float64, spec config.CostSpec) string {
+	rate := spec.FXRateCNY
+	if rate <= 0 {
+		rate = 7.2
+	}
+	switch spec.Currency {
+	case "¥", "CNY", "cny":
+		return fmt.Sprintf("¥%.2f", usd*rate)
+	case "both":
+		return fmt.Sprintf("$%.2f/¥%.2f", usd, usd*rate)
+	default:
+		return fmt.Sprintf("$%.2f", usd)
+	}
+}
+
+func renderDuration(rc renderCtx) (SegmentNode, bool) {
+	return SegmentNode{
+		ID: "duration",
+		Spans: []Span{{
+			Kind: SpanText,
+			Text: formatDurationShort(rc.state.DurationSec),
+			Role: RoleMuted,
+		}},
+	}, true
+}
+
+func formatDurationShort(sec int64) string {
+	if sec < 60 {
+		return "0m"
+	}
+	if sec >= 86400 {
+		days := sec / 86400
+		return fmt.Sprintf("%dd", days)
+	}
+	hrs := sec / 3600
+	mins := (sec % 3600) / 60
+	if hrs > 0 {
+		return fmt.Sprintf("%dh%02dm", hrs, mins)
+	}
+	return fmt.Sprintf("%dm", mins)
+}
+
+func renderTools(rc renderCtx) (SegmentNode, bool) {
+	if len(rc.state.Tools) == 0 {
+		return SegmentNode{}, false
+	}
+	var spans []Span
+	limit := len(rc.state.Tools)
+	if (rc.narrow || rc.compact) && limit > 1 {
+		limit = 1
+	} else if limit > 3 {
+		limit = 3
+	}
+	for i := 0; i < limit; i++ {
+		tool := rc.state.Tools[i]
+		if i > 0 {
+			spans = append(spans, Span{Kind: SpanText, Text: rc.icon(" · ", " . "), Role: RoleMuted})
+		}
+		if tool.Running {
+			role := RoleAccent
+			if tool.HasError {
+				role = RoleCritical
+			}
+			label := tool.Name
+			if tool.Target != "" {
+				target := TruncateVisible(tool.Target, 24, rc.icon("…", "."))
+				if rc.narrow {
+					label = TruncateVisible(tool.Target, 18, rc.icon("…", "."))
+				} else {
+					label = fmt.Sprintf("%s(%s)", tool.Name, target)
+				}
+			}
+			if !rc.narrow && tool.DurationMs > 0 {
+				label += fmt.Sprintf(" %.1fs", float64(tool.DurationMs)/1000.0)
+			}
+			spans = append(spans, Span{
+				Kind: SpanBadge,
+				Text: rc.icon("▸", ">") + " " + label,
+				Role: role,
+			})
+		} else {
+			role := RoleOK
+			prefix := rc.icon("✓", "ok")
+			if tool.HasError {
+				role = RoleCritical
+				prefix = rc.icon("⚠", "!")
+			}
+			label := tool.Name
+			if tool.Count > 1 {
+				label += fmt.Sprintf(" %s%d", rc.icon("×", "x"), tool.Count)
+			}
+			spans = append(spans, Span{
+				Kind: SpanBadge,
+				Text: prefix + " " + label,
+				Role: role,
+			})
+		}
+	}
+	return SegmentNode{ID: "tools", Spans: spans}, true
+}
+
+func renderAgents(rc renderCtx) (SegmentNode, bool) {
+	a := rc.state.Agents
+	if a == nil || (a.Total == 0 && a.Running == 0) {
+		return SegmentNode{}, false
+	}
+	spans := []Span{
+		{Kind: SpanText, Text: rc.hudLabel("hud.agents", "agents") + " ", Role: RoleMuted},
+		{Kind: SpanText, Text: fmt.Sprintf("%d/%d", a.Running, a.Total), Role: RoleNumber, Bold: true},
+	}
+	if !rc.narrow && !rc.compact && len(a.Roles) > 0 {
+		spans = append(spans, Span{
+			Kind: SpanText,
+			Text: " (" + strings.Join(a.Roles, ", ") + ")",
+			Role: RoleMuted,
+		})
+	}
+	return SegmentNode{ID: "agents", Spans: spans}, true
+}
+
+func renderTasks(rc renderCtx) (SegmentNode, bool) {
+	t := rc.state.Tasks
+	if t == nil || (t.Total == 0 && t.Background == 0 && t.ArtifactCount == 0) {
+		return SegmentNode{}, false
+	}
+	spans := []Span{
+		{Kind: SpanText, Text: rc.hudLabel("hud.tasks", "tasks") + " ", Role: RoleMuted},
+		{Kind: SpanText, Text: fmt.Sprintf("%d/%d", t.Done, t.Total), Role: RoleNumber, Bold: true},
+	}
+	if !rc.narrow && t.Background > 0 {
+		spans = append(spans, Span{Kind: SpanText, Text: fmt.Sprintf(" bg:%d", t.Background), Role: RoleMuted})
+	}
+	if !rc.narrow && t.ArtifactCount > 0 {
+		spans = append(spans, Span{Kind: SpanText, Text: fmt.Sprintf(" art:%d", t.ArtifactCount), Role: RoleMuted})
+	}
+	return SegmentNode{ID: "tasks", Spans: spans}, true
+}
+
+func renderMCP(rc renderCtx) (SegmentNode, bool) {
+	m := rc.state.MCP
+	if m == nil || (m.ServerCount == 0 && m.ErrorCount == 0) {
+		return SegmentNode{}, false
+	}
+	if m.ErrorCount > 0 {
+		return SegmentNode{
+			ID: "mcp",
+			Spans: []Span{{
+				Kind: SpanBadge,
+				Text: fmt.Sprintf("%s mcp:%d err", rc.icon("⚠", "!"), m.ErrorCount),
+				Role: RoleCritical,
+				Bold: true,
+			}},
+		}, true
+	}
+	return SegmentNode{
+		ID: "mcp",
+		Spans: []Span{{
+			Kind: SpanBadge,
+			Text: fmt.Sprintf("mcp:%d", m.ServerCount),
+			Role: RoleMuted,
+		}},
+	}, true
+}
+
+func renderEnvironment(rc renderCtx) (SegmentNode, bool) {
+	e := rc.state.Env
+	if e == nil || (!e.SandboxKnown && e.RuleFiles == 0 && e.HookCount == 0) {
+		return SegmentNode{}, false
+	}
+	var spans []Span
+	if e.SandboxKnown {
+		spans = append(spans, Span{Kind: SpanText, Text: rc.hudLabel("hud.sandbox", "sandbox") + " ", Role: RoleMuted})
+		if e.SandboxOn {
+			spans = append(spans, Span{Kind: SpanBadge, Text: "ON", Role: RoleOK, Bold: true})
+		} else {
+			spans = append(spans, Span{Kind: SpanBadge, Text: "OFF", Role: RoleWarn, Bold: true})
+		}
+	}
+	if e.RuleFiles > 0 {
+		if len(spans) > 0 {
+			spans = append(spans, Span{Kind: SpanText, Text: " "})
+		}
+		spans = append(spans, Span{Kind: SpanText, Text: fmt.Sprintf("rules:%d", e.RuleFiles), Role: RoleMuted})
+	}
+	if e.HookCount > 0 {
+		if len(spans) > 0 {
+			spans = append(spans, Span{Kind: SpanText, Text: " "})
+		}
+		spans = append(spans, Span{Kind: SpanText, Text: fmt.Sprintf("hooks:%d", e.HookCount), Role: RoleMuted})
+	}
+	return SegmentNode{ID: "environment", Spans: spans}, true
+}
+
+func renderMemory(rc renderCtx) (SegmentNode, bool) {
+	if rc.state.Memory == nil {
+		return SegmentNode{}, false
+	}
+	spec := rc.profile.MetricSpecFor("memory")
+	node := FormatMetric(*rc.state.Memory, spec, rc.narrow, rc.ascii)
+	role := thresholdColor(rc.state.Memory.UsedPct, rc.thresholds.Memory)
+	spans := []Span{{Kind: SpanText, Text: rc.hudLabel("hud.mem", "mem") + " ", Role: RoleMuted}}
+	spans = append(spans, node.ApplyRole(role)...)
+	return SegmentNode{ID: "memory", Spans: spans}, true
+}
+
+func renderSession(rc renderCtx) (SegmentNode, bool) {
+	s := rc.state.Session
+	if s == nil || (s.Title == "" && s.Compactions == 0 && s.PlanTier == "") {
+		return SegmentNode{}, false
+	}
+	var parts []string
+	if s.Title != "" {
+		parts = append(parts, rc.icon("▸", ">")+" "+TruncateVisible(s.Title, 36, rc.icon("…", ".")))
+	}
+	if s.Compactions > 0 {
+		parts = append(parts, fmt.Sprintf("compact:%d", s.Compactions))
+	}
+	if s.PlanTier != "" {
+		parts = append(parts, s.PlanTier)
+	}
+	return SegmentNode{
+		ID: "session",
+		Spans: []Span{{
+			Kind: SpanText,
+			Text: strings.Join(parts, " "),
+			Role: RoleMuted,
+		}},
+	}, true
+}
+
+func renderCustomSegment(name string, rc renderCtx) (SegmentNode, bool) {
+	if rc.state.Custom == nil {
+		return SegmentNode{}, false
+	}
+	val := strings.TrimSpace(rc.state.Custom[name])
+	if val == "" {
+		return SegmentNode{}, false
+	}
+	var spans []Span
+	if spec, ok := rc.profile.CustomSegments[name]; ok && spec.Label != "" {
+		spans = append(spans, Span{Kind: SpanText, Text: spec.Label + " ", Role: RoleMuted})
+	}
+	spans = append(spans, Span{Kind: SpanText, Text: val, Role: RoleAccent})
+	return SegmentNode{ID: "custom:" + name, Spans: spans}, true
+}
+
+func thresholdColor(pct float64, pair config.ThresholdPair) ColorRole {
+	if pair.Critical > 0 && pct >= pair.Critical {
+		return RoleCritical
+	}
+	if pair.Warn > 0 && pct >= pair.Warn {
+		return RoleWarn
+	}
+	return RoleOK
+}

@@ -10,6 +10,7 @@ import (
 	"github.com/maverick/agent-hud/internal/adapter/outbound/host/agy"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/host/claude"
 	"github.com/maverick/agent-hud/internal/app"
+	"github.com/maverick/agent-hud/internal/domain/layout"
 	"github.com/maverick/agent-hud/internal/port"
 )
 
@@ -26,10 +27,14 @@ func main() {
 		"agy":    agy.NewNormalizer(),
 	}
 	emitter := ansi.NewEmitter()
+	builder := layout.NewBuilder(nil)
+
 	renderSvc := app.NewRenderService(hosts, emitter)
+	previewSvc := app.NewPreviewService(builder, emitter, nil)
 
 	runner := cli.NewRunner(cli.Deps{
-		Render: renderSvc,
+		Render:  renderSvc,
+		Preview: previewSvc,
 	})
 	os.Exit(runner.Run(context.Background(), os.Args[1:], os.Stdin, os.Stdout, os.Stderr, env))
 }
