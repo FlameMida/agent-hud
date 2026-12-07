@@ -91,6 +91,9 @@ func (s *JSONSettingsStore) backupPath(host string) string {
 // Inspect inspects a host's settings.json without mutating it.
 func (s *JSONSettingsStore) Inspect(host string) (port.HostWireStatus, error) {
 	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "pi" {
+		return s.inspectPi()
+	}
 	sp, err := s.settingsPath(h)
 	if err != nil {
 		return port.HostWireStatus{}, err
@@ -129,7 +132,16 @@ func (s *JSONSettingsStore) Inspect(host string) (port.HostWireStatus, error) {
 // Wire atomically configures statusLine for host, checking ownership, preserving symlinks and 0600 mode,
 // and backing up any replaced third-party statusLine with rollback if writing settings.json fails.
 func (s *JSONSettingsStore) Wire(host string, binaryPath string, replace bool) (port.WireResult, error) {
+	return s.WireWithOptions(host, binaryPath, port.WireOptions{Replace: replace})
+}
+
+// WireWithOptions configures host integration with optional Pi package directory resolution.
+func (s *JSONSettingsStore) WireWithOptions(host string, binaryPath string, opts port.WireOptions) (port.WireResult, error) {
 	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "pi" {
+		return s.wirePi(binaryPath, opts)
+	}
+	replace := opts.Replace
 	sp, err := s.settingsPath(h)
 	if err != nil {
 		return port.WireResult{}, err
@@ -232,6 +244,9 @@ func (s *JSONSettingsStore) Wire(host string, binaryPath string, replace bool) (
 // guaranteeing that a third-party statusLine configured after wiring is never overwritten.
 func (s *JSONSettingsStore) Unwire(host string) (port.UnwireResult, error) {
 	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "pi" {
+		return s.unwirePi()
+	}
 	sp, err := s.settingsPath(h)
 	if err != nil {
 		return port.UnwireResult{}, err

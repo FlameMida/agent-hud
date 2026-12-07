@@ -102,6 +102,18 @@ func NewDefaultRunner(env map[string]string) *Runner {
 	previewSvc := app.NewPreviewService(cfgStore, builder, emitter, tr)
 	configSvc := app.NewConfigService(cfgStore)
 	doctorSvc := app.NewDoctorService(Version, cfgStore, renderSvc, settingsStore)
+	doctorSvc.SetDaemonProber(daemonProberFunc(func(ctx context.Context) (port.DaemonCheck, error) {
+		sockPath := paths.RuntimeSocketPath(env)
+		res, err := daemon.Probe(ctx, sockPath, 150*time.Millisecond)
+		return port.DaemonCheck{
+			Running:           res.Running,
+			SocketPath:        res.SocketPath,
+			Version:           res.Version,
+			PID:               res.PID,
+			ActiveConnections: res.ActiveConnections,
+			StaleSocket:       res.StaleSocket,
+		}, err
+	}))
 	wireSvc := app.NewWireService(settingsStore, binPath)
 
 	return NewRunner(Deps{
@@ -363,7 +375,7 @@ func (r *Runner) runDoctor(ctx context.Context, args []string, stdout, stderr io
 	}
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	host := fs.String("host", "all", "host filter (claude|agy|all)")
+	host := fs.String("host", "all", "host filter (claude|agy|pi|all)")
 	asJSON := fs.Bool("json", false, "output report as JSON")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -411,6 +423,17 @@ func (r *Runner) runDoctor(ctx context.Context, args []string, stdout, stderr io
 		for _, h := range report.Hosts {
 			_, _ = fmt.Fprintf(stdout, "  host[%s]: wired=%v %s\n", h.Host, h.Wired, h.StatusMessage)
 		}
+		if report.Daemon != nil {
+			d := report.Daemon
+			if d.Running {
+				_, _ = fmt.Fprintf(stdout, "  daemon: running=true pid=%d version=%s conns=%d socket=%s\n", d.PID, d.Version, d.ActiveConnections, d.SocketPath)
+			} else {
+				_, _ = fmt.Fprintf(stdout, "  daemon: running=false stale=%v socket=%s\n", d.StaleSocket, d.SocketPath)
+			}
+			if d.Warning != "" {
+				_, _ = fmt.Fprintf(stdout, "  ! daemon warning: %s\n", d.Warning)
+			}
+		}
 		for _, w := range report.SecurityWarnings {
 			msg := fmt.Sprintf("security warning: blocked %s (%s)", w.BlockedKey, w.Reason)
 			if r.deps.Translator != nil {
@@ -434,13 +457,14 @@ func (r *Runner) runWire(ctx context.Context, args []string, stdout, stderr io.W
 	}
 	fs := flag.NewFlagSet("wire", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	host := fs.String("host", "", "host identifier (claude|agy)")
+	host := fs.String("host", "", "host identifier (claude|agy|pi)")
 	replace := fs.Bool("replace", false, "back up and replace existing third-party statusLine")
+	pkgDir := fs.String("package-dir", "", "local package path or source for pi wiring")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if fs.NArg() > 0 || strings.TrimSpace(*host) == "" {
-		_, _ = fmt.Fprintln(stderr, "usage: agent-hud wire --host <claude|agy> [--replace]")
+		_, _ = fmt.Fprintln(stderr, "usage: agent-hud wire --host <claude|agy|pi> [--package-dir <path>] [--replace]")
 		return 2
 	}
 
@@ -449,7 +473,11 @@ func (r *Runner) runWire(ctx context.Context, args []string, stdout, stderr io.W
 		cwd = env["PWD"]
 	}
 
-	res, err := r.deps.Wire.Wire(ctx, *host, *replace)
+	res, err := r.deps.Wire.WireWithOptions(ctx, *host, port.WireOptions{
+		Replace:    *replace,
+		PackageDir: *pkgDir,
+		CWD:        cwd,
+	})
 	if err != nil {
 		if errors.Is(err, port.ErrForeignStatusLine) {
 			if r.deps.Translator != nil {
@@ -475,12 +503,12 @@ func (r *Runner) runUnwire(ctx context.Context, args []string, stdout, stderr io
 	}
 	fs := flag.NewFlagSet("unwire", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	host := fs.String("host", "", "host identifier (claude|agy)")
+	host := fs.String("host", "", "host identifier (claude|agy|pi)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if fs.NArg() > 0 || strings.TrimSpace(*host) == "" {
-		_, _ = fmt.Fprintln(stderr, "usage: agent-hud unwire --host <claude|agy>")
+		_, _ = fmt.Fprintln(stderr, "usage: agent-hud unwire --host <claude|agy|pi>")
 		return 2
 	}
 
@@ -547,6 +575,12 @@ func (r *Runner) runDaemon(ctx context.Context, args []string, stderr io.Writer,
 		return 1
 	}
 	return 0
+}
+
+type daemonProberFunc func(ctx context.Context) (port.DaemonCheck, error)
+
+func (f daemonProberFunc) Probe(ctx context.Context) (port.DaemonCheck, error) {
+	return f(ctx)
 }
 
 type readDeadliner interface {

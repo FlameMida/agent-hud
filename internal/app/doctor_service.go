@@ -8,12 +8,13 @@ import (
 	"github.com/maverick/agent-hud/internal/port"
 )
 
-// DoctorService orchestrates environment, configuration, security, and smoke checks.
+// DoctorService orchestrates environment, configuration, security, daemon, and smoke checks.
 type DoctorService struct {
 	version       string
 	cfgStore      port.ConfigStore
 	renderSvc     port.RenderUseCase
 	settingsStore port.HostSettingsStore
+	daemonProber  port.DaemonProber
 }
 
 // NewDoctorService constructs a DoctorService consuming port.HostSettingsStore directly.
@@ -26,7 +27,12 @@ func NewDoctorService(version string, cfgStore port.ConfigStore, renderSvc port.
 	}
 }
 
-// Diagnose runs diagnostic checks for the given hostFilter ("claude", "agy", or "all") and workspace cwd.
+// SetDaemonProber injects a read-only companion daemon prober.
+func (s *DoctorService) SetDaemonProber(p port.DaemonProber) {
+	s.daemonProber = p
+}
+
+// Diagnose runs diagnostic checks for the given hostFilter ("claude", "agy", "pi", or "all") and workspace cwd.
 func (s *DoctorService) Diagnose(ctx context.Context, hostFilter string, cwd string) (port.DoctorReport, error) {
 	filter := strings.ToLower(strings.TrimSpace(hostFilter))
 	if filter == "" {
@@ -36,11 +42,11 @@ func (s *DoctorService) Diagnose(ctx context.Context, hostFilter string, cwd str
 	var hostsToCheck []string
 	switch filter {
 	case "all":
-		hostsToCheck = []string{"claude", "agy"}
-	case "claude", "agy":
+		hostsToCheck = []string{"claude", "agy", "pi"}
+	case "claude", "agy", "pi":
 		hostsToCheck = []string{filter}
 	default:
-		return port.DoctorReport{}, fmt.Errorf("invalid host filter %q (expected claude, agy, or all)", hostFilter)
+		return port.DoctorReport{}, fmt.Errorf("invalid host filter %q (expected claude, agy, pi, or all)", hostFilter)
 	}
 
 	report := port.DoctorReport{
@@ -58,7 +64,7 @@ func (s *DoctorService) Diagnose(ctx context.Context, hostFilter string, cwd str
 		report.SecurityWarnings = warnings
 	}
 
-	// 2. Inspect host statusLine wiring via port.HostSettingsStore.
+	// 2. Inspect host wiring via port.HostSettingsStore.
 	for _, h := range hostsToCheck {
 		if s.settingsStore != nil {
 			st, err := s.settingsStore.Inspect(h)
@@ -93,18 +99,44 @@ func (s *DoctorService) Diagnose(ctx context.Context, hostFilter string, cwd str
 		}
 	}
 
-	// 3. Smoke-render check against the first target host.
+	// 3. Read-only companion daemon health probe (never spawns a daemon; warnings are non-blocking).
+	if s.daemonProber != nil {
+		check, _ := s.daemonProber.Probe(ctx)
+		if check.Running && check.Version != "" && s.version != "" && check.Version != s.version {
+			check.VersionMismatch = true
+			check.Warning = fmt.Sprintf("running daemon version %s differs from binary %s", check.Version, s.version)
+		} else if check.StaleSocket && check.Warning == "" {
+			check.Warning = "stale daemon socket detected; it will self-heal on next daemon start"
+		}
+		report.Daemon = &check
+	}
+
+	// 4. Smoke-render check against EVERY targeted host.
 	if s.renderSvc != nil {
-		smokeHost := hostsToCheck[0]
-		out, err := s.renderSvc.Render(ctx, port.RenderRequest{
-			HostID:        smokeHost,
-			RawStdin:      []byte(`{"model":{"display_name":"SmokeCheck"}}`),
-			WidthOverride: 100,
-			CWD:           cwd,
-		})
-		report.SmokeRenderOK = err == nil && len(out) > 0
+		allSmokeOK := true
+		for _, h := range hostsToCheck {
+			out, err := s.renderSvc.Render(ctx, port.RenderRequest{
+				HostID:        h,
+				RawStdin:      smokePayloadForHost(h),
+				WidthOverride: 100,
+				CWD:           cwd,
+			})
+			if err != nil || len(out) == 0 {
+				allSmokeOK = false
+			}
+		}
+		report.SmokeRenderOK = allSmokeOK
 	}
 
 	report.OK = report.ConfigValid && report.SmokeRenderOK
 	return report, nil
+}
+
+func smokePayloadForHost(host string) []byte {
+	switch host {
+	case "pi":
+		return []byte(`{"model":{"provider":"anthropic","id":"claude-sonnet-4","display_name":"SmokeCheck"},"context":{"used_tokens":1000,"max_tokens":100000,"used_percentage":1}}`)
+	default:
+		return []byte(`{"model":{"display_name":"SmokeCheck"}}`)
+	}
 }

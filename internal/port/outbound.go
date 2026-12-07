@@ -76,9 +76,15 @@ type HostWireStatus struct {
 	BackupExists bool   `json:"backupExists"`
 }
 
+// DaemonProber performs read-only companion daemon health probes without starting a daemon.
+type DaemonProber interface {
+	Probe(ctx context.Context) (DaemonCheck, error)
+}
+
 // HostSettingsStore safely reads, backs up, and updates host settings.json files.
 type HostSettingsStore interface {
 	Wire(host string, binaryPath string, replace bool) (WireResult, error)
+	WireWithOptions(host string, binaryPath string, opts WireOptions) (WireResult, error)
 	Unwire(host string) (UnwireResult, error)
 	Inspect(host string) (HostWireStatus, error)
 }

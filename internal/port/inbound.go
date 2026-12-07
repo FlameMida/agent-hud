@@ -63,11 +63,24 @@ type HostCheck struct {
 	StatusMessage string `json:"statusMessage,omitempty"`
 }
 
-// DoctorReport summarizes environment, configuration, security, and smoke-render diagnostics.
+// DaemonCheck reports read-only companion IPC daemon diagnostics.
+type DaemonCheck struct {
+	Running           bool   `json:"running"`
+	SocketPath        string `json:"socketPath"`
+	Version           string `json:"version,omitempty"`
+	PID               int    `json:"pid,omitempty"`
+	ActiveConnections int    `json:"activeConnections,omitempty"`
+	StaleSocket       bool   `json:"staleSocket,omitempty"`
+	VersionMismatch   bool   `json:"versionMismatch,omitempty"`
+	Warning           string `json:"warning,omitempty"`
+}
+
+// DoctorReport summarizes environment, configuration, security, daemon, and smoke-render diagnostics.
 type DoctorReport struct {
 	OK               bool                     `json:"ok"`
 	BinaryVersion    string                   `json:"binaryVersion"`
 	Hosts            []HostCheck              `json:"hosts"`
+	Daemon           *DaemonCheck             `json:"daemon,omitempty"`
 	ConfigValid      bool                     `json:"configValid"`
 	ConfigError      string                   `json:"configError,omitempty"`
 	SecurityWarnings []config.SecurityWarning `json:"securityWarnings,omitempty"`
@@ -96,8 +109,16 @@ type UnwireResult struct {
 	RestoredCommand string `json:"restoredCommand,omitempty"`
 }
 
+// WireOptions configures host-specific wiring options.
+type WireOptions struct {
+	Replace    bool
+	PackageDir string
+	CWD        string
+}
+
 // WireUseCase safely wires and unwires agent-hud into host settings files.
 type WireUseCase interface {
 	Wire(ctx context.Context, host string, replace bool) (WireResult, error)
+	WireWithOptions(ctx context.Context, host string, opts WireOptions) (WireResult, error)
 	Unwire(ctx context.Context, host string) (UnwireResult, error)
 }

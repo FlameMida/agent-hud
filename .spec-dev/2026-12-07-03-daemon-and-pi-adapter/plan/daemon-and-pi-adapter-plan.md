@@ -247,7 +247,7 @@
   - `agent-hud wire --host pi [--package-dir <path>]`、`agent-hud unwire --host pi`
   - `agent-hud preview --host pi`、`agent-hud doctor --host <claude|agy|pi|all> [--json]`
 
-- [ ] **步骤 1：写失败测试**（测试名对齐 Scenario）
+- [x] **步骤 1：写失败测试**（测试名对齐 Scenario）
 
   1. `internal/adapter/outbound/storage/settings/pi_settings_test.go`：`TestPiSettingsWireUnwirePreservesObjectsAndCustomDir`：
      - 预置权限 `0600` 的 `${PI_CODING_AGENT_DIR}/settings.json` 含 `"packages": ["npm:pi-mcp-adapter", {"source": "npm:pi-shannon-statusline", "skills": []}]` 及自定义顶层键；
@@ -258,27 +258,30 @@
      - `TestCLIPreviewHostPiWidthBudget`：运行 `preview --host pi --width 80`，断言退出码 `0`、每行可见宽 `<= 80` 且含 Pi 模型与上下文输出。
      - `TestCLIDoctorAllHostsSmokeAndReadOnlyDaemonProbe`：无 Daemon 运行时执行 `doctor --host all --json`，断言 `hosts` 含 `claude`/`agy`/`pi`、`smokeRenderOk == true`、`daemon.running == false`、退出码 `0` 且未在磁盘创建 Socket 或拉起 Daemon；另测试运行中 Daemon 时 `daemon.running == true` 且返回正确 `pid`/`version`，以及僵尸 Socket 时 `daemon.staleSocket == true` 仍保持非阻断告警退出码 `0`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`CGO_ENABLED=0 go test -race -v -run 'TestPiSettingsWireUnwirePreservesObjectsAndCustomDir' ./internal/adapter/outbound/storage/settings && CGO_ENABLED=0 go test -race -v -run 'TestCLIPreviewHostPiWidthBudget|TestCLIDoctorAllHostsSmokeAndReadOnlyDaemonProbe' ./internal/adapter/inbound/cli`
   预期：因不支持 `host=pi`、`packages` 未实现、`doctor` 未含 `pi` 与 `daemon` 而断言失败。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. 在 `internal/port` 添加 `DaemonCheck`、`DaemonProber` 与 `WireOptions`（保留既有 `Wire`/`Unwire` 签名兼容 `#1` 测试，新增 `WireWithOptions` 或在 `JSONSettingsStore` 增加可选 `WirePi` 内部派发，并让 `WireService` 支持 `WireWithOptions(ctx, host, opts)`）。
   2. 实现 `storage/settings/pi_settings.go`（`[]json.RawMessage` 保留原对象、`filepath.Abs` 绝对化、三层 `agent-hud` 识别、`${DataDir}/backups/pi-wire.json`、`0600`/软链原子写）。
   3. 更新 `app/wire_service.go`、`app/preview_service.go`、`app/doctor_service.go`（`all` 逐宿主冒烟、只读 `DaemonProber`）与 `cli/root.go`（`--package-dir`、文本与 JSON 诊断输出）。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`CGO_ENABLED=0 go test -race -v -run 'TestPiSettingsWireUnwirePreservesObjectsAndCustomDir' ./internal/adapter/outbound/storage/settings && CGO_ENABLED=0 go test -race -v -run 'TestCLIPreviewHostPiWidthBudget|TestCLIDoctorAllHostsSmokeAndReadOnlyDaemonProbe' ./internal/adapter/inbound/cli && CGO_ENABLED=0 go test -race -v ./internal -run TestASTArchitectureBoundaries && go vet ./... && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/agent-hud`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T04): add pi wire/unwire packages management, pi preview, and read-only daemon doctor"`
 
-红转绿记录：[执行时填写]
+红转绿记录：
+- `TestPiSettingsWireUnwirePreservesObjectsAndCustomDir` | 红：`unsupported host "pi"` | 绿：`feat(T04)` 通过
+- `TestCLIPreviewHostPiWidthBudget` | 红：`preview --host pi` 退出码 `2` | 绿：`feat(T04)` 通过
+- `TestCLIDoctorAllHostsSmokeAndReadOnlyDaemonProbe` | 红：`doctor` 仅返回 `claude`/`agy` 且缺少 `daemon` | 绿：`feat(T04)` 通过（含 `arch_test`、`go vet` 与 Windows 交叉编译）
 
 ---
 

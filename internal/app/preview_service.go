@@ -36,8 +36,8 @@ func (s *PreviewService) Preview(_ context.Context, req port.PreviewRequest) ([]
 	if hostID == "" {
 		hostID = "claude"
 	}
-	if hostID != "claude" && hostID != "agy" {
-		return nil, fmt.Errorf("invalid host %q (expected claude or agy)", req.HostID)
+	if hostID != "claude" && hostID != "agy" && hostID != "pi" {
+		return nil, fmt.Errorf("invalid host %q (expected claude, agy, or pi)", req.HostID)
 	}
 
 	if req.Width < 0 {
@@ -96,8 +96,14 @@ func (s *PreviewService) Preview(_ context.Context, req port.PreviewRequest) ([]
 
 func sampleState(hostID string, width int) hud.CanonicalState {
 	modelName := "Opus 4.6"
-	if hostID == "agy" {
+	provider := "anthropic"
+	switch hostID {
+	case "agy":
 		modelName = "Gemini 4 Carbon"
+		provider = ""
+	case "pi":
+		modelName = "Sonnet 4.5"
+		provider = "anthropic"
 	}
 	return hud.CanonicalState{
 		HostID:      hostID,
@@ -109,6 +115,7 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 		},
 		Model: hud.ModelInfo{
 			DisplayName: modelName,
+			Provider:    provider,
 			Effort:      "high",
 		},
 		Context: hud.MetricRatio{
