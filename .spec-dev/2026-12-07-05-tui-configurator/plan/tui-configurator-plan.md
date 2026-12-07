@@ -349,3 +349,7 @@
 ---
 
 ## 执行记录
+
+- **隔离工作区**：`/Users/maverick/workspace/agent-hud/.worktrees/plan/2026-12-07-05-tui-configurator`
+- **特性分支**：`plan/2026-12-07-05-tui-configurator`（起点提交：`86474b7`）
+- **依赖就绪**：Go 模块缓存可用（T03 引入 Charm v2 依赖），开工前未运行测试。
