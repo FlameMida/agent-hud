@@ -25,6 +25,12 @@ func (s staticConfigStore) Unset(_ bool, _ string, _ []string) error        { re
 func (s staticConfigStore) Undo(_ bool, _ string) error                     { return nil }
 func (s staticConfigStore) Reset(_ bool, _ string) error                    { return nil }
 func (s staticConfigStore) SchemaJSON() []byte                              { return nil }
+func (s staticConfigStore) LoadEditable(_ bool, _ string) (port.EditableConfig, error) {
+	return port.EditableConfig{Scope: "global", Profile: s.profile}, nil
+}
+func (s staticConfigStore) SaveDraft(_ bool, _ string, _, _ config.Profile, _ string, _ bool) (string, error) {
+	return "", nil
+}
 
 type countingCollector struct {
 	name       string

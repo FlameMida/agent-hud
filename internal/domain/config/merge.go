@@ -42,8 +42,8 @@ func MergeWorkspaceOverlay(global, workspace Profile, hasWorkspaceCustomCmds boo
 		merged.Preset = workspace.Preset
 		if base, err := PresetProfile(workspace.Preset); err == nil && len(workspace.Layout.Rows) == 0 {
 			merged.Layout.Rows = cloneRows(base.Layout.Rows)
-			if len(workspace.Layout.Narrow.HideSegments) == 0 && len(workspace.Layout.Narrow.Rows) == 0 {
-				merged.Layout.Narrow.HideSegments = append([]string(nil), base.Layout.Narrow.HideSegments...)
+			if workspace.Layout.Narrow.HideSegments == nil && len(workspace.Layout.Narrow.Rows) == 0 {
+				merged.Layout.Narrow.HideSegments = cloneStringSlice(base.Layout.Narrow.HideSegments)
 			}
 		}
 	}
@@ -65,8 +65,8 @@ func MergeWorkspaceOverlay(global, workspace Profile, hasWorkspaceCustomCmds boo
 	if len(workspace.Layout.Narrow.Rows) > 0 {
 		merged.Layout.Narrow.Rows = cloneRows(workspace.Layout.Narrow.Rows)
 	}
-	if len(workspace.Layout.Narrow.HideSegments) > 0 {
-		merged.Layout.Narrow.HideSegments = append([]string(nil), workspace.Layout.Narrow.HideSegments...)
+	if workspace.Layout.Narrow.HideSegments != nil {
+		merged.Layout.Narrow.HideSegments = cloneStringSlice(workspace.Layout.Narrow.HideSegments)
 	}
 
 	// Metrics
@@ -179,7 +179,7 @@ func cloneProfile(p Profile) Profile {
 	out.Layout.Rows = cloneRows(p.Layout.Rows)
 	out.Layout.Narrow.Rows = cloneRows(p.Layout.Narrow.Rows)
 	if p.Layout.Narrow.HideSegments != nil {
-		out.Layout.Narrow.HideSegments = append([]string(nil), p.Layout.Narrow.HideSegments...)
+		out.Layout.Narrow.HideSegments = cloneStringSlice(p.Layout.Narrow.HideSegments)
 	}
 	if p.Metrics.Modules != nil {
 		out.Metrics.Modules = make(map[string]MetricDisplaySpec, len(p.Metrics.Modules))

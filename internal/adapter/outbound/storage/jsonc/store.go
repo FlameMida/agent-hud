@@ -1,6 +1,8 @@
 package jsonc
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,20 +10,27 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/tailscale/hujson"
 
+	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/paths"
 	"github.com/maverick/agent-hud/internal/domain/config"
+	"github.com/maverick/agent-hud/internal/port"
 	"github.com/maverick/agent-hud/schemas"
 )
 
-const defaultConfigTemplate = `// agent-hud configuration (JSONC — comments are preserved on CLI edits)
+const (
+	defaultSchemaURL      = "https://github.com/maverick/agent-hud/schemas/config.schema.json"
+	defaultConfigHeader   = "// agent-hud configuration (JSONC — comments are preserved on edits)\n"
+	defaultConfigTemplate = `// agent-hud configuration (JSONC — comments are preserved on CLI edits)
 {
   "preset": "full",
   "locale": "en",
   "hudLocale": "inherit"
 }
 `
+)
 
 // Store reads and losslessly edits global config.jsonc and workspace .agent-hud.jsonc.
 type Store struct {
@@ -302,15 +311,175 @@ func (s *Store) SchemaJSON() []byte {
 	return schemas.ConfigSchemaJSON
 }
 
-func setPointerLossless(doc *hujson.Value, ptr string, val any) error {
-	encoded, err := json.Marshal(val)
+// LoadEditable loads a single-scope sparse JSONC file and its SHA-256 digest without merging scopes.
+func (s *Store) LoadEditable(targetProject bool, cwd string) (port.EditableConfig, error) {
+	cfgPath, _, err := s.targetPaths(targetProject, cwd)
 	if err != nil {
-		return err
+		return port.EditableConfig{}, err
 	}
-	// If the target leaf already exists, swap only its ValueTrimmed in-place so all
+	scope := "global"
+	if targetProject {
+		scope = "project"
+	}
+	raw, exists, err := readFileOrEmpty(cfgPath)
+	if err != nil {
+		return port.EditableConfig{}, err
+	}
+	if !exists {
+		return port.EditableConfig{
+			Scope:     scope,
+			Path:      cfgPath,
+			Exists:    false,
+			RawSHA256: "",
+		}, nil
+	}
+	digest := sha256Hex(raw)
+	parsed, _, pErr := parseProfileJSONC(raw)
+	if pErr != nil {
+		return port.EditableConfig{
+			Scope:     scope,
+			Path:      cfgPath,
+			Exists:    true,
+			RawSHA256: digest,
+		}, fmt.Errorf("parse config %s: %w", cfgPath, pErr)
+	}
+	return port.EditableConfig{
+		Scope:     scope,
+		Path:      cfgPath,
+		Exists:    true,
+		RawSHA256: digest,
+		Profile:   parsed,
+	}, nil
+}
+
+// SaveDraft validates and losslessly persists draft changes under exclusive file lock and SHA-256 optimistic lock.
+func (s *Store) SaveDraft(targetProject bool, cwd string, base, draft config.Profile, expectedSHA256 string, force bool) (string, error) {
+	if err := config.ValidateProfile(draft, targetProject); err != nil {
+		return "", err
+	}
+	cfgPath, undoPath, err := s.targetPaths(targetProject, cwd)
+	if err != nil {
+		return "", err
+	}
+
+	unlock, err := paths.AcquireFileLock(cfgPath+".lock", 30*time.Second, 2*time.Second)
+	if err != nil {
+		return "", fmt.Errorf("acquire config lock: %w", err)
+	}
+	defer unlock()
+
+	diskBytes, exists, err := readFileOrEmpty(cfgPath)
+	if err != nil {
+		return "", err
+	}
+	diskSHA := ""
+	if exists {
+		diskSHA = sha256Hex(diskBytes)
+	}
+	if !force && diskSHA != expectedSHA256 {
+		return "", fmt.Errorf("%w: %s", port.ErrConfigConflict, cfgPath)
+	}
+
+	var outBytes []byte
+	if !exists || len(strings.TrimSpace(string(diskBytes))) == 0 {
+		outBytes, err = buildFreshJSONC(draft)
+		if err != nil {
+			return "", err
+		}
+	} else {
+		doc, parseErr := hujson.Parse(diskBytes)
+		var diskProfile config.Profile
+		var profErr error
+		if parseErr == nil {
+			diskProfile, _, profErr = parseProfileJSONC(diskBytes)
+		}
+		if parseErr != nil || profErr != nil {
+			if !force {
+				if parseErr != nil {
+					return "", fmt.Errorf("parse %s: %w", cfgPath, parseErr)
+				}
+				return "", fmt.Errorf("parse %s: %w", cfgPath, profErr)
+			}
+			// Corrupt disk file under force=true: rebuild valid JSONC with $schema after backing up raw corrupt bytes.
+			rebuilt := config.CloneProfile(draft)
+			if rebuilt.Schema == "" {
+				rebuilt.Schema = defaultSchemaURL
+			}
+			outBytes, err = buildFreshJSONC(rebuilt)
+			if err != nil {
+				return "", err
+			}
+		} else {
+			// Compute minimal diff against actual disk profile so force=true converges cleanly
+			// while preserving 100% of existing comments, blank lines, and shorthand arrays.
+			ops := config.DiffProfile(diskProfile, draft)
+			for _, op := range ops {
+				if op.Remove {
+					if doc.Find(op.Pointer) == nil {
+						continue
+					}
+					patchBytes, mErr := json.Marshal([]map[string]any{{"op": "remove", "path": op.Pointer}})
+					if mErr != nil {
+						return "", mErr
+					}
+					if pErr := doc.Patch(patchBytes); pErr != nil {
+						return "", fmt.Errorf("remove %s: %w", op.Pointer, pErr)
+					}
+					continue
+				}
+				if sErr := setPointerLossless(&doc, op.Pointer, op.Value); sErr != nil {
+					return "", fmt.Errorf("apply %s: %w", op.Pointer, sErr)
+				}
+			}
+			outBytes = doc.Pack()
+		}
+	}
+
+	if exists {
+		if err := writeFileAtomic(undoPath, diskBytes); err != nil {
+			return "", fmt.Errorf("write undo backup: %w", err)
+		}
+	}
+	if err := writeFileAtomic(cfgPath, outBytes); err != nil {
+		return "", err
+	}
+	return sha256Hex(outBytes), nil
+}
+
+func buildFreshJSONC(draft config.Profile) ([]byte, error) {
+	doc, err := hujson.Parse([]byte(defaultConfigHeader + "{\n}\n"))
+	if err != nil {
+		return nil, err
+	}
+	ops := config.DiffProfile(config.Profile{}, draft)
+	for _, op := range ops {
+		if op.Remove {
+			continue
+		}
+		if err := setPointerLossless(&doc, op.Pointer, op.Value); err != nil {
+			return nil, fmt.Errorf("apply %s: %w", op.Pointer, err)
+		}
+	}
+	doc.Format()
+	return doc.Pack(), nil
+}
+
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func setPointerLossless(doc *hujson.Value, ptr string, val any) error {
+	tokens := splitJSONPointer(ptr)
+	if len(tokens) == 0 {
+		return fmt.Errorf("empty JSON pointer")
+	}
+
+	// If the target leaf already exists, swap only its Value in-place so all
 	// BeforeExtra and AfterExtra comments (including inline comments on the same line) remain untouched.
 	if existing := doc.Find(ptr); existing != nil {
-		parsedVal, pErr := hujson.Parse(encoded)
+		indent := strings.Repeat("  ", len(tokens))
+		parsedVal, pErr := parseIndentedValue(val, indent)
 		if pErr != nil {
 			return pErr
 		}
@@ -318,27 +487,92 @@ func setPointerLossless(doc *hujson.Value, ptr string, val any) error {
 		return nil
 	}
 
-	// Otherwise ensure ancestor objects exist, then add the leaf via RFC 6902 Patch.
-	tokens := strings.Split(strings.TrimPrefix(ptr, "/"), "/")
-	cur := ""
-	for i := 0; i < len(tokens)-1; i++ {
-		cur += "/" + tokens[i]
-		if doc.Find(cur) == nil {
-			patch, mErr := json.Marshal([]map[string]any{{"op": "add", "path": cur, "value": map[string]any{}}})
-			if mErr != nil {
-				return mErr
-			}
-			if pErr := doc.Patch(patch); pErr != nil {
-				return pErr
+	// Walk down existing ancestor objects; insert any missing subtree with clean local 2-space indentation
+	// without reformatting unrelated sections of the user's JSONC document.
+	cur := doc
+	for i := 0; i < len(tokens); i++ {
+		obj, ok := cur.Value.(*hujson.Object)
+		if !ok {
+			return fmt.Errorf("ancestor at depth %d is not a JSON object", i)
+		}
+		key := tokens[i]
+		var found *hujson.Value
+		for idx := range obj.Members {
+			if nameLit, ok := obj.Members[idx].Name.Value.(hujson.Literal); ok && nameLit.String() == key {
+				found = &obj.Members[idx].Value
+				break
 			}
 		}
-	}
+		if found != nil {
+			cur = found
+			continue
+		}
 
-	patch, err := json.Marshal([]map[string]any{{"op": "add", "path": ptr, "value": val}})
-	if err != nil {
-		return err
+		// Build nested value for remaining tokens[i+1:] -> val.
+		nested := val
+		for j := len(tokens) - 1; j > i; j-- {
+			nested = map[string]any{tokens[j]: nested}
+		}
+
+		depth := i + 1
+		memberIndent := strings.Repeat("  ", depth)
+		parentIndent := strings.Repeat("  ", depth-1)
+
+		quotedKey, err := json.Marshal(key)
+		if err != nil {
+			return err
+		}
+		parsedVal, err := parseIndentedValue(nested, memberIndent)
+		if err != nil {
+			return err
+		}
+
+		lead := "\n" + memberIndent
+		if len(obj.Members) > 0 {
+			prevAfter := string(obj.Members[len(obj.Members)-1].Value.AfterExtra)
+			if strings.HasSuffix(prevAfter, "\n") {
+				lead = memberIndent
+			}
+		}
+		obj.Members = append(obj.Members, hujson.ObjectMember{
+			Name: hujson.Value{
+				BeforeExtra: hujson.Extra(lead),
+				Value:       hujson.Literal(quotedKey),
+			},
+			Value: hujson.Value{
+				BeforeExtra: hujson.Extra(" "),
+				Value:       parsedVal.Value,
+			},
+		})
+		if len(strings.TrimSpace(string(obj.AfterExtra))) == 0 && !strings.Contains(string(obj.AfterExtra), "\n") {
+			obj.AfterExtra = hujson.Extra("\n" + parentIndent)
+		}
+		return nil
 	}
-	return doc.Patch(patch)
+	return nil
+}
+
+func parseIndentedValue(val any, prefixIndent string) (hujson.Value, error) {
+	encoded, err := json.MarshalIndent(val, prefixIndent, "  ")
+	if err != nil {
+		return hujson.Value{}, err
+	}
+	return hujson.Parse(encoded)
+}
+
+func splitJSONPointer(ptr string) []string {
+	trimmed := strings.TrimPrefix(ptr, "/")
+	if trimmed == "" {
+		return nil
+	}
+	raw := strings.Split(trimmed, "/")
+	out := make([]string, len(raw))
+	for i, tok := range raw {
+		tok = strings.ReplaceAll(tok, "~1", "/")
+		tok = strings.ReplaceAll(tok, "~0", "~")
+		out[i] = tok
+	}
+	return out
 }
 
 func readFileOrEmpty(path string) ([]byte, bool, error) {

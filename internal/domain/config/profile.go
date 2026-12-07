@@ -369,8 +369,8 @@ func (p Profile) WithHostOverride(hostID string) Profile {
 	if len(over.Layout.Narrow.Rows) > 0 {
 		out.Layout.Narrow.Rows = cloneRows(over.Layout.Narrow.Rows)
 	}
-	if len(over.Layout.Narrow.HideSegments) > 0 {
-		out.Layout.Narrow.HideSegments = append([]string(nil), over.Layout.Narrow.HideSegments...)
+	if over.Layout.Narrow.HideSegments != nil {
+		out.Layout.Narrow.HideSegments = cloneStringSlice(over.Layout.Narrow.HideSegments)
 	}
 	if over.Layout.HorizontalPadding > 0 {
 		out.Layout.HorizontalPadding = over.Layout.HorizontalPadding
@@ -420,6 +420,20 @@ func (p Profile) WithHostOverride(hostID string) Profile {
 		}
 	}
 	return out
+}
+
+func cloneStringSlice(src []string) []string {
+	if src == nil {
+		return nil
+	}
+	dst := make([]string, len(src))
+	copy(dst, src)
+	return dst
+}
+
+// CloneProfile returns a deep copy of Profile preserving non-nil empty HideSegments.
+func CloneProfile(p Profile) Profile {
+	return cloneProfile(p)
 }
 
 func cloneRows(rows []RowSpec) []RowSpec {

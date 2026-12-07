@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/maverick/agent-hud/internal/domain/config"
 	"github.com/maverick/agent-hud/internal/port"
 )
 
@@ -113,4 +114,20 @@ func (s *ConfigService) Schema() []byte {
 		return nil
 	}
 	return s.store.SchemaJSON()
+}
+
+// LoadEditable loads a single-scope sparse configuration document with its SHA-256 digest.
+func (s *ConfigService) LoadEditable(cwd string, project bool) (port.EditableConfig, error) {
+	if s.store == nil {
+		return port.EditableConfig{}, fmt.Errorf("config store unavailable")
+	}
+	return s.store.LoadEditable(project, cwd)
+}
+
+// SaveDraft persists validated draft edits under SHA-256 optimistic locking.
+func (s *ConfigService) SaveDraft(cwd string, project bool, base, draft config.Profile, expectedSHA256 string, force bool) (string, error) {
+	if s.store == nil {
+		return "", fmt.Errorf("config store unavailable")
+	}
+	return s.store.SaveDraft(project, cwd, base, draft, expectedSHA256, force)
 }

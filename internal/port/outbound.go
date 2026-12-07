@@ -32,6 +32,8 @@ type ConfigStore interface {
 	Undo(targetProject bool, cwd string) error
 	Reset(targetProject bool, cwd string) error
 	SchemaJSON() []byte
+	LoadEditable(targetProject bool, cwd string) (EditableConfig, error)
+	SaveDraft(targetProject bool, cwd string, base, draft config.Profile, expectedSHA256 string, force bool) (string, error)
 }
 
 // CacheStore provides atomic local file caching with permission hygiene and pruning.

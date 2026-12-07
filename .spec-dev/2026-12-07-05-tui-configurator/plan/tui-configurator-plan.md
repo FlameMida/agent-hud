@@ -63,32 +63,34 @@
   - `port.ConfigStore`: 新增 `LoadEditable(targetProject bool, cwd string) (EditableConfig, error)` 与 `SaveDraft(targetProject bool, cwd string, base, draft config.Profile, expectedSHA256 string, force bool) (string, error)`
   - `port.ConfigUseCase`: 新增 `LoadEditable(cwd string, project bool) (EditableConfig, error)` 与 `SaveDraft(cwd string, project bool, base, draft config.Profile, expectedSHA256 string, force bool) (string, error)`
 
-- [ ] **步骤 1：写失败测试**（测试名对齐 Scenario）
+- [x] **步骤 1：写失败测试**（测试名对齐 Scenario）
 
   - 在 `internal/domain/config/diff_validate_test.go` 编写 `TestSparseValidateProjectGuardDeleteHostOverrideAndClearHideSegments`：校验稀疏零值合法、`warn > critical` / 非法颜色 / 嵌套 `hostOverrides` / `targetProject=true` 含 `customSegments` 均报错；校验 `DiffProfile` 删除 `hostOverrides.codex` 仅产出 `/hostOverrides/codex` 的 `Remove` 且不触碰未改动的 `layout.rows`；校验 `MergeWorkspaceOverlay` 与 `WithHostOverride` 传入非 nil 空切片 `HideSegments: []string{}` 时清空预设默认隐藏列表。
   - 在 `internal/adapter/outbound/storage/jsonc/optimistic_lock_test.go` 编写 `TestOptimisticLockConflictForceSaveAndCommentPreservation`：准备含中文头注释、行内注释、空行与简写 `layout.rows` 的 `config.jsonc`，经 `LoadEditable` 取 `sha1`，外部改盘变 `sha2`，验证 `SaveDraft(..., sha1, false)` 返回 `errors.Is(err, port.ErrConfigConflict)` 且文件未改；再以 `force=true` 写入 `metrics.modules.quota.barStyle="blocks"`，验证注释与空行 100% 保留、`.undo.jsonc` 逐字节等于 `sha2`、`Undo` 还原至 `sha2`；另测外部写入损坏 JSONC 后 `force=true` 备份损坏原文并生成合法 JSONC，以及首次无文件时被外部新建触发冲突与工作区拒写 `customSegments`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`CGO_ENABLED=0 go test -race -v ./internal/domain/config ./internal/adapter/outbound/storage/jsonc -run 'TestSparseValidateProjectGuardDeleteHostOverrideAndClearHideSegments|TestOptimisticLockConflictForceSaveAndCommentPreservation'`
   预期：先补最小方法签名桩（返回未实现）使测试编译运行到断言失败，观察到目标断言红（校验未报错 / `LoadEditable`/`SaveDraft` 行为断言失败）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   - 实现 `config.ValidateProfile`、`config.DiffProfile`（递归比对顶层标量、`Layout`、`Metrics`、`Theme`、`Thresholds`、`Cost`、`CustomSegments`、`HostOverrides`，支持容器键 `Remove` 与 `$schema`）；将 `merge.go:68` 和 `profile.go:372` 的 `len(HideSegments) > 0` 改为 `HideSegments != nil`。
   - 在 `port` 新增 `ErrConfigConflict`、`EditableConfig` 及接口方法，并在 `app.ConfigService` 透传。
   - 在 `jsonc.Store` 实现 `LoadEditable`（读单作用域原始文件，不合并全局到项目，计算 SHA-256）与 `SaveDraft`（`paths.AcquireFileLock` 独占锁 → 校验当前 SHA-256 → 写 `.undo.jsonc` 备份 → 正常 JSONC 以 `DiffProfile(diskProfile, draft)` 局部美化新增节点应用 `hujson` CST 补丁，损坏 JSONC 在 `force=true` 时备份后生成含 `$schema` 头注释的合法 JSONC → `writeFileAtomic` 返回新 SHA-256）。同步检查 `internal/app/*_test.go` 中手工 `ConfigStore` 桩补齐新增方法。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`CGO_ENABLED=0 go test -race -v ./internal/domain/config ./internal/adapter/outbound/storage/jsonc -run 'TestSparseValidateProjectGuardDeleteHostOverrideAndClearHideSegments|TestOptimisticLockConflictForceSaveAndCommentPreservation' && go vet ./...`
   预期：全部目标测试通过，`go vet ./...` 零报错。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T01): add sparse profile validation, diff patcher, and optimistic-lock JSONC save"`
 
 红转绿记录：
+- 红：`TestSparseValidateProjectGuardDeleteHostOverrideAndClearHideSegments` 与 `TestOptimisticLockConflictForceSaveAndCommentPreservation` 19 项失败（校验未拦截、Diff 为空、`HideSegments` 未保留空切片、`LoadEditable`/`SaveDraft` 返回 `not implemented`）。
+- 绿：实现 `ValidateProfile`、`DiffProfile`、`HideSegments != nil` 语义及 `jsonc.Store.{LoadEditable,SaveDraft}`（含局部 2 空格 CST 插入缩进），全部 20 项测试通过且 `go vet ./...` 零报错。
 
 ---
 

@@ -3,6 +3,8 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"math"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -12,6 +14,218 @@ var validColorNames = map[string]struct{}{
 	"magenta": {}, "cyan": {}, "white": {}, "gray": {}, "grey": {},
 	"bright_black": {}, "bright_red": {}, "bright_green": {}, "bright_yellow": {},
 	"bright_blue": {}, "bright_magenta": {}, "bright_cyan": {}, "bright_white": {},
+}
+
+// ValidateProfile validates a sparse Profile where zero values represent unset/inherited fields.
+func ValidateProfile(p Profile, targetProject bool) error {
+	return validateProfileRecursive(p, targetProject, false, "")
+}
+
+func validateProfileRecursive(p Profile, targetProject bool, inHostOverride bool, prefix string) error {
+	if p.Preset != "" {
+		switch p.Preset {
+		case "full", "compact", "minimal", "zen":
+		default:
+			return fmt.Errorf("invalid %spreset %q (expected full, compact, minimal, or zen)", prefix, p.Preset)
+		}
+	}
+	if p.Locale != "" && strings.TrimSpace(p.Locale) == "" {
+		return fmt.Errorf("%slocale cannot be whitespace-only", prefix)
+	}
+	if p.HUDLocale != "" && strings.TrimSpace(p.HUDLocale) == "" {
+		return fmt.Errorf("%shudLocale cannot be whitespace-only", prefix)
+	}
+
+	// Layout
+	if p.Layout.HorizontalPadding < 0 || p.Layout.HorizontalPadding > 20 {
+		return fmt.Errorf("%slayout.horizontalPadding must be integer 0..20", prefix)
+	}
+	if p.Layout.Narrow.Breakpoint != 0 && (p.Layout.Narrow.Breakpoint < 40 || p.Layout.Narrow.Breakpoint > 300) {
+		return fmt.Errorf("%slayout.narrow.breakpoint must be integer 40..300", prefix)
+	}
+	if err := validateRows(p.Layout.Rows, prefix+"layout.rows"); err != nil {
+		return err
+	}
+	if err := validateRows(p.Layout.Narrow.Rows, prefix+"layout.narrow.rows"); err != nil {
+		return err
+	}
+
+	// Metrics
+	if err := validateMetricSpecSparse(p.Metrics.Default, prefix+"metrics.default"); err != nil {
+		return err
+	}
+	if len(p.Metrics.Modules) > 0 {
+		keys := make([]string, 0, len(p.Metrics.Modules))
+		for k := range p.Metrics.Modules {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if strings.TrimSpace(k) == "" {
+				return fmt.Errorf("%smetrics.modules key cannot be empty", prefix)
+			}
+			if err := validateMetricSpecSparse(p.Metrics.Modules[k], prefix+"metrics.modules."+k); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Theme
+	if p.Theme.Icons != "" {
+		switch p.Theme.Icons {
+		case "nerd", "unicode", "ascii":
+		default:
+			return fmt.Errorf("invalid %stheme.icons %q (expected nerd, unicode, or ascii)", prefix, p.Theme.Icons)
+		}
+	}
+	colorChecks := []struct {
+		slot string
+		val  string
+	}{
+		{"ok", p.Theme.Colors.OK},
+		{"warn", p.Theme.Colors.Warn},
+		{"critical", p.Theme.Colors.Critical},
+		{"model", p.Theme.Colors.Model},
+		{"project", p.Theme.Colors.Project},
+		{"git", p.Theme.Colors.Git},
+		{"muted", p.Theme.Colors.Muted},
+		{"accent", p.Theme.Colors.Accent},
+		{"separator", p.Theme.Colors.Separator},
+		{"number", p.Theme.Colors.Number},
+	}
+	for _, cc := range colorChecks {
+		if cc.val != "" {
+			if err := ValidateColor(cc.val); err != nil {
+				return fmt.Errorf("%stheme.colors.%s: %w", prefix, cc.slot, err)
+			}
+		}
+	}
+
+	// Thresholds
+	if err := validateThresholdPair(p.Thresholds.Context, prefix+"thresholds.context"); err != nil {
+		return err
+	}
+	if err := validateThresholdPair(p.Thresholds.Quota, prefix+"thresholds.quota"); err != nil {
+		return err
+	}
+	if err := validateThresholdPair(p.Thresholds.Memory, prefix+"thresholds.memory"); err != nil {
+		return err
+	}
+
+	// Cost
+	if p.Cost.Currency != "" {
+		switch p.Cost.Currency {
+		case "$", "¥", "both":
+		default:
+			return fmt.Errorf("invalid %scost.currency %q (expected $, ¥, or both)", prefix, p.Cost.Currency)
+		}
+	}
+	if math.IsNaN(p.Cost.FXRateCNY) || math.IsInf(p.Cost.FXRateCNY, 0) || p.Cost.FXRateCNY < 0 {
+		return fmt.Errorf("%scost.fxRateCNY must be > 0", prefix)
+	}
+
+	// CustomSegments
+	if len(p.CustomSegments) > 0 {
+		if targetProject {
+			return fmt.Errorf("security policy: cannot define %scustomSegments in workspace project config (--project)", prefix)
+		}
+		keys := make([]string, 0, len(p.CustomSegments))
+		for k := range p.CustomSegments {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if strings.TrimSpace(k) == "" {
+				return fmt.Errorf("%scustomSegments name cannot be empty", prefix)
+			}
+			seg := p.CustomSegments[k]
+			if seg.TimeoutMs != 0 && (seg.TimeoutMs < 50 || seg.TimeoutMs > 5000) {
+				return fmt.Errorf("%scustomSegments.%s.timeoutMs must be 50..5000", prefix, k)
+			}
+			if seg.CacheTTLMs < 0 || seg.CacheTTLMs > 300000 {
+				return fmt.Errorf("%scustomSegments.%s.cacheTTLMs must be 0..300000", prefix, k)
+			}
+		}
+	}
+
+	// HostOverrides
+	if len(p.HostOverrides) > 0 {
+		if inHostOverride {
+			return fmt.Errorf("nested hostOverrides is not allowed at %shostOverrides", prefix)
+		}
+		hosts := make([]string, 0, len(p.HostOverrides))
+		for h := range p.HostOverrides {
+			hosts = append(hosts, h)
+		}
+		sort.Strings(hosts)
+		for _, h := range hosts {
+			if strings.TrimSpace(h) == "" {
+				return fmt.Errorf("hostOverrides host key cannot be empty")
+			}
+			sub := p.HostOverrides[h]
+			if sub == nil {
+				continue
+			}
+			if err := validateProfileRecursive(*sub, targetProject, true, "hostOverrides."+h+"."); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}
+
+func validateRows(rows []RowSpec, label string) error {
+	for i, r := range rows {
+		for _, id := range r.Left {
+			if strings.TrimSpace(id) == "" {
+				return fmt.Errorf("%s[%d].left contains empty segment ID", label, i)
+			}
+		}
+		for _, id := range r.Right {
+			if strings.TrimSpace(id) == "" {
+				return fmt.Errorf("%s[%d].right contains empty segment ID", label, i)
+			}
+		}
+	}
+	return nil
+}
+
+func validateMetricSpecSparse(spec MetricDisplaySpec, prefix string) error {
+	if spec.ValueFormat != "" {
+		switch spec.ValueFormat {
+		case "percent", "fraction", "both", "none":
+		default:
+			return fmt.Errorf("invalid %s.valueFormat %q (expected percent, fraction, both, or none)", prefix, spec.ValueFormat)
+		}
+	}
+	if spec.BarStyle != "" {
+		switch spec.BarStyle {
+		case "none", "bar", "blocks":
+		default:
+			return fmt.Errorf("invalid %s.barStyle %q (expected none, bar, or blocks)", prefix, spec.BarStyle)
+		}
+	}
+	if spec.BarWidth != 0 && (spec.BarWidth < 1 || spec.BarWidth > 40) {
+		return fmt.Errorf("%s.barWidth must be integer 1..40", prefix)
+	}
+	if spec.NarrowBarWidth != 0 && (spec.NarrowBarWidth < 1 || spec.NarrowBarWidth > 20) {
+		return fmt.Errorf("%s.narrowBarWidth must be integer 1..20", prefix)
+	}
+	return nil
+}
+
+func validateThresholdPair(tp ThresholdPair, prefix string) error {
+	if math.IsNaN(tp.Warn) || math.IsInf(tp.Warn, 0) || tp.Warn < 0 || tp.Warn > 100 {
+		return fmt.Errorf("%s.warn must be number 0..100", prefix)
+	}
+	if math.IsNaN(tp.Critical) || math.IsInf(tp.Critical, 0) || tp.Critical < 0 || tp.Critical > 100 {
+		return fmt.Errorf("%s.critical must be number 0..100", prefix)
+	}
+	if tp.Warn > 0 && tp.Critical > 0 && tp.Warn > tp.Critical {
+		return fmt.Errorf("%s.warn (%.1f) must be <= critical (%.1f)", prefix, tp.Warn, tp.Critical)
+	}
+	return nil
 }
 
 // ValidateColor checks whether s is a valid ANSI 16 color name, 0..255 index, or #RRGGBB hex string.
@@ -110,15 +324,21 @@ func isKnownPath(parts []string) bool {
 	if len(parts) == 0 {
 		return false
 	}
-	if parts[0] == "hostOverrides" && len(parts) >= 3 {
-		// Disallow self-nesting hostOverrides inside hostOverrides.
-		if parts[2] == "hostOverrides" {
-			return false
+	if parts[0] == "hostOverrides" {
+		if len(parts) == 2 && parts[1] != "" {
+			return true
 		}
-		return isKnownPath(parts[2:])
+		if len(parts) >= 3 && parts[1] != "" {
+			// Disallow self-nesting hostOverrides inside hostOverrides.
+			if parts[2] == "hostOverrides" {
+				return false
+			}
+			return isKnownPath(parts[2:])
+		}
+		return false
 	}
 	switch parts[0] {
-	case "preset", "locale", "hudLocale":
+	case "$schema", "preset", "locale", "hudLocale":
 		return len(parts) == 1
 	case "layout":
 		if len(parts) == 2 && (parts[1] == "rows" || parts[1] == "horizontalPadding") {
@@ -132,6 +352,9 @@ func isKnownPath(parts []string) bool {
 	case "metrics":
 		if len(parts) == 3 && parts[1] == "default" {
 			return isMetricField(parts[2])
+		}
+		if len(parts) == 3 && parts[1] == "modules" && parts[2] != "" {
+			return true
 		}
 		if len(parts) == 4 && parts[1] == "modules" && parts[2] != "" {
 			return isMetricField(parts[3])
@@ -178,6 +401,12 @@ func validatePartsAndCoerce(parts []string, raw string) (any, error) {
 		return validatePartsAndCoerce(parts[2:], raw)
 	}
 	switch parts[0] {
+	case "$schema":
+		if len(parts) != 1 {
+			return nil, fmt.Errorf("unknown config key %q", strings.Join(parts, "."))
+		}
+		return raw, nil
+
 	case "preset":
 		if len(parts) != 1 {
 			return nil, fmt.Errorf("unknown config key %q", strings.Join(parts, "."))

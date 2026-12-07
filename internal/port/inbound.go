@@ -11,6 +11,18 @@ import (
 // that requires explicit --replace authorization before overwriting.
 var ErrForeignStatusLine = errors.New("existing third-party statusLine detected; re-run with --replace to back up and replace")
 
+// ErrConfigConflict indicates the target configuration file changed on disk since it was loaded.
+var ErrConfigConflict = errors.New("configuration file changed on disk since load")
+
+// EditableConfig represents a single-scope sparse configuration document with its content digest.
+type EditableConfig struct {
+	Scope     string         `json:"scope"`
+	Path      string         `json:"path"`
+	Exists    bool           `json:"exists"`
+	RawSHA256 string         `json:"rawSha256"`
+	Profile   config.Profile `json:"profile"`
+}
+
 // RenderRequest carries host-provided input for a single HUD render pass.
 type RenderRequest struct {
 	HostID        string
@@ -53,6 +65,8 @@ type ConfigUseCase interface {
 	Undo(cwd string, project bool) error
 	Reset(cwd string, project bool) error
 	Schema() []byte
+	LoadEditable(cwd string, project bool) (EditableConfig, error)
+	SaveDraft(cwd string, project bool, base, draft config.Profile, expectedSHA256 string, force bool) (string, error)
 }
 
 // HostCheck reports binding and health status for a single Agent CLI host.
