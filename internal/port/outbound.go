@@ -58,3 +58,20 @@ type QuotaSnapshotStore interface {
 	Save(hostID string, quotas []hud.QuotaBucket, now time.Time) error
 	LoadFresh(hostID string, now time.Time) ([]hud.QuotaBucket, bool)
 }
+
+// HostWireStatus summarizes the current statusLine wiring state of a host settings file.
+type HostWireStatus struct {
+	Host         string `json:"host"`
+	SettingsPath string `json:"settingsPath"`
+	Wired        bool   `json:"wired"`
+	ForeignOwner bool   `json:"foreignOwner"`
+	Command      string `json:"command,omitempty"`
+	BackupExists bool   `json:"backupExists"`
+}
+
+// HostSettingsStore safely reads, backs up, and updates host settings.json files.
+type HostSettingsStore interface {
+	Wire(host string, binaryPath string, replace bool) (WireResult, error)
+	Unwire(host string) (UnwireResult, error)
+	Inspect(host string) (HostWireStatus, error)
+}

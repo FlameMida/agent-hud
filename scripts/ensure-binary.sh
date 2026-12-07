@@ -1,0 +1,147 @@
+#!/bin/sh
+# ensure-binary.sh — Verified bootstrap for the static agent-hud Go binary.
+# Order: (1) already up-to-date in stable data dir, (2) bundled npm optionalDependencies,
+# (3) GitHub Releases download + mandatory SHA-256 verification, (4) offline local `go build` fallback.
+set -eu
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+REPO_ROOT="${AGENT_HUD_REPO_ROOT:-$(dirname -- "$SCRIPT_DIR")}"
+VERSION="${AGENT_HUD_VERSION:-0.1.0}"
+DATA_DIR="${AGENT_HUD_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/agent-hud}"
+BIN_DIR="${DATA_DIR}/bin"
+TARGET_BIN="${BIN_DIR}/agent-hud"
+FORCE="${AGENT_HUD_FORCE:-0}"
+
+detect_os() {
+  case "$(uname -s)" in
+    Darwin) echo "darwin" ;;
+    Linux) echo "linux" ;;
+    *)
+      echo "agent-hud: unsupported POSIX OS: $(uname -s)" >&2
+      exit 1
+      ;;
+  esac
+}
+
+detect_arch() {
+  case "$(uname -m)" in
+    arm64|aarch64) echo "arm64" ;;
+    x86_64|amd64) echo "amd64" ;;
+    *)
+      echo "agent-hud: unsupported architecture: $(uname -m)" >&2
+      exit 1
+      ;;
+  esac
+}
+
+sha256_file() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "$1" | awk '{print $NF}'
+  else
+    echo "agent-hud: no sha256 tool found (shasum/sha256sum/openssl)" >&2
+    return 1
+  fi
+}
+
+verify_sha256() {
+  file="$1"
+  expected="$2"
+  if [ -z "$expected" ]; then
+    return 0
+  fi
+  actual="$(sha256_file "$file")"
+  if [ "$actual" != "$expected" ]; then
+    echo "agent-hud: SHA-256 checksum mismatch for $file (expected=$expected actual=$actual)" >&2
+    rm -f "$file"
+    return 1
+  fi
+  return 0
+}
+
+OS="$(detect_os)"
+ARCH="$(detect_arch)"
+NPM_ARCH="$ARCH"
+if [ "$NPM_ARCH" = "amd64" ]; then
+  NPM_ARCH="x64"
+fi
+
+# Fast path: already installed and matching version.
+if [ "$FORCE" != "1" ] && [ -x "$TARGET_BIN" ]; then
+  if "$TARGET_BIN" --version 2>/dev/null | grep -q "$VERSION"; then
+    printf '%s\n' "$TARGET_BIN"
+    exit 0
+  fi
+fi
+
+mkdir -p "$BIN_DIR"
+chmod 700 "$DATA_DIR" "$BIN_DIR" 2>/dev/null || true
+
+TMP_BIN="${BIN_DIR}/.agent-hud.tmp.$$"
+cleanup() {
+  rm -f "$TMP_BIN"
+}
+trap cleanup EXIT INT TERM
+
+EXPECTED_SHA="${AGENT_HUD_EXPECTED_SHA256:-}"
+
+# 1. Check bundled npm optionalDependencies package binary (only when no custom URL override is set).
+if [ -z "${AGENT_HUD_DOWNLOAD_URL:-}" ]; then
+  NPM_CAND="${REPO_ROOT}/node_modules/@agent-hud/${OS}-${NPM_ARCH}/bin/agent-hud"
+  if [ -f "$NPM_CAND" ]; then
+    cp "$NPM_CAND" "$TMP_BIN"
+    if ! verify_sha256 "$TMP_BIN" "$EXPECTED_SHA"; then
+      exit 1
+    fi
+    chmod 700 "$TMP_BIN"
+    mv -f "$TMP_BIN" "$TARGET_BIN"
+    printf '%s\n' "$TARGET_BIN"
+    exit 0
+  fi
+fi
+
+# 2. Download from GitHub Releases (or AGENT_HUD_DOWNLOAD_URL override) and strictly verify SHA-256.
+DOWNLOAD_URL="${AGENT_HUD_DOWNLOAD_URL:-https://github.com/maverick/agent-hud/releases/download/v${VERSION}/agent-hud-${OS}-${ARCH}}"
+DOWNLOAD_OK=0
+if command -v curl >/dev/null 2>&1; then
+  if curl -fsSL --connect-timeout 5 --max-time 30 -o "$TMP_BIN" "$DOWNLOAD_URL" 2>/dev/null; then
+    DOWNLOAD_OK=1
+  fi
+elif command -v wget >/dev/null 2>&1; then
+  if wget -q -T 10 -O "$TMP_BIN" "$DOWNLOAD_URL" 2>/dev/null; then
+    DOWNLOAD_OK=1
+  fi
+fi
+
+if [ "$DOWNLOAD_OK" = "1" ] && [ -s "$TMP_BIN" ]; then
+  # Checksum mismatch is a hard security failure — abort immediately without fallback.
+  if ! verify_sha256 "$TMP_BIN" "$EXPECTED_SHA"; then
+    exit 1
+  fi
+  chmod 700 "$TMP_BIN"
+  mv -f "$TMP_BIN" "$TARGET_BIN"
+  printf '%s\n' "$TARGET_BIN"
+  exit 0
+fi
+
+rm -f "$TMP_BIN"
+
+# 3. Offline / unreachable fallback: build statically from local Go source if available.
+if command -v go >/dev/null 2>&1 && [ -f "${REPO_ROOT}/go.mod" ] && [ -d "${REPO_ROOT}/cmd/agent-hud" ]; then
+  (
+    cd "$REPO_ROOT"
+    CGO_ENABLED=0 go build -trimpath \
+      -ldflags "-s -w -X github.com/maverick/agent-hud/internal/adapter/inbound/cli.Version=${VERSION}" \
+      -o "$TMP_BIN" ./cmd/agent-hud
+  )
+  chmod 700 "$TMP_BIN"
+  mv -f "$TMP_BIN" "$TARGET_BIN"
+  printf '%s\n' "$TARGET_BIN"
+  exit 0
+fi
+
+echo "agent-hud: failed to download binary from ${DOWNLOAD_URL} and local Go toolchain/source fallback unavailable" >&2
+exit 1

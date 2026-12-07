@@ -1,0 +1,33 @@
+{
+  "name": "agent-hud",
+  "version": "0.1.0",
+  "description": "Zero-dependency Go multi-host HUD statusline engine for Claude Code, Antigravity CLI, and future agent CLIs.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/maverick/agent-hud.git"
+  },
+  "keywords": [
+    "statusline",
+    "hud",
+    "claude-code",
+    "antigravity",
+    "cli"
+  ],
+  "files": [
+    ".claude-plugin",
+    ".antigravity-plugin",
+    "schemas",
+    "scripts",
+    "skills",
+    "README.md"
+  ],
+  "optionalDependencies": {
+    "@agent-hud/darwin-arm64": "0.1.0",
+    "@agent-hud/darwin-x64": "0.1.0",
+    "@agent-hud/linux-arm64": "0.1.0",
+    "@agent-hud/linux-x64": "0.1.0",
+    "@agent-hud/win32-arm64": "0.1.0",
+    "@agent-hud/win32-x64": "0.1.0"
+  }
+}

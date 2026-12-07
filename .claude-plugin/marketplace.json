@@ -1,0 +1,17 @@
+{
+  "name": "agent-hud-marketplace",
+  "owner": {
+    "name": "maverick",
+    "url": "https://github.com/maverick/agent-hud"
+  },
+  "metadata": {
+    "description": "Official marketplace for agent-hud, the zero-dependency Go modular HUD statusline engine."
+  },
+  "plugins": [
+    {
+      "name": "agent-hud",
+      "source": "./",
+      "description": "Zero-dependency Go multi-host HUD statusline engine for Claude Code and Antigravity CLI."
+    }
+  ]
+}

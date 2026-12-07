@@ -2,9 +2,14 @@ package port
 
 import (
 	"context"
+	"errors"
 
 	"github.com/maverick/agent-hud/internal/domain/config"
 )
+
+// ErrForeignStatusLine indicates an existing third-party statusLine configuration
+// that requires explicit --replace authorization before overwriting.
+var ErrForeignStatusLine = errors.New("existing third-party statusLine detected; re-run with --replace to back up and replace")
 
 // RenderRequest carries host-provided input for a single HUD render pass.
 type RenderRequest struct {
@@ -71,4 +76,27 @@ type DoctorReport struct {
 // DoctorUseCase diagnoses runtime wiring, config validity, security warnings, and smoke rendering.
 type DoctorUseCase interface {
 	Diagnose(ctx context.Context, hostFilter string, cwd string) (DoctorReport, error)
+}
+
+// WireResult describes the outcome of wiring a host statusLine configuration.
+type WireResult struct {
+	Host         string `json:"host"`
+	SettingsPath string `json:"settingsPath"`
+	Command      string `json:"command"`
+	BackupPath   string `json:"backupPath,omitempty"`
+	Replaced     bool   `json:"replaced,omitempty"`
+}
+
+// UnwireResult describes the outcome of unwiring or restoring a host statusLine configuration.
+type UnwireResult struct {
+	Host            string `json:"host"`
+	SettingsPath    string `json:"settingsPath"`
+	RestoredBackup  bool   `json:"restoredBackup"`
+	RestoredCommand string `json:"restoredCommand,omitempty"`
+}
+
+// WireUseCase safely wires and unwires agent-hud into host settings files.
+type WireUseCase interface {
+	Wire(ctx context.Context, host string, replace bool) (WireResult, error)
+	Unwire(ctx context.Context, host string) (UnwireResult, error)
 }

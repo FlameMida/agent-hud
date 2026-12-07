@@ -497,7 +497,7 @@
   - `port.HostSettingsStore`：`Wire(host string, binaryPath string, replace bool) (port.WireResult, error)`; `Unwire(host string) (port.UnwireResult, error)`; `Inspect(host string) (port.HostWireStatus, error)`
   - `port.WireUseCase`：`Wire(ctx context.Context, host string, replace bool) (port.WireResult, error)`; `Unwire(ctx context.Context, host string) (port.UnwireResult, error)`
 
-- [ ] **步骤 1：写失败测试**（测试名 = Scenario 名）
+- [x] **步骤 1：写失败测试**（测试名 = Scenario 名）
 
   1. 在 `internal/adapter/outbound/storage/settings/json_settings_test.go` 编写 `TestWireProtectsForeignStatusLineAndUnwireRestores`：在临时目录创建权限 `0600`（并覆盖软链指向场景）的模拟 Claude `settings.json`（含已有 `statusLine.command = "/usr/local/bin/other-hud"` 及无关字段 `"theme": "dark"`），调用 `cli.Run` 执行 `wire --host claude` 断言返回退出码 `3` 且文件内容未变；带 `--replace` 重新执行断言退出码 `0`、`statusLine.command` 指向稳定数据目录下的 `agent-hud render --host claude`、`"theme": "dark"` 保留且文件权限仍为 `0600`；随后执行 `unwire --host claude` 断言 `statusLine.command` 恢复为 `"/usr/local/bin/other-hud"`。同理覆盖 Agy `settings.json`（`enabled: true, stack_with_default: false`）。
   2. 在 `scripts/ensure_binary_test.go` 编写 `TestEnsureBinarySHA256VerificationAndSourceBuildFallback`：
@@ -505,26 +505,28 @@
      - 模拟离线不可达 URL 但 `PATH` 含 `go`，断言脚本自动回退 `go build ./cmd/agent-hud` 产出可用二进制。
      - 调用本机 `claude plugin validate` 与 `agy plugin validate`（若环境中存在对应 CLI）校验仓库根目录插件清单零错误通过。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`go test -v ./internal/adapter/outbound/storage/settings ./scripts -run '^(TestWireProtectsForeignStatusLineAndUnwireRestores|TestEnsureBinarySHA256VerificationAndSourceBuildFallback)$'`
   预期：断言失败（`wire`/`unwire`、插件清单与 `ensure-binary.sh` 尚未实现）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. 实现 `JSONSettingsStore`（`.lock` 互斥锁、`filepath.EvalSymlinks` 解析真实目标路径、读取原文件 `Perm()` 默认 `0600`、检测既有命令是否包含 `agent-hud` 标识、备份至数据目录 `backups/<host>-statusline.json`、原子替换与异常事务回滚）。
   2. 编写符合官方 Schema 的 `.claude-plugin/{plugin.json,marketplace.json}`、`.antigravity-plugin/plugin.json`、`package.json`（`name: "agent-hud"`, `optionalDependencies` 6 平台子包）、`skills/hud/SKILL.md`（仅调用确定性 `agent-hud doctor|preview|config|wire|unwire`），以及 `scripts/ensure-binary.{sh,ps1}`、`scripts/install.sh`、`Makefile`（6 平台交叉构建目标）。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`go test -v ./internal/adapter/outbound/storage/settings ./scripts -run '^(TestWireProtectsForeignStatusLineAndUnwireRestores|TestEnsureBinarySHA256VerificationAndSourceBuildFallback)$' && go vet ./...`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T08): add transactional host wire/unwire, dual plugin manifests, and verified binary bootstrap"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：
+- `TestWireProtectsForeignStatusLineAndUnwireRestores` | 红：`cli.Run` 返回 `unknown command: wire` (exit 2) | `feat(T08): add transactional host wire/unwire, dual plugin manifests, and verified binary bootstrap`
+- `TestEnsureBinarySHA256VerificationAndSourceBuildFallback` | 红：`scripts/ensure-binary.sh` 缺失 (exit 127) 且 `claude plugin validate` 报缺少 `.claude-plugin` 清单 | `feat(T08): add transactional host wire/unwire, dual plugin manifests, and verified binary bootstrap`
 
 ## 执行记录
 

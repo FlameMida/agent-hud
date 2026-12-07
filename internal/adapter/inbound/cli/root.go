@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -22,6 +24,7 @@ import (
 	"github.com/maverick/agent-hud/internal/adapter/outbound/i18n"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/cache"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/jsonc"
+	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/settings"
 	"github.com/maverick/agent-hud/internal/app"
 	"github.com/maverick/agent-hud/internal/domain/config"
 	"github.com/maverick/agent-hud/internal/domain/layout"
@@ -44,6 +47,7 @@ type Deps struct {
 	Preview    port.PreviewUseCase
 	Config     port.ConfigUseCase
 	Doctor     port.DoctorUseCase
+	Wire       port.WireUseCase
 	Translator port.Translator
 	ConfigDir  string
 }
@@ -66,10 +70,12 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 	cfgDir := resolveConfigDir(env)
 	cacheDir := resolveCacheDir(env)
+	binPath := resolveStableBinaryPath(env)
 
 	emitter := ansi.NewEmitter()
 	tr, _ := i18n.NewEmbedTranslator(filepath.Join(cfgDir, "locales"))
 	cfgStore := jsonc.NewStore(cfgDir)
+	settingsStore := settings.NewJSONSettingsStore(settings.WithEnv(env))
 	fileCache := cache.NewFileCache(cacheDir)
 	ledger := cache.NewCostLedger(cacheDir)
 	quotaSnap := cache.NewQuotaSnapshotStore(cacheDir, quotaSnapshotTTL)
@@ -92,17 +98,38 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	renderSvc := app.NewRenderService(hosts, cfgStore, collectors, ledger, quotaSnap, builder, emitter, tr)
 	previewSvc := app.NewPreviewService(builder, emitter, tr)
 	configSvc := app.NewConfigService(cfgStore)
-	doctorSvc := app.NewDoctorService(Version, cfgStore, renderSvc, nil)
+	doctorSvc := app.NewDoctorService(Version, cfgStore, renderSvc, settingsStore)
+	wireSvc := app.NewWireService(settingsStore, binPath)
 
 	r := NewRunner(Deps{
 		Render:     renderSvc,
 		Preview:    previewSvc,
 		Config:     configSvc,
 		Doctor:     doctorSvc,
+		Wire:       wireSvc,
 		Translator: tr,
 		ConfigDir:  cfgDir,
 	})
 	return r.Run(ctx, args, stdin, stdout, stderr, env)
+}
+
+func resolveStableBinaryPath(env map[string]string) string {
+	binName := "agent-hud"
+	if runtime.GOOS == "windows" {
+		binName = "agent-hud.exe"
+	}
+	if env != nil {
+		if xdg := env["XDG_DATA_HOME"]; xdg != "" {
+			return filepath.Join(xdg, "agent-hud", "bin", binName)
+		}
+		if runtime.GOOS == "windows" && env["LOCALAPPDATA"] != "" {
+			return filepath.Join(env["LOCALAPPDATA"], "agent-hud", "data", "bin", binName)
+		}
+		if home := env["HOME"]; home != "" {
+			return filepath.Join(home, ".local", "share", "agent-hud", "bin", binName)
+		}
+	}
+	return binName
 }
 
 func resolveConfigDir(env map[string]string) string {
@@ -148,6 +175,10 @@ func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		return r.runConfig(args[1:], stdout, stderr, env)
 	case "doctor":
 		return r.runDoctor(ctx, args[1:], stdout, stderr, env)
+	case "wire":
+		return r.runWire(ctx, args[1:], stdout, stderr, env)
+	case "unwire":
+		return r.runUnwire(ctx, args[1:], stdout, stderr, env)
 	default:
 		_, _ = fmt.Fprintf(stderr, "unknown command: %s\n", args[0])
 		return 2
@@ -407,6 +438,76 @@ func (r *Runner) runDoctor(ctx context.Context, args []string, stdout, stderr io
 
 	if !report.OK {
 		return 1
+	}
+	return 0
+}
+
+func (r *Runner) runWire(ctx context.Context, args []string, stdout, stderr io.Writer, env map[string]string) int {
+	if r.deps.Wire == nil {
+		_, _ = fmt.Fprintln(stderr, "wire service unavailable")
+		return 1
+	}
+	fs := flag.NewFlagSet("wire", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	host := fs.String("host", "", "host identifier (claude|agy)")
+	replace := fs.Bool("replace", false, "back up and replace existing third-party statusLine")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 || strings.TrimSpace(*host) == "" {
+		_, _ = fmt.Fprintln(stderr, "usage: agent-hud wire --host <claude|agy> [--replace]")
+		return 2
+	}
+
+	res, err := r.deps.Wire.Wire(ctx, *host, *replace)
+	if err != nil {
+		if errors.Is(err, port.ErrForeignStatusLine) {
+			loc := "en"
+			if r.deps.Translator != nil {
+				loc = r.deps.Translator.ResolveLocale("auto", env)
+				_, _ = fmt.Fprintln(stderr, r.deps.Translator.Text(loc, "wire.conflict", map[string]any{"Host": *host}))
+			} else {
+				_, _ = fmt.Fprintln(stderr, err.Error())
+			}
+			return 3
+		}
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 2
+	}
+
+	_, _ = fmt.Fprintf(stdout, "wired %s (%s) -> %s\n", res.Host, res.SettingsPath, res.Command)
+	return 0
+}
+
+func (r *Runner) runUnwire(ctx context.Context, args []string, stdout, stderr io.Writer, _ map[string]string) int {
+	if r.deps.Wire == nil {
+		_, _ = fmt.Fprintln(stderr, "wire service unavailable")
+		return 1
+	}
+	fs := flag.NewFlagSet("unwire", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	host := fs.String("host", "", "host identifier (claude|agy)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 || strings.TrimSpace(*host) == "" {
+		_, _ = fmt.Fprintln(stderr, "usage: agent-hud unwire --host <claude|agy>")
+		return 2
+	}
+
+	res, err := r.deps.Wire.Unwire(ctx, *host)
+	if err != nil {
+		if errors.Is(err, port.ErrForeignStatusLine) {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 3
+		}
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 2
+	}
+	if res.RestoredBackup {
+		_, _ = fmt.Fprintf(stdout, "unwired %s and restored previous statusLine: %s\n", res.Host, res.RestoredCommand)
+	} else {
+		_, _ = fmt.Fprintf(stdout, "unwired %s (%s)\n", res.Host, res.SettingsPath)
 	}
 	return 0
 }
