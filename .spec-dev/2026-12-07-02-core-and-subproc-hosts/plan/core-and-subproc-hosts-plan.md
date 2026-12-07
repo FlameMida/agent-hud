@@ -513,4 +513,9 @@
 
 ## 执行记录
 
-[执行时填写：工作区与分支、偏差、任务外发现、Requirement 对账、交付方式]
+- **隔离工作区**：`/Users/maverick/workspace/agent-hud/.worktrees/plan/2026-12-07-02-core-and-subproc-hosts`
+- **分支与起点**：`plan/2026-12-07-02-core-and-subproc-hosts`（起点 `b196fd3`）
+- **偏差记录**：无
+- **任务外发现**：无
+- **界面还原自查**：待执行（T02、T03、T07）
+- **交付方式**：待收尾询问门确认
