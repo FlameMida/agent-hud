@@ -306,4 +306,5 @@
 
 ## 执行记录
 
-（执行时填写）
+- **隔离工作区**：`/Users/maverick/workspace/agent-hud/.worktrees/plan/2026-12-07-04-codex-mcp-adapter`
+- **分支**：`plan/2026-12-07-04-codex-mcp-adapter`（起点提交：`ad43990`）
