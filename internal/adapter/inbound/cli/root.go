@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -10,12 +11,19 @@ import (
 	"strings"
 	"time"
 
+	"github.com/maverick/agent-hud/internal/adapter/outbound/collector/custom"
+	gitcol "github.com/maverick/agent-hud/internal/adapter/outbound/collector/git"
+	"github.com/maverick/agent-hud/internal/adapter/outbound/collector/sysmem"
+	"github.com/maverick/agent-hud/internal/adapter/outbound/collector/transcript"
+	"github.com/maverick/agent-hud/internal/adapter/outbound/collector/workspace"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/emitter/ansi"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/host/agy"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/host/claude"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/i18n"
+	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/cache"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/jsonc"
 	"github.com/maverick/agent-hud/internal/app"
+	"github.com/maverick/agent-hud/internal/domain/config"
 	"github.com/maverick/agent-hud/internal/domain/layout"
 	"github.com/maverick/agent-hud/internal/port"
 )
@@ -23,6 +31,8 @@ import (
 const (
 	stdinFirstByteTimeout = 250 * time.Millisecond
 	maxStdinBytes         = 4 << 20 // 4 MiB
+	gitCmdTimeout         = 200 * time.Millisecond
+	quotaSnapshotTTL      = 5 * time.Minute
 )
 
 // Version is overridden at build time via -ldflags.
@@ -30,9 +40,12 @@ var Version = "0.1.0-dev"
 
 // Deps holds explicitly injected use cases for the CLI inbound adapter.
 type Deps struct {
-	Render  port.RenderUseCase
-	Preview port.PreviewUseCase
-	Config  port.ConfigUseCase
+	Render     port.RenderUseCase
+	Preview    port.PreviewUseCase
+	Config     port.ConfigUseCase
+	Doctor     port.DoctorUseCase
+	Translator port.Translator
+	ConfigDir  string
 }
 
 // Runner dispatches agent-hud CLI subcommands.
@@ -51,15 +64,43 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		"claude": claude.NewNormalizer(),
 		"agy":    agy.NewNormalizer(),
 	}
-	emitter := ansi.NewEmitter()
 	cfgDir := resolveConfigDir(env)
+	cacheDir := resolveCacheDir(env)
+
+	emitter := ansi.NewEmitter()
 	tr, _ := i18n.NewEmbedTranslator(filepath.Join(cfgDir, "locales"))
 	cfgStore := jsonc.NewStore(cfgDir)
+	fileCache := cache.NewFileCache(cacheDir)
+	ledger := cache.NewCostLedger(cacheDir)
+	quotaSnap := cache.NewQuotaSnapshotStore(cacheDir, quotaSnapshotTTL)
 	builder := layout.NewBuilder(tr)
+
+	// Load ONLY global customSegments (never workspace .agent-hud.jsonc) for the custom collector.
+	var globalCustom map[string]config.CustomSegmentSpec
+	if globalProf, _, err := cfgStore.LoadEffective("", ""); err == nil {
+		globalCustom = globalProf.CustomSegments
+	}
+
+	collectors := []port.Collector{
+		gitcol.NewCollector(fileCache, gitCmdTimeout),
+		transcript.NewCollector(fileCache),
+		workspace.NewCollector(fileCache),
+		sysmem.NewCollector(fileCache),
+		custom.NewCollector(fileCache, globalCustom),
+	}
+
+	renderSvc := app.NewRenderService(hosts, cfgStore, collectors, ledger, quotaSnap, builder, emitter, tr)
+	previewSvc := app.NewPreviewService(builder, emitter, tr)
+	configSvc := app.NewConfigService(cfgStore)
+	doctorSvc := app.NewDoctorService(Version, cfgStore, renderSvc, nil)
+
 	r := NewRunner(Deps{
-		Render:  app.NewRenderService(hosts, emitter),
-		Preview: app.NewPreviewService(builder, emitter, tr),
-		Config:  app.NewConfigService(cfgStore),
+		Render:     renderSvc,
+		Preview:    previewSvc,
+		Config:     configSvc,
+		Doctor:     doctorSvc,
+		Translator: tr,
+		ConfigDir:  cfgDir,
 	})
 	return r.Run(ctx, args, stdin, stdout, stderr, env)
 }
@@ -71,6 +112,18 @@ func resolveConfigDir(env map[string]string) string {
 		}
 		if home := env["HOME"]; home != "" {
 			return filepath.Join(home, ".config", "agent-hud")
+		}
+	}
+	return ""
+}
+
+func resolveCacheDir(env map[string]string) string {
+	if env != nil {
+		if xdg := env["XDG_CACHE_HOME"]; xdg != "" {
+			return filepath.Join(xdg, "agent-hud")
+		}
+		if home := env["HOME"]; home != "" {
+			return filepath.Join(home, ".cache", "agent-hud")
 		}
 	}
 	return ""
@@ -93,6 +146,8 @@ func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		return r.runPreview(ctx, args[1:], stdout, stderr, env)
 	case "config":
 		return r.runConfig(args[1:], stdout, stderr, env)
+	case "doctor":
+		return r.runDoctor(ctx, args[1:], stdout, stderr, env)
 	default:
 		_, _ = fmt.Fprintf(stderr, "unknown command: %s\n", args[0])
 		return 2
@@ -111,12 +166,21 @@ func (r *Runner) runRender(ctx context.Context, args []string, stdin io.Reader, 
 	host := fs.String("host", "claude", "host identifier (claude|agy)")
 	width := fs.Int("width", 0, "override terminal width")
 	cfgPath := fs.String("config", "", "override config path")
+	locale := fs.String("locale", "", "override locale")
 	_ = fs.Parse(args)
 
 	rawStdin := readStdinBounded(ctx, stdin, stdinFirstByteTimeout, maxStdinBytes)
 	cwd := ""
-	if env != nil {
-		cwd = env["PWD"]
+	effEnv := env
+	if *locale != "" {
+		effEnv = make(map[string]string, len(env)+1)
+		for k, v := range env {
+			effEnv[k] = v
+		}
+		effEnv["AGENT_HUD_LOCALE"] = *locale
+	}
+	if effEnv != nil {
+		cwd = effEnv["PWD"]
 	}
 
 	if r.deps.Render == nil {
@@ -125,7 +189,7 @@ func (r *Runner) runRender(ctx context.Context, args []string, stdin io.Reader, 
 	out, err := r.deps.Render.Render(ctx, port.RenderRequest{
 		HostID:        *host,
 		RawStdin:      rawStdin,
-		Env:           env,
+		Env:           effEnv,
 		WidthOverride: *width,
 		ConfigPath:    *cfgPath,
 		CWD:           cwd,
@@ -271,6 +335,80 @@ func (r *Runner) runConfig(args []string, stdout, stderr io.Writer, env map[stri
 		_, _ = fmt.Fprintf(stderr, "unknown config subcommand: %s\n", sub)
 		return 2
 	}
+}
+
+func (r *Runner) runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer, env map[string]string) int {
+	if r.deps.Doctor == nil {
+		_, _ = fmt.Fprintln(stderr, "doctor service unavailable")
+		return 1
+	}
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	host := fs.String("host", "all", "host filter (claude|agy|all)")
+	asJSON := fs.Bool("json", false, "output report as JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		_, _ = fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	cwd := ""
+	if env != nil {
+		cwd = env["PWD"]
+	}
+
+	report, err := r.deps.Doctor.Diagnose(ctx, *host, cwd)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 2
+	}
+
+	if *asJSON {
+		enc, _ := json.MarshalIndent(report, "", "  ")
+		_, _ = fmt.Fprintln(stdout, string(enc))
+	} else {
+		loc := "en"
+		if r.deps.Translator != nil {
+			loc = r.deps.Translator.ResolveLocale("auto", env)
+		}
+		title := "agent-hud doctor"
+		summary := "All checks passed."
+		if !report.OK {
+			summary = "Issues found; review diagnostics below."
+		}
+		if r.deps.Translator != nil {
+			title = r.deps.Translator.Text(loc, "doctor.title", nil)
+			if report.OK {
+				summary = r.deps.Translator.Text(loc, "doctor.ok", nil)
+			} else {
+				summary = r.deps.Translator.Text(loc, "doctor.issues_found", nil)
+			}
+		}
+		_, _ = fmt.Fprintf(stdout, "%s (%s)\n", title, report.BinaryVersion)
+		_, _ = fmt.Fprintf(stdout, "  config_valid: %v\n", report.ConfigValid)
+		if report.ConfigError != "" {
+			_, _ = fmt.Fprintf(stdout, "  config_error: %s\n", report.ConfigError)
+		}
+		_, _ = fmt.Fprintf(stdout, "  smoke_render: %v\n", report.SmokeRenderOK)
+		for _, h := range report.Hosts {
+			_, _ = fmt.Fprintf(stdout, "  host[%s]: wired=%v %s\n", h.Host, h.Wired, h.StatusMessage)
+		}
+		for _, w := range report.SecurityWarnings {
+			msg := fmt.Sprintf("security warning: blocked %s (%s)", w.BlockedKey, w.Reason)
+			if r.deps.Translator != nil {
+				msg = r.deps.Translator.Text(loc, "doctor.security_blocked", map[string]any{"Key": w.BlockedKey})
+			}
+			_, _ = fmt.Fprintf(stdout, "  ! %s\n", msg)
+		}
+		_, _ = fmt.Fprintln(stdout, summary)
+	}
+
+	if !report.OK {
+		return 1
+	}
+	return 0
 }
 
 func readStdinBounded(ctx context.Context, stdin io.Reader, firstByteTimeout time.Duration, maxBytes int64) []byte {

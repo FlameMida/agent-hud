@@ -429,36 +429,38 @@
   - `port.DoctorUseCase`：`Diagnose(ctx context.Context, hostFilter string, cwd string) (port.DoctorReport, error)`
   - `app.NewDoctorService(...) *app.DoctorService`
 
-- [ ] **步骤 1：写失败测试**（测试名 = Scenario 名）
+- [x] **步骤 1：写失败测试**（测试名 = Scenario 名）
 
   1. 在 `internal/app/render_pruning_test.go` 编写 `TestNarrowHiddenSegmentsSkipExternalCollectors`：配置 `layout.narrow.breakpoint = 100` 且 `narrow.hideSegments = ["git", "tools", "tokens", "speed", "cache", "duration", "agents", "tasks", "mcp", "session"]`，注入带调用计数器的 `git` 与 `transcript` 采集器，以 Agy `terminal_width = 80` 执行 `Render`，断言输出不含上述隐藏模块且 `gitCalls == 0`、`transcriptCalls == 0`。
   2. 在 `internal/adapter/inbound/cli/doctor_cli_test.go` 编写 `TestDoctorAndRenderReportBlockedWorkspaceCustomCommand`：在临时目录写入含 `preset: "compact"` 与 `customSegments.pwn.command = "touch <tmp>/pwned"` 的 `.agent-hud.jsonc`，先后执行 `cli.Run` 的 `render --host claude` 与 `doctor --json`，断言 `<tmp>/pwned` 不存在、`render` 退出码 `0` 且按 `compact` 输出、`doctor --json` 包含 `SecurityWarnings` 指明 `customSegments.pwn` 已被安全策略拦截；另测损坏 `config.jsonc` 时 `render` 退出码仍为 `0` 且末行包含 `/hud`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`go test -v ./internal/app ./internal/adapter/inbound/cli -run '^(TestNarrowHiddenSegmentsSkipExternalCollectors|TestDoctorAndRenderReportBlockedWorkspaceCustomCommand)$'`
   预期：断言失败（`RenderService` 尚未前置裁剪采集器，`doctor` 子命令尚未实现）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. 在 `RenderService.Render` 中先计算 `effectiveRows := profile.EffectiveRows(hostID, widthBudget)`，收集激活模块 ID 集合 `activeSet`，仅挑选 `RequiredBy() ∩ activeSet != ∅` 的 `Collector` 用 `errgroup` / `sync.WaitGroup` 并行执行。
   2. 当 `ConfigStore.LoadEffective` 返回语法错误时回退 `config.PresetProfile("full")`，并将 `Translator.HUD(..., "hud.config_error_notice", ...)` 填入 `LayoutIR.Notice` 作为末行警告输出。
   3. 实现 `DoctorService` 与 `agent-hud doctor [--host ...] [--json]`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`go test -v ./internal/app ./internal/adapter/inbound/cli -run '^(TestNarrowHiddenSegmentsSkipExternalCollectors|TestDoctorAndRenderReportBlockedWorkspaceCustomCommand)$' && go vet ./...`
   预期：全部通过。
 
-- [ ] **步骤 5：还原自查**
+- [x] **步骤 5：还原自查**
 
   在临时损坏配置下运行 `go run ./cmd/agent-hud render --host claude <<< '{"model":{"display_name":"Opus 4.6"}}'` 与 `--locale zh-CN`，对照定稿 `final-hud-v1/index.html` 状态 3 核对回退行与末行 `⚠` 修复提示文案及配色。
 
-- [ ] **步骤 6：提交**
+- [x] **步骤 6：提交**
 
   `git commit -m "feat(T07): wire lazy collector pre-pruning pipeline and doctor diagnostics"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：
+- `TestNarrowHiddenSegmentsSkipExternalCollectors` | 红：`RenderService` 尚未调度并前置裁剪 `Collector`（宽屏 `gitCalls=0`） | `feat(T07): wire lazy collector pre-pruning pipeline and doctor diagnostics`
+- `TestDoctorAndRenderReportBlockedWorkspaceCustomCommand` | 红：`cli.Run` 返回 `unknown command: doctor` (exit 2) | `feat(T07): wire lazy collector pre-pruning pipeline and doctor diagnostics`
 
 ---
 
@@ -530,8 +532,10 @@
 - **分支与起点**：`plan/2026-12-07-02-core-and-subproc-hosts`（起点 `b196fd3`）
 - **偏差记录**：
   - T02 小偏差：为避免 `internal/port -> internal/domain/layout -> internal/port` 循环依赖，在 `internal/domain/layout` 定义 `Translator` 接口并在 `internal/port/outbound.go` 以 `type Translator = layout.Translator` 导出同类型别名，保持单向六边形依赖且完全兼容计划签名。
+  - T07 小偏差：`app.NewRenderService` 接受 `port.LedgerStore` 与 `port.QuotaSnapshotStore` 端口接口而非具体 `*cache.*` 类型，以确保 `internal/app` 严格零导入 `internal/adapter`（满足 AST 门禁）；同步更新 T01 `render_service_test.go` 的构造函数调用参数，全部断言零修改。
 - **任务外发现**：无
 - **界面还原自查**：
   - T02：终端运行 `preview --preset full --width 120/80`、`compact/minimal/zen --width 120` 及 `--icons ascii`，对照定稿 `final-hud-v1/index.html` 状态 1/4；发现 `compact` 第 2 行在 120 列下 `tasks` 被截断，已补充宽屏纯左行 `compact` 降噪回退，修正后全部 4 档预设行序、10/5 格进度条、分隔符与右对齐均与定稿一致，无残留差异。
   - T03：终端运行 `preview --width 80 --locale en|zh-CN|zh-TW|ja|ko`，核对五语短标签与定稿 `final-hud-v1/index.html` 一致（`运行中`/`執行中`/`実行中`/`실행중`、`上下文`/`文脈`/`컨텍스트` 等），80 列窄屏下 CJK 双宽行自动拆行且零溢出，无差异。
+  - T07：临时写入损坏 `config.jsonc` 运行 `render --host claude --width 120`（`en` 与 `zh-CN`），对照定稿 `final-hud-v1/index.html` 状态 3 核对空行折叠、右对齐 `0m` 及末行 `⚠` 修复提示文案（含 `/hud`），与定稿完全一致，无差异。
 - **交付方式**：待收尾询问门确认

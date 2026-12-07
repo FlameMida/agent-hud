@@ -47,5 +47,28 @@ type ConfigUseCase interface {
 	Schema() []byte
 }
 
-// Ensure config import stays referenced for future inbound DTOs if needed.
-var _ = config.SecurityWarning{}
+// HostCheck reports binding and health status for a single Agent CLI host.
+type HostCheck struct {
+	Host          string `json:"host"`
+	Wired         bool   `json:"wired"`
+	SettingsPath  string `json:"settingsPath,omitempty"`
+	Command       string `json:"command,omitempty"`
+	ForeignOwner  bool   `json:"foreignOwner,omitempty"`
+	StatusMessage string `json:"statusMessage,omitempty"`
+}
+
+// DoctorReport summarizes environment, configuration, security, and smoke-render diagnostics.
+type DoctorReport struct {
+	OK               bool                     `json:"ok"`
+	BinaryVersion    string                   `json:"binaryVersion"`
+	Hosts            []HostCheck              `json:"hosts"`
+	ConfigValid      bool                     `json:"configValid"`
+	ConfigError      string                   `json:"configError,omitempty"`
+	SecurityWarnings []config.SecurityWarning `json:"securityWarnings,omitempty"`
+	SmokeRenderOK    bool                     `json:"smokeRenderOk"`
+}
+
+// DoctorUseCase diagnoses runtime wiring, config validity, security warnings, and smoke rendering.
+type DoctorUseCase interface {
+	Diagnose(ctx context.Context, hostFilter string, cwd string) (DoctorReport, error)
+}

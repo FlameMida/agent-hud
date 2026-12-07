@@ -48,7 +48,7 @@ func TestRenderServiceDegradesGracefullyOnNormalizerError(t *testing.T) {
 			state: hud.CanonicalState{HostID: "claude"},
 			err:   errors.New("malformed stdin"),
 		},
-	}, em)
+	}, nil, nil, nil, nil, nil, em, nil)
 
 	out, err := svc.Render(context.Background(), port.RenderRequest{
 		HostID:   "claude",
