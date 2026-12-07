@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -28,7 +27,6 @@ import (
 	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/paths"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/settings"
 	"github.com/maverick/agent-hud/internal/app"
-	"github.com/maverick/agent-hud/internal/domain/config"
 	"github.com/maverick/agent-hud/internal/domain/layout"
 	"github.com/maverick/agent-hud/internal/port"
 )
@@ -54,6 +52,7 @@ type Deps struct {
 	Wire        port.WireUseCase
 	Translator  port.Translator
 	ConfigStore port.ConfigStore
+	Ledger      port.LedgerStore
 }
 
 // Runner dispatches agent-hud CLI subcommands.
@@ -93,21 +92,8 @@ func NewDefaultRunner(env map[string]string) *Runner {
 		sysmem.NewCollector(fileCache),
 	}
 
-	// Register one collector per global customSegment so hidden custom:<id> entries are pruned cleanly.
-	if globalProf, _, err := cfgStore.LoadEffective("", ""); err == nil && len(globalProf.CustomSegments) > 0 {
-		ids := make([]string, 0, len(globalProf.CustomSegments))
-		for id := range globalProf.CustomSegments {
-			ids = append(ids, id)
-		}
-		sort.Strings(ids)
-		for _, id := range ids {
-			collectors = append(collectors, custom.NewCollector(fileCache, map[string]config.CustomSegmentSpec{
-				id: globalProf.CustomSegments[id],
-			}))
-		}
-	}
-
 	renderSvc := app.NewRenderService(hosts, cfgStore, collectors, ledger, quotaSnap, builder, emitter, tr)
+	renderSvc.SetCustomSegmentRunner(custom.NewRunner(fileCache))
 	previewSvc := app.NewPreviewService(cfgStore, builder, emitter, tr)
 	configSvc := app.NewConfigService(cfgStore)
 	doctorSvc := app.NewDoctorService(Version, cfgStore, renderSvc, settingsStore)
@@ -121,6 +107,7 @@ func NewDefaultRunner(env map[string]string) *Runner {
 		Wire:        wireSvc,
 		Translator:  tr,
 		ConfigStore: cfgStore,
+		Ledger:      ledger,
 	})
 }
 

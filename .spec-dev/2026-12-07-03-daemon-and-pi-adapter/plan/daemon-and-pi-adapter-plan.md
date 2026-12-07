@@ -121,7 +121,7 @@
   - `custom.NewRunner(cache port.CacheStore) *custom.Runner`
   - `app.RenderService.SetCustomSegmentRunner(r port.CustomSegmentRunner)`
 
-- [ ] **步骤 1：写失败测试**（测试名对齐 Scenario）
+- [x] **步骤 1：写失败测试**（测试名对齐 Scenario）
 
   1. `internal/app/provider_quota_and_dynamic_custom_test.go`：
      - `TestCrossHostProviderQuotaSharingAndSwitchIsolation`：`claude` 渲染写入 `5h = 62%` 后，Pi 分别以 `{provider:"anthropic", id:"claude-sonnet-4"}`、`{provider:"openai", id:"gpt-5"}`、`{provider:"openrouter", id:"anthropic/claude-sonnet-4"}` 无响应头渲染；断言仅 `anthropic` 命中 `62%`，`openai` 与 `openrouter` 绝不泄漏 `62%`；随后 Pi 以 `anthropic` 上报新配额 `81%`，`claude` 无配额首帧渲染可读取 `81%`。
@@ -129,28 +129,31 @@
   2. `internal/adapter/outbound/storage/cache/ledger_concurrency_test.go`：
      - `TestCostLedgerHostIsolationCapAndFlush`：模拟短进程 `claude`/`agy` 与长驻 `CostLedger`（30s 节流窗）并发上报同原始 `sessionID = "s1"`（命名空间为 `claude:s1`/`agy:s1`/`pi:s1`）并额外注入 600 个不同会话键，调用 `Flush(now)`；断言三宿主独立累计无覆盖、`Today` 等于总和、磁盘单日独立键数受 `512` 上限约束（含 `_overflow`）且未落盘节流增量在 `Flush` 后完整落盘。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`CGO_ENABLED=0 go test -race -v -run 'TestCrossHostProviderQuotaSharingAndSwitchIsolation|TestRenderServiceDynamicGlobalCustomSegmentsAndWorkspaceBlock' ./internal/app && CGO_ENABLED=0 go test -race -v -run 'TestCostLedgerHostIsolationCapAndFlush' ./internal/adapter/outbound/storage/cache`
   预期：测试因 Provider 作用域未共享、静态 customSegments 未热生效、缺少 `Flush` 或 512 上限未生效而断言失败。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. 扩展 `port.LedgerStore` 增加 `Flush(now time.Time) error`（同步补齐既有单测中 stub ledger 的 `Flush` 方法，不改任何既有断言）；新增 `port.CustomSegmentRunner`。
   2. 在 `storage/cache/ledger.go` 实现 `Flush(now)` 与单日 `maxSessionsPerDay = 512` 折叠至 `_overflow`（合并时同步裁剪）。
   3. 在 `collector/custom/collector.go` 实现 `Runner` 满足 `port.CustomSegmentRunner`（仅运行 `activeSet` 命中的 `custom:<id>`）。
   4. 更新 `app/render_service.go` 实现 Provider 作用域配额读写、`hostID + ":" + sessionID` 账本键、动态调用 `customRunner` 及保留非零宿主 `MCP.ServerCount`；更新 `cli/root.go` 注入 `custom.NewRunner(fileCache)`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`CGO_ENABLED=0 go test -race -v -run 'TestCrossHostProviderQuotaSharingAndSwitchIsolation|TestRenderServiceDynamicGlobalCustomSegmentsAndWorkspaceBlock' ./internal/app && CGO_ENABLED=0 go test -race -v -run 'TestCostLedgerHostIsolationCapAndFlush' ./internal/adapter/outbound/storage/cache && CGO_ENABLED=0 go test -race -v ./internal -run TestASTArchitectureBoundaries && go vet ./...`
   预期：全部通过，`-race` 零竞态，`arch_test` 零违例。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T02): add provider-scoped quota sharing, ledger flush/cap, and dynamic custom segment runner"`
 
-红转绿记录：[执行时填写]
+红转绿记录：
+- `TestCrossHostProviderQuotaSharingAndSwitchIsolation` | 红：Pi Anthropic 未继承 `62%` 快照 | 绿：`feat(T02)` 通过
+- `TestRenderServiceDynamicGlobalCustomSegmentsAndWorkspaceBlock` | 红：宿主 `mcp:3` 被 `.mcp.json` 覆盖且动态 `custom:ping` 未执行 | 绿：`feat(T02)` 通过
+- `TestCostLedgerHostIsolationCapAndFlush` | 红：`Flush` 后磁盘 `pi:s1` 仍为 `1.0000`（未刷 `2.5000`）且单日键数 `603 > 512` | 绿：`feat(T02)` 通过（含 `arch_test` 与 `go vet`）
 
 ---
 

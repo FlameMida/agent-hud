@@ -16,15 +16,16 @@ const collectorBudget = 700 * time.Millisecond
 
 // RenderService orchestrates host normalization, lazy collector scheduling, layout building, and emission.
 type RenderService struct {
-	hosts      map[string]port.HostNormalizer
-	cfgStore   port.ConfigStore
-	collectors []port.Collector
-	ledger     port.LedgerStore
-	quotaSnap  port.QuotaSnapshotStore
-	builder    *layout.Builder
-	emitter    port.TargetEmitter
-	tr         port.Translator
-	nowFn      func() time.Time
+	hosts        map[string]port.HostNormalizer
+	cfgStore     port.ConfigStore
+	collectors   []port.Collector
+	customRunner port.CustomSegmentRunner
+	ledger       port.LedgerStore
+	quotaSnap    port.QuotaSnapshotStore
+	builder      *layout.Builder
+	emitter      port.TargetEmitter
+	tr           port.Translator
+	nowFn        func() time.Time
 }
 
 // NewRenderService constructs a RenderService with explicit port dependencies.
@@ -52,6 +53,11 @@ func NewRenderService(
 		tr:         tr,
 		nowFn:      time.Now,
 	}
+}
+
+// SetCustomSegmentRunner configures a dynamic global custom segment runner.
+func (s *RenderService) SetCustomSegmentRunner(r port.CustomSegmentRunner) {
+	s.customRunner = r
 }
 
 // Render executes a single HUD render pass with narrow-aware lazy collector pruning and zero-failure fallback.
@@ -126,11 +132,14 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 		}
 	}
 
-	if len(activeCollectors) > 0 {
+	hasDynamicCustom := s.customRunner != nil && len(effProfile.CustomSegments) > 0 && hasAnyCustomActive(effProfile.CustomSegments, activeSet)
+
+	if len(activeCollectors) > 0 || hasDynamicCustom {
 		colCtx, cancel := context.WithTimeout(ctx, collectorBudget)
 		defer cancel()
 
 		results := make([]hud.CanonicalState, len(activeCollectors))
+		var customOut map[string]string
 		var wg sync.WaitGroup
 		for i, col := range activeCollectors {
 			results[i] = cloneStateForCollector(state)
@@ -141,20 +150,54 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 				_ = c.Collect(colCtx, &results[idx])
 			}(i, col)
 		}
+		if hasDynamicCustom {
+			cwdSnap := state.Workspace.CWD
+			specsSnap := effProfile.CustomSegments
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() { _ = recover() }()
+				customOut = s.customRunner.Run(colCtx, cwdSnap, specsSnap, activeSet)
+			}()
+		}
 		wg.Wait()
 
 		for i := range activeCollectors {
 			mergeCollectorResult(&state, &results[i])
 		}
+		if len(customOut) > 0 {
+			if state.Custom == nil {
+				state.Custom = make(map[string]string, len(customOut))
+			}
+			for k, v := range customOut {
+				state.Custom[k] = v
+			}
+		}
 	}
 
-	// 6. Cross-session quota snapshot & daily/weekly cost ledger.
+	// 6. Cross-host provider-scoped quota snapshot & host-namespaced daily/weekly cost ledger.
 	now := s.nowFn()
 	if s.quotaSnap != nil {
+		prov := hud.CanonicalProvider(hostID, state.Model.Provider, state.Model.ID)
 		if len(state.Quotas) > 0 {
-			_ = s.quotaSnap.Save(hostID, state.Quotas, now)
+			if prov != "" {
+				_ = s.quotaSnap.Save("provider-"+prov, state.Quotas, now)
+				if hostID == "claude" {
+					_ = s.quotaSnap.Save(hostID, state.Quotas, now)
+				}
+			} else {
+				_ = s.quotaSnap.Save(hostID, state.Quotas, now)
+			}
 		} else if _, wantQuota := activeSet["quota"]; wantQuota {
-			if fresh, ok := s.quotaSnap.LoadFresh(hostID, now); ok {
+			if prov != "" {
+				if fresh, ok := s.quotaSnap.LoadFresh("provider-"+prov, now); ok {
+					state.Quotas = fresh
+				} else if hostID == "claude" {
+					if fresh, ok := s.quotaSnap.LoadFresh(hostID, now); ok {
+						state.Quotas = fresh
+					}
+				}
+			} else if fresh, ok := s.quotaSnap.LoadFresh(hostID, now); ok {
 				state.Quotas = fresh
 			}
 		}
@@ -162,7 +205,15 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 
 	if s.ledger != nil && state.Cost != nil && state.Cost.HasSession {
 		if _, wantCost := activeSet["cost"]; wantCost && (effProfile.ShowDailyEnabled() || effProfile.ShowWeeklyEnabled()) {
-			if todayUSD, weekUSD, err := s.ledger.RecordAndSummarize(state.Workspace.SessionID, state.Cost.SessionUSD, now); err == nil {
+			sid := strings.TrimSpace(state.Workspace.SessionID)
+			if sid == "" {
+				sid = "_anonymous"
+			}
+			ledgerKey := sid
+			if hostID != "" {
+				ledgerKey = hostID + ":" + sid
+			}
+			if todayUSD, weekUSD, err := s.ledger.RecordAndSummarize(ledgerKey, state.Cost.SessionUSD, now); err == nil {
 				state.Cost.TodayUSD = todayUSD
 				state.Cost.HasToday = true
 				state.Cost.WeekUSD = weekUSD
@@ -209,6 +260,15 @@ func collectActiveSegments(rows []config.RowSpec) map[string]struct{} {
 func hasSegmentOverlap(required []string, active map[string]struct{}) bool {
 	for _, seg := range required {
 		if _, ok := active[seg]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAnyCustomActive(specs map[string]config.CustomSegmentSpec, active map[string]struct{}) bool {
+	for id := range specs {
+		if _, ok := active["custom:"+id]; ok {
 			return true
 		}
 	}
@@ -278,7 +338,7 @@ func mergeCollectorResult(dst, src *hud.CanonicalState) {
 		if dst.MCP == nil {
 			dst.MCP = &hud.MCPInfo{}
 		}
-		if src.MCP.ServerCount > 0 {
+		if dst.MCP.ServerCount == 0 && src.MCP.ServerCount > 0 {
 			dst.MCP.ServerCount = src.MCP.ServerCount
 		}
 		if src.MCP.ErrorCount > 0 {

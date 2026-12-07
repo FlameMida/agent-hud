@@ -48,9 +48,16 @@ type Collector interface {
 	Collect(ctx context.Context, state *hud.CanonicalState) error
 }
 
+// CustomSegmentRunner dynamically executes globally configured customSegments
+// matching the current viewport's active segment set.
+type CustomSegmentRunner interface {
+	Run(ctx context.Context, cwd string, specs map[string]config.CustomSegmentSpec, activeSet map[string]struct{}) map[string]string
+}
+
 // LedgerStore tracks cross-session daily and weekly spend totals.
 type LedgerStore interface {
 	RecordAndSummarize(sessionID string, sessionUSD float64, now time.Time) (todayUSD, weekUSD float64, err error)
+	Flush(now time.Time) error
 }
 
 // QuotaSnapshotStore persists and retrieves recent local quota snapshots.

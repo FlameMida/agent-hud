@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 
@@ -16,15 +17,18 @@ const (
 	ledgerLockStaleAge = 2 * time.Second
 	ledgerWriteWindow  = 30 * time.Second
 	ledgerRetainDays   = 14
+	maxSessionsPerDay  = 512
+	overflowSessionKey = "_overflow"
 )
 
-// CostLedger maintains cross-session daily and weekly spend totals with O_EXCL file locking
-// and 30-second write throttling for unchanged/minor updates.
+// CostLedger maintains cross-session daily and weekly spend totals with O_EXCL file locking,
+// bounded daily session cardinality, 30-second write throttling, and explicit Flush for long-lived daemons.
 type CostLedger struct {
 	cacheDir      string
 	writeThrottle time.Duration
 	mu            sync.Mutex
 	mem           *ledgerPayload
+	dirty         bool
 }
 
 type ledgerPayload struct {
@@ -59,7 +63,7 @@ func (l *CostLedger) RecordAndSummarize(sessionID string, sessionUSD float64, no
 	dayKey := now.UTC().Format("2006-01-02")
 	ledgerPath := filepath.Join(l.cacheDir, ledgerFileName)
 
-	// Load latest state from disk or in-memory snapshot.
+	// Load latest state from disk merged with in-memory buffered updates.
 	data := l.loadUnlocked(ledgerPath)
 	if data.Days == nil {
 		data.Days = make(map[string]map[string]float64)
@@ -68,40 +72,106 @@ func (l *CostLedger) RecordAndSummarize(sessionID string, sessionUSD float64, no
 		data.Days[dayKey] = make(map[string]float64)
 	}
 
-	prev, existed := data.Days[dayKey][sessionID]
-	newVal := sessionUSD
-	if existed && prev > newVal {
-		newVal = prev
+	dayMap := data.Days[dayKey]
+	prev, existed := dayMap[sessionID]
+	changed := false
+	isBrandNewSession := !existed
+
+	if !existed && sessionID != overflowSessionKey && countNonOverflowKeys(dayMap) >= maxSessionsPerDay {
+		// Day reached max distinct session cardinality; fold additional spend into _overflow.
+		isBrandNewSession = false
+		if sessionUSD >= 1e-6 {
+			dayMap[overflowSessionKey] += sessionUSD
+			changed = true
+		}
+	} else {
+		newVal := sessionUSD
+		if existed && prev > newVal {
+			newVal = prev
+		}
+		dayMap[sessionID] = newVal
+		changed = !existed || math.Abs(newVal-prev) >= 1e-6
 	}
-	data.Days[dayKey][sessionID] = newVal
+
+	capAllDays(data.Days, maxSessionsPerDay)
 	pruneOldDays(data.Days, now.UTC(), ledgerRetainDays)
 
 	todayUSD, weekUSD = summarizeDays(data.Days, now.UTC())
 	l.mem = cloneLedger(data)
+	if changed {
+		l.dirty = true
+	}
 
 	// Decide whether to flush to disk: always write on brand-new session/file,
 	// or when value changed and 30s write throttle window has elapsed.
-	changed := !existed || math.Abs(newVal-prev) >= 1e-6
 	elapsed := time.Duration(now.UTC().Unix()-data.LastWriteUnix) * time.Second
-	shouldFlush := !existed || (changed && (data.LastWriteUnix == 0 || elapsed >= l.writeThrottle))
+	shouldFlush := isBrandNewSession || (changed && (data.LastWriteUnix == 0 || elapsed >= l.writeThrottle))
 
 	if shouldFlush {
-		if unlock, lErr := paths.AcquireFileLock(ledgerPath+".lock", ledgerLockStaleAge, 100*time.Millisecond); lErr == nil {
-			defer unlock()
-			// Re-read under lock to avoid clobbering concurrent processes.
-			disk := l.loadFromDisk(ledgerPath)
-			mergeLedgerDays(disk.Days, data.Days)
-			pruneOldDays(disk.Days, now.UTC(), ledgerRetainDays)
-			disk.LastWriteUnix = now.UTC().Unix()
-			if encoded, mErr := json.Marshal(disk); mErr == nil {
-				_ = writeAtomic0600(ledgerPath, encoded)
-			}
-			todayUSD, weekUSD = summarizeDays(disk.Days, now.UTC())
-			l.mem = cloneLedger(disk)
+		if flushedToday, flushedWeek, ok := l.flushUnlocked(ledgerPath, now); ok {
+			todayUSD, weekUSD = flushedToday, flushedWeek
 		}
 	}
 
 	return todayUSD, weekUSD, nil
+}
+
+// Flush persists any buffered in-memory ledger updates under file lock.
+// Intended to be called before a long-lived companion daemon exits cleanly.
+func (l *CostLedger) Flush(now time.Time) error {
+	if l == nil || l.cacheDir == "" {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if !l.dirty || l.mem == nil {
+		return nil
+	}
+	ledgerPath := filepath.Join(l.cacheDir, ledgerFileName)
+	unlock, err := paths.AcquireFileLock(ledgerPath+".lock", ledgerLockStaleAge, 250*time.Millisecond)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	disk := l.loadFromDisk(ledgerPath)
+	mergeLedgerDays(disk.Days, l.mem.Days)
+	capAllDays(disk.Days, maxSessionsPerDay)
+	pruneOldDays(disk.Days, now.UTC(), ledgerRetainDays)
+	disk.LastWriteUnix = now.UTC().Unix()
+	encoded, err := json.Marshal(disk)
+	if err != nil {
+		return err
+	}
+	if err := writeAtomic0600(ledgerPath, encoded); err != nil {
+		return err
+	}
+	l.mem = cloneLedger(disk)
+	l.dirty = false
+	return nil
+}
+
+func (l *CostLedger) flushUnlocked(ledgerPath string, now time.Time) (float64, float64, bool) {
+	unlock, err := paths.AcquireFileLock(ledgerPath+".lock", ledgerLockStaleAge, 100*time.Millisecond)
+	if err != nil {
+		return 0, 0, false
+	}
+	defer unlock()
+
+	disk := l.loadFromDisk(ledgerPath)
+	mergeLedgerDays(disk.Days, l.mem.Days)
+	capAllDays(disk.Days, maxSessionsPerDay)
+	pruneOldDays(disk.Days, now.UTC(), ledgerRetainDays)
+	disk.LastWriteUnix = now.UTC().Unix()
+	if encoded, mErr := json.Marshal(disk); mErr == nil {
+		if wErr := writeAtomic0600(ledgerPath, encoded); wErr == nil {
+			l.dirty = false
+		}
+	}
+	todayUSD, weekUSD := summarizeDays(disk.Days, now.UTC())
+	l.mem = cloneLedger(disk)
+	return todayUSD, weekUSD, true
 }
 
 func (l *CostLedger) loadUnlocked(path string) *ledgerPayload {
@@ -136,6 +206,36 @@ func mergeLedgerDays(dst, src map[string]map[string]float64) {
 			if val > dst[day][sid] {
 				dst[day][sid] = val
 			}
+		}
+	}
+}
+
+func countNonOverflowKeys(dayMap map[string]float64) int {
+	n := len(dayMap)
+	if _, has := dayMap[overflowSessionKey]; has {
+		n--
+	}
+	return n
+}
+
+func capAllDays(days map[string]map[string]float64, limit int) {
+	if limit <= 0 {
+		return
+	}
+	for _, dayMap := range days {
+		if countNonOverflowKeys(dayMap) <= limit {
+			continue
+		}
+		keys := make([]string, 0, len(dayMap))
+		for k := range dayMap {
+			if k != overflowSessionKey {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		for _, k := range keys[limit:] {
+			dayMap[overflowSessionKey] += dayMap[k]
+			delete(dayMap, k)
 		}
 	}
 }

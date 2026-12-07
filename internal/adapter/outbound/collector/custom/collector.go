@@ -38,6 +38,41 @@ func NewCollector(cache port.CacheStore, specs map[string]config.CustomSegmentSp
 	}
 }
 
+// Runner dynamically runs active global custom segments per render pass.
+type Runner struct {
+	cache port.CacheStore
+}
+
+// NewRunner constructs a dynamic custom segment runner implementing port.CustomSegmentRunner.
+func NewRunner(cache port.CacheStore) *Runner {
+	return &Runner{cache: cache}
+}
+
+// Run executes only globally configured customSegments present in activeSet.
+func (r *Runner) Run(ctx context.Context, cwd string, specs map[string]config.CustomSegmentSpec, activeSet map[string]struct{}) map[string]string {
+	if len(specs) == 0 || len(activeSet) == 0 {
+		return nil
+	}
+	activeSpecs := make(map[string]config.CustomSegmentSpec)
+	for id, spec := range specs {
+		if _, ok := activeSet["custom:"+id]; ok {
+			activeSpecs[id] = spec
+		}
+	}
+	if len(activeSpecs) == 0 {
+		return nil
+	}
+	state := hud.CanonicalState{
+		Workspace: hud.WorkspaceInfo{CWD: cwd},
+	}
+	col := NewCollector(r.cache, activeSpecs)
+	_ = col.Collect(ctx, &state)
+	if len(state.Custom) == 0 {
+		return nil
+	}
+	return state.Custom
+}
+
 func (c *Collector) Name() string { return "custom" }
 
 func (c *Collector) RequiredBy() []string {
