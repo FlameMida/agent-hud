@@ -17,6 +17,7 @@ import (
 
 	"github.com/maverick/agent-hud/internal/adapter/inbound/daemon"
 	"github.com/maverick/agent-hud/internal/adapter/inbound/mcp"
+	"github.com/maverick/agent-hud/internal/adapter/inbound/tui"
 
 	"github.com/maverick/agent-hud/internal/adapter/outbound/collector/custom"
 	gitcol "github.com/maverick/agent-hud/internal/adapter/outbound/collector/git"
@@ -58,9 +59,14 @@ type Deps struct {
 	Config      port.ConfigUseCase
 	Doctor      port.DoctorUseCase
 	Wire        port.WireUseCase
+	Inspect     port.InspectUseCase
 	Translator  port.Translator
 	ConfigStore port.ConfigStore
 	Ledger      port.LedgerStore
+	IsTTY       func(in io.Reader, out io.Writer) bool
+	RunStudio   func(ctx context.Context, deps tui.Deps, opts tui.StudioOptions, in io.Reader, out io.Writer) (bool, error)
+	RunWizard   func(ctx context.Context, deps tui.Deps, opts tui.WizardOptions, in io.Reader, out io.Writer) (tui.WizardResult, error)
+	RunInspect  func(ctx context.Context, deps tui.Deps, opts tui.InspectOptions, in io.Reader, out io.Writer) error
 }
 
 // Runner dispatches agent-hud CLI subcommands.
@@ -93,6 +99,7 @@ func NewDefaultRunner(env map[string]string) *Runner {
 	fileCache := cache.NewFileCache(cacheDir)
 	ledger := cache.NewCostLedger(cacheDir)
 	quotaSnap := cache.NewQuotaSnapshotStore(cacheDir, quotaSnapshotTTL)
+	sessionSnap := cache.NewSessionSnapshotStore(cacheDir)
 	builder := layout.NewBuilder(tr)
 
 	collectors := []port.Collector{
@@ -105,6 +112,7 @@ func NewDefaultRunner(env map[string]string) *Runner {
 	renderSvc := app.NewRenderService(hosts, cfgStore, collectors, ledger, quotaSnap, builder, emitter, tr)
 	renderSvc.SetCustomSegmentRunner(custom.NewRunner(fileCache))
 	renderSvc.SetNamedEmitter("uitree", uiEmitter)
+	renderSvc.SetSessionSnapshotStore(sessionSnap)
 	previewSvc := app.NewPreviewService(cfgStore, builder, emitter, tr)
 	previewSvc.SetNamedEmitter("uitree", uiEmitter)
 	configSvc := app.NewConfigService(cfgStore)
@@ -113,6 +121,7 @@ func NewDefaultRunner(env map[string]string) *Runner {
 		return daemon.Probe(ctx, paths.RuntimeSocketPath(env), 150*time.Millisecond)
 	}))
 	wireSvc := app.NewWireService(settingsStore, binPath)
+	inspectSvc := app.NewInspectService(sessionSnap, collectors, ledger, quotaSnap)
 
 	return NewRunner(Deps{
 		Render:      renderSvc,
@@ -120,9 +129,14 @@ func NewDefaultRunner(env map[string]string) *Runner {
 		Config:      configSvc,
 		Doctor:      doctorSvc,
 		Wire:        wireSvc,
+		Inspect:     inspectSvc,
 		Translator:  tr,
 		ConfigStore: cfgStore,
 		Ledger:      ledger,
+		IsTTY:       isInteractiveTTY,
+		RunStudio:   tui.RunStudio,
+		RunWizard:   tui.RunWizard,
+		RunInspect:  tui.RunInspect,
 	})
 }
 
@@ -134,7 +148,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 // Run executes the parsed command against the configured use cases.
 func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
 	if len(args) == 0 {
-		_, _ = fmt.Fprintln(stderr, "usage: agent-hud <render|preview|config|wire|unwire|doctor|daemon|mcp> [flags]")
+		_, _ = fmt.Fprintln(stderr, "usage: agent-hud <render|preview|setup|config|inspect|-p|wire|unwire|doctor|daemon|mcp> [flags]")
 		return 2
 	}
 
@@ -146,8 +160,12 @@ func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		return r.runRender(ctx, args[1:], stdin, stdout, env)
 	case "preview":
 		return r.runPreview(ctx, args[1:], stdout, stderr, env)
+	case "setup":
+		return r.runSetup(ctx, args[1:], stdin, stdout, stderr, env)
 	case "config":
-		return r.runConfig(args[1:], stdout, stderr, env)
+		return r.runConfig(ctx, args[1:], stdin, stdout, stderr, env)
+	case "inspect", "-p":
+		return r.runInspect(ctx, args[1:], stdin, stdout, stderr, env)
 	case "doctor":
 		return r.runDoctor(ctx, args[1:], stdout, stderr, env)
 	case "wire":
@@ -262,14 +280,148 @@ func (r *Runner) runPreview(ctx context.Context, args []string, stdout, stderr i
 	return 0
 }
 
-func (r *Runner) runConfig(args []string, stdout, stderr io.Writer, env map[string]string) int {
+func (r *Runner) tuiDeps() tui.Deps {
+	return tui.Deps{
+		Config:     r.deps.Config,
+		Preview:    r.deps.Preview,
+		Doctor:     r.deps.Doctor,
+		Wire:       r.deps.Wire,
+		Inspect:    r.deps.Inspect,
+		Translator: r.deps.Translator,
+	}
+}
+
+func (r *Runner) checkTTY(in io.Reader, out io.Writer) bool {
+	if r.deps.IsTTY != nil {
+		return r.deps.IsTTY(in, out)
+	}
+	return isInteractiveTTY(in, out)
+}
+
+func isInteractiveTTY(in io.Reader, out io.Writer) bool {
+	inFile, okIn := in.(*os.File)
+	outFile, okOut := out.(*os.File)
+	if !okIn || !okOut || inFile == nil || outFile == nil {
+		return false
+	}
+	inInfo, err := inFile.Stat()
+	if err != nil || (inInfo.Mode()&os.ModeCharDevice) == 0 {
+		return false
+	}
+	outInfo, err := outFile.Stat()
+	if err != nil || (outInfo.Mode()&os.ModeCharDevice) == 0 {
+		return false
+	}
+	return true
+}
+
+func (r *Runner) launchWizard(ctx context.Context, cwd string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
+	wizFn := r.deps.RunWizard
+	if wizFn == nil {
+		wizFn = tui.RunWizard
+	}
+	res, err := wizFn(ctx, r.tuiDeps(), tui.WizardOptions{
+		CWD:           cwd,
+		Env:           env,
+		ReducedMotion: tui.IsReducedMotion(env),
+	}, stdin, stdout)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if res.OpenStudio {
+		return r.launchStudio(ctx, cwd, false, stdin, stdout, stderr, env)
+	}
+	return 0
+}
+
+func (r *Runner) launchStudio(ctx context.Context, cwd string, project bool, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
+	stuFn := r.deps.RunStudio
+	if stuFn == nil {
+		stuFn = tui.RunStudio
+	}
+	openWizard, err := stuFn(ctx, r.tuiDeps(), tui.StudioOptions{
+		CWD:           cwd,
+		Project:       project,
+		Env:           env,
+		ReducedMotion: tui.IsReducedMotion(env),
+	}, stdin, stdout)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if openWizard {
+		return r.launchWizard(ctx, cwd, stdin, stdout, stderr, env)
+	}
+	return 0
+}
+
+func (r *Runner) runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
+	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		_, _ = fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+	if !r.checkTTY(stdin, stdout) {
+		_, _ = fmt.Fprintln(stderr, "agent-hud setup requires an interactive TTY; use 'agent-hud config set ...' and 'agent-hud wire --host <h>' in non-interactive environments.")
+		return 2
+	}
+	cwd := ""
+	if env != nil {
+		cwd = env["PWD"]
+	}
+	return r.launchWizard(ctx, cwd, stdin, stdout, stderr, env)
+}
+
+func (r *Runner) runConfig(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
 	if r.deps.Config == nil {
 		_, _ = fmt.Fprintln(stderr, "config service unavailable")
 		return 1
 	}
-	if len(args) == 0 {
-		_, _ = fmt.Fprintln(stderr, "usage: agent-hud config <get|set|unset|undo|reset|schema> [--project] [args...]")
-		return 2
+	cwd := ""
+	if env != nil {
+		cwd = env["PWD"]
+	}
+
+	// Interactive mode: `agent-hud config [--project] [--wizard]`
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		project := false
+		wizard := false
+		for _, arg := range args {
+			switch arg {
+			case "--project", "-project":
+				project = true
+			case "--wizard", "-wizard":
+				wizard = true
+			default:
+				_, _ = fmt.Fprintf(stderr, "unknown flag %q\nusage: agent-hud config [--project] [--wizard] | <get|set|unset|undo|reset|schema>\n", arg)
+				return 2
+			}
+		}
+		if project && wizard {
+			_, _ = fmt.Fprintln(stderr, "error: --project and --wizard cannot be used together")
+			return 2
+		}
+		if !r.checkTTY(stdin, stdout) {
+			_, _ = fmt.Fprintln(stderr, "interactive 'agent-hud config' requires a TTY; use 'agent-hud config <get|set|unset|undo|reset|schema>' in scripts.")
+			return 2
+		}
+		if wizard {
+			return r.launchWizard(ctx, cwd, stdin, stdout, stderr, env)
+		}
+		ed, err := r.deps.Config.LoadEditable(cwd, project)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "config file is corrupted (%v); fix the JSONC syntax or run 'agent-hud config reset' before opening Config Studio.\n", err)
+			return 2
+		}
+		if !project && !ed.Exists {
+			return r.launchWizard(ctx, cwd, stdin, stdout, stderr, env)
+		}
+		return r.launchStudio(ctx, cwd, project, stdin, stdout, stderr, env)
 	}
 
 	sub := args[0]
@@ -285,11 +437,6 @@ func (r *Runner) runConfig(args []string, stdout, stderr io.Writer, env map[stri
 			return 2
 		}
 		rest = append(rest, arg)
-	}
-
-	cwd := ""
-	if env != nil {
-		cwd = env["PWD"]
 	}
 
 	switch sub {
@@ -357,6 +504,109 @@ func (r *Runner) runConfig(args []string, stdout, stderr io.Writer, env map[stri
 		_, _ = fmt.Fprintf(stderr, "unknown config subcommand: %s\n", sub)
 		return 2
 	}
+}
+
+func (r *Runner) runInspect(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
+	if r.deps.Inspect == nil {
+		_, _ = fmt.Fprintln(stderr, "inspect service unavailable")
+		return 1
+	}
+	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	host := fs.String("host", "", "filter by host (claude|agy|pi|codex)")
+	session := fs.String("session", "", "filter by session ID")
+	listSessions := fs.Bool("sessions", false, "list recent cached sessions")
+	asJSON := fs.Bool("json", false, "output structured JSON")
+	asPlain := fs.Bool("plain", false, "output structured plain text without TUI")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		_, _ = fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+	h := strings.ToLower(strings.TrimSpace(*host))
+	if h != "" && h != "claude" && h != "agy" && h != "pi" && h != "codex" {
+		_, _ = fmt.Fprintf(stderr, "invalid --host %q (expected claude, agy, pi, or codex)\n", *host)
+		return 2
+	}
+
+	cwd := ""
+	if env != nil {
+		cwd = env["PWD"]
+	}
+
+	if *listSessions {
+		sessions, err := r.deps.Inspect.ListSessions(ctx)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		if *asJSON {
+			if sessions == nil {
+				sessions = []port.SessionSummary{}
+			}
+			enc, _ := json.MarshalIndent(sessions, "", "  ")
+			_, _ = fmt.Fprintln(stdout, string(enc))
+			return 0
+		}
+		if len(sessions) == 0 {
+			_, _ = fmt.Fprintln(stdout, "no cached sessions")
+			return 0
+		}
+		for _, s := range sessions {
+			_, _ = fmt.Fprintf(stdout, "%s:%s\tmodel=%s\tage=%ds\tcwd=%s\n", s.HostID, s.SessionID, s.Model, s.AgeSec, s.CWD)
+		}
+		return 0
+	}
+
+	if *asJSON {
+		rep, err := r.deps.Inspect.Inspect(ctx, port.InspectRequest{
+			HostID:    h,
+			SessionID: strings.TrimSpace(*session),
+			CWD:       cwd,
+			Env:       env,
+		})
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		enc, _ := json.MarshalIndent(rep, "", "  ")
+		_, _ = fmt.Fprintln(stdout, string(enc))
+		return 0
+	}
+
+	if *asPlain || !r.checkTTY(stdin, stdout) {
+		rep, err := r.deps.Inspect.Inspect(ctx, port.InspectRequest{
+			HostID:    h,
+			SessionID: strings.TrimSpace(*session),
+			CWD:       cwd,
+			Env:       env,
+		})
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		loc := r.resolveConfiguredLocale(cwd, env)
+		_, _ = fmt.Fprint(stdout, tui.FormatInspectPlain(rep, r.deps.Translator, loc))
+		return 0
+	}
+
+	inspFn := r.deps.RunInspect
+	if inspFn == nil {
+		inspFn = tui.RunInspect
+	}
+	if err := inspFn(ctx, r.tuiDeps(), tui.InspectOptions{
+		CWD:           cwd,
+		Host:          h,
+		SessionID:     strings.TrimSpace(*session),
+		Env:           env,
+		ReducedMotion: tui.IsReducedMotion(env),
+	}, stdin, stdout); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	return 0
 }
 
 func (r *Runner) resolveConfiguredLocale(cwd string, env map[string]string) string {

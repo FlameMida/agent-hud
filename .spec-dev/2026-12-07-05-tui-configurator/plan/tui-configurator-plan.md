@@ -328,33 +328,35 @@
 - 消费：T02 `cache.NewSessionSnapshotStore` / `app.NewInspectService`、T04 `tui.RunStudio`、T05 `tui.{RunWizard,RunInspect,FormatInspectPlain}`
 - 产出：完整 `agent-hud <render|preview|setup|config|inspect|-p|wire|unwire|doctor|daemon|mcp>` CLI 契约
 
-- [ ] **步骤 1：写失败测试**（测试名对齐 Scenario）
+- [x] **步骤 1：写失败测试**（测试名对齐 Scenario）
 
   - 在 `internal/adapter/inbound/cli/tui_cli_test.go` 编写：
     - `TestCLISetupConfigFirstRunNonTTYMutuallyExclusiveAndCorruptGuard`：验证 ① 无 `config.jsonc` 时 TTY 模式运行 `config` 自动触发引导向导钩子；② 已有有效 `config.jsonc` 时 TTY 模式运行 `config` 打开 Config Studio；③ `config --wizard` 与 `setup` 均触发向导；④ 非 TTY 运行 `setup`/`config`/`config --wizard` 返回 `2`；⑤ `config --project --wizard` 互斥返回 `2`；⑥ 磁盘存在语法损坏 `config.jsonc` 时 TTY 运行 `config` 返回 `2` 且提示修复不改盘；⑦ 既有 `config get/set/unset/undo/reset/schema` 回归不变。
     - `TestCLIInspectAndShortFlagPlainJSONSessionsAndEmptyFallback`：端到端通过 `cli.Run` 先执行 `render --host claude --width 80` 再执行 `doctor --host all`，随后验证 ① `inspect --json` 与 `-p --json` 退出 `0` 且包含真实 `claude` 会话（非 `"SmokeCheck"`）；② `inspect --sessions` 列出已缓存会话；③ 空缓存下非 TTY `inspect` 与 `-p --plain` 退出 `0` 且返回有效降级文本；④ 非法 flag 返回 `2`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`CGO_ENABLED=0 go test -race -v ./internal/adapter/inbound/cli -run 'TestCLISetupConfigFirstRunNonTTYMutuallyExclusiveAndCorruptGuard|TestCLIInspectAndShortFlagPlainJSONSessionsAndEmptyFallback'`
   预期：目标断言失败（`unknown command: setup/inspect/-p`、`config` 无参未调用向导/工作室）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   - 在 `cli.NewDefaultRunner` 装配 `cache.NewSessionSnapshotStore(cacheDir)`（注入 `renderSvc.SetSessionSnapshotStore`）与 `app.NewInspectService(...)`，在 `cli.Deps` 增加 `Inspect port.InspectUseCase` 及可测的 `IsTTY` / `RunStudio` / `RunWizard` / `RunInspect` 函数钩子（默认绑定真实 TTY 检测与 `tui.Run*`）。
   - 在 `Runner.Run` 新增 `setup`、`inspect`、`-p` 分发，更新 `runConfig` 支持交互 `config [--project]`、`--wizard`、互斥检查与损坏配置守卫，保持所有既有子命令与退出码 100% 兼容。
   - 更新 `skills/hud/SKILL.md` 与 `README.md` 补充 `setup`、全屏 `config`、`inspect`/`-p` 与 4 宿主（Claude/Agy/Pi/Codex）说明。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`CGO_ENABLED=0 go test -race -v ./internal/adapter/inbound/cli -run 'TestCLISetupConfigFirstRunNonTTYMutuallyExclusiveAndCorruptGuard|TestCLIInspectAndShortFlagPlainJSONSessionsAndEmptyFallback' && go vet ./...`
   预期：全部通过，`go vet ./...` 零报错。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T06): wire setup, interactive config, and inspect/-p CLI entrypoints with docs"`
 
 红转绿记录：
+- 红：5 项子测试均在目标断言失败（`unknown command: setup/inspect`、无参 `config` 返回 usage 退出 `2`）。
+- 绿：在 `cli/root.go` 完成 `SessionSnapshotStore` / `InspectService` / TUI 钩子全量装配并更新 `skills/hud/SKILL.md` 与 `README.md`，全部 9 项子测试与 `go vet ./...` 一次通过。
 
 ---
 
