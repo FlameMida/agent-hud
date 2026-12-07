@@ -66,7 +66,7 @@
   - `codex.NewNormalizer() *codex.Normalizer`（实现 `port.HostNormalizer`）
   - `hud.CanonicalProvider("codex", explicitProvider, modelID) string`
 
-- [ ] **步骤 1：写失败测试**（测试名对齐 Scenario）
+- [x] **步骤 1：写失败测试**（测试名对齐 Scenario）
 
   1. `internal/domain/hud/provider_test.go`：追加断言 `CanonicalProvider("codex", "openai", "gpt-5.4") == "openai"`、`CanonicalProvider("codex", "", "gpt-5.4") == "openai"`、`CanonicalProvider("codex", "openrouter", "openai/gpt-5") == "openrouter"`。
   2. `internal/adapter/outbound/host/codex/normalizer_test.go`：
@@ -75,27 +75,31 @@
   3. `internal/app/codex_quota_and_ledger_test.go`：
      - `TestCodexFullSnapshotAndFiveMinuteProviderQuotaSharing`：用 `RenderService` 渲染含 `rate_limits` 与 `cost` 的 `codex` 快照后，在同一缓存目录渲染缺配额的 `pi`（`provider="openai"`）请求，断言 `codex:thr-1` 记入日费用且 Pi 命中 `provider-openai` 42%/18% 新鲜配额；另测试 `codex` + `provider="openrouter"` 绝不回退读取 `provider-openai`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`CGO_ENABLED=0 go test -race -v ./internal/domain/hud ./internal/adapter/outbound/host/codex ./internal/app -run 'TestCanonicalProvider|TestCodex'`
   预期：`provider_test` 对 `codex` 默认 `"openai"` 失败，且 `codex` 包与跨端共享断言失败。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. 抽取零 IO `layout.SanitizeText` 并让 `ansi.SanitizeText` 委托调用；在 `LayoutIR` 增补 `HostVersion` 并在 `Builder.Build` 从 `state.Session.HostVersion` 赋值。
   2. 更新 `hud.CanonicalProvider` 处理 `hostID == "codex"`（显式 `explicitProvider` 非空则原样归一化，否则返回 `"openai"`）。
   3. 实现 `internal/adapter/outbound/host/codex/normalizer.go`（可注入 `nowFn` 便于确定性测试重置时间），并在 `cli/root.go` `NewDefaultRunner` 注册 `"codex"`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`CGO_ENABLED=0 go test -race -v ./internal/domain/hud ./internal/adapter/outbound/host/codex ./internal/app ./internal/adapter/outbound/emitter/ansi -run 'TestCanonicalProvider|TestCodex|TestSanitize' && CGO_ENABLED=0 go test -race -v ./internal -run TestASTArchitectureBoundaries && go vet ./... && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/agent-hud`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T01): add codex host normalizer, shared text sanitizer, and provider quota scope"`
 
 红转绿记录：
+- `TestCanonicalProviderMapping/codex_empty_explicit_provider_defaults_to_openai` | 红：返回 `""` 而非 `"openai"` | 绿：`feat(T01)` 通过
+- `TestCodexFullSnapshotNormalization` | 红：桩返回 `0`/空状态 | 绿：`feat(T01)` 通过
+- `TestCodexMissingOptionalFieldsAndMalformedJSON` | 红：桩未归一化字段 | 绿：`feat(T01)` 通过
+- `TestCodexFullSnapshotAndFiveMinuteProviderQuotaSharing` | 红：输出缺 `GPT-5.4`/配额 | 绿：`feat(T01)` 通过（含 `arch_test`/`go vet`/Windows 交叉编译）
 
 ---
 

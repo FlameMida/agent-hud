@@ -25,6 +25,7 @@ import (
 	"github.com/maverick/agent-hud/internal/adapter/outbound/emitter/ansi"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/host/agy"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/host/claude"
+	"github.com/maverick/agent-hud/internal/adapter/outbound/host/codex"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/host/pi"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/i18n"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/cache"
@@ -76,6 +77,7 @@ func NewDefaultRunner(env map[string]string) *Runner {
 		"claude": claude.NewNormalizer(),
 		"agy":    agy.NewNormalizer(),
 		"pi":     pi.NewNormalizer(),
+		"codex":  codex.NewNormalizer(),
 	}
 	cfgDir := paths.ConfigDir(env)
 	cacheDir := paths.CacheDir(env)

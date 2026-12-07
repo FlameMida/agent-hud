@@ -7,11 +7,14 @@ import "strings"
 // Rules:
 //   - "agy" always returns "" (Antigravity quotas remain strictly host-scoped).
 //   - "claude" always returns "anthropic".
+//   - "codex" honors explicitProvider verbatim (normalized lowercase token) and defaults
+//     to "openai" only when explicitProvider is empty.
 //   - Other hosts honor explicitProvider verbatim (normalized lowercase token) so cloud
 //     gateways like "openrouter" or "amazon-bedrock" never collide with "anthropic".
 //   - Only when explicitProvider is empty and modelID starts with "claude-", falls back to "anthropic".
 func CanonicalProvider(hostID, explicitProvider, modelID string) string {
-	switch strings.ToLower(strings.TrimSpace(hostID)) {
+	host := strings.ToLower(strings.TrimSpace(hostID))
+	switch host {
 	case "agy":
 		return ""
 	case "claude":
@@ -20,6 +23,9 @@ func CanonicalProvider(hostID, explicitProvider, modelID string) string {
 
 	if prov := sanitizeProviderToken(explicitProvider); prov != "" {
 		return prov
+	}
+	if host == "codex" {
+		return "openai"
 	}
 	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(modelID)), "claude-") {
 		return "anthropic"

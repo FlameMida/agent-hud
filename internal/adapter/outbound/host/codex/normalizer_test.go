@@ -1,0 +1,165 @@
+package codex_test
+
+import (
+	"testing"
+	"time"
+
+	"github.com/maverick/agent-hud/internal/adapter/outbound/host/codex"
+)
+
+func TestCodexFullSnapshotNormalization(t *testing.T) {
+	fixedNow := time.Unix(1_700_000_000, 0).UTC()
+	norm := codex.NewNormalizerWithClock(func() time.Time { return fixedNow })
+
+	if norm.ID() != "codex" {
+		t.Fatalf("ID() = %q, want codex", norm.ID())
+	}
+
+	// DetectWidth: COLUMNS preferred (minus 2*horizPadding), else 120 - 2*horizPadding.
+	if w := norm.DetectWidth(nil, map[string]string{"COLUMNS": "104"}, 2); w != 100 {
+		t.Fatalf("DetectWidth(COLUMNS=104, pad=2) = %d, want 100", w)
+	}
+	if w := norm.DetectWidth(nil, nil, 0); w != 120 {
+		t.Fatalf("DetectWidth(default) = %d, want 120", w)
+	}
+
+	raw := []byte(`{
+		"app": { "cli_version": "0.174.0", "display_mode": "standard" },
+		"account": {
+			"rate_limits": [
+				{
+					"limit_id": "codex",
+					"limit_name": "Codex",
+					"primary_limit": { "used_percent": 42.4, "window_minutes": 300, "resets_at": 1700003600 },
+					"secondary_limit": { "used_percent": 18.0, "window_minutes": 10080, "resets_at": 1700345600 }
+				}
+			]
+		},
+		"config": { "statusline_items": ["model"], "profile": "work" },
+		"thread": {
+			"id": "thr-1",
+			"name": "Fix MCP statusline",
+			"agent": { "state": "thinking" },
+			"model": {
+				"id": "gpt-5.4",
+				"display_name": "GPT-5.4",
+				"provider": "openai",
+				"reasoning_level": "high",
+				"service_tier": "fast"
+			},
+			"workspace": { "cwd": "/tmp/agent-hud" },
+			"usage": {
+				"context": { "context_window_size": 200000, "used_tokens": 40000, "used_percentage": 20 },
+				"total": {
+					"total_input_tokens": 100000,
+					"cache_read_input_tokens": 80000,
+					"cache_write_input_tokens": 10000,
+					"other_input_tokens": 10000,
+					"output_tokens": 25000
+				},
+				"cost": { "total_cost_usd": 0.35 }
+			},
+			"permissions": {
+				"display_name": "Workspace Write",
+				"type": "managed",
+				"file_system": { "type": "restricted" },
+				"network": "restricted"
+			},
+			"approval": { "policy": "on-request", "reviewer": "user" }
+		}
+	}`)
+
+	st, err := norm.Normalize(raw, nil)
+	if err != nil {
+		t.Fatalf("Normalize returned error: %v", err)
+	}
+	if st.HostID != "codex" {
+		t.Fatalf("HostID = %q, want codex", st.HostID)
+	}
+	if st.Status.State != "working" || !st.Status.ActiveThinking {
+		t.Fatalf("Status = %+v, want working + ActiveThinking=true", st.Status)
+	}
+	if st.Model.DisplayName != "GPT-5.4" || st.Model.ID != "gpt-5.4" || st.Model.Provider != "openai" || st.Model.Effort != "high" || !st.Model.FastMode {
+		t.Fatalf("Model = %+v, want GPT-5.4 / gpt-5.4 / openai / high / FastMode=true", st.Model)
+	}
+	if st.Workspace.CWD != "/tmp/agent-hud" || st.Workspace.ProjectName != "agent-hud" || st.Workspace.SessionID != "thr-1" {
+		t.Fatalf("Workspace = %+v", st.Workspace)
+	}
+	if st.Session == nil || st.Session.HostVersion != "0.174.0" || st.Session.Title != "Fix MCP statusline" {
+		t.Fatalf("Session = %+v", st.Session)
+	}
+	if st.Context.Used != 40000 || st.Context.Limit != 200000 || !st.Context.HasLimit || st.Context.UsedPct != 20 || !st.Context.HasPct {
+		t.Fatalf("Context = %+v", st.Context)
+	}
+	if st.Tokens == nil || st.Tokens.Total != 125000 || st.Tokens.CacheRatio == nil || st.Tokens.CacheRatio.UsedPct != 80 {
+		t.Fatalf("Tokens = %+v", st.Tokens)
+	}
+	if st.Cost == nil || !st.Cost.HasSession || st.Cost.SessionUSD != 0.35 {
+		t.Fatalf("Cost = %+v", st.Cost)
+	}
+	if st.Env == nil || !st.Env.SandboxKnown || !st.Env.SandboxOn {
+		t.Fatalf("Env = %+v, want SandboxKnown=true SandboxOn=true", st.Env)
+	}
+	if len(st.Quotas) != 2 {
+		t.Fatalf("len(Quotas) = %d, want 2: %+v", len(st.Quotas), st.Quotas)
+	}
+	if st.Quotas[0].Label != "5h" || st.Quotas[0].Ratio.UsedPct != 42.4 || st.Quotas[0].ResetInSec != 3600 {
+		t.Fatalf("Quotas[0] = %+v", st.Quotas[0])
+	}
+	if st.Quotas[1].Label != "7d" || st.Quotas[1].Ratio.UsedPct != 18.0 || st.Quotas[1].ResetInSec != 345600 {
+		t.Fatalf("Quotas[1] = %+v", st.Quotas[1])
+	}
+
+	// Verify waiting -> confirm and unrestricted/disabled -> SandboxOn=false.
+	stWait, _ := norm.Normalize([]byte(`{
+		"thread": {
+			"agent": {"state": "waiting"},
+			"model": {"id": "o3", "provider": "openai", "service_tier": "flex"},
+			"permissions": {"display_name": "Full Access", "type": "disabled"}
+		}
+	}`), nil)
+	if stWait.Status.State != "confirm" {
+		t.Fatalf("waiting state = %q, want confirm", stWait.Status.State)
+	}
+	if stWait.Model.DisplayName != "o3" || stWait.Model.RouteTag != "flex" || stWait.Model.FastMode {
+		t.Fatalf("waiting model = %+v", stWait.Model)
+	}
+	if stWait.Env == nil || !stWait.Env.SandboxKnown || stWait.Env.SandboxOn {
+		t.Fatalf("disabled permissions = %+v, want SandboxKnown=true SandboxOn=false", stWait.Env)
+	}
+}
+
+func TestCodexMissingOptionalFieldsAndMalformedJSON(t *testing.T) {
+	norm := codex.NewNormalizer()
+
+	minimal, err := norm.Normalize([]byte(`{
+		"app": {"cli_version": "0.174.0", "display_mode": "standard"},
+		"account": {"rate_limits": []},
+		"config": {"statusline_items": []},
+		"thread": {
+			"id": "thr-min",
+			"name": null,
+			"agent": {"state": "ready"},
+			"model": {"display_name": "OR Model", "provider": "openrouter"},
+			"workspace": {"cwd": "/tmp/or-proj"},
+			"usage": {"context": {}}
+		}
+	}`), nil)
+	if err != nil {
+		t.Fatalf("minimal Normalize err: %v", err)
+	}
+	if minimal.Status.State != "ready" || minimal.Model.Provider != "openrouter" {
+		t.Fatalf("minimal = %+v", minimal)
+	}
+	if minimal.Tokens != nil || minimal.Cost != nil || len(minimal.Quotas) != 0 {
+		t.Fatalf("expected omitted optional metrics, got tokens=%+v cost=%+v quotas=%+v", minimal.Tokens, minimal.Cost, minimal.Quotas)
+	}
+
+	corrupt, err := norm.Normalize([]byte(`{"thread": {"model": {"display_name": "CutOff`), map[string]string{"PWD": "/tmp/fallback"})
+	if err != nil {
+		t.Fatalf("corrupt JSON must degrade without error, got %v", err)
+	}
+	if corrupt.HostID != "codex" || corrupt.Workspace.CWD != "/tmp/fallback" {
+		t.Fatalf("corrupt fallback = %+v", corrupt)
+	}
+}

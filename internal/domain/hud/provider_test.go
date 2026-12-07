@@ -59,6 +59,21 @@ func TestCanonicalProviderMapping(t *testing.T) {
 			hostID: "pi", explicitProvider: "", modelID: "local-llama",
 			want: "",
 		},
+		{
+			name:   "codex explicit openai maps to openai",
+			hostID: "codex", explicitProvider: "openai", modelID: "gpt-5.4",
+			want: "openai",
+		},
+		{
+			name:   "codex empty explicit provider defaults to openai",
+			hostID: "codex", explicitProvider: "", modelID: "gpt-5.4",
+			want: "openai",
+		},
+		{
+			name:   "codex custom openrouter gateway stays isolated",
+			hostID: "codex", explicitProvider: "openrouter", modelID: "openai/gpt-5",
+			want: "openrouter",
+		},
 	}
 
 	for _, tc := range tests {

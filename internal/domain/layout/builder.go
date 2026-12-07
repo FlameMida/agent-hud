@@ -112,9 +112,15 @@ func (b *Builder) Build(state hud.CanonicalState, profile config.Profile, widthB
 		})
 	}
 
+	hostVersion := ""
+	if state.Session != nil {
+		hostVersion = strings.TrimSpace(state.Session.HostVersion)
+	}
+
 	return LayoutIR{
-		Rows:      rows,
-		Separator: sep,
+		Rows:        rows,
+		Separator:   sep,
+		HostVersion: hostVersion,
 	}
 }
 

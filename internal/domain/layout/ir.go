@@ -58,7 +58,8 @@ type RowNode struct {
 
 // LayoutIR is the emitter-agnostic intermediate layout tree.
 type LayoutIR struct {
-	Rows      []RowNode
-	Notice    string
-	Separator string
+	Rows        []RowNode
+	Notice      string
+	Separator   string
+	HostVersion string
 }
