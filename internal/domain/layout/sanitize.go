@@ -48,7 +48,7 @@ func SanitizeText(s string) string {
 			continue
 		}
 
-		if isBiDiControl(r) {
+		if isBiDiControl(r) || r == 0x2028 || r == 0x2029 {
 			i += size
 			continue
 		}

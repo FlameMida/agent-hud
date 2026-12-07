@@ -1,6 +1,7 @@
 package codex
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -149,7 +150,7 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 	state := hud.CanonicalState{HostID: "codex"}
 
 	var snap statuslineSnapshot
-	if len(strings.TrimSpace(string(rawStdin))) > 0 {
+	if len(bytes.TrimSpace(rawStdin)) > 0 {
 		if err := json.Unmarshal(rawStdin, &snap); err != nil {
 			// Degrade cleanly on malformed/truncated JSON while preserving PWD fallback.
 			if env != nil && strings.TrimSpace(env["PWD"]) != "" {
@@ -228,9 +229,12 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 				if c.UsedPercentage != nil && !math.IsNaN(*c.UsedPercentage) && !math.IsInf(*c.UsedPercentage, 0) {
 					state.Context.UsedPct = clampPct(*c.UsedPercentage)
 					state.Context.HasPct = true
-				} else if state.Context.HasLimit && state.Context.Limit > 0 && c.UsedTokens != nil {
+				} else if state.Context.HasLimit && state.Context.Limit > 0 && c.UsedTokens != nil && *c.UsedTokens >= 0 {
 					state.Context.UsedPct = clampPct(float64(state.Context.Used) * 100.0 / float64(state.Context.Limit))
 					state.Context.HasPct = true
+				}
+				if state.Context.Used == 0 && state.Context.HasPct && state.Context.HasLimit && state.Context.Limit > 0 {
+					state.Context.Used = int64(math.Round(state.Context.UsedPct / 100.0 * float64(state.Context.Limit)))
 				}
 			}
 
@@ -253,7 +257,7 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 						ts.CacheRatio = &hud.MetricRatio{
 							Used:     tot.CacheReadInputTokens,
 							Limit:    denom,
-							HasLimit: true,
+							HasLimit: false,
 							UsedPct:  pct,
 							HasPct:   true,
 						}
@@ -272,18 +276,16 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		}
 
 		if p := t.Permissions; p != nil {
-			switch strings.ToLower(strings.TrimSpace(p.Type)) {
-			case "managed":
-				if p.FileSystem != nil {
-					fsType := strings.ToLower(strings.TrimSpace(p.FileSystem.Type))
-					if fsType == "restricted" {
-						state.Env = &hud.EnvInfo{SandboxKnown: true, SandboxOn: true}
-					} else if fsType == "unrestricted" {
-						state.Env = &hud.EnvInfo{SandboxKnown: true, SandboxOn: false}
-					}
-				}
-			case "disabled":
+			pType := strings.ToLower(strings.TrimSpace(p.Type))
+			if pType == "disabled" {
 				state.Env = &hud.EnvInfo{SandboxKnown: true, SandboxOn: false}
+			} else if p.FileSystem != nil {
+				fsType := strings.ToLower(strings.TrimSpace(p.FileSystem.Type))
+				if fsType == "unrestricted" {
+					state.Env = &hud.EnvInfo{SandboxKnown: true, SandboxOn: false}
+				} else if pType == "managed" && fsType == "restricted" {
+					state.Env = &hud.EnvInfo{SandboxKnown: true, SandboxOn: true}
+				}
 			}
 		}
 	} else if env != nil && strings.TrimSpace(env["PWD"]) != "" {
@@ -340,9 +342,10 @@ func buildQuotaBucket(fallbackID, fallbackLabel string, win *rateLimitWindow, no
 		label = formatWindowLabel(*win.WindowMinutes)
 	}
 	pct := win.UsedPercent
-	if math.IsNaN(pct) || math.IsInf(pct, 0) || pct < 0 {
+	if math.IsNaN(pct) || math.IsInf(pct, 0) {
 		pct = 0
 	}
+	pct = clampPct(pct)
 	b := hud.QuotaBucket{
 		ID:    label,
 		Label: label,

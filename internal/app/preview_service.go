@@ -82,33 +82,36 @@ func (s *PreviewService) Preview(_ context.Context, req port.PreviewRequest) ([]
 		}
 	}
 
+	// Apply hostOverrides first so explicit CLI flags (--preset/--icons/--locale) always take precedence.
+	effProf := prof.WithHostOverride(hostID)
+
 	// Apply explicit CLI preset override (replacing preset rows while preserving theme/locale/metrics).
 	if strings.TrimSpace(req.Preset) != "" {
 		p, err := config.PresetProfile(req.Preset)
 		if err != nil {
 			return nil, err
 		}
-		prof.Preset = p.Preset
-		prof.Layout.Rows = p.Layout.Rows
-		prof.Layout.Narrow = p.Layout.Narrow
+		effProf.Preset = p.Preset
+		effProf.Layout.Rows = p.Layout.Rows
+		effProf.Layout.Narrow = p.Layout.Narrow
 	}
 
 	if req.Locale != "" {
-		prof.Locale = req.Locale
+		effProf.Locale = req.Locale
 	}
 	if req.HUDLocale != "" {
-		prof.HUDLocale = req.HUDLocale
+		effProf.HUDLocale = req.HUDLocale
 	}
 	if s.tr != nil {
-		prof.Locale = s.tr.ResolveLocale(prof.Locale, req.Env)
+		effProf.Locale = s.tr.ResolveLocale(effProf.Locale, req.Env)
 	}
 
 	if req.Icons != "" {
 		switch strings.ToLower(req.Icons) {
 		case "nerd", "unicode", "ascii":
-			prof.Theme.Icons = strings.ToLower(req.Icons)
-			if prof.Theme.Icons == "ascii" {
-				prof.Theme.Separator = " | "
+			effProf.Theme.Icons = strings.ToLower(req.Icons)
+			if effProf.Theme.Icons == "ascii" {
+				effProf.Theme.Separator = " | "
 			}
 		default:
 			return nil, fmt.Errorf("invalid icons %q (expected nerd, unicode, or ascii)", req.Icons)
@@ -116,8 +119,8 @@ func (s *PreviewService) Preview(_ context.Context, req port.PreviewRequest) ([]
 	}
 
 	state := sampleState(hostID, width)
-	ir := s.builder.Build(state, prof, width)
-	return targetEmitter.Emit(ir, prof.EffectiveTheme(), width)
+	ir := s.builder.Build(state, effProf, width)
+	return targetEmitter.Emit(ir, effProf.EffectiveTheme(), width)
 }
 
 func sampleState(hostID string, width int) hud.CanonicalState {

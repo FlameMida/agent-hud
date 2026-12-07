@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
 
@@ -20,6 +22,7 @@ const (
 	codexMCPServerName  = "agent-hud"
 	codexStatuslineTool = "statusline"
 	codexFeatureFlag    = "tui_extensions_statusline"
+	utf8BOM             = "\xef\xbb\xbf"
 )
 
 type codexProviderBackup struct {
@@ -56,13 +59,15 @@ type codexParsedState struct {
 	featureEnabled   bool
 	hasMCPServer     bool
 	mcpCommand       string
+	mcpArgs          []string
 	mcpEnabled       bool
 	hasEnabledPlugin bool
 }
 
 func analyzeCodexTOML(raw string) (codexParsedState, error) {
 	var st codexParsedState
-	if strings.TrimSpace(raw) == "" {
+	trimmed := strings.TrimPrefix(raw, utf8BOM)
+	if strings.TrimSpace(trimmed) == "" {
 		return st, nil
 	}
 	var doc map[string]any
@@ -109,6 +114,14 @@ func analyzeCodexTOML(raw string) (codexParsedState, error) {
 			st.mcpEnabled = true // Codex defaults enabled=true when omitted
 			if cmd, ok := ahud["command"].(string); ok {
 				st.mcpCommand = strings.TrimSpace(cmd)
+			}
+			if rawArgs, ok := ahud["args"].([]any); ok {
+				st.mcpArgs = make([]string, 0, len(rawArgs))
+				for _, a := range rawArgs {
+					if sArg, ok := a.(string); ok {
+						st.mcpArgs = append(st.mcpArgs, sArg)
+					}
+				}
 			}
 			if en, ok := ahud["enabled"].(bool); ok {
 				st.mcpEnabled = en
@@ -174,8 +187,12 @@ func (s *JSONSettingsStore) inspectCodex() (port.HostWireStatus, error) {
 	case st.Wired:
 		st.StatusMessage = "wired"
 	case parsed.providerForeign:
-		st.StatusMessage = fmt.Sprintf("foreign status_line_provider configured (%s/%s)", parsed.providerServer, parsed.providerTool)
-	case parsed.hasMCPServer && !parsed.mcpEnabled:
+		if parsed.providerLiteral != "" {
+			st.StatusMessage = fmt.Sprintf("foreign status_line_provider configured (%q)", parsed.providerLiteral)
+		} else {
+			st.StatusMessage = fmt.Sprintf("foreign status_line_provider configured (%s/%s)", parsed.providerServer, parsed.providerTool)
+		}
+	case parsed.hasMCPServer && !parsed.mcpEnabled && !hasWorkingMCP:
 		st.StatusMessage = "mcp_servers.agent-hud is disabled (enabled = false)"
 	case (parsed.providerOurs || hasWorkingMCP) && !parsed.featureEnabled:
 		st.StatusMessage = "features.tui_extensions_statusline is disabled"
@@ -221,15 +238,30 @@ func (s *JSONSettingsStore) wireCodex(binaryPath string, opts port.WireOptions) 
 		return port.WireResult{}, fmt.Errorf("parse %s: %w", sp, err)
 	}
 
+	if parsed.providerForeign && !opts.Replace {
+		return port.WireResult{}, port.ErrForeignStatusLine
+	}
+
+	// Compute edited TOML and verify via BurntSushi/toml in memory BEFORE mutating any backup or disk file.
+	updated := applyCodexWireEdits(existing, bin)
+	verified, vErr := analyzeCodexTOML(updated)
+	if vErr != nil {
+		return port.WireResult{}, fmt.Errorf("internal error: edited codex config.toml failed validation: %w", vErr)
+	}
+	if !verified.featureEnabled || !verified.providerOurs || !verified.hasMCPServer || !verified.mcpEnabled || verified.mcpCommand != bin || !slices.Equal(verified.mcpArgs, []string{"mcp"}) {
+		return port.WireResult{}, fmt.Errorf("internal error: edited codex config.toml did not satisfy expected state (%+v)", verified)
+	}
+
 	replaced := false
 	backupPath := ""
-	createdFreshBackup := false
+	var prevBackupBytes []byte
+	hadPrevBackup := false
 	if parsed.providerForeign {
-		if !opts.Replace {
-			return port.WireResult{}, port.ErrForeignStatusLine
-		}
 		backupPath = s.codexBackupPath()
-		_, hadBackup := os.Stat(backupPath)
+		if oldB, rErr := os.ReadFile(backupPath); rErr == nil {
+			prevBackupBytes = oldB
+			hadPrevBackup = true
+		}
 		if err := writeCodexBackup(backupPath, codexProviderBackup{
 			Host:        "codex",
 			BackedUpAt:  time.Now().UTC().Format(time.RFC3339),
@@ -240,30 +272,16 @@ func (s *JSONSettingsStore) wireCodex(binaryPath string, opts port.WireOptions) 
 		}); err != nil {
 			return port.WireResult{}, fmt.Errorf("backup codex status_line_provider: %w", err)
 		}
-		createdFreshBackup = errors.Is(hadBackup, os.ErrNotExist)
 		replaced = true
 	}
 
-	updated := applyCodexWireEdits(existing, bin)
-
-	// Mandatory post-edit BurntSushi/toml round-trip verification before touching disk.
-	verified, vErr := analyzeCodexTOML(updated)
-	if vErr != nil {
-		if createdFreshBackup && backupPath != "" {
-			_ = os.Remove(backupPath)
-		}
-		return port.WireResult{}, fmt.Errorf("internal error: edited codex config.toml failed validation: %w", vErr)
-	}
-	if !verified.featureEnabled || !verified.providerOurs || !verified.hasMCPServer || !verified.mcpEnabled || verified.mcpCommand != bin {
-		if createdFreshBackup && backupPath != "" {
-			_ = os.Remove(backupPath)
-		}
-		return port.WireResult{}, fmt.Errorf("internal error: edited codex config.toml did not satisfy expected state (%+v)", verified)
-	}
-
 	if err := writeAtomicWithPerm(realTarget, []byte(updated), perm); err != nil {
-		if createdFreshBackup && backupPath != "" {
-			_ = os.Remove(backupPath)
+		if backupPath != "" {
+			if hadPrevBackup {
+				_ = writeAtomicWithPerm(backupPath, prevBackupBytes, 0o600)
+			} else {
+				_ = os.Remove(backupPath)
+			}
 		}
 		return port.WireResult{}, err
 	}
@@ -331,7 +349,9 @@ func (s *JSONSettingsStore) unwireCodex() (port.UnwireResult, error) {
 		}
 	}
 
-	removeMCP := parsed.hasMCPServer && (parsed.mcpCommand == "" || isAgentHUDCommand(parsed.mcpCommand))
+	// Only remove [mcp_servers.agent-hud] when its command explicitly belongs to agent-hud
+	// (never delete a remote HTTP/SSE server entry that has no command field).
+	removeMCP := parsed.hasMCPServer && parsed.mcpCommand != "" && isAgentHUDCommand(parsed.mcpCommand)
 	updated := applyCodexUnwireEdits(existing, restoreVal, removeMCP)
 
 	if _, vErr := analyzeCodexTOML(updated); vErr != nil {
@@ -362,7 +382,7 @@ func writeCodexBackup(path string, b codexProviderBackup) error {
 	return writeAtomicWithPerm(path, encoded, 0o600)
 }
 
-// ── Lexical-aware surgical TOML editor (100% comment/formatting/multiline-string preserving) ──
+// ── Lexical-aware surgical TOML editor (100% comment/formatting/multiline-string/BOM preserving) ──
 
 type tomlSection struct {
 	path      []string
@@ -379,6 +399,7 @@ type tomlAssignment struct {
 }
 
 type tomlLayout struct {
+	hasBOM      bool
 	lines       []string
 	eol         string
 	sections    []tomlSection
@@ -391,7 +412,7 @@ func applyCodexWireEdits(src, binPath string) string {
 	// 1. Set features.tui_extensions_statusline = true.
 	doc.setKey([]string{"features"}, codexFeatureFlag, "true")
 
-	// 2. Replace any existing tui.status_line_provider subtable/dotted keys and set inline table under [tui].
+	// 2. Replace any existing tui.status_line_provider subtable/dotted keys and set inline table.
 	doc.deleteSubtable([]string{"tui", "status_line_provider"})
 	doc.deleteAssignmentsWithPrefix([]string{"tui", "status_line_provider"})
 	provVal := fmt.Sprintf("{ server = %s, tool = %s }", tomlQuote(codexMCPServerName), tomlQuote(codexStatuslineTool))
@@ -402,7 +423,7 @@ func applyCodexWireEdits(src, binPath string) string {
 	doc.deleteAssignmentsOutsideSection(mcpPath)
 	doc.setKey(mcpPath, "command", tomlQuote(binPath))
 	doc.setKey(mcpPath, "args", `["mcp"]`)
-	// If enabled = false was explicitly set in [mcp_servers.agent-hud], re-enable it.
+	// Remove explicit enabled = false so Codex loads the server.
 	doc.deleteKeyExact([]string{"mcp_servers", codexMCPServerName, "enabled"})
 
 	return doc.render()
@@ -427,6 +448,10 @@ func applyCodexUnwireEdits(src, restoreProviderVal string, removeMCP bool) strin
 }
 
 func parseTomlLayout(src string) *tomlLayout {
+	hasBOM := strings.HasPrefix(src, utf8BOM)
+	if hasBOM {
+		src = strings.TrimPrefix(src, utf8BOM)
+	}
 	eol := "\n"
 	if strings.Contains(src, "\r\n") {
 		eol = "\r\n"
@@ -437,7 +462,7 @@ func parseTomlLayout(src string) *tomlLayout {
 		norm = strings.TrimSuffix(norm, "\n")
 		lines = strings.Split(norm, "\n")
 	}
-	doc := &tomlLayout{lines: lines, eol: eol}
+	doc := &tomlLayout{hasBOM: hasBOM, lines: lines, eol: eol}
 	doc.rescan()
 	return doc
 }
@@ -483,7 +508,6 @@ func (d *tomlLayout) rescan() {
 					endLine:   i,
 				})
 				pendingAssignIdx = len(d.assignments) - 1
-				// Advance lexical state starting right after '='.
 				inBasicML, inLitML, bracketDepth = scanTomlLexState(line[eqIdx+1:], inBasicML, inLitML, bracketDepth)
 				if !inBasicML && !inLitML && bracketDepth == 0 {
 					pendingAssignIdx = -1
@@ -492,7 +516,6 @@ func (d *tomlLayout) rescan() {
 			}
 		}
 
-		// Continue multiline assignment or multiline string.
 		if pendingAssignIdx >= 0 {
 			d.assignments[pendingAssignIdx].endLine = i
 		}
@@ -507,6 +530,32 @@ func (d *tomlLayout) rescan() {
 	}
 }
 
+// sectionBodyEnd returns the last line belonging to sections[secIdx] itself,
+// backing up past trailing blank lines and any contiguous comment block directly
+// preceding the next section header so next-section comments are never lost or split.
+func (d *tomlLayout) sectionBodyEnd(secIdx int) int {
+	sec := d.sections[secIdx]
+	end := sec.endLine
+	for end > sec.startLine && strings.TrimSpace(d.lines[end]) == "" {
+		end--
+	}
+	hasNextSection := secIdx+1 < len(d.sections)
+	if hasNextSection {
+		// Back up over any contiguous comment block directly attached to the next section header.
+		commentStart := end
+		for commentStart > sec.startLine && strings.HasPrefix(strings.TrimSpace(d.lines[commentStart]), "#") {
+			commentStart--
+		}
+		if commentStart < end {
+			end = commentStart
+			for end > sec.startLine && strings.TrimSpace(d.lines[end]) == "" {
+				end--
+			}
+		}
+	}
+	return end
+}
+
 func (d *tomlLayout) deleteLineRange(start, end int) {
 	if start < 0 || end < start || start >= len(d.lines) {
 		return
@@ -518,11 +567,14 @@ func (d *tomlLayout) deleteLineRange(start, end int) {
 	d.rescan()
 }
 
+// deleteSubtable removes targetPath AND all nested subtables under targetPath
+// (e.g. [mcp_servers.agent-hud] and [mcp_servers.agent-hud.env]) while preserving
+// any header comments belonging to subsequent unrelated sections.
 func (d *tomlLayout) deleteSubtable(targetPath []string) {
 	for {
 		found := -1
 		for idx, sec := range d.sections {
-			if !sec.isArray && equalPath(sec.path, targetPath) {
+			if !sec.isArray && hasPathPrefix(sec.path, targetPath) {
 				found = idx
 				break
 			}
@@ -532,11 +584,7 @@ func (d *tomlLayout) deleteSubtable(targetPath []string) {
 		}
 		sec := d.sections[found]
 		start := sec.startLine
-		end := sec.endLine
-		// Trim trailing blank lines inside the removed section, keeping one blank line if both sides have content.
-		for end > start && strings.TrimSpace(d.lines[end]) == "" {
-			end--
-		}
+		end := d.sectionBodyEnd(found)
 		if start > 0 && strings.TrimSpace(d.lines[start-1]) == "" {
 			start--
 		}
@@ -600,12 +648,11 @@ func (d *tomlLayout) setKey(secPath []string, key, valueExpr string) {
 	fullPath = append(fullPath, secPath...)
 	fullPath = append(fullPath, key)
 
-	// 1. If an assignment for this exact fullPath already exists, replace it in place!
+	// 1. If an assignment for this exact fullPath already exists, replace it in place.
 	for _, a := range d.assignments {
 		if equalPath(a.fullPath, fullPath) {
 			lhs := formatKeyRelative(a.section, fullPath)
 			newLine := lhs + " = " + valueExpr
-			// Replace span [startLine..endLine] with single line.
 			next := make([]string, 0, len(d.lines)-(a.endLine-a.startLine))
 			next = append(next, d.lines[:a.startLine]...)
 			next = append(next, newLine)
@@ -616,13 +663,23 @@ func (d *tomlLayout) setKey(secPath []string, key, valueExpr string) {
 		}
 	}
 
-	// 2. If the target section header already exists, insert right after the last non-blank line in that section.
-	for _, sec := range d.sections {
-		if !sec.isArray && equalPath(sec.path, secPath) {
-			insertAfter := sec.endLine
-			for insertAfter > sec.startLine && strings.TrimSpace(d.lines[insertAfter]) == "" {
-				insertAfter--
+	// 2. If secPath itself was defined as an inline table assignment (e.g. features = { shell_tool = true }),
+	//    update inside that inline table to avoid TOML 1.0 table redefinition errors.
+	for _, a := range d.assignments {
+		if equalPath(a.fullPath, secPath) && a.startLine == a.endLine {
+			if updatedLine, ok := upsertInlineTableKey(d.lines[a.startLine], key, valueExpr); ok {
+				d.lines[a.startLine] = updatedLine
+				d.rescan()
+				return
 			}
+		}
+	}
+
+	// 3. If the explicit target section header [secPath] already exists, insert right after its body
+	//    (before any comment block attached to the next section header).
+	for idx, sec := range d.sections {
+		if !sec.isArray && equalPath(sec.path, secPath) {
+			insertAfter := d.sectionBodyEnd(idx)
 			newLine := formatTomlKey(key) + " = " + valueExpr
 			next := make([]string, 0, len(d.lines)+1)
 			next = append(next, d.lines[:insertAfter+1]...)
@@ -634,7 +691,29 @@ func (d *tomlLayout) setKey(secPath []string, key, valueExpr string) {
 		}
 	}
 
-	// 3. Append a new section at EOF.
+	// 4. If sibling dotted-key assignments already implicitly created secPath
+	//    (e.g. features.unified_exec = true or tui.notifications = true),
+	//    append another dotted-key line in the same section instead of illegally redefining [secPath].
+	lastSiblingIdx := -1
+	for idx, a := range d.assignments {
+		if hasPathPrefix(a.fullPath, secPath) && !equalPath(a.section, secPath) {
+			lastSiblingIdx = idx
+		}
+	}
+	if lastSiblingIdx >= 0 {
+		a := d.assignments[lastSiblingIdx]
+		lhs := formatKeyRelative(a.section, fullPath)
+		newLine := lhs + " = " + valueExpr
+		next := make([]string, 0, len(d.lines)+1)
+		next = append(next, d.lines[:a.endLine+1]...)
+		next = append(next, newLine)
+		next = append(next, d.lines[a.endLine+1:]...)
+		d.lines = next
+		d.rescan()
+		return
+	}
+
+	// 5. Append a new section at EOF.
 	if len(d.lines) > 0 && strings.TrimSpace(d.lines[len(d.lines)-1]) != "" {
 		d.lines = append(d.lines, "")
 	}
@@ -643,8 +722,29 @@ func (d *tomlLayout) setKey(secPath []string, key, valueExpr string) {
 	d.rescan()
 }
 
+// upsertInlineTableKey appends or updates key=valueExpr inside a single-line TOML inline table assignment.
+func upsertInlineTableKey(line, key, valueExpr string) (string, bool) {
+	_, eqIdx, ok := parseAssignmentLHS(line)
+	if !ok {
+		return "", false
+	}
+	rhs := line[eqIdx+1:]
+	openRel := strings.IndexByte(rhs, '{')
+	closeRel := strings.LastIndexByte(rhs, '}')
+	if openRel < 0 || closeRel <= openRel {
+		return "", false
+	}
+	openIdx := eqIdx + 1 + openRel
+	closeIdx := eqIdx + 1 + closeRel
+	inner := strings.TrimSpace(line[openIdx+1 : closeIdx])
+	entry := formatTomlKey(key) + " = " + valueExpr
+	if inner == "" {
+		return line[:openIdx+1] + " " + entry + " " + line[closeIdx:], true
+	}
+	return line[:closeIdx] + ", " + entry + " " + line[closeIdx:], true
+}
+
 func (d *tomlLayout) render() string {
-	// Collapse excessive leading blank lines while keeping internal formatting intact.
 	lines := d.lines
 	for len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
 		lines = lines[1:]
@@ -652,10 +752,14 @@ func (d *tomlLayout) render() string {
 	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
 		lines = lines[:len(lines)-1]
 	}
-	if len(lines) == 0 {
-		return ""
+	var body string
+	if len(lines) > 0 {
+		body = strings.Join(lines, d.eol) + d.eol
 	}
-	return strings.Join(lines, d.eol) + d.eol
+	if d.hasBOM {
+		return utf8BOM + body
+	}
+	return body
 }
 
 func formatKeyRelative(section, fullPath []string) string {
@@ -694,8 +798,104 @@ func isBareTomlKey(k string) bool {
 	return true
 }
 
+// tomlQuote formats a TOML v1.0.0 basic string using only TOML-valid escape sequences (\u00XX for controls).
 func tomlQuote(s string) string {
-	return strconv.Quote(s)
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '"':
+			b.WriteString(`\"`)
+		case '\\':
+			b.WriteString(`\\`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\f':
+			b.WriteString(`\f`)
+		case '\r':
+			b.WriteString(`\r`)
+		default:
+			if r < 0x20 || r == 0x7f {
+				fmt.Fprintf(&b, `\u%04X`, r)
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+// parseTomlBasicString unquotes a TOML v1.0.0 basic string (including \b, \uXXXX, \UXXXXXXXX).
+func parseTomlBasicString(quoted string) (string, bool) {
+	if len(quoted) < 2 || quoted[0] != '"' || quoted[len(quoted)-1] != '"' {
+		return "", false
+	}
+	inner := quoted[1 : len(quoted)-1]
+	var b strings.Builder
+	b.Grow(len(inner))
+	for i := 0; i < len(inner); {
+		if inner[i] != '\\' {
+			r, size := utf8.DecodeRuneInString(inner[i:])
+			b.WriteRune(r)
+			i += size
+			continue
+		}
+		if i+1 >= len(inner) {
+			return "", false
+		}
+		switch inner[i+1] {
+		case '"':
+			b.WriteByte('"')
+			i += 2
+		case '\\':
+			b.WriteByte('\\')
+			i += 2
+		case 'b':
+			b.WriteByte('\b')
+			i += 2
+		case 't':
+			b.WriteByte('\t')
+			i += 2
+		case 'n':
+			b.WriteByte('\n')
+			i += 2
+		case 'f':
+			b.WriteByte('\f')
+			i += 2
+		case 'r':
+			b.WriteByte('\r')
+			i += 2
+		case 'u':
+			if i+6 > len(inner) {
+				return "", false
+			}
+			v, err := strconv.ParseUint(inner[i+2:i+6], 16, 32)
+			if err != nil {
+				return "", false
+			}
+			b.WriteRune(rune(v))
+			i += 6
+		case 'U':
+			if i+10 > len(inner) {
+				return "", false
+			}
+			v, err := strconv.ParseUint(inner[i+2:i+10], 16, 32)
+			if err != nil || !utf8.ValidRune(rune(v)) {
+				return "", false
+			}
+			b.WriteRune(rune(v))
+			i += 10
+		default:
+			return "", false
+		}
+	}
+	return b.String(), true
 }
 
 func equalPath(a, b []string) bool {
@@ -735,7 +935,6 @@ func parseTableHeader(trimmed string) ([]string, bool, bool) {
 		closeTok = "]]"
 	}
 
-	// Find matching close bracket outside quotes.
 	i := openLen
 	inDQ := false
 	inSQ := false
@@ -873,8 +1072,8 @@ func parseDottedKey(raw string) ([]string, bool) {
 			if end >= len(s) {
 				return nil, false
 			}
-			unq, err := strconv.Unquote(s[i : end+1])
-			if err != nil {
+			unq, ok := parseTomlBasicString(s[i : end+1])
+			if !ok {
 				return nil, false
 			}
 			seg = unq
@@ -915,7 +1114,8 @@ func isBareKeyChar(c byte) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
 }
 
-// scanTomlLexState tracks multiline basic/literal strings and bracket depth across a line.
+// scanTomlLexState tracks multiline basic/literal strings (including 4/5 consecutive closing quotes)
+// and bracket depth across a line.
 func scanTomlLexState(s string, inBasicML, inLitML bool, bracketDepth int) (bool, bool, int) {
 	inBasic := false
 	inLit := false
@@ -934,8 +1134,13 @@ func scanTomlLexState(s string, inBasicML, inLitML bool, bracketDepth int) (bool
 				continue
 			}
 			if strings.HasPrefix(s[i:], `"""`) {
+				// TOML v1.0.0 allows 1..2 inner quotes immediately before the closing """ (3..5 quotes total).
+				runLen := 3
+				for i+runLen < len(s) && s[i+runLen] == '"' && runLen < 5 {
+					runLen++
+				}
 				inBasicML = false
-				i += 3
+				i += runLen
 				continue
 			}
 			i++
@@ -943,8 +1148,12 @@ func scanTomlLexState(s string, inBasicML, inLitML bool, bracketDepth int) (bool
 		}
 		if inLitML {
 			if strings.HasPrefix(s[i:], `'''`) {
+				runLen := 3
+				for i+runLen < len(s) && s[i+runLen] == '\'' && runLen < 5 {
+					runLen++
+				}
 				inLitML = false
-				i += 3
+				i += runLen
 				continue
 			}
 			i++

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -171,12 +172,24 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 	hasDynamicCustom := s.customRunner != nil && len(effProfile.CustomSegments) > 0 && hasAnyCustomActive(effProfile.CustomSegments, activeSet)
 
 	if len(activeCollectors) > 0 || hasDynamicCustom {
-		colCtx, cancel := context.WithTimeout(ctx, collectorBudget)
+		budget := collectorBudget
+		if dl, ok := ctx.Deadline(); ok {
+			// Reserve 120ms headroom for layout, emission, and snapshot/ledger persistence inside tight caller deadlines (e.g. MCP 1s limit).
+			rem := time.Until(dl) - 120*time.Millisecond
+			if rem < 50*time.Millisecond {
+				rem = 50 * time.Millisecond
+			}
+			if rem < budget {
+				budget = rem
+			}
+		}
+		colCtx, cancel := context.WithTimeout(ctx, budget)
 		defer cancel()
 
 		type collectorDone struct {
 			idx   int
 			state hud.CanonicalState
+			ok    bool
 		}
 		resCh := make(chan collectorDone, len(activeCollectors))
 		var customCh chan map[string]string
@@ -189,9 +202,12 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 		for i, col := range activeCollectors {
 			local := cloneStateForCollector(state)
 			go func(idx int, c port.Collector, st hud.CanonicalState) {
+				ok := true
 				defer func() {
-					_ = recover()
-					resCh <- collectorDone{idx: idx, state: st}
+					if recover() != nil {
+						ok = false
+					}
+					resCh <- collectorDone{idx: idx, state: st, ok: ok}
 				}()
 				_ = c.Collect(colCtx, &st)
 			}(i, col, local)
@@ -202,7 +218,9 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 			go func() {
 				var out map[string]string
 				defer func() {
-					_ = recover()
+					if recover() != nil {
+						out = nil
+					}
 					customCh <- out
 				}()
 				out = s.customRunner.Run(colCtx, cwdSnap, specsSnap, activeSet)
@@ -217,8 +235,10 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 		for remaining > 0 {
 			select {
 			case done := <-resCh:
-				results[done.idx] = done.state
-				collected[done.idx] = true
+				if done.ok {
+					results[done.idx] = done.state
+					collected[done.idx] = true
+				}
 				remaining--
 			case out := <-customCh:
 				customOut = out
@@ -229,8 +249,10 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 				for {
 					select {
 					case done := <-resCh:
-						results[done.idx] = done.state
-						collected[done.idx] = true
+						if done.ok {
+							results[done.idx] = done.state
+							collected[done.idx] = true
+						}
 					case out := <-customCh:
 						customOut = out
 						customCh = nil
@@ -257,17 +279,21 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 	}
 
 	// 6. Cross-host provider-scoped quota snapshot & host-namespaced daily/weekly cost ledger.
+	// Skip disk writes if the caller explicitly canceled ctx (e.g. SIGTERM).
 	now := s.nowFn()
+	ctxCanceled := errors.Is(ctx.Err(), context.Canceled)
 	if s.quotaSnap != nil {
 		prov := hud.CanonicalProvider(hostID, state.Model.Provider, state.Model.ID)
 		if len(state.Quotas) > 0 {
-			if prov != "" {
-				_ = s.quotaSnap.Save("provider-"+prov, state.Quotas, now)
-				if hostID == "claude" {
+			if !ctxCanceled {
+				if prov != "" {
+					_ = s.quotaSnap.Save("provider-"+prov, state.Quotas, now)
+					if hostID == "claude" {
+						_ = s.quotaSnap.Save(hostID, state.Quotas, now)
+					}
+				} else {
 					_ = s.quotaSnap.Save(hostID, state.Quotas, now)
 				}
-			} else {
-				_ = s.quotaSnap.Save(hostID, state.Quotas, now)
 			}
 		} else if _, wantQuota := activeSet["quota"]; wantQuota {
 			if prov != "" {
@@ -284,7 +310,7 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 		}
 	}
 
-	if s.ledger != nil && state.Cost != nil && state.Cost.HasSession {
+	if s.ledger != nil && !ctxCanceled && state.Cost != nil && state.Cost.HasSession {
 		if _, wantCost := activeSet["cost"]; wantCost && (effProfile.ShowDailyEnabled() || effProfile.ShowWeeklyEnabled()) {
 			sid := strings.TrimSpace(state.Workspace.SessionID)
 			if sid == "" {

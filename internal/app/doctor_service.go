@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -133,8 +134,11 @@ func (s *DoctorService) Diagnose(ctx context.Context, hostFilter string, cwd str
 				allSmokeOK = false
 				continue
 			}
-			if h == "codex" && !json.Valid(out) {
-				allSmokeOK = false
+			if h == "codex" {
+				trimmed := bytes.TrimSpace(out)
+				if !json.Valid(trimmed) || bytes.Equal(trimmed, []byte("null")) {
+					allSmokeOK = false
+				}
 			}
 		}
 		report.SmokeRenderOK = allSmokeOK
@@ -149,7 +153,7 @@ func smokePayloadForHost(host string) []byte {
 	case "pi":
 		return []byte(`{"model":{"provider":"anthropic","id":"claude-sonnet-4","display_name":"SmokeCheck"},"context":{"used_tokens":1000,"max_tokens":100000,"used_percentage":1}}`)
 	case "codex":
-		return []byte(`{"app":{"cli_version":"0.174.0","display_mode":"standard"},"account":{"rate_limits":[]},"config":{"statusline_items":[]},"thread":{"id":"smoke","agent":{"state":"ready"},"model":{"provider":"openai","id":"gpt-5.4","display_name":"SmokeCheck"},"workspace":{"cwd":"."},"usage":{"context":{"used_tokens":1000,"context_window_size":100000,"used_percentage":1}}}}`)
+		return []byte(`{"app":{"cli_version":"0.174.0","display_mode":"standard"},"account":{"rate_limits":[]},"config":{"statusline_items":[]},"thread":{"id":"smoke","agent":{"state":"ready"},"model":{"provider":"openai","id":"gpt-5.4","display_name":"SmokeCheck"},"workspace":{},"usage":{"context":{"used_tokens":1000,"context_window_size":100000,"used_percentage":1}}}}`)
 	default:
 		return []byte(`{"model":{"display_name":"SmokeCheck"}}`)
 	}

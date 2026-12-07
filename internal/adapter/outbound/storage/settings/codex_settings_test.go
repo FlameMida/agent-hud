@@ -233,3 +233,123 @@ tool = "bar"
 		t.Fatalf("corrupt TOML file should remain untouched on error")
 	}
 }
+
+func TestCodexTomlReviewFindingsEdgeCases(t *testing.T) {
+	tmp := t.TempDir()
+	codexHome := filepath.Join(tmp, "codex-home")
+	dataDir := filepath.Join(tmp, "data")
+	if err := os.MkdirAll(codexHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(codexHome, "config.toml")
+	store := settings.NewJSONSettingsStore(settings.WithEnv(map[string]string{
+		"HOME":          tmp,
+		"XDG_DATA_HOME": dataDir,
+		"CODEX_HOME":    codexHome,
+	}))
+	binPath := filepath.Join(dataDir, "agent-hud", "bin", "agent-hud")
+
+	// 1. H1/H3: Comment right above next section MUST survive unwire + deleteSubtable,
+	//    nested [mcp_servers.agent-hud.env] MUST be removed on unwire,
+	//    and setKey MUST NOT insert between comment and next [section].
+	withCommentBelow := `[tui]
+status_line = ["model"]
+
+# Important comment belonging to mcp_servers
+[mcp_servers.agent-hud]
+command = "` + filepath.ToSlash(binPath) + `"
+args = ["mcp"]
+
+[mcp_servers.agent-hud.env]
+FOO = "bar"
+
+# Work profile — MUST stay untouched after unwire!
+[profiles.work]
+model = "o3"
+`
+	if err := os.WriteFile(cfgPath, []byte(withCommentBelow), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Wire("codex", binPath, false); err != nil {
+		t.Fatalf("Wire failed: %v", err)
+	}
+	afterWireBytes, _ := os.ReadFile(cfgPath)
+	afterWireStr := string(afterWireBytes)
+	if !strings.Contains(afterWireStr, "# Important comment belonging to mcp_servers\n[mcp_servers.agent-hud]") {
+		t.Fatalf("setKey misplaced key between comment and [mcp_servers.agent-hud]:\n%s", afterWireStr)
+	}
+
+	if _, err := store.Unwire("codex"); err != nil {
+		t.Fatalf("Unwire failed: %v", err)
+	}
+	afterUnwireBytes, _ := os.ReadFile(cfgPath)
+	afterUnwireStr := string(afterUnwireBytes)
+	if !strings.Contains(afterUnwireStr, "# Work profile — MUST stay untouched after unwire!") {
+		t.Fatalf("deleteSubtable deleted comment belonging to next section:\n%s", afterUnwireStr)
+	}
+	if strings.Contains(afterUnwireStr, "[mcp_servers.agent-hud.env]") {
+		t.Fatalf("nested subtable [mcp_servers.agent-hud.env] leaked after unwire:\n%s", afterUnwireStr)
+	}
+	stAfterUnwire, err := store.Inspect("codex")
+	if err != nil {
+		t.Fatalf("Inspect after unwire failed: %v", err)
+	}
+	if stAfterUnwire.Wired || strings.Contains(stAfterUnwire.StatusMessage, "status_line_provider not configured") {
+		t.Fatalf("stale mcp_servers.agent-hud detected after unwire: %+v", stAfterUnwire)
+	}
+
+	// 2. H2: Top-level dotted keys for sibling fields (features.unified_exec / tui.notifications) + UTF-8 BOM.
+	dottedWithBOM := "\xef\xbb\xbf# BOM header\nmodel = \"gpt-5.4\"\nfeatures.unified_exec = true\ntui.notifications = true\n"
+	if err := os.WriteFile(cfgPath, []byte(dottedWithBOM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Wire("codex", binPath, false); err != nil {
+		t.Fatalf("Wire with top-level sibling dotted keys + BOM failed: %v", err)
+	}
+	stDotted, err := store.Inspect("codex")
+	if err != nil || !stDotted.Wired {
+		t.Fatalf("Inspect after dotted-key wire = %+v, err=%v", stDotted, err)
+	}
+
+	// 3. R2-H1: Multiline string ending with 4 quotes inside array before [tui].
+	fourQuotes := "prompts = [\"\"\"Say \"hello\"\"\"\"]\n\n[tui]\nstatus_line_provider = { server = \"other\", tool = \"statusline\" }\n"
+	if err := os.WriteFile(cfgPath, []byte(fourQuotes), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Wire("codex", binPath, true); err != nil {
+		t.Fatalf("Wire with 4-quote multiline closing delimiter failed: %v", err)
+	}
+
+	// 4. R1-M2: Remote HTTP [mcp_servers.agent-hud] (url only, no command) MUST NOT be deleted by unwire.
+	remoteMCP := `[mcp_servers.agent-hud]
+url = "https://remote.example.com/mcp"
+`
+	if err := os.WriteFile(cfgPath, []byte(remoteMCP), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Unwire("codex"); err != nil {
+		t.Fatalf("Unwire with remote URL server failed: %v", err)
+	}
+	remoteAfter, _ := os.ReadFile(cfgPath)
+	if !strings.Contains(string(remoteAfter), `url = "https://remote.example.com/mcp"`) {
+		t.Fatalf("unwire wrongly deleted remote HTTP mcp_servers.agent-hud:\n%s", string(remoteAfter))
+	}
+
+	// 5. Plugin-enabled inspect + disabled local MCP server check.
+	pluginCfg := `[features]
+tui_extensions_statusline = true
+
+[tui]
+status_line_provider = { server = "agent-hud", tool = "statusline" }
+
+[plugins."agent-hud@agent-hud"]
+enabled = true
+`
+	if err := os.WriteFile(cfgPath, []byte(pluginCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stPlug, err := store.Inspect("codex")
+	if err != nil || !stPlug.Wired {
+		t.Fatalf("Inspect with enabled plugin expected Wired=true, got %+v, err=%v", stPlug, err)
+	}
+}

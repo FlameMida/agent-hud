@@ -323,3 +323,11 @@
 
 - **隔离工作区**：`/Users/maverick/workspace/agent-hud/.worktrees/plan/2026-12-07-04-codex-mcp-adapter`
 - **分支**：`plan/2026-12-07-04-codex-mcp-adapter`（起点提交：`ad43990`）
+- **偏差与任务外发现**：
+  - T02 测试校准：因 `DefaultTheme().Colors.OK` 本身即为 `"bright_green"`，将配色覆写单测改为覆盖 `Colors.Git = "bright_green"`（默认 `"magenta"`）以真实触发非默认槽位的 `#55FF55` 转换。
+  - T04 既有测试同步：`doctor --host all` 按 Spec MODIFIED Requirement 扩至 4 宿主，同步更新 `internal/adapter/inbound/cli/pi_wire_doctor_preview_test.go` 的宿主列表断言。
+- **独立双审查修复记录**：
+  - 修复 TOML 高危（H1/H2/H3/M1/M2/L3）：`sectionBodyEnd` 剥离归属下一节的尾随注释块防止误删/错位；`deleteSubtable` 改为前缀递归清理嵌套子表（如 `[mcp_servers.agent-hud.env]`）；`setKey` 支持顶层同前缀点分键（`features.*`/`tui.*`）与行内表更新防止 TOML 1.0 重复建表；`scanTomlLexState` 兼容多行字符串末尾 4/5 连续引号；补齐 UTF-8 BOM 保留、TOML v1.0.0 专用转义、写前校验备份回滚、以及 `unwire` 保护无 `command` 远程 HTTP MCP server。
+  - 修复 UiTree 高危/中危（H4/M3/M4/L1）：`enforceLimits` 按实际超限维度分别裁剪，`dropLastLeafOrRow` 穿透单子节点容器避免大链接树误降级为纯文本，`appendEllipsis` 定位到非 `between` 叶子行；`sanitizeCodexLinkHref` 拦截空主机名、userinfo 与空白符；`layout.SanitizeText` 过滤 `U+2028`/`U+2029`；修正 `SupportsCol` SemVer `+build-1` 与空 prerelease 边界。
+  - 修复 MCP 与应用层高危/中危（H5/M1/M3/M4/M5/L2/L4/L5）：`mcp.Server.Serve` 增加 `serveDone` 防止写错误导致读协程泄漏、有效非对象 JSON 返回 `-32600`、`readBoundedLine` 传递超长帧后 EOF 状态；`RenderService` 丢弃 panic 采集器半残状态并在紧截止内预留 `120ms` 落盘余量；`PreviewService` 透传 `WithHostOverride` 主题；`DoctorService` 移除 Codex 冒烟硬编码 `"cwd":"."` 并拒绝 `"null"`；`codex.Normalizer` 补齐缺失 `used_tokens` 反推、负值守卫与 `CacheRatio.HasLimit=false`；执行 `go mod tidy` 清除 `// indirect`。
+- **Requirement 对账**：Spec 共 6 条 Requirement（5 条 ADDED + 1 条 MODIFIED）与 12 个 Scenario 均已实现并通过定向 TDD 测试及双审查回归验证；全量回归、验收与交付待询问门用户确认。

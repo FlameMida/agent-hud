@@ -83,6 +83,29 @@ func TestCLIDoctorAllHostsAndCodexFeatureFlagDiagnostics(t *testing.T) {
 		t.Fatalf("expected statusMessage mentioning tui_extensions_statusline, got %q", repFlag.Hosts[0].StatusMessage)
 	}
 
+	// 3b. Enable feature flag again, set mcp_servers.agent-hud enabled = false -> doctor reports disabled MCP server.
+	disabledMCP := strings.Replace(string(raw), `args = ["mcp"]`, "args = [\"mcp\"]\nenabled = false", 1)
+	if err := os.WriteFile(cfgPath, []byte(disabledMCP), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(context.Background(), []string{"doctor", "--host", "codex", "--json"}, nil, &out, &errBuf, env)
+	if code != 0 {
+		t.Fatalf("doctor --host codex (disabled mcp) exit = %d, want 0", code)
+	}
+	var repMCP port.DoctorReport
+	if err := json.Unmarshal(out.Bytes(), &repMCP); err != nil {
+		t.Fatalf("unmarshal doctor codex disabled mcp: %v", err)
+	}
+	if len(repMCP.Hosts) != 1 || repMCP.Hosts[0].Wired || !strings.Contains(repMCP.Hosts[0].StatusMessage, "disabled") {
+		t.Fatalf("expected disabled MCP status message, got %+v", repMCP.Hosts)
+	}
+	// Restore original wired config before unwire check.
+	if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	// 4. Unwire via CLI.
 	out.Reset()
 	errBuf.Reset()

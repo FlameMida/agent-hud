@@ -33,17 +33,29 @@ func SupportsCol(version string) bool {
 	if v == "" {
 		return false
 	}
+	// Strip SemVer build metadata FIRST so hyphens inside +build-1 are not mistaken for pre-release.
+	if idx := strings.IndexByte(v, '+'); idx >= 0 {
+		if idx+1 >= len(v) {
+			return false
+		}
+		v = v[:idx]
+	}
 	prerelease := ""
 	if idx := strings.IndexByte(v, '-'); idx >= 0 {
 		prerelease = v[idx+1:]
-		v = v[:idx]
-	}
-	if idx := strings.IndexByte(v, '+'); idx >= 0 {
+		if prerelease == "" {
+			return false
+		}
 		v = v[:idx]
 	}
 	parts := strings.Split(v, ".")
 	if len(parts) != 3 {
 		return false
+	}
+	for _, p := range parts {
+		if !isASCIIDigits(p) {
+			return false
+		}
 	}
 	major, err1 := strconv.Atoi(parts[0])
 	minor, err2 := strconv.Atoi(parts[1])
@@ -64,6 +76,18 @@ func SupportsCol(version string) bool {
 		return prerelease == ""
 	}
 	return false
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // MeasureTree parses a serialized UiTree JSON payload and measures Codex hard-ceiling metrics.
@@ -143,20 +167,26 @@ func enforceLimits(root *element, ellipsis string) ([]byte, error) {
 		return raw, nil
 	}
 
-	// 1. Prune trailing children/rows so node count stays <= MaxNodes - 4 (leaving room for ellipsis).
-	pruneExcessNodes(root, MaxNodes-4, ellipsis)
-	if raw, ok := tryMarshalWithinLimits(root); ok {
-		return raw, nil
+	// 1. Only prune nodes when node count actually exceeds MaxNodes.
+	nodes, _, leafBytes := measureElement(root)
+	if nodes > MaxNodes {
+		pruneExcessNodes(root, MaxNodes-4, ellipsis)
+		if raw, ok := tryMarshalWithinLimits(root); ok {
+			return raw, nil
+		}
 	}
 
-	// 2. Cap total leaf UTF-8 bytes to MaxLeafUTF8Bytes - 64.
-	capLeafBytes(root, MaxLeafUTF8Bytes-64, ellipsis)
-	if raw, ok := tryMarshalWithinLimits(root); ok {
-		return raw, nil
+	// 2. Only cap leaf bytes when leaf UTF-8 actually exceeds MaxLeafUTF8Bytes.
+	_, _, leafBytes = measureElement(root)
+	if leafBytes > MaxLeafUTF8Bytes {
+		capLeafBytes(root, MaxLeafUTF8Bytes-64, ellipsis)
+		if raw, ok := tryMarshalWithinLimits(root); ok {
+			return raw, nil
+		}
 	}
 
-	// 3. Iteratively drop trailing children from the deepest/last rows until JSON fits <= MaxJSONBytes.
-	for attempt := 0; attempt < 128; attempt++ {
+	// 3. Iteratively drop trailing children (penetrating single-child wrapper containers) until JSON fits <= MaxJSONBytes.
+	for attempt := 0; attempt < MaxNodes*2; attempt++ {
 		if !dropLastLeafOrRow(root) {
 			break
 		}
@@ -300,8 +330,13 @@ func dropLastLeafOrRow(el *element) bool {
 		return false
 	}
 	last := el.Children[len(el.Children)-1]
-	if sub, ok := last.(*element); ok && len(sub.Children) > 1 {
+	// Descend into container children even when len(sub.Children) == 1 (e.g. col -> [row0] -> [leftRow])
+	// so large link lists inside nested rows are trimmed instead of collapsing the whole tree to plain text.
+	if sub, ok := last.(*element); ok && (sub.Type == "col" || sub.Type == "row") && len(sub.Children) > 0 {
 		if dropLastLeafOrRow(sub) {
+			if len(sub.Children) == 0 {
+				el.Children = el.Children[:len(el.Children)-1]
+			}
 			return true
 		}
 	}
@@ -316,16 +351,43 @@ func appendEllipsis(el *element, ellipsis string) {
 	if el == nil {
 		return
 	}
-	if el.Type == "row" {
-		el.Children = append(el.Children, ellipsis)
-		return
+	target := findEllipsisRow(el)
+	if target != nil {
+		target.Children = append(target.Children, ellipsis)
 	}
-	if el.Type == "col" && len(el.Children) > 0 {
-		if lastRow, ok := el.Children[len(el.Children)-1].(*element); ok && lastRow.Type == "row" {
-			lastRow.Children = append(lastRow.Children, ellipsis)
-			return
+}
+
+// findEllipsisRow locates the deepest trailing content row (without justify="between" or outer multi-row gap)
+// so appending an ellipsis never breaks two-column alignment or inserts bogus gaps.
+func findEllipsisRow(el *element) *element {
+	if el == nil {
+		return nil
+	}
+	if el.Type == "col" {
+		for i := len(el.Children) - 1; i >= 0; i-- {
+			if sub, ok := el.Children[i].(*element); ok {
+				if found := findEllipsisRow(sub); found != nil {
+					return found
+				}
+			}
 		}
+		return nil
 	}
+	if el.Type == "row" {
+		rp, _ := el.Props.(*rowProps)
+		// If this row wraps child rows (justify="between" or legacy multi-row gap > 0), descend into the last child row.
+		if rp != nil && (rp.Justify != "" || rp.Gap > 0) {
+			for i := len(el.Children) - 1; i >= 0; i-- {
+				if sub, ok := el.Children[i].(*element); ok && sub.Type == "row" {
+					if found := findEllipsisRow(sub); found != nil {
+						return found
+					}
+				}
+			}
+		}
+		return el
+	}
+	return nil
 }
 
 func flattenText(v any) string {

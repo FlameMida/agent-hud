@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/cache"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/jsonc"
 	"github.com/maverick/agent-hud/internal/app"
+	"github.com/maverick/agent-hud/internal/domain/hud"
 	"github.com/maverick/agent-hud/internal/domain/layout"
 	"github.com/maverick/agent-hud/internal/port"
 )
@@ -121,4 +123,69 @@ func TestCodexFullSnapshotAndFiveMinuteProviderQuotaSharing(t *testing.T) {
 	if strings.Contains(plainOR, "42%") {
 		t.Fatalf("codex openrouter leaked provider-openai 42%% snapshot:\n%s", plainOR)
 	}
+
+	// Flush ledger and verify host-namespaced key "codex:thr-1" is persisted to daily-cost.json.
+	if err := ledger.Flush(time.Now()); err != nil {
+		t.Fatalf("ledger flush failed: %v", err)
+	}
+	ledgerRaw, err := os.ReadFile(filepath.Join(cacheDir, "daily-cost.json"))
+	if err != nil {
+		t.Fatalf("read daily-cost.json: %v", err)
+	}
+	if !strings.Contains(string(ledgerRaw), `"codex:thr-1"`) {
+		t.Fatalf("daily-cost.json missing host-namespaced codex:thr-1 key:\n%s", string(ledgerRaw))
+	}
+
+	// 4. Verify PreviewService applies hostOverrides.codex.theme to output (R2-M5).
+	if err := cfgStore.Set(false, tmp, map[string]string{"hostOverrides.codex.theme.colors.model": "#12AB34"}); err != nil {
+		t.Fatalf("set hostOverrides.codex.theme.colors.model failed: %v", err)
+	}
+	prevSvc := app.NewPreviewService(cfgStore, layout.NewBuilder(tr), ansi.NewEmitter(), tr)
+	prevSvc.SetNamedEmitter("uitree", nil)
+	// Reuse ansi emitter to verify hostOverrides theme is applied when Emit is called.
+	prevAnsi, err := prevSvc.Preview(context.Background(), port.PreviewRequest{
+		HostID: "codex",
+		Width:  120,
+		CWD:    tmp,
+	})
+	if err != nil {
+		t.Fatalf("preview codex failed: %v", err)
+	}
+	// #12AB34 -> RGB 18;171;52
+	if !strings.Contains(string(prevAnsi), "38;2;18;171;52") {
+		t.Fatalf("PreviewService did not apply hostOverrides.codex.theme.colors.model=#12AB34:\n%q", string(prevAnsi))
+	}
+
+	// 5. Verify a panicking collector's partial mutation is discarded and never merged (R2-M1).
+	panicSvc := app.NewRenderService(
+		map[string]port.HostNormalizer{"codex": codex.NewNormalizer()},
+		cfgStore,
+		[]port.Collector{panickingCollector{}},
+		nil,
+		nil,
+		layout.NewBuilder(tr),
+		ansi.NewEmitter(),
+		tr,
+	)
+	pOut, err := panicSvc.Render(context.Background(), port.RenderRequest{
+		HostID:        "codex",
+		RawStdin:      codexRaw,
+		WidthOverride: 120,
+		CWD:           tmp,
+	})
+	if err != nil {
+		t.Fatalf("render with panicking collector failed: %v", err)
+	}
+	if strings.Contains(string(pOut), "corrupted-panic-branch") {
+		t.Fatalf("panicking collector partial mutation leaked into output: %q", string(pOut))
+	}
+}
+
+type panickingCollector struct{}
+
+func (panickingCollector) Name() string         { return "panic-test" }
+func (panickingCollector) RequiredBy() []string { return []string{"git"} }
+func (panickingCollector) Collect(_ context.Context, st *hud.CanonicalState) error {
+	st.Git = &hud.GitInfo{Branch: "corrupted-panic-branch"}
+	panic("boom")
 }

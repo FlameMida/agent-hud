@@ -3,6 +3,7 @@ package uitree
 import (
 	"net/url"
 	"strings"
+	"unicode"
 
 	"github.com/maverick/agent-hud/internal/domain/config"
 	"github.com/maverick/agent-hud/internal/domain/layout"
@@ -257,18 +258,23 @@ func spansToChildren(spans []layout.Span, theme config.ThemeSpec) []any {
 }
 
 // sanitizeCodexLinkHref enforces Codex LinkHref rules:
-// absolute HTTP(S) URL without control characters, at most 8 KiB in UTF-8.
+// absolute HTTP(S) URL with non-empty hostname, no userinfo, no control/whitespace characters, at most 8 KiB UTF-8.
 func sanitizeCodexLinkHref(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || len(trimmed) > MaxLinkHrefBytes {
 		return ""
+	}
+	for _, r := range trimmed {
+		if unicode.IsSpace(r) {
+			return ""
+		}
 	}
 	cleaned := layout.SanitizeText(trimmed)
 	if cleaned != trimmed || len(cleaned) > MaxLinkHrefBytes {
 		return ""
 	}
 	parsed, err := url.Parse(cleaned)
-	if err != nil || parsed.Host == "" {
+	if err != nil || parsed.Hostname() == "" || parsed.User != nil {
 		return ""
 	}
 	scheme := strings.ToLower(parsed.Scheme)

@@ -71,32 +71,44 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	}
 
 	type lineResult struct {
-		line []byte
-		err  error
+		line             []byte
+		err              error
+		eofAfterOversize bool
 	}
-	linesCh := make(chan lineResult, 4)
+	serveDone := make(chan struct{})
+	defer close(serveDone)
+
+	linesCh := make(chan lineResult, 1)
 	go func() {
 		defer close(linesCh)
 		br := bufio.NewReaderSize(r, 64*1024)
 		for {
-			line, err := readBoundedLine(br, maxFrameBytes)
+			line, eofAfter, err := readBoundedLine(br, maxFrameBytes)
 			select {
-			case linesCh <- lineResult{line: line, err: err}:
+			case linesCh <- lineResult{line: line, err: err, eofAfterOversize: eofAfter}:
 			case <-ctx.Done():
 				return
+			case <-serveDone:
+				return
 			}
-			if err != nil && !errors.Is(err, errFrameTooLarge) {
+			if err != nil && (!errors.Is(err, errFrameTooLarge) || eofAfter) {
 				return
 			}
 		}
 	}()
 
 	for {
+		if ctx.Err() != nil {
+			return nil
+		}
 		select {
 		case <-ctx.Done():
 			return nil
 		case res, ok := <-linesCh:
 			if !ok {
+				return nil
+			}
+			if ctx.Err() != nil {
 				return nil
 			}
 			if errors.Is(res.err, errFrameTooLarge) {
@@ -106,6 +118,9 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 					Error:   &rpcError{Code: codeParseError, Message: "Parse error: frame too large"},
 				}); wErr != nil {
 					return wErr
+				}
+				if res.eofAfterOversize {
+					return nil
 				}
 				continue
 			}
@@ -130,23 +145,23 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 }
 
 func (s *Server) handleLine(ctx context.Context, raw []byte) (rpcResponse, bool) {
-	var envelope map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &envelope); err != nil {
+	if !json.Valid(raw) {
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      json.RawMessage("null"),
 			Error:   &rpcError{Code: codeParseError, Message: "Parse error"},
 		}, true
 	}
-
-	idRaw, hasID := envelope["id"]
-	if envelope == nil {
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &envelope); err != nil || envelope == nil {
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      json.RawMessage("null"),
 			Error:   &rpcError{Code: codeInvalidRequest, Message: "Invalid Request"},
 		}, true
 	}
+
+	idRaw, hasID := envelope["id"]
 
 	var method string
 	if mRaw, ok := envelope["method"]; !ok || json.Unmarshal(mRaw, &method) != nil || method == "" {
@@ -366,26 +381,30 @@ func (s *Server) writeResp(w io.Writer, resp rpcResponse) error {
 	return err
 }
 
-func readBoundedLine(br *bufio.Reader, limit int) ([]byte, error) {
+func readBoundedLine(br *bufio.Reader, limit int) ([]byte, bool, error) {
 	var buf []byte
 	for {
 		frag, err := br.ReadSlice('\n')
 		if len(buf)+len(frag) > limit {
+			eofAfter := err != nil && !errors.Is(err, bufio.ErrBufferFull)
 			// Discard the remainder of the oversized line cleanly so subsequent requests still parse.
 			if errors.Is(err, bufio.ErrBufferFull) {
 				for {
 					_, dErr := br.ReadSlice('\n')
 					if !errors.Is(dErr, bufio.ErrBufferFull) {
+						if dErr != nil {
+							eofAfter = true
+						}
 						break
 					}
 				}
 			}
-			return nil, errFrameTooLarge
+			return nil, eofAfter, errFrameTooLarge
 		}
 		buf = append(buf, frag...)
 		if errors.Is(err, bufio.ErrBufferFull) {
 			continue
 		}
-		return buf, err
+		return buf, false, err
 	}
 }

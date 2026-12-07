@@ -262,6 +262,15 @@ func TestMCPSlowCollectorSubSecondDegradeMalformedMetaAndFlushOnEOF(t *testing.T
 	if resps[1].Error != nil {
 		t.Fatalf("id=11 malformed _meta must not return JSON-RPC error, got %+v", resps[1].Error)
 	}
+	var badMetaRes struct {
+		Contents []struct {
+			MimeType string `json:"mimeType"`
+			Text     string `json:"text"`
+		} `json:"contents"`
+	}
+	if err := json.Unmarshal(resps[1].Result, &badMetaRes); err != nil || len(badMetaRes.Contents) != 1 || badMetaRes.Contents[0].MimeType != "application/json" || !json.Valid([]byte(badMetaRes.Contents[0].Text)) {
+		t.Fatalf("id=11 malformed _meta expected valid application/json UiTree fallback, got %s", string(resps[1].Result))
+	}
 
 	// #12: unknown URI -> -32602.
 	if resps[2].Error == nil || resps[2].Error.Code != -32602 {
@@ -281,5 +290,75 @@ func TestMCPSlowCollectorSubSecondDegradeMalformedMetaAndFlushOnEOF(t *testing.T
 	// Flush must have been called on EOF shutdown.
 	if ledger.flushes.Load() < 1 {
 		t.Fatalf("expected LedgerStore.Flush to be called on EOF shutdown")
+	}
+}
+
+func TestMCPReviewEdgeCasesNonObjectJSONUnknownToolCancelFlushAndWriteErr(t *testing.T) {
+	ledger := &spyLedger{}
+	srv := mcp.NewServer(mcp.Options{
+		Version: "0.1.0",
+		Ledger:  ledger,
+	})
+
+	// 1. Valid non-object JSON ([] / 123) must return -32600 Invalid Request (not -32700 Parse error),
+	//    and unknown tool on tools/call must return -32602.
+	in := strings.Join([]string{
+		`[]`,
+		`{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"other-tool"}}`,
+		`{"jsonrpc":"2.0","id":22,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":23,"method":"resources/list"}`,
+		`{"jsonrpc":"2.0","id":24,"method":"resources/templates/list"}`,
+	}, "\n") + "\n"
+	var out bytes.Buffer
+	if err := srv.Serve(context.Background(), strings.NewReader(in), &out); err != nil {
+		t.Fatalf("Serve failed: %v", err)
+	}
+	resps := decodeLines(t, out.Bytes())
+	if len(resps) != 5 {
+		t.Fatalf("got %d responses, want 5", len(resps))
+	}
+	if resps[0].Error == nil || resps[0].Error.Code != -32600 {
+		t.Fatalf("non-object valid JSON [] expected -32600, got %+v", resps[0].Error)
+	}
+	if resps[1].Error == nil || resps[1].Error.Code != -32602 {
+		t.Fatalf("unknown tool expected -32602, got %+v", resps[1].Error)
+	}
+	if resps[2].Error != nil || string(resps[2].Result) != "{}" {
+		t.Fatalf("ping unexpected: err=%+v res=%s", resps[2].Error, string(resps[2].Result))
+	}
+	if resps[3].Error != nil || !strings.Contains(string(resps[3].Result), mcp.ResourceURI) {
+		t.Fatalf("resources/list unexpected: err=%+v res=%s", resps[3].Error, string(resps[3].Result))
+	}
+	if resps[4].Error != nil || !strings.Contains(string(resps[4].Result), "resourceTemplates") {
+		t.Fatalf("resources/templates/list unexpected: err=%+v res=%s", resps[4].Error, string(resps[4].Result))
+	}
+
+	// 2. Context cancellation while idle on pipe MUST exit promptly and Flush ledger.
+	ledgerCancel := &spyLedger{}
+	srvCancel := mcp.NewServer(mcp.Options{Version: "0.1.0", Ledger: ledgerCancel})
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = pw.Close()
+		_ = pr.Close()
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- srvCancel.Serve(ctx, pr, &bytes.Buffer{})
+	}()
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Serve after cancel returned error: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("Serve did not exit promptly after context cancel")
+	}
+	if ledgerCancel.flushes.Load() < 1 {
+		t.Fatalf("expected Flush on context cancel")
 	}
 }

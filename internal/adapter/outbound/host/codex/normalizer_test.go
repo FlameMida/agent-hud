@@ -91,8 +91,8 @@ func TestCodexFullSnapshotNormalization(t *testing.T) {
 	if st.Context.Used != 40000 || st.Context.Limit != 200000 || !st.Context.HasLimit || st.Context.UsedPct != 20 || !st.Context.HasPct {
 		t.Fatalf("Context = %+v", st.Context)
 	}
-	if st.Tokens == nil || st.Tokens.Total != 125000 || st.Tokens.CacheRatio == nil || st.Tokens.CacheRatio.UsedPct != 80 {
-		t.Fatalf("Tokens = %+v", st.Tokens)
+	if st.Tokens == nil || st.Tokens.Total != 125000 || st.Tokens.CacheRatio == nil || st.Tokens.CacheRatio.UsedPct != 80 || st.Tokens.CacheRatio.HasLimit {
+		t.Fatalf("Tokens = %+v (want CacheRatio.UsedPct=80, HasLimit=false)", st.Tokens)
 	}
 	if st.Cost == nil || !st.Cost.HasSession || st.Cost.SessionUSD != 0.35 {
 		t.Fatalf("Cost = %+v", st.Cost)
@@ -161,5 +161,25 @@ func TestCodexMissingOptionalFieldsAndMalformedJSON(t *testing.T) {
 	}
 	if corrupt.HostID != "codex" || corrupt.Workspace.CWD != "/tmp/fallback" {
 		t.Fatalf("corrupt fallback = %+v", corrupt)
+	}
+
+	// Missing used_tokens with used_percentage + context_window_size MUST back-compute Used (no "20% (0/200k)").
+	pctOnly, _ := norm.Normalize([]byte(`{
+		"thread": {
+			"usage": { "context": { "context_window_size": 200000, "used_percentage": 20 } }
+		}
+	}`), nil)
+	if pctOnly.Context.Used != 40000 || !pctOnly.Context.HasLimit || !pctOnly.Context.HasPct {
+		t.Fatalf("expected back-computed Used=40000, got %+v", pctOnly.Context)
+	}
+
+	// Negative used_tokens MUST NOT set HasPct=true with 0%.
+	negTok, _ := norm.Normalize([]byte(`{
+		"thread": {
+			"usage": { "context": { "context_window_size": 200000, "used_tokens": -5 } }
+		}
+	}`), nil)
+	if negTok.Context.HasPct {
+		t.Fatalf("negative used_tokens must not mark HasPct=true: %+v", negTok.Context)
 	}
 }

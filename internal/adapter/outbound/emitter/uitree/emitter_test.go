@@ -258,6 +258,99 @@ func TestUiTreeLinkGuardSanitizationAndHardLimits(t *testing.T) {
 	}
 }
 
+func TestUiTreeReviewEdgeCases(t *testing.T) {
+	e := uitree.NewEmitter()
+
+	// 1. SemVer build metadata with hyphen ("0.174.0+build-1") MUST return true; empty prerelease ("0.174.0-") MUST return false.
+	if !uitree.SupportsCol("0.174.0+build-1") {
+		t.Fatalf("SupportsCol(0.174.0+build-1) = false, want true")
+	}
+	for _, bad := range []string{"0.174.0-", "+0.+174.+0", "0.174.0+"} {
+		if uitree.SupportsCol(bad) {
+			t.Fatalf("SupportsCol(%q) = true, want false", bad)
+		}
+	}
+
+	// 2. R2-H4: Single-child wrapper descent when 20 x 4KiB https links exceed 64KiB JSON
+	//    must trim links inside the row rather than collapsing the entire styled tree to a plain string!
+	var linkSegs []layout.SegmentNode
+	for i := 0; i < 20; i++ {
+		href := fmt.Sprintf("https://example.com/item/%02d/%s", i, strings.Repeat("a", 4000))
+		linkSegs = append(linkSegs, layout.SegmentNode{
+			ID: fmt.Sprintf("l%d", i),
+			Spans: []layout.Span{
+				{Kind: layout.SpanLink, Text: fmt.Sprintf("L%d", i), URL: href, Role: layout.RoleAccent},
+			},
+		})
+	}
+	hugeLinksIR := layout.LayoutIR{
+		HostVersion: "0.174.0",
+		Separator:   " │ ",
+		Rows: []layout.RowNode{
+			{
+				Left:  linkSegs,
+				Right: []layout.SegmentNode{{ID: "r", Spans: []layout.Span{{Kind: layout.SpanText, Text: "$1.00"}}}},
+			},
+			{
+				Left: []layout.SegmentNode{{ID: "r2", Spans: []layout.Span{{Kind: layout.SpanText, Text: "row2"}}}},
+			},
+		},
+	}
+	rawLinks, err := e.Emit(hugeLinksIR, config.DefaultTheme(), 120)
+	if err != nil {
+		t.Fatalf("Emit hugeLinksIR failed: %v", err)
+	}
+	var parsedLinks map[string]any
+	if err := json.Unmarshal(rawLinks, &parsedLinks); err != nil {
+		t.Fatalf("hugeLinksIR collapsed to plain string instead of trimming structured tree: %s", string(rawLinks[:min(len(rawLinks), 200)]))
+	}
+	statsLinks, err := uitree.MeasureTree(rawLinks)
+	if err != nil || statsLinks.JSONBytes > uitree.MaxJSONBytes || statsLinks.NonNullNodes > uitree.MaxNodes {
+		t.Fatalf("hugeLinksIR stats out of bounds: %+v err=%v", statsLinks, err)
+	}
+
+	// 3. R2-M4: URL security guard (reject empty hostname https://:8080/x, userinfo https://a@b.com, whitespace; allow http://; strip U+2028/U+2029).
+	urlIR := layout.LayoutIR{
+		HostVersion: "0.174.0",
+		Rows: []layout.RowNode{
+			{
+				Left: []layout.SegmentNode{
+					{ID: "u1", Spans: []layout.Span{{Kind: layout.SpanLink, Text: "emptyhost", URL: "https://:8080/x"}}},
+					{ID: "u2", Spans: []layout.Span{{Kind: layout.SpanLink, Text: "userinfo", URL: "https://github.com@evil.com/pr"}}},
+					{ID: "u3", Spans: []layout.Span{{Kind: layout.SpanLink, Text: "space", URL: "https://example.com/a b"}}},
+					{ID: "u4", Spans: []layout.Span{{Kind: layout.SpanLink, Text: "httpok", URL: "http://localhost:8080/ok"}}},
+					{ID: "u5", Spans: []layout.Span{{Kind: layout.SpanText, Text: "line\u2028sep\u2029clean"}}},
+				},
+			},
+		},
+	}
+	rawURL, _ := e.Emit(urlIR, config.DefaultTheme(), 120)
+	sURL := string(rawURL)
+	for _, blocked := range []string{"https://:8080/x", "github.com@evil.com", "https://example.com/a b"} {
+		if strings.Contains(sURL, blocked) {
+			t.Fatalf("unsafe URL %q must not be emitted as link: %s", blocked, sURL)
+		}
+	}
+	if !strings.Contains(sURL, `"http://localhost:8080/ok"`) {
+		t.Fatalf("valid http:// link should be preserved: %s", sURL)
+	}
+	if strings.ContainsRune(sURL, '\u2028') || strings.ContainsRune(sURL, '\u2029') {
+		t.Fatalf("Unicode line/paragraph separators leaked: %s", sURL)
+	}
+
+	// 4. Empty IR -> null; Right-only row -> justify="end".
+	rawEmpty, _ := e.Emit(layout.LayoutIR{}, config.DefaultTheme(), 120)
+	if string(rawEmpty) != "null" {
+		t.Fatalf("empty IR = %q, want null", string(rawEmpty))
+	}
+	rawRight, _ := e.Emit(layout.LayoutIR{
+		Rows: []layout.RowNode{{Right: []layout.SegmentNode{{ID: "c", Spans: []layout.Span{{Kind: layout.SpanText, Text: "$0.10"}}}}}},
+	}, config.DefaultTheme(), 120)
+	if !strings.Contains(string(rawRight), `"justify":"end"`) {
+		t.Fatalf("Right-only row missing justify=end: %s", string(rawRight))
+	}
+}
+
 func collectAllColors(t *testing.T, raw []byte) []string {
 	t.Helper()
 	var v any
