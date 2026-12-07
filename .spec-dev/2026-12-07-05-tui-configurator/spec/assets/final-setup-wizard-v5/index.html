@@ -1,0 +1,657 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head><script>window.__PREVIEW_ARCHIVED__=true;</script>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>定稿屏 2 (v5)：agent-hud setup 分步引导向导</title>
+  <style>
+    :root {
+      --page-bg: #f4f5f8; --page-card: #ffffff; --page-border: #d5d9e2;
+      --page-text: #1c2029; --page-muted: #5a6478; --page-accent: #1d63dc;
+      --page-pill: #eef2f8; --banner-bg: #eef4ff; --banner-border: #c4d7ff;
+    }
+    html[data-theme="dark"] {
+      --page-bg: #11131a; --page-card: #191d28; --page-border: #2c3347;
+      --page-text: #e6ebf5; --page-muted: #93a0ba; --page-accent: #7aa2f7;
+      --page-pill: #23293a; --banner-bg: #1a2338; --banner-border: #32466e;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+      background: var(--page-bg); color: var(--page-text);
+      padding: 18px 22px 32px; line-height: 1.5;
+    }
+    .topbar { max-width: 1100px; margin: 0 auto 14px; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .topbar h1 { font-size: 1.12rem; font-weight: 700; }
+    .topbar .meta { font-size: 0.84rem; color: var(--page-muted); }
+    .btn {
+      appearance: none; border: 1px solid var(--page-border); background: var(--page-pill);
+      color: var(--page-text); border-radius: 6px; padding: 5px 10px; font-size: 0.8rem;
+      cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 5px;
+    }
+    .btn:hover { border-color: var(--page-accent); }
+    .sim-note {
+      max-width: 1100px; margin: 0 auto 14px; background: var(--banner-bg);
+      border: 1px solid var(--banner-border); border-radius: 8px; padding: 8px 12px;
+      font-size: 0.8rem; color: var(--page-muted);
+    }
+    .sim-note strong { color: var(--page-text); }
+
+    .terminal-shell {
+      max-width: 1100px; margin: 0 auto; background: #13161f; color: #d8dee9;
+      border: 1px solid #2e364c; border-radius: 11px; overflow: hidden;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "PingFang SC", monospace;
+      font-size: 12.5px; line-height: 1.5; box-shadow: 0 14px 36px rgba(0,0,0,0.28);
+      position: relative;
+    }
+    .term-header { background: #1a1f2c; border-bottom: 1px solid #2c3449; padding: 8px 14px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .term-title { color: #eef2ff; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+    .term-dots { display: inline-flex; gap: 5px; }
+    .term-dots span { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+    .dot-r { background: #f7768e; } .dot-y { background: #e0af68; } .dot-g { background: #9ece6a; }
+
+    .stepper { display: flex; gap: 8px; padding: 10px 16px; background: #171b26; border-bottom: 1px solid #2c3449; flex-wrap: wrap; }
+    .step-pill { padding: 3px 10px; border-radius: 999px; border: 1px solid #303952; color: #7d88ad; font-size: 11px; cursor: pointer; background: transparent; font-family: inherit; }
+    .step-pill.active { background: #24365c; border-color: #7aa2f7; color: #ffffff; font-weight: 700; }
+    .step-pill.done { border-color: #365c43; color: #9ece6a; }
+
+    .live-strip { background: #0d1017; border-bottom: 1px solid #2c3449; padding: 9px 16px; }
+    .strip-label { color: #7d88ad; font-size: 10.5px; margin-bottom: 4px; }
+    .hud-box { background: #111520; border: 1px solid #2a3247; border-radius: 6px; padding: 6px 10px; overflow-x: auto; white-space: nowrap; }
+    .hud-row { display: flex; justify-content: space-between; gap: 16px; }
+    .c-ok { color: #9ece6a; } .c-warn { color: #e0af68; } .c-model { color: #7aa2f7; font-weight: 700; }
+    .c-proj { color: #2ac3de; } .c-git { color: #bb9af7; } .c-muted { color: #7982a9; }
+    .c-accent { color: #7dcfff; font-weight: 700; } .c-sep { color: #414868; } .c-num { color: #f0f4ff; font-weight: 700; }
+
+    .wizard-body { padding: 18px 22px; min-height: 310px; }
+    .huh-group { border-left: 3px solid #7aa2f7; padding-left: 14px; margin-bottom: 14px; }
+    .huh-title { color: #eef2ff; font-weight: 700; font-size: 14px; margin-bottom: 2px; }
+    .huh-prop { color: #6c789e; font-size: 10.5px; margin-bottom: 8px; }
+    .huh-desc { color: #8c97ba; font-size: 12px; margin-bottom: 12px; }
+    .choice-list { display: flex; flex-direction: column; gap: 6px; max-width: 720px; }
+    .choice-item {
+      border: 1px solid #2e3750; background: #181c28; color: #c0caf5;
+      padding: 7px 11px; border-radius: 6px; cursor: pointer;
+      display: flex; justify-content: space-between; align-items: center; gap: 10px;
+      text-align: left; font-family: inherit; font-size: 12px;
+    }
+    .choice-item.selected { border-color: #7aa2f7; background: #223254; color: #ffffff; font-weight: 700; }
+    .host-row {
+      border: 1px solid #2e3750; background: #181c28; padding: 8px 12px; border-radius: 6px;
+      margin-bottom: 7px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
+    }
+    .host-row.checked { border-color: #7aa2f7; background: #1e2a45; }
+    .tag { padding: 2px 7px; border-radius: 4px; font-size: 10.5px; font-weight: 700; }
+    .tag-ok { background: #1c3626; color: #9ece6a; }
+    .tag-idle { background: #232a3c; color: #9aa5ce; }
+    .tag-foreign { background: #4a3519; color: #e0af68; }
+
+    .wizard-actions {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 12px 22px; border-top: 1px solid #2c3449; background: #171b26; gap: 10px; flex-wrap: wrap;
+    }
+    .tbtn {
+      background: #1f2638; border: 1px solid #384463; color: #c0caf5;
+      font-family: inherit; font-size: 12px; padding: 5px 12px; border-radius: 5px;
+      cursor: pointer; text-decoration: none;
+    }
+    .tbtn.primary { background: #2e4b85; border-color: #7aa2f7; color: #ffffff; font-weight: 700; }
+    .tbtn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+    .modal-backdrop { position: absolute; inset: 0; background: rgba(8,10,16,0.8); display: none; align-items: center; justify-content: center; padding: 18px; z-index: 20; }
+    .modal-backdrop.open { display: flex; }
+    .modal-box { background: #191e2c; border: 1px solid #e0af68; border-radius: 8px; max-width: 560px; width: 100%; padding: 16px 18px; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div>
+      <h1>定稿屏 2 (v5)：<code>agent-hud setup</code> 首次运行分步引导向导（<code>Huh v2</code>）</h1>
+      <div class="meta">全 5 步完整五语实时切换 + 每项双行标注配置属性名 · 含末步 4 宿主安全检测与第三方 statusLine 冲突保护</div>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;">
+      <a class="btn" href="/screen/final-tui-overview-v5.html">← 返回定稿总览</a>
+      <a class="btn" href="/screen/final-inspect-popup-v5.html">定稿屏 3：inspect 弹窗 →</a>
+      <button class="btn" onclick="togglePageTheme()">切换页面浅/深色</button>
+    </div>
+  </div>
+
+  <div class="sim-note">
+    <strong>v4 修正</strong>：Step 1–5 全部步骤标题、选项值、宿主状态与完成页均随所选语言 100% 切换，并在每组下方标注对应配置属性路径（<code>locale</code> / <code>preset</code> / <code>metrics.default.*</code> / <code>theme.icons</code> / <code>cost.currency</code>）。
+  </div>
+
+  <div class="terminal-shell">
+    <div class="term-header">
+      <div class="term-title">
+        <span class="term-dots"><span class="dot-r"></span><span class="dot-y"></span><span class="dot-g"></span></span>
+        <span id="wizTitle"></span>
+      </div>
+      <span class="c-muted" id="stepCounter"></span>
+    </div>
+    <div class="stepper" id="stepper"></div>
+    <div class="live-strip">
+      <div class="strip-label" id="stripLabel"></div>
+      <div class="hud-box" id="wizardPreview"></div>
+    </div>
+    <div class="wizard-body" id="wizardBody"></div>
+    <div class="wizard-actions">
+      <div>
+        <button class="tbtn" id="prevBtn" onclick="prevStep()"></button>
+        <button class="tbtn" id="skipWireBtn" style="display:none;margin-left:6px;" onclick="finishWizard(true)"></button>
+      </div>
+      <div><button class="tbtn primary" id="nextBtn" onclick="nextStep()"></button></div>
+    </div>
+
+    <div class="modal-backdrop" id="foreignModal">
+      <div class="modal-box">
+        <div style="color:#e0af68;font-weight:700;margin-bottom:8px;" id="fmTitle"></div>
+        <div style="color:#c0caf5;font-size:12px;margin-bottom:14px;" id="fmBody"></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;" id="fmActions"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const WIZ_I18N = {
+      "zh-CN": {
+        title: "agent-hud setup · 快速引导配置向导",
+        strip: "实时 HUD 预览（随向导选择即时刷新 · 120 列）",
+        steps: ["1 语言", "2 布局预设", "3 指标与柱状图", "4 图标与币种", "5 检测并绑定宿主"],
+        prev: "← 上一步 (Shift+Tab)", next: "下一步 (Enter) →",
+        finish: "保存配置并绑定所选宿主 (Enter) ✓", skip: "跳过宿主绑定，仅保存 config.jsonc",
+        done: "初始化完成",
+        s1t: "第 1 步 · 选择界面语言与状态栏短标签语言", s1d: "点击切换即可立即预览五语界面与状态栏短标签。",
+        hudLbl: "状态栏短标签语言", hudInherit: "跟随界面语言 (inherit)", hudEn: "固定紧凑英文 (en)",
+        s2t: "第 2 步 · 选择状态栏布局预设", s2d: "完成后随时可在 agent-hud config 中逐行增删模块。",
+        presets: [["full","全景三行 — 完整状态、配额吞吐与工具任务"],["compact","紧凑两行 — 核心状态 + 配额与活动摘要"],["minimal","精简单行 — 模型、上下文、项目、Git 与费用"],["zen","极简专注 — 仅状态、模型与上下文"]],
+        s3t: "第 3 步 · 选择数值格式与柱状图样式", s3d: "两个维度完全正交，后续也可对单模块（context/quota/cache）分别覆写。",
+        vFmts: [["both","百分比 + 分数双显：10% (100k/1M)"],["fraction","紧凑分数：100k/1M"],["percent","纯百分比：10%"],["none","隐藏数值（仅显示柱状图）"]],
+        bStyles: [["bar","水平进度条 (█░)"],["blocks","阶梯分格柱 (▰▱)"],["none","纯数字无柱状图"]],
+        s4t: "第 4 步 · 选择图标风格与离线费用币种", s4d: "费用按本地汇率离线换算，零网络请求。",
+        icons: [["unicode","Unicode 通用图标（免装字体）"],["nerd","Nerd Font 图标"],["ascii","纯 ASCII 字符 (#-/|)"]],
+        currencies: [["$","美元 ($ USD)"],["¥","人民币 (¥ CNY)"],["both","双币种 ($ / ¥)"]],
+        s5t: "第 5 步（可选）· 自动检测并安全绑定 Agent CLI 宿主", s5d: "复用 DoctorUseCase 检测 4 端；遇第三方 statusLine 绝不静默覆盖。",
+        tagWired: "✓ 已绑定", tagForeign: "⚠ 第三方已占用", tagIdle: "未绑定",
+        openStudio: "[Enter] 打开全屏配置工作室 (agent-hud config) →", restart: "重新体验向导",
+        fmTitle: "⚠ 检测到第三方 statusLine，需显式确认替换",
+        fmBody: "宿主 <code>agy</code> 当前已配置第三方命令。确认替换前会先备份至 <code>~/.local/share/agent-hud/backups/agy-statusline.json</code>（随时可用 <code>agent-hud unwire --host agy</code> 还原）。",
+        fmYes: "确认备份并替换 (--replace)", fmNo: "取消勾选 agy，仅绑定其余宿主"
+      },
+      "en": {
+        title: "agent-hud setup · Guided Setup Wizard",
+        strip: "LIVE HUD PREVIEW (updates immediately · 120 cols)",
+        steps: ["1 Language", "2 Layout Preset", "3 Metrics & Bars", "4 Icons & Cost", "5 Wire Hosts"],
+        prev: "← Back (Shift+Tab)", next: "Next (Enter) →",
+        finish: "Save Config & Wire Selected Hosts ✓", skip: "Skip Wiring (Save config.jsonc only)",
+        done: "Setup Complete",
+        s1t: "Step 1 · Choose UI Language & HUD Short-Label Language", s1d: "Click any language to translate all 5 steps and preview immediately.",
+        hudLbl: "HUD Short Labels", hudInherit: "Inherit UI Language (inherit)", hudEn: "Compact English (en)",
+        s2t: "Step 2 · Choose Layout Preset", s2d: "Customize individual rows and modules anytime in agent-hud config.",
+        presets: [["full","Full 3-Row — complete overview with tools & agents"],["compact","Compact 2-Row — daily coding essentials"],["minimal","Minimal 1-Row — core status, context, git & cost"],["zen","Zen 1-Row — status, model & context only"]],
+        s3t: "Step 3 · Choose Orthogonal Metric Format & Bar Style", s3d: "Value format and bar style combine freely and can be overridden per module later.",
+        vFmts: [["both","Percent + Fraction: 10% (100k/1M)"],["fraction","Compact Fraction: 100k/1M"],["percent","Percent Only: 10%"],["none","Hide Value (bar only)"]],
+        bStyles: [["bar","Horizontal Bar (█░)"],["blocks","Stepped Blocks (▰▱)"],["none","Numbers Only (none)"]],
+        s4t: "Step 4 · Choose Icon Set & Offline Cost Currency", s4d: "Currency conversion runs 100% offline with zero network calls.",
+        icons: [["unicode","Unicode (no extra font)"],["nerd","Nerd Font Icons"],["ascii","Pure ASCII (#-/|)"]],
+        currencies: [["$","USD ($)"],["¥","CNY (¥)"],["both","Dual ($ / ¥)"]],
+        s5t: "Step 5 (Optional) · Detect & Safely Wire Agent CLI Hosts", s5d: "Uses DoctorUseCase & WireUseCase; foreign statusLine requires explicit confirmation.",
+        tagWired: "✓ Wired", tagForeign: "⚠ Foreign Owner", tagIdle: "Unwired",
+        openStudio: "[Enter] Open TUI Config Studio (agent-hud config) →", restart: "Restart Wizard",
+        fmTitle: "⚠ Third-Party statusLine Detected — Explicit Confirmation Required",
+        fmBody: "Host <code>agy</code> has an existing third-party statusLine. Confirming backs it up to <code>backups/agy-statusline.json</code> before replacing.",
+        fmYes: "Back Up & Replace (--replace)", fmNo: "Uncheck agy & Wire Others Only"
+      }
+    };
+    // Provide localized variants for zh-TW / ja / ko cleanly falling back where identical
+    WIZ_I18N["zh-TW"] = Object.assign({}, WIZ_I18N["zh-CN"], {
+      title: "agent-hud setup · 快速引導精靈",
+      strip: "即時 HUD 預覽（120 欄）",
+      steps: ["1 語言", "2 版面預設", "3 指標與柱狀圖", "4 圖示與幣種", "5 偵測並綁定宿主"],
+      s1t: "第 1 步 · 選擇介面語言與狀態列短標籤", s2t: "第 2 步 · 選擇狀態列版面預設",
+      s3t: "第 3 步 · 選擇數值格式與柱狀圖樣式", s4t: "第 4 步 · 選擇圖示風格與幣種", s5t: "第 5 步（可選）· 偵測並綁定宿主",
+      done: "初始化完成"
+    });
+    WIZ_I18N["ja"] = Object.assign({}, WIZ_I18N["en"], {
+      title: "agent-hud setup · 初期セットアップウィザード",
+      strip: "ライブ HUD プレビュー（120桁）",
+      steps: ["1 言語", "2 プリセット", "3 指標とバー", "4 アイコンと通貨", "5 ホスト接続"],
+      prev: "← 戻る (Shift+Tab)", next: "次へ (Enter) →", finish: "保存してホストを接続 ✓", skip: "ホスト接続をスキップ",
+      done: "セットアップ完了",
+      s1t: "ステップ 1 · UI 言語と HUD 短縮ラベル言語", s2t: "ステップ 2 · レイアウトプリセットを選択",
+      s3t: "ステップ 3 · 数値形式とバー形式を選択", s4t: "ステップ 4 · アイコンと通貨を選択", s5t: "ステップ 5（任意）· ホストを自動検出して接続"
+    });
+    WIZ_I18N["ko"] = Object.assign({}, WIZ_I18N["en"], {
+      title: "agent-hud setup · 초기 설정 마법사",
+      strip: "실시간 HUD 미리보기 (120열)",
+      steps: ["1 언어", "2 프리셋", "3 지표 및 막대", "4 아이콘 및 통화", "5 호스트 연결"],
+      prev: "← 이전 (Shift+Tab)", next: "다음 (Enter) →", finish: "저장 및 선택 호스트 연결 ✓", skip: "호스트 연결 건너뛰기",
+      done: "설정 완료",
+      s1t: "1단계 · UI 언어 및 HUD 라벨 언어 선택", s2t: "2단계 · 레이아웃 프리셋 선택",
+      s3t: "3단계 · 숫자 형식 및 막대 스타일 선택", s4t: "4단계 · 아이콘 및 통화 선택", s5t: "5단계 (선택) · 호스트 자동 감지 및 연결"
+    });
+
+    const HUD_LBLS = {
+      "en": { working:"WORKING", ctx:"ctx", q5h:"5h", agents:"agents", tasks:"tasks" },
+      "zh-CN": { working:"运行中", ctx:"上下文", q5h:"5小时", agents:"子代理", tasks:"任务" },
+      "zh-TW": { working:"執行中", ctx:"上下文", q5h:"5小時", agents:"子代理", tasks:"任務" },
+      "ja": { working:"実行中", ctx:"文脈", q5h:"5時間", agents:"サブ", tasks:"タスク" },
+      "ko": { working:"실행중", ctx:"컨텍스트", q5h:"5시간", agents:"에이전트", tasks:"작업" }
+    };
+    const SPINS = ["⠋","⠙","⠹","⠸","⠼","⠴","⠦","⠧","⠇","⠏"];
+
+    const w = {
+      step: 0, done: false, tick: 0,
+      locale: "zh-CN", hudLocale: "inherit", preset: "full",
+      valueFormat: "both", barStyle: "bar", icons: "unicode", currency: "$",
+      hosts: {
+        claude: { status: "unwired", selected: true, foreign: false, path: "~/.claude/settings.json" },
+        agy:    { status: "foreign", selected: false, foreign: true, path: "~/.gemini/antigravity-cli/settings.json" },
+        pi:     { status: "wired",   selected: false, foreign: false, path: "~/.pi/agent/settings.json" },
+        codex:  { status: "unwired", selected: true, foreign: false, path: "~/.codex/config.toml" }
+      },
+      wiredSummary: []
+    };
+
+    function WT() { return WIZ_I18N[w.locale] || WIZ_I18N["en"]; }
+    function togglePageTheme() { const h = document.documentElement; h.setAttribute("data-theme", h.getAttribute("data-theme")==="dark"?"light":"dark"); }
+
+    function renderPreview() {
+      const ascii = w.icons === "ascii";
+      const sep = `<span class="c-sep">${ascii ? " | " : " │ "}</span>`;
+      const hk = w.hudLocale === "inherit" ? w.locale : w.hudLocale;
+      const lbl = HUD_LBLS[hk] || HUD_LBLS["en"];
+      const fc = ascii ? "#" : (w.barStyle === "blocks" ? "▰" : "█");
+      const ec = ascii ? "-" : (w.barStyle === "blocks" ? "▱" : "░");
+      const bar10 = w.barStyle === "none" ? "" : (fc + ec.repeat(9) + " ");
+      const bar75 = w.barStyle === "none" ? "" : (fc.repeat(8) + ec.repeat(2) + " ");
+      const ctxVal = w.valueFormat === "percent" ? "10%" : (w.valueFormat === "fraction" ? "100k/1M" : (w.valueFormat === "both" ? '10% <span class="c-muted">(100k/1M)</span>' : ""));
+      const money = w.currency === "¥" ? "¥3.46" : (w.currency === "both" ? "$0.48/¥3.46" : "$0.48");
+      const spin = ascii ? "*" : SPINS[w.tick % SPINS.length];
+      const row1Left = [`<span class="c-accent">${spin} ${lbl.working}</span>`, `<span class="c-model">Opus 4.6 (high)</span>`, `<span class="c-muted">${lbl.ctx} </span><span class="c-ok">${bar10}${ctxVal}</span>`];
+      if (w.preset !== "zen") row1Left.push(`<span class="c-proj">agent-hud</span>`, `<span class="c-git">${ascii?"git:":"⎇ "}main [+2 !3]</span>`);
+      const row1Right = w.preset === "zen" ? [] : [`<span class="c-muted">14m</span>`, `<span class="c-warn">${money}</span>`];
+      let html = `<div class="hud-row"><span>${row1Left.join(sep)}</span><span>${row1Right.join(sep)}</span></div>`;
+      if (w.preset === "full" || w.preset === "compact") html += `<div class="hud-row"><span><span class="c-muted">${lbl.q5h} </span><span class="c-warn">${bar75}${w.valueFormat==="none"?"":"75%"}</span> <span class="c-muted">(1h42m)</span>${sep}<span class="c-muted">tok </span><span class="c-num">142.5k</span></span><span></span></div>`;
+      if (w.preset === "full") html += `<div class="hud-row"><span><span class="c-accent">${ascii?">":"▸"} Bash(go test ./...) 1.2s</span>${sep}<span class="c-muted">${lbl.agents} </span><span class="c-num">2/3</span>${sep}<span class="c-muted">${lbl.tasks} </span><span class="c-num">3/5</span></span><span></span></div>`;
+      document.getElementById("wizardPreview").innerHTML = html;
+    }
+
+    function renderStepper() {
+      const tr = WT();
+      document.getElementById("wizTitle").textContent = tr.title;
+      document.getElementById("stripLabel").textContent = tr.strip;
+      document.getElementById("stepCounter").textContent = w.done ? tr.done : `Step ${w.step + 1} / 5`;
+      document.getElementById("stepper").innerHTML = tr.steps.map((s, idx) => {
+        const cls = w.done || idx < w.step ? "done" : (idx === w.step ? "active" : "");
+        return `<button class="step-pill ${cls}" onclick="jumpStep(${idx})">${w.done || idx < w.step ? "✓ " : ""}${s}</button>`;
+      }).join("");
+      document.getElementById("fmTitle").textContent = tr.fmTitle;
+      document.getElementById("fmBody").innerHTML = tr.fmBody;
+      document.getElementById("fmActions").innerHTML = `
+        <button class="tbtn primary" onclick="confirmForeignReplace(true)">${tr.fmYes}</button>
+        <button class="tbtn" onclick="confirmForeignReplace(false)">${tr.fmNo}</button>
+      `;
+    }
+
+    function renderBody() {
+      const tr = WT();
+      const body = document.getElementById("wizardBody");
+      const prevBtn = document.getElementById("prevBtn"), nextBtn = document.getElementById("nextBtn"), skipBtn = document.getElementById("skipWireBtn");
+
+      if (w.done) {
+        prevBtn.style.display = skipBtn.style.display = nextBtn.style.display = "none";
+        body.innerHTML = `
+          <div class="huh-group" style="border-left-color:#9ece6a;">
+            <div class="huh-title">✓ ${tr.done} — ~/.config/agent-hud/config.jsonc</div>
+            <div style="font-size:12px;color:#c0caf5;margin:10px 0 14px;">
+              • preset: <code>${w.preset}</code> · locale: <code>${w.locale}</code> · hudLocale: <code>${w.hudLocale}</code><br/>
+              • metrics.default: <code>${w.valueFormat} × ${w.barStyle}</code> · theme.icons: <code>${w.icons}</code> · cost.currency: <code>${w.currency}</code><br/>
+              • wired: <code>${w.wiredSummary.length ? w.wiredSummary.join(", ") : "skipped"}</code>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <a class="tbtn primary" href="/screen/final-config-studio-v5.html">${tr.openStudio}</a>
+              <button class="tbtn" onclick="restartWizard()">${tr.restart}</button>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      prevBtn.style.display = nextBtn.style.display = "inline-block";
+      prevBtn.disabled = w.step === 0;
+      prevBtn.textContent = tr.prev;
+      skipBtn.style.display = w.step === 4 ? "inline-block" : "none";
+      skipBtn.textContent = tr.skip;
+      nextBtn.textContent = w.step === 4 ? tr.finish : tr.next;
+
+      if (w.step === 0) {
+        body.innerHTML = `
+          <div class="huh-group">
+            <div class="huh-title">${tr.s1t}</div>
+            <div class="huh-prop">locale · hudLocale</div>
+            <div class="huh-desc">${tr.s1d}</div>
+            <div class="choice-list">
+              ${[["zh-CN","简体中文"],["en","English"],["zh-TW","繁體中文"],["ja","日本語"],["ko","한국어"]].map(([v,t]) =>
+                `<button class="choice-item ${w.locale===v?"selected":""}" onclick="w.locale='${v}';render()"><span>${w.locale===v?"●":"○"} ${t}</span><span class="c-muted">${v}</span></button>`
+              ).join("")}
+            </div>
+            <div style="margin-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <span class="c-muted">${tr.hudLbl} (hudLocale)：</span>
+              <button class="tbtn ${w.hudLocale==="inherit"?"primary":""}" onclick="w.hudLocale='inherit';render()">${tr.hudInherit}</button>
+              <button class="tbtn ${w.hudLocale==="en"?"primary":""}" onclick="w.hudLocale='en';render()">${tr.hudEn}</button>
+            </div>
+          </div>
+        `;
+      } else if (w.step === 1) {
+        body.innerHTML = `
+          <div class="huh-group">
+            <div class="huh-title">${tr.s2t}</div>
+            <div class="huh-prop">preset</div>
+            <div class="huh-desc">${tr.s2d}</div>
+            <div class="choice-list">
+              ${tr.presets.map(([v,t]) =>
+                `<button class="choice-item ${w.preset===v?"selected":""}" onclick="w.preset='${v}';render()"><span>${w.preset===v?"●":"○"} ${t}</span><span class="c-muted">${v}</span></button>`
+              ).join("")}
+            </div>
+          </div>
+        `;
+      } else if (w.step === 2) {
+        body.innerHTML = `
+          <div class="huh-group">
+            <div class="huh-title">${tr.s3t}</div>
+            <div class="huh-prop">metrics.default.valueFormat · metrics.default.barStyle</div>
+            <div class="huh-desc">${tr.s3d}</div>
+            <div class="choice-list" style="margin-bottom:14px;">
+              ${tr.vFmts.map(([v,t]) =>
+                `<button class="choice-item ${w.valueFormat===v?"selected":""}" onclick="w.valueFormat='${v}';render()"><span>${w.valueFormat===v?"●":"○"} ${t}</span><span class="c-muted">${v}</span></button>`
+              ).join("")}
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              ${tr.bStyles.map(([v,t]) =>
+                `<button class="tbtn ${w.barStyle===v?"primary":""}" onclick="w.barStyle='${v}';render()">${t}</button>`
+              ).join("")}
+            </div>
+          </div>
+        `;
+      } else if (w.step === 3) {
+        body.innerHTML = `
+          <div class="huh-group">
+            <div class="huh-title">${tr.s4t}</div>
+            <div class="huh-prop">theme.icons · cost.currency</div>
+            <div class="huh-desc">${tr.s4d}</div>
+            <div style="display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap;">
+              ${tr.icons.map(([v,t]) =>
+                `<button class="tbtn ${w.icons===v?"primary":""}" onclick="w.icons='${v}';render()">${t}</button>`
+              ).join("")}
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              ${tr.currencies.map(([v,t]) =>
+                `<button class="tbtn ${w.currency===v?"primary":""}" onclick="w.currency='${v}';render()">${t}</button>`
+              ).join("")}
+            </div>
+          </div>
+        `;
+      } else if (w.step === 4) {
+        body.innerHTML = `
+          <div class="huh-group">
+            <div class="huh-title">${tr.s5t}</div>
+            <div class="huh-prop">wire --host &lt;claude|agy|pi|codex&gt;</div>
+            <div class="huh-desc">${tr.s5d}</div>
+            ${Object.entries(w.hosts).map(([id, h]) => {
+              const badge = h.status === "wired"
+                ? `<span class="tag tag-ok">${tr.tagWired}</span>`
+                : (h.status === "foreign" ? `<span class="tag tag-foreign">${tr.tagForeign}</span>` : `<span class="tag tag-idle">${tr.tagIdle}</span>`);
+              return `
+                <div class="host-row ${h.selected?"checked":""}" onclick="toggleHost('${id}')" style="cursor:${h.status==='wired'?'default':'pointer'};">
+                  <div>
+                    <span class="c-accent">${h.status==='wired'?'[✓]':(h.selected?'[x]':'[ ]')} ${id}</span>
+                    <div class="c-muted" style="font-size:11px;">${h.path}</div>
+                  </div>
+                  ${badge}
+                </div>
+              `;
+            }).join("")}
+          </div>
+        `;
+      }
+    }
+
+    function toggleHost(id) { if (w.hosts[id].status !== "wired") { w.hosts[id].selected = !w.hosts[id].selected; render(); } }
+    function jumpStep(idx) { w.done = false; w.step = idx; render(); }
+    function prevStep() { if (w.step > 0) { w.step--; render(); } }
+    function nextStep() {
+      if (w.step < 4) { w.step++; render(); return; }
+      if (w.hosts.agy.selected && w.hosts.agy.foreign) { document.getElementById("foreignModal").classList.add("open"); return; }
+      finishWizard(false);
+    }
+    function confirmForeignReplace(allow) {
+      document.getElementById("foreignModal").classList.remove("open");
+      if (!allow) w.hosts.agy.selected = false;
+      finishWizard(false);
+    }
+    function finishWizard(skipped) {
+      w.wiredSummary = skipped ? [] : Object.entries(w.hosts).filter(([, h]) => h.selected).map(([id, h]) => h.foreign ? `${id} (--replace)` : id);
+      w.done = true;
+      render();
+    }
+    function restartWizard() { w.done = false; w.step = 0; render(); }
+    function render() { renderStepper(); renderPreview(); renderBody(); }
+
+    setInterval(() => { w.tick++; renderPreview(); }, 180);
+    render();
+  </script>
+<script id="preview-context" type="application/json">{"screen_file":"final-setup-wizard-v5.html","screen_sha256":"e05dfe76fd081a3f1f2b238877fb5ab983628871b5acf5bec129fd99b165b1f3","render_sha256":"e05dfe76fd081a3f1f2b238877fb5ab983628871b5acf5bec129fd99b165b1f3","archived":true}</script>
+<script>
+(function() {
+  const MIN_RECONNECT_MS = 500;
+  const MAX_RECONNECT_MS = 30000;
+  const TOMBSTONE_AFTER_MS = 15000; // show the "paused" overlay after this long disconnected
+
+  // Pure: next backoff delay (doubles, capped). Exported for unit tests.
+  function nextReconnectDelay(current, max) {
+    return Math.min(current * 2, max);
+  }
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = { nextReconnectDelay, MIN_RECONNECT_MS, MAX_RECONNECT_MS, TOMBSTONE_AFTER_MS };
+  }
+
+  // Everything below is browser-only; bail out when loaded in Node (tests).
+  if (typeof window === 'undefined') return;
+  let screenContext = {};
+  try {
+    screenContext = JSON.parse(document.getElementById('preview-context')?.textContent || '{}');
+  } catch (e) { /* Missing/invalid metadata remains explicitly unbound. */ }
+
+  let ws = null;
+  let eventQueue = [];
+  let reconnectDelay = MIN_RECONNECT_MS;
+  let reconnectTimer = null;
+  let disconnectedSince = null;
+  let everConnected = false;
+  let tombstoneShown = false;
+
+  function sessionKey() {
+    try {
+      return window.sessionStorage && window.sessionStorage.getItem('brainstorm-session-key');
+    } catch (e) {}
+    return null;
+  }
+
+  function websocketUrl() {
+    const key = sessionKey();
+    const proto = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
+    return proto + window.location.host + (key ? '/?key=' + encodeURIComponent(key) : '');
+  }
+
+  function reloadAfterRecovery() {
+    const key = sessionKey();
+    if (key) {
+      window.location.replace('/?key=' + encodeURIComponent(key));
+    } else {
+      window.location.reload();
+    }
+  }
+
+  // Reflect connection state in the frame's status pill (absent on full-doc screens).
+  function setStatus(state) {
+    const el = document.querySelector('.status');
+    if (!el) return;
+    const map = {
+      connecting:   ['连接中…',   'var(--text-tertiary)'],
+      connected:    ['已连接',    'var(--success)'],
+      reconnecting: ['重连中…',   'var(--warning)'],
+      disconnected: ['已断开',    'var(--error)']
+    };
+    const [text, color] = map[state] || map.disconnected;
+    el.textContent = text;
+    el.style.setProperty('--status-color', color);
+  }
+
+  // Self-styled so it works on framed and full-document screens alike.
+  function showTombstone() {
+    if (tombstoneShown) return;
+    tombstoneShown = true;
+    const el = document.createElement('div');
+    el.id = 'bs-tombstone';
+    el.style.cssText = 'position:fixed;inset:0;z-index:99999;display:flex;' +
+      'align-items:center;justify-content:center;padding:2rem;text-align:center;' +
+      'background:rgba(20,20,22,0.92);color:#f5f5f7;font-family:system-ui,sans-serif';
+    el.innerHTML = '<div style="max-width:480px">' +
+      '<h2 style="margin:0 0 .5rem;font-weight:600">预览已暂停</h2>' +
+      '<p style="margin:0;opacity:.85">可视化预览服务已停止。' +
+      '让你的 coding agent 重新启动它——本页面会自动重连。</p></div>';
+    if (document.body) document.body.appendChild(el);
+  }
+
+  function connect() {
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    setStatus(everConnected ? 'reconnecting' : 'connecting');
+    ws = new WebSocket(websocketUrl());
+
+    ws.onopen = () => {
+      const recovered = tombstoneShown;
+      everConnected = true;
+      disconnectedSince = null;
+      reconnectDelay = MIN_RECONNECT_MS;
+      tombstoneShown = false;
+      setStatus('connected');
+      eventQueue.forEach(e => ws.send(JSON.stringify(e)));
+      eventQueue = [];
+      // Recovered from a tombstoned outage (e.g. the server restarted on the same
+      // port) — reload through the keyed bootstrap when possible so the cookie is
+      // refreshed before the visible URL returns to bare /.
+      if (recovered) reloadAfterRecovery();
+    };
+
+    ws.onmessage = (msg) => {
+      let data;
+      try { data = JSON.parse(msg.data); } catch (e) { return; }
+      if (data.type === 'reload') {
+        // On a history page the user is deliberately looking at an old screen —
+        // notify the frame UI instead of yanking them to the latest one.
+        if (window.location.pathname.indexOf('/screen/') === 0) {
+          window.dispatchEvent(new CustomEvent('bs-new-screen'));
+        } else {
+          window.location.reload();
+        }
+      }
+    };
+
+    ws.onclose = () => {
+      ws = null;
+      if (disconnectedSince === null) disconnectedSince = Date.now();
+      if (Date.now() - disconnectedSince >= TOMBSTONE_AFTER_MS) {
+        setStatus('disconnected');
+        showTombstone();
+      } else {
+        setStatus('reconnecting');
+      }
+      reconnectTimer = setTimeout(connect, reconnectDelay);
+      reconnectDelay = nextReconnectDelay(reconnectDelay, MAX_RECONNECT_MS);
+    };
+
+    // Let onclose own reconnection so we don't schedule it twice.
+    ws.onerror = () => { try { ws.close(); } catch (e) {} };
+  }
+
+  function sendEvent(event) {
+    if (screenContext.archived) return;
+    // Event producers cannot relabel feedback from an old tab as the newest screen.
+    event = {...event, screen_file: screenContext.screen_file,
+      screen_sha256: screenContext.screen_sha256, render_sha256: screenContext.render_sha256};
+    event.timestamp = Date.now();
+    if (!event.screen) event.screen = window.location.pathname;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(event));
+    } else {
+      eventQueue.push(event);
+    }
+  }
+
+  // Capture clicks on choice elements. This listener runs in the bubble phase,
+  // after inline toggleSelect handlers, so `selected` reflects the post-toggle
+  // state — distinguishing "selected A" from "deselected A" in multiselect.
+  document.addEventListener('click', (e) => {
+    const target = e.target.closest('[data-choice]');
+    if (!target) return;
+
+    sendEvent({
+      type: 'click',
+      text: target.textContent.trim(),
+      choice: target.dataset.choice,
+      selected: target.classList.contains('selected'),
+      id: target.id || null
+    });
+
+  });
+
+  // Keyboard accessibility: choice elements are plain divs — make them
+  // focusable and let Enter/Space activate them like buttons.
+  function initChoiceA11y() {
+    document.querySelectorAll('[data-choice]').forEach((el) => {
+      if (!el.hasAttribute('role')) el.setAttribute('role', 'button');
+      if (!el.hasAttribute('tabindex')) el.setAttribute('tabindex', '0');
+    });
+  }
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const target = e.target.closest && e.target.closest('[data-choice]');
+    if (!target) return;
+    e.preventDefault();
+    target.click();
+  });
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initChoiceA11y);
+  } else {
+    initChoiceA11y();
+  }
+
+  // Frame UI: selection tracking
+  window.selectedChoice = null;
+
+  window.toggleSelect = function(el) {
+    const container = el.closest('.options') || el.closest('.cards');
+    const multi = container && container.dataset.multiselect !== undefined;
+    if (container && !multi) {
+      container.querySelectorAll('.option, .card').forEach(o => o.classList.remove('selected'));
+    }
+    if (multi) {
+      el.classList.toggle('selected');
+    } else {
+      el.classList.add('selected');
+    }
+    window.selectedChoice = el.dataset.choice;
+  };
+
+  // Expose API for explicit use
+  window.brainstorm = {
+    send: sendEvent,
+    choice: (value, metadata = {}) => sendEvent({ type: 'choice', value, ...metadata })
+  };
+
+  if (!screenContext.archived) connect();
+})();
+
+</script>
+</body>
+</html>
