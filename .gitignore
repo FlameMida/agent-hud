@@ -1,1 +1,8 @@
 /.worktrees/
+/bin/
+/dist/
+/agent-hud
+/agent-hud.exe
+coverage.out
+*.test
+.DS_Store

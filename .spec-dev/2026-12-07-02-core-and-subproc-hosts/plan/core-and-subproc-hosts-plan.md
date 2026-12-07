@@ -78,34 +78,38 @@
   - `port.RenderUseCase`：`Render(ctx context.Context, req port.RenderRequest) ([]byte, error)`
   - `cli.Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int`
 
-- [ ] **步骤 1：写失败测试**（测试名对应 Scenario）
+- [x] **步骤 1：写失败测试**（测试名对应 Scenario）
 
   1. 在 `internal/arch_test.go` 编写 `TestASTArchitectureBoundaries`：用 `go/parser` 扫描 `internal/...` 全部 `.go` 文件，断言 `internal/domain/...` 未导入 `internal/adapter`、`internal/app`、`os/exec`、`net`、`net/http`、`os` 文件写接口，断言 `internal/app/...` 未导入 `internal/adapter/...`，且 `internal/...` 无 `func init()`。
   2. 在 `internal/adapter/inbound/cli/render_cli_test.go` 编写 `TestNormalizeClaudeAndAgyOppositeQuotaAndWidth`：分别喂入 Claude JSON（`rate_limits.five_hour.used_percentage: 75`, `env["COLUMNS"]="104"`）与 Agy JSON（`quota.gemini-5h.remaining_fraction: 0.25`, `terminal_width: 100`），断言 `cli.Run(..., []string{"render", "--host", ...}, ...)` 均返回退出码 `0`、输出均包含 `75%` 与警告黄 SGR `\x1b[93m`（或对应 256/Truecolor 序列），且剥离 ANSI 后每行可见长度 `<= 100`。
   3. 在同文件编写 `TestSanitizeUntrustedTerminalEscapeSequences`：喂入含分支名/标题 `feat\x1b[2J\x1b]52;c;YWJj\x07\u202e-branch` 及截断非法 JSON `{"model":` 的用例，断言输出不含 `\x1b[2J`、`\x1b]52;`、`\u202e` 且退出码恒为 `0`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`go test -v ./internal ./internal/adapter/inbound/cli -run '^(TestASTArchitectureBoundaries|TestNormalizeClaudeAndAgyOppositeQuotaAndWidth|TestSanitizeUntrustedTerminalEscapeSequences)$'`
   预期：最小编译桩就位后测试运行至目标断言失败（`cli.Run` 返回空输出或未归一化 `remaining_fraction`，消毒测试未剥离 `\x1b]52;`）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. 初始化 `go.mod`（`module github.com/maverick/agent-hud`, `go 1.27`）并引入 `github.com/rivo/uniseg`。
   2. 实现 `internal/domain/{hud,config,layout}` 核心值对象；实现 `claude.Normalizer`（`COLUMNS - 4 - 2*padding`，缺省 `120`；`used_percentage` 直映射）与 `agy.Normalizer`（`terminal_width` 优先，`100 * (1 - remaining_fraction)` 转已用百分比）。
   3. 实现 `ansi.SanitizeText`（剥离 7-bit/8-bit CSI/OSC/DCS/APC 控制序列与 Unicode BiDi 覆盖字符 `\u202a-\u202e`、`\u2066-\u2069`，仅允许 `AnsiEmitter` 自身生成的 SGR 与 `file:`/`https:` OSC-8 序列）。
   4. 实现 `cli.Run`（`250ms` `stdin` 首字节读取超时、顶层 `recover` 兜底恒返回 `0`）与 `cmd/agent-hud/main.go` 显式构造函数装配。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`go test -v ./internal ./internal/adapter/inbound/cli -run '^(TestASTArchitectureBoundaries|TestNormalizeClaudeAndAgyOppositeQuotaAndWidth|TestSanitizeUntrustedTerminalEscapeSequences)$' && go vet ./...`
   预期：全部测试 PASS，`go vet` 零告警。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T01): establish hexagonal core and claude/agy render loop"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：
+- `TestASTArchitectureBoundaries` | 架构门禁基线扫描通过 | `feat(T01): establish hexagonal core and claude/agy render loop`
+- `TestNormalizeClaudeAndAgyOppositeQuotaAndWidth` | 红：`cli.Run` 桩返回 exit code `1` 且未归一化配额/列宽 | `feat(T01): establish hexagonal core and claude/agy render loop`
+- `TestSanitizeUntrustedTerminalEscapeSequences` | 红：`cli.Run` 桩返回 exit code `1` 且未消毒逃逸序列 | `feat(T01): establish hexagonal core and claude/agy render loop`
+- `TestRenderServiceDegradesGracefullyOnNormalizerError` | 红：`RenderService.Render` 桩返回空输出 | `feat(T01): establish hexagonal core and claude/agy render loop`
 
 ---
 
