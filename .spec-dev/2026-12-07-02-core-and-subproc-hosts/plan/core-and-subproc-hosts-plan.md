@@ -375,31 +375,33 @@
   - `sysmem.NewCollector(cache port.CacheStore) *sysmem.Collector`
   - `custom.NewCollector(cache port.CacheStore, specs map[string]config.CustomSegmentSpec) *custom.Collector`
 
-- [ ] **步骤 1：写失败测试**（测试名 = Scenario 名）
+- [x] **步骤 1：写失败测试**（测试名 = Scenario 名）
 
   1. 在 `internal/adapter/outbound/collector/transcript/collector_test.go` 编写 `TestTranscriptIncrementalCursorAndRewriteReset`：生成约 `20 MiB` 的模拟 JSONL 会话日志，首次调用 `Collect` 建立游标；随后在末尾追加 `4 KiB` 新一轮 token 与 tool 记录并再次调用 `Collect`，断言 `LastBytesRead() <= 8192` 且总 Token 精确等于历史 + 新增之和；接着将文件截断重写为 `2 KiB` 压缩后日志并第三次调用 `Collect`，断言游标自动重置重算，总 Token 为正且等于新文件内容。
   2. 在 `internal/adapter/outbound/storage/cache/ledger_test.go` 编写 `TestCostLedgerSessionDeltaAndQuotaSnapshotFallback`：验证同一 `sessionID` 多次上报递增费用不会重复累加历史值，跨两个不同 `sessionID` 正确汇总 `todayUSD`，以及 Claude 首轮无 `rate_limits` 时可回读 5 分钟内的新鲜配额快照（超过 5 分钟过期自动忽略）。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`go test -v ./internal/adapter/outbound/collector/transcript ./internal/adapter/outbound/storage/cache -run '^(TestTranscriptIncrementalCursorAndRewriteReset|TestCostLedgerSessionDeltaAndQuotaSnapshotFallback)$'`
   预期：断言失败（`LastBytesRead` 未实现偏移续读或截断重写后偏移越界）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. 实现 `transcript.Collector`：游标记录 `{Inode, Offset, PrefixSHA256, State}`；校验 `Offset <= FileSize`、头 `4 KiB` 哈希一致且 `Offset-1` 字节为 `'\n'` 时直接 `Seek(Offset, io.SeekStart)` 流式扫描新增行（提取累计 input/output/cache tokens、`tok/s`、活跃/刚完成 `tools`、Claude `agents`/`todos`/`mcp` 错误/压缩次数及 Agy 首条时间戳与 `.system_generated/subagents/` 汇总）；任一校验不满足即归零重扫。
   2. 实现 `CostLedger`（`.lock` `O_EXCL` 2s 陈旧锁破除 + 30s 无变化写节流）、`QuotaSnapshotStore` 及 `workspace`、`sysmem`、`custom` 采集器。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`go test -v ./internal/adapter/outbound/collector/transcript ./internal/adapter/outbound/storage/cache -run '^(TestTranscriptIncrementalCursorAndRewriteReset|TestCostLedgerSessionDeltaAndQuotaSnapshotFallback)$' && go vet ./...`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T06): add byte-offset transcript cursor, cost ledger, and auxiliary collectors"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：
+- `TestTranscriptIncrementalCursorAndRewriteReset` | 红：`transcript.Collector` 桩未扫描文件导致 `state.Tokens == nil` | `feat(T06): add byte-offset transcript cursor, cost ledger, and auxiliary collectors`
+- `TestCostLedgerSessionDeltaAndQuotaSnapshotFallback` | 红：`CostLedger` 桩恒返回 `0.00` 且 `QuotaSnapshotStore` 桩恒返回未命中 | `feat(T06): add byte-offset transcript cursor, cost ledger, and auxiliary collectors`
 
 ---
 

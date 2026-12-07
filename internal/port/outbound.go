@@ -47,3 +47,14 @@ type Collector interface {
 	RequiredBy() []string
 	Collect(ctx context.Context, state *hud.CanonicalState) error
 }
+
+// LedgerStore tracks cross-session daily and weekly spend totals.
+type LedgerStore interface {
+	RecordAndSummarize(sessionID string, sessionUSD float64, now time.Time) (todayUSD, weekUSD float64, err error)
+}
+
+// QuotaSnapshotStore persists and retrieves recent local quota snapshots.
+type QuotaSnapshotStore interface {
+	Save(hostID string, quotas []hud.QuotaBucket, now time.Time) error
+	LoadFresh(hostID string, now time.Time) ([]hud.QuotaBucket, bool)
+}
