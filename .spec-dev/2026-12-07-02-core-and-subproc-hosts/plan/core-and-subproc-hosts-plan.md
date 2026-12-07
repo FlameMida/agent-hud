@@ -550,4 +550,4 @@
   - T02：终端运行 `preview --preset full --width 120/80`、`compact/minimal/zen --width 120` 及 `--icons ascii`，对照定稿 `final-hud-v1/index.html` 状态 1/4；发现 `compact` 第 2 行在 120 列下 `tasks` 被截断，已补充宽屏纯左行 `compact` 降噪回退，修正后全部 4 档预设行序、10/5 格进度条、分隔符与右对齐均与定稿一致，无残留差异。
   - T03：终端运行 `preview --width 80 --locale en|zh-CN|zh-TW|ja|ko`，核对五语短标签与定稿 `final-hud-v1/index.html` 一致（`运行中`/`執行中`/`実行中`/`실행중`、`上下文`/`文脈`/`컨텍스트` 等），80 列窄屏下 CJK 双宽行自动拆行且零溢出，无差异。
   - T07：临时写入损坏 `config.jsonc` 运行 `render --host claude --width 120`（`en` 与 `zh-CN`），对照定稿 `final-hud-v1/index.html` 状态 3 核对空行折叠、右对齐 `0m` 及末行 `⚠` 修复提示文案（含 `/hud`），与定稿完全一致，无差异。
-- **交付方式**：待收尾询问门确认
+- **交付方式**：本地快进合并至 `main`，更新路线图 `#1` 为 `delivered` 并清理 `.worktrees` 隔离工作区；全量回归（`CGO_ENABLED=0 go test -count=1 ./...` 51/51 PASS、`go test -race -count=1 ./...` 51/51 PASS、`go vet ./...` 零告警）与 A1–A8 逐项代验全部通过（静态二进制 3.7 MiB，热缓存渲染中位耗时 `5.96ms` < `30ms`）。

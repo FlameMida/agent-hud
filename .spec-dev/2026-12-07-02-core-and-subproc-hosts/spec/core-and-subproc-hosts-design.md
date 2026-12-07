@@ -32,6 +32,7 @@
 - **数据源与跨会话费用账本**：严格只读宿主 `stdin`、增量 `transcript.jsonl`、安全只读 `git`/`jj`（`-c core.fsmonitor=false -c protocol.allow=never --no-optional-locks` + `diff-index`）及本地配额/费用快照，零网络请求、不读宿主私有 DB —— **来源：用户明确决定**。`cost` 模块支持 `showDaily`（默认 `true`）与 `showWeekly`（默认 `false`），基于内存中已解析的 `stdin` 费用字段以 30s 节流原子更新本地 `daily-cost.json` 账本 —— **来源：参照 `claude-hud` 范本的代理选择**。
 - **五语 i18n 与东亚字宽对齐**：`internal/adapter/outbound/i18n` 通过 `//go:embed` + `nicksnyder/go-i18n/v2` 内嵌 `en`、`zh-CN`、`zh-TW`、`ja`、`ko` 并支持 `locales/*.json` 外部扩展；拆分 `locale` 与 `hudLocale`（默认 `"inherit"`）；采用纯计算库 `rivo/uniseg` 按字素簇与东亚字符列宽计算排版 —— **来源：用户明确决定**。
 - **双通道二进制落地、直绑与版本同步**：提供 `package.json` `optionalDependencies` 6 平台预编译包 + `scripts/ensure-binary.{sh,ps1}`（GitHub Releases 下载 + 内置 SHA-256 强校验 + 离线 `go build ./cmd/agent-hud` 兜底）复制到稳定数据目录 `bin/agent-hud`；`wire` 将该原生二进制绝对路径（含空格安全引号）直接写入宿主 `settings.json`；插件升级后通过 `/hud`、`doctor` 及轻量 `SessionStart` 钩子比对版本号自动同步更新 —— **来源：宿主契约约束 + 代理选择**。
+  > **延后说明（2026-12-07 用户确认）**：插件 `SessionStart` 自动版本同步钩子及 `doctor` 主动下载更新暂不补做、延后至后续迭代；现阶段版本安装与升级同步由 `scripts/ensure-binary.{sh,ps1}` 与 `/hud` Skill 承担。
 - **公开 CLI 契约（入站适配器 `internal/adapter/inbound/cli`）**：
   1. `agent-hud render --host <claude|agy> [--width <cols>] [--config <path>]`：读 `stdin` JSON，写消毒 ANSI 文本至 `stdout`。`stdin` 超时（`>250ms` 无首字节）/损坏、探针超时或配置语法错误时降级渲染（配置语法损坏在末行附加 `. Type /hud to fix config`），退出码恒为 `0`。
   2. `agent-hud preview [--host <claude|agy>] [--width <cols>] [--preset <name>] [--locale <tag>]`：用内置样例状态输出真实渲染预览；非法参数返回退出码 `2`。
