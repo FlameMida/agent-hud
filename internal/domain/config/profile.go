@@ -338,7 +338,7 @@ func (p Profile) EffectiveRows(hostID string, widthBudget int) []RowSpec {
 	return out
 }
 
-// WithHostOverride returns a profile with hostOverrides[hostID] overlaid if present.
+// WithHostOverride returns a profile with hostOverrides[hostID] overlaid across all fields.
 func (p Profile) WithHostOverride(hostID string) Profile {
 	if hostID == "" || len(p.HostOverrides) == 0 {
 		return p
@@ -347,11 +347,11 @@ func (p Profile) WithHostOverride(hostID string) Profile {
 	if !ok || over == nil {
 		return p
 	}
-	out := p
+	out := cloneProfile(p)
 	if over.Preset != "" {
 		out.Preset = over.Preset
 		if base, err := PresetProfile(over.Preset); err == nil && len(over.Layout.Rows) == 0 {
-			out.Layout.Rows = base.Layout.Rows
+			out.Layout.Rows = cloneRows(base.Layout.Rows)
 		}
 	}
 	if over.Locale != "" {
@@ -375,11 +375,49 @@ func (p Profile) WithHostOverride(hostID string) Profile {
 	if over.Layout.HorizontalPadding > 0 {
 		out.Layout.HorizontalPadding = over.Layout.HorizontalPadding
 	}
+	// Metrics
+	out.Metrics.Default = mergeMetricSpec(out.Metrics.Default, over.Metrics.Default)
+	if len(over.Metrics.Modules) > 0 {
+		if out.Metrics.Modules == nil {
+			out.Metrics.Modules = make(map[string]MetricDisplaySpec, len(over.Metrics.Modules))
+		}
+		for mod, spec := range over.Metrics.Modules {
+			out.Metrics.Modules[mod] = mergeMetricSpec(out.Metrics.Modules[mod], spec)
+		}
+	}
+	// Theme
 	if over.Theme.Icons != "" {
 		out.Theme.Icons = over.Theme.Icons
 	}
 	if over.Theme.Separator != "" {
 		out.Theme.Separator = over.Theme.Separator
+	}
+	mergeColors(&out.Theme.Colors, over.Theme.Colors)
+	// Thresholds
+	mergeThresholds(&out.Thresholds, over.Thresholds)
+	// Cost
+	if over.Cost.Currency != "" {
+		out.Cost.Currency = over.Cost.Currency
+	}
+	if over.Cost.FXRateCNY > 0 {
+		out.Cost.FXRateCNY = over.Cost.FXRateCNY
+	}
+	if over.Cost.ShowDaily != nil {
+		v := *over.Cost.ShowDaily
+		out.Cost.ShowDaily = &v
+	}
+	if over.Cost.ShowWeekly != nil {
+		v := *over.Cost.ShowWeekly
+		out.Cost.ShowWeekly = &v
+	}
+	// Global host-specific CustomSegments (workspace customSegments are already stripped during load).
+	if len(over.CustomSegments) > 0 {
+		if out.CustomSegments == nil {
+			out.CustomSegments = make(map[string]CustomSegmentSpec, len(over.CustomSegments))
+		}
+		for k, v := range over.CustomSegments {
+			out.CustomSegments[k] = v
+		}
 	}
 	return out
 }

@@ -8,16 +8,19 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/paths"
 )
 
 const (
 	pruneInterval = 24 * time.Hour
 	defaultMaxAge = 7 * 24 * time.Hour
 	pruneMarker   = ".last-prune"
+	bucketsSubdir = "buckets"
 )
 
 // FileCache implements port.CacheStore with 0700 directories, 0600 atomic files,
-// and 24h-throttled stale cache cleanup.
+// isolated bucket storage (never touching top-level ledger/snapshot files), and 24h-throttled pruning.
 type FileCache struct {
 	rootDir string
 }
@@ -57,17 +60,22 @@ func (c *FileCache) WriteAtomic(bucket, key string, data []byte) error {
 	return nil
 }
 
-// PruneOlderThan removes cache files whose modification time exceeds maxAge.
+// PruneOlderThan removes expired cache entries inside the isolated buckets directory only,
+// leaving top-level files like daily-cost.json (14d retention) and quota snapshots untouched.
 func (c *FileCache) PruneOlderThan(maxAge time.Duration) error {
 	if c == nil || c.rootDir == "" {
 		return nil
 	}
+	bucketsRoot := filepath.Join(c.rootDir, bucketsSubdir)
+	if _, err := os.Stat(bucketsRoot); err != nil {
+		return nil
+	}
 	cutoff := time.Now().Add(-maxAge)
-	return filepath.WalkDir(c.rootDir, func(path string, d fs.DirEntry, err error) error {
+	return filepath.WalkDir(bucketsRoot, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
-		if d.IsDir() || d.Name() == pruneMarker || strings.HasPrefix(d.Name(), ".") {
+		if d.IsDir() || strings.HasPrefix(d.Name(), ".") {
 			return nil
 		}
 		info, sErr := d.Info()
@@ -82,7 +90,7 @@ func (c *FileCache) PruneOlderThan(maxAge time.Duration) error {
 }
 
 func (c *FileCache) maybePrune() {
-	marker := filepath.Join(c.rootDir, pruneMarker)
+	marker := filepath.Join(c.rootDir, bucketsSubdir, pruneMarker)
 	if info, err := os.Stat(marker); err == nil && time.Since(info.ModTime()) < pruneInterval {
 		return
 	}
@@ -91,27 +99,10 @@ func (c *FileCache) maybePrune() {
 }
 
 func (c *FileCache) entryPath(bucket, key string) string {
-	cleanBucket := sanitizeBucket(bucket)
+	cleanBucket := paths.SanitizeKeyToken(bucket)
 	sum := sha256.Sum256([]byte(key))
 	name := hex.EncodeToString(sum[:]) + ".json"
-	return filepath.Join(c.rootDir, cleanBucket, name)
-}
-
-func sanitizeBucket(b string) string {
-	b = strings.TrimSpace(b)
-	if b == "" {
-		return "default"
-	}
-	var sb strings.Builder
-	for _, r := range b {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
-			sb.WriteRune(r)
-		}
-	}
-	if sb.Len() == 0 {
-		return "default"
-	}
-	return sb.String()
+	return filepath.Join(c.rootDir, bucketsSubdir, cleanBucket, name)
 }
 
 func writeAtomic0600(path string, data []byte) error {

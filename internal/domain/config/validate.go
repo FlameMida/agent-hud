@@ -87,11 +87,10 @@ func ValidateUnsetPath(dotPath string, targetProject bool) (string, error) {
 }
 
 func isCustomSegmentPath(parts []string) bool {
-	if len(parts) >= 1 && parts[0] == "customSegments" {
-		return true
-	}
-	if len(parts) >= 3 && parts[0] == "hostOverrides" && parts[2] == "customSegments" {
-		return true
+	for _, p := range parts {
+		if p == "customSegments" {
+			return true
+		}
 	}
 	return false
 }
@@ -112,6 +111,10 @@ func isKnownPath(parts []string) bool {
 		return false
 	}
 	if parts[0] == "hostOverrides" && len(parts) >= 3 {
+		// Disallow self-nesting hostOverrides inside hostOverrides.
+		if parts[2] == "hostOverrides" {
+			return false
+		}
 		return isKnownPath(parts[2:])
 	}
 	switch parts[0] {
@@ -169,6 +172,9 @@ func isKnownPath(parts []string) bool {
 
 func validatePartsAndCoerce(parts []string, raw string) (any, error) {
 	if parts[0] == "hostOverrides" && len(parts) >= 3 {
+		if parts[2] == "hostOverrides" {
+			return nil, fmt.Errorf("nested hostOverrides is not allowed: %q", strings.Join(parts, "."))
+		}
 		return validatePartsAndCoerce(parts[2:], raw)
 	}
 	switch parts[0] {

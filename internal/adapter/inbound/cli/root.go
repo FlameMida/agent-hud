@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
-	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -24,6 +24,7 @@ import (
 	"github.com/maverick/agent-hud/internal/adapter/outbound/i18n"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/cache"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/jsonc"
+	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/paths"
 	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/settings"
 	"github.com/maverick/agent-hud/internal/app"
 	"github.com/maverick/agent-hud/internal/domain/config"
@@ -33,6 +34,8 @@ import (
 
 const (
 	stdinFirstByteTimeout = 250 * time.Millisecond
+	stdinTotalTimeout     = 350 * time.Millisecond
+	renderTotalTimeout    = 850 * time.Millisecond
 	maxStdinBytes         = 4 << 20 // 4 MiB
 	gitCmdTimeout         = 200 * time.Millisecond
 	quotaSnapshotTTL      = 5 * time.Minute
@@ -43,13 +46,13 @@ var Version = "0.1.0-dev"
 
 // Deps holds explicitly injected use cases for the CLI inbound adapter.
 type Deps struct {
-	Render     port.RenderUseCase
-	Preview    port.PreviewUseCase
-	Config     port.ConfigUseCase
-	Doctor     port.DoctorUseCase
-	Wire       port.WireUseCase
-	Translator port.Translator
-	ConfigDir  string
+	Render      port.RenderUseCase
+	Preview     port.PreviewUseCase
+	Config      port.ConfigUseCase
+	Doctor      port.DoctorUseCase
+	Wire        port.WireUseCase
+	Translator  port.Translator
+	ConfigStore port.ConfigStore
 }
 
 // Runner dispatches agent-hud CLI subcommands.
@@ -62,15 +65,15 @@ func NewRunner(deps Deps) *Runner {
 	return &Runner{deps: deps}
 }
 
-// Run executes the CLI command with default dependencies constructed from env.
-func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
+// NewDefaultRunner constructs the full hexagonal dependency graph from env (shared by main and tests).
+func NewDefaultRunner(env map[string]string) *Runner {
 	hosts := map[string]port.HostNormalizer{
 		"claude": claude.NewNormalizer(),
 		"agy":    agy.NewNormalizer(),
 	}
-	cfgDir := resolveConfigDir(env)
-	cacheDir := resolveCacheDir(env)
-	binPath := resolveStableBinaryPath(env)
+	cfgDir := paths.ConfigDir(env)
+	cacheDir := paths.CacheDir(env)
+	binPath := paths.StableBinaryPath(env)
 
 	emitter := ansi.NewEmitter()
 	tr, _ := i18n.NewEmbedTranslator(filepath.Join(cfgDir, "locales"))
@@ -81,79 +84,47 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	quotaSnap := cache.NewQuotaSnapshotStore(cacheDir, quotaSnapshotTTL)
 	builder := layout.NewBuilder(tr)
 
-	// Load ONLY global customSegments (never workspace .agent-hud.jsonc) for the custom collector.
-	var globalCustom map[string]config.CustomSegmentSpec
-	if globalProf, _, err := cfgStore.LoadEffective("", ""); err == nil {
-		globalCustom = globalProf.CustomSegments
-	}
-
 	collectors := []port.Collector{
 		gitcol.NewCollector(fileCache, gitCmdTimeout),
 		transcript.NewCollector(fileCache),
 		workspace.NewCollector(fileCache),
 		sysmem.NewCollector(fileCache),
-		custom.NewCollector(fileCache, globalCustom),
+	}
+
+	// Register one collector per global customSegment so hidden custom:<id> entries are pruned cleanly.
+	if globalProf, _, err := cfgStore.LoadEffective("", ""); err == nil && len(globalProf.CustomSegments) > 0 {
+		ids := make([]string, 0, len(globalProf.CustomSegments))
+		for id := range globalProf.CustomSegments {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			collectors = append(collectors, custom.NewCollector(fileCache, map[string]config.CustomSegmentSpec{
+				id: globalProf.CustomSegments[id],
+			}))
+		}
 	}
 
 	renderSvc := app.NewRenderService(hosts, cfgStore, collectors, ledger, quotaSnap, builder, emitter, tr)
-	previewSvc := app.NewPreviewService(builder, emitter, tr)
+	previewSvc := app.NewPreviewService(cfgStore, builder, emitter, tr)
 	configSvc := app.NewConfigService(cfgStore)
 	doctorSvc := app.NewDoctorService(Version, cfgStore, renderSvc, settingsStore)
 	wireSvc := app.NewWireService(settingsStore, binPath)
 
-	r := NewRunner(Deps{
-		Render:     renderSvc,
-		Preview:    previewSvc,
-		Config:     configSvc,
-		Doctor:     doctorSvc,
-		Wire:       wireSvc,
-		Translator: tr,
-		ConfigDir:  cfgDir,
+	return NewRunner(Deps{
+		Render:      renderSvc,
+		Preview:     previewSvc,
+		Config:      configSvc,
+		Doctor:      doctorSvc,
+		Wire:        wireSvc,
+		Translator:  tr,
+		ConfigStore: cfgStore,
 	})
-	return r.Run(ctx, args, stdin, stdout, stderr, env)
 }
 
-func resolveStableBinaryPath(env map[string]string) string {
-	binName := "agent-hud"
-	if runtime.GOOS == "windows" {
-		binName = "agent-hud.exe"
-	}
-	if env != nil {
-		if xdg := env["XDG_DATA_HOME"]; xdg != "" {
-			return filepath.Join(xdg, "agent-hud", "bin", binName)
-		}
-		if runtime.GOOS == "windows" && env["LOCALAPPDATA"] != "" {
-			return filepath.Join(env["LOCALAPPDATA"], "agent-hud", "data", "bin", binName)
-		}
-		if home := env["HOME"]; home != "" {
-			return filepath.Join(home, ".local", "share", "agent-hud", "bin", binName)
-		}
-	}
-	return binName
-}
-
-func resolveConfigDir(env map[string]string) string {
-	if env != nil {
-		if xdg := env["XDG_CONFIG_HOME"]; xdg != "" {
-			return filepath.Join(xdg, "agent-hud")
-		}
-		if home := env["HOME"]; home != "" {
-			return filepath.Join(home, ".config", "agent-hud")
-		}
-	}
-	return ""
-}
-
-func resolveCacheDir(env map[string]string) string {
-	if env != nil {
-		if xdg := env["XDG_CACHE_HOME"]; xdg != "" {
-			return filepath.Join(xdg, "agent-hud")
-		}
-		if home := env["HOME"]; home != "" {
-			return filepath.Join(home, ".cache", "agent-hud")
-		}
-	}
-	return ""
+// Run executes the CLI command with default dependencies constructed from env.
+func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
+	return NewDefaultRunner(env).Run(ctx, args, stdin, stdout, stderr, env)
 }
 
 // Run executes the parsed command against the configured use cases.
@@ -186,11 +157,14 @@ func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 }
 
 func (r *Runner) runRender(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer, env map[string]string) (exitCode int) {
-	// Hard contract: render MUST always return exit code 0 even on panic or malformed input.
+	// Hard contract: render MUST always return exit code 0 within bounded time even on panic or stalled stdin.
 	defer func() {
 		_ = recover()
 		exitCode = 0
 	}()
+
+	renderCtx, cancel := context.WithTimeout(ctx, renderTotalTimeout)
+	defer cancel()
 
 	fs := flag.NewFlagSet("render", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -200,7 +174,7 @@ func (r *Runner) runRender(ctx context.Context, args []string, stdin io.Reader, 
 	locale := fs.String("locale", "", "override locale")
 	_ = fs.Parse(args)
 
-	rawStdin := readStdinBounded(ctx, stdin, stdinFirstByteTimeout, maxStdinBytes)
+	rawStdin := readStdinBounded(renderCtx, stdin, stdinFirstByteTimeout, stdinTotalTimeout, maxStdinBytes)
 	cwd := ""
 	effEnv := env
 	if *locale != "" {
@@ -217,7 +191,7 @@ func (r *Runner) runRender(ctx context.Context, args []string, stdin io.Reader, 
 	if r.deps.Render == nil {
 		return 0
 	}
-	out, err := r.deps.Render.Render(ctx, port.RenderRequest{
+	out, err := r.deps.Render.Render(renderCtx, port.RenderRequest{
 		HostID:        *host,
 		RawStdin:      rawStdin,
 		Env:           effEnv,
@@ -236,7 +210,7 @@ func (r *Runner) runPreview(ctx context.Context, args []string, stdout, stderr i
 	fs.SetOutput(stderr)
 	host := fs.String("host", "claude", "host identifier (claude|agy)")
 	width := fs.Int("width", 120, "preview width in columns")
-	preset := fs.String("preset", "full", "preset name (full|compact|minimal|zen)")
+	preset := fs.String("preset", "", "override preset name (full|compact|minimal|zen)")
 	locale := fs.String("locale", "", "override locale")
 	hudLocale := fs.String("hud-locale", "", "override HUD short-label locale")
 	icons := fs.String("icons", "", "override icon set (nerd|unicode|ascii)")
@@ -252,6 +226,10 @@ func (r *Runner) runPreview(ctx context.Context, args []string, stdout, stderr i
 		return 1
 	}
 
+	cwd := ""
+	if env != nil {
+		cwd = env["PWD"]
+	}
 	out, err := r.deps.Preview.Preview(ctx, port.PreviewRequest{
 		HostID:    *host,
 		Width:     *width,
@@ -259,6 +237,7 @@ func (r *Runner) runPreview(ctx context.Context, args []string, stdout, stderr i
 		Locale:    *locale,
 		HUDLocale: *hudLocale,
 		Icons:     *icons,
+		CWD:       cwd,
 		Env:       env,
 	})
 	if err != nil {
@@ -368,6 +347,19 @@ func (r *Runner) runConfig(args []string, stdout, stderr io.Writer, env map[stri
 	}
 }
 
+func (r *Runner) resolveConfiguredLocale(cwd string, env map[string]string) string {
+	configured := "auto"
+	if r.deps.ConfigStore != nil {
+		if prof, _, err := r.deps.ConfigStore.LoadEffective(cwd, ""); err == nil && prof.Locale != "" {
+			configured = prof.Locale
+		}
+	}
+	if r.deps.Translator != nil {
+		return r.deps.Translator.ResolveLocale(configured, env)
+	}
+	return "en"
+}
+
 func (r *Runner) runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer, env map[string]string) int {
 	if r.deps.Doctor == nil {
 		_, _ = fmt.Fprintln(stderr, "doctor service unavailable")
@@ -400,10 +392,7 @@ func (r *Runner) runDoctor(ctx context.Context, args []string, stdout, stderr io
 		enc, _ := json.MarshalIndent(report, "", "  ")
 		_, _ = fmt.Fprintln(stdout, string(enc))
 	} else {
-		loc := "en"
-		if r.deps.Translator != nil {
-			loc = r.deps.Translator.ResolveLocale("auto", env)
-		}
+		loc := r.resolveConfiguredLocale(cwd, env)
 		title := "agent-hud doctor"
 		summary := "All checks passed."
 		if !report.OK {
@@ -459,12 +448,16 @@ func (r *Runner) runWire(ctx context.Context, args []string, stdout, stderr io.W
 		return 2
 	}
 
+	cwd := ""
+	if env != nil {
+		cwd = env["PWD"]
+	}
+
 	res, err := r.deps.Wire.Wire(ctx, *host, *replace)
 	if err != nil {
 		if errors.Is(err, port.ErrForeignStatusLine) {
-			loc := "en"
 			if r.deps.Translator != nil {
-				loc = r.deps.Translator.ResolveLocale("auto", env)
+				loc := r.resolveConfiguredLocale(cwd, env)
 				_, _ = fmt.Fprintln(stderr, r.deps.Translator.Text(loc, "wire.conflict", map[string]any{"Host": *host}))
 			} else {
 				_, _ = fmt.Fprintln(stderr, err.Error())
@@ -512,46 +505,102 @@ func (r *Runner) runUnwire(ctx context.Context, args []string, stdout, stderr io
 	return 0
 }
 
-func readStdinBounded(ctx context.Context, stdin io.Reader, firstByteTimeout time.Duration, maxBytes int64) []byte {
+type readDeadliner interface {
+	SetReadDeadline(t time.Time) error
+}
+
+// readStdinBounded enforces both a first-byte deadline and a total-read deadline
+// so a stalled or half-closed stdin pipe can never hang render.
+func readStdinBounded(ctx context.Context, stdin io.Reader, firstByteTimeout, totalTimeout time.Duration, maxBytes int64) []byte {
 	if stdin == nil {
 		return nil
 	}
-
-	type firstResult struct {
-		buf []byte
-		n   int
-		err error
+	if dl, ok := stdin.(readDeadliner); ok {
+		_ = dl.SetReadDeadline(time.Now().Add(totalTimeout))
 	}
-	firstCh := make(chan firstResult, 1)
+
+	type chunk struct {
+		data []byte
+		err  error
+	}
+	ch := make(chan chunk, 4)
 	go func() {
-		b := make([]byte, 4096)
-		n, err := stdin.Read(b)
-		firstCh <- firstResult{buf: b[:n], n: n, err: err}
+		defer close(ch)
+		var total int64
+		buf := make([]byte, 4096)
+		for total < maxBytes {
+			n, err := stdin.Read(buf)
+			if n > 0 {
+				remain := maxBytes - total
+				if int64(n) > remain {
+					n = int(remain)
+				}
+				cp := make([]byte, n)
+				copy(cp, buf[:n])
+				total += int64(n)
+				select {
+				case ch <- chunk{data: cp, err: err}:
+				case <-ctx.Done():
+					return
+				}
+			} else if err != nil {
+				select {
+				case ch <- chunk{err: err}:
+				case <-ctx.Done():
+				}
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
 	}()
 
-	timer := time.NewTimer(firstByteTimeout)
-	defer timer.Stop()
-
-	var first firstResult
-	select {
-	case first = <-firstCh:
-	case <-timer.C:
-		return nil
-	case <-ctx.Done():
-		return nil
-	}
+	firstTimer := time.NewTimer(firstByteTimeout)
+	defer firstTimer.Stop()
+	totalTimer := time.NewTimer(totalTimeout)
+	defer totalTimer.Stop()
 
 	var out bytes.Buffer
-	if first.n > 0 {
-		out.Write(first.buf)
+	gotFirst := false
+	for {
+		if !gotFirst {
+			select {
+			case c, ok := <-ch:
+				if !ok {
+					return out.Bytes()
+				}
+				gotFirst = true
+				if len(c.data) > 0 {
+					out.Write(c.data)
+				}
+				if c.err != nil {
+					return out.Bytes()
+				}
+			case <-firstTimer.C:
+				return out.Bytes()
+			case <-totalTimer.C:
+				return out.Bytes()
+			case <-ctx.Done():
+				return out.Bytes()
+			}
+		} else {
+			select {
+			case c, ok := <-ch:
+				if !ok {
+					return out.Bytes()
+				}
+				if len(c.data) > 0 {
+					out.Write(c.data)
+				}
+				if c.err != nil {
+					return out.Bytes()
+				}
+			case <-totalTimer.C:
+				return out.Bytes()
+			case <-ctx.Done():
+				return out.Bytes()
+			}
+		}
 	}
-	if first.err != nil {
-		return out.Bytes()
-	}
-
-	remaining := maxBytes - int64(out.Len())
-	if remaining > 0 {
-		_, _ = io.Copy(&out, io.LimitReader(stdin, remaining))
-	}
-	return out.Bytes()
 }

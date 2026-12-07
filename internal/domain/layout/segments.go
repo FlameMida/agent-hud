@@ -193,7 +193,7 @@ func renderModel(rc renderCtx) (SegmentNode, bool) {
 func renderContext(rc renderCtx) (SegmentNode, bool) {
 	spec := rc.profile.MetricSpecFor("context")
 	node := FormatMetric(rc.state.Context, spec, rc.narrow, rc.ascii)
-	role := thresholdColor(rc.state.Context.UsedPct, rc.thresholds.Context)
+	role := thresholdColor(effectiveRatioPct(rc.state.Context), rc.thresholds.Context)
 
 	spans := []Span{{
 		Kind: SpanText,
@@ -372,8 +372,12 @@ func renderCache(rc renderCtx) (SegmentNode, bool) {
 		return SegmentNode{}, false
 	}
 	spec := rc.profile.MetricSpecFor("cache")
-	// Cache uses compact 5-cell bar in wide view (matching final-hud-v1 mockup).
-	node := FormatMetric(*rc.state.Tokens.CacheRatio, spec, true, rc.ascii)
+	useNarrow := rc.narrow
+	// Default cache bar uses compact 5-cell width unless explicitly overridden on metrics.modules.cache.
+	if !useNarrow && (rc.profile.Metrics.Modules == nil || rc.profile.Metrics.Modules["cache"].BarWidth <= 0) {
+		useNarrow = true
+	}
+	node := FormatMetric(*rc.state.Tokens.CacheRatio, spec, useNarrow, rc.ascii)
 	spans := []Span{{Kind: SpanText, Text: rc.hudLabel("hud.cache", "cache") + " ", Role: RoleMuted}}
 	spans = append(spans, node.ApplyRole(RoleOK)...)
 	return SegmentNode{ID: "cache", Spans: spans}, true
@@ -647,7 +651,7 @@ func renderMemory(rc renderCtx) (SegmentNode, bool) {
 	}
 	spec := rc.profile.MetricSpecFor("memory")
 	node := FormatMetric(*rc.state.Memory, spec, rc.narrow, rc.ascii)
-	role := thresholdColor(rc.state.Memory.UsedPct, rc.thresholds.Memory)
+	role := thresholdColor(effectiveRatioPct(*rc.state.Memory), rc.thresholds.Memory)
 	spans := []Span{{Kind: SpanText, Text: rc.hudLabel("hud.mem", "mem") + " ", Role: RoleMuted}}
 	spans = append(spans, node.ApplyRole(role)...)
 	return SegmentNode{ID: "memory", Spans: spans}, true
@@ -692,6 +696,16 @@ func renderCustomSegment(name string, rc renderCtx) (SegmentNode, bool) {
 	}
 	spans = append(spans, Span{Kind: SpanText, Text: val, Role: RoleAccent})
 	return SegmentNode{ID: "custom:" + name, Spans: spans}, true
+}
+
+func effectiveRatioPct(r hud.MetricRatio) float64 {
+	if r.HasPct {
+		return r.UsedPct
+	}
+	if r.HasLimit && r.Limit > 0 {
+		return float64(r.Used) * 100.0 / float64(r.Limit)
+	}
+	return r.UsedPct
 }
 
 func thresholdColor(pct float64, pair config.ThresholdPair) ColorRole {

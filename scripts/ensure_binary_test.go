@@ -79,6 +79,26 @@ func TestEnsureBinarySHA256VerificationAndSourceBuildFallback(t *testing.T) {
 		}
 	})
 
+	// 1b. Remote download with NO expected SHA-256 and no built-in checksum must fail closed!
+	t.Run("fails closed when remote download has no expected sha256", func(t *testing.T) {
+		dataDir := filepath.Join(t.TempDir(), "agent-hud")
+		cmd := exec.Command("sh", scriptPath)
+		cmd.Env = append(os.Environ(),
+			"AGENT_HUD_DATA_DIR="+dataDir,
+			"AGENT_HUD_DOWNLOAD_URL="+srv.URL+"/binary",
+			"AGENT_HUD_VERSION=9.9.9-unverified",
+		)
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected fail-closed non-zero exit when SHA-256 is absent, got success:\n%s", string(out))
+		}
+		binDir := filepath.Join(dataDir, "bin")
+		entries, rErr := os.ReadDir(binDir)
+		if rErr == nil && len(entries) > 0 {
+			t.Errorf("expected zero leftover files in %s after fail-closed abort, got %d entries", binDir, len(entries))
+		}
+	})
+
 	// 2. Matching SHA-256 succeeds and produces executable --version binary.
 	t.Run("accepts matching sha256 and runs --version", func(t *testing.T) {
 		dataDir := filepath.Join(t.TempDir(), "agent-hud")

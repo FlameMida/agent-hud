@@ -11,23 +11,26 @@ import (
 	"github.com/maverick/agent-hud/internal/port"
 )
 
-// PreviewService renders deterministic sample states across presets, locales, and widths.
+// PreviewService renders deterministic sample states using effective config.jsonc plus CLI overrides.
 type PreviewService struct {
-	builder *layout.Builder
-	emitter port.TargetEmitter
-	tr      port.Translator
+	cfgStore port.ConfigStore
+	builder  *layout.Builder
+	emitter  port.TargetEmitter
+	tr       port.Translator
 }
 
 // NewPreviewService constructs a PreviewService.
-func NewPreviewService(builder *layout.Builder, emitter port.TargetEmitter, tr port.Translator) *PreviewService {
+func NewPreviewService(cfgStore port.ConfigStore, builder *layout.Builder, emitter port.TargetEmitter, tr port.Translator) *PreviewService {
 	return &PreviewService{
-		builder: builder,
-		emitter: emitter,
-		tr:      tr,
+		cfgStore: cfgStore,
+		builder:  builder,
+		emitter:  emitter,
+		tr:       tr,
 	}
 }
 
-// Preview renders a sample HUD using the requested preset, locale, and width.
+// Preview renders a sample HUD honoring config.jsonc (locale, hudLocale, preset, theme, metrics)
+// overridden by any explicitly provided CLI request flags.
 func (s *PreviewService) Preview(_ context.Context, req port.PreviewRequest) ([]byte, error) {
 	hostID := strings.ToLower(strings.TrimSpace(req.HostID))
 	if hostID == "" {
@@ -45,13 +48,23 @@ func (s *PreviewService) Preview(_ context.Context, req port.PreviewRequest) ([]
 		width = 120
 	}
 
-	presetName := req.Preset
-	if presetName == "" {
-		presetName = "full"
+	// Start from user's effective config.jsonc when available.
+	prof, _ := config.PresetProfile("full")
+	if s.cfgStore != nil {
+		if loaded, _, err := s.cfgStore.LoadEffective(req.CWD, ""); err == nil {
+			prof = loaded
+		}
 	}
-	prof, err := config.PresetProfile(presetName)
-	if err != nil {
-		return nil, err
+
+	// Apply explicit CLI preset override (replacing preset rows while preserving theme/locale/metrics).
+	if strings.TrimSpace(req.Preset) != "" {
+		p, err := config.PresetProfile(req.Preset)
+		if err != nil {
+			return nil, err
+		}
+		prof.Preset = p.Preset
+		prof.Layout.Rows = p.Layout.Rows
+		prof.Layout.Narrow = p.Layout.Narrow
 	}
 
 	if req.Locale != "" {
@@ -60,6 +73,10 @@ func (s *PreviewService) Preview(_ context.Context, req port.PreviewRequest) ([]
 	if req.HUDLocale != "" {
 		prof.HUDLocale = req.HUDLocale
 	}
+	if s.tr != nil {
+		prof.Locale = s.tr.ResolveLocale(prof.Locale, req.Env)
+	}
+
 	if req.Icons != "" {
 		switch strings.ToLower(req.Icons) {
 		case "nerd", "unicode", "ascii":

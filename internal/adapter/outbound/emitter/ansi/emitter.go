@@ -24,7 +24,7 @@ func NewEmitter() *Emitter {
 // Emit renders LayoutIR into ANSI-colored terminal lines constrained by widthBudget.
 func (e *Emitter) Emit(ir layout.LayoutIR, theme config.ThemeSpec, widthBudget int) ([]byte, error) {
 	if theme.Colors == (config.ColorPalette{}) {
-		theme = config.DefaultTheme()
+		theme.Colors = config.DefaultTheme().Colors
 	}
 	sep := ir.Separator
 	if sep == "" {

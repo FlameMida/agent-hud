@@ -16,7 +16,7 @@ func PresetProfile(preset string) (Profile, error) {
 
 	base := Profile{
 		Preset:    name,
-		Locale:    "en",
+		Locale:    "auto",
 		HUDLocale: "inherit",
 		Metrics: MetricsConfig{
 			Default: DefaultMetricDisplaySpec(),

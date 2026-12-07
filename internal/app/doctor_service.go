@@ -8,26 +8,21 @@ import (
 	"github.com/maverick/agent-hud/internal/port"
 )
 
-// HostInspector is an optional read-only hook for inspecting host settings wiring.
-type HostInspector interface {
-	InspectHost(host string) (port.HostCheck, error)
-}
-
 // DoctorService orchestrates environment, configuration, security, and smoke checks.
 type DoctorService struct {
-	version   string
-	cfgStore  port.ConfigStore
-	renderSvc port.RenderUseCase
-	inspector HostInspector
+	version       string
+	cfgStore      port.ConfigStore
+	renderSvc     port.RenderUseCase
+	settingsStore port.HostSettingsStore
 }
 
-// NewDoctorService constructs a DoctorService.
-func NewDoctorService(version string, cfgStore port.ConfigStore, renderSvc port.RenderUseCase, inspector HostInspector) *DoctorService {
+// NewDoctorService constructs a DoctorService consuming port.HostSettingsStore directly.
+func NewDoctorService(version string, cfgStore port.ConfigStore, renderSvc port.RenderUseCase, settingsStore port.HostSettingsStore) *DoctorService {
 	return &DoctorService{
-		version:   version,
-		cfgStore:  cfgStore,
-		renderSvc: renderSvc,
-		inspector: inspector,
+		version:       version,
+		cfgStore:      cfgStore,
+		renderSvc:     renderSvc,
+		settingsStore: settingsStore,
 	}
 }
 
@@ -63,23 +58,37 @@ func (s *DoctorService) Diagnose(ctx context.Context, hostFilter string, cwd str
 		report.SecurityWarnings = warnings
 	}
 
-	// 2. Inspect host statusLine wiring when an inspector is attached.
+	// 2. Inspect host statusLine wiring via port.HostSettingsStore.
 	for _, h := range hostsToCheck {
-		if s.inspector != nil {
-			chk, err := s.inspector.InspectHost(h)
+		if s.settingsStore != nil {
+			st, err := s.settingsStore.Inspect(h)
 			if err != nil {
-				chk = port.HostCheck{
+				report.Hosts = append(report.Hosts, port.HostCheck{
 					Host:          h,
 					Wired:         false,
 					StatusMessage: err.Error(),
-				}
+				})
+				continue
 			}
-			report.Hosts = append(report.Hosts, chk)
+			msg := "not wired"
+			if st.Wired {
+				msg = "wired"
+			} else if st.ForeignOwner {
+				msg = "foreign statusLine configured"
+			}
+			report.Hosts = append(report.Hosts, port.HostCheck{
+				Host:          st.Host,
+				Wired:         st.Wired,
+				SettingsPath:  st.SettingsPath,
+				Command:       st.Command,
+				ForeignOwner:  st.ForeignOwner,
+				StatusMessage: msg,
+			})
 		} else {
 			report.Hosts = append(report.Hosts, port.HostCheck{
 				Host:          h,
 				Wired:         false,
-				StatusMessage: "host inspector not configured",
+				StatusMessage: "host settings store not configured",
 			})
 		}
 	}

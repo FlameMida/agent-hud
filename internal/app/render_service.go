@@ -12,6 +12,8 @@ import (
 	"github.com/maverick/agent-hud/internal/port"
 )
 
+const collectorBudget = 700 * time.Millisecond
+
 // RenderService orchestrates host normalization, lazy collector scheduling, layout building, and emission.
 type RenderService struct {
 	hosts      map[string]port.HostNormalizer
@@ -57,22 +59,15 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 	hostID := strings.ToLower(strings.TrimSpace(req.HostID))
 	norm := s.hosts[hostID]
 
-	// 1. Load effective config; fall back to default "full" preset on syntax error.
-	profile, _ := config.PresetProfile("full")
-	configCorrupted := false
+	// 1. Normalize stdin first (tolerating malformed input) to discover workspace CWD.
 	cwd := req.CWD
 	if cwd == "" && req.Env != nil {
 		cwd = req.Env["PWD"]
 	}
 
-	// Peek normalized state early if needed to discover workspace CWD from stdin payload.
 	prelimState := hud.CanonicalState{HostID: hostID}
 	if norm != nil {
-		if normalized, err := norm.Normalize(req.RawStdin, req.Env); err == nil {
-			prelimState = normalized
-		} else {
-			prelimState = normalized
-		}
+		prelimState, _ = norm.Normalize(req.RawStdin, req.Env)
 	}
 	if prelimState.Workspace.CWD != "" {
 		cwd = prelimState.Workspace.CWD
@@ -80,6 +75,9 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 		prelimState.Workspace.CWD = cwd
 	}
 
+	// 2. Load effective config; fall back to default "full" preset on syntax error.
+	profile, _ := config.PresetProfile("full")
+	configCorrupted := false
 	if s.cfgStore != nil {
 		loaded, _, err := s.cfgStore.LoadEffective(cwd, req.ConfigPath)
 		if err != nil {
@@ -90,7 +88,7 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 		}
 	}
 
-	// Resolve locale from config or environment.
+	// Resolve locale from explicit override, config.jsonc, or environment (LC_ALL/LANG).
 	if s.tr != nil {
 		if req.Env != nil && req.Env["AGENT_HUD_LOCALE"] != "" {
 			profile.Locale = s.tr.ResolveLocale(req.Env["AGENT_HUD_LOCALE"], req.Env)
@@ -99,7 +97,7 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 		}
 	}
 
-	// 2. Compute effective width budget using horizontal padding from profile.
+	// 3. Compute effective width budget using horizontal padding from profile.
 	effProfile := profile.WithHostOverride(hostID)
 	widthBudget := req.WidthOverride
 	if widthBudget <= 0 {
@@ -112,11 +110,12 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 	state := prelimState
 	state.WidthBudget = widthBudget
 
-	// 3. Pre-prune: compute active segment IDs for this host and width BEFORE running any collector.
+	// 4. Pre-prune: compute active segment IDs for this host and width BEFORE running any collector.
 	effectiveRows := effProfile.EffectiveRows(hostID, widthBudget)
 	activeSet := collectActiveSegments(effectiveRows)
 
-	// 4. Concurrently execute ONLY collectors whose RequiredBy() intersects activeSet.
+	// 5. Concurrently execute ONLY collectors whose RequiredBy() intersects activeSet,
+	//    with per-goroutine panic recovery and an overall bounded collector deadline.
 	var activeCollectors []port.Collector
 	for _, col := range s.collectors {
 		if col == nil {
@@ -128,6 +127,9 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 	}
 
 	if len(activeCollectors) > 0 {
+		colCtx, cancel := context.WithTimeout(ctx, collectorBudget)
+		defer cancel()
+
 		results := make([]hud.CanonicalState, len(activeCollectors))
 		var wg sync.WaitGroup
 		for i, col := range activeCollectors {
@@ -135,17 +137,18 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 			wg.Add(1)
 			go func(idx int, c port.Collector) {
 				defer wg.Done()
-				_ = c.Collect(ctx, &results[idx])
+				defer func() { _ = recover() }()
+				_ = c.Collect(colCtx, &results[idx])
 			}(i, col)
 		}
 		wg.Wait()
 
-		for i, col := range activeCollectors {
-			mergeCollectorResult(&state, &results[i], col.Name())
+		for i := range activeCollectors {
+			mergeCollectorResult(&state, &results[i])
 		}
 	}
 
-	// 5. Cross-session quota snapshot & daily/weekly cost ledger.
+	// 6. Cross-session quota snapshot & daily/weekly cost ledger.
 	now := s.nowFn()
 	if s.quotaSnap != nil {
 		if len(state.Quotas) > 0 {
@@ -168,7 +171,7 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 		}
 	}
 
-	// 6. Build LayoutIR and attach config recovery notice if global/workspace JSONC was corrupted.
+	// 7. Build LayoutIR and attach config recovery notice if global/workspace JSONC was corrupted.
 	ir := s.builder.Build(state, effProfile, widthBudget)
 	if configCorrupted {
 		notice := "Config error, using defaults. Type /hud to fix config."
@@ -212,34 +215,49 @@ func hasSegmentOverlap(required []string, active map[string]struct{}) bool {
 	return false
 }
 
+// cloneStateForCollector passes only read-only input context to each collector goroutine
+// so unrelated collectors never carry stale output fields (like Tokens) back into mergeCollectorResult.
 func cloneStateForCollector(s hud.CanonicalState) hud.CanonicalState {
-	cp := hud.CanonicalState{
+	return hud.CanonicalState{
 		HostID:      s.HostID,
 		WidthBudget: s.WidthBudget,
 		Workspace:   s.Workspace,
 		DurationSec: s.DurationSec,
 	}
-	if s.Tokens != nil {
-		t := *s.Tokens
-		cp.Tokens = &t
-	}
-	return cp
 }
 
-func mergeCollectorResult(dst, src *hud.CanonicalState, _ string) {
+func mergeCollectorResult(dst, src *hud.CanonicalState) {
 	if src.Git != nil {
 		g := *src.Git
 		dst.Git = &g
 	}
 	if src.Tokens != nil {
-		if dst.Tokens == nil || src.Tokens.Total > dst.Tokens.Total || src.Tokens.SpeedTokSec > 0 || src.Tokens.CacheRatio != nil {
+		if dst.Tokens == nil {
 			t := *src.Tokens
-			if dst.Tokens != nil && dst.Tokens.Total > t.Total {
-				t.Total = dst.Tokens.Total
-				t.Input = dst.Tokens.Input
-				t.Output = dst.Tokens.Output
-			}
 			dst.Tokens = &t
+		} else {
+			if src.Tokens.Total > dst.Tokens.Total {
+				dst.Tokens.Total = src.Tokens.Total
+				dst.Tokens.Input = src.Tokens.Input
+				dst.Tokens.Output = src.Tokens.Output
+			}
+			if src.Tokens.TurnDelta > 0 {
+				dst.Tokens.TurnDelta = src.Tokens.TurnDelta
+			}
+			if src.Tokens.SpeedTokSec > 0 {
+				dst.Tokens.SpeedTokSec = src.Tokens.SpeedTokSec
+			}
+			if src.Tokens.CacheRead > dst.Tokens.CacheRead {
+				dst.Tokens.CacheRead = src.Tokens.CacheRead
+				dst.Tokens.CacheWrite = src.Tokens.CacheWrite
+			}
+			if src.Tokens.CacheHot {
+				dst.Tokens.CacheHot = true
+			}
+			if src.Tokens.CacheRatio != nil {
+				cr := *src.Tokens.CacheRatio
+				dst.Tokens.CacheRatio = &cr
+			}
 		}
 	}
 	if dst.DurationSec == 0 && src.DurationSec > 0 {

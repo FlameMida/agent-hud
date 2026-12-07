@@ -535,7 +535,17 @@
 - **偏差记录**：
   - T02 小偏差：为避免 `internal/port -> internal/domain/layout -> internal/port` 循环依赖，在 `internal/domain/layout` 定义 `Translator` 接口并在 `internal/port/outbound.go` 以 `type Translator = layout.Translator` 导出同类型别名，保持单向六边形依赖且完全兼容计划签名。
   - T07 小偏差：`app.NewRenderService` 接受 `port.LedgerStore` 与 `port.QuotaSnapshotStore` 端口接口而非具体 `*cache.*` 类型，以确保 `internal/app` 严格零导入 `internal/adapter`（满足 AST 门禁）；同步更新 T01 `render_service_test.go` 的构造函数调用参数，全部断言零修改。
-- **任务外发现**：无
+- **任务外发现 / 收尾审查处置**：
+  - 两位只读审查子代理（Spec/安全/界面还原 + 架构/并发/质量）共识别并核实 12 项中高严重性问题及若干低严重性问题，已逐项先补复现测试再完成修复：
+    1. 抽取 `internal/adapter/outbound/storage/paths` 统一跨平台 POSIX/Windows `%LOCALAPPDATA%` 路径与带 token 校验/单次破陈旧锁的文件锁，根除陈旧锁删失败死循环与 TOCTOU 竞态；修复 Windows `USERPROFILE` 与反斜杠引号转义。
+    2. 隔离 `FileCache` 至 `buckets/` 子目录，`PruneOlderThan(7d)` 不再误删 14 天账本 `daily-cost.json`；`QuotaSnapshotStore` 按宿主拆分文件防并发覆盖。
+    3. 修复 `RenderService.cloneStateForCollector` 与 `mergeCollectorResult`，消除后续采集器覆写 `transcript` 产出的 `SpeedTokSec`/`TurnDelta` 缺陷，并补充子 goroutine `recover()` 与 `700ms` 并发采集预算。
+    4. 修复 `readStdinBounded` 首字节后无总超时与 `runRender` 无总时间预算问题（新增 `350ms` stdin 总限与 `850ms` render 总预算）。
+    5. 修复 `preview`/`doctor`/`wire` 读取 `config.jsonc` 中的 `locale`/`hudLocale`/`preset`；默认 `Locale` 改为 `"auto"` 以支持环境语言检测与中文损坏配置降级提示。
+    6. 修复 `isCustomSegmentPath` 与 `MergeWorkspaceOverlay` 对多层嵌套 `hostOverrides` 的拦截与告警，补全 `Profile.WithHostOverride` 全部配置项合并。
+    7. 修复 `JSONSettingsStore.Unwire` 在恢复历史备份前先校验当前第三方所有权，及 `Wire` 写失败回滚新建备份。
+    8. `scripts/ensure-binary.{sh,ps1}` 远程下载改为 fail-closed SHA-256 强制校验与精确版本比对；`custom` 采集器按单段注册裁剪并补齐 Unix 进程组强杀；修复 `sysmem` 切片判空、`transcript` 单轮 `time.Now()` 时长回退、`agy` `left_text` / `agent_state` 兼容与 `go mod tidy`。
+  - 审查遗留（超出本计划 T07/T08 任务拆分范围，交用户裁决）：Spec 关键决策提及插件升级时通过 `SessionStart` 钩子及 `doctor` 主动同步更新稳定目录二进制版本，当前由 `scripts/ensure-binary.{sh,ps1}` + `/hud` Skill 承担，尚未注册 `SessionStart` hook。
 - **界面还原自查**：
   - T02：终端运行 `preview --preset full --width 120/80`、`compact/minimal/zen --width 120` 及 `--icons ascii`，对照定稿 `final-hud-v1/index.html` 状态 1/4；发现 `compact` 第 2 行在 120 列下 `tasks` 被截断，已补充宽屏纯左行 `compact` 降噪回退，修正后全部 4 档预设行序、10/5 格进度条、分隔符与右对齐均与定稿一致，无残留差异。
   - T03：终端运行 `preview --width 80 --locale en|zh-CN|zh-TW|ja|ko`，核对五语短标签与定稿 `final-hud-v1/index.html` 一致（`运行中`/`執行中`/`実行中`/`실행중`、`上下文`/`文脈`/`컨텍스트` 等），80 列窄屏下 CJK 双宽行自动拆行且零溢出，无差异。

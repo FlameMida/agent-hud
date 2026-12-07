@@ -69,6 +69,7 @@ type payload struct {
 	CWD            string `json:"cwd"`
 	TerminalWidth  int    `json:"terminal_width"`
 	Status         string `json:"status"`
+	AgentState     string `json:"agent_state"`
 	CycleMode      string `json:"cycle_mode"`
 	VimMode        string `json:"vim_mode"`
 	SandboxEnabled *bool  `json:"sandbox_enabled"`
@@ -181,6 +182,9 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 
 	// Status
 	agentState := strings.ToLower(strings.TrimSpace(p.Status))
+	if agentState == "" {
+		agentState = strings.ToLower(strings.TrimSpace(p.AgentState))
+	}
 	pending := 0
 	if p.AgentStatus != nil {
 		if p.AgentStatus.State != "" {
@@ -263,15 +267,15 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		for _, k := range keys {
 			b := p.Quota[k]
 			var pct float64
-			var ok bool
+			var hasPct bool
 			if b.RemainingFraction != nil {
 				pct = clampPct((1.0 - *b.RemainingFraction) * 100.0)
-				ok = true
+				hasPct = true
 			} else if b.UsedPercentage != nil {
 				pct = clampPct(*b.UsedPercentage)
-				ok = true
+				hasPct = true
 			}
-			if !ok {
+			if !hasPct && strings.TrimSpace(b.LeftText) == "" {
 				continue
 			}
 			resetSec := b.ResetInSec
@@ -288,7 +292,7 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 				Label: id,
 				Ratio: hud.MetricRatio{
 					UsedPct:  pct,
-					HasPct:   true,
+					HasPct:   hasPct,
 					LeftText: b.LeftText,
 				},
 				ResetInSec: resetSec,

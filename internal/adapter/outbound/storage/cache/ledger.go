@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/paths"
 )
 
 const (
@@ -84,7 +86,7 @@ func (l *CostLedger) RecordAndSummarize(sessionID string, sessionUSD float64, no
 	shouldFlush := !existed || (changed && (data.LastWriteUnix == 0 || elapsed >= l.writeThrottle))
 
 	if shouldFlush {
-		if unlock, lErr := acquireExclusiveLock(ledgerPath + ".lock"); lErr == nil {
+		if unlock, lErr := paths.AcquireFileLock(ledgerPath+".lock", ledgerLockStaleAge, 100*time.Millisecond); lErr == nil {
 			defer unlock()
 			// Re-read under lock to avoid clobbering concurrent processes.
 			disk := l.loadFromDisk(ledgerPath)
@@ -177,27 +179,4 @@ func cloneLedger(src *ledgerPayload) *ledgerPayload {
 		}
 	}
 	return cp
-}
-
-func acquireExclusiveLock(lockPath string) (func(), error) {
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
-		return nil, err
-	}
-	deadline := time.Now().Add(100 * time.Millisecond)
-	for {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			_ = f.Close()
-			return func() { _ = os.Remove(lockPath) }, nil
-		}
-		// Break stale lock files older than 2s.
-		if fi, sErr := os.Stat(lockPath); sErr == nil && time.Since(fi.ModTime()) > ledgerLockStaleAge {
-			_ = os.Remove(lockPath)
-			continue
-		}
-		if time.Now().After(deadline) {
-			return nil, err
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
 }

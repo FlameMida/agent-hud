@@ -34,6 +34,7 @@ type PreviewRequest struct {
 	Locale    string
 	HUDLocale string
 	Icons     string
+	CWD       string
 	Env       map[string]string
 }
 

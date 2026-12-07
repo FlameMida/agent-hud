@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/paths"
 	"github.com/maverick/agent-hud/internal/port"
 )
 
@@ -18,7 +19,7 @@ const lockStaleAge = 2 * time.Second
 // Option configures JSONSettingsStore.
 type Option func(*JSONSettingsStore)
 
-// WithEnv overrides environment variable lookups (HOME, XDG_DATA_HOME, CLAUDE_CONFIG_DIR, etc.).
+// WithEnv overrides environment variable lookups (HOME, USERPROFILE, XDG_DATA_HOME, CLAUDE_CONFIG_DIR, etc.).
 func WithEnv(env map[string]string) Option {
 	return func(s *JSONSettingsStore) { s.env = env }
 }
@@ -48,39 +49,9 @@ type statusLineBackup struct {
 
 func (s *JSONSettingsStore) envVal(k string) string {
 	if s.env != nil {
-		if v, ok := s.env[k]; ok {
-			return v
-		}
-		return ""
+		return s.env[k]
 	}
 	return os.Getenv(k)
-}
-
-func (s *JSONSettingsStore) homeDir() string {
-	if h := s.envVal("HOME"); h != "" {
-		return h
-	}
-	if s.env == nil {
-		if h, err := os.UserHomeDir(); err == nil {
-			return h
-		}
-	}
-	return ""
-}
-
-func (s *JSONSettingsStore) dataDir() string {
-	if xdg := s.envVal("XDG_DATA_HOME"); xdg != "" {
-		return filepath.Join(xdg, "agent-hud")
-	}
-	if runtime.GOOS == "windows" {
-		if local := s.envVal("LOCALAPPDATA"); local != "" {
-			return filepath.Join(local, "agent-hud", "data")
-		}
-	}
-	if home := s.homeDir(); home != "" {
-		return filepath.Join(home, ".local", "share", "agent-hud")
-	}
-	return ""
 }
 
 func (s *JSONSettingsStore) settingsPath(host string) (string, error) {
@@ -89,9 +60,9 @@ func (s *JSONSettingsStore) settingsPath(host string) (string, error) {
 		if dir := s.envVal("CLAUDE_CONFIG_DIR"); dir != "" {
 			return filepath.Join(dir, "settings.json"), nil
 		}
-		home := s.homeDir()
+		home := paths.HomeDir(s.env)
 		if home == "" {
-			return "", fmt.Errorf("cannot resolve HOME for claude settings.json")
+			return "", fmt.Errorf("cannot resolve HOME/USERPROFILE for claude settings.json")
 		}
 		return filepath.Join(home, ".claude", "settings.json"), nil
 
@@ -102,9 +73,9 @@ func (s *JSONSettingsStore) settingsPath(host string) (string, error) {
 		if dir := s.envVal("AGY_CONFIG_DIR"); dir != "" {
 			return filepath.Join(dir, "settings.json"), nil
 		}
-		home := s.homeDir()
+		home := paths.HomeDir(s.env)
 		if home == "" {
-			return "", fmt.Errorf("cannot resolve HOME for agy settings.json")
+			return "", fmt.Errorf("cannot resolve HOME/USERPROFILE for agy settings.json")
 		}
 		return filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"), nil
 
@@ -114,7 +85,7 @@ func (s *JSONSettingsStore) settingsPath(host string) (string, error) {
 }
 
 func (s *JSONSettingsStore) backupPath(host string) string {
-	return filepath.Join(s.dataDir(), "backups", strings.ToLower(host)+"-statusline.json")
+	return filepath.Join(paths.DataDir(s.env), "backups", strings.ToLower(host)+"-statusline.json")
 }
 
 // Inspect inspects a host's settings.json without mutating it.
@@ -155,30 +126,8 @@ func (s *JSONSettingsStore) Inspect(host string) (port.HostWireStatus, error) {
 	return st, nil
 }
 
-// InspectHost adapts Inspect to app.HostInspector for DoctorService.
-func (s *JSONSettingsStore) InspectHost(host string) (port.HostCheck, error) {
-	st, err := s.Inspect(host)
-	if err != nil {
-		return port.HostCheck{Host: host, StatusMessage: err.Error()}, err
-	}
-	msg := "not wired"
-	if st.Wired {
-		msg = "wired"
-	} else if st.ForeignOwner {
-		msg = "foreign statusLine configured"
-	}
-	return port.HostCheck{
-		Host:          st.Host,
-		Wired:         st.Wired,
-		SettingsPath:  st.SettingsPath,
-		Command:       st.Command,
-		ForeignOwner:  st.ForeignOwner,
-		StatusMessage: msg,
-	}, nil
-}
-
 // Wire atomically configures statusLine for host, checking ownership, preserving symlinks and 0600 mode,
-// and backing up any replaced third-party statusLine.
+// and backing up any replaced third-party statusLine with rollback if writing settings.json fails.
 func (s *JSONSettingsStore) Wire(host string, binaryPath string, replace bool) (port.WireResult, error) {
 	h := strings.ToLower(strings.TrimSpace(host))
 	sp, err := s.settingsPath(h)
@@ -193,7 +142,7 @@ func (s *JSONSettingsStore) Wire(host string, binaryPath string, replace bool) (
 	if err != nil {
 		return port.WireResult{}, err
 	}
-	unlock, err := acquireLock(realTarget + ".lock")
+	unlock, err := paths.AcquireFileLock(realTarget+".lock", lockStaleAge, 200*time.Millisecond)
 	if err != nil {
 		return port.WireResult{}, fmt.Errorf("lock %s: %w", realTarget, err)
 	}
@@ -217,11 +166,13 @@ func (s *JSONSettingsStore) Wire(host string, binaryPath string, replace bool) (
 
 	replaced := false
 	backupPath := ""
+	createdFreshBackup := false
 	if existingCmd != "" && !isAgentHUDCommand(existingCmd) {
 		if !replace {
 			return port.WireResult{}, port.ErrForeignStatusLine
 		}
 		backupPath = s.backupPath(h)
+		_, hadBackup := os.Stat(backupPath)
 		if err := writeBackup(backupPath, statusLineBackup{
 			Host:        h,
 			BackedUpAt:  time.Now().UTC().Format(time.RFC3339),
@@ -230,6 +181,7 @@ func (s *JSONSettingsStore) Wire(host string, binaryPath string, replace bool) (
 		}); err != nil {
 			return port.WireResult{}, fmt.Errorf("backup previous statusLine: %w", err)
 		}
+		createdFreshBackup = errors.Is(hadBackup, os.ErrNotExist)
 		replaced = true
 	}
 
@@ -261,6 +213,9 @@ func (s *JSONSettingsStore) Wire(host string, binaryPath string, replace bool) (
 	outBytes = append(outBytes, '\n')
 
 	if err := writeAtomicWithPerm(realTarget, outBytes, perm); err != nil {
+		if createdFreshBackup && backupPath != "" {
+			_ = os.Remove(backupPath)
+		}
 		return port.WireResult{}, err
 	}
 
@@ -273,7 +228,8 @@ func (s *JSONSettingsStore) Wire(host string, binaryPath string, replace bool) (
 	}, nil
 }
 
-// Unwire removes agent-hud's statusLine or restores the backed-up third-party statusLine.
+// Unwire verifies current statusLine ownership BEFORE restoring backup or deleting statusLine,
+// guaranteeing that a third-party statusLine configured after wiring is never overwritten.
 func (s *JSONSettingsStore) Unwire(host string) (port.UnwireResult, error) {
 	h := strings.ToLower(strings.TrimSpace(host))
 	sp, err := s.settingsPath(h)
@@ -285,7 +241,7 @@ func (s *JSONSettingsStore) Unwire(host string) (port.UnwireResult, error) {
 	if err != nil {
 		return port.UnwireResult{}, err
 	}
-	unlock, err := acquireLock(realTarget + ".lock")
+	unlock, err := paths.AcquireFileLock(realTarget+".lock", lockStaleAge, 200*time.Millisecond)
 	if err != nil {
 		return port.UnwireResult{}, fmt.Errorf("lock %s: %w", realTarget, err)
 	}
@@ -301,6 +257,12 @@ func (s *JSONSettingsStore) Unwire(host string) (port.UnwireResult, error) {
 	doc, err := parseSettingsObject(raw)
 	if err != nil {
 		return port.UnwireResult{}, fmt.Errorf("parse %s: %w", sp, err)
+	}
+
+	// Ownership guard MUST execute before restoring any stale backup.
+	existingCmd := extractStatusLineCommand(doc["statusLine"])
+	if existingCmd != "" && !isAgentHUDCommand(existingCmd) {
+		return port.UnwireResult{}, port.ErrForeignStatusLine
 	}
 
 	bp := s.backupPath(h)
@@ -327,11 +289,6 @@ func (s *JSONSettingsStore) Unwire(host string) (port.UnwireResult, error) {
 		}
 	}
 
-	existingCmd := extractStatusLineCommand(doc["statusLine"])
-	if existingCmd != "" && !isAgentHUDCommand(existingCmd) {
-		return port.UnwireResult{}, port.ErrForeignStatusLine
-	}
-
 	delete(doc, "statusLine")
 	outBytes, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
@@ -349,8 +306,15 @@ func (s *JSONSettingsStore) Unwire(host string) (port.UnwireResult, error) {
 
 func formatRenderCommand(binaryPath, host string) string {
 	bin := strings.TrimSpace(binaryPath)
-	if strings.ContainsAny(bin, " \t") {
-		return fmt.Sprintf("%q render --host %s", bin, host)
+	if runtime.GOOS == "windows" {
+		if strings.ContainsAny(bin, " \t&()^") {
+			return fmt.Sprintf(`"%s" render --host %s`, bin, host)
+		}
+		return fmt.Sprintf("%s render --host %s", bin, host)
+	}
+	if strings.ContainsAny(bin, " \t'\"$&()|;<>?*") {
+		escaped := "'" + strings.ReplaceAll(bin, "'", `'\''`) + "'"
+		return fmt.Sprintf("%s render --host %s", escaped, host)
 	}
 	return fmt.Sprintf("%s render --host %s", bin, host)
 }
@@ -453,26 +417,4 @@ func writeAtomicWithPerm(path string, data []byte, perm os.FileMode) error {
 	}
 	cleanup = false
 	return nil
-}
-
-func acquireLock(lockPath string) (func(), error) {
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
-		return nil, err
-	}
-	deadline := time.Now().Add(200 * time.Millisecond)
-	for {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			_ = f.Close()
-			return func() { _ = os.Remove(lockPath) }, nil
-		}
-		if fi, sErr := os.Stat(lockPath); sErr == nil && time.Since(fi.ModTime()) > lockStaleAge {
-			_ = os.Remove(lockPath)
-			continue
-		}
-		if time.Now().After(deadline) {
-			return nil, err
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
 }

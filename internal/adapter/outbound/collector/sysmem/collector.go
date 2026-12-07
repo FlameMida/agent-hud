@@ -140,9 +140,10 @@ func probeDarwinVMStat(ctx context.Context) (hud.MetricRatio, bool) {
 		if strings.Contains(line, "page size of ") {
 			parts := strings.Split(line, "page size of ")
 			if len(parts) == 2 {
-				numStr := strings.Fields(parts[1])[0]
-				if ps, pErr := strconv.ParseInt(numStr, 10, 64); pErr == nil && ps > 0 {
-					pageSize = ps
+				if f := strings.Fields(parts[1]); len(f) > 0 {
+					if ps, pErr := strconv.ParseInt(f[0], 10, 64); pErr == nil && ps > 0 {
+						pageSize = ps
+					}
 				}
 			}
 			continue

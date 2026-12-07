@@ -274,7 +274,7 @@ func (cs *CursorState) applyToState(state *hud.CanonicalState, transcriptPath st
 
 	if state.DurationSec == 0 && cs.FirstTimestamp > 0 {
 		endTS := cs.LastTimestamp
-		if endTS < cs.FirstTimestamp {
+		if endTS <= cs.FirstTimestamp {
 			endTS = time.Now().Unix()
 		}
 		if d := endTS - cs.FirstTimestamp; d > 0 {

@@ -1,7 +1,7 @@
 #!/bin/sh
-# ensure-binary.sh — Verified bootstrap for the static agent-hud Go binary.
-# Order: (1) already up-to-date in stable data dir, (2) bundled npm optionalDependencies,
-# (3) GitHub Releases download + mandatory SHA-256 verification, (4) offline local `go build` fallback.
+# ensure-binary.sh — Verified fail-closed bootstrap for the static agent-hud Go binary.
+# Order: (1) already exact-version in stable data dir, (2) bundled npm optionalDependencies,
+# (3) GitHub Releases download + mandatory fail-closed SHA-256 verification, (4) offline local `go build` fallback.
 set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
@@ -34,6 +34,17 @@ detect_arch() {
   esac
 }
 
+# Built-in release SHA-256 table (populated per tagged release by `make checksums`).
+lookup_builtin_sha256() {
+  ver="$1"
+  os="$2"
+  arch="$3"
+  case "${ver}:${os}:${arch}" in
+    # Release builds populate exact 64-hex SHA-256 digests here before publishing tags.
+    *) echo "" ;;
+  esac
+}
+
 sha256_file() {
   if command -v shasum >/dev/null 2>&1; then
     shasum -a 256 "$1" | awk '{print $1}'
@@ -47,11 +58,14 @@ sha256_file() {
   fi
 }
 
-verify_sha256() {
+# Fail-closed SHA-256 verification: refuses to accept any remote artifact without a matching expected digest.
+verify_sha256_required() {
   file="$1"
   expected="$2"
   if [ -z "$expected" ]; then
-    return 0
+    echo "agent-hud: refusing unverified download — no expected SHA-256 checksum available for ${VERSION}/${OS}-${ARCH}" >&2
+    rm -f "$file"
+    return 1
   fi
   actual="$(sha256_file "$file")"
   if [ "$actual" != "$expected" ]; then
@@ -69,9 +83,9 @@ if [ "$NPM_ARCH" = "amd64" ]; then
   NPM_ARCH="x64"
 fi
 
-# Fast path: already installed and matching version.
+# Fast path: already installed and matching exact version string.
 if [ "$FORCE" != "1" ] && [ -x "$TARGET_BIN" ]; then
-  if "$TARGET_BIN" --version 2>/dev/null | grep -q "$VERSION"; then
+  if "$TARGET_BIN" --version 2>/dev/null | grep -Fxq "agent-hud ${VERSION}"; then
     printf '%s\n' "$TARGET_BIN"
     exit 0
   fi
@@ -86,14 +100,14 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-EXPECTED_SHA="${AGENT_HUD_EXPECTED_SHA256:-}"
+EXPECTED_SHA="${AGENT_HUD_EXPECTED_SHA256:-$(lookup_builtin_sha256 "$VERSION" "$OS" "$ARCH")}"
 
 # 1. Check bundled npm optionalDependencies package binary (only when no custom URL override is set).
 if [ -z "${AGENT_HUD_DOWNLOAD_URL:-}" ]; then
   NPM_CAND="${REPO_ROOT}/node_modules/@agent-hud/${OS}-${NPM_ARCH}/bin/agent-hud"
   if [ -f "$NPM_CAND" ]; then
     cp "$NPM_CAND" "$TMP_BIN"
-    if ! verify_sha256 "$TMP_BIN" "$EXPECTED_SHA"; then
+    if [ -n "$EXPECTED_SHA" ] && ! verify_sha256_required "$TMP_BIN" "$EXPECTED_SHA"; then
       exit 1
     fi
     chmod 700 "$TMP_BIN"
@@ -103,7 +117,7 @@ if [ -z "${AGENT_HUD_DOWNLOAD_URL:-}" ]; then
   fi
 fi
 
-# 2. Download from GitHub Releases (or AGENT_HUD_DOWNLOAD_URL override) and strictly verify SHA-256.
+# 2. Download from GitHub Releases (or AGENT_HUD_DOWNLOAD_URL override) and fail-closed verify SHA-256.
 DOWNLOAD_URL="${AGENT_HUD_DOWNLOAD_URL:-https://github.com/maverick/agent-hud/releases/download/v${VERSION}/agent-hud-${OS}-${ARCH}}"
 DOWNLOAD_OK=0
 if command -v curl >/dev/null 2>&1; then
@@ -117,8 +131,8 @@ elif command -v wget >/dev/null 2>&1; then
 fi
 
 if [ "$DOWNLOAD_OK" = "1" ] && [ -s "$TMP_BIN" ]; then
-  # Checksum mismatch is a hard security failure — abort immediately without fallback.
-  if ! verify_sha256 "$TMP_BIN" "$EXPECTED_SHA"; then
+  # Checksum mismatch or missing checksum on downloaded artifact is a hard fail-closed error.
+  if ! verify_sha256_required "$TMP_BIN" "$EXPECTED_SHA"; then
     exit 1
   fi
   chmod 700 "$TMP_BIN"

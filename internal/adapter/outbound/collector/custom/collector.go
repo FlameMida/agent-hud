@@ -122,7 +122,7 @@ func runShellCommand(ctx context.Context, cwd, command string) ([]byte, error) {
 	if cwd != "" {
 		cmd.Dir = cwd
 	}
-	cmd.WaitDelay = 50 * time.Millisecond
+	configureProcessGroup(cmd)
 	return cmd.Output()
 }
 

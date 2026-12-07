@@ -123,24 +123,11 @@ func MergeWorkspaceOverlay(global, workspace Profile, hasWorkspaceCustomCmds boo
 			if ov == nil {
 				continue
 			}
-			sanitized := cloneProfile(*ov)
-			if len(sanitized.CustomSegments) > 0 {
-				ckeys := make([]string, 0, len(sanitized.CustomSegments))
-				for ck := range sanitized.CustomSegments {
-					ckeys = append(ckeys, ck)
-				}
-				sort.Strings(ckeys)
-				for _, ck := range ckeys {
-					warnings = append(warnings, SecurityWarning{
-						BlockedKey: "hostOverrides." + h + ".customSegments." + ck,
-						Reason:     blockedCustomCmdReason,
-					})
-				}
-				sanitized.CustomSegments = nil
-			}
+			sanitized, nestedWarns := stripCustomSegmentsRecursive(*ov, "hostOverrides."+h)
+			warnings = append(warnings, nestedWarns...)
 			if existing, ok := merged.HostOverrides[h]; ok && existing != nil {
-				combined, nestedWarns := MergeWorkspaceOverlay(*existing, sanitized, false)
-				warnings = append(warnings, nestedWarns...)
+				combined, combWarns := MergeWorkspaceOverlay(*existing, sanitized, false)
+				warnings = append(warnings, combWarns...)
 				merged.HostOverrides[h] = &combined
 			} else {
 				merged.HostOverrides[h] = &sanitized
@@ -149,6 +136,42 @@ func MergeWorkspaceOverlay(global, workspace Profile, hasWorkspaceCustomCmds boo
 	}
 
 	return merged, warnings
+}
+
+func stripCustomSegmentsRecursive(p Profile, prefix string) (Profile, []SecurityWarning) {
+	cp := cloneProfile(p)
+	var warnings []SecurityWarning
+	if len(cp.CustomSegments) > 0 {
+		ckeys := make([]string, 0, len(cp.CustomSegments))
+		for ck := range cp.CustomSegments {
+			ckeys = append(ckeys, ck)
+		}
+		sort.Strings(ckeys)
+		for _, ck := range ckeys {
+			warnings = append(warnings, SecurityWarning{
+				BlockedKey: prefix + ".customSegments." + ck,
+				Reason:     blockedCustomCmdReason,
+			})
+		}
+		cp.CustomSegments = nil
+	}
+	if len(cp.HostOverrides) > 0 {
+		hosts := make([]string, 0, len(cp.HostOverrides))
+		for h := range cp.HostOverrides {
+			hosts = append(hosts, h)
+		}
+		sort.Strings(hosts)
+		for _, h := range hosts {
+			inner := cp.HostOverrides[h]
+			if inner == nil {
+				continue
+			}
+			cleaned, innerWarns := stripCustomSegmentsRecursive(*inner, prefix+".hostOverrides."+h)
+			warnings = append(warnings, innerWarns...)
+			cp.HostOverrides[h] = &cleaned
+		}
+	}
+	return cp, warnings
 }
 
 func cloneProfile(p Profile) Profile {
