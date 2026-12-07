@@ -179,7 +179,7 @@
   - `(*mcp.Server).Serve(ctx context.Context, r io.Reader, w io.Writer) error`
   - CLI：`agent-hud mcp`
 
-- [ ] **步骤 1：写失败测试**（测试名对齐 Scenario）
+- [x] **步骤 1：写失败测试**（测试名对齐 Scenario）
 
   1. `internal/adapter/inbound/mcp/server_test.go`：
      - `TestMCPHandshakeSingleToolDiscoveryAndMultiThreadRender`：用两个不同临时目录/Git 仓库 `cwdA`/`cwdB` 依次写入 `initialize`、`notifications/initialized`（验证无回包）、`ping`、`tools/list`（仅 1 个空参工具 `statusline` 含 `ui://agent-hud/footer`）、`tools/call`、`resources/list`、`resources/templates/list` 与携带 `cwdA`/`cwdB` 的两次 `resources/read`，断言 stdout 逐行合法 JSON-RPC 且两次渲染分别反映对应工作区。
@@ -187,27 +187,30 @@
   2. `internal/adapter/inbound/cli/mcp_cli_test.go`：
      - `TestCLIMCPSubcommandSmokeAndBadArgs`：测试 `cli.Run` 调用 `mcp`（传入 `initialize` + `tools/list` + `resources/read` 后 EOF 返回 `0`，stdout 纯净）与 `mcp --unknown` 返回 `2`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`CGO_ENABLED=0 go test -race -v ./internal/adapter/inbound/mcp ./internal/adapter/inbound/cli -run 'TestMCP|TestCLIMCP'`
   预期：`mcp` 服务桩未响应与 `unknown command: mcp` 导致测试失败。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. 加固 `app/render_service.go` 的并行采集收尾：每个采集器完成后向带缓冲通道投递自身结果索引，主协程在 `colCtx.Done()` 时立即汇总已完成采集器结果继续排版（不再死等失控阻塞的单个采集器）。
   2. 实现 `internal/adapter/inbound/mcp/{protocol,server}.go`。
   3. 在 `internal/adapter/inbound/cli/root.go` 接入 `mcp` 子命令（监听 `SIGINT`/`SIGTERM`，不向 stdout 打任何杂音）。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`CGO_ENABLED=0 go test -race -v ./internal/adapter/inbound/mcp ./internal/adapter/inbound/cli -run 'TestMCP|TestCLIMCP' && CGO_ENABLED=0 go test -race -v ./internal -run TestASTArchitectureBoundaries && go vet ./... && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/agent-hud`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T03): add pure-Go stdio MCP statusline server with non-blocking sub-second render guard"`
 
 红转绿记录：
+- `TestMCPHandshakeSingleToolDiscoveryAndMultiThreadRender` | 红：桩返回 0 条响应 | 绿：`feat(T03)` 通过
+- `TestMCPSlowCollectorSubSecondDegradeMalformedMetaAndFlushOnEOF` | 红：桩返回 0 条响应 | 绿：`feat(T03)` 通过（2s 阻塞采集器下亚秒降级且 `-race` 零竞态）
+- `TestCLIMCPSubcommandSmokeAndBadArgs` | 红：`unknown command: mcp` | 绿：`feat(T03)` 通过（含 `arch_test`/`go vet`/Windows 交叉编译）
 
 ---
 

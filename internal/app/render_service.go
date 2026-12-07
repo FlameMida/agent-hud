@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/maverick/agent-hud/internal/domain/config"
@@ -175,32 +174,77 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 		colCtx, cancel := context.WithTimeout(ctx, collectorBudget)
 		defer cancel()
 
-		results := make([]hud.CanonicalState, len(activeCollectors))
-		var customOut map[string]string
-		var wg sync.WaitGroup
+		type collectorDone struct {
+			idx   int
+			state hud.CanonicalState
+		}
+		resCh := make(chan collectorDone, len(activeCollectors))
+		var customCh chan map[string]string
+		remaining := len(activeCollectors)
+		if hasDynamicCustom {
+			customCh = make(chan map[string]string, 1)
+			remaining++
+		}
+
 		for i, col := range activeCollectors {
-			results[i] = cloneStateForCollector(state)
-			wg.Add(1)
-			go func(idx int, c port.Collector) {
-				defer wg.Done()
-				defer func() { _ = recover() }()
-				_ = c.Collect(colCtx, &results[idx])
-			}(i, col)
+			local := cloneStateForCollector(state)
+			go func(idx int, c port.Collector, st hud.CanonicalState) {
+				defer func() {
+					_ = recover()
+					resCh <- collectorDone{idx: idx, state: st}
+				}()
+				_ = c.Collect(colCtx, &st)
+			}(i, col, local)
 		}
 		if hasDynamicCustom {
 			cwdSnap := state.Workspace.CWD
 			specsSnap := effProfile.CustomSegments
-			wg.Add(1)
 			go func() {
-				defer wg.Done()
-				defer func() { _ = recover() }()
-				customOut = s.customRunner.Run(colCtx, cwdSnap, specsSnap, activeSet)
+				var out map[string]string
+				defer func() {
+					_ = recover()
+					customCh <- out
+				}()
+				out = s.customRunner.Run(colCtx, cwdSnap, specsSnap, activeSet)
 			}()
 		}
-		wg.Wait()
+
+		results := make([]hud.CanonicalState, len(activeCollectors))
+		collected := make([]bool, len(activeCollectors))
+		var customOut map[string]string
+
+	waitLoop:
+		for remaining > 0 {
+			select {
+			case done := <-resCh:
+				results[done.idx] = done.state
+				collected[done.idx] = true
+				remaining--
+			case out := <-customCh:
+				customOut = out
+				customCh = nil
+				remaining--
+			case <-colCtx.Done():
+				// Drain any already-buffered results without blocking on rogue collectors.
+				for {
+					select {
+					case done := <-resCh:
+						results[done.idx] = done.state
+						collected[done.idx] = true
+					case out := <-customCh:
+						customOut = out
+						customCh = nil
+					default:
+						break waitLoop
+					}
+				}
+			}
+		}
 
 		for i := range activeCollectors {
-			mergeCollectorResult(&state, &results[i])
+			if collected[i] {
+				mergeCollectorResult(&state, &results[i])
+			}
 		}
 		if len(customOut) > 0 {
 			if state.Custom == nil {

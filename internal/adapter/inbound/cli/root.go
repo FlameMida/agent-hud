@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/maverick/agent-hud/internal/adapter/inbound/daemon"
+	"github.com/maverick/agent-hud/internal/adapter/inbound/mcp"
 
 	"github.com/maverick/agent-hud/internal/adapter/outbound/collector/custom"
 	gitcol "github.com/maverick/agent-hud/internal/adapter/outbound/collector/git"
@@ -133,7 +134,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 // Run executes the parsed command against the configured use cases.
 func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
 	if len(args) == 0 {
-		_, _ = fmt.Fprintln(stderr, "usage: agent-hud <render|preview|config|wire|unwire|doctor|daemon> [flags]")
+		_, _ = fmt.Fprintln(stderr, "usage: agent-hud <render|preview|config|wire|unwire|doctor|daemon|mcp> [flags]")
 		return 2
 	}
 
@@ -155,6 +156,8 @@ func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		return r.runUnwire(ctx, args[1:], stdout, stderr, env)
 	case "daemon":
 		return r.runDaemon(ctx, args[1:], stderr, env)
+	case "mcp":
+		return r.runMCP(ctx, args[1:], stdin, stdout, stderr, env)
 	default:
 		_, _ = fmt.Fprintf(stderr, "unknown command: %s\n", args[0])
 		return 2
@@ -572,6 +575,33 @@ func (r *Runner) runDaemon(ctx context.Context, args []string, stderr io.Writer,
 		Env:         env,
 	})
 	if err := srv.Run(sigCtx); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	return 0
+}
+
+func (r *Runner) runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		_, _ = fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	srv := mcp.NewServer(mcp.Options{
+		Version: Version,
+		Render:  r.deps.Render,
+		Ledger:  r.deps.Ledger,
+		BaseEnv: env,
+	})
+	if err := srv.Serve(sigCtx, stdin, stdout); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
