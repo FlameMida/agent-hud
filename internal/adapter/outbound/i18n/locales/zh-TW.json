@@ -19,11 +19,11 @@
   "doctor.issues_found": "偵測到異常項目，請查看下方診斷詳情。",
   "doctor.security_blocked": "工作區設定中的自訂命令已被安全策略攔截：{{.Key}}",
   "wire.conflict": "偵測到 {{.Host}} 已有第三方 statusLine 設定；如需備份並替換，請加上 --replace。",
+  "wire.kimi_first_line": "提示：Kimi Code 只渲染此命令 stdout 的第一行。預設版面可能輸出多行；如需保持單行，請執行：agent-hud config set hostOverrides.kimi.preset=minimal",
   "wire.wired": "已將 {{.Host}} 狀態列綁定至 {{.Binary}}。",
   "wire.unwired": "已解除 {{.Host}} 狀態列綁定。",
   "config.saved": "設定已更新。",
   "config.undone": "已從回滾備份還原設定。",
-
   "tui.title": "agent-hud 設定工作室",
   "tui.scope.global": "全域設定",
   "tui.scope.project": "工作區設定（--project）",
@@ -37,7 +37,6 @@
   "tui.preview.host": "宿主",
   "tui.preview.motion_on": "動態負載：開",
   "tui.preview.motion_off": "動態負載：關",
-
   "tui.sec.1": "1. 預設與語言",
   "tui.sec.2": "2. 版面與模組編排",
   "tui.sec.3": "3. 指標與進度條",
@@ -45,15 +44,13 @@
   "tui.sec.5": "5. 閾值與費用",
   "tui.sec.6": "6. 宿主覆寫",
   "tui.sec.7": "7. 自訂分段",
-
   "tui.sec.1.desc": "選擇佈局預設、介面顯示語言及可獨立解耦的 HUD 狀態列短標籤語言。",
   "tui.sec.2.desc": "編排二維行佈局、窄螢幕專屬行佈局、左右留白邊距與窄螢幕隱藏模組。",
   "tui.sec.3.desc": "設定數值格式、柱狀圖樣式、寬度、自訂字元，以及單模組獨立覆寫。",
   "tui.sec.4.desc": "設定圖示風格、分隔字元以及全部 10 個終端語意色槽。",
   "tui.sec.5.desc": "設定警告/危急百分比閾值（警告需 <= 危急）與離線幣別及帳本顯示。",
-  "tui.sec.6.desc": "為特定宿主（Claude / Agy / Pi / Codex）設定獨立覆寫層。",
+  "tui.sec.6.desc": "為特定宿主（Claude / Agy / Pi / Codex / Kimi / Qwen / Cursor / Grok / Copilot）設定獨立覆寫層。",
   "tui.sec.7.desc": "管理使用者全域自訂命令分段（--project 模式依 ADR-0003 安全鎖定）。",
-
   "tui.layout.action_bar": "操作提示：[←/→] 選取模組  [[]/[]] 調整順序  [r] 切左/右對齊  [x/Del] 移回模組庫  [J/K] 上下移整列  [+/-] 增刪行  [m] 寬/窄螢幕行  [Tab] 切模組庫",
   "tui.layout.palette_title": "完整可用模組庫（全版面單次唯一，已放置自動鎖定）",
   "tui.layout.palette_used": "已放置",
@@ -64,7 +61,6 @@
   "tui.layout.right": "右側",
   "tui.layout.empty": "（空）",
   "tui.layout.cols_unit": "欄",
-
   "tui.field.preset": "佈局預設",
   "tui.field.locale": "介面語言",
   "tui.field.hud_locale": "HUD 短標籤語言",
@@ -103,7 +99,6 @@
   "tui.field.host_override_bar": "宿主覆寫進度條樣式",
   "tui.field.host_override_clear": "清除該宿主全部覆寫",
   "tui.field.custom_segments": "自訂命令分段清單",
-
   "tui.opt.preset.full": "完整 3 行",
   "tui.opt.preset.compact": "精簡 2 行",
   "tui.opt.preset.minimal": "極簡 1 行",
@@ -141,27 +136,21 @@
   "tui.edit.apply": "[Enter] 套用",
   "tui.edit.cancel": "[Esc] 取消",
   "tui.modal.help.close": "[Esc / ? / Enter] 關閉",
-
   "tui.project_lock.title": "安全策略鎖定（ADR-0003）",
   "tui.project_lock.body": "工作區 .agent-hud.jsonc 禁止定義或修改 customSegments 可執行命令。請改用全域設定編輯。",
-
   "tui.modal.conflict.title": "偵測到外部設定修改衝突",
   "tui.modal.conflict.body": "磁碟設定檔自載入後已被外部修改（SHA-256 不一致），請選擇處理方式：",
   "tui.modal.conflict.reload": "[R] 從磁碟重新載入最新版本",
   "tui.modal.conflict.force": "[F] 備份舊版至 .undo.jsonc 並強制儲存",
   "tui.modal.conflict.cancel": "[Esc] 取消並返回繼續編輯",
-
   "tui.modal.quit.title": "存在未儲存的修改",
   "tui.modal.quit.body": "目前草稿尚未儲存至設定檔，是否儲存後再離開？",
   "tui.modal.quit.save": "[S] 儲存並離開",
   "tui.modal.quit.discard": "[D] 放棄修改直接離開",
   "tui.modal.quit.cancel": "[Esc] 繼續編輯",
-
   "tui.modal.help.title": "快速鍵說明",
   "tui.modal.help.body": "1-7: 切換分區 | Tab: 切換焦點 | ↑/↓ j/k: 切換欄位 | ←/→: 切換選項 | Enter/Space: 編輯/切換 | h: 切換宿主 | f: ANSI/UiTree | a: 動態負載 | Ctrl+S: 儲存 | Ctrl+Z: 復原 | ?: 說明 | q: 離開",
-
   "tui.footer": "[1-7] 分區  [↑/↓] 欄位  [←/→] 選項  [h] 宿主  [f] 格式  [a] 負載動畫  [Ctrl+S] 儲存  [Ctrl+Z] 復原  [?] 說明  [q] 離開",
-
   "module.status": "執行狀態",
   "module.model": "模型資訊",
   "module.context": "上下文視窗",
@@ -180,7 +169,6 @@
   "module.environment": "執行環境",
   "module.session": "會話標題",
   "module.memory": "系統記憶體",
-
   "color.ok": "健康 / 正常",
   "color.warn": "警告",
   "color.critical": "危急 / 告警",
@@ -191,7 +179,6 @@
   "color.accent": "強調 / 活躍",
   "color.separator": "分隔符",
   "color.number": "數值指標",
-
   "wizard.title": "agent-hud 引導設定精靈",
   "wizard.step.1": "第 1/5 步 · 語言設定",
   "wizard.step.2": "第 2/5 步 · 佈局預設",
@@ -217,7 +204,6 @@
   "wizard.foreign_confirm.hosts": "受影響宿主",
   "wizard.foreign_confirm.backup_hint": "備份路徑",
   "wizard.foreign_confirm.back": "[Esc] 返回第 5 步",
-
   "inspect.title": "agent-hud 會話詳情檢查器",
   "inspect.empty.title": "暫無已算繪會話快照",
   "inspect.empty.desc": "目前顯示本機工作區即時探針與本地配額/費用快取。執行宿主會話或 `agent-hud render` 後即可檢視完整會話明細。",

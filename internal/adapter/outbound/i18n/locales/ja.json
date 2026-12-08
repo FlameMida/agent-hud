@@ -19,11 +19,11 @@
   "doctor.issues_found": "問題が見つかりました。以下の詳細を確認してください。",
   "doctor.security_blocked": "ワークスペース設定のカスタムコマンドはセキュリティポリシーによりブロックされました: {{.Key}}",
   "wire.conflict": "{{.Host}} に既存のサードパーティ statusLine 設定があります。バックアップして置き換えるには --replace を指定してください。",
+  "wire.kimi_first_line": "ヒント: Kimi Code はこのコマンドの stdout の先頭 1 行のみを表示します。既定レイアウトは複数行を出力する場合があります。1 行に保つには: agent-hud config set hostOverrides.kimi.preset=minimal",
   "wire.wired": "{{.Host}} の statusLine を {{.Binary}} に設定しました。",
   "wire.unwired": "{{.Host}} の statusLine 設定を解除しました。",
   "config.saved": "設定を更新しました。",
   "config.undone": "直前のバックアップから設定を復元しました。",
-
   "tui.title": "agent-hud 設定スタジオ",
   "tui.scope.global": "グローバル設定",
   "tui.scope.project": "ワークスペース設定 (--project)",
@@ -37,7 +37,6 @@
   "tui.preview.host": "ホスト",
   "tui.preview.motion_on": "負荷デモ: ON",
   "tui.preview.motion_off": "負荷デモ: OFF",
-
   "tui.sec.1": "1. プリセットと言語",
   "tui.sec.2": "2. レイアウトと行構成",
   "tui.sec.3": "3. メトリクスとバー",
@@ -45,15 +44,13 @@
   "tui.sec.5": "5. しきい値とコスト",
   "tui.sec.6": "6. ホスト別上書き",
   "tui.sec.7": "7. カスタムセグメント",
-
   "tui.sec.1.desc": "レイアウトプリセット、UI 言語、および独立した HUD 短縮ラベル言語を選択します。",
   "tui.sec.2.desc": "2 次元行レイアウト、狭画面専用レイアウト、左右余白、狭画面非表示モジュールを編集します。",
   "tui.sec.3.desc": "数値形式、バーのスタイル、幅、カスタム文字、モジュール個別の上書きを設定します。",
   "tui.sec.4.desc": "アイコン種別、区切り文字、全 10 種のセマンティック端末カラーを設定します。",
   "tui.sec.5.desc": "警告/危険の割合しきい値 (warn <= critical) とオフライン通貨・集計表示を設定します。",
-  "tui.sec.6.desc": "特定ホスト (Claude / Agy / Pi / Codex) 専用の上書き設定を構成します。",
+  "tui.sec.6.desc": "特定ホスト (Claude / Agy / Pi / Codex / Kimi / Qwen / Cursor / Grok / Copilot) 専用の上書き設定を構成します。",
   "tui.sec.7.desc": "ユーザーグローバルのカスタムコマンドを管理します (--project では ADR-0003 によりロック)。",
-
   "tui.layout.action_bar": "操作: [←/→] 選択  [[]/[]] 並べ替え  [r] 左右切替  [x/Del] パレットへ戻す  [J/K] 行上下移動  [+/-] 行増減  [m] ワイド/ナロー  [Tab] パレット",
   "tui.layout.palette_title": "利用可能なモジュール一覧（重複配置不可・配置済みはロック）",
   "tui.layout.palette_used": "配置済み",
@@ -64,7 +61,6 @@
   "tui.layout.right": "右寄せ",
   "tui.layout.empty": "（空）",
   "tui.layout.cols_unit": "列",
-
   "tui.field.preset": "レイアウトプリセット",
   "tui.field.locale": "UI 言語",
   "tui.field.hud_locale": "HUD 短縮ラベル言語",
@@ -103,7 +99,6 @@
   "tui.field.host_override_bar": "ホスト別バー種別上書き",
   "tui.field.host_override_clear": "このホストの上書きを解除",
   "tui.field.custom_segments": "カスタムコマンド一覧",
-
   "tui.opt.preset.full": "フル 3 行",
   "tui.opt.preset.compact": "コンパクト 2 行",
   "tui.opt.preset.minimal": "ミニマル 1 行",
@@ -141,27 +136,21 @@
   "tui.edit.apply": "[Enter] 適用",
   "tui.edit.cancel": "[Esc] キャンセル",
   "tui.modal.help.close": "[Esc / ? / Enter] 閉じる",
-
   "tui.project_lock.title": "セキュリティポリシーロック (ADR-0003)",
   "tui.project_lock.body": "ワークスペース .agent-hud.jsonc では customSegments の実行コマンドを定義・変更できません。グローバル設定から編集してください。",
-
   "tui.modal.conflict.title": "外部からの設定変更を検出しました",
   "tui.modal.conflict.body": "読み込み後にディスク上の設定ファイルが変更されました (SHA-256 不一致)。対応を選択してください:",
   "tui.modal.conflict.reload": "[R] ディスクから最新版を再読み込み",
   "tui.modal.conflict.force": "[F] .undo.jsonc にバックアップして強制保存",
   "tui.modal.conflict.cancel": "[Esc] キャンセルして編集を続行",
-
   "tui.modal.quit.title": "未保存の変更があります",
   "tui.modal.quit.body": "変更が保存されていません。終了前にどうしますか？",
   "tui.modal.quit.save": "[S] 保存して終了",
   "tui.modal.quit.discard": "[D] 破棄して終了",
   "tui.modal.quit.cancel": "[Esc] 編集を続ける",
-
   "tui.modal.help.title": "キーボードショートカット",
   "tui.modal.help.body": "1-7: セクション切替 | Tab: フォーカス移動 | ↑/↓ j/k: 項目移動 | ←/→: 値変更 | Enter/Space: 編集/切替 | h: ホスト切替 | f: ANSI/UiTree | a: 負荷デモ | Ctrl+S: 保存 | Ctrl+Z: 元に戻す | ?: ヘルプ | q: 終了",
-
   "tui.footer": "[1-7] セクション  [↑/↓] 項目  [←/→] 値  [h] ホスト  [f] 形式  [a] 負荷デモ  [Ctrl+S] 保存  [Ctrl+Z] 戻す  [?] ヘルプ  [q] 終了",
-
   "module.status": "実行状態",
   "module.model": "モデル",
   "module.context": "コンテキスト",
@@ -180,7 +169,6 @@
   "module.environment": "実行環境",
   "module.session": "セッション",
   "module.memory": "システムメモリ",
-
   "color.ok": "正常 / OK",
   "color.warn": "警告",
   "color.critical": "危険 / アラート",
@@ -191,7 +179,6 @@
   "color.accent": "アクセント",
   "color.separator": "区切り記号",
   "color.number": "数値メトリクス",
-
   "wizard.title": "agent-hud 初期設定ウィザード",
   "wizard.step.1": "ステップ 1/5 · 言語設定",
   "wizard.step.2": "ステップ 2/5 · プリセット",
@@ -217,7 +204,6 @@
   "wizard.foreign_confirm.hosts": "対象ホスト",
   "wizard.foreign_confirm.backup_hint": "バックアップ先",
   "wizard.foreign_confirm.back": "[Esc] ステップ 5 へ戻る",
-
   "inspect.title": "agent-hud セッションインスペクター",
   "inspect.empty.title": "レンダリング済みスナップショットがありません",
   "inspect.empty.desc": "現在のワークスペース実測値とローカルキャッシュを表示しています。ホスト実行または `agent-hud render` で完全なセッションを取得します。",

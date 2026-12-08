@@ -49,8 +49,8 @@ func (s *PreviewService) Preview(_ context.Context, req port.PreviewRequest) ([]
 	if hostID == "" {
 		hostID = "claude"
 	}
-	if hostID != "claude" && hostID != "agy" && hostID != "pi" && hostID != "codex" {
-		return nil, fmt.Errorf("invalid host %q (expected claude, agy, pi, or codex)", req.HostID)
+	if !IsWireableHost(hostID) {
+		return nil, fmt.Errorf("invalid host %q (expected %s)", req.HostID, WireableHostList)
 	}
 
 	targetEmitter := s.emitter
@@ -201,6 +201,26 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 		modelName = "GPT-5.4"
 		provider = "openai"
 		hostVersion = "0.174.0"
+	case "kimi":
+		modelName = "Kimi K2 Thinking"
+		provider = "moonshot"
+		hostVersion = "2.9.1"
+	case "qwen":
+		modelName = "Qwen3-Coder"
+		provider = "alibaba"
+		hostVersion = "0.29.6"
+	case "cursor":
+		modelName = "Sonnet 4.5"
+		provider = "anthropic"
+		hostVersion = "2026.08.11"
+	case "grok":
+		modelName = "Grok 4.20"
+		provider = "xai"
+		hostVersion = "2.0.13"
+	case "copilot":
+		modelName = "Claude Sonnet 4.5"
+		provider = "anthropic"
+		hostVersion = "1.0.122"
 	}
 	quotas := []hud.QuotaBucket{
 		{

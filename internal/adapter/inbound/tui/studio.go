@@ -64,7 +64,7 @@ type StudioModel struct {
 
 	// Section 3, Section 6 & Section 7 selectors
 	metricScopeIdx  int
-	hostOverrideIdx int // 0="base", 1..4=SupportedHosts
+	hostOverrideIdx int // 0="base", 1..len(SupportedHosts)=SupportedHosts
 	customSubField  int // 0=command, 1=label, 2=timeoutMs, 3=cacheTTLMs
 
 	// Inline text editing
@@ -169,7 +169,7 @@ func (m *StudioModel) previewProfile() config.Profile {
 	return m.draft
 }
 
-// activeEditHost returns "" when editing the base profile layer, or a host ID ("claude"|"agy"|"pi"|"codex")
+// activeEditHost returns "" when editing the base profile layer, or a supported host ID (see SupportedHosts)
 // when editing a hostOverrides.<host> layer.
 func (m *StudioModel) activeEditHost() string {
 	if m.hostOverrideIdx <= 0 || m.hostOverrideIdx > len(SupportedHosts) {

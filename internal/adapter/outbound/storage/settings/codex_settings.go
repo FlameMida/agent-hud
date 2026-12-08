@@ -723,7 +723,9 @@ func (d *tomlLayout) setKey(secPath []string, key, valueExpr string) {
 	d.rescan()
 }
 
-// upsertInlineTableKey appends or updates key=valueExpr inside a single-line TOML inline table assignment.
+// upsertInlineTableKey sets key=valueExpr inside a single-line TOML inline table assignment,
+// replacing an existing entry for key in place (so the result never carries a duplicate key) and
+// appending it otherwise. Trailing comments after the closing brace are preserved.
 func upsertInlineTableKey(line, key, valueExpr string) (string, bool) {
 	_, eqIdx, ok := parseAssignmentLHS(line)
 	if !ok {
@@ -737,12 +739,120 @@ func upsertInlineTableKey(line, key, valueExpr string) (string, bool) {
 	}
 	openIdx := eqIdx + 1 + openRel
 	closeIdx := eqIdx + 1 + closeRel
-	inner := strings.TrimSpace(line[openIdx+1 : closeIdx])
+	inner := line[openIdx+1 : closeIdx]
 	entry := formatTomlKey(key) + " = " + valueExpr
-	if inner == "" {
+	if strings.TrimSpace(inner) == "" {
 		return line[:openIdx+1] + " " + entry + " " + line[closeIdx:], true
 	}
+
+	// Split the existing body into top-level entries, respecting nested braces, brackets and quotes.
+	parts := splitInlineTableEntries(inner)
+	for i, part := range parts {
+		k, _, ok := parseAssignmentLHS(part)
+		if ok && len(k) == 1 && k[0] == key {
+			parts[i] = entry
+			return line[:openIdx+1] + " " + strings.Join(parts, ", ") + " " + line[closeIdx:], true
+		}
+	}
 	return line[:closeIdx] + ", " + entry + " " + line[closeIdx:], true
+}
+
+// splitInlineTableEntries splits the body of an inline table on top-level commas.
+func splitInlineTableEntries(body string) []string {
+	var (
+		parts      []string
+		depth      int
+		inDQ, inSQ bool
+		escaped    bool
+		start      int
+	)
+	for i := 0; i < len(body); i++ {
+		ch := body[i]
+		switch {
+		case inDQ:
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inDQ = false
+			}
+		case inSQ:
+			if ch == '\'' {
+				inSQ = false
+			}
+		case ch == '"':
+			inDQ = true
+		case ch == '\'':
+			inSQ = true
+		case ch == '{' || ch == '[':
+			depth++
+		case ch == '}' || ch == ']':
+			depth--
+		case ch == ',' && depth == 0:
+			parts = append(parts, strings.TrimSpace(body[start:i]))
+			start = i + 1
+		}
+	}
+	if trimmed := strings.TrimSpace(body[start:]); trimmed != "" {
+		parts = append(parts, trimmed)
+	}
+	return parts
+}
+
+// deleteInlineTableKeys removes the given keys from the single-line inline table assigned to
+// fullPath (e.g. `status_line = { command = "..." }`). It reports whether anything changed and
+// whether the inline table became empty (so the caller can drop the whole assignment).
+func (d *tomlLayout) deleteInlineTableKeys(fullPath, keys []string) (changed bool, empty bool) {
+	for _, a := range d.assignments {
+		if !equalPath(a.fullPath, fullPath) || a.startLine != a.endLine {
+			continue
+		}
+		line := d.lines[a.startLine]
+		_, eqIdx, ok := parseAssignmentLHS(line)
+		if !ok {
+			return false, false
+		}
+		rhs := line[eqIdx+1:]
+		openRel := strings.IndexByte(rhs, '{')
+		closeRel := strings.LastIndexByte(rhs, '}')
+		if openRel < 0 || closeRel <= openRel {
+			return false, false
+		}
+		openIdx := eqIdx + 1 + openRel
+		closeIdx := eqIdx + 1 + closeRel
+		parts := splitInlineTableEntries(line[openIdx+1 : closeIdx])
+		kept := parts[:0]
+		for _, part := range parts {
+			k, _, ok := parseAssignmentLHS(part)
+			if ok && len(k) == 1 && containsString(keys, k[0]) {
+				changed = true
+				continue
+			}
+			kept = append(kept, part)
+		}
+		if !changed {
+			return false, false
+		}
+		if len(kept) == 0 {
+			// Drop the assignment line entirely (plus a comment-only remainder, if any).
+			d.deleteLineRange(a.startLine, a.endLine)
+			return true, true
+		}
+		d.lines[a.startLine] = line[:openIdx+1] + " " + strings.Join(kept, ", ") + " " + line[closeIdx:]
+		d.rescan()
+		return true, false
+	}
+	return false, false
+}
+
+func containsString(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *tomlLayout) render() string {

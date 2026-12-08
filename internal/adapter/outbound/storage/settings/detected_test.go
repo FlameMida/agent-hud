@@ -33,7 +33,7 @@ func TestHostSettingsInspectDetectedFlag(t *testing.T) {
 		t.Fatalf("expected claude Detected=true when ~/.claude/settings.json exists, got %+v", claudeStatus)
 	}
 
-	for _, host := range []string{"agy", "pi", "codex"} {
+	for _, host := range []string{"agy", "pi", "codex", "kimi", "qwen", "cursor", "grok", "copilot"} {
 		st, err := store.Inspect(host)
 		if err != nil {
 			t.Fatalf("Inspect %s failed: %v", host, err)

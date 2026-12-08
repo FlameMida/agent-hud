@@ -19,11 +19,11 @@
   "doctor.issues_found": "检测到异常项，请查看下方诊断详情。",
   "doctor.security_blocked": "工作区配置中的自定义命令已被安全策略拦截：{{.Key}}",
   "wire.conflict": "检测到 {{.Host}} 已有第三方 statusLine 配置；如需备份并替换，请附加 --replace。",
+  "wire.kimi_first_line": "提示：Kimi Code 只渲染此命令 stdout 的第一行。默认布局可能输出多行；如需保持单行，请执行：agent-hud config set hostOverrides.kimi.preset=minimal",
   "wire.wired": "已将 {{.Host}} 状态栏绑定至 {{.Binary}}。",
   "wire.unwired": "已解除 {{.Host}} 状态栏绑定。",
   "config.saved": "配置已更新。",
   "config.undone": "已从回滚备份恢复配置。",
-
   "tui.title": "agent-hud 配置工作室",
   "tui.scope.global": "全局配置",
   "tui.scope.project": "工作区配置（--project）",
@@ -37,7 +37,6 @@
   "tui.preview.host": "宿主",
   "tui.preview.motion_on": "动态负载：开",
   "tui.preview.motion_off": "动态负载：关",
-
   "tui.sec.1": "1. 预设与语言",
   "tui.sec.2": "2. 版面与模块编排",
   "tui.sec.3": "3. 指标与进度条",
@@ -45,15 +44,13 @@
   "tui.sec.5": "5. 阈值与费用",
   "tui.sec.6": "6. 宿主覆写",
   "tui.sec.7": "7. 自定义分段",
-
   "tui.sec.1.desc": "选择布局预设、界面显示语言及可独立解耦的 HUD 状态栏短标签语言。",
   "tui.sec.2.desc": "编排二维行布局、窄屏专属行布局、左右留白边距与窄屏隐藏模块。",
   "tui.sec.3.desc": "配置数值格式、柱状图样式、宽度、自定义字符，以及单模块独立覆写。",
   "tui.sec.4.desc": "配置图标风格、分隔符字符以及全部 10 个终端语义色槽。",
   "tui.sec.5.desc": "设置警告/危急百分比阈值（警告需 <= 危急）与离线币种及账本展示。",
-  "tui.sec.6.desc": "为特定宿主（Claude / Agy / Pi / Codex）配置独立覆写层。",
+  "tui.sec.6.desc": "为特定宿主（Claude / Agy / Pi / Codex / Kimi / Qwen / Cursor / Grok / Copilot）配置独立覆写层。",
   "tui.sec.7.desc": "管理用户全局自定义命令分段（--project 模式按 ADR-0003 安全锁定）。",
-
   "tui.layout.action_bar": "操作提示：[←/→] 选中模块  [[]/[]] 调整顺序  [r] 切左/右对齐  [x/Del] 移回模块库  [J/K] 上下移整行  [+/-] 增删行  [m] 宽/窄屏行  [Tab] 切模块库",
   "tui.layout.palette_title": "完整可用模块库（全版面单次唯一，已放置自动锁定）",
   "tui.layout.palette_used": "已放置",
@@ -64,7 +61,6 @@
   "tui.layout.right": "右侧",
   "tui.layout.empty": "（空）",
   "tui.layout.cols_unit": "列",
-
   "tui.field.preset": "布局预设",
   "tui.field.locale": "界面语言",
   "tui.field.hud_locale": "HUD 短标签语言",
@@ -103,7 +99,6 @@
   "tui.field.host_override_bar": "宿主覆写进度条样式",
   "tui.field.host_override_clear": "清除该宿主全部覆写",
   "tui.field.custom_segments": "自定义命令分段列表",
-
   "tui.opt.preset.full": "完整 3 行",
   "tui.opt.preset.compact": "紧凑 2 行",
   "tui.opt.preset.minimal": "极简 1 行",
@@ -141,27 +136,21 @@
   "tui.edit.apply": "[Enter] 应用",
   "tui.edit.cancel": "[Esc] 取消",
   "tui.modal.help.close": "[Esc / ? / Enter] 关闭",
-
   "tui.project_lock.title": "安全策略锁定（ADR-0003）",
   "tui.project_lock.body": "工作区 .agent-hud.jsonc 禁止定义或修改 customSegments 可执行命令。请改用全局配置编辑。",
-
   "tui.modal.conflict.title": "检测到外部配置修改冲突",
   "tui.modal.conflict.body": "磁盘配置文件自加载后已被外部修改（SHA-256 不一致），请选择处理方式：",
   "tui.modal.conflict.reload": "[R] 从磁盘重新加载最新版本",
   "tui.modal.conflict.force": "[F] 备份旧版至 .undo.jsonc 并强制保存",
   "tui.modal.conflict.cancel": "[Esc] 取消并返回继续编辑",
-
   "tui.modal.quit.title": "存在未保存的修改",
   "tui.modal.quit.body": "当前草稿尚未保存至配置文件，是否保存后再退出？",
   "tui.modal.quit.save": "[S] 保存并退出",
   "tui.modal.quit.discard": "[D] 放弃修改直接退出",
   "tui.modal.quit.cancel": "[Esc] 继续编辑",
-
   "tui.modal.help.title": "快捷键说明",
   "tui.modal.help.body": "1-7: 切换分区 | Tab: 切换焦点 | ↑/↓ j/k: 切换字段 | ←/→: 切换选项 | Enter/Space: 编辑/切换 | h: 切换宿主 | f: ANSI/UiTree | a: 动态负载 | Ctrl+S: 保存 | Ctrl+Z: 撤销 | ?: 帮助 | q: 退出",
-
   "tui.footer": "[1-7] 分区  [↑/↓] 字段  [←/→] 选项  [h] 宿主  [f] 格式  [a] 负载动画  [Ctrl+S] 保存  [Ctrl+Z] 撤销  [?] 帮助  [q] 退出",
-
   "module.status": "运行状态",
   "module.model": "模型信息",
   "module.context": "上下文窗口",
@@ -180,7 +169,6 @@
   "module.environment": "运行环境",
   "module.session": "会话标题",
   "module.memory": "系统内存",
-
   "color.ok": "健康 / 正常",
   "color.warn": "警告",
   "color.critical": "危急 / 告警",
@@ -191,7 +179,6 @@
   "color.accent": "强调 / 活跃",
   "color.separator": "分隔符",
   "color.number": "数值指标",
-
   "wizard.title": "agent-hud 引导配置向导",
   "wizard.step.1": "第 1/5 步 · 语言设置",
   "wizard.step.2": "第 2/5 步 · 布局预设",
@@ -217,7 +204,6 @@
   "wizard.foreign_confirm.hosts": "受影响宿主",
   "wizard.foreign_confirm.backup_hint": "备份路径",
   "wizard.foreign_confirm.back": "[Esc] 返回第 5 步",
-
   "inspect.title": "agent-hud 会话详情检查器",
   "inspect.empty.title": "暂无已渲染会话快照",
   "inspect.empty.desc": "当前展示本机工作区实时探针与本地配额/费用缓存。运行宿主会话或 `agent-hud render` 后即可查看完整会话明细。",
