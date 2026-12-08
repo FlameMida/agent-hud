@@ -354,19 +354,19 @@ class ReleaseScriptsTest(unittest.TestCase):
 
             notes_text = notes.read_text(encoding="utf-8")
             self.assertIn("## Agent HUD v1.0.0", notes_text)
-            self.assertIn("### Breaking Changes", notes_text)
+            self.assertIn("### Breaking Changes / 破坏性变更", notes_text)
             self.assertIn("- **config**: Drop legacy v0 schema", notes_text)
-            self.assertIn("### Security", notes_text)
-            self.assertIn("### Features", notes_text)
+            self.assertIn("### Security / 安全修复", notes_text)
+            self.assertIn("### Features / 新增功能", notes_text)
             self.assertIn("- Add orthogonal metric bars and presets", notes_text)
             self.assertIn("- **tui**: Implement live dual-width preview", notes_text)
             self.assertIn("- Wire config studio", notes_text)
             self.assertIn("- Use two-tone █░ default bar", notes_text)
-            self.assertIn("### Performance", notes_text)
-            self.assertIn("### Bug Fixes", notes_text)
+            self.assertIn("### Performance / 性能优化", notes_text)
+            self.assertIn("### Bug Fixes / 问题修复", notes_text)
             self.assertIn("[#14](https://github.com/FlameMida/agent-hud/pull/14)", notes_text)
             self.assertIn("- Preserve host MCP server count", notes_text)
-            self.assertIn("### Documentation", notes_text)
+            self.assertIn("### Documentation / 文档更新", notes_text)
             self.assertIn("- Merge dark/light SVGs into adaptive assets", notes_text)
             self.assertIn("- **readme**: Add 5-language visual showcase", notes_text)
 
@@ -394,9 +394,9 @@ class ReleaseScriptsTest(unittest.TestCase):
             ]:
                 self.assertNotIn(forbidden, notes_text)
 
-            # Checksums should be collapsed in a <details> block.
+            # Checksums should be collapsed in a bilingual <details> block.
             self.assertIn("<details>", notes_text)
-            self.assertIn("<summary>Verification &amp; Checksums (SHA-256)</summary>", notes_text)
+            self.assertIn("<summary>Verification &amp; Checksums (SHA-256) / 产物校验与 SHA-256</summary>", notes_text)
             self.assertIn("a" * 64, notes_text)
 
             # Running a second time for the same version must NOT duplicate the heading!
@@ -471,8 +471,8 @@ class ReleaseScriptsTest(unittest.TestCase):
             )
             hl_text = out_notes.read_text(encoding="utf-8")
             self.assertIn("### Highlights", hl_text)
-            self.assertIn("### Features", hl_text)
-            self.assertLess(hl_text.index("### Highlights"), hl_text.index("### Features"))
+            self.assertIn("### Features / 新增功能", hl_text)
+            self.assertLess(hl_text.index("### Highlights"), hl_text.index("### Features / 新增功能"))
 
 
 if __name__ == "__main__":

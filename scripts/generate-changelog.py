@@ -91,14 +91,14 @@ LEADING_TASK_PREFIX_RE = re.compile(
 )
 
 SECTION_ORDER = [
-    ("breaking", "Breaking Changes"),
-    ("security", "Security"),
-    ("feat", "Features"),
-    ("perf", "Performance"),
-    ("fix", "Bug Fixes"),
-    ("docs", "Documentation"),
-    ("revert", "Reverts"),
-    ("other", "Other Changes"),
+    ("breaking", "Breaking Changes / 破坏性变更"),
+    ("security", "Security / 安全修复"),
+    ("feat", "Features / 新增功能"),
+    ("perf", "Performance / 性能优化"),
+    ("fix", "Bug Fixes / 问题修复"),
+    ("docs", "Documentation / 文档更新"),
+    ("revert", "Reverts / 回滚"),
+    ("other", "Other Changes / 其他变更"),
 ]
 
 
@@ -340,7 +340,7 @@ def render_section_body(
         blocks.append("\n".join(lines))
 
     if not blocks:
-        blocks.append("### Maintenance\n\n- Internal maintenance and reliability improvements.")
+        blocks.append("### Maintenance / 维护更新\n\n- Internal maintenance and reliability improvements. / 内部维护与稳定性改进。")
 
     blocks.append(render_full_changelog_line(version, from_tag, repo_url))
     return "\n\n".join(blocks)
@@ -364,10 +364,10 @@ def render_checksums_block(
     if include_quick_install:
         lines.extend(
             [
-                "### Quick Install",
+                "### Quick Install / 快速安装",
                 "",
                 "```bash",
-                "# Install via standalone script (fail-closed SHA-256 verified)",
+                "# Install via standalone script (fail-closed SHA-256 verified) / 独立脚本安装（强制 SHA-256 校验）",
                 f"AGENT_HUD_VERSION={ver_no_v} ./scripts/install.sh",
                 "```",
                 "",
@@ -376,9 +376,9 @@ def render_checksums_block(
     lines.extend(
         [
             "<details>",
-            "<summary>Verification &amp; Checksums (SHA-256)</summary>",
+            "<summary>Verification &amp; Checksums (SHA-256) / 产物校验与 SHA-256</summary>",
             "",
-            f"Verify any downloaded archive or binary against [`checksums.txt`]({repo_url}/releases/download/{version}/checksums.txt):",
+            f"Verify any downloaded archive or binary against [`checksums.txt`]({repo_url}/releases/download/{version}/checksums.txt)（使用 `checksums.txt` 校验已下载的压缩包或二进制文件）：",
             "",
             "```bash",
             f"curl -fsSLO {repo_url}/releases/download/{version}/checksums.txt",
@@ -398,8 +398,8 @@ def render_checksums_block(
 def update_changelog_file(changelog_path: pathlib.Path, version: str, date_str: str, section_body: str) -> None:
     new_section = f"## [{version}] - {date_str}\n\n{section_body.strip()}\n"
     header = (
-        "# Changelog\n\n"
-        "All notable changes to **Agent HUD** are documented in this file.\n\n"
+        "# Changelog / 更新日志\n\n"
+        "All notable changes to **Agent HUD** are documented in this file. / 本文档记录 **Agent HUD** 的所有重要版本变更。\n\n"
         "This project adheres to [Semantic Versioning](https://semver.org/) and "
         "[Conventional Commits](https://www.conventionalcommits.org/).\n\n"
         "## [Unreleased]\n"
@@ -504,7 +504,7 @@ def main(argv: list[str] | None = None) -> int:
 
     notes_parts = [f"## Agent HUD {version}", "", section_body]
     if args.checksums:
-        include_quick_install = "### Quick Install" not in section_body
+        include_quick_install = not re.search(r"^###\s+Quick Install\b", section_body, re.MULTILINE)
         chk_block = render_checksums_block(
             pathlib.Path(args.checksums),
             version,
