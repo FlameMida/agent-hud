@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="370" viewBox="0 0 1200 370" role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">agent-hud Hexagonal Architecture</title>
+  <desc id="arch-desc">Four AI CLI host adapters connect through three transport paradigms into a shared Go rendering core and interactive TUI configurator.</desc>
+  <rect x="0" y="0" width="1200" height="370" rx="22" fill="#0f131d"/>
+  <rect x="1" y="1" width="1198" height="368" rx="21" fill="none" stroke="#28324a" stroke-width="2"/>
+
+  <!-- Column Headers -->
+  <text x="48" y="44" fill="#7dcfff" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="18" font-weight="700">1. AGENT CLI HOSTS</text>
+  <text x="438" y="44" fill="#7aa2f7" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="18" font-weight="700">2. SHARED GO CORE (CGO_ENABLED=0)</text>
+  <text x="862" y="44" fill="#9ece6a" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="18" font-weight="700">3. SURFACES &amp; STORAGE</text>
+
+  <!-- Left Column: 4 Host Cards -->
+  <g transform="translate(48 64)">
+    <rect x="0" y="0" width="318" height="84" rx="12" fill="#161d2e" stroke="#31446e" stroke-width="1.5"/>
+    <circle cx="22" cy="28" r="6" fill="#e0af68"/>
+    <circle cx="40" cy="28" r="6" fill="#7dcfff"/>
+    <text x="58" y="34" fill="#e6ebf5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans', 'Microsoft JhengHei', 'Malgun Gothic', sans-serif" font-size="21" font-weight="700">Claude Code &amp; Agy CLI</text>
+    <text x="20" y="64" fill="#9aa5ce" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="17">Subprocess stdin → ANSI stdout</text>
+
+    <rect x="0" y="100" width="318" height="84" rx="12" fill="#161d2e" stroke="#31446e" stroke-width="1.5"/>
+    <circle cx="22" cy="128" r="6" fill="#9ece6a"/>
+    <text x="40" y="134" fill="#e6ebf5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans', 'Microsoft JhengHei', 'Malgun Gothic', sans-serif" font-size="21" font-weight="700">Pi Coding Agent</text>
+    <text x="20" y="164" fill="#9aa5ce" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="17">Thin TS → Local Socket Daemon</text>
+
+    <rect x="0" y="200" width="318" height="84" rx="12" fill="#161d2e" stroke="#31446e" stroke-width="1.5"/>
+    <circle cx="22" cy="228" r="6" fill="#bb9af7"/>
+    <text x="40" y="234" fill="#e6ebf5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans', 'Microsoft JhengHei', 'Malgun Gothic', sans-serif" font-size="21" font-weight="700">Codex CLI (v0.174+)</text>
+    <text x="20" y="264" fill="#9aa5ce" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="17">Stdio MCP → UiTree JSON (0 tok)</text>
+  </g>
+
+  <!-- Arrows Left -> Center -->
+  <g stroke="#4b6294" stroke-width="2.5" fill="none">
+    <path d="M 366 106 L 428 106"/>
+    <path d="M 366 206 L 428 206"/>
+    <path d="M 366 306 L 428 306"/>
+  </g>
+  <g fill="#7dcfff">
+    <polygon points="434,106 422,100 422,112"/>
+    <polygon points="434,206 422,200 422,212"/>
+    <polygon points="434,306 422,300 422,312"/>
+  </g>
+
+  <!-- Center Column: Pipeline Stack -->
+  <g transform="translate(438 64)">
+    <rect x="0" y="0" width="352" height="284" rx="14" fill="#141b2c" stroke="#3b5284" stroke-width="2"/>
+
+    <rect x="18" y="18" width="316" height="52" rx="9" fill="#1b2640" stroke="#364d7a" stroke-width="1.2"/>
+    <text x="176" y="42" text-anchor="middle" fill="#e6ebf5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans', 'Microsoft JhengHei', 'Malgun Gothic', sans-serif" font-size="20" font-weight="700">Host Normalizers</text>
+    <text x="176" y="62" text-anchor="middle" fill="#8893b2" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="15">CanonicalState · Quota Semantics</text>
+
+    <rect x="18" y="84" width="316" height="52" rx="9" fill="#1b2640" stroke="#364d7a" stroke-width="1.2"/>
+    <text x="176" y="108" text-anchor="middle" fill="#e6ebf5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans', 'Microsoft JhengHei', 'Malgun Gothic', sans-serif" font-size="20" font-weight="700">Lazy Collectors &amp; Cache</text>
+    <text x="176" y="128" text-anchor="middle" fill="#8893b2" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="15">Git · JSONL Cursor · Ledger · Mem</text>
+
+    <rect x="18" y="150" width="316" height="52" rx="9" fill="#1b2640" stroke="#364d7a" stroke-width="1.2"/>
+    <text x="176" y="174" text-anchor="middle" fill="#e6ebf5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans', 'Microsoft JhengHei', 'Malgun Gothic', sans-serif" font-size="20" font-weight="700">LayoutIR &amp; Width Engine</text>
+    <text x="176" y="194" text-anchor="middle" fill="#8893b2" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="15">2D Rows · Narrow Drop · CJK Width</text>
+
+    <rect x="18" y="216" width="316" height="52" rx="9" fill="#1e2d45" stroke="#487594" stroke-width="1.2"/>
+    <text x="176" y="240" text-anchor="middle" fill="#7dcfff" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans', 'Microsoft JhengHei', 'Malgun Gothic', sans-serif" font-size="20" font-weight="700">Target Emitters</text>
+    <text x="176" y="260" text-anchor="middle" fill="#9aa5ce" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="15">ANSI Truecolor  /  Codex UiTree</text>
+  </g>
+
+  <!-- Arrows Center -> Right -->
+  <g stroke="#4b7a5e" stroke-width="2.5" fill="none">
+    <path d="M 790 132 L 852 132"/>
+    <path d="M 790 278 L 852 278"/>
+  </g>
+  <g fill="#9ece6a">
+    <polygon points="858,132 846,126 846,138"/>
+    <polygon points="858,278 846,272 846,284"/>
+  </g>
+
+  <!-- Right Column: Interactive TUI & Config Storage -->
+  <g transform="translate(862 64)">
+    <rect x="0" y="0" width="290" height="134" rx="12" fill="#161f2c" stroke="#34594a" stroke-width="1.5"/>
+    <text x="20" y="34" fill="#9ece6a" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans', 'Microsoft JhengHei', 'Malgun Gothic', sans-serif" font-size="21" font-weight="700">Interactive TUI</text>
+    <text x="20" y="66" fill="#e6ebf5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="17">agent-hud setup</text>
+    <text x="20" y="92" fill="#e6ebf5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="17">agent-hud config</text>
+    <text x="20" y="118" fill="#e6ebf5" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="17">agent-hud inspect (-p)</text>
+
+    <rect x="0" y="150" width="290" height="134" rx="12" fill="#161d2e" stroke="#31446e" stroke-width="1.5"/>
+    <text x="20" y="184" fill="#7aa2f7" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans', 'Microsoft JhengHei', 'Malgun Gothic', sans-serif" font-size="21" font-weight="700">Config &amp; Safety</text>
+    <text x="20" y="216" fill="#b8c3de" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="17">Lossless JSONC (hujson)</text>
+    <text x="20" y="242" fill="#b8c3de" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="17">5 Locales (en/zh/ja/ko)</text>
+    <text x="20" y="268" fill="#b8c3de" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="17">Backup + Safe wire/unwire</text>
+  </g>
+</svg>

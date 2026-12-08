@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="96" viewBox="0 0 1200 96" role="img" aria-labelledby="sec-title sec-desc">
+  <title id="sec-title">02 — Agent별 설치 방법</title>
+  <desc id="sec-desc">네이티브 플러그인 우선 · 독립 바이너리 지원</desc>
+  <rect x="0" y="0" width="1200" height="96" rx="16" fill="#0f131d"/>
+  <rect x="1" y="1" width="1198" height="94" rx="15" fill="none" stroke="#26314a" stroke-width="1.5"/>
+  <!-- Left segmented HUD accent motif -->
+  <rect x="28" y="24" width="6" height="48" rx="3" fill="#7aa2f7"/>
+  <rect x="48" y="28" width="56" height="40" rx="10" fill="#182238" stroke="#31446e" stroke-width="1.5"/>
+  <text x="76" y="55" text-anchor="middle" fill="#7dcfff" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="22" font-weight="700">02</text>
+  <text x="124" y="58" fill="#e6ebf5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans', 'Microsoft JhengHei', 'Malgun Gothic', sans-serif" font-size="30" font-weight="700">Agent별 설치 방법</text>
+  <text x="1164" y="55" text-anchor="end" fill="#8893b2" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="18">네이티브 플러그인 우선 · 독립 바이너리 지원</text>
+</svg>
