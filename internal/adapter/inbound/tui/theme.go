@@ -34,8 +34,8 @@ var ColorSlots = []string{
 	"git", "muted", "accent", "separator", "number",
 }
 
-// SupportedHosts lists all 4 supported Agent CLI host IDs.
-var SupportedHosts = []string{"claude", "agy", "pi", "codex"}
+// SupportedHosts lists all supported Agent CLI host IDs (base layer + one override layer each).
+var SupportedHosts = []string{"claude", "agy", "pi", "codex", "kimi", "qwen", "cursor", "grok", "copilot"}
 
 // PresetOptions lists all 4 layout presets.
 var PresetOptions = []string{"full", "compact", "minimal", "zen"}

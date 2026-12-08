@@ -368,7 +368,37 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 	if err != nil {
 		return nil, nil
 	}
+	// 8. Hosts that hide an empty status row (Grok Build) must never receive zero bytes: when the
+	//    configured layout yields no segments at all (e.g. a [git]-only row outside a repository),
+	//    fall back to a model+context row, which renders from the payload alone and never needs a
+	//    collector, and finally to a single space so the row survives.
+	if len(strings.TrimSpace(string(out))) == 0 {
+		if reporter, ok := norm.(port.NonEmptyOutputReporter); ok && reporter.RequiresNonEmptyOutput() {
+			out = s.emitFallbackLine(ir, state, effProfile, widthBudget, targetEmitter)
+		}
+	}
 	return out, nil
+}
+
+// fallbackRow is the last-resort layout for hosts that cannot receive empty output. It contains only
+// segments derived from the normalized payload (model, context), so it renders even on empty stdin.
+var fallbackRow = config.RowSpec{Left: []string{"model", "context"}}
+
+// emitFallbackLine re-renders state with a single model+context row through the service's own
+// builder (so segment labels stay localized); when that is still empty it returns one space, which
+// keeps the host's status row mounted without painting anything.
+func (s *RenderService) emitFallbackLine(ir layout.LayoutIR, state hud.CanonicalState, profile config.Profile, widthBudget int, emitter port.TargetEmitter) []byte {
+	fallback := profile
+	fallback.Layout.Rows = []config.RowSpec{fallbackRow}
+	fallbackIR := s.builder.Build(state, fallback, widthBudget)
+	if out, err := emitter.Emit(fallbackIR, fallback.EffectiveTheme(), widthBudget); err == nil && len(strings.TrimSpace(string(out))) > 0 {
+		return out
+	}
+	// Preserve a notice the primary render attached (e.g. a corrupt-config warning).
+	if notice := strings.TrimSpace(ir.Notice); notice != "" {
+		return []byte(notice + "\n")
+	}
+	return []byte(" \n")
 }
 
 func collectActiveSegments(rows []config.RowSpec) map[string]struct{} {

@@ -74,7 +74,7 @@
   <img src="./assets/readme/zh-TW/section-02.svg" width="100%" alt="02 — 各 Agent 安裝方式，優先原生外掛安裝並提供獨立執行檔備援。">
 </p>
 
-4 個宿主皆可透過**各自原生外掛／套件管道**安裝，亦可透過獨立靜態執行檔安全綁定。`agent-hud` **絕不靜默覆寫**既有第三方 `statusLine`／`status_line_provider` 設定——替換前強制確認並自動備份，`unwire` 時可無損還原。
+全部宿主皆可透過**各自原生外掛／套件管道**（如有）安裝，亦可透過獨立靜態執行檔安全綁定。除 Claude Code、Agy、Pi、Codex 外，同一二進位現在同時支援 **Kimi Code、Qwen Code、Cursor CLI、Grok Build 與 GitHub Copilot CLI**。`agent-hud` **絕不靜默覆寫**既有第三方 `statusLine`／`status_line_provider` 設定——替換前強制確認並自動備份，`unwire` 時可無損還原。
 
 ### 1. Claude Code
 
@@ -131,6 +131,60 @@ agent-hud wire --host codex
 
 > `wire --host codex` 在讀寫 `~/.codex/config.toml` 前後均執行 TOML 語法驗證，自動啟用 `features.tui_extensions_statusline` 與 `[mcp_servers.agent-hud]`，並完整保留原檔註解與格式。
 
+### 5. Kimi Code（`kimi`）
+
+```sh
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
+./scripts/install.sh
+agent-hud wire --host kimi
+```
+
+> `wire --host kimi` 會向 `~/.kimi-code/tui.toml`（或 `$KIMI_CODE_HOME/tui.toml`）寫入 `[status_line] command = "<二進位路徑> render --host kimi"`，使用與 Codex 相同的註解保留式 TOML 編輯器，且不會觸碰 `items` 等同資料表內的其他鍵。
+>
+> Kimi Code **只渲染狀態命令輸出的第一行**，因此多行預設（`full`、`compact`）在 Kimi 中只顯示首行。建議使用 `minimal`/`zen`，或為 Kimi 單獨覆寫（`agent-hud config set hostOverrides.kimi.preset=minimal`）以保持單行版面。
+
+### 6. Qwen Code（`qwen`）
+
+```sh
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
+./scripts/install.sh
+agent-hud wire --host qwen
+```
+
+> `wire --host qwen` 會在 `~/.qwen/settings.json`（或 `$QWEN_HOME/settings.json`）中設定 `ui.statusLine`，並帶上 `respectUserColors: true`，避免 HUD 的 ANSI 配色被壓暗。
+
+### 7. Cursor CLI（`cursor`）
+
+```sh
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
+./scripts/install.sh
+agent-hud wire --host cursor
+```
+
+> `wire --host cursor` 會在 `$XDG_CONFIG_HOME/cursor/cli-config.json`（回退到 `~/.cursor/cli-config.json`，亦支援 `$CURSOR_CONFIG_DIR`）中設定 `statusLine`。Cursor 啟動命令時不經過 shell，因此 `wire` 會寫入二進位的絕對路徑；payload 中若帶 `render_width_chars`，HUD 會優先採用它作為寬度預算。
+
+### 8. Grok Build（`grok`）
+
+```sh
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
+./scripts/install.sh
+agent-hud wire --host grok
+```
+
+> `wire --host grok` 會在 `~/.grok/config.toml`（或 `$GROK_HOME/config.toml`）中設定 `[ui.status_line] type = "command"` 與 `command = "<二進位路徑> render --host grok"`。Grok 在命令無輸出時會直接移除狀態列，因此 `render --host grok` 即便面對空或非法的 payload 也始終至少輸出一行。
+
+### 9. GitHub Copilot CLI（`copilot`）
+
+```sh
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
+./scripts/install.sh
+agent-hud wire --host copilot
+```
+
+> `wire --host copilot` 會在 `~/.copilot/settings.json`（或 `$COPILOT_HOME/settings.json`）中設定 `statusLine`。該檔案允許註解與尾隨逗號（JSONC），`wire`/`unwire` 會無損編輯並保留所有不屬於 agent-hud 自身鍵的註解。
+
+這五個宿主與內建宿主享有同樣的保護：若已存在第三方 `statusLine`/`status_line` 命令，`wire` 會以退出碼 `3` 拒絕；`--replace` 會按位元組備份原文檔，`unwire` 則原樣恢復。
+
 ### 首次引導設定與診斷
 
 以下指令直接在**終端機 Shell** 中執行（無需加 `/`）：
@@ -146,7 +200,7 @@ agent-hud config
 agent-hud doctor
 
 # 一鍵安全解除綁定並還原先前備份的第三方狀態列
-agent-hud unwire --host <claude|agy|pi|codex>
+agent-hud unwire --host <claude|agy|pi|codex|kimi|qwen|cursor|grok|copilot>
 ```
 
 > **想直接在 Agent 對話框內設定？** 所有宿主統一提供斜線指令 **`/agent-hud`**（例如 `/agent-hud`、`/agent-hud setup`、`/agent-hud preview 80`，或直接以自然語言調整預設／進度條／語系）；在 **Pi** 中另支援 `/agent-hud footer|below|above|off|status|reload` 即時切換槽位或開關。
@@ -158,17 +212,17 @@ agent-hud unwire --host <claude|agy|pi|codex>
 </p>
 
 <p align="center">
-  <img src="./assets/readme/zh-TW/architecture.svg" width="100%" alt="agent-hud 六邊形架構圖：4 大 Agent CLI 宿主透過 3 種傳輸模式接入共享 Go 渲染核心，輸出至 ANSI／UiTree 並共用互動式 TUI 與無損 JSONC 儲存。">
+  <img src="./assets/readme/zh-TW/architecture.svg" width="100%" alt="agent-hud 六邊形架構圖：各 Agent CLI 宿主透過 3 種傳輸模式接入共享 Go 渲染核心，輸出至 ANSI／UiTree 並共用互動式 TUI 與無損 JSONC 儲存。">
 </p>
 
 ### 核心功能一覽
 
 | 能力面向 | 說明 |
 | :--- | :--- |
-| **四端統一正規化核心** | 統一處理各宿主相反的配額語意（已用百分比 vs 剩餘比例）、寬度預算與三種傳輸機制（ANSI 子行程、伴生 Socket Daemon、MCP `UiTree`）；`render` 即使遇到異常輸入或逾時也始終優雅降級並回傳 `0`。 |
+| **多端統一正規化核心** | 統一處理各宿主相反的配額語意（已用百分比 vs 剩餘比例）、寬度預算與三種傳輸機制（ANSI 子行程、伴生 Socket Daemon、MCP `UiTree`）；`render` 即使遇到異常輸入或逾時也始終優雅降級並回傳 `0`。 |
 | **18 個可插拔模組與 4 種預設** | 內建 `status`、`model`、`context`、`project`、`git`、`duration`、`cost`、`quota`、`cache`、`tokens`、`speed`、`tools`、`agents`、`tasks`、`mcp`、`environment`、`session`、`memory` 與全域 `customSegments`；提供 `full`（3 行）、`compact`（2 行）、`minimal`（1 行）、`zen` 預設，支援 `<100` 欄窄螢幕自動精簡與空行折疊。 |
 | **數值與進度條正交組合** | 所有比例型模組（`context`、`quota`、`cache`、`memory`）皆支援 `valueFormat`（`percent` · `fraction` 如 `100k/1M` · `both` · `none`）× `barStyle`（`bar` `█░` · `blocks` `▰▱` · `squares` `■` · `none`）自由搭配，可設全域預設或單模組覆寫。 |
-| **完整互動式 TUI 工具組** | `agent-hud setup`（5 步 Huh v2 引導精靈）、`agent-hud config`（Bubble Tea v2 設定工作室，支援 Wide 120 + Narrow 80 + 4 宿主 + UiTree 即時預覽與 `[a]` 負載動畫）、`agent-hud -p`（單鍵關閉的會話詳情檢視器，支援 1 秒輪詢與 `--json`／`--plain` 輸出）。 |
+| **完整互動式 TUI 工具組** | `agent-hud setup`（5 步 Huh v2 引導精靈）、`agent-hud config`（Bubble Tea v2 設定工作室，支援 Wide 120 + Narrow 80 + 全部宿主 + UiTree 即時預覽與 `[a]` 負載動畫）、`agent-hud -p`（單鍵關閉的會話詳情檢視器，支援 1 秒輪詢與 `--json`／`--plain` 輸出）。 |
 | **無損 JSONC 與安全防護** | 以 `hujson` CST 保留註解無損回寫，搭配獨佔檔案鎖與 SHA-256 樂觀鎖衝突偵測、寫入前自動建立 `.undo.jsonc` 復原點、提供 JSON Schema（`schemas/config.schema.json`），並嚴禁專案級 `.agent-hud.jsonc` 定義或覆寫可執行的 `customSegments`。 |
 | **五語內建與東亞寬字元對齊** | 內嵌 `en`、`zh-CN`、`zh-TW`、`ja`、`ko` 完整詞條；介面語言 `locale` 與狀態列短標籤 `hudLocale` 獨立可配；支援 `~/.config/agent-hud/locales/*.json` 外部擴充，並以 `rivo/uniseg` 精準計算 CJK 與 Emoji 欄寬。 |
 | **零相依靜態高效能** | 純靜態 Go 1.27（`CGO_ENABLED=0`，6 平台約 7.1–7.9 MB），熱點路徑採用 `encoding/json/v2` + `jsontext` 串流解碼與強型別 `UiTree` 編碼、增量位元組偏移 JSONL 游標與唯讀無鎖 Git 探針，零執行期相依、零網路外聯。 |

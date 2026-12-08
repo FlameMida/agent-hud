@@ -19,11 +19,11 @@
   "doctor.issues_found": "문제가 발견되었습니다. 아래 진단 내용을 확인하세요.",
   "doctor.security_blocked": "워크스페이스 설정의 사용자 정의 명령이 보안 정책에 의해 차단되었습니다: {{.Key}}",
   "wire.conflict": "{{.Host}}에 기존 타사 statusLine 설정이 있습니다. 백업 후 교체하려면 --replace를 추가하세요.",
+  "wire.kimi_first_line": "참고: Kimi Code는 이 명령의 stdout 첫 줄만 렌더링합니다. 기본 레이아웃은 여러 줄을 출력할 수 있습니다. 한 줄로 유지하려면: agent-hud config set hostOverrides.kimi.preset=minimal",
   "wire.wired": "{{.Host}} statusLine을 {{.Binary}}에 연결했습니다.",
   "wire.unwired": "{{.Host}} statusLine 연결을 해제했습니다.",
   "config.saved": "설정이 업데이트되었습니다.",
   "config.undone": "이전 백업에서 설정을 복원했습니다.",
-
   "tui.title": "agent-hud 설정 스튜디오",
   "tui.scope.global": "전역 설정",
   "tui.scope.project": "워크스페이스 설정 (--project)",
@@ -37,7 +37,6 @@
   "tui.preview.host": "호스트",
   "tui.preview.motion_on": "부하 데모: ON",
   "tui.preview.motion_off": "부하 데모: OFF",
-
   "tui.sec.1": "1. 프리셋 및 언어",
   "tui.sec.2": "2. 레이아웃 및 행 배치",
   "tui.sec.3": "3. 메트릭 및 진행 막대",
@@ -45,15 +44,13 @@
   "tui.sec.5": "5. 임계값 및 비용",
   "tui.sec.6": "6. 호스트별 재정의",
   "tui.sec.7": "7. 사용자 정의 세그먼트",
-
   "tui.sec.1.desc": "레이아웃 프리셋, UI 언어 및 독립적인 HUD 짧은 레이블 언어를 선택합니다.",
   "tui.sec.2.desc": "2차원 행 구성, 좁은 화면 전용 행, 좌우 여백 및 좁은 화면 숨김 모듈을 편집합니다.",
   "tui.sec.3.desc": "수치 형식, 진행 막대 스타일, 너비, 사용자 정의 문자 및 모듈별 재정의를 설정합니다.",
   "tui.sec.4.desc": "아이콘 팩, 구분자 문자 및 10개 시맨틱 터미널 색상 슬롯을 설정합니다.",
   "tui.sec.5.desc": "경고/위험 백분율 임계값 (warn <= critical) 및 오프라인 통화·집계 표시를 설정합니다.",
-  "tui.sec.6.desc": "특정 호스트 (Claude / Agy / Pi / Codex) 전용 재정의 레이어를 설정합니다.",
+  "tui.sec.6.desc": "특정 호스트 (Claude / Agy / Pi / Codex / Kimi / Qwen / Cursor / Grok / Copilot) 전용 재정의 레이어를 설정합니다.",
   "tui.sec.7.desc": "전역 사용자 정의 명령 세그먼트를 관리합니다 (--project에서는 ADR-0003에 따라 잠금).",
-
   "tui.layout.action_bar": "작업: [←/→] 선택  [[]/[]] 순서 변경  [r] 좌/우 전환  [x/Del] 팔레트로 이동  [J/K] 행 상하 이동  [+/-] 행 추가/삭제  [m] 와이드/내로우  [Tab] 팔레트",
   "tui.layout.palette_title": "사용 가능한 모듈 팔레트 (중복 배치 불가 · 배치된 모듈 잠금)",
   "tui.layout.palette_used": "배치됨",
@@ -64,7 +61,6 @@
   "tui.layout.right": "오른쪽",
   "tui.layout.empty": "(비어 있음)",
   "tui.layout.cols_unit": "열",
-
   "tui.field.preset": "레이아웃 프리셋",
   "tui.field.locale": "UI 언어",
   "tui.field.hud_locale": "HUD 짧은 레이블 언어",
@@ -103,7 +99,6 @@
   "tui.field.host_override_bar": "호스트 막대 스타일 재정의",
   "tui.field.host_override_clear": "이 호스트 재정의 초기화",
   "tui.field.custom_segments": "사용자 정의 명령 목록",
-
   "tui.opt.preset.full": "전체 3행",
   "tui.opt.preset.compact": "컴팩트 2행",
   "tui.opt.preset.minimal": "미니멀 1행",
@@ -141,27 +136,21 @@
   "tui.edit.apply": "[Enter] 적용",
   "tui.edit.cancel": "[Esc] 취소",
   "tui.modal.help.close": "[Esc / ? / Enter] 닫기",
-
   "tui.project_lock.title": "보안 정책 잠금 (ADR-0003)",
   "tui.project_lock.body": "워크스페이스 .agent-hud.jsonc에서는 customSegments 실행 명령을 정의하거나 수정할 수 없습니다. 전역 설정에서 편집하세요.",
-
   "tui.modal.conflict.title": "외부 설정 변경 충돌 감지",
   "tui.modal.conflict.body": "불러온 이후 디스크의 설정 파일이 변경되었습니다 (SHA-256 불일치). 처리 방법을 선택하세요:",
   "tui.modal.conflict.reload": "[R] 디스크에서 최신 버전 다시 불러오기",
   "tui.modal.conflict.force": "[F] .undo.jsonc에 백업 후 강제 저장",
   "tui.modal.conflict.cancel": "[Esc] 취소하고 계속 편집",
-
   "tui.modal.quit.title": "저장되지 않은 변경 사항",
   "tui.modal.quit.body": "저장되지 않은 설정 변경 사항이 있습니다. 어떻게 하시겠습니까?",
   "tui.modal.quit.save": "[S] 저장 후 종료",
   "tui.modal.quit.discard": "[D] 변경 버리고 종료",
   "tui.modal.quit.cancel": "[Esc] 계속 편집",
-
   "tui.modal.help.title": "키보드 단축키",
   "tui.modal.help.body": "1-7: 섹션 전환 | Tab: 포커스 이동 | ↑/↓ j/k: 항목 이동 | ←/→: 값 변경 | Enter/Space: 편집/전환 | h: 호스트 | f: ANSI/UiTree | a: 부하 데모 | Ctrl+S: 저장 | Ctrl+Z: 되돌리기 | ?: 도움말 | q: 종료",
-
   "tui.footer": "[1-7] 섹션  [↑/↓] 항목  [←/→] 값  [h] 호스트  [f] 형식  [a] 부하 데모  [Ctrl+S] 저장  [Ctrl+Z] 되돌리기  [?] 도움말  [q] 종료",
-
   "module.status": "실행 상태",
   "module.model": "모델",
   "module.context": "컨텍스트",
@@ -180,7 +169,6 @@
   "module.environment": "실행 환경",
   "module.session": "세션",
   "module.memory": "시스템 메모리",
-
   "color.ok": "정상 / OK",
   "color.warn": "경고",
   "color.critical": "위험 / 알림",
@@ -191,7 +179,6 @@
   "color.accent": "강조 / 활성",
   "color.separator": "구분자",
   "color.number": "수치 메트릭",
-
   "wizard.title": "agent-hud 초기 설정 마법사",
   "wizard.step.1": "1/5단계 · 언어 설정",
   "wizard.step.2": "2/5단계 · 프리셋",
@@ -217,7 +204,6 @@
   "wizard.foreign_confirm.hosts": "대상 호스트",
   "wizard.foreign_confirm.backup_hint": "백업 경로",
   "wizard.foreign_confirm.back": "[Esc] 5단계로 돌아가기",
-
   "inspect.title": "agent-hud 세션 인스펙터",
   "inspect.empty.title": "렌더링된 세션 스냅샷이 아직 없습니다",
   "inspect.empty.desc": "현재 워크스페이스 실시간 프로브와 로컬 비용/할당량 캐시를 표시합니다. 호스트 실행 또는 `agent-hud render` 후 전체 세부 정보를 확인할 수 있습니다.",

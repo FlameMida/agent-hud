@@ -74,7 +74,7 @@ Agy の残量比率（`remaining_fraction`）クォータを自動正規化し�
   <img src="./assets/readme/ja/section-02.svg" width="100%" alt="02 — 各 Agent へのインストール方法（ネイティブプラグイン優先・スタンドアロン導入対応）。">
 </p>
 
-すべての対応エージェントは**各ネイティブのプラグイン／パッケージ機能**から導入でき、スタンドアロン Go バイナリによる安全な組み込み（`wire`）も備えています。既存のサードパーティ `statusLine` / `status_line_provider` を**無断上書きすることは決してなく**、置換前に自動バックアップを作成し `unwire` で無損失に復元できます。
+すべての対応エージェントは**各ネイティブのプラグイン／パッケージ機能**（存在する場合）から導入でき、スタンドアロン Go バイナリによる安全な組み込み（`wire`）も備えています。Claude Code・Agy・Pi・Codex に加え、同じバイナリで **Kimi Code・Qwen Code・Cursor CLI・Grok Build・GitHub Copilot CLI** も利用できます。既存のサードパーティ `statusLine` / `status_line_provider` を**無断上書きすることは決してなく**、置換前に自動バックアップを作成し `unwire` で無損失に復元できます。
 
 ### 1. Claude Code
 
@@ -131,6 +131,60 @@ agent-hud wire --host codex
 
 > `wire --host codex` は `~/.codex/config.toml` の読み書き前後で TOML 構文を検証し、`features.tui_extensions_statusline` と `[mcp_servers.agent-hud]` をコメントや書式を保ったまま構成します。
 
+### 5. Kimi Code（`kimi`）
+
+```sh
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
+./scripts/install.sh
+agent-hud wire --host kimi
+```
+
+> `wire --host kimi` は `~/.kimi-code/tui.toml`（または `$KIMI_CODE_HOME/tui.toml`）に `[status_line] command = "<バイナリパス> render --host kimi"` を書き込みます。Codex と同じコメント保持型 TOML エディタを使い、`items` など同じテーブル内の他のキーには触れません。
+>
+> Kimi Code はステータスコマンド出力の **先頭行のみ** を描画するため、複数行プリセット（`full`・`compact`）では 1 行目だけが表示されます。`minimal`/`zen` を使うか、Kimi 専用の上書き（`agent-hud config set hostOverrides.kimi.preset=minimal`）で単一レイアウトにしてください。
+
+### 6. Qwen Code（`qwen`）
+
+```sh
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
+./scripts/install.sh
+agent-hud wire --host qwen
+```
+
+> `wire --host qwen` は `~/.qwen/settings.json`（または `$QWEN_HOME/settings.json`）に `ui.statusLine` を設定し、HUD の ANSI 色が薄くなりすぎないよう `respectUserColors: true` を付与します。
+
+### 7. Cursor CLI（`cursor`）
+
+```sh
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
+./scripts/install.sh
+agent-hud wire --host cursor
+```
+
+> `wire --host cursor` は `$XDG_CONFIG_HOME/cursor/cli-config.json`（フォールバックは `~/.cursor/cli-config.json`、`$CURSOR_CONFIG_DIR` も対応）に `statusLine` を設定します。Cursor はシェルを介さずコマンドを起動するため、`wire` はバイナリの絶対パスを書き込みます。payload に `render_width_chars` があれば、HUD はそれを幅の上限として優先します。
+
+### 8. Grok Build（`grok`）
+
+```sh
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
+./scripts/install.sh
+agent-hud wire --host grok
+```
+
+> `wire --host grok` は `~/.grok/config.toml`（または `$GROK_HOME/config.toml`）に `[ui.status_line] type = "command"` と `command = "<バイナリパス> render --host grok"` を設定します。Grok はコマンドが出力しないとステータス行を削除するため、`render --host grok` は空や不正な payload でも必ず 1 行以上を出力します。
+
+### 9. GitHub Copilot CLI（`copilot`）
+
+```sh
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
+./scripts/install.sh
+agent-hud wire --host copilot
+```
+
+> `wire --host copilot` は `~/.copilot/settings.json`（または `$COPILOT_HOME/settings.json`）に `statusLine` を設定します。このファイルはコメントと末尾カンマを含められる（JSONC）ため、`wire`/`unwire` はロスレス編集を行い、agent-hud 自身のキーに属さないコメントをすべて保持します。
+
+これら 5 つのホストも、内蔵ホストと同じ保護を備えます。サードパーティの `statusLine`/`status_line` コマンドが既に存在する場合、`wire` は終了コード `3` で拒否し、`--replace` は元のドキュメントをバイト単位でバックアップし、`unwire` はそれをそのまま復元します。
+
 ### 初回セットアップウィザードと診断
 
 以下の TUI コマンドは**ターミナルシェル**から直接実行します（先頭の `/` は不要です）：
@@ -146,7 +200,7 @@ agent-hud config
 agent-hud doctor
 
 # ワイヤリングを安全に解除し、以前のステータスラインバックアップを復元
-agent-hud unwire --host <claude|agy|pi|codex>
+agent-hud unwire --host <claude|agy|pi|codex|kimi|qwen|cursor|grok|copilot>
 ```
 
 > **Agent チャット内から設定したい場合**：全ホスト共通のスラッシュコマンド **`/agent-hud`** を使用できます（例：`/agent-hud`、`/agent-hud setup`、`/agent-hud preview 80`、または自然言語でのプリセット・バー・言語変更）。**Pi** では `/agent-hud footer|below|above|off|status|reload` で表示位置を即時切替できます。
@@ -158,17 +212,17 @@ agent-hud unwire --host <claude|agy|pi|codex>
 </p>
 
 <p align="center">
-  <img src="./assets/readme/ja/architecture.svg" width="100%" alt="4 つの Agent CLI ホストが共通の Go レンダリングコア（Normalizers・Lazy Collectors・LayoutIR・ANSI/UiTree Emitters）および TUI・JSONC ストレージと連携するヘキサゴナルアーキテクチャ図。">
+  <img src="./assets/readme/ja/architecture.svg" width="100%" alt="各 Agent CLI ホストが共通の Go レンダリングコア（Normalizers・Lazy Collectors・LayoutIR・ANSI/UiTree Emitters）および TUI・JSONC ストレージと連携するヘキサゴナルアーキテクチャ図。">
 </p>
 
 ### 主な機能
 
 | カテゴリ | 内容 |
 | :--- | :--- |
-| **4 ホスト統合エンジン** | 相反するクォータ仕様（使用率 vs 残量率）、端末幅予算、3 種類の通信方式（ANSI サブプロセス・伴走ソケットデーモン・MCP `UiTree`）を統一正規化。`render` は不正入力やタイムアウト時でも終了コード `0` で安全にフォールバックします。 |
+| **マルチホスト統合エンジン** | 相反するクォータ仕様（使用率 vs 残量率）、端末幅予算、3 種類の通信方式（ANSI サブプロセス・伴走ソケットデーモン・MCP `UiTree`）を統一正規化。`render` は不正入力やタイムアウト時でも終了コード `0` で安全にフォールバックします。 |
 | **18 モジュール ＆ 4 プリセット** | `status`・`model`、`context`、`project`、`git`、`duration`、`cost`、`quota`、`cache`、`tokens`、`speed`、`tools`、`agents`、`tasks`、`mcp`、`environment`、`session`、`memory`＋グローバル `customSegments`。`full`（3 行）・`compact`（2 行）・`minimal`（1 行）・`zen` の各プリセットと `<100` 桁ナロー画面の自動縮退・空行折りたたみに対応。 |
 | **直交メトリクス表示** | `valueFormat`（`percent`・`fraction` 例 `100k/1M`・`both`・`none`）× `barStyle`（`bar` `█░`・`blocks` `▰▱`・`squares` `■`・`none`）を全体またはモジュール別（`context`・`quota`・`cache`・`memory`）に独立指定可能。 |
-| **対話型 TUI ツール群** | `agent-hud setup`（5 ステップ Huh v2 ウィザード）、`agent-hud config`（Bubble Tea v2 Config Studio：Wide 120＋Narrow 80＋4 ホスト＋UiTree ライブプレビュー＆`[a]` 負荷アニメーション）、`agent-hud -p`（ワンキー終了のセッションインスペクタ、1 秒自動更新・`--json`/`--plain` 出力対応）。 |
+| **対話型 TUI ツール群** | `agent-hud setup`（5 ステップ Huh v2 ウィザード）、`agent-hud config`（Bubble Tea v2 Config Studio：Wide 120＋Narrow 80＋全ホスト＋UiTree ライブプレビュー＆`[a]` 負荷アニメーション）、`agent-hud -p`（ワンキー終了のセッションインスペクタ、1 秒自動更新・`--json`/`--plain` 出力対応）。 |
 | **無損失 JSONC ＆ セキュリティ** | `hujson` CST によるコメント保持編集、排他ロック＋SHA-256 楽観ロック、書き込み前の `.undo.jsonc` 自動退避、JSON Schema（`schemas/config.schema.json`）対応。プロジェクト単位の `.agent-hud.jsonc` からは実行コマンドを伴う `customSegments` を厳格にブロックします。 |
 | **5 言語 i18n ＆ CJK 幅計算** | `en`・`zh-CN`・`zh-TW`・`ja`・`ko` の全カタログをバイナリ内蔵。UI 言語（`locale`）と HUD 短縮ラベル（`hudLocale`）を独立設定可能で、`~/.config/agent-hud/locales/*.json` による外部上書きと `rivo/uniseg` の正確な東アジア文字幅計算に対応。 |
 | **ゼロ依存・高パフォーマンス** | 純静的 Go 1.27（`CGO_ENABLED=0`、6 プラットフォーム約 7.1–7.9 MB）。`encoding/json/v2`＋`jsontext` ストリーミングによる高速 JSONL／`UiTree` 処理、バイトオフセット増分カーソル、ロックレス読み取り専用 Git プローブを備え、外部ランタイムも通信も不要です。 |

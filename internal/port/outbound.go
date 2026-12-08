@@ -19,6 +19,13 @@ type HostNormalizer interface {
 	Normalize(rawStdin []byte, env map[string]string) (hud.CanonicalState, error)
 }
 
+// NonEmptyOutputReporter is optionally implemented by a HostNormalizer whose host hides the whole
+// status row when the command prints nothing. For such hosts Render guarantees at least one output
+// line (a model+context fallback row, or a single space) even when the layout yields no segments.
+type NonEmptyOutputReporter interface {
+	RequiresNonEmptyOutput() bool
+}
+
 // TargetEmitter serializes a LayoutIR into target-specific output (e.g., ANSI text).
 type TargetEmitter interface {
 	Emit(ir layout.LayoutIR, theme config.ThemeSpec, widthBudget int) ([]byte, error)

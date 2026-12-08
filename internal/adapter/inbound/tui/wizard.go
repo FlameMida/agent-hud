@@ -106,7 +106,7 @@ func NewWizardModel(deps Deps, opts WizardOptions) *WizardModel {
 		preview:       NewPreviewDock(reduced),
 	}
 
-	// Inspect all 4 hosts via DoctorUseCase to determine real Detected / Wired / ForeignOwner state.
+	// Inspect every supported host via DoctorUseCase to determine real Detected / Wired / ForeignOwner state.
 	if deps.Doctor != nil {
 		if rep, err := deps.Doctor.Diagnose(context.Background(), "all", opts.CWD); err == nil {
 			m.hostChecks = rep.Hosts

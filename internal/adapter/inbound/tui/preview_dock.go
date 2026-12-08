@@ -47,7 +47,7 @@ func (d *PreviewDock) SetHost(hostID string) {
 	}
 }
 
-// CycleHost advances to the next host in claude -> agy -> pi -> codex.
+// CycleHost advances to the next host in SupportedHosts order (claude, agy, pi, codex, kimi, qwen, cursor, grok, copilot).
 func (d *PreviewDock) CycleHost() {
 	d.HostIdx = (d.HostIdx + 1) % len(SupportedHosts)
 }

@@ -97,6 +97,9 @@ func (s *JSONSettingsStore) Inspect(host string) (port.HostWireStatus, error) {
 	if h == "codex" {
 		return s.inspectCodex()
 	}
+	if ch, ok := commandHosts[h]; ok {
+		return s.inspectCommandHost(ch)
+	}
 	sp, err := s.settingsPath(h)
 	if err != nil {
 		return port.HostWireStatus{}, err
@@ -147,6 +150,9 @@ func (s *JSONSettingsStore) WireWithOptions(host string, binaryPath string, opts
 	}
 	if h == "codex" {
 		return s.wireCodex(binaryPath, opts)
+	}
+	if ch, ok := commandHosts[h]; ok {
+		return s.wireCommandHost(ch, binaryPath, opts)
 	}
 	replace := opts.Replace
 	sp, err := s.settingsPath(h)
@@ -257,6 +263,9 @@ func (s *JSONSettingsStore) Unwire(host string) (port.UnwireResult, error) {
 	if h == "codex" {
 		return s.unwireCodex()
 	}
+	if ch, ok := commandHosts[h]; ok {
+		return s.unwireCommandHost(ch)
+	}
 	sp, err := s.settingsPath(h)
 	if err != nil {
 		return port.UnwireResult{}, err
@@ -330,6 +339,9 @@ func (s *JSONSettingsStore) Unwire(host string) (port.UnwireResult, error) {
 }
 
 func hostBinaries(host string) []string {
+	if ch, ok := commandHosts[host]; ok {
+		return ch.binaries
+	}
 	switch host {
 	case "claude":
 		return []string{"claude"}

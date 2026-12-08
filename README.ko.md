@@ -74,7 +74,7 @@ Agy의 잔여 비율(`remaining_fraction`) 쿼터를 자동 정규화하여 **`G
   <img src="./assets/readme/ko/section-02.svg" width="100%" alt="02 — Agent별 설치 방법: 네이티브 플러그인 우선 및 독립 바이너리 폴백 지원.">
 </p>
 
-지원하는 모든 에이전트는 **각 네이티브 플러그인/패키지 채널**로 설치하거나, 독립 Go 바이너리를 통해 안전하게 연동(`wire`)할 수 있습니다. 기존 서드파티 `statusLine` / `status_line_provider` 설정을 **임의로 덮어쓰지 않으며**, 교체 전 자동 백업하고 `unwire` 시 무손실로 복원합니다.
+지원하는 모든 에이전트는 **각 네이티브 플러그인/패키지 채널**(제공되는 경우)로 설치하거나, 독립 Go 바이너리를 통해 안전하게 연동(`wire`)할 수 있습니다. Claude Code, Agy, Pi, Codex 외에도 동일한 바이너리로 **Kimi Code, Qwen Code, Cursor CLI, Grok Build, GitHub Copilot CLI**를 지원합니다. 기존 서드파티 `statusLine` / `status_line_provider` 설정을 **임의로 덮어쓰지 않으며**, 교체 전 자동 백업하고 `unwire` 시 무손실로 복원합니다.
 
 ### 1. Claude Code
 
@@ -131,6 +131,60 @@ agent-hud wire --host codex
 
 > `wire --host codex`는 `~/.codex/config.toml` 읽기/쓰기 전후로 TOML 구문을 검증하고 `features.tui_extensions_statusline` 및 `[mcp_servers.agent-hud]`를 주석과 서식을 보존한 채 구성합니다.
 
+### 5. Kimi Code (`kimi`)
+
+```sh
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
+./scripts/install.sh
+agent-hud wire --host kimi
+```
+
+> `wire --host kimi`은 `~/.kimi-code/tui.toml`(또는 `$KIMI_CODE_HOME/tui.toml`)에 `[status_line] command = "<바이너리 경로> render --host kimi"`를 기록합니다. Codex와 동일한 주석 보존형 TOML 편집기를 사용하며, 같은 테이블 안의 `items` 등 다른 키는 건드리지 않습니다.
+>
+> Kimi Code는 상태 명령 출력의 **첫 줄만** 렌더링하므로, 다중 행 프리셋(`full`, `compact`)에서는 첫 행만 표시됩니다. `minimal`/`zen`을 사용하거나 Kimi 전용 재정의(`agent-hud config set hostOverrides.kimi.preset=minimal`)로 단일 행 레이아웃을 유지하세요.
+
+### 6. Qwen Code (`qwen`)
+
+```sh
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
+./scripts/install.sh
+agent-hud wire --host qwen
+```
+
+> `wire --host qwen`은 `~/.qwen/settings.json`(또는 `$QWEN_HOME/settings.json`)에 `ui.statusLine`을 설정하고 `respectUserColors: true`를 추가해 HUD의 ANSI 색상이 흐려지지 않도록 합니다.
+
+### 7. Cursor CLI (`cursor`)
+
+```sh
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
+./scripts/install.sh
+agent-hud wire --host cursor
+```
+
+> `wire --host cursor`는 `$XDG_CONFIG_HOME/cursor/cli-config.json`(폴백: `~/.cursor/cli-config.json`, `$CURSOR_CONFIG_DIR`도 지원)에 `statusLine`을 설정합니다. Cursor는 셸 없이 명령을 실행하므로 `wire`는 바이너리의 절대 경로를 기록하며, payload에 `render_width_chars`가 있으면 HUD는 이를 폭 예산으로 우선 사용합니다.
+
+### 8. Grok Build (`grok`)
+
+```sh
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
+./scripts/install.sh
+agent-hud wire --host grok
+```
+
+> `wire --host grok`은 `~/.grok/config.toml`(또는 `$GROK_HOME/config.toml`)에 `[ui.status_line] type = "command"`와 `command = "<바이너리 경로> render --host grok"`을 설정합니다. Grok은 명령이 아무것도 출력하지 않으면 상태 줄을 제거하므로, `render --host grok`은 비어 있거나 잘못된 payload에서도 항상 한 줄 이상을 출력합니다.
+
+### 9. GitHub Copilot CLI (`copilot`)
+
+```sh
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
+./scripts/install.sh
+agent-hud wire --host copilot
+```
+
+> `wire --host copilot`은 `~/.copilot/settings.json`(또는 `$COPILOT_HOME/settings.json`)에 `statusLine`을 설정합니다. 이 파일은 주석과 후행 쉼표를 허용(JSONC)하므로 `wire`/`unwire`는 무손실 편집을 수행하고 agent-hud 자체 키에 속하지 않은 모든 주석을 보존합니다.
+
+이 다섯 호스트도 내장 호스트와 동일한 보호를 받습니다. 서드파티 `statusLine`/`status_line` 명령이 이미 있으면 `wire`는 종료 코드 `3`으로 거부하고, `--replace`는 원본 문서를 바이트 단위로 백업하며, `unwire`는 그대로 복원합니다.
+
 ### 최초 안내 설정 마법사 및 진단
 
 아래 TUI 명령은 **터미널 셸**에서 직접 실행합니다(앞에 `/`를 붙이지 않습니다):
@@ -146,7 +200,7 @@ agent-hud config
 agent-hud doctor
 
 # 연동 해제 및 이전 서드파티 상태줄 백업 자동 복원
-agent-hud unwire --host <claude|agy|pi|codex>
+agent-hud unwire --host <claude|agy|pi|codex|kimi|qwen|cursor|grok|copilot>
 ```
 
 > **Agent 채팅 안에서 설정하려면?** 모든 호스트에서 통합 슬래시 명령 **`/agent-hud`**를 사용할 수 있습니다(예: `/agent-hud`, `/agent-hud setup`, `/agent-hud preview 80` 또는 자연어로 프리셋·바·언어 변경). **Pi**에서는 `/agent-hud footer|below|above|off|status|reload`로 표시 슬롯도 실시간 전환할 수 있습니다.
@@ -158,17 +212,17 @@ agent-hud unwire --host <claude|agy|pi|codex>
 </p>
 
 <p align="center">
-  <img src="./assets/readme/ko/architecture.svg" width="100%" alt="4개의 Agent CLI 호스트가 공용 Go 렌더링 코어(Normalizers, Lazy Collectors, LayoutIR, ANSI/UiTree Emitters)와 대화형 TUI 및 무손실 JSONC 스토리지로 연결되는 헥사고날 아키텍처 다이어그램.">
+  <img src="./assets/readme/ko/architecture.svg" width="100%" alt="각 Agent CLI 호스트가 공용 Go 렌더링 코어(Normalizers, Lazy Collectors, LayoutIR, ANSI/UiTree Emitters)와 대화형 TUI 및 무손실 JSONC 스토리지로 연결되는 헥사고날 아키텍처 다이어그램.">
 </p>
 
 ### 주요 기능 요약
 
 | 영역 | 제공 기능 |
 | :--- | :--- |
-| **4종 호스트 통합 엔진** | 호스트별 상반된 쿼터 의미(`used_percentage` vs `remaining_fraction`), 폭 예산, 3가지 전송 방식(ANSI 서브프로세스, 동반 소켓 데몬, MCP `UiTree`)을 단일 모델로 정규화합니다. `render`는 잘못된 입력이나 타임아웃 상황에서도 항상 종료 코드 `0`으로 안전하게 폴백합니다. |
+| **멀티 호스트 통합 엔진** | 호스트별 상반된 쿼터 의미(`used_percentage` vs `remaining_fraction`), 폭 예산, 3가지 전송 방식(ANSI 서브프로세스, 동반 소켓 데몬, MCP `UiTree`)을 단일 모델로 정규화합니다. `render`는 잘못된 입력이나 타임아웃 상황에서도 항상 종료 코드 `0`으로 안전하게 폴백합니다. |
 | **18개 모듈 & 4종 프리셋** | `status`, `model`, `context`, `project`, `git`, `duration`, `cost`, `quota`, `cache`, `tokens`, `speed`, `tools`, `agents`, `tasks`, `mcp`, `environment`, `session`, `memory` + 전역 `customSegments`. `full`(3행), `compact`(2행), `minimal`(1행), `zen` 프리셋과 `<100`컬럼 좁은 화면 자동 축약 및 빈 행 접기를 지원합니다. |
 | **직교 메트릭 표시** | 모든 비율형 모듈(`context`, `quota`, `cache`, `memory`)에서 `valueFormat`(`percent` · `100k/1M` 같은 `fraction` · `both` · `none`) × `barStyle`(`bar` `█░` · `blocks` `▰▱` · `squares` `■` · `none`)을 전역 또는 모듈별로 독립 조합할 수 있습니다. |
-| **대화형 TUI 도구 모음** | `agent-hud setup`(5단계 Huh v2 마법사), `agent-hud config`(Wide 120 + Narrow 80 + 4 호스트 + UiTree 실시간 미리보기 및 `[a]` 부하 애니메이션을 갖춘 Bubble Tea v2 Config Studio), `agent-hud -p`(단일 키 종료 세션 인스펙터, 1초 자동 갱신 및 `--json`/`--plain` 출력). |
+| **대화형 TUI 도구 모음** | `agent-hud setup`(5단계 Huh v2 마법사), `agent-hud config`(Wide 120 + Narrow 80 + 전체 호스트 + UiTree 실시간 미리보기 및 `[a]` 부하 애니메이션을 갖춘 Bubble Tea v2 Config Studio), `agent-hud -p`(단일 키 종료 세션 인스펙터, 1초 자동 갱신 및 `--json`/`--plain` 출력). |
 | **무손실 JSONC & 보안** | `hujson` CST 기반 주석 보존 편집, 배타적 파일 락 + SHA-256 낙관적 락 충돌 감지, 쓰기 전 `.undo.jsonc` 자동 백업, IDE용 JSON Schema(`schemas/config.schema.json`) 제공, 프로젝트 수준 `.agent-hud.jsonc`의 실행형 `customSegments` 원천 차단. |
 | **5개 언어 i18n & CJK 폭 정렬** | `en`, `zh-CN`, `zh-TW`, `ja`, `ko` 전체 카탈로그 내장. UI 언어(`locale`)와 HUD 짧은 라벨(`hudLocale`)을 분리 설정할 수 있으며, `~/.config/agent-hud/locales/*.json` 확장과 `rivo/uniseg` 기반의 정확한 동아시아 문자 폭 계산을 지원합니다. |
 | **제로-의존성 고성능** | 순수 정적 Go 1.27(`CGO_ENABLED=0`, 6개 플랫폼 약 7.1–7.9 MB). `encoding/json/v2` + `jsontext` 스트리밍 기반 고속 JSONL / `UiTree` 핫패스, 바이트 오프셋 증분 커서, 락리스 읽기 전용 Git 프로브로 외부 런타임이나 네트워크 없이 밀리초 단위로 응답합니다. |
