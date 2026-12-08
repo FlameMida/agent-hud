@@ -30,8 +30,6 @@ pnpm-debug.log*
 
 # Local development, worktrees & spec scratch
 /.worktrees/
-/.spec/
-/.spec-dev/
 
 # IDEs & editors
 /.idea/
