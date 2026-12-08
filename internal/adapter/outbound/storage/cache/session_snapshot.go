@@ -39,11 +39,27 @@ type sessionHashPayload struct {
 // with 0600 atomic writes, 5s content-hash dedupe, max 20 sessions, and 24h pruning.
 type SessionSnapshotStore struct {
 	cacheDir string
+	nowFn    func() time.Time
 }
 
-// NewSessionSnapshotStore creates a SessionSnapshotStore rooted at cacheDir.
+// NewSessionSnapshotStore creates a SessionSnapshotStore rooted at cacheDir using the real clock.
 func NewSessionSnapshotStore(cacheDir string) *SessionSnapshotStore {
-	return &SessionSnapshotStore{cacheDir: cacheDir}
+	return &SessionSnapshotStore{cacheDir: cacheDir, nowFn: time.Now}
+}
+
+// NewSessionSnapshotStoreWithClock creates a SessionSnapshotStore with an injectable clock for deterministic tests.
+func NewSessionSnapshotStoreWithClock(cacheDir string, nowFn func() time.Time) *SessionSnapshotStore {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &SessionSnapshotStore{cacheDir: cacheDir, nowFn: nowFn}
+}
+
+func (s *SessionSnapshotStore) now() time.Time {
+	if s.nowFn == nil {
+		return time.Now()
+	}
+	return s.nowFn()
 }
 
 func (s *SessionSnapshotStore) sessionsDir() string {
@@ -82,7 +98,7 @@ func (s *SessionSnapshotStore) SaveIfChanged(snap port.SessionSnapshot, now time
 		return nil
 	}
 	if now.IsZero() {
-		now = time.Now()
+		now = s.now()
 	}
 	nowUTC := now.UTC()
 	if snap.SchemaVersion <= 0 {
@@ -132,7 +148,7 @@ func (s *SessionSnapshotStore) LoadLatest(hostFilter, sessionID string) (port.Se
 	}
 	hf := strings.ToLower(strings.TrimSpace(hostFilter))
 	sf := strings.TrimSpace(sessionID)
-	nowUTC := time.Now().UTC()
+	nowUTC := s.now().UTC()
 
 	records := s.readAllSorted()
 	for _, rec := range records {
