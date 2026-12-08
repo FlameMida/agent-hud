@@ -106,9 +106,9 @@ agent-hud wire --host agy
 
 ```sh
 # 方式 A：透過 Pi 原生套件安裝（推薦）
-pi install npm:agent-hud
-# 或直接自 GitHub 儲存庫安裝：
 pi install git:github.com/FlameMida/agent-hud
+# 該套件發佈至 npm 後亦可這樣安裝：
+#   pi install npm:agent-hud
 
 # 方式 B：將本機目錄安全綁定至 ~/.pi/agent/settings.json
 git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
@@ -130,6 +130,8 @@ agent-hud wire --host codex
 ```
 
 > `wire --host codex` 在讀寫 `~/.codex/config.toml` 前後均執行 TOML 語法驗證，自動啟用 `features.tui_extensions_statusline` 與 `[mcp_servers.agent-hud]`，並完整保留原檔註解與格式。
+
+> **下載鏡像為選用（opt-in）**。`scripts/install.sh` 與 Pi 套件的 `ensure-binary` 引導指令碼預設只連線 GitHub 官方 Release 來源，且每次下載都必須通過 Release 的 SHA-256 `checksums.txt` 驗證。若所在網路存取 GitHub 緩慢或無法連線，可設定 `AGENT_HUD_MIRRORS="https://your-mirror.example"`（以空格分隔多個）啟用備用代理——驗證仍是強制的，鏡像無法投放被竄改的二進位檔。
 
 ### 首次引導設定與診斷
 
@@ -217,8 +219,11 @@ agent-hud unwire --host <claude|agy|pi|codex>
 
 - **Bug 回報**：請在 GitHub Issue 中提供作業系統、終端機、Agent CLI 版本，以及去敏後的 `agent-hud doctor --json` 輸出。
 - **新功能／新宿主**：請說明目標 Agent CLI 的狀態列整合方式（子行程管線／擴充 IPC／MCP）並附上範例輸入格式，便於設計乾淨的 `HostNormalizer`。
+- **安全問題**：漏洞請盡量透過私密管道回報，切勿公開揭露利用細節，請參閱 [SECURITY.md](SECURITY.md)。
 
 ### 本機開發與 Pull Request
+
+完整的貢獻流程、編碼規範與 PR 檢查清單請見 [CONTRIBUTING.md](CONTRIBUTING.md)，以下僅為要點。
 
 本機開發需 **Go 1.27+**，所有測試、架構邊界檢查與跨平台建置皆於 `CGO_ENABLED=0` 下執行：
 

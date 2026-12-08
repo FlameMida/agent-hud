@@ -106,9 +106,9 @@ agent-hud wire --host agy
 
 ```sh
 # 方法 A：Pi ネイティブパッケージ（推奨）
-pi install npm:agent-hud
-# GitHub リポジトリから直接インストールする場合：
 pi install git:github.com/FlameMida/agent-hud
+# npm に公開後は次のコマンドでもインストールできます：
+#   pi install npm:agent-hud
 
 # 方法 B：ローカルチェックアウトを ~/.pi/agent/settings.json に安全登録
 git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
@@ -130,6 +130,8 @@ agent-hud wire --host codex
 ```
 
 > `wire --host codex` は `~/.codex/config.toml` の読み書き前後で TOML 構文を検証し、`features.tui_extensions_statusline` と `[mcp_servers.agent-hud]` をコメントや書式を保ったまま構成します。
+
+> **ダウンロードミラーはオプトインです**。`scripts/install.sh` と Pi パッケージの `ensure-binary` ブートストラップは、既定では GitHub の公式リリース配信元にのみ接続し、すべてのダウンロードをリリースの SHA-256 `checksums.txt` で検証します。GitHub への接続が遅い、または到達できないネットワークでは、`AGENT_HUD_MIRRORS="https://your-mirror.example"`（複数ある場合は空白区切り）を設定してフォールバックプロキシを追加できます。検証は必須のままなので、ミラーが改ざん済みバイナリを配布することはできません。
 
 ### 初回セットアップウィザードと診断
 
@@ -217,8 +219,11 @@ agent-hud unwire --host <claude|agy|pi|codex>
 
 - **バグ報告**：OS・ターミナル・Agent CLI のバージョンと、機密情報を除いた `agent-hud doctor --json` の出力を添えて GitHub Issue を作成してください。
 - **機能要望・新ホスト対応**：対象 Agent CLI のステータスライン連携方式（サブプロセス・拡張 IPC・MCP）とサンプル入力形式を共有いただけると、クリーンな `HostNormalizer` 設計に役立ちます。
+- **セキュリティ**：脆弱性はできる限り非公開の経路で報告し、悪用詳細を公開しないでください。[SECURITY.md](SECURITY.md) を参照してください。
 
 ### ローカル開発と PR チェックリスト
+
+貢献フロー、コーディング規約、PR チェックリストは [CONTRIBUTING.md](CONTRIBUTING.md) にまとまっています。以下は要点のみです。
 
 **Go 1.27 以上** が必要です。すべてのテスト・アーキテクチャ境界検査・6 プラットフォームビルドは `CGO_ENABLED=0` で実行します。
 

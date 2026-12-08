@@ -106,9 +106,9 @@ agent-hud wire --host agy
 
 ```sh
 # 方式 A：通过 Pi 原生包安装（推荐）
-pi install npm:agent-hud
-# 或直接从 GitHub 仓库安装：
 pi install git:github.com/FlameMida/agent-hud
+# 该包发布到 npm 后也可这样安装：
+#   pi install npm:agent-hud
 
 # 方式 B：将本地克隆目录安全绑定到 ~/.pi/agent/settings.json
 git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
@@ -130,6 +130,8 @@ agent-hud wire --host codex
 ```
 
 > `wire --host codex` 在读写 `~/.codex/config.toml` 前后会做双向 TOML 语法校验，自动开启 `features.tui_extensions_statusline` 与 `[mcp_servers.agent-hud]`，同时完整保留文件注释与既有配置。
+
+> **下载镜像为可选项（opt-in）**。`scripts/install.sh` 与 Pi 包的 `ensure-binary` 引导脚本默认只访问 GitHub 官方 Release 源，且每次下载都必须通过 Release 的 SHA-256 `checksums.txt` 校验。如果所在网络访问 GitHub 缓慢或不可达，可设置 `AGENT_HUD_MIRRORS="https://your-mirror.example"`（空格分隔多个）启用备用代理——校验依然是强制的，镜像无法投递被篡改的二进制。
 
 ### 首次引导配置与环境体检
 
@@ -217,8 +219,11 @@ agent-hud unwire --host <claude|agy|pi|codex>
 
 - **提交 Bug**：请在 GitHub Issue 中附上操作系统、终端模拟器、Agent CLI 版本号，以及脱敏后的 `agent-hud doctor --json` 诊断输出。
 - **新功能 / 新宿主适配**：建议附上目标 Agent CLI 的状态栏接入方式（子进程管道 / 扩展 IPC / MCP）与脱敏后的示例负载结构，方便设计干净的 `HostNormalizer` 适配器。
+- **安全问题**：漏洞请尽量通过私密渠道报告，切勿公开披露利用细节，参见 [SECURITY.md](SECURITY.md)。
 
 ### 本地开发与提交 PR
+
+完整的贡献流程、编码规范与 PR 检查清单见 [CONTRIBUTING.md](CONTRIBUTING.md)，以下仅为要点。
 
 本地构建需要 **Go 1.27+**，全部单测、架构边界检查与跨平台发布构建均在 `CGO_ENABLED=0` 下完成：
 
