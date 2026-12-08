@@ -8,7 +8,7 @@
   },
   "homepage": "https://github.com/maverick/agent-hud",
   "repository": "https://github.com/maverick/agent-hud",
-  "license": "MIT",
+  "license": "GPL-3.0-only",
   "keywords": [
     "statusline",
     "hud",

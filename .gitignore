@@ -1,8 +1,59 @@
-/.worktrees/
+# Build artifacts & release outputs
 /bin/
 /dist/
+/bench-out/
 /agent-hud
 /agent-hud.exe
-coverage.out
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Go test, coverage, profile & workspace files
 *.test
+*.out
+*.prof
+*.pprof
+coverage.txt
+coverage.html
+go.work
+go.work.sum
+
+# Node / TypeScript (Pi adapter)
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.npm/
+
+# Local development, worktrees & spec scratch
+/.worktrees/
+/.spec-dev/
+
+# IDEs & editors
+/.idea/
+/.vscode/
+*.swp
+*.swo
+*.swn
+*~
+*.sublime-workspace
+
+# OS generated files
 .DS_Store
+.AppleDouble
+.LSOverride
+._*
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Environment, local secrets, logs & temp files
+.env
+.env.local
+.env.*.local
+*.log
+*.tmp
+*.bak
