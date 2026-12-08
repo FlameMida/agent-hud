@@ -1,0 +1,261 @@
+name: Multi-Platform Benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      count:
+        description: "Benchmark iterations per variant (-count)"
+        required: false
+        default: "10"
+        type: string
+      benchtime:
+        description: "Minimum duration per benchmark (-benchtime)"
+        required: false
+        default: "300ms"
+        type: string
+      compare_base_ref:
+        description: "Optional base git ref for same-runner paired benchstat (e.g. main)"
+        required: false
+        default: ""
+        type: string
+  pull_request:
+    paths:
+      - "internal/adapter/outbound/collector/transcript/**"
+      - "internal/adapter/outbound/emitter/uitree/**"
+      - "internal/adapter/outbound/host/**"
+      - "internal/domain/layout/**"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/benchmark.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  benchmark:
+    name: Bench (${{ matrix.label }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-amd64
+            runner: ubuntu-latest
+            goos: linux
+            goarch: amd64
+            ext: ""
+          - label: linux-arm64
+            runner: ubuntu-24.04-arm
+            goos: linux
+            goarch: arm64
+            ext: ""
+          - label: darwin-arm64
+            runner: macos-14
+            goos: darwin
+            goarch: arm64
+            ext: ""
+          - label: windows-amd64
+            runner: windows-latest
+            goos: windows
+            goarch: amd64
+            ext: ".exe"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install benchstat
+        shell: bash
+        run: go install golang.org/x/perf/cmd/benchstat@latest
+
+      - name: Resolve paired comparison parameters
+        id: params
+        shell: bash
+        run: |
+          COUNT="${{ inputs.count || '10' }}"
+          BENCHTIME="${{ inputs.benchtime || '300ms' }}"
+          BASE_REF="${{ inputs.compare_base_ref }}"
+          if [[ "${{ github.event_name }}" == "pull_request" && -z "${BASE_REF}" ]]; then
+            BASE_REF="${{ github.event.pull_request.base.sha }}"
+          fi
+          echo "count=${COUNT}" >> "$GITHUB_OUTPUT"
+          echo "benchtime=${BENCHTIME}" >> "$GITHUB_OUTPUT"
+          echo "base_ref=${BASE_REF}" >> "$GITHUB_OUTPUT"
+
+      - name: Run serial benchmarks and cold-start CLI probe (HEAD)
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+          BENCH_COUNT: ${{ steps.params.outputs.count }}
+          BENCH_TIME: ${{ steps.params.outputs.benchtime }}
+          BIN_EXT: ${{ matrix.ext }}
+          PLATFORM_LABEL: ${{ matrix.label }}
+        run: |
+          set -euo pipefail
+          mkdir -p bench-out
+          go version | tee bench-out/env.txt
+
+          # 1. Deterministic stripped release binary size
+          go build -trimpath -ldflags "-s -w" -o "bench-out/agent-hud-head${BIN_EXT}" ./cmd/agent-hud
+          HEAD_BYTES=$(wc -c < "bench-out/agent-hud-head${BIN_EXT}" | tr -d ' ')
+          echo "${HEAD_BYTES}" > bench-out/size-head.txt
+
+          # 2. Serial -cpu=1 micro-benchmarks (no concurrent CPU contention)
+          go test -cpu=1 -run=^$ -bench=. -benchmem \
+            -count="${BENCH_COUNT}" -benchtime="${BENCH_TIME}" \
+            ./internal/adapter/outbound/collector/transcript \
+            ./internal/adapter/outbound/emitter/uitree \
+            | tee bench-out/head.txt
+
+          # 3. Cold-start one-shot CLI wall-time probe (20 fresh OS processes)
+          PY="$(command -v python3 || command -v python)"
+          "${PY}" - "bench-out/agent-hud-head${BIN_EXT}" bench-out/cold-head.json <<'PYEOF'
+          import json, os, statistics, subprocess, sys, tempfile, time
+
+          bin_path, out_json = sys.argv[1], sys.argv[2]
+          with tempfile.TemporaryDirectory() as tmp:
+              cfg = os.path.join(tmp, "cfg")
+              os.makedirs(os.path.join(cfg, "agent-hud"), exist_ok=True)
+              with open(os.path.join(cfg, "agent-hud", "config.jsonc"), "w") as f:
+                  f.write('{"preset":"full","locale":"zh-CN"}\n')
+              env = {
+                  **os.environ,
+                  "XDG_CONFIG_HOME": cfg,
+                  "XDG_CACHE_HOME": os.path.join(tmp, "cache"),
+                  "XDG_DATA_HOME": os.path.join(tmp, "data"),
+                  "COLUMNS": "120",
+              }
+              agy_stdin = json.dumps({
+                  "session_id": "ci-bench", "cwd": os.getcwd(), "terminal_width": 130,
+                  "model": {"id": "Gemini 4 Neon (XHigh)", "display_name": "Gemini 4 Neon (XHigh)", "effort": "xhigh"},
+                  "workspace": {"current_dir": os.getcwd(), "project_dir": os.getcwd()},
+                  "context_window": {"context_window_size": 1000000, "used_tokens": 142500, "used_percentage": 14.25},
+                  "quota": {
+                      "gemini-5h": {"remaining_fraction": 0.85, "reset_in_seconds": 15000},
+                      "gemini-weekly": {"remaining_fraction": 0.36, "reset_in_seconds": 420000},
+                      "3p-5h": {"remaining_fraction": 1.0, "reset_in_seconds": 0},
+                      "3p-weekly": {"remaining_fraction": 1.0, "reset_in_seconds": 0},
+                  },
+              })
+
+              def measure(args, sin):
+                  for _ in range(3):
+                      subprocess.run([bin_path, *args], input=sin, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True, check=True)
+                  samples = []
+                  for _ in range(20):
+                      t0 = time.perf_counter()
+                      subprocess.run([bin_path, *args], input=sin, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True, check=True)
+                      samples.append((time.perf_counter() - t0) * 1000.0)
+                  samples.sort()
+                  return {
+                      "median_ms": round(statistics.median(samples), 2),
+                      "min_ms": round(samples[0], 2),
+                      "p95_ms": round(samples[int(len(samples) * 0.95)], 2),
+                  }
+
+              result = {
+                  "render_agy": measure(["render", "--host", "agy"], agy_stdin),
+                  "preview_codex_uitree": measure(["preview", "--host", "codex", "--format", "uitree"], None),
+              }
+          with open(out_json, "w") as f:
+              json.dump(result, f, indent=2)
+          PYEOF
+
+      - name: Run paired same-runner baseline benchmarks (BASE)
+        if: steps.params.outputs.base_ref != ''
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+          BASE_REF: ${{ steps.params.outputs.base_ref }}
+          BENCH_COUNT: ${{ steps.params.outputs.count }}
+          BENCH_TIME: ${{ steps.params.outputs.benchtime }}
+          BIN_EXT: ${{ matrix.ext }}
+        run: |
+          set -euo pipefail
+          WORKTREE="$(pwd)/bench-out/base-wt"
+          git worktree add --detach "${WORKTREE}" "${BASE_REF}"
+          trap 'git worktree remove --force "${WORKTREE}" || true' EXIT
+
+          # Copy HEAD's *_bench_test.go if missing on BASE so paired comparison measures the exact same benchmark harness.
+          for bf in \
+            internal/adapter/outbound/collector/transcript/collector_bench_test.go \
+            internal/adapter/outbound/emitter/uitree/emitter_bench_test.go; do
+            if [[ ! -f "${WORKTREE}/${bf}" && -f "${bf}" ]]; then
+              cp "${bf}" "${WORKTREE}/${bf}"
+            fi
+          done
+
+          (
+            cd "${WORKTREE}"
+            go build -trimpath -ldflags "-s -w" -o "../agent-hud-base${BIN_EXT}" ./cmd/agent-hud
+            go test -cpu=1 -run=^$ -bench=. -benchmem \
+              -count="${BENCH_COUNT}" -benchtime="${BENCH_TIME}" \
+              ./internal/adapter/outbound/collector/transcript \
+              ./internal/adapter/outbound/emitter/uitree
+          ) | tee bench-out/base.txt
+
+          BASE_BYTES=$(wc -c < "bench-out/agent-hud-base${BIN_EXT}" | tr -d ' ')
+          echo "${BASE_BYTES}" > bench-out/size-base.txt
+
+          export PATH="$(go env GOPATH)/bin:${PATH}"
+          benchstat bench-out/base.txt bench-out/head.txt | tee bench-out/benchstat.txt
+
+      - name: Publish Step Summary
+        shell: bash
+        env:
+          PLATFORM_LABEL: ${{ matrix.label }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## Benchmark Report — \`${PLATFORM_LABEL}\`"
+            echo ""
+            echo "**Toolchain:** \`$(cat bench-out/env.txt)\`"
+            echo ""
+            HEAD_SZ=$(cat bench-out/size-head.txt)
+            if [[ -f bench-out/size-base.txt ]]; then
+              BASE_SZ=$(cat bench-out/size-base.txt)
+              DELTA=$((HEAD_SZ - BASE_SZ))
+              echo "**Binary Size (\`CGO_ENABLED=0 -trimpath -s -w\`):** \`${HEAD_SZ}\` bytes (base: \`${BASE_SZ}\`, delta: \`${DELTA}\` bytes)"
+            else
+              echo "**Binary Size (\`CGO_ENABLED=0 -trimpath -s -w\`):** \`${HEAD_SZ}\` bytes"
+            fi
+            echo ""
+            echo "### Cold-Start CLI Wall Time (20 serial fresh processes)"
+            echo '```json'
+            cat bench-out/cold-head.json
+            echo '```'
+            echo ""
+            if [[ -f bench-out/benchstat.txt ]]; then
+              echo "### Paired Same-Runner \`benchstat\` (base vs head)"
+              echo '```text'
+              cat bench-out/benchstat.txt
+              echo '```'
+            else
+              echo "### Serial Micro-Benchmarks (\`-cpu=1\`)"
+              echo '```text'
+              cat bench-out/head.txt
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload raw benchmark artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.label }}
+          path: |
+            bench-out/*.txt
+            bench-out/*.json
+          retention-days: 14
