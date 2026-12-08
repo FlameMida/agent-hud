@@ -1,0 +1,41 @@
+version: "2"
+
+run:
+  timeout: 5m
+  tests: true
+
+linters:
+  default: standard
+  enable:
+    - misspell
+    - gosec
+  settings:
+    errcheck:
+      exclude-functions:
+        - (io.Closer).Close
+        - (*os.File).Close
+        - fmt.Fprint
+        - fmt.Fprintf
+        - fmt.Fprintln
+    gosec:
+      excludes:
+        - G104 # Handled explicitly with _ = where intentionally best-effort (atomic cache/HUD zero-fail contract)
+        - G204 # Subprocess execution is intentional for read-only git and user-configured custom segments
+        - G304 # Reading user-configured JSONC/settings/transcript paths is core CLI behavior
+    misspell:
+      locale: US
+  exclusions:
+    generated: lax
+    rules:
+      - path: _test\.go
+        linters:
+          - errcheck
+          - gosec
+          - misspell
+      - path: scripts/
+        linters:
+          - gosec
+
+formatters:
+  enable:
+    - gofmt

@@ -276,7 +276,7 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 			DelLines:   12,
 			Dirty:      true,
 		},
-		Quotas:      quotas,
+		Quotas: quotas,
 		Tokens: &hud.TokenStats{
 			Total:       142_500,
 			Input:       118_000,

@@ -1,0 +1,320 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump strategy (auto starts at v1.0.0 when no >=v1.0.0 tag exists)"
+        type: choice
+        required: true
+        default: auto
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+          - custom
+      custom_version:
+        description: "Explicit SemVer tag when bump=custom (e.g. v1.0.0 or v1.2.0-rc.1)"
+        type: string
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        type: boolean
+        required: false
+        default: false
+      dry_run:
+        description: "Build all 6 platforms and preview changelog without tagging or publishing"
+        type: boolean
+        required: false
+        default: false
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Pre-Release Test Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Run Go vet, race tests, Pi adapter tests, and release script tests
+        run: |
+          set -euo pipefail
+          go vet ./...
+          CGO_ENABLED=1 go test -race -shuffle=on -count=1 ./...
+          CGO_ENABLED=0 go test -shuffle=on -count=1 ./...
+          node --test adapters/pi/__tests__/*.test.ts
+          python3 -m unittest discover -s scripts -p '*_test.py' -v
+
+  prepare-and-tag:
+    name: Bump Version, Embed Checksums, Changelog & Tag
+    needs: verify
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Resolve target release version (starting from v1.0.0)
+        id: resolve
+        run: |
+          set -euo pipefail
+          TAG="$(python3 scripts/bump-version.py \
+            --bump "${{ inputs.bump }}" \
+            --custom-version "${{ inputs.custom_version }}" \
+            --min-initial "v1.0.0" \
+            --print-next \
+            --check-unused)"
+          VER="${TAG#v}"
+          IS_PRE="${{ inputs.prerelease }}"
+          if [[ "${TAG}" == *-* ]]; then
+            IS_PRE="true"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: ${TAG} (prerelease=${IS_PRE})"
+
+      - name: Sync version across manifests and build 6-platform static binaries + archives
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+          VER: ${{ steps.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 scripts/bump-version.py --apply "${TAG}"
+          make clean
+          make build-all VERSION="${VER}"
+
+          # Package compressed archives alongside flat binaries (flat binaries are required by ensure-binary.{sh,ps1})
+          for target in darwin-arm64 darwin-amd64 linux-arm64 linux-amd64; do
+            STAGE="$(mktemp -d)"
+            cp "dist/agent-hud-${target}" "${STAGE}/agent-hud"
+            chmod 755 "${STAGE}/agent-hud"
+            cp LICENSE README.md "${STAGE}/"
+            tar -czf "dist/agent-hud-${TAG}-${target}.tar.gz" -C "${STAGE}" agent-hud LICENSE README.md
+            rm -rf "${STAGE}"
+          done
+          for arch in arm64 amd64; do
+            STAGE="$(mktemp -d)"
+            cp "dist/agent-hud-windows-${arch}.exe" "${STAGE}/agent-hud.exe"
+            cp LICENSE README.md "${STAGE}/"
+            (cd "${STAGE}" && zip -q -9 "${GITHUB_WORKSPACE}/dist/agent-hud-${TAG}-windows-${arch}.zip" agent-hud.exe LICENSE README.md)
+            rm -rf "${STAGE}"
+          done
+
+          (cd dist && sha256sum agent-hud-* > checksums.txt)
+
+          # Embed exact 6-platform raw-binary SHA-256 checksums into fail-closed bootstrap scripts
+          python3 scripts/bump-version.py --apply "${TAG}" --embed-checksums dist/checksums.txt
+          python3 scripts/bump-version.py --verify-sync
+          sh -n scripts/ensure-binary.sh
+          go test -count=1 ./scripts/...
+
+      - name: Generate categorized changelog and release notes
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 scripts/generate-changelog.py \
+            --version "${TAG}" \
+            --checksums dist/checksums.txt \
+            --notes-out dist/release-notes.md \
+            --update-changelog CHANGELOG.md
+
+      - name: Write release summary
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          {
+            echo "# Release Summary (${TAG}, dry_run=${DRY_RUN})"
+            echo ""
+            cat dist/release-notes.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload built release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: dist/
+          retention-days: 7
+
+      - name: Commit release metadata, create annotated tag, and push
+        if: inputs.dry_run != true
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add \
+            Makefile \
+            package.json \
+            .claude-plugin/plugin.json \
+            .antigravity-plugin/plugin.json \
+            .codex-plugin/plugin.json \
+            scripts/ensure-binary.sh \
+            scripts/ensure-binary.ps1 \
+            internal/adapter/inbound/cli/root.go \
+            internal/adapter/inbound/mcp/server.go \
+            CHANGELOG.md
+
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(release): ${TAG}"
+          fi
+          git tag -a "${TAG}" -m "Release ${TAG}"
+          git push origin "HEAD:${GITHUB_REF_NAME}" --follow-tags
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [verify, prepare-and-tag]
+    if: github.event_name == 'workflow_dispatch' && inputs.dry_run != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare-and-tag.outputs.tag }}
+          name: Agent HUD ${{ needs.prepare-and-tag.outputs.tag }}
+          body_path: dist/release-notes.md
+          prerelease: ${{ needs.prepare-and-tag.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.prepare-and-tag.outputs.prerelease != 'true' && 'true' || 'false' }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/agent-hud-darwin-arm64
+            dist/agent-hud-darwin-amd64
+            dist/agent-hud-linux-arm64
+            dist/agent-hud-linux-amd64
+            dist/agent-hud-windows-arm64.exe
+            dist/agent-hud-windows-amd64.exe
+            dist/agent-hud-v*.tar.gz
+            dist/agent-hud-v*.zip
+            dist/checksums.txt
+
+  tag-release:
+    name: Publish Release from Pushed Tag
+    needs: verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout tagged commit with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build 6-platform static binaries, archives, checksums, and release notes
+        id: build
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          IS_PRE="false"
+          if [[ "${TAG}" == *-* ]]; then
+            IS_PRE="true"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
+
+          make clean
+          make build-all VERSION="${VER}"
+
+          for target in darwin-arm64 darwin-amd64 linux-arm64 linux-amd64; do
+            STAGE="$(mktemp -d)"
+            cp "dist/agent-hud-${target}" "${STAGE}/agent-hud"
+            chmod 755 "${STAGE}/agent-hud"
+            cp LICENSE README.md "${STAGE}/"
+            tar -czf "dist/agent-hud-${TAG}-${target}.tar.gz" -C "${STAGE}" agent-hud LICENSE README.md
+            rm -rf "${STAGE}"
+          done
+          for arch in arm64 amd64; do
+            STAGE="$(mktemp -d)"
+            cp "dist/agent-hud-windows-${arch}.exe" "${STAGE}/agent-hud.exe"
+            cp LICENSE README.md "${STAGE}/"
+            (cd "${STAGE}" && zip -q -9 "${GITHUB_WORKSPACE}/dist/agent-hud-${TAG}-windows-${arch}.zip" agent-hud.exe LICENSE README.md)
+            rm -rf "${STAGE}"
+          done
+
+          (cd dist && sha256sum agent-hud-* > checksums.txt)
+
+          python3 scripts/generate-changelog.py \
+            --version "${TAG}" \
+            --checksums dist/checksums.txt \
+            --notes-out dist/release-notes.md
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.build.outputs.tag }}
+          name: Agent HUD ${{ steps.build.outputs.tag }}
+          body_path: dist/release-notes.md
+          prerelease: ${{ steps.build.outputs.prerelease == 'true' }}
+          make_latest: ${{ steps.build.outputs.prerelease != 'true' && 'true' || 'false' }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/agent-hud-darwin-arm64
+            dist/agent-hud-darwin-amd64
+            dist/agent-hud-linux-arm64
+            dist/agent-hud-linux-amd64
+            dist/agent-hud-windows-arm64.exe
+            dist/agent-hud-windows-amd64.exe
+            dist/agent-hud-v*.tar.gz
+            dist/agent-hud-v*.zip
+            dist/checksums.txt

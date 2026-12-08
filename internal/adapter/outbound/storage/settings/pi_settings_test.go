@@ -44,10 +44,10 @@ func TestPiSettingsWireUnwirePreservesObjectsAndCustomDir(t *testing.T) {
 	}
 
 	env := map[string]string{
-		"HOME":                 tmp,
-		"PI_CODING_AGENT_DIR":  piDir,
-		"XDG_DATA_HOME":        dataDir,
-		"PWD":                  workDir,
+		"HOME":                tmp,
+		"PI_CODING_AGENT_DIR": piDir,
+		"XDG_DATA_HOME":       dataDir,
+		"PWD":                 workDir,
 	}
 	store := settings.NewJSONSettingsStore(settings.WithEnv(env))
 

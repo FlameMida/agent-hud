@@ -21,13 +21,13 @@ func TestCLIDoctorAllHostsAndCodexFeatureFlagDiagnostics(t *testing.T) {
 	}
 
 	env := map[string]string{
-		"HOME":               tmp,
-		"XDG_CONFIG_HOME":    filepath.Join(tmp, "cfg"),
-		"XDG_CACHE_HOME":     filepath.Join(tmp, "cache"),
-		"XDG_DATA_HOME":      filepath.Join(tmp, "data"),
+		"HOME":                tmp,
+		"XDG_CONFIG_HOME":     filepath.Join(tmp, "cfg"),
+		"XDG_CACHE_HOME":      filepath.Join(tmp, "cache"),
+		"XDG_DATA_HOME":       filepath.Join(tmp, "data"),
 		"PI_CODING_AGENT_DIR": filepath.Join(tmp, "pi"),
-		"CODEX_HOME":         codexHome,
-		"PWD":                tmp,
+		"CODEX_HOME":          codexHome,
+		"PWD":                 tmp,
 	}
 
 	// 1. Wire codex via CLI.

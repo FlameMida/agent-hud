@@ -150,7 +150,7 @@ func (m *WizardModel) buildHuhFormAtGroup(targetGroup int) {
 	// Step 1: UI Language & HUD Short-Label Language (locale, hudLocale)
 	localeSelect := huh.NewSelect[string]().
 		Key("locale").
-		Title(tText(tr, loc, "tui.field.locale", "UI Language") + "  [locale]").
+		Title(tText(tr, loc, "tui.field.locale", "UI Language")+"  [locale]").
 		Description(tText(tr, loc, "wizard.step.1.desc", "Select UI language and HUD short-label language.")).
 		Options(
 			huh.NewOption("English (en)", "en"),
@@ -164,7 +164,7 @@ func (m *WizardModel) buildHuhFormAtGroup(targetGroup int) {
 
 	hudLocaleSelect := huh.NewSelect[string]().
 		Key("hudLocale").
-		Title(tText(tr, loc, "tui.field.hud_locale", "HUD Short-Label Language") + "  [hudLocale]").
+		Title(tText(tr, loc, "tui.field.hud_locale", "HUD Short-Label Language")+"  [hudLocale]").
 		Options(
 			huh.NewOption(tText(tr, loc, "tui.opt.locale.inherit", "Inherit UI Language")+" (inherit)", "inherit"),
 			huh.NewOption("English (en)", "en"),
@@ -235,7 +235,7 @@ func (m *WizardModel) buildHuhFormAtGroup(targetGroup int) {
 
 	currencySelect := huh.NewSelect[string]().
 		Key("currency").
-		Title(tText(tr, loc, "tui.field.currency", "Display Currency") + "  [cost.currency]").
+		Title(tText(tr, loc, "tui.field.currency", "Display Currency")+"  [cost.currency]").
 		Options(
 			huh.NewOption(tText(tr, loc, "tui.opt.currency.usd", "USD ($)"), "$"),
 			huh.NewOption(tText(tr, loc, "tui.opt.currency.cny", "CNY (¥)"), "¥"),

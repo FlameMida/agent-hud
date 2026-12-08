@@ -1,0 +1,212 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  go-test:
+    name: Go Test (${{ matrix.label }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-amd64
+            runner: ubuntu-latest
+            race: true
+            primary: true
+          - label: linux-arm64
+            runner: ubuntu-24.04-arm
+            race: true
+            primary: false
+          - label: darwin-arm64
+            runner: macos-14
+            race: true
+            primary: false
+          - label: windows-amd64
+            runner: windows-latest
+            race: false
+            primary: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check formatting and module tidiness
+        if: matrix.primary
+        shell: bash
+        run: |
+          set -euo pipefail
+          UNFORMATTED="$(gofmt -l .)"
+          if [[ -n "${UNFORMATTED}" ]]; then
+            echo "Unformatted Go files:" >&2
+            echo "${UNFORMATTED}" >&2
+            exit 1
+          fi
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+
+      - name: Run go vet
+        shell: bash
+        run: go vet ./...
+
+      - name: Run Go tests with race detector
+        if: matrix.race
+        shell: bash
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          set -euo pipefail
+          go test -race -shuffle=on -count=1 -coverprofile=coverage.out ./...
+          SUMMARY="$(go tool cover -func=coverage.out | tail -n 1)"
+          echo "### Go Coverage (${{ matrix.label }})" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`${SUMMARY}\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run Go tests (static CGO_ENABLED=0)
+        if: "!matrix.race || matrix.primary"
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          go test -shuffle=on -count=1 ./...
+
+  pi-adapter-test:
+    name: Pi TypeScript Adapter Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Run Pi adapter unit and Go↔TS daemon IPC E2E tests
+        run: node --test adapters/pi/__tests__/*.test.ts
+
+  scripts-and-assets:
+    name: Release Scripts, Manifests & README Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify POSIX shell script syntax
+        run: |
+          sh -n scripts/ensure-binary.sh
+          sh -n scripts/install.sh
+
+      - name: Run release script unit tests
+        run: python3 -m unittest discover -s scripts -p '*_test.py' -v
+
+      - name: Verify manifest version parity and README local image links
+        run: |
+          python3 scripts/bump-version.py --verify-sync
+          python3 - <<'PY'
+          import json, pathlib, re, sys
+
+          root = pathlib.Path(".")
+          for rel in [
+              "package.json",
+              ".claude-plugin/plugin.json",
+              ".claude-plugin/marketplace.json",
+              ".antigravity-plugin/plugin.json",
+              ".codex-plugin/plugin.json",
+              ".agents/plugins/marketplace.json",
+          ]:
+              json.loads((root / rel).read_text(encoding="utf-8"))
+
+          img_re = re.compile(r'(?:src="|!\[[^\]]*\]\()([^")\s]+)')
+          missing = []
+          for readme in sorted(root.glob("README*.md")):
+              text = readme.read_text(encoding="utf-8")
+              for m in img_re.finditer(text):
+                  target = m.group(1)
+                  if target.startswith(("http://", "https://", "#", "mailto:")):
+                      continue
+                  if not (root / target).exists():
+                      missing.append(f"{readme.name} -> {target}")
+          if missing:
+              print("Missing local README assets:\n" + "\n".join(missing), file=sys.stderr)
+              sys.exit(1)
+          print("All JSON manifests and 5-language README assets verified.")
+          PY
+
+  lint-and-security:
+    name: Lint & Vulnerability Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v7
+        with:
+          version: latest
+
+      - name: Run govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+
+  build-matrix:
+    name: 6-Platform Static Cross-Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build all 6 static platform binaries and checksums
+        run: |
+          set -euo pipefail
+          make build-all
+          make checksums
+          ls -lh dist/
+          cat dist/checksums.txt
+          COUNT="$(wc -l < dist/checksums.txt | tr -d ' ')"
+          if [[ "${COUNT}" -ne 6 ]]; then
+            echo "expected 6 checksum lines, got ${COUNT}" >&2
+            exit 1
+          fi
