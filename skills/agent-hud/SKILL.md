@@ -1,14 +1,14 @@
 ---
-name: hud
+name: agent-hud
 description: >-
   Configure, preview, wire, unwire, and diagnose the multi-host agent-hud
   statusline for Claude Code, Antigravity CLI (agy), Pi, and Codex CLI. Use
-  when the user invokes /hud or asks to set up, customize, switch presets,
+  when the user invokes /agent-hud or asks to set up, customize, switch presets,
   change metric bar styles, switch languages, or troubleshoot agent-hud.
 license: GPL-3.0-only
 ---
 
-# agent-hud Configuration & Diagnostics (`/hud`)
+# agent-hud Configuration & Diagnostics (`/agent-hud`)
 
 Manage the **agent-hud** Go single-binary statusline across **Claude Code**, **Antigravity CLI (`agy`)**, **Pi**, and **Codex CLI**.
 

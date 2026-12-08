@@ -13,7 +13,7 @@
   "hud.today": "今日",
   "hud.week": "今週",
   "hud.mem": "メモリ",
-  "hud.config_error_notice": "設定エラーのため既定値で表示中。/hud で修正できます。",
+  "hud.config_error_notice": "設定エラーのため既定値で表示中。/agent-hud で修正できます。",
   "doctor.title": "agent-hud 診断",
   "doctor.ok": "すべてのチェックに合格しました。",
   "doctor.issues_found": "問題が見つかりました。以下の詳細を確認してください。",

@@ -13,7 +13,7 @@
   "hud.today": "오늘",
   "hud.week": "이번주",
   "hud.mem": "메모리",
-  "hud.config_error_notice": "설정 구문 오류로 기본 레이아웃 사용 중. /hud 로 복구하세요.",
+  "hud.config_error_notice": "설정 구문 오류로 기본 레이아웃 사용 중. /agent-hud 로 복구하세요.",
   "doctor.title": "agent-hud 진단",
   "doctor.ok": "모든 검사를 통과했습니다.",
   "doctor.issues_found": "문제가 발견되었습니다. 아래 진단 내용을 확인하세요.",

@@ -26,7 +26,7 @@ export interface ExtensionDeps {
   env?: NodeJS.ProcessEnv;
 }
 
-const OFFLINE_BINARY_HINT = "agent-hud: binary not found — run /hud or scripts/ensure-binary.sh";
+const OFFLINE_BINARY_HINT = "agent-hud: binary not found — run /agent-hud or scripts/ensure-binary.sh";
 const NORMAL_DEBOUNCE_MS = 16;
 const STREAM_THROTTLE_MS = 150;
 const WIDGET_KEY = "agent-hud";

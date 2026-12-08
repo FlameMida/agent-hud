@@ -133,8 +133,10 @@ agent-hud wire --host codex
 
 ### First-Time Guided Setup & Diagnostics
 
+Run the interactive TUI commands directly in your **terminal shell** (no leading `/`):
+
 ```sh
-# Launch the 5-step interactive Setup Wizard (detects all 4 installed hosts)
+# Launch the 5-step interactive Setup Wizard (detects installed hosts)
 agent-hud setup
 
 # Open the full-screen Config Studio anytime
@@ -146,6 +148,8 @@ agent-hud doctor
 # Safely undo wiring and restore any previous third-party statusline backup
 agent-hud unwire --host <claude|agy|pi|codex>
 ```
+
+> **Configuring inside an Agent chat?** All hosts share the unified slash command **`/agent-hud`** (e.g., `/agent-hud`, `/agent-hud setup`, `/agent-hud preview 80`, or ask in plain language to change presets/bars/locale). In **Pi**, `/agent-hud footer|below|above|off|status|reload` also switches the HUD slot live.
 
 ---
 

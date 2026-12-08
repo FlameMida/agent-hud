@@ -30,8 +30,8 @@
     ],
     "websiteURL": "https://github.com/maverick/agent-hud",
     "defaultPrompt": [
-      "/hud",
-      "/hud preview --host codex"
+      "/agent-hud",
+      "/agent-hud preview --host codex"
     ]
   }
 }

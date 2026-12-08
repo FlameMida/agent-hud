@@ -18,8 +18,8 @@
     "i18n"
   ],
   "suggestedPrompts": [
-    "/hud",
-    "/hud setup",
-    "/hud preview 80"
+    "/agent-hud",
+    "/agent-hud setup",
+    "/agent-hud preview 80"
   ]
 }

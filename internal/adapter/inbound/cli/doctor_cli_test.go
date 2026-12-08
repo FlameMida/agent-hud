@@ -77,7 +77,7 @@ func TestDoctorAndRenderReportBlockedWorkspaceCustomCommand(t *testing.T) {
 		t.Errorf("expected doctor SecurityWarnings to report customSegments.pwn, got %+v", report.SecurityWarnings)
 	}
 
-	// 3. Corrupted global config.jsonc must still render with exit 0 and append /hud recovery notice on final line.
+	// 3. Corrupted global config.jsonc must still render with exit 0 and append /agent-hud recovery notice on final line.
 	cfgDir := filepath.Join(cfgHome, "agent-hud")
 	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
 		t.Fatalf("mkdir cfgDir: %v", err)
@@ -97,7 +97,7 @@ func TestDoctorAndRenderReportBlockedWorkspaceCustomCommand(t *testing.T) {
 		t.Fatalf("expected fallback status line + final notice line, got:\n%s", plainBroken)
 	}
 	lastLine := lines[len(lines)-1]
-	if !strings.Contains(lastLine, "/hud") {
-		t.Errorf("expected final line to contain '/hud' recovery guidance, got %q", lastLine)
+	if !strings.Contains(lastLine, "/agent-hud") {
+		t.Errorf("expected final line to contain '/agent-hud' recovery guidance, got %q", lastLine)
 	}
 }

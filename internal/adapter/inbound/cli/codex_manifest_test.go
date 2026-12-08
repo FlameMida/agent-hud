@@ -123,15 +123,15 @@ func TestCodexPluginManifestsAndMultiHostCoexistence(t *testing.T) {
 		}
 	}
 
-	// 6. skills/hud/SKILL.md mentions Codex wiring and /statusline picker.
-	skillRaw, err := os.ReadFile(filepath.Join(root, "skills", "hud", "SKILL.md"))
+	// 6. skills/agent-hud/SKILL.md mentions Codex wiring and /statusline picker.
+	skillRaw, err := os.ReadFile(filepath.Join(root, "skills", "agent-hud", "SKILL.md"))
 	if err != nil {
-		t.Fatalf("read skills/hud/SKILL.md: %v", err)
+		t.Fatalf("read skills/agent-hud/SKILL.md: %v", err)
 	}
 	skillText := string(skillRaw)
 	for _, kw := range []string{"--host codex", "/statusline", "agent-hud mcp"} {
 		if !strings.Contains(skillText, kw) {
-			t.Fatalf("skills/hud/SKILL.md missing %q", kw)
+			t.Fatalf("skills/agent-hud/SKILL.md missing %q", kw)
 		}
 	}
 }

@@ -133,8 +133,10 @@ agent-hud wire --host codex
 
 ### 首次引导配置与环境体检
 
+以下命令直接在你的**终端 Shell** 中运行（无需加 `/`）：
+
 ```sh
-# 启动 5 步交互式引导向导（自动探测已安装的 4 个宿主并安全绑定）
+# 启动 5 步交互式引导向导（自动探测已安装宿主并安全绑定）
 agent-hud setup
 
 # 随时打开全屏图形化 Config Studio 调整布局、配色与模块
@@ -146,6 +148,8 @@ agent-hud doctor
 # 一键安全解绑，并自动恢复备份的原第三方状态栏
 agent-hud unwire --host <claude|agy|pi|codex>
 ```
+
+> **想直接在 Agent 对话框内配置？** 全宿主统一支持斜杠命令 **`/agent-hud`**（例如 `/agent-hud`、`/agent-hud setup`、`/agent-hud preview 80`，或直接用自然语言切换预设/进度条样式/语言）；在 **Pi** 中还支持 `/agent-hud footer|below|above|off|status|reload` 实时切换槽位或开关。
 
 ---
 

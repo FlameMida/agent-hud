@@ -13,7 +13,7 @@
   "hud.today": "今日",
   "hud.week": "本週",
   "hud.mem": "記憶體",
-  "hud.config_error_notice": "設定檔語法有誤，已回退預設佈局。輸入 /hud 修復。",
+  "hud.config_error_notice": "設定檔語法有誤，已回退預設佈局。輸入 /agent-hud 修復。",
   "doctor.title": "agent-hud 環境診斷",
   "doctor.ok": "所有檢查項目通過。",
   "doctor.issues_found": "偵測到異常項目，請查看下方診斷詳情。",

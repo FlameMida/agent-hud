@@ -13,7 +13,7 @@
   "hud.today": "今日",
   "hud.week": "本周",
   "hud.mem": "内存",
-  "hud.config_error_notice": "配置文件语法有误，已回退默认布局。输入 /hud 修复。",
+  "hud.config_error_notice": "配置文件语法有误，已回退默认布局。输入 /agent-hud 修复。",
   "doctor.title": "agent-hud 环境诊断",
   "doctor.ok": "所有检查项通过。",
   "doctor.issues_found": "检测到异常项，请查看下方诊断详情。",

@@ -133,8 +133,10 @@ agent-hud wire --host codex
 
 ### 최초 안내 설정 마법사 및 진단
 
+아래 TUI 명령은 **터미널 셸**에서 직접 실행합니다(앞에 `/`를 붙이지 않습니다):
+
 ```sh
-# 5단계 대화형 설정 마법사 실행 (설치된 4개 호스트 자동 감지 및 안전 연동)
+# 5단계 대화형 설정 마법사 실행 (설치된 호스트 자동 감지 및 안전 연동)
 agent-hud setup
 
 # 언제든 전체 화면 Config Studio에서 레이아웃/색상/모듈 편집
@@ -146,6 +148,8 @@ agent-hud doctor
 # 연동 해제 및 이전 서드파티 상태줄 백업 자동 복원
 agent-hud unwire --host <claude|agy|pi|codex>
 ```
+
+> **Agent 채팅 안에서 설정하려면?** 모든 호스트에서 통합 슬래시 명령 **`/agent-hud`**를 사용할 수 있습니다(예: `/agent-hud`, `/agent-hud setup`, `/agent-hud preview 80` 또는 자연어로 프리셋·바·언어 변경). **Pi**에서는 `/agent-hud footer|below|above|off|status|reload`로 표시 슬롯도 실시간 전환할 수 있습니다.
 
 ---
 

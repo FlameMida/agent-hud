@@ -13,7 +13,7 @@
   "hud.today": "Today",
   "hud.week": "Week",
   "hud.mem": "mem",
-  "hud.config_error_notice": "Config error, using defaults. Type /hud to fix config.",
+  "hud.config_error_notice": "Config error, using defaults. Type /agent-hud to fix config.",
   "doctor.title": "agent-hud doctor",
   "doctor.ok": "All checks passed.",
   "doctor.issues_found": "Issues found; review diagnostics below.",

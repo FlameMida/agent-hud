@@ -133,8 +133,10 @@ agent-hud wire --host codex
 
 ### 首次引導設定與診斷
 
+以下指令直接在**終端機 Shell** 中執行（無需加 `/`）：
+
 ```sh
-# 啟動 5 步互動式引導精靈（自動偵測已安裝的 4 個宿主並安全綁定）
+# 啟動 5 步互動式引導精靈（自動偵測已安裝宿主並安全綁定）
 agent-hud setup
 
 # 隨時開啟全螢幕 Config Studio 調整版面、配色與模組
@@ -146,6 +148,8 @@ agent-hud doctor
 # 一鍵安全解除綁定並還原先前備份的第三方狀態列
 agent-hud unwire --host <claude|agy|pi|codex>
 ```
+
+> **想直接在 Agent 對話框內設定？** 所有宿主統一提供斜線指令 **`/agent-hud`**（例如 `/agent-hud`、`/agent-hud setup`、`/agent-hud preview 80`，或直接以自然語言調整預設／進度條／語系）；在 **Pi** 中另支援 `/agent-hud footer|below|above|off|status|reload` 即時切換槽位或開關。
 
 ---
 

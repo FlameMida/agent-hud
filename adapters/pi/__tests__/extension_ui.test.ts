@@ -309,7 +309,7 @@ test("二进制缺失或 Daemon 异常断开时优雅离线降级与受控重连
 
   const linesWide: string[] = footerA.render(100);
   assert.equal(linesWide.length, 1);
-  assert.match(linesWide[0], /agent-hud.*(\/hud|ensure-binary)/i);
+  assert.match(linesWide[0], /agent-hud.*(\/agent-hud|ensure-binary)/i);
   assert.ok(visibleWidth(linesWide[0]) <= 100);
 
   const linesTiny: string[] = footerA.render(12);

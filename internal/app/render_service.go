@@ -351,7 +351,7 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 	// 7. Build LayoutIR and attach config recovery notice if global/workspace JSONC was corrupted.
 	ir := s.builder.Build(state, effProfile, widthBudget)
 	if configCorrupted {
-		notice := "Config error, using defaults. Type /hud to fix config."
+		notice := "Config error, using defaults. Type /agent-hud to fix config."
 		if s.tr != nil {
 			if localized := s.tr.HUD(effProfile.Locale, effProfile.HUDLocale, "hud.config_error_notice", nil); localized != "" && localized != "hud.config_error_notice" {
 				notice = localized

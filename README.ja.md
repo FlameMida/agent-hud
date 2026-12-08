@@ -133,8 +133,10 @@ agent-hud wire --host codex
 
 ### 初回セットアップウィザードと診断
 
+以下の TUI コマンドは**ターミナルシェル**から直接実行します（先頭の `/` は不要です）：
+
 ```sh
-# 5 ステップの対話型セットアップウィザード（導入済み 4 ホストを自動検出）
+# 5 ステップの対話型セットアップウィザード（導入済みホストを自動検出）
 agent-hud setup
 
 # いつでも全画面 Config Studio を起動して詳細調整
@@ -146,6 +148,8 @@ agent-hud doctor
 # ワイヤリングを安全に解除し、以前のステータスラインバックアップを復元
 agent-hud unwire --host <claude|agy|pi|codex>
 ```
+
+> **Agent チャット内から設定したい場合**：全ホスト共通のスラッシュコマンド **`/agent-hud`** を使用できます（例：`/agent-hud`、`/agent-hud setup`、`/agent-hud preview 80`、または自然言語でのプリセット・バー・言語変更）。**Pi** では `/agent-hud footer|below|above|off|status|reload` で表示位置を即時切替できます。
 
 ---
 
