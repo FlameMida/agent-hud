@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -26,7 +27,7 @@ func TestCLIRenderHostPiEndToEnd(t *testing.T) {
 
 	payload := `{
 		"session_id": "pi-e2e-1",
-		"cwd": "` + tmp + `",
+		"cwd": ` + strconv.Quote(tmp) + `,
 		"terminal_width": 100,
 		"status": {"state": "working"},
 		"model": {"provider": "anthropic", "id": "claude-sonnet-4-5", "display_name": "Sonnet 4.5", "thinking_level": "high"},

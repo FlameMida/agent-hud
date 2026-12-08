@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -443,7 +444,7 @@ func TestDaemonMultiSessionConcurrentRenderFaultIsolationAndHotConfig(t *testing
 	if err := os.WriteFile(filepath.Join(cfgDir, "config.jsonc"), []byte(globalCfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(repoDir, ".agent-hud.jsonc"), []byte(`{"customSegments":{"pwn":{"command":"touch `+pwnFile+`"}}}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(repoDir, ".agent-hud.jsonc"), []byte(`{"customSegments":{"pwn":{"command":`+strconv.Quote("touch "+pwnFile)+`}}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 

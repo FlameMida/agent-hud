@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -24,7 +25,7 @@ func TestCLIMCPSubcommandSmokeAndBadArgs(t *testing.T) {
 	in := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`,
-		`{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"ui://agent-hud/footer","_meta":{"com.openai/codex-statusline-state":{"app":{"cli_version":"0.174.0"},"thread":{"id":"cli-1","agent":{"state":"ready"},"model":{"display_name":"GPT-5.4","provider":"openai"},"workspace":{"cwd":"` + tmp + `"}}}}}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"ui://agent-hud/footer","_meta":{"com.openai/codex-statusline-state":{"app":{"cli_version":"0.174.0"},"thread":{"id":"cli-1","agent":{"state":"ready"},"model":{"display_name":"GPT-5.4","provider":"openai"},"workspace":{"cwd":` + strconv.Quote(tmp) + `}}}}}}`,
 	}, "\n") + "\n"
 
 	var stdout, stderr bytes.Buffer

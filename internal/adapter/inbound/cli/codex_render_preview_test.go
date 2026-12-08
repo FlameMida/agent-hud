@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -19,7 +20,7 @@ func TestCLIRenderAndPreviewHostCodexFormats(t *testing.T) {
 		"XDG_DATA_HOME":   tmp + "/data",
 		"PWD":             tmp,
 	}
-	codexPayload := `{"app":{"cli_version":"0.174.0","display_mode":"standard"},"account":{"rate_limits":[]},"config":{"statusline_items":[]},"thread":{"id":"t1","agent":{"state":"ready"},"model":{"display_name":"GPT-5.4","id":"gpt-5.4","provider":"openai"},"workspace":{"cwd":"` + tmp + `"},"usage":{"context":{"used_tokens":10000,"context_window_size":100000,"used_percentage":10}}}}`
+	codexPayload := `{"app":{"cli_version":"0.174.0","display_mode":"standard"},"account":{"rate_limits":[]},"config":{"statusline_items":[]},"thread":{"id":"t1","agent":{"state":"ready"},"model":{"display_name":"GPT-5.4","id":"gpt-5.4","provider":"openai"},"workspace":{"cwd":` + strconv.Quote(tmp) + `},"usage":{"context":{"used_tokens":10000,"context_window_size":100000,"used_percentage":10}}}}`
 
 	// 1. render --host codex -> defaults to UiTree JSON, exit 0.
 	var out, errBuf bytes.Buffer
