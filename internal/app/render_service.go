@@ -472,7 +472,7 @@ func mergeCollectorResult(dst, src *hud.CanonicalState) {
 		if dst.MCP == nil {
 			dst.MCP = &hud.MCPInfo{}
 		}
-		if src.MCP.ServerCount > 0 {
+		if dst.MCP.ServerCount == 0 && src.MCP.ServerCount > 0 {
 			dst.MCP.ServerCount = src.MCP.ServerCount
 		}
 		if src.MCP.ErrorCount > dst.MCP.ErrorCount {
