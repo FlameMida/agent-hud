@@ -1,9 +1,11 @@
 package transcript
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"io"
 	"os"
 	"path/filepath"
@@ -96,18 +98,18 @@ func canResumeCursor(cur CursorState, f *os.File, fileSize int64, inode uint64, 
 }
 
 type rawTranscriptLine struct {
-	Type       string          `json:"type"`
-	Subtype    string          `json:"subtype"`
-	Timestamp  json.RawMessage `json:"timestamp"`
-	Model      string          `json:"model"`
-	DurationMs float64         `json:"duration_ms"`
-	ElapsedMs  float64         `json:"elapsed_ms"`
-	Usage      *usageBlock     `json:"usage"`
+	Type       string         `json:"type"`
+	Subtype    string         `json:"subtype"`
+	Timestamp  jsontext.Value `json:"timestamp"`
+	Model      string         `json:"model"`
+	DurationMs float64        `json:"duration_ms"`
+	ElapsedMs  float64        `json:"elapsed_ms"`
+	Usage      *usageBlock    `json:"usage"`
 	Message    *struct {
-		Role    string          `json:"role"`
-		Model   string          `json:"model"`
-		Usage   *usageBlock     `json:"usage"`
-		Content json.RawMessage `json:"content"`
+		Role    string         `json:"role"`
+		Model   string         `json:"model"`
+		Usage   *usageBlock    `json:"usage"`
+		Content jsontext.Value `json:"content"`
 	} `json:"message"`
 }
 
@@ -119,17 +121,17 @@ type usageBlock struct {
 }
 
 type contentBlock struct {
-	Type      string          `json:"type"`
-	ID        string          `json:"id"`
-	Name      string          `json:"name"`
-	ToolUseID string          `json:"tool_use_id"`
-	IsError   bool            `json:"is_error"`
-	Input     json.RawMessage `json:"input"`
+	Type      string         `json:"type"`
+	ID        string         `json:"id"`
+	Name      string         `json:"name"`
+	ToolUseID string         `json:"tool_use_id"`
+	IsError   bool           `json:"is_error"`
+	Input     jsontext.Value `json:"input"`
 }
 
 func (cs *CursorState) applyLine(line []byte) {
-	trimmed := strings.TrimSpace(string(line))
-	if trimmed == "" || trimmed[0] != '{' {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return
 	}
 	if cs.ActiveTools == nil {
@@ -146,7 +148,7 @@ func (cs *CursorState) applyLine(line []byte) {
 	}
 
 	var rec rawTranscriptLine
-	if err := json.Unmarshal([]byte(trimmed), &rec); err != nil {
+	if err := json.Unmarshal(trimmed, &rec); err != nil {
 		return
 	}
 
@@ -415,30 +417,35 @@ func summarizeAgySubagents(transcriptPath string) (inTok, outTok int64, count in
 	return inTok, outTok, count
 }
 
-func parseTimestampSec(raw json.RawMessage) int64 {
+func parseTimestampSec(raw jsontext.Value) int64 {
+	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 {
 		return 0
 	}
-	var s string
-	if json.Unmarshal(raw, &s) == nil && s != "" {
-		if ts, err := time.Parse(time.RFC3339Nano, s); err == nil {
-			return ts.Unix()
+	switch raw[0] {
+	case '"':
+		var s string
+		if json.Unmarshal(raw, &s) == nil && s != "" {
+			if ts, err := time.Parse(time.RFC3339Nano, s); err == nil {
+				return ts.Unix()
+			}
+			if ts, err := time.Parse(time.RFC3339, s); err == nil {
+				return ts.Unix()
+			}
 		}
-		if ts, err := time.Parse(time.RFC3339, s); err == nil {
-			return ts.Unix()
+	case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		var num int64
+		if json.Unmarshal(raw, &num) == nil && num > 0 {
+			if num > 1_000_000_000_000 {
+				return num / 1000
+			}
+			return num
 		}
-	}
-	var num int64
-	if json.Unmarshal(raw, &num) == nil && num > 0 {
-		if num > 1_000_000_000_000 {
-			return num / 1000
-		}
-		return num
 	}
 	return 0
 }
 
-func extractToolTarget(name string, input json.RawMessage) string {
+func extractToolTarget(name string, input jsontext.Value) string {
 	switch strings.ToLower(name) {
 	case "bash", "run_command":
 		return extractField(input, "command", "CommandLine", "cmd")
@@ -453,25 +460,53 @@ func extractToolTarget(name string, input json.RawMessage) string {
 	return ""
 }
 
-func extractField(input json.RawMessage, keys ...string) string {
-	if len(input) == 0 {
+func extractField(input jsontext.Value, keys ...string) string {
+	input = bytes.TrimSpace(input)
+	if len(input) == 0 || input[0] != '{' || len(keys) == 0 {
 		return ""
 	}
-	var m map[string]any
-	if err := json.Unmarshal(input, &m); err != nil {
+	dec := jsontext.NewDecoder(bytes.NewReader(input))
+	tok, err := dec.ReadToken()
+	if err != nil || tok.Kind() != '{' {
 		return ""
 	}
-	for _, k := range keys {
-		if v, ok := m[k]; ok {
-			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
-				return strings.TrimSpace(s)
+	bestRank := len(keys)
+	bestVal := ""
+	for dec.PeekKind() != '}' {
+		kTok, err := dec.ReadToken()
+		if err != nil || kTok.Kind() != '"' {
+			return ""
+		}
+		keyName := kTok.String()
+		rank := -1
+		for i, want := range keys {
+			if keyName == want {
+				rank = i
+				break
 			}
 		}
+		if rank >= 0 && rank < bestRank && dec.PeekKind() == '"' {
+			vTok, err := dec.ReadToken()
+			if err != nil {
+				return ""
+			}
+			if s := strings.TrimSpace(vTok.String()); s != "" {
+				bestRank = rank
+				bestVal = s
+				if bestRank == 0 {
+					return bestVal
+				}
+			}
+			continue
+		}
+		if err := dec.SkipValue(); err != nil {
+			return ""
+		}
 	}
-	return ""
+	return bestVal
 }
 
-func extractTodoDetails(input json.RawMessage) (done, total int, items []hud.TaskItem) {
+func extractTodoDetails(input jsontext.Value) (done, total int, items []hud.TaskItem) {
 	var body struct {
 		Todos []struct {
 			Content string `json:"content"`

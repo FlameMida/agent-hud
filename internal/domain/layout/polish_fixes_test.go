@@ -4,20 +4,48 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/maverick/agent-hud/internal/adapter/outbound/emitter/ansi"
-	"github.com/maverick/agent-hud/internal/adapter/outbound/i18n"
 	"github.com/maverick/agent-hud/internal/domain/config"
 	"github.com/maverick/agent-hud/internal/domain/hud"
 	"github.com/maverick/agent-hud/internal/domain/layout"
 )
 
-func TestLayoutPolishAgyQuotaGroupingNoDupEffortNarrow80AndMutedColor(t *testing.T) {
-	tr, err := i18n.NewEmbedTranslator("")
-	if err != nil {
-		t.Fatal(err)
+type zhStubTranslator struct{}
+
+func (zhStubTranslator) ResolveLocale(requested string, _ map[string]string) string {
+	if requested == "" || requested == "auto" {
+		return "zh-CN"
 	}
-	b := layout.NewBuilder(tr)
-	em := ansi.NewEmitter()
+	return requested
+}
+
+func (z zhStubTranslator) Text(locale, key string, _ map[string]any) string {
+	if locale != "zh-CN" {
+		return key
+	}
+	switch key {
+	case "hud.state.working":
+		return "运行中"
+	case "hud.ctx":
+		return "上下文"
+	case "hud.q5h":
+		return "5小时"
+	case "hud.q7d":
+		return "7天"
+	default:
+		return key
+	}
+}
+
+func (z zhStubTranslator) HUD(locale, hudLocale, key string, data map[string]any) string {
+	eff := locale
+	if hudLocale != "" && hudLocale != "inherit" {
+		eff = hudLocale
+	}
+	return z.Text(eff, key, data)
+}
+
+func TestLayoutPolishAgyQuotaGroupingNoDupEffortNarrow80AndMutedColor(t *testing.T) {
+	b := layout.NewBuilder(zhStubTranslator{})
 
 	t.Run("no duplicate effort suffix when DisplayName already contains effort", func(t *testing.T) {
 		prof, _ := config.PresetProfile("full")
@@ -91,13 +119,9 @@ func TestLayoutPolishAgyQuotaGroupingNoDupEffortNarrow80AndMutedColor(t *testing
 			Cost:        &hud.CostInfo{SessionUSD: 0.48, HasSession: true},
 		}
 		ir := b.Build(st, prof, 80)
-		out, err := em.Emit(ir, prof.EffectiveTheme(), 80)
-		if err != nil {
-			t.Fatal(err)
-		}
-		lines := strings.Split(strings.TrimRight(string(out), "\n"), "\n")
+		lines := renderPlainRows(ir, 80)
 		if len(lines) != 1 {
-			t.Fatalf("expected Narrow 80 zh-CN Row 1 to stay on 1 single line (not wrap 14m | $0.48), got %d lines:\n%s", len(lines), string(out))
+			t.Fatalf("expected Narrow 80 zh-CN Row 1 to stay on 1 single line (not wrap 14m | $0.48), got %d lines:\n%s", len(lines), strings.Join(lines, "\n"))
 		}
 	})
 

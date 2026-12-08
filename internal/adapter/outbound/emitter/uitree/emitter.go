@@ -9,29 +9,37 @@ import (
 	"github.com/maverick/agent-hud/internal/domain/layout"
 )
 
+type uiChild struct {
+	text string
+	elem *element
+}
+
 type element struct {
-	Type     string `json:"type"`
-	Props    any    `json:"props,omitempty"`
-	Children []any  `json:"children"`
+	Type      string
+	RowProps  *rowProps
+	ColProps  *colProps
+	TextProps *textProps
+	LinkProps *linkProps
+	Children  []uiChild
 }
 
 type rowProps struct {
-	Gap     int    `json:"gap"`
-	Wrap    string `json:"wrap,omitempty"`
-	Justify string `json:"justify,omitempty"`
+	Gap     int
+	Wrap    string
+	Justify string
 }
 
 type colProps struct {
-	Gap int `json:"gap"`
+	Gap int
 }
 
 type textProps struct {
-	Color  string `json:"color,omitempty"`
-	Weight string `json:"weight,omitempty"`
+	Color  string
+	Weight string
 }
 
 type linkProps struct {
-	Href string `json:"href"`
+	Href string
 }
 
 // Emitter serializes LayoutIR into Codex CLI UiTree JSON.
@@ -84,29 +92,29 @@ func (e *Emitter) Emit(ir layout.LayoutIR, theme config.ThemeSpec, _ int) ([]byt
 		case len(leftKids) > 0 && len(rightKids) > 0:
 			leftRow := &element{
 				Type:     "row",
-				Props:    &rowProps{Gap: 1, Wrap: "wrap"},
+				RowProps: &rowProps{Gap: 1, Wrap: "wrap"},
 				Children: leftKids,
 			}
 			rightRow := &element{
 				Type:     "row",
-				Props:    &rowProps{Gap: 1, Wrap: "wrap"},
+				RowProps: &rowProps{Gap: 1, Wrap: "wrap"},
 				Children: rightKids,
 			}
 			rows = append(rows, &element{
 				Type:     "row",
-				Props:    &rowProps{Gap: 1, Justify: "between", Wrap: "wrap"},
-				Children: []any{leftRow, rightRow},
+				RowProps: &rowProps{Gap: 1, Justify: "between", Wrap: "wrap"},
+				Children: []uiChild{{elem: leftRow}, {elem: rightRow}},
 			})
 		case len(rightKids) > 0:
 			rows = append(rows, &element{
 				Type:     "row",
-				Props:    &rowProps{Gap: 1, Justify: "end", Wrap: "wrap"},
+				RowProps: &rowProps{Gap: 1, Justify: "end", Wrap: "wrap"},
 				Children: rightKids,
 			})
 		default:
 			rows = append(rows, &element{
 				Type:     "row",
-				Props:    &rowProps{Gap: 1, Wrap: "wrap"},
+				RowProps: &rowProps{Gap: 1, Wrap: "wrap"},
 				Children: leftKids,
 			})
 		}
@@ -118,18 +126,20 @@ func (e *Emitter) Emit(ir layout.LayoutIR, theme config.ThemeSpec, _ int) ([]byt
 			prefix = "! "
 		}
 		noticeColor := resolveColor(layout.RoleWarn, theme)
-		var noticeChild any = prefix + notice
+		noticeChild := uiChild{text: prefix + notice}
 		if noticeColor != "" {
-			noticeChild = &element{
-				Type:     "text",
-				Props:    &textProps{Color: noticeColor},
-				Children: []any{prefix + notice},
+			noticeChild = uiChild{
+				elem: &element{
+					Type:      "text",
+					TextProps: &textProps{Color: noticeColor},
+					Children:  []uiChild{{text: prefix + notice}},
+				},
 			}
 		}
 		rows = append(rows, &element{
 			Type:     "row",
-			Props:    &rowProps{Gap: 0, Wrap: "wrap"},
-			Children: []any{noticeChild},
+			RowProps: &rowProps{Gap: 0, Wrap: "wrap"},
+			Children: []uiChild{noticeChild},
 		})
 	}
 
@@ -141,21 +151,21 @@ func (e *Emitter) Emit(ir layout.LayoutIR, theme config.ThemeSpec, _ int) ([]byt
 	if len(rows) == 1 {
 		root = rows[0]
 	} else {
-		rowAnys := make([]any, len(rows))
+		rowKids := make([]uiChild, len(rows))
 		for i, r := range rows {
-			rowAnys[i] = r
+			rowKids[i] = uiChild{elem: r}
 		}
 		if SupportsCol(ir.HostVersion) {
 			root = &element{
 				Type:     "col",
-				Props:    &colProps{Gap: 0},
-				Children: rowAnys,
+				ColProps: &colProps{Gap: 0},
+				Children: rowKids,
 			}
 		} else {
 			root = &element{
 				Type:     "row",
-				Props:    &rowProps{Gap: 3, Wrap: "wrap"},
-				Children: rowAnys,
+				RowProps: &rowProps{Gap: 3, Wrap: "wrap"},
+				Children: rowKids,
 			}
 		}
 	}
@@ -200,7 +210,7 @@ type styledRun struct {
 	href  string
 }
 
-func spansToChildren(spans []layout.Span, theme config.ThemeSpec) []any {
+func spansToChildren(spans []layout.Span, theme config.ThemeSpec) []uiChild {
 	var runs []styledRun
 	for _, sp := range spans {
 		if sp.Text == "" {
@@ -227,29 +237,33 @@ func spansToChildren(spans []layout.Span, theme config.ThemeSpec) []any {
 		})
 	}
 
-	out := make([]any, 0, len(runs))
+	out := make([]uiChild, 0, len(runs))
 	for _, r := range runs {
 		txt := strings.TrimSpace(r.text)
 		if txt == "" {
 			continue
 		}
-		var inner any = txt
+		inner := uiChild{text: txt}
 		if r.color != "" || r.bold {
 			tp := &textProps{Color: r.color}
 			if r.bold {
 				tp.Weight = "bold"
 			}
-			inner = &element{
-				Type:     "text",
-				Props:    tp,
-				Children: []any{txt},
+			inner = uiChild{
+				elem: &element{
+					Type:      "text",
+					TextProps: tp,
+					Children:  []uiChild{{text: txt}},
+				},
 			}
 		}
 		if r.href != "" {
-			out = append(out, &element{
-				Type:     "link",
-				Props:    &linkProps{Href: r.href},
-				Children: []any{inner},
+			out = append(out, uiChild{
+				elem: &element{
+					Type:      "link",
+					LinkProps: &linkProps{Href: r.href},
+					Children:  []uiChild{inner},
+				},
 			})
 		} else {
 			out = append(out, inner)

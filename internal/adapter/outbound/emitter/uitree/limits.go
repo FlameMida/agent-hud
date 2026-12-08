@@ -1,8 +1,11 @@
 package uitree
 
 import (
-	"encoding/json"
+	"bytes"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -90,37 +93,79 @@ func isASCIIDigits(s string) bool {
 	return true
 }
 
-// MeasureTree parses a serialized UiTree JSON payload and measures Codex hard-ceiling metrics.
+// MeasureTree parses a serialized UiTree JSON payload and measures Codex hard-ceiling metrics
+// using a zero-allocation streaming jsontext.Decoder.
 func MeasureTree(rawJSON []byte) (TreeStats, error) {
-	var root any
-	if err := json.Unmarshal(rawJSON, &root); err != nil {
+	dec := jsontext.NewDecoder(bytes.NewReader(rawJSON))
+	stats := TreeStats{JSONBytes: len(rawJSON)}
+	if err := measureJSONValue(dec, 0, &stats); err != nil {
 		return TreeStats{}, fmt.Errorf("invalid UiTree JSON: %w", err)
 	}
-	stats := TreeStats{JSONBytes: len(rawJSON)}
-	if root == nil {
-		return stats, nil
+	if _, err := dec.ReadToken(); err != io.EOF {
+		return TreeStats{}, fmt.Errorf("invalid UiTree JSON: trailing data")
 	}
-	walkAny(root, 0, &stats)
 	return stats, nil
 }
 
-func walkAny(v any, depth int, stats *TreeStats) {
-	if v == nil {
-		return
-	}
-	stats.NonNullNodes++
-	if depth > stats.MaxDepth {
-		stats.MaxDepth = depth
-	}
-	switch n := v.(type) {
-	case string:
-		stats.LeafUTF8Bytes += len(n)
-	case map[string]any:
-		if kids, ok := n["children"].([]any); ok {
-			for _, k := range kids {
-				walkAny(k, depth+1, stats)
+func measureJSONValue(dec *jsontext.Decoder, depth int, stats *TreeStats) error {
+	kind := dec.PeekKind()
+	switch kind {
+	case 'n':
+		_, err := dec.ReadToken()
+		return err
+	case '"':
+		tok, err := dec.ReadToken()
+		if err != nil {
+			return err
+		}
+		stats.NonNullNodes++
+		if depth > stats.MaxDepth {
+			stats.MaxDepth = depth
+		}
+		stats.LeafUTF8Bytes += len(tok.String())
+		return nil
+	case '{':
+		if _, err := dec.ReadToken(); err != nil {
+			return err
+		}
+		stats.NonNullNodes++
+		if depth > stats.MaxDepth {
+			stats.MaxDepth = depth
+		}
+		for dec.PeekKind() != '}' {
+			kTok, err := dec.ReadToken()
+			if err != nil {
+				return err
+			}
+			if kTok.String() == "children" && dec.PeekKind() == '[' {
+				if _, err := dec.ReadToken(); err != nil {
+					return err
+				}
+				for dec.PeekKind() != ']' {
+					if err := measureJSONValue(dec, depth+1, stats); err != nil {
+						return err
+					}
+				}
+				if _, err := dec.ReadToken(); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := dec.SkipValue(); err != nil {
+				return err
 			}
 		}
+		_, err := dec.ReadToken()
+		return err
+	default:
+		if err := dec.SkipValue(); err != nil {
+			return err
+		}
+		stats.NonNullNodes++
+		if depth > stats.MaxDepth {
+			stats.MaxDepth = depth
+		}
+		return nil
 	}
 }
 
@@ -132,25 +177,162 @@ func measureElement(el *element) (nodes int, maxDepth int, leafBytes int) {
 	return nodes, maxDepth, leafBytes
 }
 
-func walkElement(v any, depth int, nodes, maxDepth, leafBytes *int) {
-	if v == nil {
+func walkElement(el *element, depth int, nodes, maxDepth, leafBytes *int) {
+	if el == nil {
 		return
 	}
 	*nodes++
 	if depth > *maxDepth {
 		*maxDepth = depth
 	}
-	switch n := v.(type) {
-	case string:
-		*leafBytes += len(n)
-	case *element:
-		if n == nil {
-			return
-		}
-		for _, child := range n.Children {
-			walkElement(child, depth+1, nodes, maxDepth, leafBytes)
+	for _, child := range el.Children {
+		if child.elem != nil {
+			walkElement(child.elem, depth+1, nodes, maxDepth, leafBytes)
+		} else {
+			*nodes++
+			if depth+1 > *maxDepth {
+				*maxDepth = depth + 1
+			}
+			*leafBytes += len(child.text)
 		}
 	}
+}
+
+func marshalElement(root *element, nodes, leafBytes int) ([]byte, error) {
+	est := leafBytes*2 + nodes*48
+	if est < 128 {
+		est = 128
+	}
+	buf := bytes.NewBuffer(make([]byte, 0, est))
+	enc := jsontext.NewEncoder(buf)
+	if err := encodeElement(enc, root); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+func encodeElement(enc *jsontext.Encoder, el *element) error {
+	if err := enc.WriteToken(jsontext.BeginObject); err != nil {
+		return err
+	}
+	if err := enc.WriteToken(jsontext.String("type")); err != nil {
+		return err
+	}
+	if err := enc.WriteToken(jsontext.String(el.Type)); err != nil {
+		return err
+	}
+	if el.RowProps != nil {
+		if err := enc.WriteToken(jsontext.String("props")); err != nil {
+			return err
+		}
+		if err := enc.WriteToken(jsontext.BeginObject); err != nil {
+			return err
+		}
+		if err := enc.WriteToken(jsontext.String("gap")); err != nil {
+			return err
+		}
+		if err := enc.WriteToken(jsontext.Int(int64(el.RowProps.Gap))); err != nil {
+			return err
+		}
+		if el.RowProps.Wrap != "" {
+			if err := enc.WriteToken(jsontext.String("wrap")); err != nil {
+				return err
+			}
+			if err := enc.WriteToken(jsontext.String(el.RowProps.Wrap)); err != nil {
+				return err
+			}
+		}
+		if el.RowProps.Justify != "" {
+			if err := enc.WriteToken(jsontext.String("justify")); err != nil {
+				return err
+			}
+			if err := enc.WriteToken(jsontext.String(el.RowProps.Justify)); err != nil {
+				return err
+			}
+		}
+		if err := enc.WriteToken(jsontext.EndObject); err != nil {
+			return err
+		}
+	} else if el.ColProps != nil {
+		if err := enc.WriteToken(jsontext.String("props")); err != nil {
+			return err
+		}
+		if err := enc.WriteToken(jsontext.BeginObject); err != nil {
+			return err
+		}
+		if err := enc.WriteToken(jsontext.String("gap")); err != nil {
+			return err
+		}
+		if err := enc.WriteToken(jsontext.Int(int64(el.ColProps.Gap))); err != nil {
+			return err
+		}
+		if err := enc.WriteToken(jsontext.EndObject); err != nil {
+			return err
+		}
+	} else if el.TextProps != nil {
+		if err := enc.WriteToken(jsontext.String("props")); err != nil {
+			return err
+		}
+		if err := enc.WriteToken(jsontext.BeginObject); err != nil {
+			return err
+		}
+		if el.TextProps.Color != "" {
+			if err := enc.WriteToken(jsontext.String("color")); err != nil {
+				return err
+			}
+			if err := enc.WriteToken(jsontext.String(el.TextProps.Color)); err != nil {
+				return err
+			}
+		}
+		if el.TextProps.Weight != "" {
+			if err := enc.WriteToken(jsontext.String("weight")); err != nil {
+				return err
+			}
+			if err := enc.WriteToken(jsontext.String(el.TextProps.Weight)); err != nil {
+				return err
+			}
+		}
+		if err := enc.WriteToken(jsontext.EndObject); err != nil {
+			return err
+		}
+	} else if el.LinkProps != nil {
+		if err := enc.WriteToken(jsontext.String("props")); err != nil {
+			return err
+		}
+		if err := enc.WriteToken(jsontext.BeginObject); err != nil {
+			return err
+		}
+		if err := enc.WriteToken(jsontext.String("href")); err != nil {
+			return err
+		}
+		if err := enc.WriteToken(jsontext.String(el.LinkProps.Href)); err != nil {
+			return err
+		}
+		if err := enc.WriteToken(jsontext.EndObject); err != nil {
+			return err
+		}
+	}
+	if err := enc.WriteToken(jsontext.String("children")); err != nil {
+		return err
+	}
+	if err := enc.WriteToken(jsontext.BeginArray); err != nil {
+		return err
+	}
+	for _, c := range el.Children {
+		if c.elem != nil {
+			if err := encodeElement(enc, c.elem); err != nil {
+				return err
+			}
+		} else {
+			if err := enc.WriteToken(jsontext.String(c.text)); err != nil {
+				return err
+			}
+		}
+	}
+	if err := enc.WriteToken(jsontext.EndArray); err != nil {
+		return err
+	}
+	return enc.WriteToken(jsontext.EndObject)
 }
 
 // enforceLimits guarantees the marshaled UiTree satisfies all four Codex hard limits.
@@ -213,7 +395,7 @@ func tryMarshalWithinLimits(root *element) ([]byte, bool) {
 	if nodes > MaxNodes || depth > MaxDepth || leafBytes > MaxLeafUTF8Bytes {
 		return nil, false
 	}
-	raw, err := json.Marshal(root)
+	raw, err := marshalElement(root, nodes, leafBytes)
 	if err != nil || len(raw) > MaxJSONBytes {
 		return nil, false
 	}
@@ -226,49 +408,43 @@ func pruneExcessNodes(root *element, maxNodes int, ellipsis string) {
 	}
 	used := 0
 	truncated := false
-	var keep func(v any) any
-	keep = func(v any) any {
-		if v == nil {
+	var keepElem func(el *element) *element
+	keepElem = func(el *element) *element {
+		if el == nil {
 			return nil
 		}
-		switch n := v.(type) {
-		case string:
-			if used+1 > maxNodes {
-				truncated = true
-				return nil
-			}
-			used++
-			return n
-		case *element:
-			if n == nil {
-				return nil
-			}
-			// Need room for this element plus at least 1 child.
-			if used+2 > maxNodes {
-				truncated = true
-				return nil
-			}
-			used++
-			var kept []any
-			for _, c := range n.Children {
-				if kc := keep(c); kc != nil {
-					kept = append(kept, kc)
+		// Need room for this element plus at least 1 child.
+		if used+2 > maxNodes {
+			truncated = true
+			return nil
+		}
+		used++
+		var kept []uiChild
+		for _, c := range el.Children {
+			if c.elem != nil {
+				if ke := keepElem(c.elem); ke != nil {
+					kept = append(kept, uiChild{elem: ke})
 				} else if truncated {
 					break
 				}
+			} else {
+				if used+1 > maxNodes {
+					truncated = true
+					break
+				}
+				used++
+				kept = append(kept, c)
 			}
-			if len(kept) == 0 {
-				used--
-				return nil
-			}
-			n.Children = kept
-			return n
-		default:
+		}
+		if len(kept) == 0 {
+			used--
 			return nil
 		}
+		el.Children = kept
+		return el
 	}
 
-	if res := keep(root); res != nil && truncated {
+	if res := keepElem(root); res != nil && truncated {
 		if used+1 <= MaxNodes {
 			appendEllipsis(root, ellipsis)
 		}
@@ -278,49 +454,41 @@ func pruneExcessNodes(root *element, maxNodes int, ellipsis string) {
 func capLeafBytes(root *element, budget int, ellipsis string) {
 	rem := budget
 	truncated := false
-	var walk func(v any) any
-	walk = func(v any) any {
-		if v == nil {
+	var walk func(el *element) *element
+	walk = func(el *element) *element {
+		if el == nil {
 			return nil
 		}
-		switch n := v.(type) {
-		case string:
-			if rem <= 0 {
-				truncated = true
-				return nil
-			}
-			if len(n) <= rem {
-				rem -= len(n)
-				return n
-			}
-			cut := truncateUTF8Bytes(n, rem, ellipsis)
-			rem = 0
-			truncated = true
-			if cut == "" {
-				return nil
-			}
-			return cut
-		case *element:
-			if n == nil {
-				return nil
-			}
-			var kept []any
-			for _, c := range n.Children {
-				if kc := walk(c); kc != nil {
-					kept = append(kept, kc)
+		var kept []uiChild
+		for _, c := range el.Children {
+			if c.elem != nil {
+				if ke := walk(c.elem); ke != nil {
+					kept = append(kept, uiChild{elem: ke})
 				}
-				if truncated && rem <= 0 {
-					break
+			} else {
+				if rem <= 0 {
+					truncated = true
+				} else if len(c.text) <= rem {
+					rem -= len(c.text)
+					kept = append(kept, c)
+				} else {
+					cut := truncateUTF8Bytes(c.text, rem, ellipsis)
+					rem = 0
+					truncated = true
+					if cut != "" {
+						kept = append(kept, uiChild{text: cut})
+					}
 				}
 			}
-			if len(kept) == 0 {
-				return nil
+			if truncated && rem <= 0 {
+				break
 			}
-			n.Children = kept
-			return n
-		default:
+		}
+		if len(kept) == 0 {
 			return nil
 		}
+		el.Children = kept
+		return el
 	}
 	walk(root)
 }
@@ -332,7 +500,7 @@ func dropLastLeafOrRow(el *element) bool {
 	last := el.Children[len(el.Children)-1]
 	// Descend into container children even when len(sub.Children) == 1 (e.g. col -> [row0] -> [leftRow])
 	// so large link lists inside nested rows are trimmed instead of collapsing the whole tree to plain text.
-	if sub, ok := last.(*element); ok && (sub.Type == "col" || sub.Type == "row") && len(sub.Children) > 0 {
+	if sub := last.elem; sub != nil && (sub.Type == "col" || sub.Type == "row") && len(sub.Children) > 0 {
 		if dropLastLeafOrRow(sub) {
 			if len(sub.Children) == 0 {
 				el.Children = el.Children[:len(el.Children)-1]
@@ -353,7 +521,7 @@ func appendEllipsis(el *element, ellipsis string) {
 	}
 	target := findEllipsisRow(el)
 	if target != nil {
-		target.Children = append(target.Children, ellipsis)
+		target.Children = append(target.Children, uiChild{text: ellipsis})
 	}
 }
 
@@ -365,7 +533,7 @@ func findEllipsisRow(el *element) *element {
 	}
 	if el.Type == "col" {
 		for i := len(el.Children) - 1; i >= 0; i-- {
-			if sub, ok := el.Children[i].(*element); ok {
+			if sub := el.Children[i].elem; sub != nil {
 				if found := findEllipsisRow(sub); found != nil {
 					return found
 				}
@@ -374,11 +542,11 @@ func findEllipsisRow(el *element) *element {
 		return nil
 	}
 	if el.Type == "row" {
-		rp, _ := el.Props.(*rowProps)
+		rp := el.RowProps
 		// If this row wraps child rows (justify="between" or legacy multi-row gap > 0), descend into the last child row.
 		if rp != nil && (rp.Justify != "" || rp.Gap > 0) {
 			for i := len(el.Children) - 1; i >= 0; i-- {
-				if sub, ok := el.Children[i].(*element); ok && sub.Type == "row" {
+				if sub := el.Children[i].elem; sub != nil && sub.Type == "row" {
 					if found := findEllipsisRow(sub); found != nil {
 						return found
 					}
@@ -390,28 +558,27 @@ func findEllipsisRow(el *element) *element {
 	return nil
 }
 
-func flattenText(v any) string {
+func flattenText(root *element) string {
 	var b strings.Builder
-	var walk func(any)
-	walk = func(node any) {
-		switch n := node.(type) {
-		case string:
-			b.WriteString(n)
-		case *element:
-			if n == nil {
-				return
-			}
-			for i, c := range n.Children {
-				if i > 0 && (n.Type == "col" || n.Type == "row") {
-					if b.Len() > 0 && !strings.HasSuffix(b.String(), " ") {
-						b.WriteByte(' ')
-					}
+	var walk func(*element)
+	walk = func(el *element) {
+		if el == nil {
+			return
+		}
+		for i, c := range el.Children {
+			if i > 0 && (el.Type == "col" || el.Type == "row") {
+				if b.Len() > 0 && !strings.HasSuffix(b.String(), " ") {
+					b.WriteByte(' ')
 				}
-				walk(c)
+			}
+			if c.elem != nil {
+				walk(c.elem)
+			} else {
+				b.WriteString(c.text)
 			}
 		}
 	}
-	walk(v)
+	walk(root)
 	return b.String()
 }
 
