@@ -903,6 +903,11 @@ func (r *Runner) runUnwire(ctx context.Context, args []string, stdout, stderr io
 	} else {
 		_, _ = fmt.Fprintf(stdout, "unwired %s (%s)\n", res.Host, res.SettingsPath)
 	}
+	// agent-hud was removed, but a backup that could not be restored must not vanish silently:
+	// the previous status line is gone and the user needs to know where the file was kept.
+	if res.SkippedBackupReason != "" {
+		_, _ = fmt.Fprintln(stderr, "warning: "+res.SkippedBackupReason)
+	}
 	return 0
 }
 

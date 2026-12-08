@@ -3,7 +3,9 @@ package cli_test
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -443,5 +445,275 @@ func TestCLIWireKimiAdvisesSingleRowLayout(t *testing.T) {
 	}
 	if !strings.Contains(errStr, "第一行") {
 		t.Fatalf("zh-CN hint not used, got %q", errStr)
+	}
+}
+
+// TestCLICommandHostArrayOfTablesIsRefusedCleanly replays finding #2 through the real CLI. When the
+// status line is an array of tables ([[status_line]] / [[ui.status_line]]), `unwire --host kimi`
+// used to exit 0 and delete the user's command, and `wire --host kimi` failed with an
+// "internal error". Both must now refuse without touching the file, and doctor must not call the
+// shape wired.
+func TestCLICommandHostArrayOfTablesIsRefusedCleanly(t *testing.T) {
+	foreign := "/usr/local/bin/other-hud"
+	cases := []struct {
+		host   string
+		before string
+	}{
+		{"kimi", "[[status_line]]\ncommand = \"" + foreign + "\"\n"},
+		{"grok", "[[ui.status_line]]\ntype = \"command\"\ncommand = \"" + foreign + " --grok\"\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.host, func(t *testing.T) {
+			home := t.TempDir()
+			env := commandHostCLIEnv(t, home)
+			sp := commandHostPathForCLI(t, home, tc.host)
+			if err := os.MkdirAll(filepath.Dir(sp), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(sp, []byte(tc.before), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			// unwire: non-zero exit, a clear (non-internal) explanation, file byte-identical.
+			code, out, errStr := runCLI(t, env, "", "unwire", "--host", tc.host)
+			if code == 0 || strings.Contains(out, "unwired") {
+				t.Fatalf("unwire on [[...]] %s: code=%d out=%q, want a refusal", tc.host, code, out)
+			}
+			assertUnsupportedShapeError(t, "unwire", tc.host, code, errStr)
+			if got := readCLISettings(t, sp); got != tc.before {
+				t.Fatalf("unwire deleted a command inside an array element:\n got: %q\nwant: %q", got, tc.before)
+			}
+
+			// wire without --replace: the element's third-party command does NOT get the exit-3
+			// "re-run with --replace" treatment, because --replace cannot edit an array element;
+			// the accurate unsupported-shape refusal is used instead.
+			code, out, errStr = runCLI(t, env, "", "wire", "--host", tc.host)
+			if code == 0 || strings.Contains(out, "wired") {
+				t.Fatalf("wire on [[...]] %s: code=%d out=%q, want a refusal", tc.host, code, out)
+			}
+			assertUnsupportedShapeError(t, "wire", tc.host, code, errStr)
+			if got := readCLISettings(t, sp); got != tc.before {
+				t.Fatalf("refused wire mutated %s settings", tc.host)
+			}
+
+			// wire --replace: must refuse the unsupported shape instead of failing an internal
+			// invariant ("Key 'status_line' has already been defined").
+			code, out, errStr = runCLI(t, env, "", "wire", "--host", tc.host, "--replace")
+			if code == 0 || strings.Contains(out, "wired") {
+				t.Fatalf("wire --replace on [[...]] %s: code=%d out=%q, want a refusal", tc.host, code, out)
+			}
+			assertUnsupportedShapeError(t, "wire --replace", tc.host, code, errStr)
+			if got := readCLISettings(t, sp); got != tc.before {
+				t.Fatalf("wire --replace mutated %s settings", tc.host)
+			}
+			if _, err := os.Stat(filepath.Join(home, "data", "backups", tc.host+"-statusline.json")); !os.IsNotExist(err) {
+				t.Fatalf("refused wire --replace must not leave a backup behind (stat err=%v)", err)
+			}
+
+			// doctor: never "wired"; the third-party element command is reported as the owner.
+			code, out, _ = runCLI(t, env, "", "doctor", "--host", tc.host, "--json")
+			var rep port.DoctorReport
+			if code != 0 || json.Unmarshal([]byte(out), &rep) != nil {
+				t.Fatalf("doctor [[...]] %s: code=%d out=%s", tc.host, code, out)
+			}
+			if len(rep.Hosts) != 1 || rep.Hosts[0].Wired || !rep.Hosts[0].ForeignOwner {
+				t.Fatalf("doctor on [[...]] %s = %+v, want Wired=false ForeignOwner=true", tc.host, rep.Hosts)
+			}
+			if !strings.Contains(strings.ToLower(rep.Hosts[0].StatusMessage), "array") {
+				t.Fatalf("doctor should explain the unsupported array shape, got %q", rep.Hosts[0].StatusMessage)
+			}
+		})
+	}
+}
+
+// commandHostPathForCLI returns the settings path the CLI resolves for the two TOML command hosts.
+func commandHostPathForCLI(t *testing.T, home, host string) string {
+	t.Helper()
+	switch host {
+	case "kimi":
+		return filepath.Join(home, ".kimi-code", "tui.toml")
+	case "grok":
+		return filepath.Join(home, ".grok", "config.toml")
+	}
+	t.Fatalf("no settings path registered for %q", host)
+	return ""
+}
+
+// assertUnsupportedShapeError checks that a refused command exits non-zero with a message that
+// names the array shape and is not an internal-error leak. Exit 3 is rejected on purpose: it is
+// reserved for ErrForeignStatusLine, whose "--replace" advice cannot work for an array element.
+func assertUnsupportedShapeError(t *testing.T, what, host string, code int, errStr string) {
+	t.Helper()
+	if code == 0 {
+		t.Fatalf("%s %s: exit 0, want a refusal", what, host)
+	}
+	if code == 3 {
+		t.Fatalf("%s %s: exit 3 is reserved for a replaceable foreign statusLine, got %q", what, host, errStr)
+	}
+	if strings.Contains(errStr, "internal error") {
+		t.Fatalf("%s %s must not leak an internal error: %q", what, host, errStr)
+	}
+	if !strings.Contains(strings.ToLower(errStr), "array of tables") || !strings.Contains(errStr, host) {
+		t.Fatalf("%s %s should explain the unsupported array shape for the host, got %q", what, host, errStr)
+	}
+}
+
+// TestCLICommandHostUnwireWithoutOwnEntryIsNoop replays the stale-backup repro through the real CLI
+// for every command host. After `wire --replace`, the settings file is rewritten without agent-hud's
+// command. unwire used to "restore" the long-gone third-party status line into that new file (appending
+// [status_line] to a kimi/grok TOML file, re-marshalling a JSON file agent-hud was no longer part of).
+// It must now be a no-op: exit 0, no "restored" message, byte-identical file, backup kept.
+func TestCLICommandHostUnwireWithoutOwnEntryIsNoop(t *testing.T) {
+	withoutStatusLine := map[string]string{
+		"kimi":    "[ui]\ntheme = \"dark\"\n",
+		"qwen":    "{\n  \"theme\": \"dark\"\n}\n",
+		"cursor":  "{\n  \"version\": 1\n}\n",
+		"grok":    "[ui]\ntheme = \"dark\"\n",
+		"copilot": "// Copilot CLI settings\n{\n  \"enableAutoUpdate\": true\n}\n",
+	}
+	for _, tc := range commandHostCases("/home") {
+		for _, state := range []string{"replaced-without-statusline", "blank", "deleted"} {
+			t.Run(tc.host+"/"+state, func(t *testing.T) {
+				home := t.TempDir()
+				env := commandHostCLIEnv(t, home)
+				sp := tc.settingsPath(home)
+				if err := os.MkdirAll(filepath.Dir(sp), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(sp, []byte(tc.foreignDoc), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				bp := filepath.Join(home, "data", "agent-hud", "backups", tc.host+"-statusline.json")
+
+				if code, _, errStr := runCLI(t, env, "", "wire", "--host", tc.host, "--replace"); code != 0 {
+					t.Fatalf("wire --replace: code=%d err=%q", code, errStr)
+				}
+				if _, err := os.Stat(bp); err != nil {
+					t.Fatalf("backup not written: %v", err)
+				}
+
+				// The settings file loses agent-hud's command behind agent-hud's back.
+				want := withoutStatusLine[tc.host]
+				switch state {
+				case "replaced-without-statusline":
+					if err := os.WriteFile(sp, []byte(want), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				case "blank":
+					if err := os.WriteFile(sp, nil, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					want = ""
+				case "deleted":
+					if err := os.Remove(sp); err != nil {
+						t.Fatal(err)
+					}
+					want = ""
+				}
+
+				code, out, errStr := runCLI(t, env, "", "unwire", "--host", tc.host)
+				if code != 0 {
+					t.Fatalf("unwire without our entry: code=%d out=%q err=%q", code, out, errStr)
+				}
+				if strings.Contains(out, "restored") {
+					t.Fatalf("unwire claimed a restore of a status line agent-hud is not part of: %q", out)
+				}
+				if !strings.Contains(out, "unwired "+tc.host) {
+					t.Fatalf("unwire output = %q, want a plain \"unwired <host>\" line", out)
+				}
+				if state == "deleted" {
+					if _, err := os.Stat(sp); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("unwire recreated the deleted settings file (err=%v)", err)
+					}
+				} else if got := readCLISettings(t, sp); got != want {
+					t.Fatalf("unwire changed %s settings it is no longer part of:\n got: %q\nwant: %q", tc.host, got, want)
+				}
+				if _, err := os.Stat(bp); err != nil {
+					t.Fatalf("backup must survive a no-op unwire: %v", err)
+				}
+
+				// doctor agrees: not wired, no command, and the backup is still reported.
+				code, out, _ = runCLI(t, env, "", "doctor", "--host", tc.host, "--json")
+				var rep port.DoctorReport
+				if code != 0 || json.Unmarshal([]byte(out), &rep) != nil {
+					t.Fatalf("doctor: code=%d out=%s", code, out)
+				}
+				if len(rep.Hosts) != 1 || rep.Hosts[0].Wired || rep.Hosts[0].ForeignOwner || rep.Hosts[0].Command != "" {
+					t.Fatalf("doctor after no-op unwire = %+v", rep.Hosts)
+				}
+				if !strings.Contains(rep.Hosts[0].StatusMessage, "not wired") {
+					t.Fatalf("doctor status message = %q, want not wired", rep.Hosts[0].StatusMessage)
+				}
+			})
+		}
+	}
+}
+
+// TestCLIUnwireSurvivesUnusableBackup pins the CLI contract for "a backup must never block unwire":
+// when the backup on disk cannot be restored for this host, `unwire` still exits 0 and removes
+// agent-hud's entry, does NOT claim a restore, and says on stderr what happened to the backup.
+func TestCLIUnwireSurvivesUnusableBackup(t *testing.T) {
+	for _, tc := range commandHostCases("/home") {
+		t.Run(tc.host, func(t *testing.T) {
+			home := t.TempDir()
+			env := commandHostCLIEnv(t, home)
+			sp := tc.settingsPath(home)
+			if err := os.MkdirAll(filepath.Dir(sp), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(sp, []byte(tc.foreignDoc), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if code, _, errStr := runCLI(t, env, "", "wire", "--host", tc.host, "--replace"); code != 0 {
+				t.Fatalf("wire --replace %s: code=%d err=%q", tc.host, code, errStr)
+			}
+
+			// A kimi TOML backup copied under any other host's name is unusable everywhere except
+			// kimi/grok; for those two a truncated JSON payload plays the same broken-backup role.
+			payload := "[status_line]\ncommand = \"/x\"\n"
+			if tc.host == "kimi" || tc.host == "grok" {
+				payload = `{"ui":{"statusLine":{"type":"com`
+			}
+			backupPath := filepath.Join(home, "data", "agent-hud", "backups", tc.host+"-statusline.json")
+			if _, err := os.Stat(backupPath); err != nil {
+				t.Fatalf("wire --replace did not create the backup: %v", err)
+			}
+			backupJSON, err := json.Marshal(map[string]any{
+				"backedUpAt":  "2026-01-01T00:00:00Z",
+				"hadPrevious": true,
+				"host":        tc.host,
+				"previousB64": base64.StdEncoding.EncodeToString([]byte(payload)),
+				"previousCmd": "/x",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(backupPath, append(backupJSON, '\n'), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			code, out, errStr := runCLI(t, env, "", "unwire", "--host", tc.host)
+			if code != 0 {
+				t.Fatalf("unwire with unusable %s backup: code=%d want 0 (bricked) out=%q err=%q", tc.host, code, out, errStr)
+			}
+			if !strings.Contains(out, "unwired "+tc.host) || strings.Contains(out, "restored previous statusLine") {
+				t.Fatalf("stdout must report a plain unwire, got %q", out)
+			}
+			if !strings.Contains(errStr, "could not be restored") || !strings.Contains(errStr, backupPath+".corrupt") {
+				t.Fatalf("stderr must warn that the backup was skipped and where it was kept, got %q", errStr)
+			}
+			if got := readCLISettings(t, sp); strings.Contains(got, "agent-hud") {
+				t.Fatalf("unwire left agent-hud wired in %s:\n%s", tc.host, got)
+			}
+			// Retrying reports the same clean state: unwired, no foreign owner.
+			code, out, _ = runCLI(t, env, "", "doctor", "--host", tc.host, "--json")
+			var rep port.DoctorReport
+			if code != 0 || json.Unmarshal([]byte(out), &rep) != nil {
+				t.Fatalf("doctor after unwire: code=%d out=%s", code, out)
+			}
+			if len(rep.Hosts) != 1 || rep.Hosts[0].Wired || rep.Hosts[0].ForeignOwner {
+				t.Fatalf("doctor after fallback unwire = %+v", rep)
+			}
+		})
 	}
 }
