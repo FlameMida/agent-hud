@@ -397,6 +397,13 @@ type tomlAssignment struct {
 	section   []string
 	startLine int
 	endLine   int // inclusive
+	// inArrayTable reports whether the assignment lives inside an array-of-tables element, i.e.
+	// its section header is `[[x]]` or is nested under one (`[[ui]]` + `[ui.status_line]`).
+	// Such an assignment is NOT the plain `[x] key = ...` setting even though fullPath is
+	// identical: the key belongs to ONE element of an array, so editors that address settings by
+	// path (deleteKeyExact, deleteInlineTableKeys) must skip it. Skipping it also protects a
+	// user's line from being deleted when a caller mistook an array section for "not configured".
+	inArrayTable bool
 }
 
 type tomlLayout struct {
@@ -503,10 +510,11 @@ func (d *tomlLayout) rescan() {
 				full = append(full, curSection...)
 				full = append(full, keys...)
 				d.assignments = append(d.assignments, tomlAssignment{
-					fullPath:  full,
-					section:   append([]string(nil), curSection...),
-					startLine: i,
-					endLine:   i,
+					fullPath:     full,
+					section:      append([]string(nil), curSection...),
+					startLine:    i,
+					endLine:      i,
+					inArrayTable: d.sectionIsArrayNested(curSection),
 				})
 				pendingAssignIdx = len(d.assignments) - 1
 				inBasicML, inLitML, bracketDepth = scanTomlLexState(line[eqIdx+1:], inBasicML, inLitML, bracketDepth)
@@ -529,6 +537,22 @@ func (d *tomlLayout) rescan() {
 	if curSectionIdx >= 0 {
 		d.sections[curSectionIdx].endLine = len(d.lines) - 1
 	}
+}
+
+// sectionIsArrayNested reports whether assignments under section path belong to an array of
+// tables: either the section's own header is `[[path]]`, or an ancestor header `[[prefix]]` is
+// (TOML then makes every table under it an element of that array, e.g. `[[ui]]` + `[ui.status_line]`
+// decodes ui as an array). The top-level (empty) section is never an array.
+func (d *tomlLayout) sectionIsArrayNested(path []string) bool {
+	if len(path) == 0 {
+		return false
+	}
+	for _, sec := range d.sections {
+		if sec.isArray && hasPathPrefix(path, sec.path) {
+			return true
+		}
+	}
+	return false
 }
 
 // sectionBodyEnd returns the last line belonging to sections[secIdx] itself,
@@ -627,11 +651,14 @@ func (d *tomlLayout) deleteAssignmentsOutsideSection(secPath []string) {
 	}
 }
 
+// deleteKeyExact removes assignments whose full key path equals fullPath. Assignments inside an
+// array-of-tables element are skipped: their key belongs to one array element, not to the plain
+// `[section] key` setting, so deleting by path would destroy a line the caller does not own.
 func (d *tomlLayout) deleteKeyExact(fullPath []string) {
 	for {
 		found := -1
 		for idx, a := range d.assignments {
-			if equalPath(a.fullPath, fullPath) {
+			if !a.inArrayTable && equalPath(a.fullPath, fullPath) {
 				found = idx
 				break
 			}
@@ -695,9 +722,18 @@ func (d *tomlLayout) setKey(secPath []string, key, valueExpr string) {
 	// 4. If sibling dotted-key assignments already implicitly created secPath
 	//    (e.g. features.unified_exec = true or tui.notifications = true),
 	//    append another dotted-key line in the same section instead of illegally redefining [secPath].
+	//
+	//    Only assignments whose section is a STRICT prefix of secPath qualify: such a dotted key
+	//    (features.unified_exec under the root table) is what created secPath implicitly. An
+	//    assignment inside a SUBTABLE of secPath ([status_line.extra] -> status_line.extra.foo) has
+	//    secPath as the prefix of its full path too, but emitting our key next to it would format the
+	//    LHS relative to that subtable and silently file the key under [status_line.extra] instead of
+	//    [status_line]. That produced valid TOML without the expected key, so callers aborted with an
+	//    "internal error" and could never wire such a file. Subtable assignments must fall through to
+	//    step 5, where a fresh [secPath] header is added.
 	lastSiblingIdx := -1
 	for idx, a := range d.assignments {
-		if hasPathPrefix(a.fullPath, secPath) && !equalPath(a.section, secPath) {
+		if hasPathPrefix(a.fullPath, secPath) && isStrictPathPrefix(a.section, secPath) {
 			lastSiblingIdx = idx
 		}
 	}
@@ -715,6 +751,12 @@ func (d *tomlLayout) setKey(secPath []string, key, valueExpr string) {
 	}
 
 	// 5. Append a new section at EOF.
+	//
+	//    Reaching this point with a subtable of secPath present ([status_line.extra] but no
+	//    [status_line] header) is legitimate: TOML allows a parent table header to follow its
+	//    children. Appending at EOF is always a safe position because a table header line closes
+	//    whichever table (or subtable) preceded it, so the new key can never be swallowed by the
+	//    last subtable's body — it lands in [secPath] itself.
 	if len(d.lines) > 0 && strings.TrimSpace(d.lines[len(d.lines)-1]) != "" {
 		d.lines = append(d.lines, "")
 	}
@@ -803,9 +845,10 @@ func splitInlineTableEntries(body string) []string {
 // deleteInlineTableKeys removes the given keys from the single-line inline table assigned to
 // fullPath (e.g. `status_line = { command = "..." }`). It reports whether anything changed and
 // whether the inline table became empty (so the caller can drop the whole assignment).
+// Assignments inside an array-of-tables element are skipped for the same reason as deleteKeyExact.
 func (d *tomlLayout) deleteInlineTableKeys(fullPath, keys []string) (changed bool, empty bool) {
 	for _, a := range d.assignments {
-		if !equalPath(a.fullPath, fullPath) || a.startLine != a.endLine {
+		if a.inArrayTable || !equalPath(a.fullPath, fullPath) || a.startLine != a.endLine {
 			continue
 		}
 		line := d.lines[a.startLine]
@@ -1039,6 +1082,17 @@ func hasPathPrefix(full, prefix []string) bool {
 		}
 	}
 	return true
+}
+
+// isStrictPathPrefix reports whether prefix names a PROPER ancestor table of full: it is shorter
+// than full and every segment matches. The root table (len 0) is a strict prefix of any table with
+// at least one segment, which is what distinguishes a root-level dotted key (`features.x = true`)
+// from a key written inside a subtable of [features].
+func isStrictPathPrefix(prefix, full []string) bool {
+	if len(prefix) == 0 {
+		return len(full) > 0
+	}
+	return len(prefix) < len(full) && hasPathPrefix(full, prefix)
 }
 
 // parseTableHeader parses "[foo.bar]" or "[[foo.bar]]" (with optional quoted keys and trailing comment).
