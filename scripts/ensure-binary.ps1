@@ -3,7 +3,7 @@ $ErrorActionPreference = "Stop"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = if ($env:AGENT_HUD_REPO_ROOT) { $env:AGENT_HUD_REPO_ROOT } else { Split-Path -Parent $ScriptDir }
-$Version = if ($env:AGENT_HUD_VERSION) { $env:AGENT_HUD_VERSION } else { "0.1.0" }
+$Version = if ($env:AGENT_HUD_VERSION) { $env:AGENT_HUD_VERSION } else { "1.0.0" }
 $DataDir = if ($env:AGENT_HUD_DATA_DIR) { $env:AGENT_HUD_DATA_DIR } else { Join-Path $env:LOCALAPPDATA "agent-hud\data" }
 $BinDir = Join-Path $DataDir "bin"
 $TargetBin = Join-Path $BinDir "agent-hud.exe"

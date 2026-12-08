@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agent-hud",
   "displayName": "Agent HUD",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Zero-dependency Go multi-host HUD statusline engine for Claude Code and Antigravity CLI with 2D layout, orthogonal metric bars, lossless JSONC config, and 5-language i18n.",
   "author": {
     "name": "FlameMida",

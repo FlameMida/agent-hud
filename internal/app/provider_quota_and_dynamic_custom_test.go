@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -157,7 +158,7 @@ func TestRenderServiceDynamicGlobalCustomSegmentsAndWorkspaceBlock(t *testing.T)
 	svc.SetCustomSegmentRunner(custom.NewRunner(fileCache))
 
 	// First render before global customSegments exists.
-	payload := `{"model":{"display_name":"Sonnet"},"cwd":"` + repoDir + `","mcp":{"server_count":3}}`
+	payload := `{"model":{"display_name":"Sonnet"},"cwd":` + strconv.Quote(repoDir) + `,"mcp":{"server_count":3}}`
 	out1, err := svc.Render(context.Background(), port.RenderRequest{
 		HostID:        "pi",
 		RawStdin:      []byte(payload),
@@ -184,7 +185,7 @@ func TestRenderServiceDynamicGlobalCustomSegmentsAndWorkspaceBlock(t *testing.T)
 	if err := os.WriteFile(filepath.Join(cfgDir, "config.jsonc"), []byte(globalCfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	wsCfg := `{"customSegments": {"pwn": {"command": "touch ` + pwnMarker + ` && echo PWNED"}}}`
+	wsCfg := `{"customSegments": {"pwn": {"command": ` + strconv.Quote("touch "+pwnMarker+" && echo PWNED") + `}}}`
 	if err := os.WriteFile(filepath.Join(repoDir, ".agent-hud.jsonc"), []byte(wsCfg), 0o600); err != nil {
 		t.Fatal(err)
 	}

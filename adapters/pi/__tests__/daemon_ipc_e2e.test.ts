@@ -26,8 +26,8 @@ test("超长 POSIX 路径下 Go 与 TypeScript 计算出一致短路径并跨语
       stdio: "pipe",
     });
 
-    // Construct an XDG_CACHE_HOME whose .../agent-hud/daemon.sock exceeds 100 bytes (>96B limit).
-    const deepCache = join(workDir, "deep-a", "deep-b", "deep-c", "deep-d", "deep-e", "deep-f", "cache-root");
+    // Construct an XDG_CACHE_HOME whose .../agent-hud/daemon.sock exceeds 100 bytes (>96B limit) on both Linux (/tmp) and macOS.
+    const deepCache = join(workDir, "deep-a", "deep-b", "deep-c", "deep-d", "deep-e", "deep-f", "deep-g", "deep-h", "deep-i", "cache-root");
     mkdirSync(deepCache, { recursive: true });
     assert.ok(Buffer.byteLength(join(deepCache, "agent-hud", "daemon.sock"), "utf8") > 100);
 

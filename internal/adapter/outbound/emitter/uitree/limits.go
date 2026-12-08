@@ -350,7 +350,7 @@ func enforceLimits(root *element, ellipsis string) ([]byte, error) {
 	}
 
 	// 1. Only prune nodes when node count actually exceeds MaxNodes.
-	nodes, _, leafBytes := measureElement(root)
+	nodes, _, _ := measureElement(root)
 	if nodes > MaxNodes {
 		pruneExcessNodes(root, MaxNodes-4, ellipsis)
 		if raw, ok := tryMarshalWithinLimits(root); ok {
@@ -359,7 +359,7 @@ func enforceLimits(root *element, ellipsis string) ([]byte, error) {
 	}
 
 	// 2. Only cap leaf bytes when leaf UTF-8 actually exceeds MaxLeafUTF8Bytes.
-	_, _, leafBytes = measureElement(root)
+	_, _, leafBytes := measureElement(root)
 	if leafBytes > MaxLeafUTF8Bytes {
 		capLeafBytes(root, MaxLeafUTF8Bytes-64, ellipsis)
 		if raw, ok := tryMarshalWithinLimits(root); ok {

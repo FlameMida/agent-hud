@@ -1,6 +1,6 @@
 {
   "name": "agent-hud",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Zero-dependency Go multi-host HUD statusline engine for Claude Code, Antigravity CLI, Pi, and Codex CLI.",
   "type": "module",
   "license": "GPL-3.0-only",
@@ -60,11 +60,11 @@
     }
   },
   "optionalDependencies": {
-    "@agent-hud/darwin-arm64": "0.1.0",
-    "@agent-hud/darwin-x64": "0.1.0",
-    "@agent-hud/linux-arm64": "0.1.0",
-    "@agent-hud/linux-x64": "0.1.0",
-    "@agent-hud/win32-arm64": "0.1.0",
-    "@agent-hud/win32-x64": "0.1.0"
+    "@agent-hud/darwin-arm64": "1.0.0",
+    "@agent-hud/darwin-x64": "1.0.0",
+    "@agent-hud/linux-arm64": "1.0.0",
+    "@agent-hud/linux-x64": "1.0.0",
+    "@agent-hud/win32-arm64": "1.0.0",
+    "@agent-hud/win32-x64": "1.0.0"
   }
 }

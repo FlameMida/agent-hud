@@ -41,8 +41,7 @@ func TestWireProtectsForeignStatusLineAndUnwireRestores(t *testing.T) {
 				t.Fatalf("symlink settings.json: %v", err)
 			}
 		} else {
-			settingsLink = realTarget
-			if err := os.WriteFile(filepath.Join(claudeDir, "settings.json"), []byte(initialJSON), 0o600); err != nil {
+			if err := os.WriteFile(settingsLink, []byte(initialJSON), 0o600); err != nil {
 				t.Fatalf("write settings.json: %v", err)
 			}
 		}
@@ -107,7 +106,11 @@ func TestWireProtectsForeignStatusLineAndUnwireRestores(t *testing.T) {
 			t.Fatalf("expected statusLine object, got %T", doc["statusLine"])
 		}
 		cmdStr, _ := sl["command"].(string)
-		wantBin := filepath.Join(dataHome, "agent-hud", "bin", "agent-hud")
+		binName := "agent-hud"
+		if runtime.GOOS == "windows" {
+			binName = "agent-hud.exe"
+		}
+		wantBin := filepath.Join(dataHome, "agent-hud", "bin", binName)
 		if !strings.Contains(cmdStr, wantBin) || !strings.Contains(cmdStr, "render --host claude") {
 			t.Errorf("wired command = %q, want binary %q and 'render --host claude'", cmdStr, wantBin)
 		}

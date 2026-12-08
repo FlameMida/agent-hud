@@ -30,6 +30,7 @@ func ensurePrivateSocketDir(dir string) error {
 		}
 	}
 	if fi.Mode().Perm()&0o077 != 0 {
+		//nolint:gosec // G302: private socket directory requires 0700 owner execute bit for traversal.
 		if err := os.Chmod(dir, 0o700); err != nil {
 			return err
 		}

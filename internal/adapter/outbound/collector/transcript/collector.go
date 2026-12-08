@@ -87,10 +87,7 @@ func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) erro
 		}
 		reader := bufio.NewReaderSize(f, 64*1024)
 		var scanned int64
-		for {
-			if ctx.Err() != nil {
-				break
-			}
+		for ctx.Err() == nil {
 			line, readErr := reader.ReadBytes('\n')
 			if len(line) > 0 {
 				scanned += int64(len(line))

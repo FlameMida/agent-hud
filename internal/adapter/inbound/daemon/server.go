@@ -147,7 +147,7 @@ func (s *Server) Run(ctx context.Context) error {
 	})
 	s.stateMu.Unlock()
 
-	// Cancel watcher closes listener immediately when parent ctx is cancelled (e.g. SIGINT/SIGTERM).
+	// Cancel watcher closes listener immediately when parent ctx is canceled (e.g. SIGINT/SIGTERM).
 	go func() {
 		<-serveCtx.Done()
 		s.stateMu.Lock()
@@ -432,6 +432,11 @@ func mergeEnv(base, overlay map[string]string) map[string]string {
 		merged[k] = v
 	}
 	return merged
+}
+
+// Dial opens a local IPC connection (Unix domain socket on POSIX, Named Pipe on Windows).
+func Dial(ctx context.Context, socketPath string, timeout time.Duration) (net.Conn, error) {
+	return dialLocal(ctx, socketPath, timeout)
 }
 
 // Probe performs a read-only ping check against socketPath without spawning or modifying a daemon.

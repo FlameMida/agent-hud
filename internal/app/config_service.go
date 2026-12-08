@@ -68,7 +68,7 @@ func (s *ConfigService) Set(cwd string, project bool, assignments []string) erro
 		return fmt.Errorf("config store unavailable")
 	}
 	if len(assignments) == 0 {
-		return fmt.Errorf("usage: agent-hud config set [--project] key=value ...")
+		return fmt.Errorf("usage: agent-hud config set [--project] <key=value>")
 	}
 	kvs := make(map[string]string, len(assignments))
 	for _, a := range assignments {
@@ -87,7 +87,7 @@ func (s *ConfigService) Unset(cwd string, project bool, keys []string) error {
 		return fmt.Errorf("config store unavailable")
 	}
 	if len(keys) == 0 {
-		return fmt.Errorf("usage: agent-hud config unset [--project] key ...")
+		return fmt.Errorf("usage: agent-hud config unset [--project] <key>")
 	}
 	return s.store.Unset(project, cwd, keys)
 }

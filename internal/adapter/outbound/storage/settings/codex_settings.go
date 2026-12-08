@@ -792,7 +792,7 @@ func isBareTomlKey(k string) bool {
 	}
 	for i := 0; i < len(k); i++ {
 		c := k[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_' && c != '-' {
 			return false
 		}
 	}
@@ -877,20 +877,28 @@ func parseTomlBasicString(quoted string) (string, bool) {
 				return "", false
 			}
 			v, err := strconv.ParseUint(inner[i+2:i+6], 16, 32)
-			if err != nil {
+			if err != nil || v > utf8.MaxRune {
 				return "", false
 			}
-			b.WriteRune(rune(v))
+			r := rune(v)
+			if !utf8.ValidRune(r) {
+				return "", false
+			}
+			b.WriteRune(r)
 			i += 6
 		case 'U':
 			if i+10 > len(inner) {
 				return "", false
 			}
 			v, err := strconv.ParseUint(inner[i+2:i+10], 16, 32)
-			if err != nil || !utf8.ValidRune(rune(v)) {
+			if err != nil || v > utf8.MaxRune {
 				return "", false
 			}
-			b.WriteRune(rune(v))
+			r := rune(v)
+			if !utf8.ValidRune(r) {
+				return "", false
+			}
+			b.WriteRune(r)
 			i += 10
 		default:
 			return "", false

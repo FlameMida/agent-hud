@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -30,13 +31,17 @@ var daemonAnsiRe = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]|\x1b\]8;;[^\x07]*\x
 
 func newTestDaemonEnv(t *testing.T) (sockPath, cacheDir, cfgDir string, renderSvc *app.RenderService, ledger *cache.CostLedger) {
 	t.Helper()
-	// Keep temp socket path short for macOS sun_path (<104B).
-	sockDir, err := os.MkdirTemp("/tmp", "ahd-*")
-	if err != nil {
-		t.Fatal(err)
+	if runtime.GOOS == "windows" {
+		sockPath = fmt.Sprintf(`\\.\pipe\ahd-%d-%d`, os.Getpid(), time.Now().UnixNano())
+	} else {
+		// Keep temp socket path short for macOS sun_path (<104B).
+		sockDir, err := os.MkdirTemp("/tmp", "ahd-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sockPath = filepath.Join(sockDir, "d.sock")
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-	sockPath = filepath.Join(sockDir, "d.sock")
 
 	tmp := t.TempDir()
 	cacheDir = filepath.Join(tmp, "cache")
@@ -63,7 +68,7 @@ func newTestDaemonEnv(t *testing.T) (sockPath, cacheDir, cfgDir string, renderSv
 
 func dialAndRoundTrip(t *testing.T, sockPath string, req map[string]any) map[string]any {
 	t.Helper()
-	conn, err := net.DialTimeout("unix", sockPath, time.Second)
+	conn, err := daemon.Dial(context.Background(), sockPath, time.Second)
 	if err != nil {
 		t.Fatalf("dial %s: %v", sockPath, err)
 	}
@@ -166,20 +171,22 @@ func TestDaemonConcurrentStartupConvergesToSingleInstance(t *testing.T) {
 func TestDaemonCleansStaleSocketAndServesHelloPing(t *testing.T) {
 	sockPath, cacheDir, _, renderSvc, ledger := newTestDaemonEnv(t)
 
-	// Create a real dead Unix socket file (listen then close listener without removing path).
-	ln, err := net.Listen("unix", sockPath)
-	if err != nil {
-		t.Fatalf("listen dummy: %v", err)
-	}
-	if uln, ok := ln.(*net.UnixListener); ok {
-		uln.SetUnlinkOnClose(false)
-	}
-	_ = ln.Close()
+	if runtime.GOOS != "windows" {
+		// Create a real dead Unix socket file (listen then close listener without removing path).
+		ln, err := net.Listen("unix", sockPath)
+		if err != nil {
+			t.Fatalf("listen dummy: %v", err)
+		}
+		if uln, ok := ln.(*net.UnixListener); ok {
+			uln.SetUnlinkOnClose(false)
+		}
+		_ = ln.Close()
 
-	// Probe before startup MUST recognize stale socket without deleting it.
-	preProbe, _ := daemon.Probe(context.Background(), sockPath, 150*time.Millisecond)
-	if preProbe.Running || !preProbe.StaleSocket {
-		t.Fatalf("preProbe = %+v, want Running=false StaleSocket=true", preProbe)
+		// Probe before startup MUST recognize stale socket without deleting it.
+		preProbe, _ := daemon.Probe(context.Background(), sockPath, 150*time.Millisecond)
+		if preProbe.Running || !preProbe.StaleSocket {
+			t.Fatalf("preProbe = %+v, want Running=false StaleSocket=true", preProbe)
+		}
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -236,8 +243,10 @@ func TestDaemonZeroConnIdleAndLastConnDisconnectFlush(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatalf("zero-conn daemon did not auto-exit after idle timeout")
 	}
-	if _, err := os.Stat(sockA); !os.IsNotExist(err) {
-		t.Fatalf("zero-conn daemon left socket file behind: %v", err)
+	if runtime.GOOS != "windows" {
+		if _, err := os.Stat(sockA); !os.IsNotExist(err) {
+			t.Fatalf("zero-conn daemon left socket file behind: %v", err)
+		}
 	}
 
 	// Part B: 2 connections -> disconnect 1 stays alive -> disconnect 2 exits & flushes throttled ledger cost.
@@ -256,11 +265,11 @@ func TestDaemonZeroConnIdleAndLastConnDisconnectFlush(t *testing.T) {
 	}()
 	waitForDaemonReady(t, sockB)
 
-	conn1, err := net.DialTimeout("unix", sockB, time.Second)
+	conn1, err := daemon.Dial(context.Background(), sockB, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn2, err := net.DialTimeout("unix", sockB, time.Second)
+	conn2, err := daemon.Dial(context.Background(), sockB, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,8 +310,10 @@ func TestDaemonZeroConnIdleAndLastConnDisconnectFlush(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatalf("daemon B did not exit after last connection closed")
 	}
-	if _, err := os.Stat(sockB); !os.IsNotExist(err) {
-		t.Fatalf("daemon B left socket file behind: %v", err)
+	if runtime.GOOS != "windows" {
+		if _, err := os.Stat(sockB); !os.IsNotExist(err) {
+			t.Fatalf("daemon B left socket file behind: %v", err)
+		}
 	}
 
 	raw, err := os.ReadFile(filepath.Join(cacheB, "daily-cost.json"))
@@ -340,7 +351,7 @@ func TestDaemonMultiSessionConcurrentRenderFaultIsolationAndHotConfig(t *testing
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			conn, err := net.DialTimeout("unix", sockPath, time.Second)
+			conn, err := daemon.Dial(context.Background(), sockPath, time.Second)
 			if err != nil {
 				errs <- err
 				return
@@ -382,7 +393,7 @@ func TestDaemonMultiSessionConcurrentRenderFaultIsolationAndHotConfig(t *testing
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		conn, err := net.DialTimeout("unix", sockPath, time.Second)
+		conn, err := daemon.Dial(context.Background(), sockPath, time.Second)
 		if err != nil {
 			errs <- err
 			return
@@ -470,7 +481,7 @@ func TestDaemonProbeCancelledNotStaleAndProtocolErrors(t *testing.T) {
 	}()
 	waitForDaemonReady(t, sockPath)
 
-	// Medium #1: Dial error from cancelled ctx on a LIVE socket MUST NOT be misclassified as StaleSocket!
+	// Medium #1: Dial error from canceled ctx on a LIVE socket MUST NOT be misclassified as StaleSocket!
 	cancelledCtx, cCancel := context.WithCancel(context.Background())
 	cCancel()
 	probeRes, _ := daemon.Probe(cancelledCtx, sockPath, 150*time.Millisecond)

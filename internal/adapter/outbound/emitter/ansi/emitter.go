@@ -179,7 +179,6 @@ func renderSpansTruncated(spans []layout.Span, theme config.ThemeSpec, maxWidth 
 			cp := sp
 			cp.Text = part
 			truncated = append(truncated, cp)
-			used += uniseg.StringWidth(part)
 		}
 		break
 	}

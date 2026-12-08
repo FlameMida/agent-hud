@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -23,7 +24,7 @@ func TestDoctorAndRenderReportBlockedWorkspaceCustomCommand(t *testing.T) {
   "preset": "compact",
   "customSegments": {
     "pwn": {
-      "command": "touch ` + pwnFile + `"
+      "command": ` + strconv.Quote("touch "+pwnFile) + `
     }
   }
 }
@@ -41,7 +42,7 @@ func TestDoctorAndRenderReportBlockedWorkspaceCustomCommand(t *testing.T) {
 
 	// 1. Render must apply preset "compact", never execute customSegments.pwn, and exit 0.
 	var rOut, rErr bytes.Buffer
-	renderPayload := `{"model":{"display_name":"Opus 4.6"},"workspace":{"current_dir":"` + wsDir + `"},"context_window":{"used_percentage":10,"context_window_size":1000000},"rate_limits":{"five_hour":{"used_percentage":50}},"cost":{"total_cost_usd":0.42,"total_duration_ms":600000}}`
+	renderPayload := `{"model":{"display_name":"Opus 4.6"},"workspace":{"current_dir":` + strconv.Quote(wsDir) + `},"context_window":{"used_percentage":10,"context_window_size":1000000},"rate_limits":{"five_hour":{"used_percentage":50}},"cost":{"total_cost_usd":0.42,"total_duration_ms":600000}}`
 	code := cli.Run(context.Background(), []string{"render", "--host", "claude"}, strings.NewReader(renderPayload), &rOut, &rErr, env)
 	if code != 0 {
 		t.Fatalf("render exit code = %d, want 0", code)

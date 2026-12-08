@@ -67,9 +67,11 @@ func (c *FileCache) PruneOlderThan(maxAge time.Duration) error {
 		return nil
 	}
 	bucketsRoot := filepath.Join(c.rootDir, bucketsSubdir)
-	if _, err := os.Stat(bucketsRoot); err != nil {
+	root, err := os.OpenRoot(bucketsRoot)
+	if err != nil {
 		return nil
 	}
+	defer func() { _ = root.Close() }()
 	cutoff := time.Now().Add(-maxAge)
 	return filepath.WalkDir(bucketsRoot, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -83,7 +85,9 @@ func (c *FileCache) PruneOlderThan(maxAge time.Duration) error {
 			return nil
 		}
 		if info.ModTime().Before(cutoff) {
-			_ = os.Remove(path)
+			if rel, rErr := filepath.Rel(bucketsRoot, path); rErr == nil {
+				_ = root.Remove(rel)
+			}
 		}
 		return nil
 	})

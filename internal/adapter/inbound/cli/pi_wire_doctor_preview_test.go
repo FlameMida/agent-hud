@@ -7,6 +7,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -51,13 +53,21 @@ func TestCLIPreviewHostPiWidthBudget(t *testing.T) {
 	}
 }
 
-func TestCLIDoctorAllHostsSmokeAndReadOnlyDaemonProbe(t *testing.T) {
-	sockDir, err := os.MkdirTemp("/tmp", "ahdoc-*")
+func newTestCLISocketPath(t *testing.T, prefix string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return `\\.\pipe\` + prefix + "-" + strconv.Itoa(os.Getpid()) + "-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	}
+	sockDir, err := os.MkdirTemp("/tmp", prefix+"-*")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-	sockPath := filepath.Join(sockDir, "d.sock")
+	return filepath.Join(sockDir, "d.sock")
+}
+
+func TestCLIDoctorAllHostsSmokeAndReadOnlyDaemonProbe(t *testing.T) {
+	sockPath := newTestCLISocketPath(t, "ahdoc")
 
 	tmp := t.TempDir()
 	env := map[string]string{
@@ -97,34 +107,36 @@ func TestCLIDoctorAllHostsSmokeAndReadOnlyDaemonProbe(t *testing.T) {
 	if rep.Daemon == nil || rep.Daemon.Running || rep.Daemon.SocketPath != sockPath {
 		t.Fatalf("doctor daemon = %+v, want Running=false SocketPath=%q", rep.Daemon, sockPath)
 	}
-	if _, statErr := os.Stat(sockPath); !os.IsNotExist(statErr) {
-		t.Fatalf("read-only doctor created socket file at %s", sockPath)
-	}
+	if runtime.GOOS != "windows" {
+		if _, statErr := os.Stat(sockPath); !os.IsNotExist(statErr) {
+			t.Fatalf("read-only doctor created socket file at %s", sockPath)
+		}
 
-	// 2. Stale socket on disk: doctor reports staleSocket=true warning, remains non-blocking exit 0, and does NOT delete it.
-	ln, err := net.Listen("unix", sockPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if uln, ok := ln.(*net.UnixListener); ok {
-		uln.SetUnlinkOnClose(false)
-	}
-	_ = ln.Close()
+		// 2. Stale socket on disk: doctor reports staleSocket=true warning, remains non-blocking exit 0, and does NOT delete it.
+		ln, err := net.Listen("unix", sockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if uln, ok := ln.(*net.UnixListener); ok {
+			uln.SetUnlinkOnClose(false)
+		}
+		_ = ln.Close()
 
-	out.Reset()
-	errBuf.Reset()
-	code = cli.NewDefaultRunner(env).Run(context.Background(), []string{"doctor", "--host", "pi", "--json"}, nil, &out, &errBuf, env)
-	if code != 0 {
-		t.Fatalf("doctor with stale socket exit code = %d, want 0", code)
+		out.Reset()
+		errBuf.Reset()
+		code = cli.NewDefaultRunner(env).Run(context.Background(), []string{"doctor", "--host", "pi", "--json"}, nil, &out, &errBuf, env)
+		if code != 0 {
+			t.Fatalf("doctor with stale socket exit code = %d, want 0", code)
+		}
+		var staleRep port.DoctorReport
+		if err := json.Unmarshal(out.Bytes(), &staleRep); err != nil {
+			t.Fatal(err)
+		}
+		if staleRep.Daemon == nil || staleRep.Daemon.Running || !staleRep.Daemon.StaleSocket {
+			t.Fatalf("expected staleSocket=true warning, got %+v", staleRep.Daemon)
+		}
+		_ = os.Remove(sockPath)
 	}
-	var staleRep port.DoctorReport
-	if err := json.Unmarshal(out.Bytes(), &staleRep); err != nil {
-		t.Fatal(err)
-	}
-	if staleRep.Daemon == nil || staleRep.Daemon.Running || !staleRep.Daemon.StaleSocket {
-		t.Fatalf("expected staleSocket=true warning, got %+v", staleRep.Daemon)
-	}
-	_ = os.Remove(sockPath)
 
 	// 3. Running daemon: doctor reports running=true with PID and version.
 	ctx, cancel := context.WithCancel(context.Background())
@@ -166,12 +178,7 @@ func TestCLIDoctorAllHostsSmokeAndReadOnlyDaemonProbe(t *testing.T) {
 }
 
 func TestCLIWireUnwireHostPiAndDoctorVersionMismatch(t *testing.T) {
-	sockDir, err := os.MkdirTemp("/tmp", "ahcli-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-	sockPath := filepath.Join(sockDir, "d.sock")
+	sockPath := newTestCLISocketPath(t, "ahcli")
 
 	tmp := t.TempDir()
 	piDir := filepath.Join(tmp, "pi-agent")

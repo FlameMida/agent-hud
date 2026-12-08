@@ -146,7 +146,7 @@ func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) erro
 	c.flights[flightKey] = flight
 	c.flightMu.Unlock()
 
-	// Run git probe under its own bounded timeout so one caller cancelling early
+	// Run git probe under its own bounded timeout so one caller canceling early
 	// does not poison peer waiters sharing this singleflight probe.
 	var probeResult *hud.GitInfo
 	defer func() {
@@ -176,7 +176,7 @@ func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) erro
 	}
 
 	// Run read-only status and diff-index concurrently so cold git latency is max(status, diff)
-	// instead of status + diff. If status fails or sees a clean tracked tree, diffCtx is cancelled
+	// instead of status + diff. If status fails or sees a clean tracked tree, diffCtx is canceled
 	// immediately without waiting for diff-index to finish.
 	diffCtx, cancelDiff := context.WithCancel(deadlineCtx)
 	defer cancelDiff()

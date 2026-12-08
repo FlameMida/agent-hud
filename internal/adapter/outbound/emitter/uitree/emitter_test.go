@@ -394,7 +394,7 @@ func isValidCodexColor(c string) bool {
 	}
 	if len(c) == 7 && c[0] == '#' {
 		for _, ch := range c[1:] {
-			if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')) {
+			if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') && (ch < 'A' || ch > 'F') {
 				return false
 			}
 		}

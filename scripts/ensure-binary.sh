@@ -6,7 +6,7 @@ set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="${AGENT_HUD_REPO_ROOT:-$(dirname -- "$SCRIPT_DIR")}"
-VERSION="${AGENT_HUD_VERSION:-0.1.0}"
+VERSION="${AGENT_HUD_VERSION:-1.0.0}"
 DATA_DIR="${AGENT_HUD_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/agent-hud}"
 BIN_DIR="${DATA_DIR}/bin"
 TARGET_BIN="${BIN_DIR}/agent-hud"

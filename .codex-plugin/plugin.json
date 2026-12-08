@@ -1,6 +1,6 @@
 {
   "name": "agent-hud",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Zero-dependency Go multi-host HUD statusline engine for Claude Code, Antigravity CLI, Pi, and Codex CLI.",
   "author": {
     "name": "FlameMida",
