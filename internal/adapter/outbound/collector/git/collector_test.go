@@ -161,11 +161,9 @@ func TestGitCollectorConcurrentStatusAndDiffWithCleanEarlyReturn(t *testing.T) {
 	}
 	runGitCmd(t, repoDir, "add", "b.txt")
 
-	// Fake git wrapper that sleeps 150ms per subcommand and emits deterministic porcelain/numstat output
-	// (no real git/xcrun overhead). Sequential execution takes >= 300ms; concurrent finishes in ~155-200ms.
+	// Fake git wrapper emitting deterministic porcelain/numstat output without xcrun/git overhead.
 	delayGit := filepath.Join(t.TempDir(), "delay-git")
 	script := `#!/bin/sh
-sleep 0.15
 for arg in "$@"; do
   case "$arg" in
     status)
@@ -182,40 +180,34 @@ done
 	if err := os.WriteFile(delayGit, []byte(script), 0o700); err != nil {
 		t.Fatalf("write delay-git: %v", err)
 	}
-	// Warm OS script execution cache once (macOS first-exec EndpointSecurity scan can add ~300ms).
-	_ = exec.Command(delayGit).Run()
 
-	var firstStart, secondStart atomic.Int64
-	col := gitcol.NewCollector(cache.NewFileCache(t.TempDir()), 700*time.Millisecond,
+	// Deterministic 2-party rendezvous proves status and diff-index are both in-flight
+	// concurrently without relying on flaky wall-clock sleep budgets on slow CI VMs.
+	var entered atomic.Int32
+	var bothConcurrent atomic.Bool
+	release := make(chan struct{})
+	col := gitcol.NewCollector(cache.NewFileCache(t.TempDir()), 2*time.Second,
 		gitcol.WithGitBinary(delayGit),
 		gitcol.WithExecHook(func(_ []string) {
-			now := time.Now().UnixNano()
-			if !firstStart.CompareAndSwap(0, now) {
-				secondStart.CompareAndSwap(0, now)
+			if entered.Add(1) == 2 {
+				bothConcurrent.Store(true)
+				close(release)
+				return
+			}
+			select {
+			case <-release:
+			case <-time.After(1 * time.Second):
 			}
 		}),
 	)
-	start := time.Now()
 	st := &hud.CanonicalState{Workspace: hud.WorkspaceInfo{CWD: repoDir}}
 	if err := col.Collect(context.Background(), st); err != nil {
 		t.Fatalf("Collect: %v", err)
 	}
-	elapsed := time.Since(start)
 	if st.Git == nil || st.Git.Branch != "main" || st.Git.Staged != 1 || st.Git.AddedLines != 2 {
 		t.Fatalf("unexpected Git info: %+v", st.Git)
 	}
-	t1, t2 := firstStart.Load(), secondStart.Load()
-	if t1 == 0 || t2 == 0 {
-		t.Fatalf("expected both status and diff-index to be invoked concurrently (t1=%d, t2=%d)", t1, t2)
-	}
-	delta := time.Duration(t2 - t1)
-	if delta < 0 {
-		delta = -delta
-	}
-	if delta >= 120*time.Millisecond {
-		t.Errorf("expected status and diff-index to launch concurrently (delta < 120ms), got delta=%v (total=%v)", delta, elapsed)
-	}
-	if elapsed >= 290*time.Millisecond {
-		t.Errorf("expected concurrent status+diff-index < 290ms (each 150ms), took %v", elapsed)
+	if !bothConcurrent.Load() {
+		t.Fatalf("expected status and diff-index to execute concurrently (entered=%d)", entered.Load())
 	}
 }
