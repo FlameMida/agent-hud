@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -496,4 +497,31 @@ func TestEnsureBinarySHA256VerificationAndSourceBuildFallback(t *testing.T) {
 			}
 		}
 	})
+}
+
+// Mirrors are opt-in: with no AGENT_HUD_MIRRORS set, the bootstrap scripts must not
+// contact any third-party proxy. This guards both scripts against a default that
+// silently routes install traffic through an external mirror. (The opt-in path itself
+// — mirrors being consulted once configured — is covered by the failover tests above.)
+//
+// The patterns tolerate CRLF checkouts (Windows runners use core.autocrlf=true and
+// the repository has no .gitattributes), so `$` is never relied upon.
+func TestEnsureBinaryMirrorsAreOptIn(t *testing.T) {
+	root := repoRoot(t)
+
+	shScript, err := os.ReadFile(filepath.Join(root, "scripts", "ensure-binary.sh"))
+	if err != nil {
+		t.Fatalf("read ensure-binary.sh: %v", err)
+	}
+	if m := regexp.MustCompile(`(?m)^DEFAULT_MIRRORS="([^"]*)"\r?$`).FindStringSubmatch(string(shScript)); m == nil || strings.TrimSpace(m[1]) != "" {
+		t.Errorf("ensure-binary.sh DEFAULT_MIRRORS must default to empty (opt-in), got %q", m)
+	}
+
+	psScript, err := os.ReadFile(filepath.Join(root, "scripts", "ensure-binary.ps1"))
+	if err != nil {
+		t.Fatalf("read ensure-binary.ps1: %v", err)
+	}
+	if m := regexp.MustCompile(`(?m)^\$DefaultMirrors = "([^"]*)"\r?$`).FindStringSubmatch(string(psScript)); m == nil || strings.TrimSpace(m[1]) != "" {
+		t.Errorf("ensure-binary.ps1 $DefaultMirrors must default to empty (opt-in), got %q", m)
+	}
 }
