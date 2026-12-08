@@ -51,7 +51,7 @@ func TestContextMetricOrthogonalFormatsAndMissingDenominatorFallback(t *testing.
 		}
 	})
 
-	t.Run("both + bar outputs two-tone continuous block progress bar plus percent and fraction", func(t *testing.T) {
+	t.Run("both + bar outputs two-tone solid block progress bar plus percent and fraction", func(t *testing.T) {
 		spec := config.MetricDisplaySpec{
 			ValueFormat: "both",
 			BarStyle:    "bar",
@@ -59,18 +59,18 @@ func TestContextMetricOrthogonalFormatsAndMissingDenominatorFallback(t *testing.
 		}
 		node := layout.FormatMetric(ctxRatio, spec, false, false)
 		got := node.String()
-		if got != "▆▆▆▆▆▆▆▆▆▆ 10% (100k/1M)" {
-			t.Errorf("context both+bar = %q, want %q", got, "▆▆▆▆▆▆▆▆▆▆ 10% (100k/1M)")
+		if got != "█░░░░░░░░░ 10% (100k/1M)" {
+			t.Errorf("context both+bar = %q, want %q", got, "█░░░░░░░░░ 10% (100k/1M)")
 		}
 		spans := node.ApplyRole(layout.RoleOK)
 		if len(spans) < 2 || spans[0].Kind != layout.SpanBar || spans[1].Kind != layout.SpanBar {
 			t.Fatalf("expected two adjacent SpanBar spans (filled + empty), got %+v", spans)
 		}
-		if spans[0].Text != "▆" || spans[0].Role != layout.RoleOK {
-			t.Errorf("filled bar span = %+v, want text='▆' role=RoleOK", spans[0])
+		if spans[0].Text != "█" || spans[0].Role != layout.RoleOK {
+			t.Errorf("filled bar span = %+v, want text='█' role=RoleOK", spans[0])
 		}
-		if spans[1].Text != "▆▆▆▆▆▆▆▆▆" || spans[1].Role != layout.RoleSeparator {
-			t.Errorf("empty bar span = %+v, want 9 muted blocks with RoleSeparator", spans[1])
+		if spans[1].Text != "░░░░░░░░░" || spans[1].Role != layout.RoleSeparator {
+			t.Errorf("empty bar span = %+v, want 9 muted shade cells with RoleSeparator", spans[1])
 		}
 	})
 

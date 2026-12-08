@@ -114,7 +114,7 @@
   "tui.opt.val.fraction": "Fraction (100k/1M)",
   "tui.opt.val.both": "Both (10% 100k/1M)",
   "tui.opt.val.none": "Hidden",
-  "tui.opt.bar.bar": "Solid Bar (▆)",
+  "tui.opt.bar.bar": "Solid Bar (█░)",
   "tui.opt.bar.blocks": "Step Blocks (▰▱)",
   "tui.opt.bar.squares": "Solid Squares (■)",
   "tui.opt.bar.none": "None",

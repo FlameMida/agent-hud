@@ -362,11 +362,11 @@ func (m *StudioModel) renderSection3(editorW int) string {
 
 	filledLbl := spec.BarFilled
 	if filledLbl == "" {
-		filledLbl = tText(tr, loc, "tui.opt.inherit", "Default") + " (▆ / ▰ / ■)"
+		filledLbl = tText(tr, loc, "tui.opt.inherit", "Default") + " (█ / ▰ / ■)"
 	}
 	emptyLbl := spec.BarEmpty
 	if emptyLbl == "" {
-		emptyLbl = tText(tr, loc, "tui.opt.inherit", "Default") + " (▆ / ▱ / ■)"
+		emptyLbl = tText(tr, loc, "tui.opt.inherit", "Default") + " (░ / ▱ / ■)"
 	}
 
 	rows := []string{
@@ -484,7 +484,7 @@ func (m *StudioModel) handleSection3Key(key string) bool {
 				m.startTextEdit("barFilled", m.metricPropPrefix()+".barFilled", m.currentMetricSpec().BarFilled)
 				return true
 			}
-			glyphs := []string{"", "▆", "▅", "█", "▰", "━", "■", "#", "="}
+			glyphs := []string{"", "█", "▆", "▅", "▰", "━", "■", "#", "="}
 			m.mutateCurrentMetricSpec(func(s *config.MetricDisplaySpec) {
 				s.BarFilled = cycleOption(glyphs, s.BarFilled, delta)
 			})
@@ -494,7 +494,7 @@ func (m *StudioModel) handleSection3Key(key string) bool {
 				m.startTextEdit("barEmpty", m.metricPropPrefix()+".barEmpty", m.currentMetricSpec().BarEmpty)
 				return true
 			}
-			glyphs := []string{"", "▆", "▅", "█", "▱", "─", "░", "·", "-"}
+			glyphs := []string{"", "░", "█", "▆", "▅", "▱", "─", "■", "·", "-"}
 			m.mutateCurrentMetricSpec(func(s *config.MetricDisplaySpec) {
 				s.BarEmpty = cycleOption(glyphs, s.BarEmpty, delta)
 			})

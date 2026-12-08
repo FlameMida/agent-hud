@@ -163,7 +163,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 | :--- | :--- |
 | **四端统一归一化内核** | 统一抹平宿主间相反的配额语义（已用百分比 vs 剩余比例）、终端宽度预算及三种通信范式（ANSI 子进程、伴生 Socket Daemon、MCP `UiTree`）；`render` 在畸形输入或探针超时下始终优雅降级并以 `0` 退出。 |
 | **18 个可插拔模块与 4 套预设** | 内置 `status`、`model`、`context`、`project`、`git`、`duration`、`cost`、`quota`、`cache`、`tokens`、`speed`、`tools`、`agents`、`tasks`、`mcp`、`environment`、`session`、`memory` 及全局自定义命令模块 `customSegments`；提供 `full`（3 行）、`compact`（2 行）、`minimal`（1 行）、`zen` 四套预设，支持 `<100` 列窄屏自动裁剪与空行自动折叠。 |
-| **数值与进度条正交组合** | 所有比例型模块（`context`、`quota`、`cache`、`memory`）均支持 `valueFormat`（`percent` · `fraction` 如 `100k/1M` · `both` · `none`）× `barStyle`（`bar` `▆` · `blocks` `▰▱` · `squares` `■` · `none`）正交自由组合，支持全局默认与单模块覆写。 |
+| **数值与进度条正交组合** | 所有比例型模块（`context`、`quota`、`cache`、`memory`）均支持 `valueFormat`（`percent` · `fraction` 如 `100k/1M` · `both` · `none`）× `barStyle`（`bar` `█░` · `blocks` `▰▱` · `squares` `■` · `none`）正交自由组合，支持全局默认与单模块覆写。 |
 | **全套交互式 TUI 工具链** | `agent-hud setup`（5 步 Huh v2 引导向导）、`agent-hud config`（Bubble Tea v2 全屏配置工作室，含 Wide 120 + Narrow 80 + 4 宿主 + UiTree 实时预览与 `[a]` 负载动画）、`agent-hud -p`（单键退出的会话详情检查弹窗，支持 1s 自动轮询与 `--json`/`--plain` 导出）。 |
 | **无损 JSONC 与供应链安全** | 基于 `hujson` CST 保留注释无损回写，具备独占文件锁 + SHA-256 乐观锁并发冲突检测、每次写入前自动保存 `.undo.jsonc` 一键回滚、配套 IDE 自动补全 Schema（`schemas/config.schema.json`），并严格禁止项目级 `.agent-hud.jsonc` 声明或覆盖可执行 `customSegments` 命令。 |
 | **五语内置与东亚宽字符对齐** | 编译期内嵌 `en`、`zh-CN`、`zh-TW`、`ja`、`ko` 完整词条，覆盖 HUD 与全部 TUI 界面；支持界面语言 `locale` 与状态栏短标签 `hudLocale` 解耦；支持 `~/.config/agent-hud/locales/*.json` 外部词条扩展，并采用 `rivo/uniseg` 精确计算中日韩及 Emoji 终端列宽。 |

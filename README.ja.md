@@ -163,7 +163,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 | :--- | :--- |
 | **4 ホスト統合エンジン** | 相反するクォータ仕様（使用率 vs 残量率）、端末幅予算、3 種類の通信方式（ANSI サブプロセス・伴走ソケットデーモン・MCP `UiTree`）を統一正規化。`render` は不正入力やタイムアウト時でも終了コード `0` で安全にフォールバックします。 |
 | **18 モジュール ＆ 4 プリセット** | `status`・`model`、`context`、`project`、`git`、`duration`、`cost`、`quota`、`cache`、`tokens`、`speed`、`tools`、`agents`、`tasks`、`mcp`、`environment`、`session`、`memory`＋グローバル `customSegments`。`full`（3 行）・`compact`（2 行）・`minimal`（1 行）・`zen` の各プリセットと `<100` 桁ナロー画面の自動縮退・空行折りたたみに対応。 |
-| **直交メトリクス表示** | `valueFormat`（`percent`・`fraction` 例 `100k/1M`・`both`・`none`）× `barStyle`（`bar` `▆`・`blocks` `▰▱`・`squares` `■`・`none`）を全体またはモジュール別（`context`・`quota`・`cache`・`memory`）に独立指定可能。 |
+| **直交メトリクス表示** | `valueFormat`（`percent`・`fraction` 例 `100k/1M`・`both`・`none`）× `barStyle`（`bar` `█░`・`blocks` `▰▱`・`squares` `■`・`none`）を全体またはモジュール別（`context`・`quota`・`cache`・`memory`）に独立指定可能。 |
 | **対話型 TUI ツール群** | `agent-hud setup`（5 ステップ Huh v2 ウィザード）、`agent-hud config`（Bubble Tea v2 Config Studio：Wide 120＋Narrow 80＋4 ホスト＋UiTree ライブプレビュー＆`[a]` 負荷アニメーション）、`agent-hud -p`（ワンキー終了のセッションインスペクタ、1 秒自動更新・`--json`/`--plain` 出力対応）。 |
 | **無損失 JSONC ＆ セキュリティ** | `hujson` CST によるコメント保持編集、排他ロック＋SHA-256 楽観ロック、書き込み前の `.undo.jsonc` 自動退避、JSON Schema（`schemas/config.schema.json`）対応。プロジェクト単位の `.agent-hud.jsonc` からは実行コマンドを伴う `customSegments` を厳格にブロックします。 |
 | **5 言語 i18n ＆ CJK 幅計算** | `en`・`zh-CN`・`zh-TW`・`ja`・`ko` の全カタログをバイナリ内蔵。UI 言語（`locale`）と HUD 短縮ラベル（`hudLocale`）を独立設定可能で、`~/.config/agent-hud/locales/*.json` による外部上書きと `rivo/uniseg` の正確な東アジア文字幅計算に対応。 |

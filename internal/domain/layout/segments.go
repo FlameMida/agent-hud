@@ -333,11 +333,11 @@ func renderQuota(rc renderCtx) (SegmentNode, bool) {
 	prevFamily := ""
 	for i, q := range buckets {
 		fam, win := quotaFamilyAndWindow(q, rc)
-		sameFamily := i > 0 && fam != "" && fam == prevFamily
+		sameFamily := i > 0 && fam == prevFamily
 
 		if i > 0 {
 			if sameFamily {
-				spans = append(spans, Span{Kind: SpanText, Text: "  ", Role: RoleMuted})
+				spans = append(spans, Span{Kind: SpanText, Text: " / ", Role: RoleSeparator})
 			} else {
 				spans = append(spans, Span{Kind: SpanText, Text: sep, Role: RoleSeparator})
 			}

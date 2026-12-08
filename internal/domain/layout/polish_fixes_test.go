@@ -89,17 +89,37 @@ func TestLayoutPolishAgyQuotaGroupingNoDupEffortNarrow80AndMutedColor(t *testing
 		if gIdx < 0 || pIdx < 0 || gIdx >= pIdx {
 			t.Fatalf("expected Gemini group before 3P group, got: %q", quotaRow)
 		}
-		// Between Gemini and 3P should be both 8% (5h) and 62% (weekly), separated from 3P by │!
+		// Between Gemini and 3P should be both 8% (5h) and 62% (weekly) joined by "/", separated from 3P by │!
 		gemPart := quotaRow[gIdx:pIdx]
-		if !strings.Contains(gemPart, "8%") || !strings.Contains(gemPart, "62%") || !strings.Contains(gemPart, "│") {
-			t.Fatalf("expected Gemini 5h (8%%) and Gemini weekly (62%%) grouped together before separator │, got: %q", quotaRow)
+		if !strings.Contains(gemPart, "8%") || !strings.Contains(gemPart, "62%") || !strings.Contains(gemPart, " / ") || !strings.Contains(gemPart, "│") {
+			t.Fatalf("expected Gemini 5h (8%%) / Gemini weekly (62%%) before separator │, got: %q", quotaRow)
 		}
 		tpPart := quotaRow[pIdx:]
-		if !strings.Contains(tpPart, "5小时") || !strings.Contains(tpPart, "7天") {
-			t.Fatalf("expected 3P 5小时 and 7天 grouped together, got: %q", tpPart)
+		if !strings.Contains(tpPart, "5小时") || !strings.Contains(tpPart, "7天") || !strings.Contains(tpPart, " / ") {
+			t.Fatalf("expected 3P 5小时 / 7天 grouped with '/', got: %q", tpPart)
 		}
 		if gotW := layout.MeasureVisibleWidth(quotaRow); gotW > 120 {
 			t.Fatalf("expected grouped 4-bucket Agy quota row <= 120 cols, got %d: %q", gotW, quotaRow)
+		}
+	})
+
+	t.Run("Claude/Pi/Codex 5h and 7d quotas are separated by /", func(t *testing.T) {
+		prof, _ := config.PresetProfile("full")
+		prof.Locale = "en"
+		st := hud.CanonicalState{
+			HostID: "claude",
+			Quotas: []hud.QuotaBucket{
+				{ID: "5h", Label: "5h", Ratio: hud.MetricRatio{UsedPct: 28, HasPct: true}, ResetText: "3h12m"},
+				{ID: "7d", Label: "7d", Ratio: hud.MetricRatio{UsedPct: 21, HasPct: true}, ResetText: "4d"},
+			},
+		}
+		ir := b.Build(st, prof, 120)
+		rows := renderPlainRows(ir, 120)
+		if len(rows) < 2 {
+			t.Fatalf("expected 2 rows, got %v", rows)
+		}
+		if !strings.Contains(rows[1], "(3h12m) / 7d ") {
+			t.Fatalf("expected ' / ' between 5h and 7d quotas, got: %q", rows[1])
 		}
 	})
 

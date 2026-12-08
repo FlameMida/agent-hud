@@ -114,7 +114,7 @@
   "tui.opt.val.fraction": "分数 (100k/1M)",
   "tui.opt.val.both": "両方 (10% 100k/1M)",
   "tui.opt.val.none": "非表示",
-  "tui.opt.bar.bar": "ソリッドバー (▆)",
+  "tui.opt.bar.bar": "ソリッドバー (█░)",
   "tui.opt.bar.blocks": "ブロック柱 (▰▱)",
   "tui.opt.bar.squares": "スクエア (■)",
   "tui.opt.bar.none": "なし",

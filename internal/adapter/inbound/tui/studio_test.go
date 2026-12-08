@@ -185,8 +185,8 @@ func TestStudioLiveDraftPreviewFiveLangSingleUseLayoutAndPerModuleMetric(t *test
 	if !strings.Contains(vSec3, "metrics.modules.quota.barStyle") {
 		t.Fatalf("expected per-module property path metrics.modules.quota.barStyle in Section 3")
 	}
-	// Live preview MUST contain BOTH solid continuous bar (▆) for context AND stepped blocks (▰/▱) for quota!
-	if !strings.Contains(vSec3, "▆") || !strings.Contains(vSec3, "▰") {
+	// Live preview MUST contain BOTH solid bar (█) for context AND stepped blocks (▰/▱) for quota!
+	if !strings.Contains(vSec3, "█") || !strings.Contains(vSec3, "▰") {
 		t.Fatalf("expected live preview to render both solid bar and stepped blocks concurrently, got:\n%s", vSec3)
 	}
 

@@ -114,7 +114,7 @@
   "tui.opt.val.fraction": "僅分數 (100k/1M)",
   "tui.opt.val.both": "雙顯 (10% 100k/1M)",
   "tui.opt.val.none": "隱藏數值",
-  "tui.opt.bar.bar": "實心連續條 (▆)",
+  "tui.opt.bar.bar": "實心方塊條 (█░)",
   "tui.opt.bar.blocks": "階梯方塊柱 (▰▱)",
   "tui.opt.bar.squares": "實心小方塊 (■)",
   "tui.opt.bar.none": "不顯示進度條",

@@ -173,7 +173,7 @@ func barGlyphs(barStyle, customFilled, customEmpty string, asciiIcons bool) (str
 	case "squares":
 		return "■", "■"
 	default:
-		return "▆", "▆"
+		return "█", "░"
 	}
 }
 
