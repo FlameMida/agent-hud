@@ -84,12 +84,12 @@ func (e *Emitter) Emit(ir layout.LayoutIR, theme config.ThemeSpec, _ int) ([]byt
 		case len(leftKids) > 0 && len(rightKids) > 0:
 			leftRow := &element{
 				Type:     "row",
-				Props:    &rowProps{Gap: 0, Wrap: "wrap"},
+				Props:    &rowProps{Gap: 1, Wrap: "wrap"},
 				Children: leftKids,
 			}
 			rightRow := &element{
 				Type:     "row",
-				Props:    &rowProps{Gap: 0, Wrap: "wrap"},
+				Props:    &rowProps{Gap: 1, Wrap: "wrap"},
 				Children: rightKids,
 			}
 			rows = append(rows, &element{
@@ -100,13 +100,13 @@ func (e *Emitter) Emit(ir layout.LayoutIR, theme config.ThemeSpec, _ int) ([]byt
 		case len(rightKids) > 0:
 			rows = append(rows, &element{
 				Type:     "row",
-				Props:    &rowProps{Gap: 0, Justify: "end", Wrap: "wrap"},
+				Props:    &rowProps{Gap: 1, Justify: "end", Wrap: "wrap"},
 				Children: rightKids,
 			})
 		default:
 			rows = append(rows, &element{
 				Type:     "row",
-				Props:    &rowProps{Gap: 0, Wrap: "wrap"},
+				Props:    &rowProps{Gap: 1, Wrap: "wrap"},
 				Children: leftKids,
 			})
 		}
@@ -229,10 +229,11 @@ func spansToChildren(spans []layout.Span, theme config.ThemeSpec) []any {
 
 	out := make([]any, 0, len(runs))
 	for _, r := range runs {
-		if r.text == "" {
+		txt := strings.TrimSpace(r.text)
+		if txt == "" {
 			continue
 		}
-		var inner any = r.text
+		var inner any = txt
 		if r.color != "" || r.bold {
 			tp := &textProps{Color: r.color}
 			if r.bold {
@@ -241,7 +242,7 @@ func spansToChildren(spans []layout.Span, theme config.ThemeSpec) []any {
 			inner = &element{
 				Type:     "text",
 				Props:    tp,
-				Children: []any{r.text},
+				Children: []any{txt},
 			}
 		}
 		if r.href != "" {

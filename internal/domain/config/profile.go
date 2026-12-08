@@ -136,9 +136,9 @@ func DefaultTheme() ThemeSpec {
 			Model:     "bright_blue",
 			Project:   "cyan",
 			Git:       "magenta",
-			Muted:     "bright_black",
+			Muted:     "248",
 			Accent:    "bright_cyan",
-			Separator: "bright_black",
+			Separator: "242",
 			Number:    "bright_white",
 		},
 	}

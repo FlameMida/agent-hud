@@ -202,6 +202,48 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 		provider = "openai"
 		hostVersion = "0.174.0"
 	}
+	quotas := []hud.QuotaBucket{
+		{
+			ID:        "5h",
+			Label:     "5h",
+			Ratio:     hud.MetricRatio{UsedPct: 75, HasPct: true},
+			ResetText: "1h42m",
+		},
+		{
+			ID:        "7d",
+			Label:     "7d",
+			Ratio:     hud.MetricRatio{UsedPct: 31, HasPct: true},
+			ResetText: "4d",
+		},
+	}
+	if hostID == "agy" {
+		quotas = []hud.QuotaBucket{
+			{
+				ID:        "gemini-5h",
+				Label:     "gemini-5h",
+				Ratio:     hud.MetricRatio{UsedPct: 8, HasPct: true},
+				ResetText: "4h41m",
+			},
+			{
+				ID:        "gemini-weekly",
+				Label:     "gemini-weekly",
+				Ratio:     hud.MetricRatio{UsedPct: 62, HasPct: true},
+				ResetText: "4d",
+			},
+			{
+				ID:        "3p-5h",
+				Label:     "3p-5h",
+				Ratio:     hud.MetricRatio{UsedPct: 12, HasPct: true},
+				ResetText: "3h15m",
+			},
+			{
+				ID:        "3p-weekly",
+				Label:     "3p-weekly",
+				Ratio:     hud.MetricRatio{UsedPct: 24, HasPct: true},
+				ResetText: "5d",
+			},
+		}
+	}
 	return hud.CanonicalState{
 		HostID:      hostID,
 		WidthBudget: width,
@@ -234,20 +276,7 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 			DelLines:   12,
 			Dirty:      true,
 		},
-		Quotas: []hud.QuotaBucket{
-			{
-				ID:        "5h",
-				Label:     "5h",
-				Ratio:     hud.MetricRatio{UsedPct: 75, HasPct: true},
-				ResetText: "1h42m",
-			},
-			{
-				ID:        "7d",
-				Label:     "7d",
-				Ratio:     hud.MetricRatio{UsedPct: 31, HasPct: true},
-				ResetText: "4d",
-			},
-		},
+		Quotas:      quotas,
 		Tokens: &hud.TokenStats{
 			Total:       142_500,
 			Input:       118_000,

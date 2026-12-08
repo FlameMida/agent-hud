@@ -1,0 +1,110 @@
+package layout_test
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/maverick/agent-hud/internal/adapter/outbound/emitter/ansi"
+	"github.com/maverick/agent-hud/internal/adapter/outbound/i18n"
+	"github.com/maverick/agent-hud/internal/domain/config"
+	"github.com/maverick/agent-hud/internal/domain/hud"
+	"github.com/maverick/agent-hud/internal/domain/layout"
+)
+
+func TestLayoutPolishAgyQuotaGroupingNoDupEffortNarrow80AndMutedColor(t *testing.T) {
+	tr, err := i18n.NewEmbedTranslator("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := layout.NewBuilder(tr)
+	em := ansi.NewEmitter()
+
+	t.Run("no duplicate effort suffix when DisplayName already contains effort", func(t *testing.T) {
+		prof, _ := config.PresetProfile("full")
+		st := hud.CanonicalState{
+			HostID: "agy",
+			Model:  hud.ModelInfo{DisplayName: "Gemini 4 Neon (XHigh)", Effort: "xhigh"},
+		}
+		ir := b.Build(st, prof, 120)
+		plain := strings.Join(renderPlainRows(ir, 120), "\n")
+		if strings.Contains(plain, "(XHigh) (xhigh)") {
+			t.Fatalf("duplicate effort suffix should be suppressed, got: %q", plain)
+		}
+		if !strings.Contains(plain, "Gemini 4 Neon (XHigh)") {
+			t.Fatalf("expected model display name preserved, got: %q", plain)
+		}
+	})
+
+	t.Run("Agy Gemini 5h+weekly grouped together and 3P 5h+weekly grouped together", func(t *testing.T) {
+		prof, _ := config.PresetProfile("full")
+		prof.Locale = "zh-CN"
+		prof.Metrics.Modules = map[string]config.MetricDisplaySpec{
+			"quota": {BarStyle: "blocks"},
+		}
+		st := hud.CanonicalState{
+			HostID: "agy",
+			Quotas: []hud.QuotaBucket{
+				{ID: "gemini-5h", Label: "gemini-5h", Ratio: hud.MetricRatio{UsedPct: 8, HasPct: true}, ResetText: "4h41m"},
+				{ID: "gemini-weekly", Label: "gemini-weekly", Ratio: hud.MetricRatio{UsedPct: 62, HasPct: true}, ResetText: "4d"},
+				{ID: "3p-5h", Label: "3p-5h", Ratio: hud.MetricRatio{UsedPct: 0, HasPct: true}},
+				{ID: "3p-weekly", Label: "3p-weekly", Ratio: hud.MetricRatio{UsedPct: 0, HasPct: true}},
+			},
+		}
+		ir := b.Build(st, prof, 120)
+		rows := renderPlainRows(ir, 120)
+		if len(rows) < 2 {
+			t.Fatalf("expected 2 rows (Row 1 + Row 2 quotas), got %v", rows)
+		}
+		quotaRow := rows[1]
+		gIdx := strings.Index(quotaRow, "Gemini")
+		pIdx := strings.Index(quotaRow, "3P")
+		if gIdx < 0 || pIdx < 0 || gIdx >= pIdx {
+			t.Fatalf("expected Gemini group before 3P group, got: %q", quotaRow)
+		}
+		// Between Gemini and 3P should be both 8% (5h) and 62% (weekly), separated from 3P by │!
+		gemPart := quotaRow[gIdx:pIdx]
+		if !strings.Contains(gemPart, "8%") || !strings.Contains(gemPart, "62%") || !strings.Contains(gemPart, "│") {
+			t.Fatalf("expected Gemini 5h (8%%) and Gemini weekly (62%%) grouped together before separator │, got: %q", quotaRow)
+		}
+		tpPart := quotaRow[pIdx:]
+		if !strings.Contains(tpPart, "5小时") || !strings.Contains(tpPart, "7天") {
+			t.Fatalf("expected 3P 5小时 and 7天 grouped together, got: %q", tpPart)
+		}
+		if gotW := layout.MeasureVisibleWidth(quotaRow); gotW > 120 {
+			t.Fatalf("expected grouped 4-bucket Agy quota row <= 120 cols, got %d: %q", gotW, quotaRow)
+		}
+	})
+
+	t.Run("zh-CN full preset Narrow 80 Row 1 fits on a single right-aligned line without stacking", func(t *testing.T) {
+		prof, _ := config.PresetProfile("full")
+		prof.Locale = "zh-CN"
+		st := hud.CanonicalState{
+			HostID: "claude",
+			Status: hud.AgentStatus{State: "working"},
+			Model:  hud.ModelInfo{DisplayName: "Opus 4.6"},
+			Context: hud.MetricRatio{
+				Used: 100_000, Limit: 1_000_000, HasLimit: true, UsedPct: 10, HasPct: true,
+			},
+			Workspace:   hud.WorkspaceInfo{ProjectName: "agent-hud"},
+			Git:         &hud.GitInfo{Branch: "feat/hexagonal-ddd", Dirty: true},
+			DurationSec: 840,
+			Cost:        &hud.CostInfo{SessionUSD: 0.48, HasSession: true},
+		}
+		ir := b.Build(st, prof, 80)
+		out, err := em.Emit(ir, prof.EffectiveTheme(), 80)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimRight(string(out), "\n"), "\n")
+		if len(lines) != 1 {
+			t.Fatalf("expected Narrow 80 zh-CN Row 1 to stay on 1 single line (not wrap 14m | $0.48), got %d lines:\n%s", len(lines), string(out))
+		}
+	})
+
+	t.Run("DefaultTheme Muted color is legible neutral gray rather than dim bright_black", func(t *testing.T) {
+		def := config.DefaultTheme()
+		if def.Colors.Muted == "bright_black" || def.Colors.Muted == "" {
+			t.Fatalf("expected legible default Muted color (e.g. 248) instead of dim %q", def.Colors.Muted)
+		}
+	})
+}

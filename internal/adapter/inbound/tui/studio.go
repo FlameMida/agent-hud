@@ -582,6 +582,9 @@ func (m *StudioModel) View() tea.View {
 		} else {
 			bottomParts = append(bottomParts, m.styles.ToastOK.Render(toastLine))
 		}
+	} else {
+		// Always reserve a constant 1-line status/toast slot above the footer so neither the editor nor footer ever jumps.
+		bottomParts = append(bottomParts, "")
 	}
 	footer := m.styles.Footer.Width(w).MaxWidth(w).Render(
 		truncateVisible(tText(tr, loc, "tui.footer", "[1-7] Sections  [Ctrl+S] Save  [Ctrl+Z] Undo  [?] Help  [q] Quit"), w-2),
@@ -634,12 +637,18 @@ func (m *StudioModel) View() tea.View {
 			}
 		}
 		navStrip := wrapChips(navPills, w-2)
-		vpH := bodyH - blockLines(navStrip) - 1
-		if vpH < 3 {
-			vpH = 3
+		navH := blockLines(navStrip)
+		gapLine := "\n"
+		vpH := bodyH - navH
+		if vpH >= 4 {
+			gapLine = "\n\n"
+			vpH--
+		}
+		if vpH < 1 {
+			vpH = 1
 		}
 		rawSec := m.renderActiveSection(secKeys[m.activeSection], secDescKeys[m.activeSection], w-2)
-		workspace = navStrip + "\n\n" + m.renderEditorViewport(rawSec, w-2, vpH)
+		workspace = navStrip + gapLine + m.renderEditorViewport(rawSec, w-2, vpH)
 	} else {
 		const navW = 26
 		var navLines []string

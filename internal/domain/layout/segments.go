@@ -170,7 +170,7 @@ func renderModel(rc renderCtx) (SegmentNode, bool) {
 	}
 	text := name
 	if !rc.narrow && !rc.compact {
-		if m.Effort != "" {
+		if m.Effort != "" && !strings.Contains(strings.ToLower(text), "("+strings.ToLower(m.Effort)+")") {
 			text += " (" + m.Effort + ")"
 		}
 		if m.FastMode {
@@ -249,7 +249,7 @@ func renderGit(rc renderCtx) (SegmentNode, bool) {
 	prefix := rc.icon("⎇ ", "git:")
 
 	if rc.narrow || rc.compact {
-		maxLen := 14
+		maxLen := 11
 		if rc.compact && !rc.narrow {
 			maxLen = 20
 		}
@@ -322,13 +322,31 @@ func renderQuota(rc renderCtx) (SegmentNode, bool) {
 		sep = rc.icon(" │ ", " | ")
 	}
 
+	buckets := groupQuotasByFamily(rc.state.Quotas, rc)
+	useCompactBar := rc.narrow
+	if !useCompactBar && len(buckets) >= 3 && (rc.profile.Metrics.Modules == nil || rc.profile.Metrics.Modules["quota"].BarWidth <= 0) {
+		// Use compact 5-cell bars when rendering 3+ quota buckets (e.g. Agy Gemini + 3P pairs) unless barWidth was explicitly customized.
+		useCompactBar = true
+	}
+
 	var spans []Span
-	for i, q := range rc.state.Quotas {
+	prevFamily := ""
+	for i, q := range buckets {
+		fam, win := quotaFamilyAndWindow(q, rc)
+		sameFamily := i > 0 && fam != "" && fam == prevFamily
+
 		if i > 0 {
-			spans = append(spans, Span{Kind: SpanText, Text: sep, Role: RoleSeparator})
+			if sameFamily {
+				spans = append(spans, Span{Kind: SpanText, Text: "  ", Role: RoleMuted})
+			} else {
+				spans = append(spans, Span{Kind: SpanText, Text: sep, Role: RoleSeparator})
+			}
 		}
-		label := quotaLabel(q, rc)
-		spans = append(spans, Span{Kind: SpanText, Text: label + " ", Role: RoleMuted})
+
+		if fam != "" && !sameFamily {
+			spans = append(spans, Span{Kind: SpanText, Text: fam + " ", Role: RoleAccent})
+		}
+		spans = append(spans, Span{Kind: SpanText, Text: win + " ", Role: RoleMuted})
 		role := thresholdColor(q.Ratio.UsedPct, rc.thresholds.Quota)
 
 		qSpec := spec
@@ -337,7 +355,7 @@ func renderQuota(rc renderCtx) (SegmentNode, bool) {
 			qSpec.BarStyle = "none"
 			qSpec.ValueFormat = "percent"
 		}
-		node := FormatMetric(q.Ratio, qSpec, rc.narrow, rc.ascii)
+		node := FormatMetric(q.Ratio, qSpec, useCompactBar, rc.ascii)
 		spans = append(spans, node.ApplyRole(role)...)
 
 		if !rc.narrow && !rc.compact {
@@ -349,22 +367,71 @@ func renderQuota(rc renderCtx) (SegmentNode, bool) {
 				spans = append(spans, Span{Kind: SpanText, Text: " (" + resetStr + ")", Role: RoleMuted})
 			}
 		}
+		prevFamily = fam
 	}
 	return SegmentNode{ID: "quota", Spans: spans}, true
 }
 
-func quotaLabel(q hud.QuotaBucket, rc renderCtx) string {
-	switch strings.ToLower(q.ID) {
-	case "5h", "five_hour":
-		return rc.hudLabel("hud.q5h", "5h")
-	case "7d", "seven_day":
-		return rc.hudLabel("hud.q7d", "7d")
+func quotaFamilyAndWindow(q hud.QuotaBucket, rc renderCtx) (family string, window string) {
+	low := strings.ToLower(strings.TrimSpace(q.ID))
+	norm := strings.ReplaceAll(low, "_", "-")
+	q5h := rc.hudLabel("hud.q5h", "5h")
+	q7d := rc.hudLabel("hud.q7d", "7d")
+	switch {
+	case strings.Contains(norm, "gemini") && strings.Contains(norm, "5h"):
+		return "Gemini", q5h
+	case strings.Contains(norm, "gemini") && (strings.Contains(norm, "weekly") || strings.Contains(norm, "7d")):
+		return "Gemini", q7d
+	case strings.Contains(norm, "3p") && strings.Contains(norm, "5h"):
+		return "3P", q5h
+	case strings.Contains(norm, "3p") && (strings.Contains(norm, "weekly") || strings.Contains(norm, "7d")):
+		return "3P", q7d
+	case low == "5h" || low == "five_hour":
+		return "", q5h
+	case low == "7d" || low == "seven_day":
+		return "", q7d
 	default:
 		if q.Label != "" {
-			return q.Label
+			return "", q.Label
 		}
-		return q.ID
+		return "", q.ID
 	}
+}
+
+func groupQuotasByFamily(in []hud.QuotaBucket, rc renderCtx) []hud.QuotaBucket {
+	hasFamily := false
+	for _, q := range in {
+		if fam, _ := quotaFamilyAndWindow(q, rc); fam != "" {
+			hasFamily = true
+			break
+		}
+	}
+	if !hasFamily {
+		return in
+	}
+	var gemini5h, gemini7d, third5h, third7d, rest []hud.QuotaBucket
+	for _, q := range in {
+		low := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(q.ID)), "_", "-")
+		switch {
+		case strings.Contains(low, "gemini") && strings.Contains(low, "5h"):
+			gemini5h = append(gemini5h, q)
+		case strings.Contains(low, "gemini") && (strings.Contains(low, "weekly") || strings.Contains(low, "7d")):
+			gemini7d = append(gemini7d, q)
+		case strings.Contains(low, "3p") && strings.Contains(low, "5h"):
+			third5h = append(third5h, q)
+		case strings.Contains(low, "3p") && (strings.Contains(low, "weekly") || strings.Contains(low, "7d")):
+			third7d = append(third7d, q)
+		default:
+			rest = append(rest, q)
+		}
+	}
+	out := make([]hud.QuotaBucket, 0, len(in))
+	out = append(out, gemini5h...)
+	out = append(out, gemini7d...)
+	out = append(out, third5h...)
+	out = append(out, third7d...)
+	out = append(out, rest...)
+	return out
 }
 
 func renderCache(rc renderCtx) (SegmentNode, bool) {

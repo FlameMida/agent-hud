@@ -67,7 +67,7 @@ var SeparatorPresets = []string{" │ ", " · ", " / ", " | "}
 // ColorPresets lists quick ANSI/hex choices for color slot cycling.
 var ColorPresets = []string{
 	"bright_green", "bright_yellow", "bright_red", "bright_blue",
-	"cyan", "magenta", "bright_black", "bright_cyan", "bright_white",
+	"cyan", "magenta", "248", "242", "bright_black", "bright_cyan", "bright_white",
 	"#7aa2f7", "#9ece6a", "#e0af68", "#f7768e", "#bb9af7", "#7dcfff",
 }
 

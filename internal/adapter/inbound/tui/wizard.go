@@ -10,6 +10,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/huh/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/maverick/agent-hud/internal/domain/config"
 	"github.com/maverick/agent-hud/internal/port"
@@ -617,6 +618,10 @@ func (m *WizardModel) View() tea.View {
 	if w <= 0 {
 		w = 120
 	}
+	h := m.height
+	if h <= 0 {
+		h = 36
+	}
 
 	header := m.styles.HeaderBar.Width(w).Render(
 		m.styles.Title.Render(tText(tr, loc, "wizard.title", "agent-hud Setup Wizard")) +
@@ -653,7 +658,22 @@ func (m *WizardModel) View() tea.View {
 		true,
 	)
 
-	var body string
+	errLine := ""
+	if m.errMsg != "" {
+		errLine = m.styles.ToastErr.Render(truncateVisible(" "+m.errMsg, w-2))
+	}
+	footer := m.styles.Footer.Width(w).MaxWidth(w).Render(
+		truncateVisible(tText(tr, loc, "wizard.footer", "[↑/↓] Select  [Space] Toggle  [Enter] Next  [g] Config Studio  [Esc] Cancel"), w-2),
+	)
+	bottomBlock := errLine + "\n" + footer
+	bottomH := blockLines(bottomBlock)
+	topH := blockLines(header) + blockLines(stepper) + blockLines(previewStr)
+	bodyH := h - topH - bottomH
+	if bodyH < 4 {
+		bodyH = 4
+	}
+
+	var parts []string
 	if m.foreignConfirmOpen {
 		boxW := minInt(w-6, 76)
 		if boxW < 36 {
@@ -670,18 +690,30 @@ func (m *WizardModel) View() tea.View {
 			m.styles.ChipActive.Render(tText(tr, loc, "wizard.foreign_confirm.decline", "[N] Keep Untouched")),
 			m.styles.Chip.Render(tText(tr, loc, "wizard.foreign_confirm.back", "[Esc] Back to Step 5")),
 		}, "\n")
-		body = m.styles.ModalBox.Width(boxW).Render(content)
-	} else if m.form != nil {
-		body = m.form.View()
+		modalBox := m.styles.ModalBox.Width(boxW).Render(content)
+		if blockLines(modalBox) <= bodyH {
+			parts = []string{header, stepper, previewStr, lipgloss.Place(w, bodyH, lipgloss.Center, lipgloss.Center, modalBox), bottomBlock}
+		} else {
+			availNoPreview := h - blockLines(header) - blockLines(stepper) - bottomH
+			if availNoPreview < blockLines(modalBox) {
+				availNoPreview = blockLines(modalBox)
+			}
+			parts = []string{header, stepper, lipgloss.Place(w, availNoPreview, lipgloss.Center, lipgloss.Center, modalBox), bottomBlock}
+		}
+	} else {
+		formStr := ""
+		if m.form != nil {
+			formStr = m.form.View()
+		}
+		if bodyH >= 2 {
+			formStr = "\n" + formStr
+		}
+		if fl := strings.Split(formStr, "\n"); len(fl) > bodyH {
+			formStr = strings.Join(fl[:bodyH], "\n")
+		}
+		body := lipgloss.Place(w, bodyH, lipgloss.Left, lipgloss.Top, formStr)
+		parts = []string{header, stepper, previewStr, body, bottomBlock}
 	}
-
-	parts := []string{header, stepper, previewStr, "", body}
-	if m.errMsg != "" {
-		parts = append(parts, m.styles.ToastErr.Render(" "+m.errMsg))
-	}
-	parts = append(parts, m.styles.Footer.Width(w).Render(
-		truncateVisible(tText(tr, loc, "wizard.footer", "[↑/↓] Select  [Space] Toggle  [Enter] Next  [g] Config Studio  [Esc] Cancel"), w-2),
-	))
 
 	v := tea.NewView(strings.Join(parts, "\n"))
 	v.AltScreen = true

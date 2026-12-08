@@ -133,6 +133,7 @@ type agyQuotaBucket struct {
 	UsedPercentage    *float64 `json:"used_percentage"`
 	ResetTime         string   `json:"reset_time"`
 	ResetInSec        int64    `json:"reset_in_sec"`
+	ResetInSeconds    int64    `json:"reset_in_seconds"`
 	LeftText          string   `json:"left_text"`
 }
 
@@ -278,7 +279,10 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 			if !hasPct && strings.TrimSpace(b.LeftText) == "" {
 				continue
 			}
-			resetSec := b.ResetInSec
+			resetSec := b.ResetInSeconds
+			if resetSec <= 0 {
+				resetSec = b.ResetInSec
+			}
 			if resetSec <= 0 && b.ResetTime != "" {
 				if ts, err := time.Parse(time.RFC3339, b.ResetTime); err == nil {
 					if d := time.Until(ts); d > 0 {
@@ -399,11 +403,20 @@ func shortVimMode(m string) string {
 }
 
 func normalizeQuotaID(k string) string {
-	low := strings.ToLower(k)
+	low := strings.ToLower(strings.TrimSpace(k))
+	norm := strings.ReplaceAll(low, "_", "-")
 	switch {
-	case low == "five_hour" || strings.Contains(low, "5h"):
+	case strings.Contains(norm, "gemini") && strings.Contains(norm, "5h"):
+		return "gemini-5h"
+	case strings.Contains(norm, "gemini") && (strings.Contains(norm, "weekly") || strings.Contains(norm, "7d")):
+		return "gemini-weekly"
+	case strings.Contains(norm, "3p") && strings.Contains(norm, "5h"):
+		return "3p-5h"
+	case strings.Contains(norm, "3p") && (strings.Contains(norm, "weekly") || strings.Contains(norm, "7d")):
+		return "3p-weekly"
+	case low == "five_hour" || low == "5h":
 		return "5h"
-	case low == "seven_day" || strings.Contains(low, "7d"):
+	case low == "seven_day" || low == "7d" || low == "weekly":
 		return "7d"
 	default:
 		return k
@@ -413,11 +426,19 @@ func normalizeQuotaID(k string) string {
 func quotaOrder(k string) string {
 	id := normalizeQuotaID(k)
 	switch id {
+	case "gemini-5h":
+		return "0_0_" + k
+	case "gemini-weekly":
+		return "0_1_" + k
+	case "3p-5h":
+		return "1_0_" + k
+	case "3p-weekly":
+		return "1_1_" + k
 	case "5h":
-		return "0_" + k
+		return "2_0_" + k
 	case "7d":
-		return "1_" + k
+		return "2_1_" + k
 	default:
-		return "2_" + k
+		return "3_" + k
 	}
 }

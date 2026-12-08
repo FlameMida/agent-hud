@@ -275,6 +275,10 @@ func (m *InspectModel) View() tea.View {
 	if w <= 0 {
 		w = 120
 	}
+	h := m.height
+	if h <= 0 {
+		h = 34
+	}
 
 	pollBadge := m.styles.ChipLocked.Render(tText(tr, loc, "inspect.polling.off", "Auto-Refresh 1s: PAUSED"))
 	if m.autoPoll && !m.reducedMotion {
@@ -322,9 +326,25 @@ func (m *InspectModel) View() tea.View {
 	}
 	filterBar := wrapChips(filterPills, w-2)
 
-	footer := m.styles.Footer.Width(w).Render(
+	footer := m.styles.Footer.Width(w).MaxWidth(w).Render(
 		truncateVisible(tText(tr, loc, "inspect.footer", "[0-5] Filter  [←/→] Session  [j/k] Scroll  [p] Poll  [r] Refresh  [q/Esc/Enter] Close"), w-2),
 	)
+
+	bodyW := w - 4
+	if bodyW < 40 {
+		bodyW = 40
+	}
+	vpH := h - blockLines(header) - blockLines(sessBar) - blockLines(filterBar) - blockLines(footer)
+	if vpH < 4 {
+		vpH = 4
+	}
+	if m.vp.Width() != bodyW {
+		m.vp.SetWidth(bodyW)
+		m.vp.SetContent(m.renderSections(bodyW))
+	}
+	if m.vp.Height() != vpH {
+		m.vp.SetHeight(vpH)
+	}
 
 	viewStr := strings.Join([]string{
 		header,
@@ -523,8 +543,8 @@ func (m *InspectModel) renderSections(cardW int) string {
 			eRows = append(eRows, fmt.Sprintf("  MCP: servers=%d  errors=%d", st.MCP.ServerCount, st.MCP.ErrorCount))
 		}
 		if st.Memory != nil {
-			eRows = append(eRows, fmt.Sprintf("  %s: %.1f%% (%d/%d %s)",
-				tText(tr, loc, "inspect.label.memory", "Memory"), st.Memory.UsedPct, st.Memory.Used, st.Memory.Limit, st.Memory.Unit))
+			eRows = append(eRows, fmt.Sprintf("  %s: %s",
+				tText(tr, loc, "inspect.label.memory", "Memory"), formatMemoryRatio(st.Memory)))
 		}
 		cards = append(cards, m.styles.RowCard.Width(boxW).Render(strings.Join(eRows, "\n")))
 	}
@@ -638,11 +658,33 @@ func FormatInspectPlain(report port.InspectReport, tr port.Translator, locale st
 			fmt.Fprintf(&b, "  Env: sandbox=%v rules=%d hooks=%d\n", st.Env.SandboxOn, st.Env.RuleFiles, st.Env.HookCount)
 		}
 		if st.Memory != nil {
-			fmt.Fprintf(&b, "  Memory: %.1f%% (%d/%d %s)\n", st.Memory.UsedPct, st.Memory.Used, st.Memory.Limit, st.Memory.Unit)
+			fmt.Fprintf(&b, "  Memory: %s\n", formatMemoryRatio(st.Memory))
 		}
 	}
 
 	return b.String()
+}
+
+func formatMemoryRatio(m *hud.MetricRatio) string {
+	if m == nil {
+		return ""
+	}
+	if strings.EqualFold(strings.TrimSpace(m.Unit), "bytes") {
+		const (
+			gib = 1 << 30
+			mib = 1 << 20
+		)
+		if m.Limit >= gib || m.Used >= gib {
+			return fmt.Sprintf("%.1f%% (%.1f/%.1f GB)", m.UsedPct, float64(m.Used)/gib, float64(m.Limit)/gib)
+		}
+		if m.Limit >= mib || m.Used >= mib {
+			return fmt.Sprintf("%.1f%% (%.0f/%.0f MB)", m.UsedPct, float64(m.Used)/mib, float64(m.Limit)/mib)
+		}
+	}
+	if strings.TrimSpace(m.Unit) != "" {
+		return fmt.Sprintf("%.1f%% (%d/%d %s)", m.UsedPct, m.Used, m.Limit, m.Unit)
+	}
+	return fmt.Sprintf("%.1f%% (%d/%d)", m.UsedPct, m.Used, m.Limit)
 }
 
 func formatQuotaPlain(q hud.QuotaBucket) string {
