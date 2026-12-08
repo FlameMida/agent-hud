@@ -62,6 +62,10 @@ lookup_builtin_sha256() {
   arch="$3"
   case "${ver}:${os}:${arch}" in
     # Release builds populate exact 64-hex SHA-256 digests here before publishing tags.
+    "1.0.0:darwin:amd64") echo "0abc870ab1176abbe0db3f4f4db81f434130c0a853b9476f7ab7a82e1ae56a29" ;;
+    "1.0.0:darwin:arm64") echo "fee7d0a37fa73e943dd4acf68f7473db46681f3b3edd421e38ff8f319e300af7" ;;
+    "1.0.0:linux:amd64") echo "4fb2081bd16ecaff1f2732d6b0e13f865e6fd4dda6d4e7c59c956974274e8bad" ;;
+    "1.0.0:linux:arm64") echo "4b923634faf195cf59b08bb9c8322c9bc0f939707b0791b53a5cae7d9d4ef5e2" ;;
     *) echo "" ;;
   esac
 }
@@ -73,6 +77,10 @@ lookup_builtin_archive_sha256() {
   arch="$3"
   case "${ver}:${os}:${arch}" in
     # Release builds populate exact 64-hex archive SHA-256 digests here before publishing tags.
+    "1.0.0:darwin:amd64") echo "e1b58f67f5d98aa2f4be6463a46ee55d038d3d625ae636d660ebd44ba333068d" ;;
+    "1.0.0:darwin:arm64") echo "5fbc2726fa8b4005eff1a4258f3af26e57f8f8721f85506e8e3b9bbee5e99790" ;;
+    "1.0.0:linux:amd64") echo "c6c9f243ef79dedae5992e762b6bea4dfb4f291eb9507269c41ddb81c1d169e7" ;;
+    "1.0.0:linux:arm64") echo "04bce9e57e62f8e3801e5d430d1c0d222d59eef92768412b4bb01c580091c583" ;;
     *) echo "" ;;
   esac
 }

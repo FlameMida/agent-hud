@@ -36,9 +36,15 @@ $Arch = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture 
 $NpmArch = if ($Arch -eq "amd64") { "x64" } else { "arm64" }
 
 # Built-in release binary SHA-256 table (populated per tagged release by `bump-version.py --embed-checksums`).
-$BuiltinChecksums = @{}
+$BuiltinChecksums = @{
+    "1.0.0:windows:amd64" = "00f1ca39b50778f2e5c5225cc8a035f9ab982979db4213e5090981d014f3084b"
+    "1.0.0:windows:arm64" = "670adab20abd4929445e81cfa53be21739b8f09a7dfffad5ad13a53c9835403a"
+}
 # Built-in release archive (.zip) SHA-256 table (populated per tagged release by `bump-version.py --embed-checksums`).
-$BuiltinArchiveChecksums = @{}
+$BuiltinArchiveChecksums = @{
+    "1.0.0:windows:amd64" = "85a24bb932954a7cf5bdc72b983a7d0dfdc24303cf278690f6af6cc5fca381d8"
+    "1.0.0:windows:arm64" = "af8ca066bffec62398f68d2731aea7148e3f0c3d3b596cf556be055fb1c57819"
+}
 
 $ExpectedBinSha = if ($env:AGENT_HUD_EXPECTED_SHA256) { $env:AGENT_HUD_EXPECTED_SHA256 } else { $BuiltinChecksums["${Version}:windows:${Arch}"] }
 $ExpectedArchiveSha = if ($env:AGENT_HUD_EXPECTED_ARCHIVE_SHA256) { $env:AGENT_HUD_EXPECTED_ARCHIVE_SHA256 } else { $BuiltinArchiveChecksums["${Version}:windows:${Arch}"] }
