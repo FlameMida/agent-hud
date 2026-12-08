@@ -3,7 +3,11 @@
 </p>
 
 <p align="center">
-  <img src="./assets/readme/ja/hero.svg" width="100%" alt="agent-hud — Claude Code・Antigravity CLI・Pi・Codex CLI を一つの設定で統合するモジュール式 HUD と TUI スタジオ。">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/ja/hero-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/ja/hero-light.svg">
+    <img src="./assets/readme/ja/hero-light.svg" width="100%" alt="agent-hud — Claude Code・Antigravity CLI・Pi・Codex CLI を一つの設定で統合するモジュール式 HUD と TUI スタジオ。">
+  </picture>
 </p>
 
 **`agent-hud`** は、複数のターミナル向け AI コーディングエージェントに共通の高速・モジュール式 HUD ステータスラインを提供する **単一ゼロ依存・静的 Go バイナリ**（約 `7.4 MB`、`CGO_ENABLED=0`、6 プラットフォーム対応）です。**ネットワーク通信ゼロ**・**追加 LLM トークン消費ゼロ** で動作します。
@@ -13,7 +17,11 @@
 ---
 
 <p align="center">
-  <img src="./assets/readme/ja/section-01.svg" width="100%" alt="01 — 実機起動ショーケース（full プリセット）：全 4 エージェント実機画面・Config Studio・セッションインスペクタ。">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/ja/section-01-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/ja/section-01-light.svg">
+    <img src="./assets/readme/ja/section-01-light.svg" width="100%" alt="01 — 実機起動ショーケース（full プリセット）：全 4 エージェント実機画面・Config Studio・セッションインスペクタ。">
+  </picture>
 </p>
 
 以下はすべて iTerm2 上でデフォルトの **`full`** プリセットを実機起動したスクリーンショットです。対応する全 4 エージェントと TUI ツールを収録しています。
@@ -71,7 +79,11 @@ Agy の残量比率（`remaining_fraction`）クォータを自動正規化し�
 ---
 
 <p align="center">
-  <img src="./assets/readme/ja/section-02.svg" width="100%" alt="02 — 各 Agent へのインストール方法（ネイティブプラグイン優先・スタンドアロン導入対応）。">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/ja/section-02-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/ja/section-02-light.svg">
+    <img src="./assets/readme/ja/section-02-light.svg" width="100%" alt="02 — 各 Agent へのインストール方法（ネイティブプラグイン優先・スタンドアロン導入対応）。">
+  </picture>
 </p>
 
 すべての対応エージェントは**各ネイティブのプラグイン／パッケージ機能**から導入でき、スタンドアロン Go バイナリによる安全な組み込み（`wire`）も備えています。既存のサードパーティ `statusLine` / `status_line_provider` を**無断上書きすることは決してなく**、置換前に自動バックアップを作成し `unwire` で無損失に復元できます。
@@ -150,11 +162,19 @@ agent-hud unwire --host <claude|agy|pi|codex>
 ---
 
 <p align="center">
-  <img src="./assets/readme/ja/section-03.svg" width="100%" alt="03 — 主な機能とヘキサゴナルアーキテクチャ。">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/ja/section-03-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/ja/section-03-light.svg">
+    <img src="./assets/readme/ja/section-03-light.svg" width="100%" alt="03 — 主な機能とヘキサゴナルアーキテクチャ。">
+  </picture>
 </p>
 
 <p align="center">
-  <img src="./assets/readme/ja/architecture.svg" width="100%" alt="4 つの Agent CLI ホストが共通の Go レンダリングコア（Normalizers・Lazy Collectors・LayoutIR・ANSI/UiTree Emitters）および TUI・JSONC ストレージと連携するヘキサゴナルアーキテクチャ図。">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/ja/architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/ja/architecture-light.svg">
+    <img src="./assets/readme/ja/architecture-light.svg" width="100%" alt="4 つの Agent CLI ホストが共通の Go レンダリングコア（Normalizers・Lazy Collectors・LayoutIR・ANSI/UiTree Emitters）および TUI・JSONC ストレージと連携するヘキサゴナルアーキテクチャ図。">
+  </picture>
 </p>
 
 ### 主な機能
@@ -168,6 +188,16 @@ agent-hud unwire --host <claude|agy|pi|codex>
 | **無損失 JSONC ＆ セキュリティ** | `hujson` CST によるコメント保持編集、排他ロック＋SHA-256 楽観ロック、書き込み前の `.undo.jsonc` 自動退避、JSON Schema（`schemas/config.schema.json`）対応。プロジェクト単位の `.agent-hud.jsonc` からは実行コマンドを伴う `customSegments` を厳格にブロックします。 |
 | **5 言語 i18n ＆ CJK 幅計算** | `en`・`zh-CN`・`zh-TW`・`ja`・`ko` の全カタログをバイナリ内蔵。UI 言語（`locale`）と HUD 短縮ラベル（`hudLocale`）を独立設定可能で、`~/.config/agent-hud/locales/*.json` による外部上書きと `rivo/uniseg` の正確な東アジア文字幅計算に対応。 |
 | **ゼロ依存・高パフォーマンス** | 純静的 Go 1.27（`CGO_ENABLED=0`、6 プラットフォーム約 7.1–7.9 MB）。`encoding/json/v2`＋`jsontext` ストリーミングによる高速 JSONL／`UiTree` 処理、バイトオフセット増分カーソル、ロックレス読み取り専用 Git プローブを備え、外部ランタイムも通信も不要です。 |
+
+### 組み込みプリセット比較
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/ja/presets-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/ja/presets-light.svg">
+    <img src="./assets/readme/ja/presets-light.svg" width="100%" alt="full（3 行）・compact（2 行）・minimal（1 行）・zen（1 行）の 4 種のプリセット構成と狭い端末幅での自動非表示ルール比較図。">
+  </picture>
+</p>
 
 ### CLI リファレンス
 
@@ -185,7 +215,11 @@ agent-hud unwire --host <claude|agy|pi|codex>
 ---
 
 <p align="center">
-  <img src="./assets/readme/ja/section-04.svg" width="100%" alt="04 — 謝辞・参考プロジェクト。">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/ja/section-04-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/ja/section-04-light.svg">
+    <img src="./assets/readme/ja/section-04-light.svg" width="100%" alt="04 — 謝辞・参考プロジェクト。">
+  </picture>
 </p>
 
 `agent-hud` の設計と実装は、以下の素晴らしいオープンソースプロジェクトおよび Go ライブラリから多くの着想を得ています。心より感謝いたします。
@@ -198,7 +232,11 @@ agent-hud unwire --host <claude|agy|pi|codex>
 ---
 
 <p align="center">
-  <img src="./assets/readme/ja/section-05.svg" width="100%" alt="05 — コントリビュート・フィードバックガイド。">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/ja/section-05-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/ja/section-05-light.svg">
+    <img src="./assets/readme/ja/section-05-light.svg" width="100%" alt="05 — コントリビュート・フィードバックガイド。">
+  </picture>
 </p>
 
 バグ報告、機能提案、翻訳改善、新しい Agent CLI ホストアダプターの PR を歓迎します。
