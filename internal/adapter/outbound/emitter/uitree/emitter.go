@@ -5,8 +5,8 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/maverick/agent-hud/internal/domain/config"
-	"github.com/maverick/agent-hud/internal/domain/layout"
+	"github.com/FlameMida/agent-hud/internal/domain/config"
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
 )
 
 type uiChild struct {

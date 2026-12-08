@@ -11,11 +11,11 @@ import (
 
 	"github.com/rivo/uniseg"
 
-	"github.com/maverick/agent-hud/internal/adapter/outbound/emitter/ansi"
-	"github.com/maverick/agent-hud/internal/adapter/outbound/i18n"
-	"github.com/maverick/agent-hud/internal/domain/config"
-	"github.com/maverick/agent-hud/internal/domain/hud"
-	"github.com/maverick/agent-hud/internal/domain/layout"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/emitter/ansi"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/i18n"
+	"github.com/FlameMida/agent-hud/internal/domain/config"
+	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
 )
 
 var ansiRE = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)

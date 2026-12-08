@@ -4,9 +4,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/maverick/agent-hud/internal/domain/config"
-	"github.com/maverick/agent-hud/internal/domain/hud"
-	"github.com/maverick/agent-hud/internal/domain/layout"
+	"github.com/FlameMida/agent-hud/internal/domain/config"
+	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
 )
 
 func renderPlainRows(ir layout.LayoutIR, widthBudget int) []string {

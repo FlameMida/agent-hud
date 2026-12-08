@@ -7,11 +7,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maverick/agent-hud/internal/adapter/outbound/collector/transcript"
-	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/cache"
-	"github.com/maverick/agent-hud/internal/app"
-	"github.com/maverick/agent-hud/internal/domain/hud"
-	"github.com/maverick/agent-hud/internal/port"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/collector/transcript"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/cache"
+	"github.com/FlameMida/agent-hud/internal/app"
+	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 func TestReviewFixesInspectNoDoubleMCPErrorAndExpiredSnapshotFilter(t *testing.T) {

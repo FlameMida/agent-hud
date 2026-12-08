@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/maverick/agent-hud/schemas/config.schema.json",
+  "$id": "https://github.com/FlameMida/agent-hud/schemas/config.schema.json",
   "title": "agent-hud Configuration",
   "description": "Configuration schema for agent-hud global config.jsonc and workspace .agent-hud.jsonc",
   "type": "object",

@@ -4,8 +4,8 @@ import (
 	"context"
 	"strings"
 
-	"github.com/maverick/agent-hud/internal/domain/config"
-	"github.com/maverick/agent-hud/internal/port"
+	"github.com/FlameMida/agent-hud/internal/domain/config"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 // PreviewDock renders the top full-width dual-width (Wide 120 + Narrow 80), 4-host,

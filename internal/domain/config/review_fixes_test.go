@@ -3,7 +3,7 @@ package config_test
 import (
 	"testing"
 
-	"github.com/maverick/agent-hud/internal/domain/config"
+	"github.com/FlameMida/agent-hud/internal/domain/config"
 )
 
 func TestRejectDeeplyNestedHostOverridesCustomSegmentsAndMergeAllHostOverrides(t *testing.T) {

@@ -9,7 +9,7 @@ import (
 
 	"github.com/rivo/uniseg"
 
-	"github.com/maverick/agent-hud/internal/domain/config"
+	"github.com/FlameMida/agent-hud/internal/domain/config"
 )
 
 // renderFormRow enforces deterministic 2-column grid alignment on standard terminals (width >= 90)

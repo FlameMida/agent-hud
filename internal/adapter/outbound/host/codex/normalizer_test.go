@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maverick/agent-hud/internal/adapter/outbound/host/codex"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/codex"
 )
 
 func TestCodexFullSnapshotNormalization(t *testing.T) {

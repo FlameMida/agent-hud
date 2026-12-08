@@ -3,7 +3,7 @@ package agy_test
 import (
 	"testing"
 
-	"github.com/maverick/agent-hud/internal/adapter/outbound/host/agy"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/agy"
 )
 
 func TestAgyNormalizerQuotaFamilyGroupingAndDistinctIDs(t *testing.T) {

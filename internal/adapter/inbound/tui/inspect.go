@@ -10,8 +10,8 @@ import (
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/maverick/agent-hud/internal/domain/hud"
-	"github.com/maverick/agent-hud/internal/port"
+	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 const inspectPollInterval = 1 * time.Second

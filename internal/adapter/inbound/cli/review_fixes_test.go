@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maverick/agent-hud/internal/adapter/inbound/cli"
+	"github.com/FlameMida/agent-hud/internal/adapter/inbound/cli"
 )
 
 func TestRenderExitsZeroWithinBudgetWhenStdinStallsAfterFirstByte(t *testing.T) {

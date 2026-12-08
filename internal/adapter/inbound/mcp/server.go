@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/maverick/agent-hud/internal/port"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 const (

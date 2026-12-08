@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/maverick/agent-hud/internal/domain/config"
-	"github.com/maverick/agent-hud/internal/domain/hud"
-	"github.com/maverick/agent-hud/internal/domain/layout"
-	"github.com/maverick/agent-hud/internal/port"
+	"github.com/FlameMida/agent-hud/internal/domain/config"
+	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 // PreviewService renders deterministic sample states using effective config.jsonc plus CLI overrides.

@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/maverick/agent-hud/internal/port"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 // DoctorService orchestrates environment, configuration, security, daemon, and smoke checks.

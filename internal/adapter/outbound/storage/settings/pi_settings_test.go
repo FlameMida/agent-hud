@@ -7,8 +7,8 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/settings"
-	"github.com/maverick/agent-hud/internal/port"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/settings"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 func TestPiSettingsWireUnwirePreservesObjectsAndCustomDir(t *testing.T) {
@@ -164,10 +164,10 @@ func TestPiSettingsSSHUserInfoTildeAndObjectUpdate(t *testing.T) {
 	store := settings.NewJSONSettingsStore(settings.WithEnv(env))
 	sp := filepath.Join(piDir, "settings.json")
 
-	// Case 1: ssh://git@github.com/maverick/agent-hud.git & https://user@github.com/maverick/agent-hud.git@v1 & ~/my-tilde-checkout
+	// Case 1: ssh://git@github.com/FlameMida/agent-hud.git & https://user@github.com/FlameMida/agent-hud.git@v1 & ~/my-tilde-checkout
 	for _, src := range []string{
-		"ssh://git@github.com/maverick/agent-hud.git",
-		"https://user@github.com/maverick/agent-hud.git@v1",
+		"ssh://git@github.com/FlameMida/agent-hud.git",
+		"https://user@github.com/FlameMida/agent-hud.git@v1",
 		"~/my-tilde-checkout",
 	} {
 		if err := os.WriteFile(sp, []byte(`{"packages":["`+src+`","npm:other-pkg"]}`), 0o600); err != nil {

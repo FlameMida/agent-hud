@@ -13,9 +13,9 @@ import (
 
 	"github.com/rivo/uniseg"
 
-	"github.com/maverick/agent-hud/internal/adapter/inbound/cli"
-	"github.com/maverick/agent-hud/internal/adapter/inbound/daemon"
-	"github.com/maverick/agent-hud/internal/port"
+	"github.com/FlameMida/agent-hud/internal/adapter/inbound/cli"
+	"github.com/FlameMida/agent-hud/internal/adapter/inbound/daemon"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 func TestCLIPreviewHostPiWidthBudget(t *testing.T) {

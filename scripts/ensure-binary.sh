@@ -118,7 +118,7 @@ if [ -z "${AGENT_HUD_DOWNLOAD_URL:-}" ]; then
 fi
 
 # 2. Download from GitHub Releases (or AGENT_HUD_DOWNLOAD_URL override) and fail-closed verify SHA-256.
-DOWNLOAD_URL="${AGENT_HUD_DOWNLOAD_URL:-https://github.com/maverick/agent-hud/releases/download/v${VERSION}/agent-hud-${OS}-${ARCH}}"
+DOWNLOAD_URL="${AGENT_HUD_DOWNLOAD_URL:-https://github.com/FlameMida/agent-hud/releases/download/v${VERSION}/agent-hud-${OS}-${ARCH}}"
 DOWNLOAD_OK=0
 if command -v curl >/dev/null 2>&1; then
   if curl -fsSL --connect-timeout 5 --max-time 30 -o "$TMP_BIN" "$DOWNLOAD_URL" 2>/dev/null; then
@@ -148,7 +148,7 @@ if command -v go >/dev/null 2>&1 && [ -f "${REPO_ROOT}/go.mod" ] && [ -d "${REPO
   (
     cd "$REPO_ROOT"
     CGO_ENABLED=0 go build -trimpath \
-      -ldflags "-s -w -X github.com/maverick/agent-hud/internal/adapter/inbound/cli.Version=${VERSION}" \
+      -ldflags "-s -w -X github.com/FlameMida/agent-hud/internal/adapter/inbound/cli.Version=${VERSION}" \
       -o "$TMP_BIN" ./cmd/agent-hud
   )
   chmod 700 "$TMP_BIN"

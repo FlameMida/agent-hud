@@ -5,7 +5,7 @@ import (
 
 	"charm.land/lipgloss/v2"
 
-	"github.com/maverick/agent-hud/internal/port"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 func renderModalOverlay(tr port.Translator, styles ThemeStyles, locale, kind string, width int) string {

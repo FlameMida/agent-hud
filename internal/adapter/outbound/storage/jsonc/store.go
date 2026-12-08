@@ -14,14 +14,14 @@ import (
 
 	"github.com/tailscale/hujson"
 
-	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/paths"
-	"github.com/maverick/agent-hud/internal/domain/config"
-	"github.com/maverick/agent-hud/internal/port"
-	"github.com/maverick/agent-hud/schemas"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
+	"github.com/FlameMida/agent-hud/internal/domain/config"
+	"github.com/FlameMida/agent-hud/internal/port"
+	"github.com/FlameMida/agent-hud/schemas"
 )
 
 const (
-	defaultSchemaURL      = "https://github.com/maverick/agent-hud/schemas/config.schema.json"
+	defaultSchemaURL      = "https://github.com/FlameMida/agent-hud/schemas/config.schema.json"
 	defaultConfigHeader   = "// agent-hud configuration (JSONC — comments are preserved on edits)\n"
 	defaultConfigTemplate = `// agent-hud configuration (JSONC — comments are preserved on CLI edits)
 {

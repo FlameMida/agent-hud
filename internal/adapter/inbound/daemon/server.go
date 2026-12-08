@@ -16,8 +16,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/paths"
-	"github.com/maverick/agent-hud/internal/port"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 const (

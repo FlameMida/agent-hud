@@ -6,8 +6,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/maverick/agent-hud/internal/domain/config"
-	"github.com/maverick/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/domain/config"
+	"github.com/FlameMida/agent-hud/internal/domain/hud"
 )
 
 // FormatMetric formats a ratio/capacity metric along orthogonal valueFormat x barStyle dimensions.

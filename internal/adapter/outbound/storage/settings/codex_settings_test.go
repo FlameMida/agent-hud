@@ -10,8 +10,8 @@ import (
 
 	"github.com/BurntSushi/toml"
 
-	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/settings"
-	"github.com/maverick/agent-hud/internal/port"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/settings"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 func TestCodexWireUnwirePreservesCommentsProtectsForeignAndRestoresBackup(t *testing.T) {

@@ -5,8 +5,8 @@ import (
 	"math"
 	"strings"
 
-	"github.com/maverick/agent-hud/internal/domain/config"
-	"github.com/maverick/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/domain/config"
+	"github.com/FlameMida/agent-hud/internal/domain/hud"
 )
 
 type renderCtx struct {

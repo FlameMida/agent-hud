@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-const modulePrefix = "github.com/maverick/agent-hud/"
+const modulePrefix = "github.com/FlameMida/agent-hud/"
 
 func TestASTArchitectureBoundaries(t *testing.T) {
 	fset := token.NewFileSet()

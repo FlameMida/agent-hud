@@ -3,7 +3,7 @@ package hud_test
 import (
 	"testing"
 
-	"github.com/maverick/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/domain/hud"
 )
 
 func TestCanonicalProviderMapping(t *testing.T) {

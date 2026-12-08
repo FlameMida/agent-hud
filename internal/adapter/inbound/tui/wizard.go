@@ -12,11 +12,11 @@ import (
 	"charm.land/huh/v2"
 	"charm.land/lipgloss/v2"
 
-	"github.com/maverick/agent-hud/internal/domain/config"
-	"github.com/maverick/agent-hud/internal/port"
+	"github.com/FlameMida/agent-hud/internal/domain/config"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
-const wizardSchemaURL = "https://github.com/maverick/agent-hud/schemas/config.schema.json"
+const wizardSchemaURL = "https://github.com/FlameMida/agent-hud/schemas/config.schema.json"
 
 type filteringField interface {
 	GetFiltering() bool

@@ -80,10 +80,10 @@
 
 ```sh
 # 方式 A：透過 Claude Code 原生外掛市場安裝（推薦）
-/plugin install agent-hud --marketplace maverick/agent-hud
+/plugin install agent-hud --marketplace FlameMida/agent-hud
 
 # 方式 B：獨立安裝執行檔並安全綁定
-git clone https://github.com/maverick/agent-hud.git && cd agent-hud
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
 ./scripts/install.sh
 agent-hud wire --host claude
 ```
@@ -94,10 +94,10 @@ agent-hud wire --host claude
 
 ```sh
 # 方式 A：透過 Agy 原生外掛安裝（推薦）
-agy plugin install https://github.com/maverick/agent-hud
+agy plugin install https://github.com/FlameMida/agent-hud
 
 # 方式 B：獨立安裝執行檔並安全綁定
-git clone https://github.com/maverick/agent-hud.git && cd agent-hud
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
 ./scripts/install.sh
 agent-hud wire --host agy
 ```
@@ -108,10 +108,10 @@ agent-hud wire --host agy
 # 方式 A：透過 Pi 原生套件安裝（推薦）
 pi install npm:agent-hud
 # 或直接自 GitHub 儲存庫安裝：
-pi install git:github.com/maverick/agent-hud
+pi install git:github.com/FlameMida/agent-hud
 
 # 方式 B：將本機目錄安全綁定至 ~/.pi/agent/settings.json
-git clone https://github.com/maverick/agent-hud.git && cd agent-hud
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
 ./scripts/install.sh
 agent-hud wire --host pi --package-dir "$(pwd)"
 ```
@@ -120,11 +120,11 @@ agent-hud wire --host pi --package-dir "$(pwd)"
 
 ```sh
 # 方式 A：透過 Codex 原生外掛市場安裝（推薦）
-codex plugin marketplace add https://github.com/maverick/agent-hud
+codex plugin marketplace add https://github.com/FlameMida/agent-hud
 codex plugin add agent-hud@agent-hud
 
 # 方式 B：獨立安裝執行檔並安全寫入 ~/.codex/config.toml
-git clone https://github.com/maverick/agent-hud.git && cd agent-hud
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
 ./scripts/install.sh
 agent-hud wire --host codex
 ```

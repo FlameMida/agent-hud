@@ -36,7 +36,7 @@ Always invoke the deterministic `agent-hud` binary (installed at `${XDG_DATA_HOM
 
 ## Pi-Specific Integration
 
-- **Install natively**: `pi install npm:agent-hud` or `pi install git:github.com/maverick/agent-hud` (or `agent-hud wire --host pi --package-dir <path>` for a local checkout).
+- **Install natively**: `pi install npm:agent-hud` or `pi install git:github.com/FlameMida/agent-hud` (or `agent-hud wire --host pi --package-dir <path>` for a local checkout).
 - **Live Surface Switching in Pi**: Run `/agent-hud footer` (default, replaces built-in footer), `/agent-hud below` (`belowEditor` widget), `/agent-hud above` (`aboveEditor` widget), `/agent-hud off` (restores built-in footer and disconnects daemon), `/agent-hud status`, or `/agent-hud reload`.
 
 ## Codex-Specific Integration

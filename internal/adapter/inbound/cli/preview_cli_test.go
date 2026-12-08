@@ -8,7 +8,7 @@ import (
 
 	"github.com/rivo/uniseg"
 
-	"github.com/maverick/agent-hud/internal/adapter/inbound/cli"
+	"github.com/FlameMida/agent-hud/internal/adapter/inbound/cli"
 )
 
 func TestPreviewPresetsAndInvalidFlagExitCode(t *testing.T) {

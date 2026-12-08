@@ -8,10 +8,10 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/maverick/agent-hud/internal/adapter/inbound/tui"
-	"github.com/maverick/agent-hud/internal/adapter/outbound/i18n"
-	"github.com/maverick/agent-hud/internal/domain/hud"
-	"github.com/maverick/agent-hud/internal/port"
+	"github.com/FlameMida/agent-hud/internal/adapter/inbound/tui"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/i18n"
+	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 type stubInspectUseCase struct {

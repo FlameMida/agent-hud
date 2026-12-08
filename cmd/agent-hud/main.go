@@ -5,7 +5,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/maverick/agent-hud/internal/adapter/inbound/cli"
+	"github.com/FlameMida/agent-hud/internal/adapter/inbound/cli"
 )
 
 func main() {

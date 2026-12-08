@@ -3,11 +3,11 @@
   "version": "0.1.0",
   "description": "Zero-dependency Go multi-host HUD statusline engine for Claude Code and Antigravity CLI with 2D layout, orthogonal metric bars, lossless JSONC config, and 5-language i18n.",
   "author": {
-    "name": "maverick",
-    "url": "https://github.com/maverick/agent-hud"
+    "name": "FlameMida",
+    "url": "https://github.com/FlameMida/agent-hud"
   },
-  "homepage": "https://github.com/maverick/agent-hud",
-  "repository": "https://github.com/maverick/agent-hud",
+  "homepage": "https://github.com/FlameMida/agent-hud",
+  "repository": "https://github.com/FlameMida/agent-hud",
   "license": "GPL-3.0-only",
   "keywords": [
     "statusline",

@@ -7,8 +7,8 @@ import (
 
 	"github.com/rivo/uniseg"
 
-	"github.com/maverick/agent-hud/internal/domain/config"
-	"github.com/maverick/agent-hud/internal/domain/layout"
+	"github.com/FlameMida/agent-hud/internal/domain/config"
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
 )
 
 const sgrReset = "\x1b[0m"

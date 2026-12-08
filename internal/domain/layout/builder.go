@@ -3,8 +3,8 @@ package layout
 import (
 	"strings"
 
-	"github.com/maverick/agent-hud/internal/domain/config"
-	"github.com/maverick/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/domain/config"
+	"github.com/FlameMida/agent-hud/internal/domain/hud"
 )
 
 // Builder constructs an emitter-agnostic LayoutIR from CanonicalState and Profile.

@@ -52,7 +52,7 @@ try {
         }
     }
 
-    $Url = if ($env:AGENT_HUD_DOWNLOAD_URL) { $env:AGENT_HUD_DOWNLOAD_URL } else { "https://github.com/maverick/agent-hud/releases/download/v$Version/agent-hud-windows-$Arch.exe" }
+    $Url = if ($env:AGENT_HUD_DOWNLOAD_URL) { $env:AGENT_HUD_DOWNLOAD_URL } else { "https://github.com/FlameMida/agent-hud/releases/download/v$Version/agent-hud-windows-$Arch.exe" }
     $Downloaded = $false
     try {
         Invoke-WebRequest -Uri $Url -OutFile $TmpBin -TimeoutSec 30 -UseBasicParsing
@@ -72,7 +72,7 @@ try {
         Push-Location $RepoRoot
         try {
             $env:CGO_ENABLED = "0"
-            & go build -trimpath -ldflags "-s -w -X github.com/maverick/agent-hud/internal/adapter/inbound/cli.Version=$Version" -o $TmpBin ./cmd/agent-hud
+            & go build -trimpath -ldflags "-s -w -X github.com/FlameMida/agent-hud/internal/adapter/inbound/cli.Version=$Version" -o $TmpBin ./cmd/agent-hud
             if ($LASTEXITCODE -ne 0) { throw "go build failed" }
         } finally {
             Pop-Location

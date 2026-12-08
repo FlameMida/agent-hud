@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/maverick/agent-hud/internal/adapter/outbound/collector/transcript"
-	"github.com/maverick/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/collector/transcript"
+	"github.com/FlameMida/agent-hud/internal/domain/hud"
 )
 
 func buildBenchTranscriptFile(b *testing.B, lineCount int) (string, int64) {
@@ -32,7 +32,7 @@ func buildBenchTranscriptFile(b *testing.B, lineCount int) (string, int64) {
 				i/60, i%60, 14000+i*100, 310+i*8, 92000+i*250, i, strings.Repeat("x", 256), i)
 		default:
 			fmt.Fprintf(&sb,
-				`{"type":"user","timestamp":"2026-12-08T00:%02d:%02dZ","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_%04d","is_error":false,"content":"ok github.com/maverick/agent-hud/internal/domain/layout 1.24s"}]}}`+"\n",
+				`{"type":"user","timestamp":"2026-12-08T00:%02d:%02dZ","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_%04d","is_error":false,"content":"ok github.com/FlameMida/agent-hud/internal/domain/layout 1.24s"}]}}`+"\n",
 				i/60, i%60, i-1)
 		}
 	}

@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maverick/agent-hud/internal/adapter/outbound/host/pi"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/pi"
 )
 
 func TestPiNormalizerRateLimitFamiliesAndRetryAfter(t *testing.T) {

@@ -3,7 +3,7 @@ package ansi
 import (
 	"strings"
 
-	"github.com/maverick/agent-hud/internal/domain/layout"
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
 )
 
 // SanitizeText removes 7-bit/8-bit terminal escape sequences (CSI, OSC, DCS, SOS, PM, APC),

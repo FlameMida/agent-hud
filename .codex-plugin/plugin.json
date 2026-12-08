@@ -3,11 +3,11 @@
   "version": "0.1.0",
   "description": "Zero-dependency Go multi-host HUD statusline engine for Claude Code, Antigravity CLI, Pi, and Codex CLI.",
   "author": {
-    "name": "maverick",
-    "url": "https://github.com/maverick/agent-hud"
+    "name": "FlameMida",
+    "url": "https://github.com/FlameMida/agent-hud"
   },
-  "homepage": "https://github.com/maverick/agent-hud",
-  "repository": "https://github.com/maverick/agent-hud",
+  "homepage": "https://github.com/FlameMida/agent-hud",
+  "repository": "https://github.com/FlameMida/agent-hud",
   "license": "GPL-3.0-only",
   "keywords": [
     "statusline",
@@ -23,12 +23,12 @@
     "displayName": "Agent HUD",
     "shortDescription": "Modular HUD statusline engine for Codex CLI",
     "longDescription": "Zero-refresh-token Go MCP statusline provider for Codex CLI with version-gated multi-line UiTree layout, orthogonal metric bars, cross-host quota/cost sharing, lossless JSONC configuration, and 5-language i18n.",
-    "developerName": "maverick",
+    "developerName": "FlameMida",
     "category": "Developer Tools",
     "capabilities": [
       "Read"
     ],
-    "websiteURL": "https://github.com/maverick/agent-hud",
+    "websiteURL": "https://github.com/FlameMida/agent-hud",
     "defaultPrompt": [
       "/agent-hud",
       "/agent-hud preview --host codex"

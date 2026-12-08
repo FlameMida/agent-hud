@@ -1,4 +1,4 @@
-module github.com/maverick/agent-hud
+module github.com/FlameMida/agent-hud
 
 go 1.27.4
 

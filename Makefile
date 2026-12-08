@@ -1,5 +1,5 @@
 VERSION ?= 0.1.0
-LDFLAGS := -s -w -X github.com/maverick/agent-hud/internal/adapter/inbound/cli.Version=$(VERSION)
+LDFLAGS := -s -w -X github.com/FlameMida/agent-hud/internal/adapter/inbound/cli.Version=$(VERSION)
 DIST_DIR := dist
 
 .PHONY: build test vet build-all checksums validate-plugins changelog release-dry-run clean

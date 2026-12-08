@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/paths"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
 )
 
 func TestRuntimeSocketPathCrossPlatformAndLongFallback(t *testing.T) {

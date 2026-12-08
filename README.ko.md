@@ -80,10 +80,10 @@ Agy의 잔여 비율(`remaining_fraction`) 쿼터를 자동 정규화하여 **`G
 
 ```sh
 # 방법 A: Claude Code 네이티브 플러그인 (권장)
-/plugin install agent-hud --marketplace maverick/agent-hud
+/plugin install agent-hud --marketplace FlameMida/agent-hud
 
 # 방법 B: 독립 바이너리 설치 + 안전 연동
-git clone https://github.com/maverick/agent-hud.git && cd agent-hud
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
 ./scripts/install.sh
 agent-hud wire --host claude
 ```
@@ -94,10 +94,10 @@ agent-hud wire --host claude
 
 ```sh
 # 방법 A: Agy 네이티브 플러그인 (권장)
-agy plugin install https://github.com/maverick/agent-hud
+agy plugin install https://github.com/FlameMida/agent-hud
 
 # 방법 B: 독립 바이너리 설치 + 안전 연동
-git clone https://github.com/maverick/agent-hud.git && cd agent-hud
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
 ./scripts/install.sh
 agent-hud wire --host agy
 ```
@@ -108,10 +108,10 @@ agent-hud wire --host agy
 # 방법 A: Pi 네이티브 패키지 (권장)
 pi install npm:agent-hud
 # 또는 GitHub 저장소에서 직접 설치:
-pi install git:github.com/maverick/agent-hud
+pi install git:github.com/FlameMida/agent-hud
 
 # 방법 B: 로컬 체크아웃을 ~/.pi/agent/settings.json에 안전 연동
-git clone https://github.com/maverick/agent-hud.git && cd agent-hud
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
 ./scripts/install.sh
 agent-hud wire --host pi --package-dir "$(pwd)"
 ```
@@ -120,11 +120,11 @@ agent-hud wire --host pi --package-dir "$(pwd)"
 
 ```sh
 # 방법 A: Codex 네이티브 플러그인 마켓플레이스 (권장)
-codex plugin marketplace add https://github.com/maverick/agent-hud
+codex plugin marketplace add https://github.com/FlameMida/agent-hud
 codex plugin add agent-hud@agent-hud
 
 # 방법 B: 독립 바이너리 설치 + ~/.codex/config.toml 안전 연동
-git clone https://github.com/maverick/agent-hud.git && cd agent-hud
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
 ./scripts/install.sh
 agent-hud wire --host codex
 ```

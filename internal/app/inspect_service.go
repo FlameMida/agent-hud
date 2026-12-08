@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/maverick/agent-hud/internal/domain/hud"
-	"github.com/maverick/agent-hud/internal/port"
+	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 // InspectService implements port.InspectUseCase by loading recent render snapshots,

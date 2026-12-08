@@ -3,9 +3,9 @@ package uitree_test
 import (
 	"testing"
 
-	"github.com/maverick/agent-hud/internal/adapter/outbound/emitter/uitree"
-	"github.com/maverick/agent-hud/internal/domain/config"
-	"github.com/maverick/agent-hud/internal/domain/layout"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/emitter/uitree"
+	"github.com/FlameMida/agent-hud/internal/domain/config"
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
 )
 
 func buildBenchLayoutIR() layout.LayoutIR {
@@ -24,7 +24,7 @@ func buildBenchLayoutIR() layout.LayoutIR {
 						{Kind: layout.SpanText, Text: "10%", Role: layout.RoleOK},
 						{Kind: layout.SpanText, Text: " (100k/1M)", Role: layout.RoleMuted},
 					}},
-					{ID: "project", Spans: []layout.Span{{Kind: layout.SpanLink, Text: "agent-hud", URL: "https://github.com/maverick/agent-hud", Role: layout.RoleProject}}},
+					{ID: "project", Spans: []layout.Span{{Kind: layout.SpanLink, Text: "agent-hud", URL: "https://github.com/FlameMida/agent-hud", Role: layout.RoleProject}}},
 					{ID: "git", Spans: []layout.Span{
 						{Kind: layout.SpanText, Text: "⎇ main [+2 !3 ↑1]", Role: layout.RoleGit},
 						{Kind: layout.SpanText, Text: " +48", Role: layout.RoleOK},

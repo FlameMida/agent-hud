@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/settings"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/settings"
 )
 
 func TestHostSettingsInspectDetectedFlag(t *testing.T) {

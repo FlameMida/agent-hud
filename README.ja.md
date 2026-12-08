@@ -80,10 +80,10 @@ Agy の残量比率（`remaining_fraction`）クォータを自動正規化し�
 
 ```sh
 # 方法 A：Claude Code ネイティブプラグイン（推奨）
-/plugin install agent-hud --marketplace maverick/agent-hud
+/plugin install agent-hud --marketplace FlameMida/agent-hud
 
 # 方法 B：スタンドアロン導入＋安全ワイヤリング
-git clone https://github.com/maverick/agent-hud.git && cd agent-hud
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
 ./scripts/install.sh
 agent-hud wire --host claude
 ```
@@ -94,10 +94,10 @@ agent-hud wire --host claude
 
 ```sh
 # 方法 A：Agy ネイティブプラグイン（推奨）
-agy plugin install https://github.com/maverick/agent-hud
+agy plugin install https://github.com/FlameMida/agent-hud
 
 # 方法 B：スタンドアロン導入＋安全ワイヤリング
-git clone https://github.com/maverick/agent-hud.git && cd agent-hud
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
 ./scripts/install.sh
 agent-hud wire --host agy
 ```
@@ -108,10 +108,10 @@ agent-hud wire --host agy
 # 方法 A：Pi ネイティブパッケージ（推奨）
 pi install npm:agent-hud
 # GitHub リポジトリから直接インストールする場合：
-pi install git:github.com/maverick/agent-hud
+pi install git:github.com/FlameMida/agent-hud
 
 # 方法 B：ローカルチェックアウトを ~/.pi/agent/settings.json に安全登録
-git clone https://github.com/maverick/agent-hud.git && cd agent-hud
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
 ./scripts/install.sh
 agent-hud wire --host pi --package-dir "$(pwd)"
 ```
@@ -120,11 +120,11 @@ agent-hud wire --host pi --package-dir "$(pwd)"
 
 ```sh
 # 方法 A：Codex ネイティブプラグインマーケットプレイス（推奨）
-codex plugin marketplace add https://github.com/maverick/agent-hud
+codex plugin marketplace add https://github.com/FlameMida/agent-hud
 codex plugin add agent-hud@agent-hud
 
 # 方法 B：スタンドアロン導入＋ ~/.codex/config.toml への安全登録
-git clone https://github.com/maverick/agent-hud.git && cd agent-hud
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
 ./scripts/install.sh
 agent-hud wire --host codex
 ```

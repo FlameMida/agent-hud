@@ -9,12 +9,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/maverick/agent-hud/internal/adapter/inbound/cli"
-	"github.com/maverick/agent-hud/internal/adapter/inbound/tui"
-	"github.com/maverick/agent-hud/internal/adapter/outbound/i18n"
-	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/cache"
-	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/jsonc"
-	"github.com/maverick/agent-hud/internal/app"
+	"github.com/FlameMida/agent-hud/internal/adapter/inbound/cli"
+	"github.com/FlameMida/agent-hud/internal/adapter/inbound/tui"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/i18n"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/cache"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/jsonc"
+	"github.com/FlameMida/agent-hud/internal/app"
 )
 
 func TestReviewFixesCLICorruptSetupGuardAndConfiguredInspectLocale(t *testing.T) {

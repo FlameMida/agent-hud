@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/maverick/agent-hud/internal/adapter/inbound/cli"
+	"github.com/FlameMida/agent-hud/internal/adapter/inbound/cli"
 )
 
 func TestCLIDaemonRejectsNonPositiveIdleTimeout(t *testing.T) {

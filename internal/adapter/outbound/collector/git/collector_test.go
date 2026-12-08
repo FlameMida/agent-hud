@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	gitcol "github.com/maverick/agent-hud/internal/adapter/outbound/collector/git"
-	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/cache"
-	"github.com/maverick/agent-hud/internal/domain/hud"
+	gitcol "github.com/FlameMida/agent-hud/internal/adapter/outbound/collector/git"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/cache"
+	"github.com/FlameMida/agent-hud/internal/domain/hud"
 )
 
 func runGitCmd(t *testing.T, dir string, args ...string) {

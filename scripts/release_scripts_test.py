@@ -233,7 +233,7 @@ class ReleaseScriptsTest(unittest.TestCase):
                 "--date",
                 "2026-12-08",
                 "--repo-url",
-                "https://github.com/maverick/agent-hud",
+                "https://github.com/FlameMida/agent-hud",
                 "--checksums",
                 str(chk),
                 "--notes-out",
@@ -248,7 +248,7 @@ class ReleaseScriptsTest(unittest.TestCase):
             self.assertIn("### Features", notes_text)
             self.assertIn("### Performance", notes_text)
             self.assertIn("### Bug Fixes", notes_text)
-            self.assertIn("[#14](https://github.com/maverick/agent-hud/pull/14)", notes_text)
+            self.assertIn("[#14](https://github.com/FlameMida/agent-hud/pull/14)", notes_text)
             self.assertIn("### CI & Release", notes_text)
             self.assertIn("### Documentation", notes_text)
             self.assertNotIn("chore(release)", notes_text)

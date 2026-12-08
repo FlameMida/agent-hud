@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/cache"
-	"github.com/maverick/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/cache"
+	"github.com/FlameMida/agent-hud/internal/domain/hud"
 )
 
 func almostEqual(a, b float64) bool {

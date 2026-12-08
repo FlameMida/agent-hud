@@ -97,7 +97,7 @@ def infer_repo_url(repo_root: pathlib.Path, explicit: str) -> str:
         return f"https://github.com/{slug}"
     if remote.startswith("https://") or remote.startswith("http://"):
         return remote.removesuffix(".git").rstrip("/")
-    return "https://github.com/maverick/agent-hud"
+    return "https://github.com/FlameMida/agent-hud"
 
 
 def collect_commits(repo_root: pathlib.Path, from_tag: str, to_ref: str) -> list[CommitItem]:

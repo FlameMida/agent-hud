@@ -80,10 +80,10 @@ Every supported agent can be installed through its **native plugin/package chann
 
 ```sh
 # Option A: Native Claude Code plugin (recommended)
-/plugin install agent-hud --marketplace maverick/agent-hud
+/plugin install agent-hud --marketplace FlameMida/agent-hud
 
 # Option B: Standalone binary + safe wiring
-git clone https://github.com/maverick/agent-hud.git && cd agent-hud
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
 ./scripts/install.sh
 agent-hud wire --host claude
 ```
@@ -94,10 +94,10 @@ agent-hud wire --host claude
 
 ```sh
 # Option A: Native Agy plugin (recommended)
-agy plugin install https://github.com/maverick/agent-hud
+agy plugin install https://github.com/FlameMida/agent-hud
 
 # Option B: Standalone binary + safe wiring
-git clone https://github.com/maverick/agent-hud.git && cd agent-hud
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
 ./scripts/install.sh
 agent-hud wire --host agy
 ```
@@ -108,10 +108,10 @@ agent-hud wire --host agy
 # Option A: Native Pi package (recommended)
 pi install npm:agent-hud
 # Or install directly from GitHub:
-pi install git:github.com/maverick/agent-hud
+pi install git:github.com/FlameMida/agent-hud
 
 # Option B: Wire a local checkout into ~/.pi/agent/settings.json
-git clone https://github.com/maverick/agent-hud.git && cd agent-hud
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
 ./scripts/install.sh
 agent-hud wire --host pi --package-dir "$(pwd)"
 ```
@@ -120,11 +120,11 @@ agent-hud wire --host pi --package-dir "$(pwd)"
 
 ```sh
 # Option A: Native Codex plugin marketplace (recommended)
-codex plugin marketplace add https://github.com/maverick/agent-hud
+codex plugin marketplace add https://github.com/FlameMida/agent-hud
 codex plugin add agent-hud@agent-hud
 
 # Option B: Standalone binary + safe ~/.codex/config.toml wiring
-git clone https://github.com/maverick/agent-hud.git && cd agent-hud
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
 ./scripts/install.sh
 agent-hud wire --host codex
 ```

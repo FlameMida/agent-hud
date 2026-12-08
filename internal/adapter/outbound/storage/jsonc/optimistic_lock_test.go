@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/maverick/agent-hud/internal/domain/config"
-	"github.com/maverick/agent-hud/internal/port"
+	"github.com/FlameMida/agent-hud/internal/domain/config"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 func TestOptimisticLockConflictForceSaveAndCommentPreservation(t *testing.T) {

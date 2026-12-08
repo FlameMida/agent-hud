@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/maverick/agent-hud/internal/adapter/outbound/emitter/uitree"
-	"github.com/maverick/agent-hud/internal/domain/config"
-	"github.com/maverick/agent-hud/internal/domain/layout"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/emitter/uitree"
+	"github.com/FlameMida/agent-hud/internal/domain/config"
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
 )
 
 func TestUiTreeSpacingUsesGap1AndTrimsOuterSpaces(t *testing.T) {

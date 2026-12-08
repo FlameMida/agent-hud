@@ -8,16 +8,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maverick/agent-hud/internal/adapter/outbound/emitter/ansi"
-	"github.com/maverick/agent-hud/internal/adapter/outbound/host/codex"
-	"github.com/maverick/agent-hud/internal/adapter/outbound/host/pi"
-	"github.com/maverick/agent-hud/internal/adapter/outbound/i18n"
-	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/cache"
-	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/jsonc"
-	"github.com/maverick/agent-hud/internal/app"
-	"github.com/maverick/agent-hud/internal/domain/hud"
-	"github.com/maverick/agent-hud/internal/domain/layout"
-	"github.com/maverick/agent-hud/internal/port"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/emitter/ansi"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/codex"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/pi"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/i18n"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/cache"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/jsonc"
+	"github.com/FlameMida/agent-hud/internal/app"
+	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 func TestCodexFullSnapshotAndFiveMinuteProviderQuotaSharing(t *testing.T) {

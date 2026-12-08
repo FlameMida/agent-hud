@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/maverick/agent-hud/internal/adapter/inbound/cli"
+	"github.com/FlameMida/agent-hud/internal/adapter/inbound/cli"
 )
 
 func TestCLIMCPSubcommandSmokeAndBadArgs(t *testing.T) {

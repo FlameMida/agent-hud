@@ -8,14 +8,14 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/maverick/agent-hud/internal/adapter/inbound/tui"
-	"github.com/maverick/agent-hud/internal/adapter/outbound/emitter/ansi"
-	"github.com/maverick/agent-hud/internal/adapter/outbound/i18n"
-	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/jsonc"
-	"github.com/maverick/agent-hud/internal/app"
-	"github.com/maverick/agent-hud/internal/domain/hud"
-	"github.com/maverick/agent-hud/internal/domain/layout"
-	"github.com/maverick/agent-hud/internal/port"
+	"github.com/FlameMida/agent-hud/internal/adapter/inbound/tui"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/emitter/ansi"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/i18n"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/jsonc"
+	"github.com/FlameMida/agent-hud/internal/app"
+	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 func footerLineIdx(view string, needle string) (idx int, total int) {

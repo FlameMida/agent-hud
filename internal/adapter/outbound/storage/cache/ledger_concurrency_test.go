@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/maverick/agent-hud/internal/adapter/outbound/storage/cache"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/cache"
 )
 
 func TestCostLedgerHostIsolationCapAndFlush(t *testing.T) {

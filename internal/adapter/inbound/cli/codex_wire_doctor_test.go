@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/maverick/agent-hud/internal/adapter/inbound/cli"
-	"github.com/maverick/agent-hud/internal/port"
+	"github.com/FlameMida/agent-hud/internal/adapter/inbound/cli"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 func TestCLIDoctorAllHostsAndCodexFeatureFlagDiagnostics(t *testing.T) {

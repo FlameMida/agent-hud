@@ -5,8 +5,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/maverick/agent-hud/internal/domain/config"
-	"github.com/maverick/agent-hud/internal/domain/layout"
+	"github.com/FlameMida/agent-hud/internal/domain/config"
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
 )
 
 var validCodexNamedColors = map[string]bool{
