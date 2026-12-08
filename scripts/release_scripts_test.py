@@ -285,19 +285,47 @@ class ReleaseScriptsTest(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0)
 
-    def test_generate_changelog_groups_commits_and_is_idempotent(self) -> None:
+    def test_generate_changelog_groups_commits_filters_noise_and_is_idempotent(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = init_temp_repo(pathlib.Path(td))
             for fname, msg in [
+                ("f1.txt", "feat(T02): add orthogonal metric bars and presets"),
+                ("f2.txt", "feat(T03,tui): implement live dual-width preview"),
+                ("f3.txt", "feat: [T04] wire config studio"),
+                ("f4.txt", "polish: use two-tone █░ default bar"),
                 ("p.txt", "perf(uitree): direct jsontext encoding (-31% latency)"),
+                ("s.txt", "sec(config): reject symlink traversal on save"),
                 ("b.txt", "fix(pi): atomic multi-row first paint (#14)"),
-                ("c.txt", "ci(release): add automated v1.0.0 pipeline"),
+                ("b2.txt", "fix(regression): preserve host MCP server count"),
+                ("b3.txt", "fix(docs): merge dark/light SVGs into adaptive assets"),
                 ("d.txt", "docs(readme): add 5-language visual showcase"),
-                ("n.txt", "chore(release): v1.0.0"),
+                # Internal / noisy commits that must be filtered out:
+                ("skip1.txt", "ci(release): add automated v1.0.0 pipeline"),
+                ("skip2.txt", "test(git): replace flaky concurrency test"),
+                ("skip3.txt", "fix(test): JSON-escape Windows temp paths"),
+                ("skip4.txt", "fix(review): resolve high/medium review findings"),
+                ("skip5.txt", "docs(plan): add #4 tui-configurator TDD plan"),
+                ("skip6.txt", "docs(spec): add #4 design spec and ADR"),
+                ("skip7.txt", "docs(acceptance): save #4 acceptance report"),
+                ("skip8.txt", "docs(delivery): mark roadmap #4 delivered"),
+                ("skip9.txt", "chore(release): v1.0.0"),
+                ("skip10.txt", "refactor(core): extract internal helper"),
+                ("skip11.txt", "feat(tui): internal experiment [skip changelog]"),
+                ("skip12.txt", "WIP temporary checkpoint"),
             ]:
                 (repo / fname).write_text(msg + "\n", encoding="utf-8")
                 git(repo, "add", fname)
                 git(repo, "commit", "-m", msg)
+
+            # Commit with footer opt-out must also be skipped.
+            (repo / "skip13.txt").write_text("skip footer\n", encoding="utf-8")
+            git(repo, "add", "skip13.txt")
+            git(repo, "commit", "-m", "feat(cli): temporary debug knob\n\nChangelog: ignore")
+
+            # Breaking change must never be skipped even on an internal type.
+            (repo / "brk.txt").write_text("break\n", encoding="utf-8")
+            git(repo, "add", "brk.txt")
+            git(repo, "commit", "-m", "refactor(config)!: drop legacy v0 schema")
 
             chk = repo / "checksums.txt"
             chk.write_text(f"{'a' * 64}  agent-hud-darwin-arm64\n", encoding="utf-8")
@@ -326,14 +354,49 @@ class ReleaseScriptsTest(unittest.TestCase):
 
             notes_text = notes.read_text(encoding="utf-8")
             self.assertIn("## Agent HUD v1.0.0", notes_text)
+            self.assertIn("### Breaking Changes", notes_text)
+            self.assertIn("- **config**: Drop legacy v0 schema", notes_text)
+            self.assertIn("### Security", notes_text)
             self.assertIn("### Features", notes_text)
+            self.assertIn("- Add orthogonal metric bars and presets", notes_text)
+            self.assertIn("- **tui**: Implement live dual-width preview", notes_text)
+            self.assertIn("- Wire config studio", notes_text)
+            self.assertIn("- Use two-tone █░ default bar", notes_text)
             self.assertIn("### Performance", notes_text)
             self.assertIn("### Bug Fixes", notes_text)
             self.assertIn("[#14](https://github.com/FlameMida/agent-hud/pull/14)", notes_text)
-            self.assertIn("### CI & Release", notes_text)
+            self.assertIn("- Preserve host MCP server count", notes_text)
             self.assertIn("### Documentation", notes_text)
-            self.assertNotIn("chore(release)", notes_text)
-            self.assertIn("Verification & Checksums (SHA-256)", notes_text)
+            self.assertIn("- Merge dark/light SVGs into adaptive assets", notes_text)
+            self.assertIn("- **readme**: Add 5-language visual showcase", notes_text)
+
+            # Task IDs and internal workflow noise must NEVER appear.
+            for forbidden in [
+                "T02",
+                "T03",
+                "T04",
+                "**regression**",
+                "**docs**:",
+                "### CI & Release",
+                "### Maintenance",
+                "chore(release)",
+                "flaky concurrency",
+                "Windows temp paths",
+                "review findings",
+                "TDD plan",
+                "design spec",
+                "acceptance report",
+                "roadmap #4",
+                "extract internal helper",
+                "internal experiment",
+                "temporary debug knob",
+                "WIP temporary",
+            ]:
+                self.assertNotIn(forbidden, notes_text)
+
+            # Checksums should be collapsed in a <details> block.
+            self.assertIn("<details>", notes_text)
+            self.assertIn("<summary>Verification &amp; Checksums (SHA-256)</summary>", notes_text)
             self.assertIn("a" * 64, notes_text)
 
             # Running a second time for the same version must NOT duplicate the heading!
@@ -341,6 +404,75 @@ class ReleaseScriptsTest(unittest.TestCase):
             cl_text = changelog.read_text(encoding="utf-8")
             self.assertEqual(cl_text.count("## [v1.0.0]"), 1)
             self.assertIn("## [Unreleased]", cl_text)
+
+    def test_generate_changelog_auto_discovers_curated_notes_and_highlights(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = init_temp_repo(pathlib.Path(td))
+            notes_dir = repo / ".github" / "release-notes"
+            notes_dir.mkdir(parents=True, exist_ok=True)
+            (notes_dir / "v1.0.0.md").write_text(
+                "## Agent HUD v1.0.0\n\n### Highlights\n\n- First stable release across 4 AI coding agents.\n",
+                encoding="utf-8",
+            )
+            chk = repo / "checksums.txt"
+            chk.write_text(f"{'b' * 64}  agent-hud-darwin-arm64\n", encoding="utf-8")
+            out_notes = repo / "dist/release-notes.md"
+            changelog = repo / "CHANGELOG.md"
+
+            subprocess.check_call(
+                [
+                    sys.executable,
+                    str(CHANGELOG_SCRIPT),
+                    "--repo-root",
+                    str(repo),
+                    "--version",
+                    "v1.0.0",
+                    "--date",
+                    "2026-12-08",
+                    "--repo-url",
+                    "https://github.com/FlameMida/agent-hud",
+                    "--checksums",
+                    str(chk),
+                    "--notes-out",
+                    str(out_notes),
+                    "--update-changelog",
+                    str(changelog),
+                ]
+            )
+            text = out_notes.read_text(encoding="utf-8")
+            self.assertEqual(text.count("## Agent HUD v1.0.0"), 1)
+            self.assertIn("### Highlights", text)
+            self.assertIn("First stable release across 4 AI coding agents.", text)
+            self.assertNotIn("initial multi-host HUD engine", text)
+            self.assertIn("**Full Changelog**", text)
+            self.assertIn("b" * 64, text)
+
+            # Highlights file prepends above auto-generated sections when no full curated override exists.
+            (notes_dir / "v1.0.0.md").unlink()
+            (notes_dir / "v1.0.0-highlights.md").write_text(
+                "### Highlights\n\n- Zero-dependency static Go binary.\n",
+                encoding="utf-8",
+            )
+            subprocess.check_call(
+                [
+                    sys.executable,
+                    str(CHANGELOG_SCRIPT),
+                    "--repo-root",
+                    str(repo),
+                    "--version",
+                    "v1.0.0",
+                    "--date",
+                    "2026-12-08",
+                    "--repo-url",
+                    "https://github.com/FlameMida/agent-hud",
+                    "--notes-out",
+                    str(out_notes),
+                ]
+            )
+            hl_text = out_notes.read_text(encoding="utf-8")
+            self.assertIn("### Highlights", hl_text)
+            self.assertIn("### Features", hl_text)
+            self.assertLess(hl_text.index("### Highlights"), hl_text.index("### Features"))
 
 
 if __name__ == "__main__":

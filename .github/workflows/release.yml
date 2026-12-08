@@ -24,6 +24,16 @@ on:
         type: boolean
         required: false
         default: false
+      draft:
+        description: "Create a Draft GitHub Release for manual review/polishing before publishing"
+        type: boolean
+        required: false
+        default: false
+      notes_file:
+        description: "Optional curated release notes Markdown file (auto-detects .github/release-notes/<tag>.md if present)"
+        type: string
+        required: false
+        default: ""
       dry_run:
         description: "Build all 6 platforms and preview changelog without tagging or publishing"
         type: boolean
@@ -168,13 +178,19 @@ jobs:
       - name: Generate categorized changelog and release notes
         env:
           TAG: ${{ steps.resolve.outputs.tag }}
+          NOTES_FILE: ${{ inputs.notes_file }}
         run: |
           set -euo pipefail
+          EXTRA_ARGS=()
+          if [[ -n "${NOTES_FILE}" ]]; then
+            EXTRA_ARGS+=(--curated-notes-file "${NOTES_FILE}")
+          fi
           python3 scripts/generate-changelog.py \
             --version "${TAG}" \
             --checksums dist/checksums.txt \
             --notes-out dist/release-notes.md \
-            --update-changelog CHANGELOG.md
+            --update-changelog CHANGELOG.md \
+            "${EXTRA_ARGS[@]}"
 
       - name: Write release summary
         env:
@@ -242,8 +258,9 @@ jobs:
           tag_name: ${{ needs.prepare-and-tag.outputs.tag }}
           name: Agent HUD ${{ needs.prepare-and-tag.outputs.tag }}
           body_path: dist/release-notes.md
+          draft: ${{ inputs.draft == true }}
           prerelease: ${{ needs.prepare-and-tag.outputs.prerelease == 'true' }}
-          make_latest: ${{ needs.prepare-and-tag.outputs.prerelease != 'true' && 'true' || 'false' }}
+          make_latest: ${{ inputs.draft != true && needs.prepare-and-tag.outputs.prerelease != 'true' && 'true' || 'false' }}
           fail_on_unmatched_files: true
           files: |
             dist/agent-hud-darwin-arm64

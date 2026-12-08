@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Conventional-Commits changelog synthesizer for CHANGELOG.md and GitHub Releases."""
+"""User-facing changelog & GitHub Release notes generator for Agent HUD."""
 
 from __future__ import annotations
 
@@ -20,15 +20,84 @@ SEMVER_RE = re.compile(
 PR_REF_RE = re.compile(r"\(#(\d+)\)")
 SHA_LINE_RE = re.compile(r"^(?P<sha>[0-9a-fA-F]{64})\s+\*?(?P<name>\S+)$")
 
-SKIP_SCOPES = {"release", "worktree"}
+# Non-user-facing Conventional Commit types skipped by default unless marked breaking.
+SKIP_TYPES = {"chore", "ci", "build", "test", "style", "refactor"}
+
+# Internal engineering / workflow scopes skipped when all commit scopes are internal.
+SKIP_SCOPES = {
+    "release",
+    "worktree",
+    "plan",
+    "spec",
+    "specs",
+    "acceptance",
+    "delivery",
+    "roadmap",
+    "review",
+    "test",
+    "tests",
+    "ci",
+    "cd",
+    "workflow",
+    "workflows",
+    "benchmark",
+    "benchmarks",
+    "deps",
+    "deps-dev",
+    "lint",
+    "linter",
+    "internal",
+    "meta",
+    "repo",
+}
+
+# Noise commit subjects skipped unless marked breaking.
+SKIP_SUBJECT_RE = re.compile(
+    r"^(?:"
+    r"merge\b|"
+    r"wip\b|"
+    r"(?:fixup|squash|amend)!|"
+    r"bump\s+version\b|"
+    r"go\s+mod\s+tidy\b|"
+    r"v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$"
+    r")",
+    re.IGNORECASE,
+)
+
+# Explicit opt-out markers in commit subject or body/footer.
+SKIP_DIRECTIVE_RE = re.compile(
+    r"(?:\[(?:skip\s+changelog|changelog\s+skip|no\s+changelog)\]|"
+    r"^\s*(?:changelog|release-notes)\s*:\s*(?:ignore|skip|none)\s*$)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+# Internal task / ticket scopes stripped from rendered output while keeping the commit.
+HIDDEN_SCOPE_PATTERNS = (
+    re.compile(r"^t\d+(?:\.\d+)*$", re.IGNORECASE),
+    re.compile(r"^(?:task|step|phase|subtask|story|epic|ticket|issue|pr|gh)[-_#]?\d+$", re.IGNORECASE),
+    re.compile(r"^P[0-4]$"),
+    re.compile(r"^[A-Z]{2,10}-\d+$"),
+    re.compile(r"^#?\d+$"),
+)
+HIDDEN_SCOPES = {"regression", "general", "misc", "other", "all", "root"}
+
+# Accidental leading task/ticket prefixes inside commit descriptions (e.g. "[T02] add ...", "T03: add ...").
+LEADING_TASK_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"\[(?:[Tt]\d+(?:\.\d+)*|(?i:task|step|phase|ticket)[-_]?\d+|[A-Z]{2,10}-\d+)\]"
+    r"|\((?:[Tt]\d+(?:\.\d+)*|(?i:task|step|phase|ticket)[-_]?\d+|[A-Z]{2,10}-\d+)\)"
+    r"|(?:T\d+(?:\.\d+)*|(?i:task|step|phase|ticket)[-_]?\d+|[A-Z]{2,10}-\d+)"
+    r")\s*[-:]?\s+"
+)
+
 SECTION_ORDER = [
     ("breaking", "Breaking Changes"),
+    ("security", "Security"),
     ("feat", "Features"),
     ("perf", "Performance"),
     ("fix", "Bug Fixes"),
-    ("ci", "CI & Release"),
     ("docs", "Documentation"),
-    ("maint", "Maintenance & Refactoring"),
+    ("revert", "Reverts"),
     ("other", "Other Changes"),
 ]
 
@@ -100,6 +169,50 @@ def infer_repo_url(repo_root: pathlib.Path, explicit: str) -> str:
     return "https://github.com/FlameMida/agent-hud"
 
 
+def is_hidden_scope(token: str) -> bool:
+    if token.lower() in HIDDEN_SCOPES:
+        return True
+    return any(pat.match(token) for pat in HIDDEN_SCOPE_PATTERNS)
+
+
+def normalize_scope(raw_scope: str) -> tuple[str, bool]:
+    """Return (display_scope, skip_commit_by_scope).
+
+    - If every scope token is in SKIP_SCOPES, returns ("", True).
+    - Otherwise drops SKIP_SCOPES and internal task/tracking IDs (e.g. T01, T02, T03)
+      and formats remaining user-facing scopes cleanly.
+    """
+    tokens = [t.strip() for t in raw_scope.split(",") if t.strip()]
+    if not tokens:
+        return ("", False)
+    if all(t.lower() in SKIP_SCOPES for t in tokens):
+        return ("", True)
+    visible: list[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        low = tok.lower()
+        if low in SKIP_SCOPES or is_hidden_scope(tok) or low in seen:
+            continue
+        seen.add(low)
+        visible.append(tok)
+    return (", ".join(visible), False)
+
+
+def clean_description(desc: str) -> str:
+    cleaned = desc.strip()
+    while True:
+        updated = LEADING_TASK_PREFIX_RE.sub("", cleaned, count=1).strip()
+        if updated == cleaned or not updated:
+            break
+        cleaned = updated
+    if not cleaned:
+        return desc.strip()
+    first_word = cleaned.split(None, 1)[0]
+    if first_word.isascii() and first_word.isalpha() and first_word.islower():
+        cleaned = cleaned[0].upper() + cleaned[1:]
+    return cleaned
+
+
 def collect_commits(repo_root: pathlib.Path, from_tag: str, to_ref: str) -> list[CommitItem]:
     rev_range = f"{from_tag}..{to_ref}" if from_tag else to_ref
     fmt = "%H%x1f%h%x1f%s%x1f%b%x1e"
@@ -113,21 +226,29 @@ def collect_commits(repo_root: pathlib.Path, from_tag: str, to_ref: str) -> list
         if len(parts) < 4:
             continue
         full_sha, short_sha, subject, body = (p.strip() for p in parts[:4])
-        if not subject or subject.startswith("Merge "):
+        if not subject:
             continue
+        if SKIP_DIRECTIVE_RE.search(subject) or SKIP_DIRECTIVE_RE.search(body):
+            continue
+
         m = CONV_RE.match(subject)
         if m:
             ctype = m.group("type").lower()
-            scope = (m.group("scope") or "").strip()
-            desc = m.group("desc").strip()
+            raw_scope = (m.group("scope") or "").strip()
+            raw_desc = m.group("desc").strip()
             breaking = bool(m.group("bang")) or ("BREAKING CHANGE:" in body) or ("BREAKING-CHANGE:" in body)
-            if ctype == "chore" and scope.lower() in SKIP_SCOPES:
+            scope, skipped_by_scope = normalize_scope(raw_scope)
+            if not breaking and (ctype in SKIP_TYPES or skipped_by_scope):
                 continue
+            desc = clean_description(raw_desc)
         else:
+            breaking = ("BREAKING CHANGE:" in body) or ("BREAKING-CHANGE:" in body)
+            if not breaking and SKIP_SUBJECT_RE.match(subject):
+                continue
             ctype = "other"
             scope = ""
-            desc = subject
-            breaking = ("BREAKING CHANGE:" in body) or ("BREAKING-CHANGE:" in body)
+            desc = clean_description(subject)
+
         items.append(
             CommitItem(
                 full_sha=full_sha,
@@ -146,27 +267,53 @@ def collect_commits(repo_root: pathlib.Path, from_tag: str, to_ref: str) -> list
 def bucket_for(item: CommitItem) -> str:
     if item.breaking:
         return "breaking"
-    if item.ctype == "feat":
+    if item.ctype in {"sec", "security"}:
+        return "security"
+    if item.ctype in {"feat", "feature", "polish"}:
         return "feat"
     if item.ctype == "perf":
         return "perf"
     if item.ctype == "fix":
+        if item.scope.lower() in {"docs", "doc", "readme"}:
+            return "docs"
         return "fix"
-    if item.ctype in {"ci", "build"}:
-        return "ci"
-    if item.ctype == "docs":
+    if item.ctype in {"docs", "doc"}:
         return "docs"
-    if item.ctype in {"refactor", "chore", "test", "style"}:
-        return "maint"
+    if item.ctype == "revert":
+        return "revert"
     return "other"
 
 
-def format_bullet(item: CommitItem, repo_url: str) -> str:
+def format_bullet(item: CommitItem, bucket: str, repo_url: str) -> str:
     desc = PR_REF_RE.sub(lambda m: f"([#{m.group(1)}]({repo_url}/pull/{m.group(1)}))", item.desc)
     commit_link = f"[`{item.short_sha}`]({repo_url}/commit/{item.full_sha})"
-    if item.scope:
-        return f"- **{item.scope}**: {desc} ({commit_link})"
+    scope = item.scope
+    if bucket == "docs" and scope.lower() in {"docs", "doc"}:
+        scope = ""
+    if scope:
+        return f"- **{scope}**: {desc} ({commit_link})"
     return f"- {desc} ({commit_link})"
+
+
+def render_full_changelog_line(version: str, from_tag: str, repo_url: str) -> str:
+    if from_tag:
+        return f"**Full Changelog**: [{from_tag}...{version}]({repo_url}/compare/{from_tag}...{version})"
+    return f"**Full Changelog**: [{version}]({repo_url}/commits/{version})"
+
+
+def load_markdown_fragment(path: pathlib.Path, version: str) -> str:
+    text = path.read_text(encoding="utf-8").strip()
+    if not text:
+        return ""
+    # Strip an optional top-level release heading so it isn't duplicated in CHANGELOG.md or Release body.
+    lines = text.splitlines()
+    if lines and re.match(
+        rf"^#{{1,2}}\s+(?:Agent HUD\s+)?(?:\[)?{re.escape(version)}(?:\])?(?:\s+-\s+\d{{4}}-\d{{2}}-\d{{2}})?\s*$",
+        lines[0].strip(),
+        re.IGNORECASE,
+    ):
+        text = "\n".join(lines[1:]).strip()
+    return text
 
 
 def render_section_body(
@@ -174,32 +321,37 @@ def render_section_body(
     from_tag: str,
     items: list[CommitItem],
     repo_url: str,
+    highlights: str = "",
 ) -> str:
     grouped: dict[str, list[CommitItem]] = {key: [] for key, _ in SECTION_ORDER}
     for item in items:
         grouped[bucket_for(item)].append(item)
 
     blocks: list[str] = []
+    if highlights.strip():
+        blocks.append(highlights.strip())
+
     for key, title in SECTION_ORDER:
         entries = grouped[key]
         if not entries:
             continue
         lines = [f"### {title}", ""]
-        lines.extend(format_bullet(it, repo_url) for it in entries)
+        lines.extend(format_bullet(it, key, repo_url) for it in entries)
         blocks.append("\n".join(lines))
 
     if not blocks:
-        blocks.append("### Maintenance & Refactoring\n\n- Routine release maintenance.")
+        blocks.append("### Maintenance\n\n- Internal maintenance and reliability improvements.")
 
-    if from_tag:
-        blocks.append(f"**Full Changelog**: [{from_tag}...{version}]({repo_url}/compare/{from_tag}...{version})")
-    else:
-        blocks.append(f"**Full Changelog**: [{version}]({repo_url}/commits/{version})")
-
+    blocks.append(render_full_changelog_line(version, from_tag, repo_url))
     return "\n\n".join(blocks)
 
 
-def render_checksums_block(checksums_path: pathlib.Path, version: str, repo_url: str) -> str:
+def render_checksums_block(
+    checksums_path: pathlib.Path,
+    version: str,
+    repo_url: str,
+    include_quick_install: bool = True,
+) -> str:
     rows: list[tuple[str, str]] = []
     for raw_line in checksums_path.read_text(encoding="utf-8").splitlines():
         m = SHA_LINE_RE.match(raw_line.strip())
@@ -208,29 +360,38 @@ def render_checksums_block(checksums_path: pathlib.Path, version: str, repo_url:
     if not rows:
         return ""
     ver_no_v = version.lstrip("v")
-    lines = [
-        "### Verification & Checksums (SHA-256)",
-        "",
-        "| Artifact | SHA-256 |",
-        "| :--- | :--- |",
-    ]
-    for name, sha in sorted(rows):
-        lines.append(f"| `{name}` | `{sha}` |")
+    lines: list[str] = []
+    if include_quick_install:
+        lines.extend(
+            [
+                "### Quick Install",
+                "",
+                "```bash",
+                "# Install via standalone script (fail-closed SHA-256 verified)",
+                f"AGENT_HUD_VERSION={ver_no_v} ./scripts/install.sh",
+                "```",
+                "",
+            ]
+        )
     lines.extend(
         [
+            "<details>",
+            "<summary>Verification &amp; Checksums (SHA-256)</summary>",
             "",
-            "### Quick Install",
+            f"Verify any downloaded archive or binary against [`checksums.txt`]({repo_url}/releases/download/{version}/checksums.txt):",
             "",
             "```bash",
-            f"# Verify downloaded archive or binary against checksums.txt ({version})",
             f"curl -fsSLO {repo_url}/releases/download/{version}/checksums.txt",
             "shasum -a 256 -c checksums.txt --ignore-missing",
-            "",
-            "# Or install via standalone script (fail-closed SHA-256 verified)",
-            f"AGENT_HUD_VERSION={ver_no_v} ./scripts/install.sh",
             "```",
+            "",
+            "| Artifact | SHA-256 |",
+            "| :--- | :--- |",
         ]
     )
+    for name, sha in sorted(rows):
+        lines.append(f"| `{name}` | `{sha}` |")
+    lines.extend(["", "</details>"])
     return "\n".join(lines)
 
 
@@ -272,7 +433,7 @@ def update_changelog_file(changelog_path: pathlib.Path, version: str, date_str: 
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Generate categorized changelog & release notes from git history.")
+    parser = argparse.ArgumentParser(description="Generate clean user-facing changelog & release notes from git history.")
     parser.add_argument("--repo-root", default=".", help="Path to git repository root")
     parser.add_argument("--version", required=True, help="Target release version tag (e.g. v1.0.0)")
     parser.add_argument("--from-tag", default="", help="Optional previous tag (auto-detected if omitted)")
@@ -284,6 +445,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--repo-url", default="", help="Repository URL for commit/PR/compare links")
     parser.add_argument("--checksums", default="", help="Optional dist/checksums.txt to append to release notes")
+    parser.add_argument(
+        "--curated-notes-file",
+        default="",
+        help="Optional Markdown file replacing auto-generated commit sections (auto-discovered at .github/release-notes/<version>.md)",
+    )
+    parser.add_argument(
+        "--highlights-file",
+        default="",
+        help="Optional Markdown highlights prepended above auto-generated sections (auto-discovered at .github/release-notes/<version>-highlights.md)",
+    )
+    parser.add_argument(
+        "--no-auto-curated",
+        action="store_true",
+        help="Disable auto-discovery of .github/release-notes/<version>[|-highlights].md",
+    )
     parser.add_argument("--notes-out", default="", help="Write standalone GitHub Release notes Markdown here")
     parser.add_argument("--update-changelog", default="", help="Update/prepend CHANGELOG.md at this path")
     args = parser.parse_args(argv)
@@ -298,12 +474,43 @@ def main(argv: list[str] | None = None) -> int:
 
     from_tag = args.from_tag.strip() or detect_previous_tag(repo_root, version, args.to_ref)
     repo_url = infer_repo_url(repo_root, args.repo_url)
-    items = collect_commits(repo_root, from_tag, args.to_ref)
-    section_body = render_section_body(version, from_tag, items, repo_url)
+
+    curated_path = pathlib.Path(args.curated_notes_file) if args.curated_notes_file.strip() else None
+    highlights_path = pathlib.Path(args.highlights_file) if args.highlights_file.strip() else None
+    if not args.no_auto_curated:
+        auto_dir = repo_root / ".github" / "release-notes"
+        if curated_path is None:
+            candidate = auto_dir / f"{version}.md"
+            if candidate.is_file():
+                curated_path = candidate
+        if highlights_path is None:
+            candidate = auto_dir / f"{version}-highlights.md"
+            if candidate.is_file():
+                highlights_path = candidate
+
+    if curated_path is not None:
+        curated_body = load_markdown_fragment(curated_path, version)
+        if not curated_body:
+            print(f"error: curated notes file is empty: {curated_path}", file=sys.stderr)
+            return 2
+        if "**Full Changelog**" not in curated_body:
+            section_body = f"{curated_body}\n\n{render_full_changelog_line(version, from_tag, repo_url)}"
+        else:
+            section_body = curated_body
+    else:
+        highlights = load_markdown_fragment(highlights_path, version) if highlights_path is not None else ""
+        items = collect_commits(repo_root, from_tag, args.to_ref)
+        section_body = render_section_body(version, from_tag, items, repo_url, highlights=highlights)
 
     notes_parts = [f"## Agent HUD {version}", "", section_body]
     if args.checksums:
-        chk_block = render_checksums_block(pathlib.Path(args.checksums), version, repo_url)
+        include_quick_install = "### Quick Install" not in section_body
+        chk_block = render_checksums_block(
+            pathlib.Path(args.checksums),
+            version,
+            repo_url,
+            include_quick_install=include_quick_install,
+        )
         if chk_block:
             notes_parts.extend(["", chk_block])
     full_notes = "\n".join(notes_parts).rstrip() + "\n"
