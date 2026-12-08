@@ -21,7 +21,7 @@ All captures below are real launches of `agent-hud` running the default **`full`
 ### Claude Code
 
 <p align="center">
-  <img src="./assets/readme/screenshots/claude-full.png" width="100%" alt="Claude Code live launch with agent-hud full preset showing model, context bar, project link, git status, duration, and session/daily cost.">
+  <img src="./assets/readme/screenshots/en/claude-full.png" width="100%" alt="Claude Code live launch with agent-hud full preset showing model, context bar, project link, git status, duration, and session/daily cost.">
 </p>
 
 Subprocess ANSI pipeline (`stdin -> stdout`) displaying active model, context utilization bar + token fraction, clickable project link, read-only Git status, and right-aligned duration + offline daily spend ledger.
@@ -29,7 +29,7 @@ Subprocess ANSI pipeline (`stdin -> stdout`) displaying active model, context ut
 ### Antigravity CLI (`agy`)
 
 <p align="center">
-  <img src="./assets/readme/screenshots/agy-full.png" width="100%" alt="Antigravity CLI live launch with agent-hud full preset showing mode, model, context bar, and paired Gemini 5h/7d and 3P 5h/7d quota groups.">
+  <img src="./assets/readme/screenshots/en/agy-full.png" width="100%" alt="Antigravity CLI live launch with agent-hud full preset showing mode, model, context bar, and paired Gemini 5h/7d and 3P 5h/7d quota groups.">
 </p>
 
 Automatically normalizes Agy's remaining-fraction quotas into clean family pairs—**`Gemini 5h / 7d`** grouped side by side and **`3P 5h / 7d`** grouped side by side—with live reset countdowns and zero duplicate effort tags.
@@ -37,7 +37,7 @@ Automatically normalizes Agy's remaining-fraction quotas into clean family pairs
 ### Pi Coding Agent
 
 <p align="center">
-  <img src="./assets/readme/screenshots/pi-full.png" width="100%" alt="Pi Coding Agent live launch with agent-hud full preset connected through the thin TypeScript extension and local companion socket daemon.">
+  <img src="./assets/readme/screenshots/en/pi-full.png" width="100%" alt="Pi Coding Agent live launch with agent-hud full preset connected through the thin TypeScript extension and local companion socket daemon.">
 </p>
 
 Thin zero-dependency TypeScript bridge communicating asynchronously over a session-scoped companion socket daemon (auto-starts with Pi, auto-exits when the terminal closes) with strict width clamping.
@@ -45,7 +45,7 @@ Thin zero-dependency TypeScript bridge communicating asynchronously over a sessi
 ### Codex CLI (`v0.174+`)
 
 <p align="center">
-  <img src="./assets/readme/screenshots/codex-full.png" width="100%" alt="Codex CLI v0.174+ live launch with agent-hud full preset rendered as a multi-line native MCP UiTree with zero refresh tokens.">
+  <img src="./assets/readme/screenshots/en/codex-full.png" width="100%" alt="Codex CLI v0.174+ live launch with agent-hud full preset rendered as a multi-line native MCP UiTree with zero refresh tokens.">
 </p>
 
 Built-in `agent-hud mcp` stdio provider serving version-gated multi-line **Codex `UiTree` JSON** (`resources/read` bypassing the LLM for zero refresh tokens) with crisp `gap: 1` spacing and native semantic theme colors.
@@ -56,7 +56,7 @@ Built-in `agent-hud mcp` stdio provider serving version-gated multi-line **Codex
 <summary><strong>Config Studio — Dual-Width Live Preview (Wide 120 + Narrow 80) & 5-Language Live Switching</strong></summary>
 <br>
 <p align="center">
-  <img src="./assets/readme/screenshots/studio-tui.png" width="100%" alt="agent-hud Config Studio TUI showing Wide 120 and Narrow 80 live HUD previews, 7-section editor, 5 language selectors, and pinned bottom shortcuts.">
+  <img src="./assets/readme/screenshots/en/studio-tui.png" width="100%" alt="agent-hud Config Studio TUI showing Wide 120 and Narrow 80 live HUD previews, 7-section editor, 5 language selectors, and pinned bottom shortcuts.">
 </p>
 </details>
 
@@ -64,7 +64,7 @@ Built-in `agent-hud mcp` stdio provider serving version-gated multi-line **Codex
 <summary><strong>Session Inspector (<code>agent-hud -p</code>) — Cross-Host Sessions, Deduped Quotas & System Memory</strong></summary>
 <br>
 <p align="center">
-  <img src="./assets/readme/screenshots/inspect-popup.png" width="100%" alt="agent-hud Session Inspector popup displaying all 4 active host sessions, deduped provider and Agy quota snapshots, spend ledger, and readable GB system memory.">
+  <img src="./assets/readme/screenshots/en/inspect-popup.png" width="100%" alt="agent-hud Session Inspector popup displaying all 4 active host sessions, deduped provider and Agy quota snapshots, spend ledger, and readable GB system memory.">
 </p>
 </details>
 
@@ -154,7 +154,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 </p>
 
 <p align="center">
-  <img src="./assets/readme/architecture.svg" width="100%" alt="Hexagonal architecture diagram showing 4 Agent CLI hosts flowing through Host Normalizers, Lazy Collectors, LayoutIR, and ANSI/UiTree emitters into Interactive TUI and lossless JSONC storage.">
+  <img src="./assets/readme/en/architecture.svg" width="100%" alt="Hexagonal architecture diagram showing 4 Agent CLI hosts flowing through Host Normalizers, Lazy Collectors, LayoutIR, and ANSI/UiTree emitters into Interactive TUI and lossless JSONC storage.">
 </p>
 
 ### Core Capabilities

@@ -21,7 +21,7 @@
 ### Claude Code
 
 <p align="center">
-  <img src="./assets/readme/screenshots/claude-full.png" width="100%" alt="Claude Code에서 agent-hud full 프리셋을 실행한 실제 화면. 모델명, 컨텍스트 바, 프로젝트 링크, Git 상태, 경과 시간 및 세션/일일 비용을 표시.">
+  <img src="./assets/readme/screenshots/ko/claude-full.png" width="100%" alt="Claude Code에서 agent-hud full 프리셋을 실행한 실제 화면. 모델명, 컨텍스트 바, 프로젝트 링크, Git 상태, 경과 시간 및 세션/일일 비용을 표시.">
 </p>
 
 서브프로세스 ANSI 파이프라인(`stdin -> stdout`)으로 모델명, 컨텍스트 진행률 바 및 토큰 분수, 클릭 가능한 프로젝트 링크, 읽기 전용 락리스 Git 상태, 우측 정렬 경과 시간과 오프라인 일일 비용 원장을 표시합니다.
@@ -29,7 +29,7 @@
 ### Antigravity CLI (`agy`)
 
 <p align="center">
-  <img src="./assets/readme/screenshots/agy-full.png" width="100%" alt="Antigravity CLI에서 agent-hud full 프리셋을 실행한 실제 화면. Gemini 5h/7d와 3P 5h/7d 쿼터를 패밀리별로 묶어 표시.">
+  <img src="./assets/readme/screenshots/ko/agy-full.png" width="100%" alt="Antigravity CLI에서 agent-hud full 프리셋을 실행한 실제 화면. Gemini 5h/7d와 3P 5h/7d 쿼터를 패밀리별로 묶어 표시.">
 </p>
 
 Agy의 잔여 비율(`remaining_fraction`) 쿼터를 자동 정규화하여 **`Gemini 5h / 7d`** 와 **`3P 5h / 7d`** 를 패밀리별 쌍으로 나란히 묶어 보여 주며, 정확한 리셋 카운트다운과 중복 effort 접미사 제거를 지원합니다.
@@ -37,7 +37,7 @@ Agy의 잔여 비율(`remaining_fraction`) 쿼터를 자동 정규화하여 **`G
 ### Pi Coding Agent
 
 <p align="center">
-  <img src="./assets/readme/screenshots/pi-full.png" width="100%" alt="Pi Coding Agent에서 agent-hud full 프리셋을 실행한 실제 화면. 제로-의존성 TypeScript 브리지와 세션 연동 소켓 데몬으로 렌더링.">
+  <img src="./assets/readme/screenshots/ko/pi-full.png" width="100%" alt="Pi Coding Agent에서 agent-hud full 프리셋을 실행한 실제 화면. 제로-의존성 TypeScript 브리지와 세션 연동 소켓 데몬으로 렌더링.">
 </p>
 
 외부 의존성이 없는 경량 TypeScript 확장이 로컬 동반 소켓 데몬과 비동기 통신합니다(Pi 세션 시작 시 자동 기동, 창을 닫고 유휴 상태가 되면 자동 종료). 엄격한 너비 클램핑으로 터미널 줄바꿈 깨짐을 방지합니다.
@@ -45,7 +45,7 @@ Agy의 잔여 비율(`remaining_fraction`) 쿼터를 자동 정규화하여 **`G
 ### Codex CLI (`v0.174+`)
 
 <p align="center">
-  <img src="./assets/readme/screenshots/codex-full.png" width="100%" alt="Codex CLI v0.174+에서 agent-hud full 프리셋을 실행한 실제 화면. 네이티브 MCP UiTree 멀티라인 상태줄을 리프레시 토큰 0으로 렌더링.">
+  <img src="./assets/readme/screenshots/ko/codex-full.png" width="100%" alt="Codex CLI v0.174+에서 agent-hud full 프리셋을 실행한 실제 화면. 네이티브 MCP UiTree 멀티라인 상태줄을 리프레시 토큰 0으로 렌더링.">
 </p>
 
 내장 `agent-hud mcp` stdio 서버가 Codex 버전에 맞춘 멀티라인 네이티브 **`UiTree` JSON**을 제공합니다(`resources/read` 경로로 LLM을 우회하여 리프레시 토큰 소모 0). 네이티브 시맨틱 테마 색상과 쾌적한 `gap: 1` 간격으로 렌더링됩니다.
@@ -56,7 +56,7 @@ Agy의 잔여 비율(`remaining_fraction`) 쿼터를 자동 정규화하여 **`G
 <summary><strong>Config Studio — 듀얼 폭 실시간 미리보기 (Wide 120 + Narrow 80) & 5개 언어 즉시 전환</strong></summary>
 <br>
 <p align="center">
-  <img src="./assets/readme/screenshots/studio-tui.png" width="100%" alt="agent-hud Config Studio 전체 화면 TUI. Wide 120 및 Narrow 80 실시간 미리보기, 7개 섹션 설정, 5개 언어 전환, 하단 고정 단축키 표시.">
+  <img src="./assets/readme/screenshots/ko/studio-tui.png" width="100%" alt="agent-hud Config Studio 전체 화면 TUI. Wide 120 및 Narrow 80 실시간 미리보기, 7개 섹션 설정, 5개 언어 전환, 하단 고정 단축키 표시.">
 </p>
 </details>
 
@@ -64,7 +64,7 @@ Agy의 잔여 비율(`remaining_fraction`) 쿼터를 자동 정규화하여 **`G
 <summary><strong>Session Inspector (<code>agent-hud -p</code>) — 호스트 간 세션 전환, 중복 제거 쿼터 스냅샷 및 메모리</strong></summary>
 <br>
 <p align="center">
-  <img src="./assets/readme/screenshots/inspect-popup.png" width="100%" alt="agent-hud Session Inspector 팝업 화면. 4개 호스트 세션 전환, 중복 제거된 provider 및 Agy 쿼터 스냅샷, 비용 원장, GB 단위 시스템 메모리 표시.">
+  <img src="./assets/readme/screenshots/ko/inspect-popup.png" width="100%" alt="agent-hud Session Inspector 팝업 화면. 4개 호스트 세션 전환, 중복 제거된 provider 및 Agy 쿼터 스냅샷, 비용 원장, GB 단위 시스템 메모리 표시.">
 </p>
 </details>
 
@@ -154,7 +154,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 </p>
 
 <p align="center">
-  <img src="./assets/readme/architecture.svg" width="100%" alt="4개의 Agent CLI 호스트가 공용 Go 렌더링 코어(Normalizers, Lazy Collectors, LayoutIR, ANSI/UiTree Emitters)와 대화형 TUI 및 무손실 JSONC 스토리지로 연결되는 헥사고날 아키텍처 다이어그램.">
+  <img src="./assets/readme/ko/architecture.svg" width="100%" alt="4개의 Agent CLI 호스트가 공용 Go 렌더링 코어(Normalizers, Lazy Collectors, LayoutIR, ANSI/UiTree Emitters)와 대화형 TUI 및 무손실 JSONC 스토리지로 연결되는 헥사고날 아키텍처 다이어그램.">
 </p>
 
 ### 주요 기능 요약

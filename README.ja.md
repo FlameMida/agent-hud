@@ -21,7 +21,7 @@
 ### Claude Code
 
 <p align="center">
-  <img src="./assets/readme/screenshots/claude-full.png" width="100%" alt="Claude Code で agent-hud full プリセットを起動した実機画面。モデル名、コンテキストバー、プロジェクトリンク、Git 状態、経過時間、セッション／本日コストを表示。">
+  <img src="./assets/readme/screenshots/ja/claude-full.png" width="100%" alt="Claude Code で agent-hud full プリセットを起動した実機画面。モデル名、コンテキストバー、プロジェクトリンク、Git 状態、経過時間、セッション／本日コストを表示。">
 </p>
 
 サブプロセス ANSI パイプライン（`stdin -> stdout`）により、モデル名・コンテキストバー＋トークン比率・クリック可能なプロジェクトリンク・読み取り専用ロックレス Git 状態・右揃えの経過時間とオフライン日次コスト台帳を表示します。
@@ -29,7 +29,7 @@
 ### Antigravity CLI (`agy`)
 
 <p align="center">
-  <img src="./assets/readme/screenshots/agy-full.png" width="100%" alt="Antigravity CLI で agent-hud full プリセットを起動した実機画面。Gemini 5h/7d と 3P 5h/7d のクォータを系統別にペア表示。">
+  <img src="./assets/readme/screenshots/ja/agy-full.png" width="100%" alt="Antigravity CLI で agent-hud full プリセットを起動した実機画面。Gemini 5h/7d と 3P 5h/7d のクォータを系統別にペア表示。">
 </p>
 
 Agy の残量比率（`remaining_fraction`）クォータを自動正規化し、**`Gemini 5h / 7d`** と **`3P 5h / 7d`** を系統ごとのペアで見やすくグループ表示。リセットまでのカウントダウン表示と重複 effort 表記の抑制にも対応します。
@@ -37,7 +37,7 @@ Agy の残量比率（`remaining_fraction`）クォータを自動正規化し�
 ### Pi Coding Agent
 
 <p align="center">
-  <img src="./assets/readme/screenshots/pi-full.png" width="100%" alt="Pi Coding Agent で agent-hud full プリセットを起動した実機画面。ゼロ依存 TypeScript ブリッジとセッション連動ソケットデーモンで描画。">
+  <img src="./assets/readme/screenshots/ja/pi-full.png" width="100%" alt="Pi Coding Agent で agent-hud full プリセットを起動した実機画面。ゼロ依存 TypeScript ブリッジとセッション連動ソケットデーモンで描画。">
 </p>
 
 ゼロ依存の薄い TypeScript 拡張からローカルの伴走ソケットデーモンへ非同期通信（Pi セッションに合わせて自動起動し、終了後はアイドルタイムアウトで自動停止）。厳格な列幅トリミングで折り返し崩れを防ぎます。
@@ -45,7 +45,7 @@ Agy の残量比率（`remaining_fraction`）クォータを自動正規化し�
 ### Codex CLI (`v0.174+`)
 
 <p align="center">
-  <img src="./assets/readme/screenshots/codex-full.png" width="100%" alt="Codex CLI v0.174+ で agent-hud full プリセットを起動した実機画面。ネイティブ MCP UiTree によるマルチライン表示。">
+  <img src="./assets/readme/screenshots/ja/codex-full.png" width="100%" alt="Codex CLI v0.174+ で agent-hud full プリセットを起動した実機画面。ネイティブ MCP UiTree によるマルチライン表示。">
 </p>
 
 内蔵の `agent-hud mcp` stdio サーバーが Codex バージョンに応じたマルチライン **`UiTree` JSON** を配信（`resources/read` により LLM を経由せずリフレッシュ時トークン消費ゼロ）。ネイティブテーマ色と快適な余白（`gap: 1`）で描画します。
@@ -56,7 +56,7 @@ Agy の残量比率（`remaining_fraction`）クォータを自動正規化し�
 <summary><strong>Config Studio — ワイド 120 ＆ ナロー 80 同時ライブプレビュー・5 言語リアルタイム切替</strong></summary>
 <br>
 <p align="center">
-  <img src="./assets/readme/screenshots/studio-tui.png" width="100%" alt="agent-hud Config Studio の全画面 TUI。Wide 120 と Narrow 80 の同時プレビュー、7 セクション設定、5 言語切替、下部固定ショートカットバーを表示。">
+  <img src="./assets/readme/screenshots/ja/studio-tui.png" width="100%" alt="agent-hud Config Studio の全画面 TUI。Wide 120 と Narrow 80 の同時プレビュー、7 セクション設定、5 言語切替、下部固定ショートカットバーを表示。">
 </p>
 </details>
 
@@ -64,7 +64,7 @@ Agy の残量比率（`remaining_fraction`）クォータを自動正規化し�
 <summary><strong>Session Inspector（<code>agent-hud -p</code>）— 全ホスト横断セッション切替・重複排除クォータ・メモリ表示</strong></summary>
 <br>
 <p align="center">
-  <img src="./assets/readme/screenshots/inspect-popup.png" width="100%" alt="agent-hud Session Inspector ポップアップ画面。4 ホストのセッション切替、重複排除されたクォータスナップショット、コスト台帳、GB 表記のメモリ使用量を表示。">
+  <img src="./assets/readme/screenshots/ja/inspect-popup.png" width="100%" alt="agent-hud Session Inspector ポップアップ画面。4 ホストのセッション切替、重複排除されたクォータスナップショット、コスト台帳、GB 表記のメモリ使用量を表示。">
 </p>
 </details>
 
@@ -154,7 +154,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 </p>
 
 <p align="center">
-  <img src="./assets/readme/architecture.svg" width="100%" alt="4 つの Agent CLI ホストが共通の Go レンダリングコア（Normalizers・Lazy Collectors・LayoutIR・ANSI/UiTree Emitters）および TUI・JSONC ストレージと連携するヘキサゴナルアーキテクチャ図。">
+  <img src="./assets/readme/ja/architecture.svg" width="100%" alt="4 つの Agent CLI ホストが共通の Go レンダリングコア（Normalizers・Lazy Collectors・LayoutIR・ANSI/UiTree Emitters）および TUI・JSONC ストレージと連携するヘキサゴナルアーキテクチャ図。">
 </p>
 
 ### 主な機能

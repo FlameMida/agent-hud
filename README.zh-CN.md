@@ -21,7 +21,7 @@
 ### Claude Code
 
 <p align="center">
-  <img src="./assets/readme/screenshots/claude-full.png" width="100%" alt="Claude Code 实机启动 agent-hud full 预设效果，展示模型、上下文进度条、可点击项目链接、Git 状态、耗时与会话/当日费用。">
+  <img src="./assets/readme/screenshots/zh-CN/claude-full.png" width="100%" alt="Claude Code 实机启动 agent-hud full 预设效果，展示模型、上下文进度条、可点击项目链接、Git 状态、耗时与会话/当日费用。">
 </p>
 
 基于短进程 ANSI 管道（`stdin -> stdout`），实时呈现当前模型、上下文进度条与精确分数、可点击项目目录链接、只读无锁 Git 状态，以及右对齐的会话耗时与本地离线日费用账本。
@@ -29,7 +29,7 @@
 ### Antigravity CLI (`agy`)
 
 <p align="center">
-  <img src="./assets/readme/screenshots/agy-full.png" width="100%" alt="Antigravity CLI 实机启动 agent-hud full 预设效果，展示运行模式、模型、上下文进度条以及按系列成组显示的 Gemini 5h/7d 与 3P 5h/7d 配额。">
+  <img src="./assets/readme/screenshots/zh-CN/agy-full.png" width="100%" alt="Antigravity CLI 实机启动 agent-hud full 预设效果，展示运行模式、模型、上下文进度条以及按系列成组显示的 Gemini 5h/7d 与 3P 5h/7d 配额。">
 </p>
 
 自动归一化 Agy 的剩余比例（`remaining_fraction`）配额语义，将 **`Gemini 5h / 7d`** 与 **`3P 5h / 7d`** 分别成组并排展示，附带精确重置倒计时，并自动消除模型名称中的重复思考等级后缀。
@@ -37,7 +37,7 @@
 ### Pi Coding Agent
 
 <p align="center">
-  <img src="./assets/readme/screenshots/pi-full.png" width="100%" alt="Pi Coding Agent 实机启动 agent-hud full 预设效果，通过零依赖 TS 薄桥接与随会话启停的本地伴生 Socket Daemon 渲染。">
+  <img src="./assets/readme/screenshots/zh-CN/pi-full.png" width="100%" alt="Pi Coding Agent 实机启动 agent-hud full 预设效果，通过零依赖 TS 薄桥接与随会话启停的本地伴生 Socket Daemon 渲染。">
 </p>
 
 零外部依赖的轻量 TypeScript 扩展通过本地伴生 Socket Daemon 异步通信（随 Pi 会话自动拉起、关窗空闲后自动退出，无常驻残留），并对输出行做严格列宽裁剪防止终端折行崩溃。
@@ -45,7 +45,7 @@
 ### Codex CLI (`v0.174+`)
 
 <p align="center">
-  <img src="./assets/readme/screenshots/codex-full.png" width="100%" alt="Codex CLI v0.174+ 实机启动 agent-hud full 预设效果，以原生 MCP UiTree 多行状态栏渲染且零刷新 Token。">
+  <img src="./assets/readme/screenshots/zh-CN/codex-full.png" width="100%" alt="Codex CLI v0.174+ 实机启动 agent-hud full 预设效果，以原生 MCP UiTree 多行状态栏渲染且零刷新 Token。">
 </p>
 
 内置 `agent-hud mcp` stdio 服务，按 Codex 版本自动门控输出多行原生 **`UiTree` JSON**（通过 `resources/read` 绕开大模型，刷新过程零 Token 消耗），默认自适应终端语义配色并保持清晰留白间距。
@@ -56,7 +56,7 @@
 <summary><strong>Config Studio — 顶部双宽度实时预览（Wide 120 + Narrow 80）与五语即时切换</strong></summary>
 <br>
 <p align="center">
-  <img src="./assets/readme/screenshots/studio-tui.png" width="100%" alt="agent-hud Config Studio 全屏 TUI 截图，展示 Wide 120 与 Narrow 80 双宽度实时预览、7 分区设置、五种语言切换与底部固定快捷键栏。">
+  <img src="./assets/readme/screenshots/zh-CN/studio-tui.png" width="100%" alt="agent-hud Config Studio 全屏 TUI 截图，展示 Wide 120 与 Narrow 80 双宽度实时预览、7 分区设置、五种语言切换与底部固定快捷键栏。">
 </p>
 </details>
 
@@ -64,7 +64,7 @@
 <summary><strong>Session Inspector（<code>agent-hud -p</code>）— 跨宿主会话切换、去重配额快照与系统内存</strong></summary>
 <br>
 <p align="center">
-  <img src="./assets/readme/screenshots/inspect-popup.png" width="100%" alt="agent-hud Session Inspector 详情检查弹窗截图，展示 4 个宿主会话切换、去重后的 provider 与 Agy 配额快照、费用账本与可读 GB 系统内存。">
+  <img src="./assets/readme/screenshots/zh-CN/inspect-popup.png" width="100%" alt="agent-hud Session Inspector 详情检查弹窗截图，展示 4 个宿主会话切换、去重后的 provider 与 Agy 配额快照、费用账本与可读 GB 系统内存。">
 </p>
 </details>
 
@@ -154,7 +154,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 </p>
 
 <p align="center">
-  <img src="./assets/readme/architecture.svg" width="100%" alt="agent-hud 六边形架构图：4 大 Agent CLI 宿主通过 3 种通信范式接入共享 Go 渲染内核，输出至 ANSI/UiTree 并复用交互式 TUI 与无损 JSONC 存储。">
+  <img src="./assets/readme/zh-CN/architecture.svg" width="100%" alt="agent-hud 六边形架构图：4 大 Agent CLI 宿主通过 3 种通信范式接入共享 Go 渲染内核，输出至 ANSI/UiTree 并复用交互式 TUI 与无损 JSONC 存储。">
 </p>
 
 ### 核心功能一览
