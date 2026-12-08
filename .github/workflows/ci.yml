@@ -31,8 +31,20 @@ jobs:
             runner: ubuntu-24.04-arm
             race: true
             primary: false
-          - label: darwin-arm64
-            runner: macos-14
+          - label: macos-15-arm64
+            runner: macos-15
+            race: true
+            primary: false
+          - label: macos-15-intel
+            runner: macos-15-intel
+            race: true
+            primary: false
+          - label: macos-26-arm64
+            runner: macos-26
+            race: true
+            primary: false
+          - label: macos-26-intel
+            runner: macos-26-intel
             race: true
             primary: false
           - label: windows-amd64
@@ -90,9 +102,17 @@ jobs:
           go test -shuffle=on -count=1 ./...
 
   pi-adapter-test:
-    name: Pi TypeScript Adapter Tests
-    runs-on: ubuntu-latest
+    name: Pi TypeScript Adapter Tests (${{ matrix.label }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-amd64
+            runner: ubuntu-latest
+          - label: macos-26-arm64
+            runner: macos-26
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
