@@ -142,8 +142,87 @@ func NewDefaultRunner(env map[string]string) *Runner {
 	})
 }
 
+// newFastRenderRunner constructs only the minimal dependency graph needed for hot-path
+// `render`, `daemon`, and `mcp` commands (skipping preview/config/doctor/wire/inspect/settings).
+func newFastRenderRunner(env map[string]string, singleHost string) *Runner {
+	hosts := make(map[string]port.HostNormalizer, 4)
+	switch strings.ToLower(strings.TrimSpace(singleHost)) {
+	case "claude":
+		hosts["claude"] = claude.NewNormalizer()
+	case "agy":
+		hosts["agy"] = agy.NewNormalizer()
+	case "pi":
+		hosts["pi"] = pi.NewNormalizer()
+	case "codex":
+		hosts["codex"] = codex.NewNormalizer()
+	default:
+		hosts["claude"] = claude.NewNormalizer()
+		hosts["agy"] = agy.NewNormalizer()
+		hosts["pi"] = pi.NewNormalizer()
+		hosts["codex"] = codex.NewNormalizer()
+	}
+
+	cfgDir := paths.ConfigDir(env)
+	cacheDir := paths.CacheDir(env)
+
+	emitter := ansi.NewEmitter()
+	uiEmitter := uitree.NewEmitter()
+	tr, _ := i18n.NewEmbedTranslator(filepath.Join(cfgDir, "locales"))
+	cfgStore := jsonc.NewStore(cfgDir)
+	fileCache := cache.NewFileCache(cacheDir)
+	ledger := cache.NewCostLedger(cacheDir)
+	quotaSnap := cache.NewQuotaSnapshotStore(cacheDir, quotaSnapshotTTL)
+	sessionSnap := cache.NewSessionSnapshotStore(cacheDir)
+	builder := layout.NewBuilder(tr)
+
+	collectors := []port.Collector{
+		gitcol.NewCollector(fileCache, gitCmdTimeout),
+		transcript.NewCollector(fileCache),
+		workspace.NewCollector(fileCache),
+		sysmem.NewCollector(fileCache),
+	}
+
+	renderSvc := app.NewRenderService(hosts, cfgStore, collectors, ledger, quotaSnap, builder, emitter, tr)
+	renderSvc.SetCustomSegmentRunner(custom.NewRunner(fileCache))
+	renderSvc.SetNamedEmitter("uitree", uiEmitter)
+	renderSvc.SetSessionSnapshotStore(sessionSnap)
+
+	return NewRunner(Deps{
+		Render:      renderSvc,
+		Translator:  tr,
+		ConfigStore: cfgStore,
+		Ledger:      ledger,
+	})
+}
+
+func extractHostFlag(args []string) string {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--host" && i+1 < len(args) {
+			return args[i+1]
+		}
+		if strings.HasPrefix(arg, "--host=") {
+			return strings.TrimPrefix(arg, "--host=")
+		}
+	}
+	return "claude"
+}
+
 // Run executes the CLI command with default dependencies constructed from env.
 func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
+	if len(args) > 0 {
+		switch args[0] {
+		case "--version", "-v", "version":
+			_, _ = fmt.Fprintf(stdout, "agent-hud %s\n", Version)
+			return 0
+		case "render":
+			return newFastRenderRunner(env, extractHostFlag(args[1:])).Run(ctx, args, stdin, stdout, stderr, env)
+		case "daemon":
+			return newFastRenderRunner(env, "").Run(ctx, args, stdin, stdout, stderr, env)
+		case "mcp":
+			return newFastRenderRunner(env, "codex").Run(ctx, args, stdin, stdout, stderr, env)
+		}
+	}
 	return NewDefaultRunner(env).Run(ctx, args, stdin, stdout, stderr, env)
 }
 

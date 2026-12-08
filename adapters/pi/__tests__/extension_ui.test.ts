@@ -347,3 +347,90 @@ test("二进制缺失或 Daemon 异常断开时优雅离线降级与受控重连
   assert.ok(recovered.some((l) => l.includes("RECOVERED_HUD")), `expected recovered HUD lines, got ${JSON.stringify(recovered)}`);
   await hostB.emit("session_shutdown", { reason: "quit" });
 });
+
+test("首次渲染期间原子等待不闪烁单行占位，响应到达后一次性绘制全部行；失败时优雅回退", async () => {
+  let prewarmCalls = 0;
+  let resolveFirst: ((val: any) => void) | undefined;
+  let renderStartedAt = 0;
+
+  const atomicClient = {
+    connected: false,
+    prewarm() {
+      prewarmCalls++;
+    },
+    async render(req: { width: number }) {
+      renderStartedAt = Date.now();
+      return await new Promise((resolve) => {
+        resolveFirst = resolve;
+      });
+    },
+    disconnect() {
+      this.connected = false;
+    },
+    isConnected() {
+      return this.connected;
+    },
+    getStatus() {
+      return { connected: this.connected, socketPath: "/tmp/atomic.sock", version: "1.0.0", pid: 7, binaryMissing: false };
+    },
+  };
+
+  const host = makeMockPiHost("tui");
+  const ext = createAgentHudExtension({
+    truncateToWidth: testTruncateToWidth,
+    clientFactory: () => atomicClient,
+    resolveBinary: () => "/usr/local/bin/agent-hud",
+  });
+  ext(host.pi);
+
+  const startedAt = Date.now();
+  await host.emit("session_start", { reason: "startup" });
+  // Must prewarm daemon and dispatch first render immediately (no 16ms debounce wait).
+  assert.equal(prewarmCalls, 1, "mountSurface must prewarm daemon immediately");
+  assert.ok(resolveFirst, "first render must dispatch immediately without 16ms debounce delay");
+  assert.ok(renderStartedAt - startedAt < 15, `first render took ${renderStartedAt - startedAt}ms to start`);
+
+  const footer = host.getFooter().instance;
+  // While first daemon render is in-flight, sync render MUST NOT flash a 1-line modelLabel placeholder!
+  const beforeLines: string[] = footer.render(120);
+  assert.deepEqual(beforeLines, [], "must not flash 1-line placeholder before first multi-row render completes");
+
+  // Resolve with 3 rows -> all 3 rows appear simultaneously on next render!
+  resolveFirst({
+    ok: true,
+    width: 120,
+    elapsedMs: 3,
+    lines: ["ROW-1 model │ ctx", "ROW-2 5h 28% │ 7d 21%", "ROW-3 mcp:2 │ rules:2 hooks:1"],
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  const afterLines: string[] = footer.render(120);
+  assert.equal(afterLines.length, 3, "all 3 rows must paint atomically together");
+  assert.match(afterLines[0], /ROW-1/);
+  assert.match(afterLines[1], /ROW-2/);
+  assert.match(afterLines[2], /ROW-3/);
+
+  await host.emit("session_shutdown", { reason: "quit" });
+
+  // When first render fails (returns null), gracefully fall back to 1-line modelLabel instead of staying blank.
+  const failingClient = {
+    async render() {
+      return null;
+    },
+    disconnect() {},
+    isConnected: () => false,
+    getStatus: () => ({ connected: false, socketPath: "/tmp/fail.sock", version: "", pid: 0, binaryMissing: false }),
+  };
+  const hostFail = makeMockPiHost("tui");
+  const extFail = createAgentHudExtension({
+    truncateToWidth: testTruncateToWidth,
+    clientFactory: () => failingClient,
+    resolveBinary: () => "/usr/local/bin/agent-hud",
+  });
+  extFail(hostFail.pi);
+  await hostFail.emit("session_start", { reason: "startup" });
+  await new Promise((r) => setTimeout(r, 15));
+  const fallbackLines: string[] = hostFail.getFooter().instance.render(120);
+  assert.equal(fallbackLines.length, 1);
+  assert.match(fallbackLines[0], /Sonnet 4/);
+  await hostFail.emit("session_shutdown", { reason: "quit" });
+});

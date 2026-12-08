@@ -3,87 +3,123 @@ package i18n
 import (
 	"embed"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 //go:embed locales/*.json
 var embeddedLocales embed.FS
 
 // EmbedTranslator serves embedded 5-language catalogs with optional external JSON overrides.
+// Catalog JSON files are parsed lazily per requested locale to keep one-shot render startup sub-millisecond.
 type EmbedTranslator struct {
-	catalogs map[string]map[string]string
+	mu            sync.RWMutex
+	catalogs      map[string]map[string]string
+	loaded        map[string]bool
+	embeddedFiles map[string]string
+	customFiles   map[string]string
 }
 
 // NewEmbedTranslator creates a translator backed by embedded en/zh-CN/zh-TW/ja/ko catalogs
 // and overlays any *.json files found under customLocalesDir.
 func NewEmbedTranslator(customLocalesDir string) (*EmbedTranslator, error) {
-	tr := &EmbedTranslator{
-		catalogs: make(map[string]map[string]string),
-	}
-
 	entries, err := fs.ReadDir(embeddedLocales, "locales")
 	if err != nil {
 		return nil, fmt.Errorf("read embedded locales: %w", err)
 	}
+	embeddedFiles := make(map[string]string, len(entries))
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
 		}
-		raw, rErr := embeddedLocales.ReadFile("locales/" + entry.Name())
-		if rErr != nil {
-			return nil, fmt.Errorf("read embedded locale %s: %w", entry.Name(), rErr)
-		}
 		tag := canonicalizeTag(strings.TrimSuffix(entry.Name(), ".json"))
-		msgs, pErr := parseLocaleJSON(raw)
-		if pErr != nil {
-			return nil, fmt.Errorf("parse embedded locale %s: %w", entry.Name(), pErr)
+		if tag != "" {
+			embeddedFiles[tag] = "locales/" + entry.Name()
 		}
-		tr.mergeCatalog(tag, msgs)
 	}
 
+	var customFiles map[string]string
 	if customLocalesDir != "" {
-		dirEntries, dErr := os.ReadDir(customLocalesDir)
-		if dErr == nil {
+		if dirEntries, dErr := os.ReadDir(customLocalesDir); dErr == nil && len(dirEntries) > 0 {
+			customFiles = make(map[string]string, len(dirEntries))
 			for _, entry := range dirEntries {
 				if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 					continue
 				}
-				raw, rErr := os.ReadFile(filepath.Join(customLocalesDir, entry.Name()))
-				if rErr != nil {
-					continue
-				}
-				msgs, pErr := parseLocaleJSON(raw)
-				if pErr != nil {
-					continue
-				}
 				tag := canonicalizeTag(strings.TrimSuffix(entry.Name(), ".json"))
-				tr.mergeCatalog(tag, msgs)
+				if tag != "" {
+					customFiles[tag] = filepath.Join(customLocalesDir, entry.Name())
+				}
 			}
 		}
 	}
 
-	return tr, nil
+	return &EmbedTranslator{
+		catalogs:      make(map[string]map[string]string, 2),
+		loaded:        make(map[string]bool, 2),
+		embeddedFiles: embeddedFiles,
+		customFiles:   customFiles,
+	}, nil
 }
 
-func (t *EmbedTranslator) mergeCatalog(tag string, msgs map[string]string) {
+func (t *EmbedTranslator) ensureCatalogLoaded(tag string) map[string]string {
 	if tag == "" {
-		return
+		return nil
 	}
-	dst, ok := t.catalogs[tag]
-	if !ok {
-		dst = make(map[string]string, len(msgs))
-		t.catalogs[tag] = dst
+	t.mu.RLock()
+	if t.loaded[tag] {
+		cat := t.catalogs[tag]
+		t.mu.RUnlock()
+		return cat
 	}
-	for k, v := range msgs {
-		dst[k] = v
+	t.mu.RUnlock()
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.loaded[tag] {
+		return t.catalogs[tag]
 	}
+	t.loaded[tag] = true
+
+	var merged map[string]string
+	if embPath, ok := t.embeddedFiles[tag]; ok {
+		if raw, err := embeddedLocales.ReadFile(embPath); err == nil {
+			if msgs, pErr := parseLocaleJSON(raw); pErr == nil {
+				merged = msgs
+			}
+		}
+	}
+	if customPath, ok := t.customFiles[tag]; ok {
+		if raw, err := os.ReadFile(customPath); err == nil {
+			if msgs, pErr := parseLocaleJSON(raw); pErr == nil {
+				if merged == nil {
+					merged = msgs
+				} else {
+					for k, v := range msgs {
+						merged[k] = v
+					}
+				}
+			}
+		}
+	}
+	if merged != nil {
+		t.catalogs[tag] = merged
+	}
+	return merged
 }
 
 func parseLocaleJSON(raw []byte) (map[string]string, error) {
+	// Fast path: flat {"key": "value"} string catalog (all built-in catalogs) via Go 1.27 json/v2.
+	var flat map[string]string
+	if err := jsonv2.Unmarshal(raw, &flat); err == nil {
+		return flat, nil
+	}
+	// Fallback for external packs mixing string entries and go-i18n {"other": "..."} objects.
 	var rawMap map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &rawMap); err != nil {
 		return nil, err
@@ -95,7 +131,6 @@ func parseLocaleJSON(raw []byte) (map[string]string, error) {
 			out[k] = s
 			continue
 		}
-		// Also support go-i18n message object form {"other": "..."}.
 		var obj struct {
 			Other string `json:"other"`
 		}
@@ -148,7 +183,7 @@ func (t *EmbedTranslator) lookup(locale, key string) string {
 	}
 	tag := canonicalizeTag(locale)
 	for _, cand := range fallbackChain(tag) {
-		if cat, ok := t.catalogs[cand]; ok {
+		if cat := t.ensureCatalogLoaded(cand); cat != nil {
 			if val, exists := cat[key]; exists && val != "" {
 				return val
 			}

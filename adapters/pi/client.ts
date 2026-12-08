@@ -6,7 +6,9 @@ import { posix as posixPath } from "node:path";
 
 const MAX_POSIX_SOCKET_PATH_BYTES = 96;
 const MAX_LINE_BYTES = 1024 * 1024; // 1 MiB
-const CONNECT_BACKOFF_MS = [25, 50, 100, 150, 250, 400, 500];
+// Tight initial polling catches the Go daemon's ~10-20ms bind latency on the first try,
+// then backs off smoothly if the host is under heavy load.
+const CONNECT_BACKOFF_MS = [4, 6, 8, 12, 16, 25, 40, 80, 150, 250, 400, 500];
 const DEFAULT_REQUEST_TIMEOUT_MS = 1000;
 const DEFAULT_SPAWN_COOLDOWN_MS = 3000;
 
@@ -178,6 +180,15 @@ export class DaemonClient {
     this.teardownSocket();
   }
 
+  /** Eagerly connects to or spawns the companion daemon in the background without blocking startup. */
+  prewarm(sessionId: string): void {
+    if (this.closed || !this.binaryPath) return;
+    if (this.socket && !this.socket.destroyed) return;
+    void this.ensureConnected(sessionId).catch(() => {
+      /* tolerate background prewarm failure */
+    });
+  }
+
   async render(req: RenderRequestArgs): Promise<RenderResult | null> {
     if (this.closed || !this.binaryPath) return null;
     const sock = await this.ensureConnected(req.sessionId);
@@ -226,7 +237,7 @@ export class DaemonClient {
         return null;
       }
       this.attachSocket(existing);
-      await this.performHello(existing, sessionId);
+      this.sendHelloPipelined(existing, sessionId);
       if (this.closed || existing.destroyed) {
         this.teardownSocket();
         return null;
@@ -243,7 +254,7 @@ export class DaemonClient {
       this.spawnDetachedDaemon();
     }
 
-    // 3. Retry connection with bounded exponential backoff.
+    // 3. Retry connection with tight initial polling then exponential backoff.
     for (const delayMs of CONNECT_BACKOFF_MS) {
       if (this.closed) return null;
       await this.sleepAbortable(delayMs);
@@ -255,7 +266,7 @@ export class DaemonClient {
           return null;
         }
         this.attachSocket(sock);
-        await this.performHello(sock, sessionId);
+        this.sendHelloPipelined(sock, sessionId);
         if (this.closed || sock.destroyed) {
           this.teardownSocket();
           return null;
@@ -394,22 +405,29 @@ export class DaemonClient {
     waiter.resolve(msg);
   }
 
-  private async performHello(sock: Socket, sessionId: string): Promise<void> {
-    try {
-      const resp = await this.sendRequest(sock, {
-        type: "hello",
-        protocol: 1,
-        host: "pi",
-        sessionId,
-        clientPid: process.pid,
+  /**
+   * Pipelines the hello handshake onto the freshly connected NDJSON stream without
+   * waiting a full RTT before sending the first render request. The daemon processes
+   * requests strictly FIFO per connection, so hello_ok always populates daemonVersion
+   * and daemonPid before the subsequent render_result resolves.
+   */
+  private sendHelloPipelined(sock: Socket, sessionId: string): void {
+    void this.sendRequest(sock, {
+      type: "hello",
+      protocol: 1,
+      host: "pi",
+      sessionId,
+      clientPid: process.pid,
+    })
+      .then((resp) => {
+        if (resp?.type === "hello_ok") {
+          if (typeof resp.version === "string") this.daemonVersion = resp.version;
+          if (typeof resp.pid === "number") this.daemonPid = resp.pid;
+        }
+      })
+      .catch(() => {
+        /* tolerate handshake failure */
       });
-      if (resp?.type === "hello_ok") {
-        if (typeof resp.version === "string") this.daemonVersion = resp.version;
-        if (typeof resp.pid === "number") this.daemonPid = resp.pid;
-      }
-    } catch {
-      /* tolerate handshake failure */
-    }
   }
 
   private sendRequest(sock: Socket, body: Record<string, unknown>): Promise<any> {

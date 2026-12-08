@@ -142,3 +142,80 @@ func TestMalformedInputOrGitTimeoutDegradesZeroExitWithoutIndexLock(t *testing.T
 		}
 	}
 }
+
+func TestGitCollectorConcurrentStatusAndDiffWithCleanEarlyReturn(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell wrapper fake git test runs on POSIX")
+	}
+
+	repoDir := t.TempDir()
+	runGitCmd(t, repoDir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "a.txt"), []byte("one\n"), 0o600); err != nil {
+		t.Fatalf("write a.txt: %v", err)
+	}
+	runGitCmd(t, repoDir, "add", "a.txt")
+	runGitCmd(t, repoDir, "commit", "-m", "init")
+	// Stage a new file so lock-free git diff-index --numstat HEAD reports AddedLines == 2.
+	if err := os.WriteFile(filepath.Join(repoDir, "b.txt"), []byte("two\nthree\n"), 0o600); err != nil {
+		t.Fatalf("write b.txt: %v", err)
+	}
+	runGitCmd(t, repoDir, "add", "b.txt")
+
+	// Fake git wrapper that sleeps 150ms per subcommand and emits deterministic porcelain/numstat output
+	// (no real git/xcrun overhead). Sequential execution takes >= 300ms; concurrent finishes in ~155-200ms.
+	delayGit := filepath.Join(t.TempDir(), "delay-git")
+	script := `#!/bin/sh
+sleep 0.15
+for arg in "$@"; do
+  case "$arg" in
+    status)
+      printf '# branch.head main\n1 A. N... 000000 100644 100644 0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 b.txt\n'
+      exit 0
+      ;;
+    diff-index)
+      printf '2\t0\tb.txt\n'
+      exit 0
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(delayGit, []byte(script), 0o700); err != nil {
+		t.Fatalf("write delay-git: %v", err)
+	}
+	// Warm OS script execution cache once (macOS first-exec EndpointSecurity scan can add ~300ms).
+	_ = exec.Command(delayGit).Run()
+
+	var firstStart, secondStart atomic.Int64
+	col := gitcol.NewCollector(cache.NewFileCache(t.TempDir()), 700*time.Millisecond,
+		gitcol.WithGitBinary(delayGit),
+		gitcol.WithExecHook(func(_ []string) {
+			now := time.Now().UnixNano()
+			if !firstStart.CompareAndSwap(0, now) {
+				secondStart.CompareAndSwap(0, now)
+			}
+		}),
+	)
+	start := time.Now()
+	st := &hud.CanonicalState{Workspace: hud.WorkspaceInfo{CWD: repoDir}}
+	if err := col.Collect(context.Background(), st); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	elapsed := time.Since(start)
+	if st.Git == nil || st.Git.Branch != "main" || st.Git.Staged != 1 || st.Git.AddedLines != 2 {
+		t.Fatalf("unexpected Git info: %+v", st.Git)
+	}
+	t1, t2 := firstStart.Load(), secondStart.Load()
+	if t1 == 0 || t2 == 0 {
+		t.Fatalf("expected both status and diff-index to be invoked concurrently (t1=%d, t2=%d)", t1, t2)
+	}
+	delta := time.Duration(t2 - t1)
+	if delta < 0 {
+		delta = -delta
+	}
+	if delta >= 120*time.Millisecond {
+		t.Errorf("expected status and diff-index to launch concurrently (delta < 120ms), got delta=%v (total=%v)", delta, elapsed)
+	}
+	if elapsed >= 290*time.Millisecond {
+		t.Errorf("expected concurrent status+diff-index < 290ms (each 150ms), took %v", elapsed)
+	}
+}

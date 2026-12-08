@@ -168,8 +168,32 @@ func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) erro
 		"--no-optional-locks",
 		"status", "--porcelain=v2", "--branch", "--show-stash",
 	}
+	diffArgs := []string{
+		"-c", "core.fsmonitor=false",
+		"-c", "protocol.allow=never",
+		"--no-optional-locks",
+		"diff-index", "--numstat", "HEAD",
+	}
+
+	// Run read-only status and diff-index concurrently so cold git latency is max(status, diff)
+	// instead of status + diff. If status fails or sees a clean tracked tree, diffCtx is cancelled
+	// immediately without waiting for diff-index to finish.
+	diffCtx, cancelDiff := context.WithCancel(deadlineCtx)
+	defer cancelDiff()
+
+	type diffResult struct {
+		out []byte
+		err error
+	}
+	diffCh := make(chan diffResult, 1)
+	go func() {
+		out, dErr := c.runGit(diffCtx, cwd, diffArgs)
+		diffCh <- diffResult{out: out, err: dErr}
+	}()
+
 	statusOut, err := c.runGit(deadlineCtx, cwd, statusArgs)
 	if err != nil {
+		cancelDiff()
 		// Timeout or failure: gracefully degrade by reading .git/HEAD directly.
 		if branch := readHeadBranch(gitDir); branch != "" {
 			probeResult = &hud.GitInfo{
@@ -188,18 +212,20 @@ func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) erro
 		info.Branch = readHeadBranch(gitDir)
 	}
 
-	// 3. Collect line stats using lock-free diff-index within remaining deadline budget.
-	if deadlineCtx.Err() == nil {
-		diffArgs := []string{
-			"-c", "core.fsmonitor=false",
-			"-c", "protocol.allow=never",
-			"--no-optional-locks",
-			"diff-index", "--numstat", "HEAD",
-		}
-		if diffOut, dErr := c.runGit(deadlineCtx, cwd, diffArgs); dErr == nil {
-			added, deleted := parseNumstat(string(diffOut))
-			info.AddedLines = added
-			info.DelLines = deleted
+	// 3. Collect line stats only when tracked files are staged/modified/deleted;
+	// on clean trees (or untracked-only), cancel diff-index immediately and return.
+	if info.Staged == 0 && info.Modified == 0 && info.Deleted == 0 {
+		cancelDiff()
+	} else {
+		select {
+		case res := <-diffCh:
+			if res.err == nil {
+				added, deleted := parseNumstat(string(res.out))
+				info.AddedLines = added
+				info.DelLines = deleted
+			}
+		case <-deadlineCtx.Done():
+			cancelDiff()
 		}
 	}
 

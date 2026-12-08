@@ -14,6 +14,7 @@ export interface ExtensionClientLike {
   disconnect(): void;
   resume?(): void;
   reconnect?(): void;
+  prewarm?(sessionId: string): void;
   isConnected(): boolean;
   getStatus(): DaemonClientStatus;
 }
@@ -99,11 +100,16 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
     let activeFooterData: any = null;
 
     let cachedLines: string[] = [];
-    let lastWidth = 120;
+    let lastWidth =
+      process.stdout?.isTTY && typeof process.stdout.columns === "number" && process.stdout.columns > 0
+        ? process.stdout.columns
+        : 120;
     let renderTimer: ReturnType<typeof setTimeout> | undefined;
     let inFlight = false;
     let dirty = false;
     let isTuiActive = false;
+    let initialRenderPending = false;
+    let hasSettledRender = false;
 
     function clearTimer(): void {
       if (renderTimer !== undefined) {
@@ -177,11 +183,17 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
           cwd: state.cwd,
           payload,
         });
+        initialRenderPending = false;
+        hasSettledRender = true;
         if (res && res.ok && res.lines.length > 0) {
           cachedLines = res.lines;
           activeTui?.requestRender?.();
+        } else if (cachedLines.length === 0) {
+          // Trigger repaint so offline modelLabel fallback appears cleanly if initial render failed.
+          activeTui?.requestRender?.();
         }
       } finally {
+        initialRenderPending = false;
         inFlight = false;
         if (dirty && isTuiActive && surface !== "off") {
           dirty = false;
@@ -222,6 +234,11 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
       }
 
       if (out.length === 0) {
+        // Avoid flashing a 1-line placeholder while the initial multi-row daemon render is in-flight;
+        // once the first response arrives, all rows paint atomically together in one frame.
+        if (initialRenderPending && !hasSettledRender) {
+          return [];
+        }
         const modelLabel = state.model.displayName || state.model.id || "agent-hud";
         out.push(safeTruncate(modelLabel, width));
       }
@@ -241,10 +258,18 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
       }
 
       resolveBinaryOnce();
+      let activeClient: ExtensionClientLike | null = null;
       if (client) {
         client.resume?.();
+        activeClient = client;
       } else {
-        ensureClient();
+        activeClient = ensureClient();
+      }
+      activeClient?.prewarm?.(state.sessionId);
+
+      if (cachedLines.length === 0 && binaryPath) {
+        initialRenderPending = true;
+        hasSettledRender = false;
       }
 
       if (surface === "footer") {
@@ -289,7 +314,12 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
         );
       }
 
-      scheduleRender(NORMAL_DEBOUNCE_MS);
+      // Dispatch initial paint immediately (0ms) so all HUD rows appear together ASAP without debounce delay.
+      if (cachedLines.length === 0 && binaryPath) {
+        void dispatchRender();
+      } else {
+        scheduleRender(NORMAL_DEBOUNCE_MS);
+      }
     }
 
     // ── Slash command: /agent-hud [footer|below|above|off|status|reload] ──

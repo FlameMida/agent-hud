@@ -223,3 +223,37 @@ func TestFiveLanguageTUICatalogKeyParityAndNonEmpty(t *testing.T) {
 		}
 	}
 }
+
+func TestLazyLocaleLoadingConcurrentRaceSafe(t *testing.T) {
+	customDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(customDir, "fr.json"), []byte(`{"hud.ctx":"contexte"}`), 0o600); err != nil {
+		t.Fatalf("write fr.json: %v", err)
+	}
+	tr, err := i18n.NewEmbedTranslator(customDir)
+	if err != nil {
+		t.Fatalf("NewEmbedTranslator: %v", err)
+	}
+
+	langs := []string{"en", "zh-CN", "zh-TW", "ja", "ko", "fr", "fr-CA", "unknown"}
+	done := make(chan struct{}, len(langs)*4)
+	for _, lang := range langs {
+		for g := 0; g < 4; g++ {
+			l := lang
+			go func() {
+				defer func() { done <- struct{}{} }()
+				got := tr.Text(l, "hud.ctx", nil)
+				if got == "" || got == "hud.ctx" {
+					t.Errorf("Text(%q, hud.ctx) = %q, want resolved label", l, got)
+				}
+				if l == "fr" || l == "fr-CA" {
+					if got != "contexte" {
+						t.Errorf("Text(%q, hud.ctx) = %q, want contexte", l, got)
+					}
+				}
+			}()
+		}
+	}
+	for i := 0; i < len(langs)*4; i++ {
+		<-done
+	}
+}
