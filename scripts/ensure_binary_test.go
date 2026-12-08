@@ -1,6 +1,9 @@
 package scripts_test
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"net/http"
@@ -10,8 +13,36 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
+
+func buildTarGz(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gw)
+	for name, content := range files {
+		hdr := &tar.Header{
+			Name: name,
+			Mode: 0o755,
+			Size: int64(len(content)),
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatalf("tar write header %s: %v", name, err)
+		}
+		if _, err := tw.Write(content); err != nil {
+			t.Fatalf("tar write body %s: %v", name, err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("tar close: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	return buf.Bytes()
+}
 
 func repoRoot(t *testing.T) string {
 	t.Helper()
@@ -129,6 +160,7 @@ func TestEnsureBinarySHA256VerificationAndSourceBuildFallback(t *testing.T) {
 			"AGENT_HUD_DATA_DIR="+dataDir,
 			"AGENT_HUD_DOWNLOAD_URL=http://127.0.0.1:1/unreachable",
 			"AGENT_HUD_REPO_ROOT="+root,
+			"AGENT_HUD_RETRY_DELAY=0",
 		)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("offline go build fallback failed: %v\n%s", err, string(out))
@@ -143,7 +175,307 @@ func TestEnsureBinarySHA256VerificationAndSourceBuildFallback(t *testing.T) {
 		}
 	})
 
-	// 4. Validate dual plugin manifests with real local claude & agy CLIs when present.
+	archiveBytes := buildTarGz(t, map[string][]byte{
+		"agent-hud": binBytes,
+		"LICENSE":   []byte("GPL-3.0\n"),
+		"README.md": []byte("# agent-hud\n"),
+	})
+	archiveSum := sha256.Sum256(archiveBytes)
+	goodArchiveSHA := hex.EncodeToString(archiveSum[:])
+
+	// 4. Downloads .tar.gz archive, verifies both archive & binary SHA-256, extracts cleanly with zero temp residue.
+	t.Run("downloads tar.gz archive and verifies archive and binary sha256", func(t *testing.T) {
+		archSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/agent-hud-v1.0.0-darwin-arm64.tar.gz" {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(archiveBytes)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer archSrv.Close()
+
+		dataDir := filepath.Join(t.TempDir(), "agent-hud")
+		cmd := exec.Command("sh", scriptPath)
+		cmd.Env = append(os.Environ(),
+			"AGENT_HUD_DATA_DIR="+dataDir,
+			"AGENT_HUD_DOWNLOAD_URL="+archSrv.URL+"/agent-hud-v1.0.0-darwin-arm64.tar.gz?token=test",
+			"AGENT_HUD_EXPECTED_ARCHIVE_SHA256="+goodArchiveSHA,
+			"AGENT_HUD_EXPECTED_SHA256="+goodSHA,
+			"AGENT_HUD_RETRY_DELAY=0",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("archive download failed: %v\n%s", err, string(out))
+		}
+		targetBin := filepath.Join(dataDir, "bin", "agent-hud")
+		verOut, err := exec.Command(targetBin, "--version").CombinedOutput()
+		if err != nil {
+			t.Fatalf("run archive-installed binary --version failed: %v\n%s", err, string(verOut))
+		}
+		if !strings.Contains(string(verOut), "agent-hud") {
+			t.Errorf("unexpected --version output: %q", string(verOut))
+		}
+		entries, rErr := os.ReadDir(filepath.Join(dataDir, "bin"))
+		if rErr != nil {
+			t.Fatalf("readdir bin: %v", rErr)
+		}
+		if len(entries) != 1 || entries[0].Name() != "agent-hud" {
+			t.Errorf("expected only agent-hud in bin dir, got %d entries", len(entries))
+		}
+	})
+
+	// 5. Rejects tar.gz archive when archive SHA-256 mismatches (fail-closed, zero leftover files).
+	t.Run("rejects mismatched archive sha256 fail-closed", func(t *testing.T) {
+		archSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(archiveBytes)
+		}))
+		defer archSrv.Close()
+
+		dataDir := filepath.Join(t.TempDir(), "agent-hud")
+		cmd := exec.Command("sh", scriptPath)
+		cmd.Env = append(os.Environ(),
+			"AGENT_HUD_DATA_DIR="+dataDir,
+			"AGENT_HUD_DOWNLOAD_URL="+archSrv.URL+"/agent-hud-v1.0.0-test.tar.gz",
+			"AGENT_HUD_EXPECTED_ARCHIVE_SHA256="+badSHA,
+			"AGENT_HUD_EXPECTED_SHA256="+goodSHA,
+			"AGENT_HUD_RETRY_DELAY=0",
+			"AGENT_HUD_DOWNLOAD_RETRIES=0",
+		)
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected non-zero exit on archive SHA-256 mismatch, got success:\n%s", string(out))
+		}
+		entries, rErr := os.ReadDir(filepath.Join(dataDir, "bin"))
+		if rErr == nil && len(entries) > 0 {
+			t.Errorf("expected zero leftover files in bin dir after archive SHA mismatch, got %d", len(entries))
+		}
+	})
+
+	// 6. Retries transient HTTP failures on the same URL before succeeding.
+	t.Run("retries transient failures before succeeding", func(t *testing.T) {
+		var hits atomic.Int32
+		flakySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := hits.Add(1)
+			if n < 3 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte("temporary outage"))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(archiveBytes)
+		}))
+		defer flakySrv.Close()
+
+		dataDir := filepath.Join(t.TempDir(), "agent-hud")
+		cmd := exec.Command("sh", scriptPath)
+		cmd.Env = append(os.Environ(),
+			"AGENT_HUD_DATA_DIR="+dataDir,
+			"AGENT_HUD_DOWNLOAD_URL="+flakySrv.URL+"/agent-hud-v1.0.0-retry.tar.gz",
+			"AGENT_HUD_EXPECTED_ARCHIVE_SHA256="+goodArchiveSHA,
+			"AGENT_HUD_EXPECTED_SHA256="+goodSHA,
+			"AGENT_HUD_DOWNLOAD_RETRIES=2",
+			"AGENT_HUD_RETRY_DELAY=0",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("expected retry to succeed on 3rd attempt, got error: %v\n%s", err, string(out))
+		}
+		if got := hits.Load(); got != 3 {
+			t.Errorf("expected 3 HTTP attempts, got %d", got)
+		}
+	})
+
+	// 7. Fails over across backup mirror URLs (both HTTP error and corrupted/tampered mirror).
+	t.Run("fails over from failing and tampered mirrors to healthy backup mirror", func(t *testing.T) {
+		var badHits, corruptHits, goodHits atomic.Int32
+		mirrorSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/m1/agent-hud.tar.gz":
+				badHits.Add(1)
+				w.WriteHeader(http.StatusBadGateway)
+			case "/m2/agent-hud.tar.gz":
+				corruptHits.Add(1)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("<html>rate limit page</html>"))
+			case "/m3/agent-hud.tar.gz":
+				goodHits.Add(1)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(archiveBytes)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer mirrorSrv.Close()
+
+		urls := strings.Join([]string{
+			mirrorSrv.URL + "/m1/agent-hud.tar.gz",
+			mirrorSrv.URL + "/m2/agent-hud.tar.gz",
+			mirrorSrv.URL + "/m3/agent-hud.tar.gz",
+		}, ",")
+
+		dataDir := filepath.Join(t.TempDir(), "agent-hud")
+		cmd := exec.Command("sh", scriptPath)
+		cmd.Env = append(os.Environ(),
+			"AGENT_HUD_DATA_DIR="+dataDir,
+			"AGENT_HUD_DOWNLOAD_URLS="+urls,
+			"AGENT_HUD_EXPECTED_ARCHIVE_SHA256="+goodArchiveSHA,
+			"AGENT_HUD_EXPECTED_SHA256="+goodSHA,
+			"AGENT_HUD_DOWNLOAD_RETRIES=1",
+			"AGENT_HUD_RETRY_DELAY=0",
+		)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("expected failover to healthy mirror m3, got error: %v\nstdout=%s\nstderr=%s", err, stdout.String(), stderr.String())
+		}
+		targetBin := filepath.Join(dataDir, "bin", "agent-hud")
+		if strings.TrimSpace(stdout.String()) != targetBin {
+			t.Errorf("stdout must contain only target binary path %q, got %q", targetBin, stdout.String())
+		}
+		if badHits.Load() < 1 || corruptHits.Load() < 1 || goodHits.Load() != 1 {
+			t.Errorf("unexpected mirror hit counts: bad=%d corrupt=%d good=%d", badHits.Load(), corruptHits.Load(), goodHits.Load())
+		}
+	})
+
+	// 8. Mirror template expansion with AGENT_HUD_MIRRORS + AGENT_HUD_MIRROR_FIRST=1.
+	t.Run("expands AGENT_HUD_MIRRORS templates and respects AGENT_HUD_MIRROR_FIRST", func(t *testing.T) {
+		var gotPath atomic.Value
+		mirrorSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath.Store(r.URL.Path)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(archiveBytes)
+		}))
+		defer mirrorSrv.Close()
+
+		dataDir := filepath.Join(t.TempDir(), "agent-hud")
+		cmd := exec.Command("sh", scriptPath)
+		cmd.Env = append(os.Environ(),
+			"AGENT_HUD_DATA_DIR="+dataDir,
+			"AGENT_HUD_VERSION=1.2.3",
+			"AGENT_HUD_MIRRORS="+mirrorSrv.URL+"/mirror/{version}/{asset}",
+			"AGENT_HUD_MIRROR_FIRST=1",
+			"AGENT_HUD_EXPECTED_ARCHIVE_SHA256="+goodArchiveSHA,
+			"AGENT_HUD_EXPECTED_SHA256="+goodSHA,
+			"AGENT_HUD_DOWNLOAD_RETRIES=0",
+			"AGENT_HUD_RETRY_DELAY=0",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("mirror template download failed: %v\n%s", err, string(out))
+		}
+		p, _ := gotPath.Load().(string)
+		if !strings.HasPrefix(p, "/mirror/1.2.3/agent-hud-v1.2.3-") || !strings.HasSuffix(p, ".tar.gz") {
+			t.Errorf("unexpected expanded mirror path: %q", p)
+		}
+	})
+
+	// 8b. Prefix-style mirror expands to <mirror>/https://github.com/.../agent-hud-v<ver>-<os>-<arch>.tar.gz.
+	t.Run("expands prefix-style AGENT_HUD_MIRRORS with archive URL", func(t *testing.T) {
+		var gotPath atomic.Value
+		mirrorSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath.Store(r.URL.Path)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(archiveBytes)
+		}))
+		defer mirrorSrv.Close()
+
+		dataDir := filepath.Join(t.TempDir(), "agent-hud")
+		cmd := exec.Command("sh", scriptPath)
+		cmd.Env = append(os.Environ(),
+			"AGENT_HUD_DATA_DIR="+dataDir,
+			"AGENT_HUD_VERSION=1.2.3",
+			"AGENT_HUD_MIRRORS="+mirrorSrv.URL+"/",
+			"AGENT_HUD_MIRROR_FIRST=1",
+			"AGENT_HUD_EXPECTED_ARCHIVE_SHA256="+goodArchiveSHA,
+			"AGENT_HUD_EXPECTED_SHA256="+goodSHA,
+			"AGENT_HUD_DOWNLOAD_RETRIES=0",
+			"AGENT_HUD_RETRY_DELAY=0",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("prefix mirror download failed: %v\n%s", err, string(out))
+		}
+		p, _ := gotPath.Load().(string)
+		if !strings.Contains(p, "/https://github.com/FlameMida/agent-hud/releases/download/v1.2.3/agent-hud-v1.2.3-") || !strings.HasSuffix(p, ".tar.gz") {
+			t.Errorf("unexpected prefix-expanded mirror path: %q", p)
+		}
+	})
+
+	// 8c. All mirrors tampered -> fails closed without falling back to go build.
+	t.Run("all mirrors tampered fails closed without go build fallback", func(t *testing.T) {
+		badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("tampered payload"))
+		}))
+		defer badSrv.Close()
+
+		dataDir := filepath.Join(t.TempDir(), "agent-hud")
+		cmd := exec.Command("sh", scriptPath)
+		cmd.Env = append(os.Environ(),
+			"AGENT_HUD_DATA_DIR="+dataDir,
+			"AGENT_HUD_REPO_ROOT="+root,
+			"AGENT_HUD_DOWNLOAD_URLS="+badSrv.URL+"/a.tar.gz,"+badSrv.URL+"/b.tar.gz",
+			"AGENT_HUD_EXPECTED_ARCHIVE_SHA256="+goodArchiveSHA,
+			"AGENT_HUD_EXPECTED_SHA256="+goodSHA,
+			"AGENT_HUD_DOWNLOAD_RETRIES=0",
+			"AGENT_HUD_RETRY_DELAY=0",
+		)
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected fail-closed non-zero exit when all mirrors tampered, got success:\n%s", string(out))
+		}
+		entries, rErr := os.ReadDir(filepath.Join(dataDir, "bin"))
+		if rErr == nil && len(entries) > 0 {
+			t.Errorf("expected zero leftover files in bin dir, got %d", len(entries))
+		}
+	})
+
+	// 8d. Rejects archive containing a symlink named agent-hud.
+	t.Run("rejects symlink entry in tar.gz archive", func(t *testing.T) {
+		var buf bytes.Buffer
+		gw := gzip.NewWriter(&buf)
+		tw := tar.NewWriter(gw)
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     "agent-hud",
+			Typeflag: tar.TypeSymlink,
+			Linkname: "/bin/sh",
+			Mode:     0o777,
+		}); err != nil {
+			t.Fatalf("write symlink tar header: %v", err)
+		}
+		_ = tw.Close()
+		_ = gw.Close()
+		symTar := buf.Bytes()
+
+		symSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(symTar)
+		}))
+		defer symSrv.Close()
+
+		dataDir := filepath.Join(t.TempDir(), "agent-hud")
+		cmd := exec.Command("sh", scriptPath)
+		cmd.Env = append(os.Environ(),
+			"AGENT_HUD_DATA_DIR="+dataDir,
+			"AGENT_HUD_DOWNLOAD_URL="+symSrv.URL+"/sym.tar.gz",
+			"AGENT_HUD_EXPECTED_SHA256="+goodSHA,
+			"AGENT_HUD_DOWNLOAD_RETRIES=0",
+			"AGENT_HUD_RETRY_DELAY=0",
+		)
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected symlink archive to fail closed, got success:\n%s", string(out))
+		}
+		entries, rErr := os.ReadDir(filepath.Join(dataDir, "bin"))
+		if rErr == nil && len(entries) > 0 {
+			t.Errorf("expected zero leftover files in bin dir after symlink rejection, got %d", len(entries))
+		}
+	})
+
+	// 9. Validate dual plugin manifests with real local claude & agy CLIs when present.
 	t.Run("claude and agy plugin validate pass on repo root", func(t *testing.T) {
 		if claudeBin, err := exec.LookPath("claude"); err == nil {
 			cmd := exec.Command(claudeBin, "plugin", "validate", root)

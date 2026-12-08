@@ -1,5 +1,13 @@
 ﻿# ensure-binary.ps1 — Verified fail-closed Windows PowerShell bootstrap for agent-hud.
+# Order: (1) already exact-version in stable data dir, (2) bundled npm optionalDependencies,
+# (3) compressed release archive (.zip) download with retries & backup mirrors + mandatory
+#     fail-closed SHA-256 verification, (4) offline local `go build` fallback.
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {
+}
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = if ($env:AGENT_HUD_REPO_ROOT) { $env:AGENT_HUD_REPO_ROOT } else { Split-Path -Parent $ScriptDir }
@@ -8,26 +16,135 @@ $DataDir = if ($env:AGENT_HUD_DATA_DIR) { $env:AGENT_HUD_DATA_DIR } else { Join-
 $BinDir = Join-Path $DataDir "bin"
 $TargetBin = Join-Path $BinDir "agent-hud.exe"
 
+$DefaultMirrors = "https://gh-proxy.com https://ghfast.top"
+$Mirrors = if ($null -ne $env:AGENT_HUD_MIRRORS) { $env:AGENT_HUD_MIRRORS } else { $DefaultMirrors }
+$MirrorFirst = ($env:AGENT_HUD_MIRROR_FIRST -eq "1")
+
+function Get-NonNegInt([string]$Raw, [int]$Fallback) {
+    $parsed = 0
+    if (-not [string]::IsNullOrWhiteSpace($Raw) -and [int]::TryParse($Raw.Trim(), [ref]$parsed) -and $parsed -ge 0) {
+        return $parsed
+    }
+    return $Fallback
+}
+
+$MaxTime = Get-NonNegInt $env:AGENT_HUD_MAX_TIME 60
+$DownloadRetries = Get-NonNegInt $env:AGENT_HUD_DOWNLOAD_RETRIES 2
+$RetryDelay = Get-NonNegInt $env:AGENT_HUD_RETRY_DELAY 2
+
 $Arch = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [System.Runtime.InteropServices.Architecture]::Arm64) { "arm64" } else { "amd64" }
 $NpmArch = if ($Arch -eq "amd64") { "x64" } else { "arm64" }
 
-# Built-in release SHA-256 table (populated per tagged release by `make checksums`).
+# Built-in release binary SHA-256 table (populated per tagged release by `bump-version.py --embed-checksums`).
 $BuiltinChecksums = @{}
-$ExpectedSha = if ($env:AGENT_HUD_EXPECTED_SHA256) { $env:AGENT_HUD_EXPECTED_SHA256 } else { $BuiltinChecksums["${Version}:windows:${Arch}"] }
+# Built-in release archive (.zip) SHA-256 table (populated per tagged release by `bump-version.py --embed-checksums`).
+$BuiltinArchiveChecksums = @{}
+
+$ExpectedBinSha = if ($env:AGENT_HUD_EXPECTED_SHA256) { $env:AGENT_HUD_EXPECTED_SHA256 } else { $BuiltinChecksums["${Version}:windows:${Arch}"] }
+$ExpectedArchiveSha = if ($env:AGENT_HUD_EXPECTED_ARCHIVE_SHA256) { $env:AGENT_HUD_EXPECTED_ARCHIVE_SHA256 } else { $BuiltinArchiveChecksums["${Version}:windows:${Arch}"] }
 
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 $TmpBin = Join-Path $BinDir ".agent-hud.tmp.$PID.exe"
+$TmpDl = Join-Path $BinDir ".agent-hud.dl.$PID"
 
-function Verify-Sha256Required($FilePath, $Expected) {
+function Test-Sha256Match([string]$FilePath, [string]$Expected, [string]$Label) {
     if ([string]::IsNullOrWhiteSpace($Expected)) {
         Remove-Item -Force -ErrorAction SilentlyContinue $FilePath
-        throw "agent-hud: refusing unverified download — no expected SHA-256 checksum available for ${Version}/windows-${Arch}"
+        return "missing"
     }
     $Actual = (Get-FileHash -Path $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($Actual -ne $Expected.ToLowerInvariant()) {
+    if ($Actual -ne $Expected.Trim().ToLowerInvariant()) {
+        [Console]::Error.WriteLine("agent-hud: SHA-256 checksum mismatch for $Label (expected=$($Expected.Trim().ToLowerInvariant()) actual=$Actual)")
         Remove-Item -Force -ErrorAction SilentlyContinue $FilePath
-        throw "agent-hud: SHA-256 checksum mismatch (expected=$Expected actual=$Actual)"
+        return "mismatch"
     }
+    return "ok"
+}
+
+function Split-UrlList([string]$Raw) {
+    if ([string]::IsNullOrWhiteSpace($Raw)) { return @() }
+    return @($Raw -split '[,\s]+' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+}
+
+function Expand-MirrorUrl([string]$Template, [string]$PrimaryUrl, [string]$Asset) {
+    if ($Template.Contains("{url}") -or $Template.Contains("{asset}")) {
+        return $Template.Replace("{url}", $PrimaryUrl).Replace("{version}", $Version).Replace("{asset}", $Asset).Replace("{os}", "windows").Replace("{arch}", $Arch)
+    }
+    return "$($Template.TrimEnd('/'))/$PrimaryUrl"
+}
+
+function Test-ArchiveUrl([string]$Url) {
+    $clean = ($Url -split '[?#]', 2)[0].ToLowerInvariant()
+    return $clean.EndsWith(".zip")
+}
+
+function Invoke-DownloadWithRetries([string]$Url, [string]$OutFile) {
+    $maxAttempts = $DownloadRetries + 1
+    for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+        Remove-Item -Force -ErrorAction SilentlyContinue $OutFile
+        try {
+            Invoke-WebRequest -Uri $Url -OutFile $OutFile -TimeoutSec $MaxTime -UseBasicParsing
+            if ((Test-Path $OutFile) -and (Get-Item $OutFile).Length -gt 0) {
+                return $true
+            }
+        } catch {
+            Remove-Item -Force -ErrorAction SilentlyContinue $OutFile
+        }
+        if ($attempt -lt $maxAttempts) {
+            [Console]::Error.WriteLine("agent-hud: download attempt $attempt/$maxAttempts failed for $Url, retrying in ${RetryDelay}s...")
+            if ($RetryDelay -gt 0) { Start-Sleep -Seconds $RetryDelay }
+        }
+    }
+    return $false
+}
+
+function Invoke-VerifyAndStage([string]$Url, [string]$DlFile) {
+    if (Test-ArchiveUrl $Url) {
+        if ([string]::IsNullOrWhiteSpace($ExpectedArchiveSha) -and [string]::IsNullOrWhiteSpace($ExpectedBinSha)) {
+            Remove-Item -Force -ErrorAction SilentlyContinue $DlFile
+            [Console]::Error.WriteLine("agent-hud: refusing unverified download — no expected SHA-256 checksum available for ${Version}/windows-${Arch}")
+            return "missing"
+        }
+        if (-not [string]::IsNullOrWhiteSpace($ExpectedArchiveSha)) {
+            $res = Test-Sha256Match $DlFile $ExpectedArchiveSha "archive ($Url)"
+            if ($res -ne "ok") { return $res }
+        }
+        try {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $zip = [System.IO.Compression.ZipFile]::OpenRead($DlFile)
+            try {
+                $entry = $zip.Entries | Where-Object { $_.FullName -eq "agent-hud.exe" -or $_.FullName -eq "./agent-hud.exe" -or $_.FullName -eq ".\agent-hud.exe" } | Select-Object -First 1
+                if (-not $entry) {
+                    [Console]::Error.WriteLine("agent-hud: archive from $Url missing agent-hud.exe")
+                    return "mismatch"
+                }
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $TmpBin, $true)
+            } finally {
+                $zip.Dispose()
+            }
+        } catch {
+            [Console]::Error.WriteLine("agent-hud: failed to extract agent-hud.exe from archive $Url")
+            Remove-Item -Force -ErrorAction SilentlyContinue $TmpBin
+            return "mismatch"
+        } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $DlFile
+        }
+        if (-not [string]::IsNullOrWhiteSpace($ExpectedBinSha)) {
+            $res = Test-Sha256Match $TmpBin $ExpectedBinSha "extracted binary ($Url)"
+            if ($res -ne "ok") { return $res }
+        }
+        return "ok"
+    }
+
+    if ([string]::IsNullOrWhiteSpace($ExpectedBinSha)) {
+        Remove-Item -Force -ErrorAction SilentlyContinue $DlFile
+        [Console]::Error.WriteLine("agent-hud: refusing unverified download — no expected SHA-256 checksum available for ${Version}/windows-${Arch}")
+        return "missing"
+    }
+    $res = Test-Sha256Match $DlFile $ExpectedBinSha "binary ($Url)"
+    if ($res -ne "ok") { return $res }
+    Move-Item -Force $DlFile $TmpBin
+    return "ok"
 }
 
 try {
@@ -39,12 +156,13 @@ try {
         }
     }
 
-    if (-not $env:AGENT_HUD_DOWNLOAD_URL) {
+    if (-not $env:AGENT_HUD_DOWNLOAD_URL -and -not $env:AGENT_HUD_DOWNLOAD_URLS) {
         $NpmCand = Join-Path $RepoRoot "node_modules\@agent-hud\win32-$NpmArch\bin\agent-hud.exe"
         if (Test-Path $NpmCand) {
             Copy-Item -Force $NpmCand $TmpBin
-            if (-not [string]::IsNullOrWhiteSpace($ExpectedSha)) {
-                Verify-Sha256Required $TmpBin $ExpectedSha
+            if (-not [string]::IsNullOrWhiteSpace($ExpectedBinSha)) {
+                $npmRes = Test-Sha256Match $TmpBin $ExpectedBinSha $NpmCand
+                if ($npmRes -ne "ok") { throw "agent-hud: SHA-256 verification failed for $NpmCand" }
             }
             Move-Item -Force $TmpBin $TargetBin
             Write-Output $TargetBin
@@ -52,20 +170,50 @@ try {
         }
     }
 
-    $Url = if ($env:AGENT_HUD_DOWNLOAD_URL) { $env:AGENT_HUD_DOWNLOAD_URL } else { "https://github.com/FlameMida/agent-hud/releases/download/v$Version/agent-hud-windows-$Arch.exe" }
-    $Downloaded = $false
-    try {
-        Invoke-WebRequest -Uri $Url -OutFile $TmpBin -TimeoutSec 30 -UseBasicParsing
-        if (Test-Path $TmpBin) { $Downloaded = $true }
-    } catch {
-        Remove-Item -Force -ErrorAction SilentlyContinue $TmpBin
+    $CandidateUrls = @()
+    if (-not [string]::IsNullOrWhiteSpace($env:AGENT_HUD_DOWNLOAD_URLS)) {
+        $CandidateUrls = Split-UrlList $env:AGENT_HUD_DOWNLOAD_URLS
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:AGENT_HUD_DOWNLOAD_URL)) {
+        $CandidateUrls = @($env:AGENT_HUD_DOWNLOAD_URL.Trim())
+    } else {
+        $Asset = "agent-hud-v$Version-windows-$Arch.zip"
+        $PrimaryUrl = "https://github.com/FlameMida/agent-hud/releases/download/v$Version/$Asset"
+        $MirrorUrls = @()
+        $MirrorsLc = $Mirrors.Trim().ToLowerInvariant()
+        if (-not [string]::IsNullOrWhiteSpace($Mirrors) -and $MirrorsLc -ne "none" -and $MirrorsLc -ne "off") {
+            foreach ($m in (Split-UrlList $Mirrors)) {
+                $MirrorUrls += (Expand-MirrorUrl $m $PrimaryUrl $Asset)
+            }
+        }
+        if ($MirrorFirst -and $MirrorUrls.Count -gt 0) {
+            $CandidateUrls = $MirrorUrls + @($PrimaryUrl)
+        } elseif ($MirrorUrls.Count -gt 0) {
+            $CandidateUrls = @($PrimaryUrl) + $MirrorUrls
+        } else {
+            $CandidateUrls = @($PrimaryUrl)
+        }
     }
 
-    if ($Downloaded) {
-        Verify-Sha256Required $TmpBin $ExpectedSha
-        Move-Item -Force $TmpBin $TargetBin
-        Write-Output $TargetBin
-        exit 0
+    $HadChecksumFailure = $false
+    foreach ($Url in $CandidateUrls) {
+        if (Invoke-DownloadWithRetries $Url $TmpDl) {
+            $verRes = Invoke-VerifyAndStage $Url $TmpDl
+            if ($verRes -eq "ok") {
+                Move-Item -Force $TmpBin $TargetBin
+                Write-Output $TargetBin
+                exit 0
+            } elseif ($verRes -eq "missing") {
+                throw "agent-hud: refusing unverified download — no expected SHA-256 checksum available"
+            } else {
+                $HadChecksumFailure = $true
+            }
+        } else {
+            [Console]::Error.WriteLine("agent-hud: mirror/source unreachable ($Url), trying next fallback...")
+        }
+    }
+
+    if ($HadChecksumFailure) {
+        throw "agent-hud: refusing unverified binary after SHA-256 verification failure across candidate sources"
     }
 
     if ((Get-Command go -ErrorAction SilentlyContinue) -and (Test-Path (Join-Path $RepoRoot "go.mod"))) {
@@ -82,7 +230,7 @@ try {
         exit 0
     }
 
-    throw "agent-hud: failed to download from $Url and local go build fallback unavailable"
+    throw "agent-hud: failed to download from all candidate sources and local go build fallback unavailable"
 } finally {
-    Remove-Item -Force -ErrorAction SilentlyContinue $TmpBin
+    Remove-Item -Force -ErrorAction SilentlyContinue $TmpBin, $TmpDl
 }

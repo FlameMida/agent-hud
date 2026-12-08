@@ -140,7 +140,7 @@ jobs:
           make clean
           make build-all VERSION="${VER}"
 
-          # Package compressed archives alongside flat binaries (flat binaries are required by ensure-binary.{sh,ps1})
+          # Package compressed archives (primary target for ensure-binary.{sh,ps1}) alongside flat binaries
           for target in darwin-arm64 darwin-amd64 linux-arm64 linux-amd64; do
             STAGE="$(mktemp -d)"
             cp "dist/agent-hud-${target}" "${STAGE}/agent-hud"
@@ -159,8 +159,8 @@ jobs:
 
           (cd dist && sha256sum agent-hud-* > checksums.txt)
 
-          # Embed exact 6-platform raw-binary SHA-256 checksums into fail-closed bootstrap scripts
-          python3 scripts/bump-version.py --apply "${TAG}" --embed-checksums dist/checksums.txt
+          # Embed exact 6-platform binary + archive SHA-256 checksums into fail-closed bootstrap scripts
+          python3 scripts/bump-version.py --apply "${TAG}" --embed-checksums dist/checksums.txt --require-archive-checksums
           python3 scripts/bump-version.py --verify-sync
           sh -n scripts/ensure-binary.sh
           go test -count=1 ./scripts/...

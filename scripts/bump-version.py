@@ -217,6 +217,17 @@ def apply_version(repo_root: pathlib.Path, version_no_v: str) -> list[str]:
     return changed
 
 
+def archive_targets_for(version_no_v: str) -> dict[str, tuple[str, str]]:
+    return {
+        f"agent-hud-v{version_no_v}-darwin-arm64.tar.gz": ("darwin", "arm64"),
+        f"agent-hud-v{version_no_v}-darwin-amd64.tar.gz": ("darwin", "amd64"),
+        f"agent-hud-v{version_no_v}-linux-arm64.tar.gz": ("linux", "arm64"),
+        f"agent-hud-v{version_no_v}-linux-amd64.tar.gz": ("linux", "amd64"),
+        f"agent-hud-v{version_no_v}-windows-arm64.zip": ("windows", "arm64"),
+        f"agent-hud-v{version_no_v}-windows-amd64.zip": ("windows", "amd64"),
+    }
+
+
 def parse_checksums_file(path: pathlib.Path) -> dict[tuple[str, str], str]:
     digests: dict[tuple[str, str], str] = {}
     for raw_line in path.read_text(encoding="utf-8").splitlines():
@@ -235,51 +246,126 @@ def parse_checksums_file(path: pathlib.Path) -> dict[tuple[str, str], str]:
     return digests
 
 
-def embed_checksums(repo_root: pathlib.Path, version_no_v: str, checksums_path: pathlib.Path) -> None:
-    digests = parse_checksums_file(checksums_path)
+def parse_archive_checksums_file(
+    path: pathlib.Path,
+    version_no_v: str,
+    required: bool = False,
+) -> dict[tuple[str, str], str]:
+    targets = archive_targets_for(version_no_v)
+    digests: dict[tuple[str, str], str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = SHA256_LINE_RE.match(line)
+        if not m:
+            continue
+        name = pathlib.PurePosixPath(m.group("name")).name
+        if name in targets:
+            digests[targets[name]] = m.group("sha").lower()
+    if not digests and not required:
+        return {}
+    missing = [name for name, target in targets.items() if target not in digests]
+    if missing:
+        raise RuntimeError(f"checksums file {path} missing required platform archives: {', '.join(missing)}")
+    return digests
 
-    # 1. Inject POSIX (darwin/linux) digests into scripts/ensure-binary.sh
-    sh_path = repo_root / "scripts/ensure-binary.sh"
-    sh_text = sh_path.read_text(encoding="utf-8")
-    existing_sh: dict[str, str] = {}
+
+def _inject_sh_case_block(
+    sh_text: str,
+    func_name: str,
+    comment_line: str,
+    new_entries: dict[str, str],
+    sh_path: pathlib.Path,
+) -> str:
     case_block_re = re.compile(
-        r'(case "\$\{ver\}:\$\{os\}:\$\{arch\}" in\n)(?P<body>.*?)(\n    \*\) echo "" ;;\n  esac)',
+        rf'({re.escape(func_name)}\(\)\s*\{{\n(?:.*?\n)*?\s*case "\$\{{ver\}}:\$\{{os\}}:\$\{{arch\}}" in\n)'
+        rf'(?P<body>.*?)(\n    \*\) echo "" ;;\n  esac)',
         re.DOTALL,
     )
     m_sh = case_block_re.search(sh_text)
     if not m_sh:
-        raise RuntimeError(f"could not locate lookup_builtin_sha256 case block in {sh_path}")
+        raise RuntimeError(f"could not locate {func_name} case block in {sh_path}")
+    existing: dict[str, str] = {}
     for line in m_sh.group("body").splitlines():
         em = re.match(r'^\s*"([^"]+)"\)\s+echo\s+"([0-9a-fA-F]{64})"\s*;;\s*$', line)
         if em:
-            existing_sh[em.group(1)] = em.group(2).lower()
-    for os_name, arch in [("darwin", "arm64"), ("darwin", "amd64"), ("linux", "arm64"), ("linux", "amd64")]:
-        existing_sh[f"{version_no_v}:{os_name}:{arch}"] = digests[(os_name, arch)]
-    sh_lines = [
-        "    # Release builds populate exact 64-hex SHA-256 digests here before publishing tags."
-    ]
-    for key in sorted(existing_sh.keys()):
-        sh_lines.append(f'    "{key}") echo "{existing_sh[key]}" ;;')
-    new_sh = sh_text[: m_sh.start()] + m_sh.group(1) + "\n".join(sh_lines) + m_sh.group(3) + sh_text[m_sh.end() :]
-    sh_path.write_text(new_sh, encoding="utf-8")
+            existing[em.group(1)] = em.group(2).lower()
+    existing.update(new_entries)
+    sh_lines = [comment_line]
+    for key in sorted(existing.keys()):
+        sh_lines.append(f'    "{key}") echo "{existing[key]}" ;;')
+    return sh_text[: m_sh.start()] + m_sh.group(1) + "\n".join(sh_lines) + m_sh.group(3) + sh_text[m_sh.end() :]
+
+
+def _inject_ps_hashtable(
+    ps_text: str,
+    var_name: str,
+    new_entries: dict[str, str],
+    ps_path: pathlib.Path,
+) -> str:
+    ps_block_re = re.compile(rf"(\${re.escape(var_name)} = @\{{)(?P<body>[^}}]*)(\}})", re.DOTALL)
+    m_ps = ps_block_re.search(ps_text)
+    if not m_ps:
+        raise RuntimeError(f"could not locate ${var_name} block in {ps_path}")
+    existing: dict[str, str] = {}
+    for line in m_ps.group("body").splitlines():
+        pm = re.match(r'^\s*"([^"]+)"\s*=\s*"([0-9a-fA-F]{64})"\s*$', line)
+        if pm:
+            existing[pm.group(1)] = pm.group(2).lower()
+    existing.update(new_entries)
+    ps_entries = "\n" + "\n".join(f'    "{k}" = "{existing[k]}"' for k in sorted(existing.keys())) + "\n"
+    return ps_text[: m_ps.start()] + m_ps.group(1) + ps_entries + m_ps.group(3) + ps_text[m_ps.end() :]
+
+
+def embed_checksums(
+    repo_root: pathlib.Path,
+    version_no_v: str,
+    checksums_path: pathlib.Path,
+    require_archives: bool = False,
+) -> None:
+    digests = parse_checksums_file(checksums_path)
+    archive_digests = parse_archive_checksums_file(checksums_path, version_no_v, required=require_archives)
+
+    posix_targets = [("darwin", "arm64"), ("darwin", "amd64"), ("linux", "arm64"), ("linux", "amd64")]
+
+    # 1. Inject POSIX (darwin/linux) digests into scripts/ensure-binary.sh
+    sh_path = repo_root / "scripts/ensure-binary.sh"
+    sh_text = sh_path.read_text(encoding="utf-8")
+    sh_text = _inject_sh_case_block(
+        sh_text,
+        "lookup_builtin_sha256",
+        "    # Release builds populate exact 64-hex SHA-256 digests here before publishing tags.",
+        {f"{version_no_v}:{os_name}:{arch}": digests[(os_name, arch)] for os_name, arch in posix_targets},
+        sh_path,
+    )
+    if archive_digests:
+        sh_text = _inject_sh_case_block(
+            sh_text,
+            "lookup_builtin_archive_sha256",
+            "    # Release builds populate exact 64-hex archive SHA-256 digests here before publishing tags.",
+            {f"{version_no_v}:{os_name}:{arch}": archive_digests[(os_name, arch)] for os_name, arch in posix_targets},
+            sh_path,
+        )
+    sh_path.write_text(sh_text, encoding="utf-8")
 
     # 2. Inject Windows digests into scripts/ensure-binary.ps1
     ps_path = repo_root / "scripts/ensure-binary.ps1"
     ps_text = ps_path.read_text(encoding="utf-8")
-    ps_block_re = re.compile(r"(\$BuiltinChecksums = @\{)(?P<body>[^}]*)(\})", re.DOTALL)
-    m_ps = ps_block_re.search(ps_text)
-    if not m_ps:
-        raise RuntimeError(f"could not locate $BuiltinChecksums block in {ps_path}")
-    existing_ps: dict[str, str] = {}
-    for line in m_ps.group("body").splitlines():
-        pm = re.match(r'^\s*"([^"]+)"\s*=\s*"([0-9a-fA-F]{64})"\s*$', line)
-        if pm:
-            existing_ps[pm.group(1)] = pm.group(2).lower()
-    for arch in ("arm64", "amd64"):
-        existing_ps[f"{version_no_v}:windows:{arch}"] = digests[("windows", arch)]
-    ps_entries = "\n" + "\n".join(f'    "{k}" = "{existing_ps[k]}"' for k in sorted(existing_ps.keys())) + "\n"
-    new_ps = ps_text[: m_ps.start()] + m_ps.group(1) + ps_entries + m_ps.group(3) + ps_text[m_ps.end() :]
-    ps_path.write_text(new_ps, encoding="utf-8")
+    ps_text = _inject_ps_hashtable(
+        ps_text,
+        "BuiltinChecksums",
+        {f"{version_no_v}:windows:{arch}": digests[("windows", arch)] for arch in ("arm64", "amd64")},
+        ps_path,
+    )
+    if archive_digests:
+        ps_text = _inject_ps_hashtable(
+            ps_text,
+            "BuiltinArchiveChecksums",
+            {f"{version_no_v}:windows:{arch}": archive_digests[("windows", arch)] for arch in ("arm64", "amd64")},
+            ps_path,
+        )
+    ps_path.write_text(ps_text, encoding="utf-8")
 
 
 def verify_manifest_sync(repo_root: pathlib.Path) -> str:
@@ -343,6 +429,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check-unused", action="store_true", help="Fail if resolved tag already exists in git")
     parser.add_argument("--apply", default="", help="Apply this version (e.g. v1.0.0 or 1.0.0) to all manifests")
     parser.add_argument("--embed-checksums", default="", help="Path to dist/checksums.txt to inject into ensure-binary scripts")
+    parser.add_argument(
+        "--require-archive-checksums",
+        action="store_true",
+        help="Fail if dist/checksums.txt is missing any of the 6 platform .tar.gz/.zip archive checksums",
+    )
     parser.add_argument("--verify-sync", action="store_true", help="Verify all release manifests share the same version")
     args = parser.parse_args(argv)
 
@@ -366,13 +457,23 @@ def main(argv: list[str] | None = None) -> int:
         version_no_v = format_tag(major, minor, patch, pre).lstrip("v")
         changed = apply_version(repo_root, version_no_v)
         if args.embed_checksums:
-            embed_checksums(repo_root, version_no_v, pathlib.Path(args.embed_checksums))
+            embed_checksums(
+                repo_root,
+                version_no_v,
+                pathlib.Path(args.embed_checksums),
+                require_archives=args.require_archive_checksums,
+            )
         print(f"Updated version to {version_no_v} across {len(changed)} files")
         return 0
 
     if args.embed_checksums:
         ver = verify_manifest_sync(repo_root)
-        embed_checksums(repo_root, ver, pathlib.Path(args.embed_checksums))
+        embed_checksums(
+            repo_root,
+            ver,
+            pathlib.Path(args.embed_checksums),
+            require_archives=args.require_archive_checksums,
+        )
         print(f"Embedded 6-platform SHA-256 checksums for version {ver}")
         return 0
 

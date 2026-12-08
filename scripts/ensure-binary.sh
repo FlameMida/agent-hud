@@ -1,7 +1,8 @@
 #!/bin/sh
 # ensure-binary.sh — Verified fail-closed bootstrap for the static agent-hud Go binary.
 # Order: (1) already exact-version in stable data dir, (2) bundled npm optionalDependencies,
-# (3) GitHub Releases download + mandatory fail-closed SHA-256 verification, (4) offline local `go build` fallback.
+# (3) compressed release archive (.tar.gz) download with retries & backup mirrors + mandatory
+#     fail-closed SHA-256 verification, (4) offline local `go build` fallback.
 set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
@@ -11,6 +12,26 @@ DATA_DIR="${AGENT_HUD_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/agent-hud}"
 BIN_DIR="${DATA_DIR}/bin"
 TARGET_BIN="${BIN_DIR}/agent-hud"
 FORCE="${AGENT_HUD_FORCE:-0}"
+
+DEFAULT_MIRRORS="https://gh-proxy.com https://ghfast.top"
+MIRRORS="${AGENT_HUD_MIRRORS-$DEFAULT_MIRRORS}"
+MIRROR_FIRST="${AGENT_HUD_MIRROR_FIRST:-0}"
+
+is_nonneg_int() {
+  case "$1" in
+    ''|*[!0-9]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+CONNECT_TIMEOUT="${AGENT_HUD_CONNECT_TIMEOUT:-10}"
+is_nonneg_int "$CONNECT_TIMEOUT" || CONNECT_TIMEOUT=10
+MAX_TIME="${AGENT_HUD_MAX_TIME:-60}"
+is_nonneg_int "$MAX_TIME" || MAX_TIME=60
+DOWNLOAD_RETRIES="${AGENT_HUD_DOWNLOAD_RETRIES:-2}"
+is_nonneg_int "$DOWNLOAD_RETRIES" || DOWNLOAD_RETRIES=2
+RETRY_DELAY="${AGENT_HUD_RETRY_DELAY:-2}"
+is_nonneg_int "$RETRY_DELAY" || RETRY_DELAY=2
 
 detect_os() {
   case "$(uname -s)" in
@@ -34,13 +55,24 @@ detect_arch() {
   esac
 }
 
-# Built-in release SHA-256 table (populated per tagged release by `make checksums`).
+# Built-in release binary SHA-256 table (populated per tagged release by `bump-version.py --embed-checksums`).
 lookup_builtin_sha256() {
   ver="$1"
   os="$2"
   arch="$3"
   case "${ver}:${os}:${arch}" in
     # Release builds populate exact 64-hex SHA-256 digests here before publishing tags.
+    *) echo "" ;;
+  esac
+}
+
+# Built-in release archive (.tar.gz) SHA-256 table (populated per tagged release by `bump-version.py --embed-checksums`).
+lookup_builtin_archive_sha256() {
+  ver="$1"
+  os="$2"
+  arch="$3"
+  case "${ver}:${os}:${arch}" in
+    # Release builds populate exact 64-hex archive SHA-256 digests here before publishing tags.
     *) echo "" ;;
   esac
 }
@@ -62,17 +94,169 @@ sha256_file() {
 verify_sha256_required() {
   file="$1"
   expected="$2"
+  label="${3:-$file}"
   if [ -z "$expected" ]; then
     echo "agent-hud: refusing unverified download — no expected SHA-256 checksum available for ${VERSION}/${OS}-${ARCH}" >&2
     rm -f "$file"
     return 1
   fi
-  actual="$(sha256_file "$file")"
-  if [ "$actual" != "$expected" ]; then
-    echo "agent-hud: SHA-256 checksum mismatch for $file (expected=$expected actual=$actual)" >&2
+  actual="$(sha256_file "$file")" || {
+    rm -f "$file"
+    return 1
+  }
+  expected_lc="$(printf '%s' "$expected" | tr 'A-F' 'a-f')"
+  actual_lc="$(printf '%s' "$actual" | tr 'A-F' 'a-f')"
+  if [ "$actual_lc" != "$expected_lc" ]; then
+    echo "agent-hud: SHA-256 checksum mismatch for ${label} (expected=${expected_lc} actual=${actual_lc})" >&2
     rm -f "$file"
     return 1
   fi
+  return 0
+}
+
+replace_token() {
+  str="$1"
+  tok="$2"
+  val="$3"
+  out=""
+  while :; do
+    case "$str" in
+      *"$tok"*)
+        out="${out}${str%%"$tok"*}${val}"
+        str="${str#*"$tok"}"
+        ;;
+      *)
+        out="${out}${str}"
+        break
+        ;;
+    esac
+  done
+  printf '%s' "$out"
+}
+
+normalize_list() {
+  printf '%s\n' "$1" | awk '{ gsub(/,/, " "); for (i = 1; i <= NF; i++) print $i }'
+}
+
+expand_mirror_url() {
+  tmpl="$1"
+  primary="$2"
+  case "$tmpl" in
+    *"{url}"*|*"{asset}"*)
+      u="$(replace_token "$tmpl" "{url}" "$primary")"
+      u="$(replace_token "$u" "{version}" "$VERSION")"
+      u="$(replace_token "$u" "{asset}" "$ASSET")"
+      u="$(replace_token "$u" "{os}" "$OS")"
+      u="$(replace_token "$u" "{arch}" "$ARCH")"
+      printf '%s' "$u"
+      ;;
+    *)
+      base="${tmpl%/}"
+      printf '%s/%s' "$base" "$primary"
+      ;;
+  esac
+}
+
+is_archive_url() {
+  clean="${1%%\?*}"
+  clean="${clean%%\#*}"
+  case "$clean" in
+    *.tar.gz|*.tgz) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+fetch_url_once() {
+  url="$1"
+  out="$2"
+  rm -f "$out"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" -o "$out" "$url" 2>/dev/null
+    return $?
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -T "$CONNECT_TIMEOUT" -O "$out" "$url" 2>/dev/null
+    return $?
+  else
+    return 127
+  fi
+}
+
+download_with_retries() {
+  url="$1"
+  out="$2"
+  attempt=0
+  max_attempts=$((DOWNLOAD_RETRIES + 1))
+  while [ "$attempt" -lt "$max_attempts" ]; do
+    attempt=$((attempt + 1))
+    rc=0
+    fetch_url_once "$url" "$out" || rc=$?
+    if [ "$rc" -eq 0 ] && [ -s "$out" ]; then
+      return 0
+    fi
+    rm -f "$out"
+    if [ "$rc" -eq 127 ]; then
+      echo "agent-hud: neither curl nor wget is available for downloading ${url}" >&2
+      return 127
+    fi
+    if [ "$attempt" -lt "$max_attempts" ]; then
+      echo "agent-hud: download attempt ${attempt}/${max_attempts} failed for ${url}, retrying in ${RETRY_DELAY}s..." >&2
+      if [ "$RETRY_DELAY" -gt 0 ]; then
+        sleep "$RETRY_DELAY"
+      fi
+    fi
+  done
+  return 1
+}
+
+# Verifies downloaded artifact (archive or raw binary) and stages the verified binary at $TMP_BIN.
+# Returns: 0 = ok, 2 = verification/extract mismatch (caller may try next mirror), 3 = no expected checksum (hard abort).
+verify_and_stage_download() {
+  url="$1"
+  dl_file="$2"
+
+  if is_archive_url "$url"; then
+    if [ -z "$EXPECTED_ARCHIVE_SHA" ] && [ -z "$EXPECTED_BIN_SHA" ]; then
+      echo "agent-hud: refusing unverified download — no expected SHA-256 checksum available for ${VERSION}/${OS}-${ARCH}" >&2
+      rm -f "$dl_file"
+      return 3
+    fi
+    if [ -n "$EXPECTED_ARCHIVE_SHA" ]; then
+      if ! verify_sha256_required "$dl_file" "$EXPECTED_ARCHIVE_SHA" "archive (${url})"; then
+        return 2
+      fi
+    fi
+    rm -rf "$TMP_EXTRACT"
+    mkdir -p "$TMP_EXTRACT"
+    if ! (tar -xzf "$dl_file" -C "$TMP_EXTRACT" agent-hud 2>/dev/null || tar -xzf "$dl_file" -C "$TMP_EXTRACT" ./agent-hud 2>/dev/null); then
+      echo "agent-hud: failed to extract agent-hud from archive ${url}" >&2
+      rm -rf "$TMP_EXTRACT" "$dl_file"
+      return 2
+    fi
+    extracted="${TMP_EXTRACT}/agent-hud"
+    if [ ! -f "$extracted" ] || [ -L "$extracted" ]; then
+      echo "agent-hud: archive from ${url} did not contain a regular agent-hud binary" >&2
+      rm -rf "$TMP_EXTRACT" "$dl_file"
+      return 2
+    fi
+    mv -f "$extracted" "$TMP_BIN"
+    rm -rf "$TMP_EXTRACT" "$dl_file"
+    if [ -n "$EXPECTED_BIN_SHA" ]; then
+      if ! verify_sha256_required "$TMP_BIN" "$EXPECTED_BIN_SHA" "extracted binary (${url})"; then
+        return 2
+      fi
+    fi
+    return 0
+  fi
+
+  if [ -z "$EXPECTED_BIN_SHA" ]; then
+    echo "agent-hud: refusing unverified download — no expected SHA-256 checksum available for ${VERSION}/${OS}-${ARCH}" >&2
+    rm -f "$dl_file"
+    return 3
+  fi
+  if ! verify_sha256_required "$dl_file" "$EXPECTED_BIN_SHA" "binary (${url})"; then
+    return 2
+  fi
+  mv -f "$dl_file" "$TMP_BIN"
   return 0
 }
 
@@ -95,19 +279,22 @@ mkdir -p "$BIN_DIR"
 chmod 700 "$DATA_DIR" "$BIN_DIR" 2>/dev/null || true
 
 TMP_BIN="${BIN_DIR}/.agent-hud.tmp.$$"
+TMP_DL="${BIN_DIR}/.agent-hud.dl.$$"
+TMP_EXTRACT="${BIN_DIR}/.agent-hud.extract.$$"
 cleanup() {
-  rm -f "$TMP_BIN"
+  rm -rf "$TMP_BIN" "$TMP_DL" "$TMP_EXTRACT"
 }
 trap cleanup EXIT INT TERM
 
-EXPECTED_SHA="${AGENT_HUD_EXPECTED_SHA256:-$(lookup_builtin_sha256 "$VERSION" "$OS" "$ARCH")}"
+EXPECTED_BIN_SHA="${AGENT_HUD_EXPECTED_SHA256:-$(lookup_builtin_sha256 "$VERSION" "$OS" "$ARCH")}"
+EXPECTED_ARCHIVE_SHA="${AGENT_HUD_EXPECTED_ARCHIVE_SHA256:-$(lookup_builtin_archive_sha256 "$VERSION" "$OS" "$ARCH")}"
 
 # 1. Check bundled npm optionalDependencies package binary (only when no custom URL override is set).
-if [ -z "${AGENT_HUD_DOWNLOAD_URL:-}" ]; then
+if [ -z "${AGENT_HUD_DOWNLOAD_URL:-}" ] && [ -z "${AGENT_HUD_DOWNLOAD_URLS:-}" ]; then
   NPM_CAND="${REPO_ROOT}/node_modules/@agent-hud/${OS}-${NPM_ARCH}/bin/agent-hud"
   if [ -f "$NPM_CAND" ]; then
     cp "$NPM_CAND" "$TMP_BIN"
-    if [ -n "$EXPECTED_SHA" ] && ! verify_sha256_required "$TMP_BIN" "$EXPECTED_SHA"; then
+    if [ -n "$EXPECTED_BIN_SHA" ] && ! verify_sha256_required "$TMP_BIN" "$EXPECTED_BIN_SHA" "$NPM_CAND"; then
       exit 1
     fi
     chmod 700 "$TMP_BIN"
@@ -117,31 +304,100 @@ if [ -z "${AGENT_HUD_DOWNLOAD_URL:-}" ]; then
   fi
 fi
 
-# 2. Download from GitHub Releases (or AGENT_HUD_DOWNLOAD_URL override) and fail-closed verify SHA-256.
-DOWNLOAD_URL="${AGENT_HUD_DOWNLOAD_URL:-https://github.com/FlameMida/agent-hud/releases/download/v${VERSION}/agent-hud-${OS}-${ARCH}}"
-DOWNLOAD_OK=0
-if command -v curl >/dev/null 2>&1; then
-  if curl -fsSL --connect-timeout 5 --max-time 30 -o "$TMP_BIN" "$DOWNLOAD_URL" 2>/dev/null; then
-    DOWNLOAD_OK=1
+# 2. Build ordered candidate URL list (archive-first on releases, with retries and backup mirrors).
+NL='
+'
+CANDIDATE_URLS=""
+if [ -n "${AGENT_HUD_DOWNLOAD_URLS:-}" ]; then
+  CANDIDATE_URLS="$(normalize_list "$AGENT_HUD_DOWNLOAD_URLS")"
+elif [ -n "${AGENT_HUD_DOWNLOAD_URL:-}" ]; then
+  CANDIDATE_URLS="$AGENT_HUD_DOWNLOAD_URL"
+else
+  if command -v tar >/dev/null 2>&1; then
+    ASSET="agent-hud-v${VERSION}-${OS}-${ARCH}.tar.gz"
+  else
+    ASSET="agent-hud-${OS}-${ARCH}"
   fi
-elif command -v wget >/dev/null 2>&1; then
-  if wget -q -T 10 -O "$TMP_BIN" "$DOWNLOAD_URL" 2>/dev/null; then
-    DOWNLOAD_OK=1
+  PRIMARY_URL="https://github.com/FlameMida/agent-hud/releases/download/v${VERSION}/${ASSET}"
+
+  MIRROR_URLS=""
+  mirrors_lc="$(printf '%s' "$MIRRORS" | tr 'A-Z' 'a-z')"
+  if [ -n "$MIRRORS" ] && [ "$mirrors_lc" != "none" ] && [ "$mirrors_lc" != "off" ]; then
+    MIRROR_ITEMS="$(normalize_list "$MIRRORS")"
+    OLD_IFS="$IFS"
+    IFS="$NL"
+    set -f
+    for m in $MIRROR_ITEMS; do
+      set +f
+      IFS="$OLD_IFS"
+      if [ -n "$m" ]; then
+        expanded="$(expand_mirror_url "$m" "$PRIMARY_URL")"
+        if [ -n "$MIRROR_URLS" ]; then
+          MIRROR_URLS="${MIRROR_URLS}${NL}${expanded}"
+        else
+          MIRROR_URLS="$expanded"
+        fi
+      fi
+      IFS="$NL"
+      set -f
+    done
+    set +f
+    IFS="$OLD_IFS"
+  fi
+
+  if [ "$MIRROR_FIRST" = "1" ] && [ -n "$MIRROR_URLS" ]; then
+    CANDIDATE_URLS="${MIRROR_URLS}${NL}${PRIMARY_URL}"
+  elif [ -n "$MIRROR_URLS" ]; then
+    CANDIDATE_URLS="${PRIMARY_URL}${NL}${MIRROR_URLS}"
+  else
+    CANDIDATE_URLS="$PRIMARY_URL"
   fi
 fi
 
-if [ "$DOWNLOAD_OK" = "1" ] && [ -s "$TMP_BIN" ]; then
-  # Checksum mismatch or missing checksum on downloaded artifact is a hard fail-closed error.
-  if ! verify_sha256_required "$TMP_BIN" "$EXPECTED_SHA"; then
-    exit 1
+HAD_CHECKSUM_FAILURE=0
+NO_FETCH_TOOL=0
+OLD_IFS="$IFS"
+IFS="$NL"
+set -f
+for url in $CANDIDATE_URLS; do
+  set +f
+  IFS="$OLD_IFS"
+  [ -z "$url" ] && { IFS="$NL"; set -f; continue; }
+
+  dl_rc=0
+  download_with_retries "$url" "$TMP_DL" || dl_rc=$?
+  if [ "$dl_rc" -eq 0 ]; then
+    ver_rc=0
+    verify_and_stage_download "$url" "$TMP_DL" || ver_rc=$?
+    if [ "$ver_rc" -eq 0 ]; then
+      chmod 700 "$TMP_BIN"
+      mv -f "$TMP_BIN" "$TARGET_BIN"
+      printf '%s\n' "$TARGET_BIN"
+      exit 0
+    elif [ "$ver_rc" -eq 3 ]; then
+      exit 1
+    else
+      HAD_CHECKSUM_FAILURE=1
+    fi
+  elif [ "$dl_rc" -eq 127 ]; then
+    NO_FETCH_TOOL=1
+    break
+  else
+    echo "agent-hud: mirror/source unreachable (${url}), trying next fallback..." >&2
   fi
-  chmod 700 "$TMP_BIN"
-  mv -f "$TMP_BIN" "$TARGET_BIN"
-  printf '%s\n' "$TARGET_BIN"
-  exit 0
+
+  IFS="$NL"
+  set -f
+done
+set +f
+IFS="$OLD_IFS"
+
+if [ "$HAD_CHECKSUM_FAILURE" = "1" ]; then
+  echo "agent-hud: refusing unverified binary after SHA-256 verification failure across candidate sources" >&2
+  exit 1
 fi
 
-rm -f "$TMP_BIN"
+rm -rf "$TMP_DL" "$TMP_BIN" "$TMP_EXTRACT"
 
 # 3. Offline / unreachable fallback: build statically from local Go source if available.
 if command -v go >/dev/null 2>&1 && [ -f "${REPO_ROOT}/go.mod" ] && [ -d "${REPO_ROOT}/cmd/agent-hud" ]; then
@@ -157,5 +413,9 @@ if command -v go >/dev/null 2>&1 && [ -f "${REPO_ROOT}/go.mod" ] && [ -d "${REPO
   exit 0
 fi
 
-echo "agent-hud: failed to download binary from ${DOWNLOAD_URL} and local Go toolchain/source fallback unavailable" >&2
+if [ "$NO_FETCH_TOOL" = "1" ]; then
+  echo "agent-hud: no curl/wget available and local Go toolchain/source fallback unavailable" >&2
+else
+  echo "agent-hud: failed to download binary from all candidate sources and local Go toolchain/source fallback unavailable" >&2
+fi
 exit 1

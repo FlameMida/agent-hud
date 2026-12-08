@@ -204,6 +204,87 @@ class ReleaseScriptsTest(unittest.TestCase):
             self.assertIn('var Version = "1.0.0"', (repo / "internal/adapter/inbound/cli/root.go").read_text(encoding="utf-8"))
             self.assertIn('opts.Version = "1.0.0"', (repo / "internal/adapter/inbound/mcp/server.go").read_text(encoding="utf-8"))
 
+    def test_embed_archive_checksums_and_require_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = init_temp_repo(pathlib.Path(td))
+            checksums = repo / "checksums.txt"
+            checksums.write_text(
+                "\n".join(
+                    [
+                        f"{'1' * 64}  agent-hud-darwin-arm64",
+                        f"{'2' * 64}  agent-hud-darwin-amd64",
+                        f"{'3' * 64}  agent-hud-linux-arm64",
+                        f"{'4' * 64}  agent-hud-linux-amd64",
+                        f"{'5' * 64}  agent-hud-windows-arm64.exe",
+                        f"{'6' * 64}  agent-hud-windows-amd64.exe",
+                        f"{'a' * 64}  agent-hud-v1.0.0-darwin-arm64.tar.gz",
+                        f"{'b' * 64}  agent-hud-v1.0.0-darwin-amd64.tar.gz",
+                        f"{'c' * 64}  agent-hud-v1.0.0-linux-arm64.tar.gz",
+                        f"{'d' * 64}  agent-hud-v1.0.0-linux-amd64.tar.gz",
+                        f"{'e' * 64}  agent-hud-v1.0.0-windows-arm64.zip",
+                        f"{'f' * 64}  agent-hud-v1.0.0-windows-amd64.zip",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            subprocess.check_call(
+                [
+                    sys.executable,
+                    str(BUMP_SCRIPT),
+                    "--repo-root",
+                    str(repo),
+                    "--apply",
+                    "v1.0.0",
+                    "--embed-checksums",
+                    str(checksums),
+                    "--require-archive-checksums",
+                ]
+            )
+
+            sh_text = (repo / "scripts/ensure-binary.sh").read_text(encoding="utf-8")
+            self.assertIn(f'"1.0.0:darwin:arm64") echo "{"a" * 64}" ;;', sh_text)
+            self.assertIn(f'"1.0.0:linux:amd64") echo "{"d" * 64}" ;;', sh_text)
+            subprocess.check_call(["sh", "-n", str(repo / "scripts/ensure-binary.sh")])
+
+            ps_text = (repo / "scripts/ensure-binary.ps1").read_text(encoding="utf-8")
+            self.assertIn(f'"1.0.0:windows:arm64" = "{"e" * 64}"', ps_text)
+            self.assertIn(f'"1.0.0:windows:amd64" = "{"f" * 64}"', ps_text)
+
+            # Missing archive entries must fail when --require-archive-checksums is set.
+            raw_only = repo / "checksums-raw-only.txt"
+            raw_only.write_text(
+                "\n".join(
+                    [
+                        f"{'1' * 64}  agent-hud-darwin-arm64",
+                        f"{'2' * 64}  agent-hud-darwin-amd64",
+                        f"{'3' * 64}  agent-hud-linux-arm64",
+                        f"{'4' * 64}  agent-hud-linux-amd64",
+                        f"{'5' * 64}  agent-hud-windows-arm64.exe",
+                        f"{'6' * 64}  agent-hud-windows-amd64.exe",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(BUMP_SCRIPT),
+                    "--repo-root",
+                    str(repo),
+                    "--apply",
+                    "v1.0.0",
+                    "--embed-checksums",
+                    str(raw_only),
+                    "--require-archive-checksums",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+
     def test_generate_changelog_groups_commits_and_is_idempotent(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             repo = init_temp_repo(pathlib.Path(td))
