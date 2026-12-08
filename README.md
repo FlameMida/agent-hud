@@ -3,11 +3,7 @@
 </p>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/en/hero-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/en/hero-light.svg">
-    <img src="./assets/readme/en/hero-light.svg" width="100%" alt="agent-hud — One modular statusline engine and TUI studio for Claude Code, Antigravity CLI, Pi, and Codex CLI.">
-  </picture>
+  <img src="./assets/readme/en/hero.svg" width="100%" alt="agent-hud — One modular statusline engine and TUI studio for Claude Code, Antigravity CLI, Pi, and Codex CLI.">
 </p>
 
 **`agent-hud`** gives every terminal AI coding agent you use the same fast, modular, customizable HUD statusline—powered by a **single zero-dependency static Go binary** (`~7.4 MB`, `CGO_ENABLED=0`, 6 platforms) with **zero network calls** and **zero extra LLM tokens**.
@@ -17,11 +13,7 @@ Instead of maintaining separate statusline scripts for **Claude Code**, **Antigr
 ---
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/en/section-01-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/en/section-01-light.svg">
-    <img src="./assets/readme/en/section-01-light.svg" width="100%" alt="01 — Live Launch Showcase (full preset) across all 4 agents, Config Studio, and Session Inspector.">
-  </picture>
+  <img src="./assets/readme/en/section-01.svg" width="100%" alt="01 — Live Launch Showcase (full preset) across all 4 agents, Config Studio, and Session Inspector.">
 </p>
 
 All captures below are real launches of `agent-hud` running the default **`full`** preset inside iTerm2 across every supported Agent CLI.
@@ -79,11 +71,7 @@ Built-in `agent-hud mcp` stdio provider serving version-gated multi-line **Codex
 ---
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/en/section-02-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/en/section-02-light.svg">
-    <img src="./assets/readme/en/section-02-light.svg" width="100%" alt="02 — Installation by Agent CLI with native plugin channels and standalone fallback.">
-  </picture>
+  <img src="./assets/readme/en/section-02.svg" width="100%" alt="02 — Installation by Agent CLI with native plugin channels and standalone fallback.">
 </p>
 
 Every supported agent can be installed through its **native plugin/package channel** or wired safely via the standalone Go binary. Third-party `statusLine` / `status_line_provider` configs are **never overwritten silently**—`agent-hud` backs them up automatically before replacing and restores them cleanly on `unwire`.
@@ -162,19 +150,11 @@ agent-hud unwire --host <claude|agy|pi|codex>
 ---
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/en/section-03-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/en/section-03-light.svg">
-    <img src="./assets/readme/en/section-03-light.svg" width="100%" alt="03 — Features and hexagonal architecture of agent-hud.">
-  </picture>
+  <img src="./assets/readme/en/section-03.svg" width="100%" alt="03 — Features and hexagonal architecture of agent-hud.">
 </p>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/en/architecture-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/en/architecture-light.svg">
-    <img src="./assets/readme/en/architecture-light.svg" width="100%" alt="Hexagonal architecture diagram showing 4 Agent CLI hosts flowing through Host Normalizers, Lazy Collectors, LayoutIR, and ANSI/UiTree emitters into Interactive TUI and lossless JSONC storage.">
-  </picture>
+  <img src="./assets/readme/en/architecture.svg" width="100%" alt="Hexagonal architecture diagram showing 4 Agent CLI hosts flowing through Host Normalizers, Lazy Collectors, LayoutIR, and ANSI/UiTree emitters into Interactive TUI and lossless JSONC storage.">
 </p>
 
 ### Core Capabilities
@@ -192,11 +172,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 ### Built-in Presets
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/en/presets-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/en/presets-light.svg">
-    <img src="./assets/readme/en/presets-light.svg" width="100%" alt="Built-in preset comparison matrix for full (3 rows), compact (2 rows), minimal (1 row), and zen (1 row) showing exact module row placement and narrow-terminal hiding rules.">
-  </picture>
+  <img src="./assets/readme/en/presets.svg" width="100%" alt="Built-in preset comparison matrix for full (3 rows), compact (2 rows), minimal (1 row), and zen (1 row) showing exact module row placement and narrow-terminal hiding rules.">
 </p>
 
 ### CLI Command Reference
@@ -215,11 +191,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 ---
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/en/section-04-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/en/section-04-light.svg">
-    <img src="./assets/readme/en/section-04-light.svg" width="100%" alt="04 — Acknowledgements and reference projects that inspired agent-hud.">
-  </picture>
+  <img src="./assets/readme/en/section-04.svg" width="100%" alt="04 — Acknowledgements and reference projects that inspired agent-hud.">
 </p>
 
 `agent-hud` was designed with deep appreciation for the open-source statusline projects and Go libraries below:
@@ -232,11 +204,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 ---
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/en/section-05-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/en/section-05-light.svg">
-    <img src="./assets/readme/en/section-05-light.svg" width="100%" alt="05 — Contributing and feedback guide for agent-hud.">
-  </picture>
+  <img src="./assets/readme/en/section-05.svg" width="100%" alt="05 — Contributing and feedback guide for agent-hud.">
 </p>
 
 Bug reports, feature ideas, translations, and new Agent CLI host adapters are warmly welcome.

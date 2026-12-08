@@ -3,11 +3,7 @@
 </p>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/zh-CN/hero-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/zh-CN/hero-light.svg">
-    <img src="./assets/readme/zh-CN/hero-light.svg" width="100%" alt="agent-hud — 一套引擎统一驱动 Claude Code、Antigravity CLI、Pi 与 Codex CLI 的模块化终端状态栏与 TUI 配置器。">
-  </picture>
+  <img src="./assets/readme/zh-CN/hero.svg" width="100%" alt="agent-hud — 一套引擎统一驱动 Claude Code、Antigravity CLI、Pi 与 Codex CLI 的模块化终端状态栏与 TUI 配置器。">
 </p>
 
 **`agent-hud`** 为你常用的终端 AI 编程助手提供一套统一、极速、高度可定制的模块化 HUD 状态栏——基于**单文件零外部依赖静态 Go 二进制**（约 `7.4 MB`，`CGO_ENABLED=0`，覆盖 6 大平台），**全程零网络请求**、**零额外刷新 Token 消耗**。
@@ -17,11 +13,7 @@
 ---
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/zh-CN/section-01-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/zh-CN/section-01-light.svg">
-    <img src="./assets/readme/zh-CN/section-01-light.svg" width="100%" alt="01 — 实际启动效果展示（full 预设），涵盖 4 大 Agent 实机截图、Config Studio 与详情检查弹窗。">
-  </picture>
+  <img src="./assets/readme/zh-CN/section-01.svg" width="100%" alt="01 — 实际启动效果展示（full 预设），涵盖 4 大 Agent 实机截图、Config Studio 与详情检查弹窗。">
 </p>
 
 以下全部为本机 iTerm2 实机启动 **`full`** 默认预设的真实界面截图，覆盖当前支持的全部 4 个 Agent CLI 及交互式 TUI 工具。
@@ -79,11 +71,7 @@
 ---
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/zh-CN/section-02-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/zh-CN/section-02-light.svg">
-    <img src="./assets/readme/zh-CN/section-02-light.svg" width="100%" alt="02 — 各 Agent 安装方式，优先原生插件安装并提供独立二进制兜底方案。">
-  </picture>
+  <img src="./assets/readme/zh-CN/section-02.svg" width="100%" alt="02 — 各 Agent 安装方式，优先原生插件安装并提供独立二进制兜底方案。">
 </p>
 
 全部 4 个宿主均支持通过**各自原生插件/包机制**直接安装，也支持通过独立静态二进制一键绑定。`agent-hud` **绝不静默覆盖**你原有的第三方 `statusLine` / `status_line_provider` 配置——替换前会要求显式确认并自动备份，`unwire` 时可无损还原。
@@ -162,19 +150,11 @@ agent-hud unwire --host <claude|agy|pi|codex>
 ---
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/zh-CN/section-03-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/zh-CN/section-03-light.svg">
-    <img src="./assets/readme/zh-CN/section-03-light.svg" width="100%" alt="03 — agent-hud 核心功能介绍与六边形端口适配器架构。">
-  </picture>
+  <img src="./assets/readme/zh-CN/section-03.svg" width="100%" alt="03 — agent-hud 核心功能介绍与六边形端口适配器架构。">
 </p>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/zh-CN/architecture-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/zh-CN/architecture-light.svg">
-    <img src="./assets/readme/zh-CN/architecture-light.svg" width="100%" alt="agent-hud 六边形架构图：4 大 Agent CLI 宿主通过 3 种通信范式接入共享 Go 渲染内核，输出至 ANSI/UiTree 并复用交互式 TUI 与无损 JSONC 存储。">
-  </picture>
+  <img src="./assets/readme/zh-CN/architecture.svg" width="100%" alt="agent-hud 六边形架构图：4 大 Agent CLI 宿主通过 3 种通信范式接入共享 Go 渲染内核，输出至 ANSI/UiTree 并复用交互式 TUI 与无损 JSONC 存储。">
 </p>
 
 ### 核心功能一览
@@ -192,11 +172,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 ### 内置预设布局对照
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/zh-CN/presets-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/zh-CN/presets-light.svg">
-    <img src="./assets/readme/zh-CN/presets-light.svg" width="100%" alt="agent-hud 四套内置预设（full 3 行、compact 2 行、minimal 1 行、zen 1 行）模块行号对照表与窄屏自动隐藏说明。">
-  </picture>
+  <img src="./assets/readme/zh-CN/presets.svg" width="100%" alt="agent-hud 四套内置预设（full 3 行、compact 2 行、minimal 1 行、zen 1 行）模块行号对照表与窄屏自动隐藏说明。">
 </p>
 
 ### 常用 CLI 命令速查
@@ -215,11 +191,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 ---
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/zh-CN/section-04-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/zh-CN/section-04-light.svg">
-    <img src="./assets/readme/zh-CN/section-04-light.svg" width="100%" alt="04 — 鸣谢与参考项目。">
-  </picture>
+  <img src="./assets/readme/zh-CN/section-04.svg" width="100%" alt="04 — 鸣谢与参考项目。">
 </p>
 
 `agent-hud` 的设计与实现深度受益于以下优秀的开源状态栏项目与 Go 生态基础库，在此致以诚挚感谢：
@@ -232,11 +204,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 ---
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/zh-CN/section-05-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/zh-CN/section-05-light.svg">
-    <img src="./assets/readme/zh-CN/section-05-light.svg" width="100%" alt="05 — 贡献与反馈指南。">
-  </picture>
+  <img src="./assets/readme/zh-CN/section-05.svg" width="100%" alt="05 — 贡献与反馈指南。">
 </p>
 
 非常欢迎提交 Bug 反馈、功能建议、多语言翻译校对以及新的 Agent CLI 宿主适配器！

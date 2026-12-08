@@ -3,11 +3,7 @@
 </p>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/ko/hero-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/ko/hero-light.svg">
-    <img src="./assets/readme/ko/hero-light.svg" width="100%" alt="agent-hud — Claude Code, Antigravity CLI, Pi, Codex CLI를 하나로 통합하는 모듈형 상태줄 엔진 & TUI 스튜디오.">
-  </picture>
+  <img src="./assets/readme/ko/hero.svg" width="100%" alt="agent-hud — Claude Code, Antigravity CLI, Pi, Codex CLI를 하나로 통합하는 모듈형 상태줄 엔진 & TUI 스튜디오.">
 </p>
 
 **`agent-hud`** 는 여러 터미널 AI 코딩 에이전트에 일관되고 빠른 모듈형 HUD 상태줄을 제공하는 **단일 제로-의존성 정적 Go 바이너리**(`~7.4 MB`, `CGO_ENABLED=0`, 6개 플랫폼 지원)입니다. **네트워크 호출 0회**, **추가 LLM 토큰 소모 0**으로 동작합니다.
@@ -17,11 +13,7 @@
 ---
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/ko/section-01-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/ko/section-01-light.svg">
-    <img src="./assets/readme/ko/section-01-light.svg" width="100%" alt="01 — 실제 실행 화면 (full 프리셋): 지원 Agent 4종 실기기 캡처, Config Studio, 세션 인스펙터.">
-  </picture>
+  <img src="./assets/readme/ko/section-01.svg" width="100%" alt="01 — 실제 실행 화면 (full 프리셋): 지원 Agent 4종 실기기 캡처, Config Studio, 세션 인스펙터.">
 </p>
 
 아래 스크린샷은 모두 iTerm2에서 기본 **`full`** 프리셋으로 실제 실행한 지원 Agent CLI 4종과 TUI 도구 화면입니다.
@@ -79,11 +71,7 @@ Agy의 잔여 비율(`remaining_fraction`) 쿼터를 자동 정규화하여 **`G
 ---
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/ko/section-02-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/ko/section-02-light.svg">
-    <img src="./assets/readme/ko/section-02-light.svg" width="100%" alt="02 — Agent별 설치 방법: 네이티브 플러그인 우선 및 독립 바이너리 폴백 지원.">
-  </picture>
+  <img src="./assets/readme/ko/section-02.svg" width="100%" alt="02 — Agent별 설치 방법: 네이티브 플러그인 우선 및 독립 바이너리 폴백 지원.">
 </p>
 
 지원하는 모든 에이전트는 **각 네이티브 플러그인/패키지 채널**로 설치하거나, 독립 Go 바이너리를 통해 안전하게 연동(`wire`)할 수 있습니다. 기존 서드파티 `statusLine` / `status_line_provider` 설정을 **임의로 덮어쓰지 않으며**, 교체 전 자동 백업하고 `unwire` 시 무손실로 복원합니다.
@@ -162,19 +150,11 @@ agent-hud unwire --host <claude|agy|pi|codex>
 ---
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/ko/section-03-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/ko/section-03-light.svg">
-    <img src="./assets/readme/ko/section-03-light.svg" width="100%" alt="03 — agent-hud 주요 기능 및 헥사고날 아키텍처.">
-  </picture>
+  <img src="./assets/readme/ko/section-03.svg" width="100%" alt="03 — agent-hud 주요 기능 및 헥사고날 아키텍처.">
 </p>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/ko/architecture-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/ko/architecture-light.svg">
-    <img src="./assets/readme/ko/architecture-light.svg" width="100%" alt="4개의 Agent CLI 호스트가 공용 Go 렌더링 코어(Normalizers, Lazy Collectors, LayoutIR, ANSI/UiTree Emitters)와 대화형 TUI 및 무손실 JSONC 스토리지로 연결되는 헥사고날 아키텍처 다이어그램.">
-  </picture>
+  <img src="./assets/readme/ko/architecture.svg" width="100%" alt="4개의 Agent CLI 호스트가 공용 Go 렌더링 코어(Normalizers, Lazy Collectors, LayoutIR, ANSI/UiTree Emitters)와 대화형 TUI 및 무손실 JSONC 스토리지로 연결되는 헥사고날 아키텍처 다이어그램.">
 </p>
 
 ### 주요 기능 요약
@@ -192,11 +172,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 ### 내장 프리셋 레이아웃 비교
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/ko/presets-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/ko/presets-light.svg">
-    <img src="./assets/readme/ko/presets-light.svg" width="100%" alt="full(3줄), compact(2줄), minimal(1줄), zen(1줄) 4종 내장 프리셋의 모듈 행 배치 및 좁은 화면 숨김 규칙 비교표.">
-  </picture>
+  <img src="./assets/readme/ko/presets.svg" width="100%" alt="full(3줄), compact(2줄), minimal(1줄), zen(1줄) 4종 내장 프리셋의 모듈 행 배치 및 좁은 화면 숨김 규칙 비교표.">
 </p>
 
 ### CLI 명령어 빠른 참조
@@ -215,11 +191,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 ---
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/ko/section-04-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/ko/section-04-light.svg">
-    <img src="./assets/readme/ko/section-04-light.svg" width="100%" alt="04 — 감사의 글 및 참고 프로젝트.">
-  </picture>
+  <img src="./assets/readme/ko/section-04.svg" width="100%" alt="04 — 감사의 글 및 참고 프로젝트.">
 </p>
 
 `agent-hud`는 아래의 훌륭한 오픈소스 상태줄 프로젝트와 Go 생태계 라이브러리에서 많은 영감과 도움을 받았습니다. 깊이 감사드립니다.
@@ -232,11 +204,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 ---
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/readme/ko/section-05-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/readme/ko/section-05-light.svg">
-    <img src="./assets/readme/ko/section-05-light.svg" width="100%" alt="05 — 기여 및 피드백 가이드.">
-  </picture>
+  <img src="./assets/readme/ko/section-05.svg" width="100%" alt="05 — 기여 및 피드백 가이드.">
 </p>
 
 버그 제보, 기능 제안, 번역 개선 및 신규 Agent CLI 호스트 어댑터 PR을 언제나 환영합니다.
