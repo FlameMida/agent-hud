@@ -1,7 +1,7 @@
 ﻿# ensure-binary.ps1 — Verified fail-closed Windows PowerShell bootstrap for agent-hud.
 # Order: (1) already exact-version in stable data dir, (2) bundled npm optionalDependencies,
-# (3) compressed release archive (.zip) download with retries & backup mirrors + mandatory
-#     fail-closed SHA-256 verification, (4) offline local `go build` fallback.
+# (3) compressed release archive (.zip) download with retries (+ optional opt-in mirrors) and
+#     mandatory fail-closed SHA-256 verification, (4) offline local `go build` fallback.
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 try {
@@ -16,7 +16,12 @@ $DataDir = if ($env:AGENT_HUD_DATA_DIR) { $env:AGENT_HUD_DATA_DIR } else { Join-
 $BinDir = Join-Path $DataDir "bin"
 $TargetBin = Join-Path $BinDir "agent-hud.exe"
 
-$DefaultMirrors = "https://gh-proxy.com https://ghfast.top"
+# Download mirrors are opt-in: by default agent-hud only ever contacts the official
+# GitHub release origin. Set AGENT_HUD_MIRRORS to a space-separated list to enable
+# fallback proxies (e.g. "https://gh-proxy.com https://ghfast.top"), or "none"/"off"
+# to disable explicitly. Every download, mirrored or not, still must pass the
+# fail-closed SHA-256 verification below.
+$DefaultMirrors = ""
 $Mirrors = if ($null -ne $env:AGENT_HUD_MIRRORS) { $env:AGENT_HUD_MIRRORS } else { $DefaultMirrors }
 $MirrorFirst = ($env:AGENT_HUD_MIRROR_FIRST -eq "1")
 

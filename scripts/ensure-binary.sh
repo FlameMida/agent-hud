@@ -1,8 +1,8 @@
 #!/bin/sh
 # ensure-binary.sh — Verified fail-closed bootstrap for the static agent-hud Go binary.
 # Order: (1) already exact-version in stable data dir, (2) bundled npm optionalDependencies,
-# (3) compressed release archive (.tar.gz) download with retries & backup mirrors + mandatory
-#     fail-closed SHA-256 verification, (4) offline local `go build` fallback.
+# (3) compressed release archive (.tar.gz) download with retries (+ optional opt-in mirrors)
+#     and mandatory fail-closed SHA-256 verification, (4) offline local `go build` fallback.
 set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
@@ -13,7 +13,12 @@ BIN_DIR="${DATA_DIR}/bin"
 TARGET_BIN="${BIN_DIR}/agent-hud"
 FORCE="${AGENT_HUD_FORCE:-0}"
 
-DEFAULT_MIRRORS="https://gh-proxy.com https://ghfast.top"
+# Download mirrors are opt-in: by default agent-hud only ever contacts the official
+# GitHub release origin. Set AGENT_HUD_MIRRORS to a space-separated list to enable
+# fallback proxies (e.g. AGENT_HUD_MIRRORS="https://gh-proxy.com https://ghfast.top"),
+# or "none"/"off" to disable explicitly. Every download, mirrored or not, still must
+# pass the fail-closed SHA-256 verification below.
+DEFAULT_MIRRORS=""
 MIRRORS="${AGENT_HUD_MIRRORS-$DEFAULT_MIRRORS}"
 MIRROR_FIRST="${AGENT_HUD_MIRROR_FIRST:-0}"
 

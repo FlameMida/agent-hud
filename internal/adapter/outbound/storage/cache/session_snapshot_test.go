@@ -28,7 +28,10 @@ func TestSessionSnapshotDedupeCap20AndPrune24h(t *testing.T) {
 	}
 
 	store := cache.NewSessionSnapshotStore(cacheDir)
-	baseTime := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	// LoadLatest prunes against time.Now(), so the fixtures must sit inside
+	// the 24h retention window of the real clock: a fixed date made this test
+	// expire a day after it was written.
+	baseTime := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
 
 	// 1. Save initial snapshot and verify 5s dedupe skips write when content hash unchanged.
 	snap1 := port.SessionSnapshot{

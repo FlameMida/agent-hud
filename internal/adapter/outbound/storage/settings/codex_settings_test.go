@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -149,6 +150,82 @@ status_line_provider = "default"
 	}
 	if _, err := store.Wire("codex", binPath, false); err != nil {
 		t.Fatalf("Wire over status_line_provider=\"default\" must succeed without --replace, got: %v", err)
+	}
+}
+
+// A pending provider backup must not make Unwire impossible. When the user has
+// since redefined the table the backup would be restored into, in a form the
+// editor refuses to touch (so the restore cannot be done safely), Unwire must
+// still remove agent-hud's own keys and keep the backup file for the user to
+// restore by hand — instead of failing forever with a *wire* error and leaving
+// [mcp_servers.agent-hud] in place.
+func TestCodexUnwireStillRemovesOwnedKeysWhenBackupRestoreIsImpossible(t *testing.T) {
+	for _, tc := range []struct{ name, redefined string }{
+		{"tui is a multi-line array", "tui = [\n  1,\n]\n"},
+		{"tui is a scalar", "tui = \"x\"\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			codexHome := filepath.Join(tmp, "codex-home")
+			dataDir := filepath.Join(tmp, "data")
+			if err := os.MkdirAll(codexHome, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			cfgPath := filepath.Join(codexHome, "config.toml")
+			if err := os.WriteFile(cfgPath, []byte("[tui]\nstatus_line_provider = { server = \"other-hud\", tool = \"statusline\" }\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			store := settings.NewJSONSettingsStore(settings.WithEnv(map[string]string{
+				"HOME":          tmp,
+				"XDG_DATA_HOME": dataDir,
+				"CODEX_HOME":    codexHome,
+			}))
+			binPath := filepath.Join(dataDir, "agent-hud", "bin", "agent-hud")
+			wireRes, err := store.Wire("codex", binPath, true)
+			if err != nil {
+				t.Fatalf("Wire --replace: %v", err)
+			}
+			if wireRes.BackupPath == "" {
+				t.Fatalf("Wire --replace over a foreign provider must leave a backup: %+v", wireRes)
+			}
+
+			// The user rewrites the file: agent-hud's keys are still there, but the
+			// table the backup would restore into is no longer a table.
+			rewritten := tc.redefined + "\n[mcp_servers.agent-hud]\ncommand = " + strconv.Quote(binPath) + "\n"
+			if err := os.WriteFile(cfgPath, []byte(rewritten), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			res, err := store.Unwire("codex")
+			if err != nil {
+				t.Fatalf("Unwire must remove agent-hud's keys even when the provider backup cannot be restored, got: %v", err)
+			}
+			if res.RestoredBackup {
+				t.Fatalf("backup must not be reported as restored: %+v", res)
+			}
+			after, _ := os.ReadFile(cfgPath)
+			var parsed map[string]any
+			if _, err := toml.Decode(string(after), &parsed); err != nil {
+				t.Fatalf("unwired config.toml invalid TOML: %v\n%s", err, after)
+			}
+			if mcps, ok := parsed["mcp_servers"].(map[string]any); ok {
+				if _, still := mcps["agent-hud"]; still {
+					t.Fatalf("mcp_servers.agent-hud must be removed:\n%s", after)
+				}
+			}
+			// The user's own (redefined) value is untouched.
+			if !strings.HasPrefix(string(after), tc.redefined) {
+				t.Fatalf("user's redefined tui must be left byte-identical:\n%s", after)
+			}
+			// The backup is kept so the previous provider is not silently lost.
+			if _, err := os.Stat(wireRes.BackupPath); err != nil {
+				t.Fatalf("backup must be kept for manual restore when it could not be applied: %v", err)
+			}
+			// Running unwire again is a no-op success, not a permanent failure.
+			if _, err := store.Unwire("codex"); err != nil {
+				t.Fatalf("second Unwire must succeed: %v", err)
+			}
+		})
 	}
 }
 

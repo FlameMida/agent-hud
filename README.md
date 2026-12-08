@@ -106,9 +106,9 @@ agent-hud wire --host agy
 
 ```sh
 # Option A: Native Pi package (recommended)
-pi install npm:agent-hud
-# Or install directly from GitHub:
 pi install git:github.com/FlameMida/agent-hud
+# The same package is also installable from npm once published:
+#   pi install npm:agent-hud
 
 # Option B: Wire a local checkout into ~/.pi/agent/settings.json
 git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
@@ -130,6 +130,8 @@ agent-hud wire --host codex
 ```
 
 > `wire --host codex` validates `~/.codex/config.toml` before and after editing, enables `features.tui_extensions_statusline`, registers `[mcp_servers.agent-hud]`, and preserves comments and formatting.
+
+> **Download mirrors are opt-in.** `scripts/install.sh` and the Pi package's `ensure-binary` bootstrap only ever contact the official GitHub release origin, and every download is verified against the release's SHA-256 `checksums.txt`. If GitHub is slow or unreachable from your network, set `AGENT_HUD_MIRRORS="https://your-mirror.example"` (space-separated list) to add fallback proxies — verification is still mandatory, so a mirror cannot serve a tampered binary.
 
 ### First-Time Guided Setup & Diagnostics
 
@@ -217,8 +219,11 @@ Bug reports, feature ideas, translations, and new Agent CLI host adapters are wa
 
 - **Bug Reports**: Please open a GitHub Issue including your OS, terminal emulator, Agent CLI version, and the sanitized output of `agent-hud doctor --json`.
 - **Feature Requests & New Hosts**: Describe the target Agent CLI's statusline transport (subprocess, extension IPC, or MCP) and sample payload schema so we can design a clean `HostNormalizer` adapter.
+- **Security**: Report vulnerabilities privately where possible and never post exploit details publicly — see [SECURITY.md](SECURITY.md).
 
 ### Local Development & Pull Requests
+
+Contribution workflow, coding conventions and the pull-request checklist live in [CONTRIBUTING.md](CONTRIBUTING.md); the essentials are below.
 
 Requires **Go 1.27+**. All tests, architecture boundary checks, and cross-platform builds run with `CGO_ENABLED=0`:
 
