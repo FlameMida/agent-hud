@@ -195,17 +195,53 @@ func newFastRenderRunner(env map[string]string, singleHost string) *Runner {
 	})
 }
 
-func extractHostFlag(args []string) string {
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--host" && i+1 < len(args) {
-			return args[i+1]
-		}
-		if strings.HasPrefix(arg, "--host=") {
-			return strings.TrimPrefix(arg, "--host=")
-		}
+// renderFlags is the flag set runRender parses. extractHostFlag parses the
+// same definition, so the fast runner's pre-parse cannot drift from the real
+// one: both stop at the first non-flag argument, at `--`, and at the first
+// unknown flag, exactly as flag.Parse does, and both let the last parsed
+// occurrence win.
+type renderFlags struct {
+	fs     *flag.FlagSet
+	host   *string
+	width  *int
+	config *string
+	locale *string
+	format *string
+}
+
+func newRenderFlags() *renderFlags {
+	fs := flag.NewFlagSet("render", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	return &renderFlags{
+		fs:     fs,
+		host:   fs.String("host", "claude", "host identifier (claude|agy|pi|codex)"),
+		width:  fs.Int("width", 0, "override terminal width"),
+		config: fs.String("config", "", "override config path"),
+		locale: fs.String("locale", "", "override locale"),
+		format: fs.String("format", "", "output format (ansi|uitree)"),
 	}
-	return "claude"
+}
+
+// extractHostFlag resolves the render command's --host the way runRender will,
+// so that the fast runner preloads the same single normalizer the command will
+// look up. It returns "" for an unrecognized value so the caller falls back to
+// the full normalizer set instead of guessing wrong. No --host at all means the
+// flag default, "claude".
+func extractHostFlag(args []string) string {
+	rf := newRenderFlags()
+	_ = rf.fs.Parse(args)
+	return normalizeHostID(*rf.host)
+}
+
+// normalizeHostID maps a --host value to the host identifier the render
+// service keys its normalizer map by, or "" when the value names no host.
+func normalizeHostID(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	switch host {
+	case "claude", "agy", "pi", "codex":
+		return host
+	}
+	return ""
 }
 
 // Run executes the CLI command with default dependencies constructed from env.
@@ -273,24 +309,18 @@ func (r *Runner) runRender(ctx context.Context, args []string, stdin io.Reader, 
 	renderCtx, cancel := context.WithTimeout(ctx, renderTotalTimeout)
 	defer cancel()
 
-	fs := flag.NewFlagSet("render", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	host := fs.String("host", "claude", "host identifier (claude|agy|pi|codex)")
-	width := fs.Int("width", 0, "override terminal width")
-	cfgPath := fs.String("config", "", "override config path")
-	locale := fs.String("locale", "", "override locale")
-	format := fs.String("format", "", "output format (ansi|uitree)")
-	_ = fs.Parse(args)
+	rf := newRenderFlags()
+	_ = rf.fs.Parse(args)
 
 	rawStdin := readStdinBounded(renderCtx, stdin, stdinFirstByteTimeout, stdinTotalTimeout, maxStdinBytes)
 	cwd := ""
 	effEnv := env
-	if *locale != "" {
+	if *rf.locale != "" {
 		effEnv = make(map[string]string, len(env)+1)
 		for k, v := range env {
 			effEnv[k] = v
 		}
-		effEnv["AGENT_HUD_LOCALE"] = *locale
+		effEnv["AGENT_HUD_LOCALE"] = *rf.locale
 	}
 	if effEnv != nil {
 		cwd = effEnv["PWD"]
@@ -300,13 +330,13 @@ func (r *Runner) runRender(ctx context.Context, args []string, stdin io.Reader, 
 		return 0
 	}
 	out, err := r.deps.Render.Render(renderCtx, port.RenderRequest{
-		HostID:        *host,
+		HostID:        *rf.host,
 		RawStdin:      rawStdin,
 		Env:           effEnv,
-		WidthOverride: *width,
-		ConfigPath:    *cfgPath,
+		WidthOverride: *rf.width,
+		ConfigPath:    *rf.config,
 		CWD:           cwd,
-		Format:        *format,
+		Format:        *rf.format,
 	})
 	if err == nil && len(out) > 0 && stdout != nil {
 		_, _ = stdout.Write(out)
