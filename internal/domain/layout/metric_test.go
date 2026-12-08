@@ -51,15 +51,42 @@ func TestContextMetricOrthogonalFormatsAndMissingDenominatorFallback(t *testing.
 		}
 	})
 
-	t.Run("both + bar outputs progress bar plus percent and fraction", func(t *testing.T) {
+	t.Run("both + bar outputs two-tone continuous block progress bar plus percent and fraction", func(t *testing.T) {
 		spec := config.MetricDisplaySpec{
 			ValueFormat: "both",
 			BarStyle:    "bar",
 			BarWidth:    10,
 		}
-		got := layout.FormatMetric(ctxRatio, spec, false, false).String()
-		if got != "█░░░░░░░░░ 10% (100k/1M)" {
-			t.Errorf("context both+bar = %q, want %q", got, "█░░░░░░░░░ 10% (100k/1M)")
+		node := layout.FormatMetric(ctxRatio, spec, false, false)
+		got := node.String()
+		if got != "▆▆▆▆▆▆▆▆▆▆ 10% (100k/1M)" {
+			t.Errorf("context both+bar = %q, want %q", got, "▆▆▆▆▆▆▆▆▆▆ 10% (100k/1M)")
+		}
+		spans := node.ApplyRole(layout.RoleOK)
+		if len(spans) < 2 || spans[0].Kind != layout.SpanBar || spans[1].Kind != layout.SpanBar {
+			t.Fatalf("expected two adjacent SpanBar spans (filled + empty), got %+v", spans)
+		}
+		if spans[0].Text != "▆" || spans[0].Role != layout.RoleOK {
+			t.Errorf("filled bar span = %+v, want text='▆' role=RoleOK", spans[0])
+		}
+		if spans[1].Text != "▆▆▆▆▆▆▆▆▆" || spans[1].Role != layout.RoleSeparator {
+			t.Errorf("empty bar span = %+v, want 9 muted blocks with RoleSeparator", spans[1])
+		}
+	})
+
+	t.Run("squares style outputs two-tone solid square cells", func(t *testing.T) {
+		spec := config.MetricDisplaySpec{
+			ValueFormat: "percent",
+			BarStyle:    "squares",
+			BarWidth:    10,
+		}
+		node := layout.FormatMetric(quotaRatio, spec, false, false)
+		if got := node.String(); got != "■■■■■■■■■■ 40%" {
+			t.Errorf("quota percent+squares = %q, want %q", got, "■■■■■■■■■■ 40%")
+		}
+		spans := node.ApplyRole(layout.RoleWarn)
+		if len(spans) < 2 || spans[0].Text != "■■■■" || spans[0].Role != layout.RoleWarn || spans[1].Text != "■■■■■■" || spans[1].Role != layout.RoleSeparator {
+			t.Errorf("unexpected two-tone squares spans: %+v", spans)
 		}
 	})
 

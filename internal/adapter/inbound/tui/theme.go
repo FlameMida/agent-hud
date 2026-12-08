@@ -53,7 +53,7 @@ var MetricScopes = []string{"default", "context", "quota", "cache", "memory"}
 var ValueFormatOptions = []string{"percent", "fraction", "both", "none"}
 
 // BarStyleOptions lists orthogonal progress bar styles.
-var BarStyleOptions = []string{"bar", "blocks", "none"}
+var BarStyleOptions = []string{"bar", "blocks", "squares", "none"}
 
 // IconOptions lists supported icon sets.
 var IconOptions = []string{"unicode", "nerd", "ascii"}

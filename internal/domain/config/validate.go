@@ -201,9 +201,9 @@ func validateMetricSpecSparse(spec MetricDisplaySpec, prefix string) error {
 	}
 	if spec.BarStyle != "" {
 		switch spec.BarStyle {
-		case "none", "bar", "blocks":
+		case "none", "bar", "blocks", "squares":
 		default:
-			return fmt.Errorf("invalid %s.barStyle %q (expected none, bar, or blocks)", prefix, spec.BarStyle)
+			return fmt.Errorf("invalid %s.barStyle %q (expected none, bar, blocks, or squares)", prefix, spec.BarStyle)
 		}
 	}
 	if spec.BarWidth != 0 && (spec.BarWidth < 1 || spec.BarWidth > 40) {
@@ -584,10 +584,10 @@ func validateMetricField(field, raw string) (any, error) {
 		}
 	case "barStyle":
 		switch raw {
-		case "none", "bar", "blocks":
+		case "none", "bar", "blocks", "squares":
 			return raw, nil
 		default:
-			return nil, fmt.Errorf("invalid barStyle %q (expected none, bar, or blocks)", raw)
+			return nil, fmt.Errorf("invalid barStyle %q (expected none, bar, blocks, or squares)", raw)
 		}
 	case "barWidth":
 		n, err := strconv.Atoi(raw)

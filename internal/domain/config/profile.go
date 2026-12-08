@@ -29,7 +29,7 @@ type ThemeSpec struct {
 // MetricDisplaySpec controls orthogonal value format and progress bar style.
 type MetricDisplaySpec struct {
 	ValueFormat    string `json:"valueFormat,omitempty"` // "percent" | "fraction" | "both" | "none"
-	BarStyle       string `json:"barStyle,omitempty"`    // "none" | "bar" | "blocks"
+	BarStyle       string `json:"barStyle,omitempty"`    // "none" | "bar" | "blocks" | "squares"
 	BarWidth       int    `json:"barWidth,omitempty"`
 	NarrowBarWidth int    `json:"narrowBarWidth,omitempty"`
 	BarFilled      string `json:"barFilled,omitempty"`

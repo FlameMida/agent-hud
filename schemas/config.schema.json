@@ -132,7 +132,7 @@
       "additionalProperties": false,
       "properties": {
         "valueFormat": { "type": "string", "enum": ["percent", "fraction", "both", "none"] },
-        "barStyle": { "type": "string", "enum": ["none", "bar", "blocks"] },
+        "barStyle": { "type": "string", "enum": ["none", "bar", "blocks", "squares"] },
         "barWidth": { "type": "integer", "minimum": 1, "maximum": 40 },
         "narrowBarWidth": { "type": "integer", "minimum": 1, "maximum": 20 },
         "barFilled": { "type": "string" },

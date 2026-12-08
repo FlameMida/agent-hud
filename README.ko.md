@@ -163,7 +163,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 | :--- | :--- |
 | **4종 호스트 통합 엔진** | 호스트별 상반된 쿼터 의미(`used_percentage` vs `remaining_fraction`), 폭 예산, 3가지 전송 방식(ANSI 서브프로세스, 동반 소켓 데몬, MCP `UiTree`)을 단일 모델로 정규화합니다. `render`는 잘못된 입력이나 타임아웃 상황에서도 항상 종료 코드 `0`으로 안전하게 폴백합니다. |
 | **18개 모듈 & 4종 프리셋** | `status`, `model`, `context`, `project`, `git`, `duration`, `cost`, `quota`, `cache`, `tokens`, `speed`, `tools`, `agents`, `tasks`, `mcp`, `environment`, `session`, `memory` + 전역 `customSegments`. `full`(3행), `compact`(2행), `minimal`(1행), `zen` 프리셋과 `<100`컬럼 좁은 화면 자동 축약 및 빈 행 접기를 지원합니다. |
-| **직교 메트릭 표시** | 모든 비율형 모듈(`context`, `quota`, `cache`, `memory`)에서 `valueFormat`(`percent` · `100k/1M` 같은 `fraction` · `both` · `none`) × `barStyle`(`bar` `█░` · `blocks` `▰▱` · `none`)을 전역 또는 모듈별로 독립 조합할 수 있습니다. |
+| **직교 메트릭 표시** | 모든 비율형 모듈(`context`, `quota`, `cache`, `memory`)에서 `valueFormat`(`percent` · `100k/1M` 같은 `fraction` · `both` · `none`) × `barStyle`(`bar` `▆` · `blocks` `▰▱` · `squares` `■` · `none`)을 전역 또는 모듈별로 독립 조합할 수 있습니다. |
 | **대화형 TUI 도구 모음** | `agent-hud setup`(5단계 Huh v2 마법사), `agent-hud config`(Wide 120 + Narrow 80 + 4 호스트 + UiTree 실시간 미리보기 및 `[a]` 부하 애니메이션을 갖춘 Bubble Tea v2 Config Studio), `agent-hud -p`(단일 키 종료 세션 인스펙터, 1초 자동 갱신 및 `--json`/`--plain` 출력). |
 | **무손실 JSONC & 보안** | `hujson` CST 기반 주석 보존 편집, 배타적 파일 락 + SHA-256 낙관적 락 충돌 감지, 쓰기 전 `.undo.jsonc` 자동 백업, IDE용 JSON Schema(`schemas/config.schema.json`) 제공, 프로젝트 수준 `.agent-hud.jsonc`의 실행형 `customSegments` 원천 차단. |
 | **5개 언어 i18n & CJK 폭 정렬** | `en`, `zh-CN`, `zh-TW`, `ja`, `ko` 전체 카탈로그 내장. UI 언어(`locale`)와 HUD 짧은 라벨(`hudLocale`)을 분리 설정할 수 있으며, `~/.config/agent-hud/locales/*.json` 확장과 `rivo/uniseg` 기반의 정확한 동아시아 문자 폭 계산을 지원합니다. |

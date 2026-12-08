@@ -36,6 +36,7 @@ func FormatMetric(ratio hud.MetricRatio, spec config.MetricDisplaySpec, narrow b
 	}
 
 	var node MetricNode
+	var filledPart, emptyPart string
 
 	// 1. Progress bar dimension (none | bar | blocks)
 	if barStyle != "none" {
@@ -58,7 +59,9 @@ func FormatMetric(ratio hud.MetricRatio, spec config.MetricDisplaySpec, narrow b
 		if filled > cells {
 			filled = cells
 		}
-		node.BarText = strings.Repeat(filledChar, filled) + strings.Repeat(emptyChar, cells-filled)
+		filledPart = strings.Repeat(filledChar, filled)
+		emptyPart = strings.Repeat(emptyChar, cells-filled)
+		node.BarText = filledPart + emptyPart
 	}
 
 	// 2. Numeric value dimension (percent | fraction | both | none)
@@ -107,9 +110,13 @@ func FormatMetric(ratio hud.MetricRatio, spec config.MetricDisplaySpec, narrow b
 		node.ValueText = pctStr
 	}
 
-	// 3. Build structured spans (default role is filled in by caller via WithRole).
-	if node.BarText != "" {
-		node.Spans = append(node.Spans, Span{Kind: SpanBar, Text: node.BarText})
+	// 3. Build structured spans: filled cells inherit semantic metric role via ApplyRole,
+	//    while empty cells use RoleSeparator (muted track) for crisp two-tone zero-offset bars.
+	if filledPart != "" {
+		node.Spans = append(node.Spans, Span{Kind: SpanBar, Text: filledPart})
+	}
+	if emptyPart != "" {
+		node.Spans = append(node.Spans, Span{Kind: SpanBar, Text: emptyPart, Role: RoleSeparator})
 	}
 	if node.ValueText != "" {
 		if len(node.Spans) > 0 {
@@ -163,8 +170,10 @@ func barGlyphs(barStyle, customFilled, customEmpty string, asciiIcons bool) (str
 	switch barStyle {
 	case "blocks":
 		return "▰", "▱"
+	case "squares":
+		return "■", "■"
 	default:
-		return "█", "░"
+		return "▆", "▆"
 	}
 }
 

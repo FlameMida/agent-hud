@@ -208,6 +208,38 @@ type styledRun struct {
 	color string
 	bold  bool
 	href  string
+	isBar bool
+}
+
+func runToChild(r styledRun) (uiChild, bool) {
+	txt := strings.TrimSpace(r.text)
+	if txt == "" {
+		return uiChild{}, false
+	}
+	inner := uiChild{text: txt}
+	if r.color != "" || r.bold {
+		tp := &textProps{Color: r.color}
+		if r.bold {
+			tp.Weight = "bold"
+		}
+		inner = uiChild{
+			elem: &element{
+				Type:      "text",
+				TextProps: tp,
+				Children:  []uiChild{{text: txt}},
+			},
+		}
+	}
+	if r.href != "" {
+		return uiChild{
+			elem: &element{
+				Type:      "link",
+				LinkProps: &linkProps{Href: r.href},
+				Children:  []uiChild{inner},
+			},
+		}, true
+	}
+	return inner, true
 }
 
 func spansToChildren(spans []layout.Span, theme config.ThemeSpec) []uiChild {
@@ -221,10 +253,11 @@ func spansToChildren(spans []layout.Span, theme config.ThemeSpec) []uiChild {
 		if sp.Kind == layout.SpanLink && sp.URL != "" {
 			href = sanitizeCodexLinkHref(sp.URL)
 		}
+		isBar := sp.Kind == layout.SpanBar
 
 		if len(runs) > 0 {
 			last := &runs[len(runs)-1]
-			if last.color == col && last.bold == sp.Bold && last.href == href {
+			if last.color == col && last.bold == sp.Bold && last.href == href && last.isBar == isBar {
 				last.text += sp.Text
 				continue
 			}
@@ -234,40 +267,45 @@ func spansToChildren(spans []layout.Span, theme config.ThemeSpec) []uiChild {
 			color: col,
 			bold:  sp.Bold,
 			href:  href,
+			isBar: isBar,
 		})
 	}
 
 	out := make([]uiChild, 0, len(runs))
-	for _, r := range runs {
-		txt := strings.TrimSpace(r.text)
-		if txt == "" {
-			continue
-		}
-		inner := uiChild{text: txt}
-		if r.color != "" || r.bold {
-			tp := &textProps{Color: r.color}
-			if r.bold {
-				tp.Weight = "bold"
+	for i := 0; i < len(runs); {
+		// Group adjacent two-tone SpanBar runs (filled + muted empty) into a gap=0 row
+		// so the parent row's gap=1 never splits the progress bar with a space.
+		if runs[i].isBar {
+			j := i + 1
+			for j < len(runs) && runs[j].isBar {
+				j++
 			}
-			inner = uiChild{
-				elem: &element{
-					Type:      "text",
-					TextProps: tp,
-					Children:  []uiChild{{text: txt}},
-				},
+			if j-i > 1 {
+				barKids := make([]uiChild, 0, j-i)
+				for k := i; k < j; k++ {
+					if ch, ok := runToChild(runs[k]); ok {
+						barKids = append(barKids, ch)
+					}
+				}
+				if len(barKids) == 1 {
+					out = append(out, barKids[0])
+				} else if len(barKids) > 1 {
+					out = append(out, uiChild{
+						elem: &element{
+							Type:     "row",
+							RowProps: &rowProps{Gap: 0},
+							Children: barKids,
+						},
+					})
+				}
+				i = j
+				continue
 			}
 		}
-		if r.href != "" {
-			out = append(out, uiChild{
-				elem: &element{
-					Type:      "link",
-					LinkProps: &linkProps{Href: r.href},
-					Children:  []uiChild{inner},
-				},
-			})
-		} else {
-			out = append(out, inner)
+		if ch, ok := runToChild(runs[i]); ok {
+			out = append(out, ch)
 		}
+		i++
 	}
 	return out
 }
