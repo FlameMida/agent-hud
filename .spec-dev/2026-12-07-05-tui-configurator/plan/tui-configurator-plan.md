@@ -382,3 +382,6 @@
     4. **[Med] 五语完整补齐与配置语言传递**：拆分 Section 5 六组独立警告/危急阈值文案键并迁移全部剩余硬编码文案至 5 套语言包（100% 键对齐）；`cli` 将 `config.jsonc` 生效 `locale` 透传至 `InspectOptions.Locale` 与 `WizardOptions.Locale`。
     5. **[Med] Inspect 轮询防倍增、异步刷新与补充采集修复**：引入单调 `pollGen` 代际号与异步 `tea.Cmd` 刷新防 `p` 反复切换导致计时器翻倍及阻塞按键；补充 `State.Quotas` 回退、`ResetText` 与 `SessionUSD` 展示；修复 `mergeCollectorResult` 中 `MCP.ErrorCount` 累加翻倍及 `Tasks`/`Agents` 陈旧问题；`SessionSnapshotStore.LoadLatest` 补齐 `>24h` 过期过滤。
     6. **[Med] Studio 导航栏宽度、`--project` 合并阈值与 `go.mod`**：`NavRail` 调宽至 `26`（内文 `navW-4`）杜绝侧栏折行；`saveDraft` 校验 `--project` 合并全局及 `hostOverrides` 阈值、`warn` 下限钳制至 `1`、`fxRateCNY` 拦截 `NaN/Inf`、脏态跳转向导前先弹窗保护；运行 `go mod tidy` 移除 4 个直接 Charm v2 依赖与 `charmbracelet/x/term` 的 `// indirect` 标记，并用 `term.IsTerminal` 替代 `ModeCharDevice`。
+- **全量回归与端到端代验**：
+  - 全量回归首次运行捕获 `mergeCollectorResult` 对宿主权威 `MCP.ServerCount` 覆盖回归，恢复保护后提交（`1f78848`），复跑 `CGO_ENABLED=0 go test -race ./...`（29 包 167 项全绿）与 `make build-all`（6 平台 7.1M–7.9M 静态构建全绿）。
+  - 真实二进制 `dist/agent-hud-darwin-arm64` + 真实 `pty.openpty()` 端到端代验 5 项清单全部 `pass`，完整报告落盘于 `acceptance/acceptance-report.md`。
