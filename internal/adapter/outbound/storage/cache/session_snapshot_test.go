@@ -27,8 +27,11 @@ func TestSessionSnapshotDedupeCap20AndPrune24h(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	store := cache.NewSessionSnapshotStore(cacheDir)
 	baseTime := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	// Inject a clock pinned near baseTime so LoadLatest's 24h retention window never depends on
+	// the real wall-clock date (the fixed baseTime would otherwise expire a day after authoring).
+	current := baseTime
+	store := cache.NewSessionSnapshotStoreWithClock(cacheDir, func() time.Time { return current })
 
 	// 1. Save initial snapshot and verify 5s dedupe skips write when content hash unchanged.
 	snap1 := port.SessionSnapshot{
@@ -91,6 +94,9 @@ func TestSessionSnapshotDedupeCap20AndPrune24h(t *testing.T) {
 		}
 	}
 
+	// Advance the injected clock to the newest snapshot so LoadLatest's retention window is evaluated
+	// relative to the test's own timeline rather than the real date.
+	current = now.Add(30 * time.Second)
 	list := store.List(now.Add(30 * time.Second))
 	if len(list) != 20 {
 		t.Fatalf("expected snapshot list capped at 20, got %d", len(list))
