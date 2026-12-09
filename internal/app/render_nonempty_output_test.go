@@ -51,7 +51,7 @@ func (e *rowAwareEmitter) Emit(ir layout.LayoutIR, _ config.ThemeSpec, _ int) ([
 
 // TestRenderGuaranteesNonEmptyOutputOnlyForHostsThatRequireIt pins the "Grok never receives zero
 // bytes" contract: a layout that yields no segments must still emit one line for hosts that
-// declare RequiresNonEmptyOutput, and must stay empty for every other host (unchanged behaviour).
+// declare RequiresNonEmptyOutput, and must stay empty for every other host (unchanged behavior).
 func TestRenderGuaranteesNonEmptyOutputOnlyForHostsThatRequireIt(t *testing.T) {
 	// A layout whose only row is [git]; with no git state it collapses to zero segments.
 	gitOnly := config.RowSpec{Left: []string{"git"}}

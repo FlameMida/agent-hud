@@ -161,7 +161,7 @@ git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
 agent-hud wire --host cursor
 ```
 
-> `wire --host cursor` sets `statusLine` in `$XDG_CONFIG_HOME/cursor/cli-config.json` (fallback `~/.cursor/cli-config.json`, or `$CURSOR_CONFIG_DIR`). Cursor spawns the command without a shell, so `wire` stores the absolute binary path; the HUD honours the payload's `render_width_chars` when present.
+> `wire --host cursor` sets `statusLine` in `$XDG_CONFIG_HOME/cursor/cli-config.json` (fallback `~/.cursor/cli-config.json`, or `$CURSOR_CONFIG_DIR`). Cursor spawns the command without a shell, so `wire` stores the absolute binary path; the HUD honors the payload's `render_width_chars` when present.
 
 ### 8. Grok Build (`grok`)
 

@@ -270,7 +270,7 @@ func baseName(p string) string {
 	if p == "" {
 		return ""
 	}
-	// Normalise backslashes even in mixed-separator paths (e.g. C:\\Users\\dev\\proj/mix\\x)
+	// Normalize backslashes even in mixed-separator paths (e.g. C:\\Users\\dev\\proj/mix\\x)
 	// so the final segment is still isolated on every platform.
 	p = strings.ReplaceAll(p, "\\", "/")
 	b := path.Base(p)

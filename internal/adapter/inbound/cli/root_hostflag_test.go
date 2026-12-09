@@ -2,7 +2,7 @@ package cli
 
 import "testing"
 
-// TestExtractHostFlagForms pins which spellings of the host flag the render fast path recognises.
+// TestExtractHostFlagForms pins which spellings of the host flag the render fast path recognizes.
 // runRender's flag package accepts `-host x`, `--host x`, `-host=x` and `--host=x` in any case;
 // a spelling extractHostFlag misses makes newFastRenderRunner build a normalizer map without that
 // host, so runRender silently discards the host's stdin and renders a generic `model:--` line.

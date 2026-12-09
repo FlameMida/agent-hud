@@ -312,7 +312,7 @@ func TestQwenCurrentUsageAcceptsBothShapes(t *testing.T) {
 		})
 	}
 
-	// An overflowing number literal (1e400) is neutralised by the tolerant decoder rather than
+	// An overflowing number literal (1e400) is neutralized by the tolerant decoder rather than
 	// blanking the HUD; the fallback then simply sees no number.
 	over := `{"cwd":"/p","context_window":{"context_window_size":200000,"current_usage":1e400}}`
 	st, err = norm.Normalize([]byte(over), nil)
