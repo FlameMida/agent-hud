@@ -982,7 +982,7 @@ func (m *StudioModel) handleSection6Key(key string) bool {
 		if key == "left" {
 			delta = -1
 		}
-		layerCount := len(SupportedHosts) + 1 // 0="base", 1..4=SupportedHosts
+		layerCount := len(SupportedHosts) + 1 // 0="base", then each SupportedHosts entry
 		if m.fieldIdx == 0 {
 			m.hostOverrideIdx = (m.hostOverrideIdx + delta + layerCount) % layerCount
 			if h := m.activeEditHost(); h != "" {

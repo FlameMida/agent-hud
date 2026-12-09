@@ -31,7 +31,12 @@ import (
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/agy"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/claude"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/codex"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/copilot"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/cursor"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/grok"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/kimi"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/pi"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/qwen"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/i18n"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/cache"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/jsonc"
@@ -83,12 +88,7 @@ func NewRunner(deps Deps) *Runner {
 
 // NewDefaultRunner constructs the full hexagonal dependency graph from env (shared by main and tests).
 func NewDefaultRunner(env map[string]string) *Runner {
-	hosts := map[string]port.HostNormalizer{
-		"claude": claude.NewNormalizer(),
-		"agy":    agy.NewNormalizer(),
-		"pi":     pi.NewNormalizer(),
-		"codex":  codex.NewNormalizer(),
-	}
+	hosts := allHostNormalizers()
 	cfgDir := paths.ConfigDir(env)
 	cacheDir := paths.CacheDir(env)
 	binPath := paths.StableBinaryPath(env)
@@ -144,22 +144,43 @@ func NewDefaultRunner(env map[string]string) *Runner {
 
 // newFastRenderRunner constructs only the minimal dependency graph needed for hot-path
 // `render`, `daemon`, and `mcp` commands (skipping preview/config/doctor/wire/inspect/settings).
+// hostNormalizers maps every supported host ID to its normalizer constructor.
+var hostNormalizers = map[string]func() port.HostNormalizer{
+	"claude":  func() port.HostNormalizer { return claude.NewNormalizer() },
+	"agy":     func() port.HostNormalizer { return agy.NewNormalizer() },
+	"pi":      func() port.HostNormalizer { return pi.NewNormalizer() },
+	"codex":   func() port.HostNormalizer { return codex.NewNormalizer() },
+	"kimi":    func() port.HostNormalizer { return kimi.NewNormalizer() },
+	"qwen":    func() port.HostNormalizer { return qwen.NewNormalizer() },
+	"cursor":  func() port.HostNormalizer { return cursor.NewNormalizer() },
+	"grok":    func() port.HostNormalizer { return grok.NewNormalizer() },
+	"copilot": func() port.HostNormalizer { return copilot.NewNormalizer() },
+}
+
+// allHostNormalizers instantiates every registered host normalizer.
+func allHostNormalizers() map[string]port.HostNormalizer {
+	hosts := make(map[string]port.HostNormalizer, len(hostNormalizers))
+	for id, mk := range hostNormalizers {
+		hosts[id] = mk()
+	}
+	return hosts
+}
+
+// hostFlagChoices is the (a|b|c) enumeration shown in --help for --host flags.
+var hostFlagChoices = strings.Join([]string{"claude", "agy", "pi", "codex", "kimi", "qwen", "cursor", "grok", "copilot"}, "|")
+
+// hostFlagUsage returns the flag description for a --host flag.
+func hostFlagUsage(prefix string) string {
+	return prefix + " (" + hostFlagChoices + ")"
+}
+
 func newFastRenderRunner(env map[string]string, singleHost string) *Runner {
-	hosts := make(map[string]port.HostNormalizer, 4)
-	switch strings.ToLower(strings.TrimSpace(singleHost)) {
-	case "claude":
-		hosts["claude"] = claude.NewNormalizer()
-	case "agy":
-		hosts["agy"] = agy.NewNormalizer()
-	case "pi":
-		hosts["pi"] = pi.NewNormalizer()
-	case "codex":
-		hosts["codex"] = codex.NewNormalizer()
-	default:
-		hosts["claude"] = claude.NewNormalizer()
-		hosts["agy"] = agy.NewNormalizer()
-		hosts["pi"] = pi.NewNormalizer()
-		hosts["codex"] = codex.NewNormalizer()
+	hosts := make(map[string]port.HostNormalizer, len(hostNormalizers))
+	single := strings.ToLower(strings.TrimSpace(singleHost))
+	if mk, ok := hostNormalizers[single]; ok {
+		hosts[single] = mk()
+	} else {
+		hosts = allHostNormalizers()
 	}
 
 	cfgDir := paths.ConfigDir(env)
@@ -195,15 +216,28 @@ func newFastRenderRunner(env map[string]string, singleHost string) *Runner {
 	})
 }
 
+// extractHostFlag returns the host named by the first host flag in args, or "claude" when there is
+// none. It must accept every spelling the flag package accepts inside runRender (`-host x`,
+// `--host x`, `-host=x`, `--host=x`, any ASCII case): a spelling it misses builds a normalizer map
+// without that host, so runRender then discards the host's stdin and renders a generic line.
+// Scanning stops at `--`, after which the flag package treats every argument as positional.
 func extractHostFlag(args []string) string {
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
-		if arg == "--host" && i+1 < len(args) {
-			return args[i+1]
+		if arg == "--" {
+			break
 		}
-		if strings.HasPrefix(arg, "--host=") {
-			return strings.TrimPrefix(arg, "--host=")
+		name, value, hasValue := strings.Cut(arg, "=")
+		if name != "--host" && name != "-host" {
+			continue
 		}
+		if !hasValue {
+			if i+1 >= len(args) {
+				break
+			}
+			value = args[i+1]
+		}
+		return strings.ToLower(strings.TrimSpace(value))
 	}
 	return "claude"
 }
@@ -275,7 +309,7 @@ func (r *Runner) runRender(ctx context.Context, args []string, stdin io.Reader, 
 
 	fs := flag.NewFlagSet("render", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	host := fs.String("host", "claude", "host identifier (claude|agy|pi|codex)")
+	host := fs.String("host", "claude", hostFlagUsage("host identifier"))
 	width := fs.Int("width", 0, "override terminal width")
 	cfgPath := fs.String("config", "", "override config path")
 	locale := fs.String("locale", "", "override locale")
@@ -317,7 +351,7 @@ func (r *Runner) runRender(ctx context.Context, args []string, stdin io.Reader, 
 func (r *Runner) runPreview(ctx context.Context, args []string, stdout, stderr io.Writer, env map[string]string) int {
 	fs := flag.NewFlagSet("preview", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	host := fs.String("host", "claude", "host identifier (claude|agy|pi|codex)")
+	host := fs.String("host", "claude", hostFlagUsage("host identifier"))
 	width := fs.Int("width", 120, "preview width in columns")
 	preset := fs.String("preset", "", "override preset name (full|compact|minimal|zen)")
 	locale := fs.String("locale", "", "override locale")
@@ -594,7 +628,7 @@ func (r *Runner) runInspect(ctx context.Context, args []string, stdin io.Reader,
 	}
 	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	host := fs.String("host", "", "filter by host (claude|agy|pi|codex)")
+	host := fs.String("host", "", hostFlagUsage("filter by host"))
 	session := fs.String("session", "", "filter by session ID")
 	listSessions := fs.Bool("sessions", false, "list recent cached sessions")
 	asJSON := fs.Bool("json", false, "output structured JSON")
@@ -607,8 +641,8 @@ func (r *Runner) runInspect(ctx context.Context, args []string, stdin io.Reader,
 		return 2
 	}
 	h := strings.ToLower(strings.TrimSpace(*host))
-	if h != "" && h != "claude" && h != "agy" && h != "pi" && h != "codex" {
-		_, _ = fmt.Fprintf(stderr, "invalid --host %q (expected claude, agy, pi, or codex)\n", *host)
+	if h != "" && !app.IsWireableHost(h) {
+		_, _ = fmt.Fprintf(stderr, "invalid --host %q (expected %s)\n", *host, app.WireableHostList)
 		return 2
 	}
 
@@ -711,7 +745,7 @@ func (r *Runner) runDoctor(ctx context.Context, args []string, stdout, stderr io
 	}
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	host := fs.String("host", "all", "host filter (claude|agy|pi|codex|all)")
+	host := fs.String("host", "all", "host filter ("+hostFlagChoices+"|all)")
 	asJSON := fs.Bool("json", false, "output report as JSON")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -793,14 +827,14 @@ func (r *Runner) runWire(ctx context.Context, args []string, stdout, stderr io.W
 	}
 	fs := flag.NewFlagSet("wire", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	host := fs.String("host", "", "host identifier (claude|agy|pi|codex)")
+	host := fs.String("host", "", hostFlagUsage("host identifier"))
 	replace := fs.Bool("replace", false, "back up and replace existing third-party statusLine")
 	pkgDir := fs.String("package-dir", "", "local package path or source for pi wiring")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if fs.NArg() > 0 || strings.TrimSpace(*host) == "" {
-		_, _ = fmt.Fprintln(stderr, "usage: agent-hud wire --host <claude|agy|pi|codex> [--package-dir <path>] [--replace]")
+		_, _ = fmt.Fprintln(stderr, "usage: agent-hud wire --host <"+hostFlagChoices+"> [--package-dir <path>] [--replace]")
 		return 2
 	}
 
@@ -829,6 +863,13 @@ func (r *Runner) runWire(ctx context.Context, args []string, stdout, stderr io.W
 	}
 
 	_, _ = fmt.Fprintf(stdout, "wired %s (%s) -> %s\n", res.Host, res.SettingsPath, res.Command)
+	// Kimi Code renders only the first stdout line of the status command, so a multi-row layout
+	// silently loses every row after the first. Say so at the moment of wiring (on stderr, keeping
+	// stdout a single machine-readable line) and point at the one-line override.
+	if res.Host == "kimi" && r.deps.Translator != nil {
+		loc := r.resolveConfiguredLocale(cwd, env)
+		_, _ = fmt.Fprintln(stderr, r.deps.Translator.Text(loc, "wire.kimi_first_line", nil))
+	}
 	return 0
 }
 
@@ -839,12 +880,12 @@ func (r *Runner) runUnwire(ctx context.Context, args []string, stdout, stderr io
 	}
 	fs := flag.NewFlagSet("unwire", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	host := fs.String("host", "", "host identifier (claude|agy|pi|codex)")
+	host := fs.String("host", "", hostFlagUsage("host identifier"))
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if fs.NArg() > 0 || strings.TrimSpace(*host) == "" {
-		_, _ = fmt.Fprintln(stderr, "usage: agent-hud unwire --host <claude|agy|pi|codex>")
+		_, _ = fmt.Fprintln(stderr, "usage: agent-hud unwire --host <"+hostFlagChoices+">")
 		return 2
 	}
 
@@ -861,6 +902,11 @@ func (r *Runner) runUnwire(ctx context.Context, args []string, stdout, stderr io
 		_, _ = fmt.Fprintf(stdout, "unwired %s and restored previous statusLine: %s\n", res.Host, res.RestoredCommand)
 	} else {
 		_, _ = fmt.Fprintf(stdout, "unwired %s (%s)\n", res.Host, res.SettingsPath)
+	}
+	// agent-hud was removed, but a backup that could not be restored must not vanish silently:
+	// the previous status line is gone and the user needs to know where the file was kept.
+	if res.SkippedBackupReason != "" {
+		_, _ = fmt.Fprintln(stderr, "warning: "+res.SkippedBackupReason)
 	}
 	return 0
 }

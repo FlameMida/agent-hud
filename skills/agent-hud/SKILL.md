@@ -2,7 +2,8 @@
 name: agent-hud
 description: >-
   Configure, preview, wire, unwire, and diagnose the multi-host agent-hud
-  statusline for Claude Code, Antigravity CLI (agy), Pi, and Codex CLI. Use
+  statusline for Claude Code, Antigravity CLI (agy), Pi, Codex CLI, Kimi Code,
+  Qwen Code, Cursor CLI, Grok Build, and GitHub Copilot CLI. Use
   when the user invokes /agent-hud or asks to set up, customize, switch presets,
   change metric bar styles, switch languages, or troubleshoot agent-hud.
 license: GPL-3.0-only
@@ -10,7 +11,7 @@ license: GPL-3.0-only
 
 # agent-hud Configuration & Diagnostics (`/agent-hud`)
 
-Manage the **agent-hud** Go single-binary statusline across **Claude Code**, **Antigravity CLI (`agy`)**, **Pi**, and **Codex CLI**.
+Manage the **agent-hud** Go single-binary statusline across **Claude Code**, **Antigravity CLI (`agy`)**, **Pi**, **Codex CLI**, **Kimi Code**, **Qwen Code**, **Cursor CLI**, **Grok Build**, and **GitHub Copilot CLI**.
 
 ## Deterministic CLI Commands
 
@@ -18,11 +19,11 @@ Always invoke the deterministic `agent-hud` binary (installed at `${XDG_DATA_HOM
 
 | Command | Purpose |
 | --- | --- |
-| `agent-hud setup` (`agent-hud config --wizard`) | Interactive 5-step `Huh v2` guided setup wizard with live HUD preview, live 5-language switching, and optional safe 4-host detection & wiring (requires TTY; prompts confirmation before replacing third-party `statusLine`/`status_line_provider`) |
-| `agent-hud config [--project]` | Full-screen Bubble Tea v2 Config Studio with top dual-width live preview (Wide 120 + Narrow 80 + 4 hosts + Codex `UiTree JSON`), 7-section full Schema editing, single-use module composer, and SHA-256 optimistic-lock comment-preserving saves (`--project` locks `customSegments` per ADR-0003; first run with no global `config.jsonc` auto-guides into setup wizard) |
+| `agent-hud setup` (`agent-hud config --wizard`) | Interactive 5-step `Huh v2` guided setup wizard with live HUD preview, live 5-language switching, and optional safe multi-host detection & wiring (requires TTY; prompts confirmation before replacing third-party `statusLine`/`status_line_provider`) |
+| `agent-hud config [--project]` | Full-screen Bubble Tea v2 Config Studio with top dual-width live preview (Wide 120 + Narrow 80 + every host + Codex `UiTree JSON`), 7-section full Schema editing, single-use module composer, and SHA-256 optimistic-lock comment-preserving saves (`--project` locks `customSegments` per ADR-0003; first run with no global `config.jsonc` auto-guides into setup wizard) |
 | `agent-hud inspect` / `agent-hud -p` `[--host <h>] [--session <id>] [--sessions] [--json] [--plain]` | Single-key-quit (`q`/`Esc`/`Enter`) overflow detail popup with `0–5` section filters, `←/→` session switching, 1s auto-polling, narrow-skipped local probe supplement, and non-TTY/`--json`/`--plain` structured output |
-| `agent-hud doctor [--host claude\|agy\|pi\|codex\|all] [--json]` | Inspect binary version, host detection & wiring across Claude/Agy/Pi/Codex (including Codex `features.tui_extensions_statusline` & MCP enabled check), read-only companion daemon status (never spawns daemon), `config.jsonc` validity, workspace security warnings, and per-host smoke render (skipped from session snapshots) |
-| `agent-hud preview [--host claude\|agy\|pi\|codex] [--format ansi\|uitree] [--preset full\|compact\|minimal\|zen] [--width 120\|80] [--locale en\|zh-CN\|zh-TW\|ja\|ko] [--icons unicode\|nerd\|ascii]` | Render an offline preview without writing files (`--format uitree` inspects Codex UiTree JSON) |
+| `agent-hud doctor [--host claude\|agy\|pi\|codex\|kimi\|qwen\|cursor\|grok\|copilot\|all] [--json]` | Inspect binary version, host detection & wiring across every supported host (including Codex `features.tui_extensions_statusline` & MCP enabled check), read-only companion daemon status (never spawns daemon), `config.jsonc` validity, workspace security warnings, and per-host smoke render (skipped from session snapshots) |
+| `agent-hud preview [--host claude\|agy\|pi\|codex\|kimi\|qwen\|cursor\|grok\|copilot] [--format ansi\|uitree] [--preset full\|compact\|minimal\|zen] [--width 120\|80] [--locale en\|zh-CN\|zh-TW\|ja\|ko] [--icons unicode\|nerd\|ascii]` | Render an offline preview without writing files (`--format uitree` inspects Codex UiTree JSON) |
 | `agent-hud config get [dot.path]` | Read effective merged configuration |
 | `agent-hud config set [--project] key=val ...` | Validate and losslessly edit JSONC while preserving comments and creating an undo backup |
 | `agent-hud config unset [--project] key ...` | Remove overrides while preserving comments |
@@ -48,7 +49,7 @@ Always invoke the deterministic `agent-hud` binary (installed at `${XDG_DATA_HOM
 ## Standard Workflow
 
 1. **Bootstrap & Diagnose**: Ensure the native binary is present via `scripts/ensure-binary.sh`, then run `agent-hud doctor`.
-2. **Wire Safely**: Never pass `--replace` without first informing the user if `agent-hud wire` exits with code `3` (foreign statusLine/provider detected) and getting confirmation. For Pi, `wire --host pi` preserves all existing packages; for Codex, `wire --host codex` preserves all TOML comments and unrelated tables.
+2. **Wire Safely**: Never pass `--replace` without first informing the user if `agent-hud wire` exits with code `3` (foreign statusLine/provider detected) and getting confirmation. For Pi, `wire --host pi` preserves all existing packages; for Codex, `wire --host codex` preserves all TOML comments and unrelated tables; for Kimi (`~/.kimi-code/tui.toml`), Qwen (`~/.qwen/settings.json`), Cursor (`~/.cursor/cli-config.json`), Grok (`~/.grok/config.toml`), and Copilot (`~/.copilot/settings.json`, JSONC), `wire` edits only agent-hud's own status-line key, validates the document before writing, and keeps every other setting and comment.
 3. **Customize Losslessly**: Map user requests (presets, orthogonal `metrics.default.valueFormat` × `metrics.default.barStyle`, `theme.colors.*`, `locale` vs `hudLocale`, `layout.narrow.*`, `hostOverrides.<host>.*`) to `agent-hud config set ...`.
 4. **Security Boundary**: Workspace `.agent-hud.jsonc` (`--project`) strictly blocks `customSegments` executable commands; define custom commands only in global `config.jsonc`.
-5. **Verify**: Run `agent-hud preview --host <claude|agy|pi|codex> --width 120` and `--width 80` (or `--format uitree` for Codex JSON) to confirm the updated layout.
+5. **Verify**: Run `agent-hud preview --host <claude|agy|pi|codex|kimi|qwen|cursor|grok|copilot> --width 120` and `--width 80` (or `--format uitree` for Codex JSON) to confirm the updated layout.

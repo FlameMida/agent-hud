@@ -6,12 +6,23 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/FlameMida/agent-hud/internal/adapter/inbound/cli"
+	"github.com/FlameMida/agent-hud/internal/app"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
+
+// hostIDs flattens a doctor report's host checks into their IDs.
+func hostIDs(checks []port.HostCheck) []string {
+	out := make([]string, len(checks))
+	for i, c := range checks {
+		out[i] = c.Host
+	}
+	return out
+}
 
 func TestCLIDoctorAllHostsAndCodexFeatureFlagDiagnostics(t *testing.T) {
 	tmp := t.TempDir()
@@ -48,8 +59,8 @@ func TestCLIDoctorAllHostsAndCodexFeatureFlagDiagnostics(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
 		t.Fatalf("unmarshal doctor report: %v\n%s", err, out.String())
 	}
-	if len(rep.Hosts) != 4 || rep.Hosts[0].Host != "claude" || rep.Hosts[1].Host != "agy" || rep.Hosts[2].Host != "pi" || rep.Hosts[3].Host != "codex" {
-		t.Fatalf("doctor --host all hosts = %+v, want [claude agy pi codex]", rep.Hosts)
+	if got, want := hostIDs(rep.Hosts), app.WireableHosts; !slices.Equal(got, want) {
+		t.Fatalf("doctor --host all hosts = %v, want %v", got, want)
 	}
 	if !rep.SmokeRenderOK || !rep.OK {
 		t.Fatalf("doctor expected SmokeRenderOK=true OK=true, got %+v", rep)

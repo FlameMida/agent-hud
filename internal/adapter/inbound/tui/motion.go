@@ -96,6 +96,21 @@ func (a LoadAnimator) BuildStateOverride(hostID string, width int) *hud.Canonica
 		modelName = "GPT-5.4"
 		provider = "openai"
 		hostVersion = "0.174.0"
+	case "kimi":
+		modelName = "Kimi K2 Thinking"
+		provider = "moonshot"
+	case "qwen":
+		modelName = "Qwen3-Coder"
+		provider = "alibaba"
+	case "cursor":
+		modelName = "Sonnet 4.5"
+		provider = "anthropic"
+	case "grok":
+		modelName = "Grok 4.20"
+		provider = "xai"
+	case "copilot":
+		modelName = "Claude Sonnet 4.5"
+		provider = "anthropic"
 	}
 
 	return &hud.CanonicalState{

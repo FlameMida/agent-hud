@@ -13,7 +13,7 @@ Instead of maintaining separate statusline scripts for **Claude Code**, **Antigr
 ---
 
 <p align="center">
-  <img src="./assets/readme/en/section-01.svg" width="100%" alt="01 — Live Launch Showcase (full preset) across all 4 agents, Config Studio, and Session Inspector.">
+  <img src="./assets/readme/en/section-01.svg" width="100%" alt="01 — Live Launch Showcase (full preset) across the four launch agents, Config Studio, and Session Inspector.">
 </p>
 
 All captures below are real launches of `agent-hud` running the default **`full`** preset inside iTerm2 across every supported Agent CLI.
@@ -64,7 +64,7 @@ Built-in `agent-hud mcp` stdio provider serving version-gated multi-line **Codex
 <summary><strong>Session Inspector (<code>agent-hud -p</code>) — Cross-Host Sessions, Deduped Quotas & System Memory</strong></summary>
 <br>
 <p align="center">
-  <img src="./assets/readme/screenshots/en/inspect-popup.png" width="100%" alt="agent-hud Session Inspector popup displaying all 4 active host sessions, deduped provider and Agy quota snapshots, spend ledger, and readable GB system memory.">
+  <img src="./assets/readme/screenshots/en/inspect-popup.png" width="100%" alt="agent-hud Session Inspector popup displaying active host sessions, deduped provider and Agy quota snapshots, spend ledger, and readable GB system memory.">
 </p>
 </details>
 
@@ -74,7 +74,7 @@ Built-in `agent-hud mcp` stdio provider serving version-gated multi-line **Codex
   <img src="./assets/readme/en/section-02.svg" width="100%" alt="02 — Installation by Agent CLI with native plugin channels and standalone fallback.">
 </p>
 
-Every supported agent can be installed through its **native plugin/package channel** or wired safely via the standalone Go binary. Third-party `statusLine` / `status_line_provider` configs are **never overwritten silently**—`agent-hud` backs them up automatically before replacing and restores them cleanly on `unwire`.
+Every supported agent can be installed through its **native plugin/package channel** (where one exists) or wired safely via the standalone Go binary. Beyond Claude Code, Agy, Pi, and Codex, the same binary now also serves **Kimi Code, Qwen Code, Cursor CLI, Grok Build, and GitHub Copilot CLI**. Third-party `statusLine` / `status_line_provider` configs are **never overwritten silently**—`agent-hud` backs them up automatically before replacing and restores them cleanly on `unwire`.
 
 ### 1. Claude Code
 
@@ -131,6 +131,60 @@ agent-hud wire --host codex
 
 > `wire --host codex` validates `~/.codex/config.toml` before and after editing, enables `features.tui_extensions_statusline`, registers `[mcp_servers.agent-hud]`, and preserves comments and formatting.
 
+### 5. Kimi Code (`kimi`)
+
+```sh
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
+./scripts/install.sh
+agent-hud wire --host kimi
+```
+
+> `wire --host kimi` writes `[status_line] command = "<binary> render --host kimi"` into `~/.kimi-code/tui.toml` (or `$KIMI_CODE_HOME/tui.toml`) with the same comment-preserving TOML editor as Codex, and never touches sibling keys such as `items`.
+>
+> Kimi Code renders **only the first line** of the status command's output, so multi-row presets (`full`, `compact`) show just their top row there. Use `minimal`/`zen`, or a Kimi-specific override (`agent-hud config set hostOverrides.kimi.preset=minimal`) to keep the layout single-row.
+
+### 6. Qwen Code (`qwen`)
+
+```sh
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
+./scripts/install.sh
+agent-hud wire --host qwen
+```
+
+> `wire --host qwen` sets `ui.statusLine` in `~/.qwen/settings.json` (or `$QWEN_HOME/settings.json`) with `respectUserColors: true` so the HUD's ANSI colors are never dimmed.
+
+### 7. Cursor CLI (`cursor`)
+
+```sh
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
+./scripts/install.sh
+agent-hud wire --host cursor
+```
+
+> `wire --host cursor` sets `statusLine` in `$XDG_CONFIG_HOME/cursor/cli-config.json` (fallback `~/.cursor/cli-config.json`, or `$CURSOR_CONFIG_DIR`). Cursor spawns the command without a shell, so `wire` stores the absolute binary path; the HUD honors the payload's `render_width_chars` when present.
+
+### 8. Grok Build (`grok`)
+
+```sh
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
+./scripts/install.sh
+agent-hud wire --host grok
+```
+
+> `wire --host grok` sets `[ui.status_line] type = "command"` and `command = "<binary> render --host grok"` in `~/.grok/config.toml` (or `$GROK_HOME/config.toml`). Grok drops the status row when a command prints nothing, so `render --host grok` always emits at least one line, including for an empty or malformed payload.
+
+### 9. GitHub Copilot CLI (`copilot`)
+
+```sh
+git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
+./scripts/install.sh
+agent-hud wire --host copilot
+```
+
+> `wire --host copilot` sets `statusLine` in `~/.copilot/settings.json` (or `$COPILOT_HOME/settings.json`). The file may contain comments and trailing commas (JSONC); `wire`/`unwire` edit it losslessly and keep every comment that does not belong to agent-hud's own key.
+
+All five hosts share the same protection as the built-in ones: a third-party `statusLine`/`status_line` command makes `wire` exit with code `3`; `--replace` backs the previous document up byte-for-byte and `unwire` restores it exactly.
+
 ### First-Time Guided Setup & Diagnostics
 
 Run the interactive TUI commands directly in your **terminal shell** (no leading `/`):
@@ -146,7 +200,7 @@ agent-hud config
 agent-hud doctor
 
 # Safely undo wiring and restore any previous third-party statusline backup
-agent-hud unwire --host <claude|agy|pi|codex>
+agent-hud unwire --host <claude|agy|pi|codex|kimi|qwen|cursor|grok|copilot>
 ```
 
 > **Configuring inside an Agent chat?** All hosts share the unified slash command **`/agent-hud`** (e.g., `/agent-hud`, `/agent-hud setup`, `/agent-hud preview 80`, or ask in plain language to change presets/bars/locale). In **Pi**, `/agent-hud footer|below|above|off|status|reload` also switches the HUD slot live.
@@ -158,17 +212,17 @@ agent-hud unwire --host <claude|agy|pi|codex>
 </p>
 
 <p align="center">
-  <img src="./assets/readme/en/architecture.svg" width="100%" alt="Hexagonal architecture diagram showing 4 Agent CLI hosts flowing through Host Normalizers, Lazy Collectors, LayoutIR, and ANSI/UiTree emitters into Interactive TUI and lossless JSONC storage.">
+  <img src="./assets/readme/en/architecture.svg" width="100%" alt="Hexagonal architecture diagram showing Agent CLI hosts flowing through Host Normalizers, Lazy Collectors, LayoutIR, and ANSI/UiTree emitters into Interactive TUI and lossless JSONC storage.">
 </p>
 
 ### Core Capabilities
 
 | Area | What You Get |
 | :--- | :--- |
-| **4-Host Unified Engine** | Normalizes opposite quota semantics (`used_percentage` vs `remaining_fraction`), width budgets, and 3 distinct transports (ANSI subprocess, companion socket daemon, MCP `UiTree`). `render` always exits `0` cleanly even on malformed input or probe timeouts. |
+| **Multi-Host Unified Engine** | Normalizes opposite quota semantics (`used_percentage` vs `remaining_fraction`), width budgets, and 3 distinct transports (ANSI subprocess, companion socket daemon, MCP `UiTree`). `render` always exits `0` cleanly even on malformed input or probe timeouts. |
 | **18 Pluggable Modules & 4 Presets** | `status`, `model`, `context`, `project`, `git`, `duration`, `cost`, `quota`, `cache`, `tokens`, `speed`, `tools`, `agents`, `tasks`, `mcp`, `environment`, `session`, `memory` + global `customSegments`. Built-in presets: `full` (3-row), `compact` (2-row), `minimal` (1-row), `zen`, with automatic `<100`-col narrow degradation and empty-row collapsing. |
 | **Orthogonal Metric Display** | Independently combine `valueFormat` (`percent` · `fraction` like `100k/1M` · `both` · `none`) × `barStyle` (`bar` `█░` · `blocks` `▰▱` · `squares` `■` · `none`), globally or per module (`context`, `quota`, `cache`, `memory`). |
-| **Interactive TUI Suite** | `agent-hud setup` (5-step Huh v2 wizard), `agent-hud config` (Bubble Tea v2 Config Studio with Wide 120 + Narrow 80 + 4-host + UiTree live preview and `[a]` load animation), and `agent-hud -p` (single-key-quit Session Inspector with 1s auto-polling and `--json`/`--plain` output). |
+| **Interactive TUI Suite** | `agent-hud setup` (5-step Huh v2 wizard), `agent-hud config` (Bubble Tea v2 Config Studio with Wide 120 + Narrow 80 + every host + UiTree live preview and `[a]` load animation), and `agent-hud -p` (single-key-quit Session Inspector with 1s auto-polling and `--json`/`--plain` output). |
 | **Lossless JSONC & Security** | Comment-preserving CST editing via `hujson`, exclusive lock + SHA-256 optimistic concurrency check, automatic `.undo.jsonc` rollback before every write, IDE-ready JSON Schema (`schemas/config.schema.json`), and strict blocking of executable `customSegments` inside project-level `.agent-hud.jsonc`. |
 | **5-Language i18n & CJK Width** | Embedded `en`, `zh-CN`, `zh-TW`, `ja`, `ko` catalogs across HUD, Studio, Wizard, and Inspector; decoupled `locale` vs `hudLocale`; custom overrides via `~/.config/agent-hud/locales/*.json`; accurate Unicode East Asian grapheme width via `rivo/uniseg`. |
 | **Zero-Dependency Performance** | Pure static Go 1.27 (`CGO_ENABLED=0`, ~7.1–7.9 MB across 6 platforms), `encoding/json/v2` + `jsontext` streaming transcript & `UiTree` hot paths, incremental byte-offset JSONL cursors, read-only lockless Git probes, and zero external runtime or network dependencies. |
