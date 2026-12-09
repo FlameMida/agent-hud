@@ -100,6 +100,13 @@ func (c commandHostCase) settingsPath(home string) string {
 	return filepath.Join(home, filepath.FromSlash(c.settingsRel))
 }
 
+// payloadWithDir gives the case's payload with its working directory set to dir. The table spells
+// the directory as JSON: a path may hold backslashes (Windows), which a JSON string has to escape.
+func (c commandHostCase) payloadWithDir(dir string) string {
+	quoted, _ := json.Marshal(dir)
+	return strings.ReplaceAll(c.payload, "/home", string(quoted[1:len(quoted)-1]))
+}
+
 func readCLISettings(t *testing.T, path string) string {
 	t.Helper()
 	raw, err := os.ReadFile(path)
@@ -124,7 +131,7 @@ func TestCLICommandHostsEndToEnd(t *testing.T) {
 		t.Run(tc.host, func(t *testing.T) {
 			home := t.TempDir()
 			env := commandHostCLIEnv(t, home)
-			tc.payload = strings.ReplaceAll(tc.payload, "/home", home)
+			payload := tc.payloadWithDir(home)
 			sp := tc.settingsPath(home)
 
 			// 1. wire creates the settings file with agent-hud's render command.
@@ -155,7 +162,7 @@ func TestCLICommandHostsEndToEnd(t *testing.T) {
 
 			// 3. render --host <id> turns the host's real payload into an ANSI status line within budget.
 			for _, width := range []string{"120", "60"} {
-				code, out, errStr = runCLI(t, env, tc.payload, "render", "--host", tc.host, "--format", "ansi", "--width", width)
+				code, out, errStr = runCLI(t, env, payload, "render", "--host", tc.host, "--format", "ansi", "--width", width)
 				if code != 0 {
 					t.Fatalf("render --host %s: code=%d err=%q", tc.host, code, errStr)
 				}
@@ -247,7 +254,7 @@ func TestCLICommandHostsForeignStatusLineProtection(t *testing.T) {
 			}
 
 			// --replace backs up and swaps the command.
-			code, out, errStr = runCLI(t, env, "", "wire", "--host", tc.host, "--replace")
+			code, _, errStr = runCLI(t, env, "", "wire", "--host", tc.host, "--replace")
 			if code != 0 {
 				t.Fatalf("wire --replace %s: code=%d err=%q", tc.host, code, errStr)
 			}
@@ -298,7 +305,7 @@ func TestCLIRejectsUnknownHostAcrossSubcommands(t *testing.T) {
 }
 
 // TestCLIRenderHostFlagSpellingsReachTheNormalizer guards the render fast path against a drift
-// between the spellings the flag package accepts and the ones the host-flag pre-scan recognises.
+// between the spellings the flag package accepts and the ones the host-flag pre-scan recognizes.
 // A missed spelling used to build a claude-only normalizer map, so the host's stdin was discarded
 // and every new host rendered a generic `model:--` line with exit code 0.
 func TestCLIRenderHostFlagSpellingsReachTheNormalizer(t *testing.T) {
@@ -342,7 +349,7 @@ func TestCLIRenderHostFlagSpellingsReachTheNormalizer(t *testing.T) {
 // always emits at least one line, including for an empty or malformed payload"). Grok removes the
 // status row when its command prints nothing, so an empty render would unmount the HUD. The test
 // drives the real CLI with a layout whose only row is [git], which collapses to zero segments
-// outside a repository, and checks that every other host keeps its (empty) behaviour unchanged.
+// outside a repository, and checks that every other host keeps its (empty) behavior unchanged.
 func TestCLIGrokNeverEmitsZeroBytes(t *testing.T) {
 	home := t.TempDir()
 	env := commandHostCLIEnv(t, home)
@@ -392,7 +399,7 @@ func TestCLIGrokNeverEmitsZeroBytes(t *testing.T) {
 		t.Fatalf("non-empty [git] layout must not be replaced by the fallback row: %q", plain)
 	}
 
-	// Every other host keeps rendering nothing for a collapsed layout (no behaviour change).
+	// Every other host keeps rendering nothing for a collapsed layout (no behavior change).
 	for _, host := range []string{"claude", "kimi", "qwen", "cursor", "copilot"} {
 		code, out, _ := runCLI(t, env, "", "render", "--host", host, "--format", "ansi")
 		if code != 0 {
@@ -435,7 +442,7 @@ func TestCLIWireKimiAdvisesSingleRowLayout(t *testing.T) {
 		}
 	}
 
-	// And it is localised: the zh-CN catalog carries the same key.
+	// And it is localized: the zh-CN catalog carries the same key.
 	h := t.TempDir()
 	e := commandHostCLIEnv(t, h)
 	e["AGENT_HUD_LOCALE"] = "zh-CN"

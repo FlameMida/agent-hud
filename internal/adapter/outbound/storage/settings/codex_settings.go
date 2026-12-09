@@ -407,9 +407,14 @@ type tomlAssignment struct {
 }
 
 type tomlLayout struct {
-	hasBOM      bool
+	hasBOM bool
+	// lines holds the document line by line and eols the line break that ended each of them in
+	// the document: "\n", "\r\n", or "" behind a last line that has none. An edit changes the
+	// lines it is about and every other line goes back the way it came, its own line break
+	// included.
 	lines       []string
-	eol         string
+	eols        []string
+	eol         string // the line ending of the document, for lines the editor writes
 	sections    []tomlSection
 	assignments []tomlAssignment
 }
@@ -455,6 +460,9 @@ func applyCodexUnwireEdits(src, restoreProviderVal string, removeMCP bool) strin
 	return doc.render()
 }
 
+// A document that was only read is given back byte for byte by render: the blank lines that open
+// and close it, a last line without a line break, and a line break of either kind after any
+// line. (It used to lose the blank lines at both ends and end in exactly one line ending.)
 func parseTomlLayout(src string) *tomlLayout {
 	hasBOM := strings.HasPrefix(src, utf8BOM)
 	if hasBOM {
@@ -464,13 +472,23 @@ func parseTomlLayout(src string) *tomlLayout {
 	if strings.Contains(src, "\r\n") {
 		eol = "\r\n"
 	}
-	norm := strings.ReplaceAll(src, "\r\n", "\n")
-	var lines []string
-	if norm != "" {
-		norm = strings.TrimSuffix(norm, "\n")
-		lines = strings.Split(norm, "\n")
+	var lines, eols []string
+	for len(src) > 0 {
+		line, term := src, ""
+		if i := strings.IndexByte(src, '\n'); i >= 0 {
+			line, term = src[:i], "\n"
+			if strings.HasSuffix(line, "\r") {
+				line = strings.TrimSuffix(line, "\r")
+				term = "\r\n"
+			}
+			src = src[i+1:]
+		} else {
+			src = ""
+		}
+		lines = append(lines, line)
+		eols = append(eols, term)
 	}
-	doc := &tomlLayout{hasBOM: hasBOM, lines: lines, eol: eol}
+	doc := &tomlLayout{hasBOM: hasBOM, lines: lines, eols: eols, eol: eol}
 	doc.rescan()
 	return doc
 }
@@ -588,8 +606,52 @@ func (d *tomlLayout) deleteLineRange(start, end int) {
 	if end >= len(d.lines) {
 		end = len(d.lines) - 1
 	}
-	d.lines = append(d.lines[:start], d.lines[end+1:]...)
+	copy(d.lines[start:], d.lines[end+1:])
+	d.lines = d.lines[:len(d.lines)-(end-start+1)]
+	copy(d.eols[start:], d.eols[end+1:])
+	d.eols = d.eols[:len(d.eols)-(end-start+1)]
 	d.rescan()
+}
+
+// replaceLines puts one line in the place of lines [start, end]. It ends the way the last of
+// those did: a value spread over several lines collapses onto its first line, and a last line
+// without a line break stays the document's last.
+func (d *tomlLayout) replaceLines(start, end int, line string) {
+	term := d.eols[end]
+	copy(d.lines[start+1:], d.lines[end+1:])
+	d.lines[start] = line
+	d.lines = d.lines[:len(d.lines)-(end-start)]
+	copy(d.eols[start+1:], d.eols[end+1:])
+	d.eols[start] = term
+	d.eols = d.eols[:len(d.eols)-(end-start)]
+}
+
+// insertLines puts newLines behind line after (-1: in front of the first line). The new lines
+// end the way the line behind them does. When that line was the document's last and had no line
+// break, it is closed with the document's line ending and the new last line takes its place, so
+// that appending never adds a line break the document did not have.
+func (d *tomlLayout) insertLines(after int, newLines []string) {
+	term := d.eol
+	if after >= 0 {
+		term = d.eols[after]
+		if term == "" {
+			d.eols[after] = d.eol
+		}
+	}
+	terms := make([]string, len(newLines))
+	for i := range terms {
+		terms[i] = term
+		if term == "" && i < len(terms)-1 {
+			terms[i] = d.eol
+		}
+	}
+	at := after + 1
+	d.lines = append(d.lines, newLines...)
+	copy(d.lines[at+len(newLines):], d.lines[at:len(d.lines)-len(newLines)])
+	copy(d.lines[at:], newLines)
+	d.eols = append(d.eols, terms...)
+	copy(d.eols[at+len(terms):], d.eols[at:len(d.eols)-len(terms)])
+	copy(d.eols[at:], terms)
 }
 
 // deleteSubtable removes targetPath AND all nested subtables under targetPath
@@ -610,11 +672,23 @@ func (d *tomlLayout) deleteSubtable(targetPath []string) {
 		sec := d.sections[found]
 		start := sec.startLine
 		end := d.sectionBodyEnd(found)
-		if start > 0 && strings.TrimSpace(d.lines[start-1]) == "" {
+		if d.blankSeparatorBefore(start) {
 			start--
 		}
 		d.deleteLineRange(start, end)
 	}
+}
+
+// blankSeparatorBefore reports whether the blank line in front of the header at line start goes
+// with it: the one blank line that separated the header from what precedes it, as setKey writes
+// before a section it appends. setKey writes that line behind a last line of the document that
+// was not blank, so a blank line that opens the file was the user's and stays, as does a run of
+// several blank lines.
+func (d *tomlLayout) blankSeparatorBefore(start int) bool {
+	if start <= 1 || strings.TrimSpace(d.lines[start-1]) != "" {
+		return false
+	}
+	return strings.TrimSpace(d.lines[start-2]) != ""
 }
 
 func (d *tomlLayout) deleteAssignmentsWithPrefix(prefix []string) {
@@ -671,21 +745,190 @@ func (d *tomlLayout) deleteKeyExact(fullPath []string) {
 	}
 }
 
+// trailingTomlComment returns the comment at the end of the line of a single-line
+// assignment, including the whitespace before it ("  # note"), or "" when the
+// line has none. It is lexically aware: a '#' inside a basic/literal string, or
+// inside an inline table or array, is not a comment. When the line cannot be
+// lexed confidently it returns "" rather than guessing.
+//
+// It must not be handed the last line of a value spread over several lines:
+// that line is the tail of the value (a string's last words, an array's last
+// element), which only the lines before it can tell from a line of its own.
+// Callers that hold the whole assignment use trailingCommentOf.
+func trailingTomlComment(line string) string {
+	// Leading whitespace is not the user's separator: drop it. The whitespace
+	// between the value and the '#' is, and stays.
+	line = strings.TrimLeft(line, " \t")
+	// "key = value ...": skip the key and '=' so that a '#' in a quoted key
+	// cannot be mistaken for a comment either. skipTomlValue stops at the
+	// whitespace that follows the value, which is then preserved before the '#'.
+	i := 0
+	if keys, eq, ok := parseAssignmentLHS(line); ok && len(keys) > 0 {
+		i = eq + 1
+		for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+			i++
+		}
+	}
+	if i >= len(line) {
+		return ""
+	}
+	end := skipTomlValue(line, i)
+	if end < 0 {
+		return ""
+	}
+	return tomlCommentAfter(line, end)
+}
+
+// trailingCommentOf returns the comment at the end of assignment a's last line,
+// including the whitespace before it, or "" when the line has none.
+//
+// A value spread over several lines ends in the middle of its last line: a
+// multi-line string closes behind its last words, an array or inline table
+// behind its last element. That line cannot be lexed on its own, so the lexer
+// is replayed from the '=' to where the last line begins (the walk by which
+// rescan told the assignment's lines apart) and the value is followed from
+// there to where it closes. Reading the tail as a line of its own dropped the
+// comment, or worse, took text of the string for one and wrote it as a comment
+// behind the new value.
+func (d *tomlLayout) trailingCommentOf(a tomlAssignment) string {
+	if a.startLine == a.endLine {
+		return trailingTomlComment(d.lines[a.endLine])
+	}
+	end := d.valueEndOnLine(a)
+	if end < 0 {
+		return ""
+	}
+	return tomlCommentAfter(d.lines[a.endLine], end)
+}
+
+// tomlCommentAfter returns the comment that follows a value ending just before
+// line[end], with the whitespace between the two, or "" when the line ends
+// there or goes on with something else.
+func tomlCommentAfter(line string, end int) string {
+	j := end
+	for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
+		j++
+	}
+	if j >= len(line) || line[j] != '#' {
+		return ""
+	}
+	return line[end:]
+}
+
+// valueEndOnLine returns the index just past the value of assignment a on its last line, or -1
+// when the lexer does not find it there.
+func (d *tomlLayout) valueEndOnLine(a tomlAssignment) int {
+	_, eq, ok := parseAssignmentLHS(d.lines[a.startLine])
+	if !ok {
+		return -1
+	}
+	// The same walk rescan makes from the '=' to the line before the last one.
+	inBasicML, inLitML, bracketDepth := scanTomlLexState(d.lines[a.startLine][eq+1:], false, false, 0)
+	for i := a.startLine + 1; i < a.endLine; i++ {
+		inBasicML, inLitML, bracketDepth = scanTomlLexState(d.lines[i], inBasicML, inLitML, bracketDepth)
+	}
+	if !inBasicML && !inLitML && bracketDepth == 0 {
+		return -1
+	}
+	closedAt, _, _, _ := scanTomlLex(d.lines[a.endLine], inBasicML, inLitML, bracketDepth)
+	return closedAt
+}
+
+// skipTomlValue returns the index just past the TOML value starting at s[i], or
+// -1 when it is not a value that can appear on a single line (multi-line
+// strings that do not close on this line, unterminated strings/brackets,
+// mismatched brackets, or a value that runs into a comment).
+func skipTomlValue(s string, i int) int {
+	if i >= len(s) {
+		return -1
+	}
+	switch s[i] {
+	case '"', '\'':
+		return skipTomlString(s, i)
+	case '{', '[':
+		want := byte('}')
+		if s[i] == '[' {
+			want = ']'
+		}
+		for j := i + 1; j < len(s); j++ {
+			switch s[j] {
+			case '"', '\'':
+				next := skipTomlValue(s, j)
+				if next < 0 {
+					return -1
+				}
+				j = next - 1
+			case '#':
+				return -1
+			case '{', '[':
+				next := skipTomlValue(s, j)
+				if next < 0 {
+					return -1
+				}
+				j = next - 1
+			case '}', ']':
+				if s[j] != want {
+					return -1
+				}
+				return j + 1
+			}
+		}
+		return -1
+	default:
+		j := i
+		for j < len(s) && strings.IndexByte(",}]# \t", s[j]) < 0 {
+			j++
+		}
+		return j
+	}
+}
+
+// skipTomlString returns the index just past the TOML string starting at s[i]
+// (a basic, literal, or multi-line string), or -1 when it does not close on
+// this line. A multi-line string whose opening and closing delimiters share a
+// line (`”'ok”'`, `"""ok"""`) is a legal single-line value and is accepted.
+func skipTomlString(s string, i int) int {
+	q := s[i]
+	if strings.HasPrefix(s[i:], strings.Repeat(string(q), 3)) {
+		return skipTomlDelimited(s, i+3, strings.Repeat(string(q), 3), q == '"')
+	}
+	return skipTomlDelimited(s, i+1, string(q), q == '"')
+}
+
+// skipTomlDelimited returns the index just past the first unescaped occurrence
+// of close at or after s[from], honoring backslash escapes when escaped is
+// true. TOML allows up to two extra closing quotes to belong to a multi-line
+// string body, so a longer run of the delimiter character is consumed whole.
+func skipTomlDelimited(s string, from int, close string, escaped bool) int {
+	for j := from; j < len(s); {
+		if escaped && s[j] == '\\' {
+			j += 2
+			continue
+		}
+		if strings.HasPrefix(s[j:], close) {
+			k := j + len(close)
+			for k < len(s) && s[k] == close[0] {
+				k++
+			}
+			return k
+		}
+		j++
+	}
+	return -1
+}
+
 func (d *tomlLayout) setKey(secPath []string, key, valueExpr string) {
 	fullPath := make([]string, 0, len(secPath)+1)
 	fullPath = append(fullPath, secPath...)
 	fullPath = append(fullPath, key)
 
-	// 1. If an assignment for this exact fullPath already exists, replace it in place.
+	// 1. If an assignment for this exact fullPath already exists, replace it in place. The line
+	// keeps everything up to the value — its indentation, the key as written, the '=' and the
+	// space behind it — and the comment at its end: the value is what changes, not the line.
+	// (Ported from the fix/hardening-and-review-findings branch, helpers verbatim.)
 	for _, a := range d.assignments {
 		if equalPath(a.fullPath, fullPath) {
-			lhs := formatKeyRelative(a.section, fullPath)
-			newLine := lhs + " = " + valueExpr
-			next := make([]string, 0, len(d.lines)-(a.endLine-a.startLine))
-			next = append(next, d.lines[:a.startLine]...)
-			next = append(next, newLine)
-			next = append(next, d.lines[a.endLine+1:]...)
-			d.lines = next
+			d.replaceLines(a.startLine, a.endLine, lineWithValue(d.lines[a.startLine], valueExpr)+d.trailingCommentOf(a))
 			d.rescan()
 			return
 		}
@@ -707,13 +950,7 @@ func (d *tomlLayout) setKey(secPath []string, key, valueExpr string) {
 	//    (before any comment block attached to the next section header).
 	for idx, sec := range d.sections {
 		if !sec.isArray && equalPath(sec.path, secPath) {
-			insertAfter := d.sectionBodyEnd(idx)
-			newLine := formatTomlKey(key) + " = " + valueExpr
-			next := make([]string, 0, len(d.lines)+1)
-			next = append(next, d.lines[:insertAfter+1]...)
-			next = append(next, newLine)
-			next = append(next, d.lines[insertAfter+1:]...)
-			d.lines = next
+			d.insertLines(d.sectionBodyEnd(idx), []string{formatTomlKey(key) + " = " + valueExpr})
 			d.rescan()
 			return
 		}
@@ -740,12 +977,7 @@ func (d *tomlLayout) setKey(secPath []string, key, valueExpr string) {
 	if lastSiblingIdx >= 0 {
 		a := d.assignments[lastSiblingIdx]
 		lhs := formatKeyRelative(a.section, fullPath)
-		newLine := lhs + " = " + valueExpr
-		next := make([]string, 0, len(d.lines)+1)
-		next = append(next, d.lines[:a.endLine+1]...)
-		next = append(next, newLine)
-		next = append(next, d.lines[a.endLine+1:]...)
-		d.lines = next
+		d.insertLines(a.endLine, []string{lhs + " = " + valueExpr})
 		d.rescan()
 		return
 	}
@@ -757,132 +989,302 @@ func (d *tomlLayout) setKey(secPath []string, key, valueExpr string) {
 	//    children. Appending at EOF is always a safe position because a table header line closes
 	//    whichever table (or subtable) preceded it, so the new key can never be swallowed by the
 	//    last subtable's body — it lands in [secPath] itself.
+	//
+	//    One blank line separates the section from what precedes it, unless the document already
+	//    ends with blank lines: those are kept as they are, and unwire leaves them there.
+	var newLines []string
 	if len(d.lines) > 0 && strings.TrimSpace(d.lines[len(d.lines)-1]) != "" {
-		d.lines = append(d.lines, "")
+		newLines = append(newLines, "")
 	}
-	d.lines = append(d.lines, "["+formatTomlPath(secPath)+"]")
-	d.lines = append(d.lines, formatTomlKey(key)+" = "+valueExpr)
+	newLines = append(newLines, "["+formatTomlPath(secPath)+"]", formatTomlKey(key)+" = "+valueExpr)
+	d.insertLines(len(d.lines)-1, newLines)
 	d.rescan()
 }
 
-// upsertInlineTableKey sets key=valueExpr inside a single-line TOML inline table assignment,
-// replacing an existing entry for key in place (so the result never carries a duplicate key) and
-// appending it otherwise. Trailing comments after the closing brace are preserved.
-func upsertInlineTableKey(line, key, valueExpr string) (string, bool) {
-	_, eqIdx, ok := parseAssignmentLHS(line)
+// lineWithValue returns line with its value replaced by valueExpr. Everything in front of the
+// value stays as written: the indentation, the key with its quoting, the '=' and the whitespace
+// behind it. The line must be an assignment.
+func lineWithValue(line, valueExpr string) string {
+	_, eq, ok := parseAssignmentLHS(line)
 	if !ok {
-		return "", false
+		return valueExpr
 	}
-	rhs := line[eqIdx+1:]
-	openRel := strings.IndexByte(rhs, '{')
-	closeRel := strings.LastIndexByte(rhs, '}')
-	if openRel < 0 || closeRel <= openRel {
-		return "", false
+	v := eq + 1
+	for v < len(line) && (line[v] == ' ' || line[v] == '\t') {
+		v++
 	}
-	openIdx := eqIdx + 1 + openRel
-	closeIdx := eqIdx + 1 + closeRel
-	inner := line[openIdx+1 : closeIdx]
-	entry := formatTomlKey(key) + " = " + valueExpr
-	if strings.TrimSpace(inner) == "" {
-		return line[:openIdx+1] + " " + entry + " " + line[closeIdx:], true
-	}
-
-	// Split the existing body into top-level entries, respecting nested braces, brackets and quotes.
-	parts := splitInlineTableEntries(inner)
-	for i, part := range parts {
-		k, _, ok := parseAssignmentLHS(part)
-		if ok && len(k) == 1 && k[0] == key {
-			parts[i] = entry
-			return line[:openIdx+1] + " " + strings.Join(parts, ", ") + " " + line[closeIdx:], true
-		}
-	}
-	return line[:closeIdx] + ", " + entry + " " + line[closeIdx:], true
+	return line[:v] + valueExpr
 }
 
-// splitInlineTableEntries splits the body of an inline table on top-level commas.
-func splitInlineTableEntries(body string) []string {
-	var (
-		parts      []string
-		depth      int
-		inDQ, inSQ bool
-		escaped    bool
-		start      int
-	)
-	for i := 0; i < len(body); i++ {
-		ch := body[i]
-		switch {
-		case inDQ:
-			if escaped {
-				escaped = false
-			} else if ch == '\\' {
-				escaped = true
-			} else if ch == '"' {
-				inDQ = false
+// inlineTableBounds returns the positions in line of the braces of the inline table assigned
+// there, its '{' and the '}' that closes it; ok is false when the line does not assign an inline
+// table that closes on the line. The braces are found with the TOML value lexer, so a brace
+// inside a string of the table or inside the comment at the end of the line
+// (`status_line = { … } # see {x}`) is not taken for the table's own: looking for the last '}' of
+// the line took the comment's, and the comment ended up inside the table and the table inside the
+// comment.
+func inlineTableBounds(line string) (openIdx, closeIdx int, ok bool) {
+	_, eq, ok := parseAssignmentLHS(line)
+	if !ok {
+		return 0, 0, false
+	}
+	i := eq + 1
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	if i >= len(line) || line[i] != '{' {
+		return 0, 0, false
+	}
+	end := skipTomlValue(line, i)
+	if end < 0 {
+		return 0, 0, false
+	}
+	return i, end - 1, true
+}
+
+// inlineEntry is one top-level entry of the body of an inline table: the bytes [start, end) of
+// the body, without the whitespace and the commas around it.
+type inlineEntry struct {
+	start, end int
+}
+
+// inlineTableEntries returns the top-level entries of body, the text between the braces of an
+// inline table, and whether the body could be read at all. The entries are cut at the commas
+// outside strings and outside nested tables and arrays; a comment, should one follow, ends them
+// too. The strings are followed with the TOML lexer rather than by counting quote characters: a
+// string written with three quotation marks holding one more of them (`"""a"b"""`), or a
+// literal string written with three apostrophes around a value holding an apostrophe of its own,
+// has an odd number of those, and counting took everything behind it up to the next comma for
+// part of the string, so the entry swallowed its neighbor. ok is false when a string or a
+// bracket does not close; nothing is edited then.
+func inlineTableEntries(body string) (entries []inlineEntry, ok bool) {
+	i := 0
+	for i < len(body) {
+		for i < len(body) && isInlineTableSpace(body[i]) {
+			i++
+		}
+		if i >= len(body) || body[i] == '#' {
+			break
+		}
+		end, next, ok := inlineEntryEnd(body, i)
+		if !ok {
+			return nil, false
+		}
+		if end > i {
+			entries = append(entries, inlineEntry{i, end})
+		}
+		i = next
+	}
+	return entries, true
+}
+
+// inlineEntryEnd returns where the entry that starts at body[start] ends — just past its last
+// character — and the index just past the comma behind it (len(body) when there is none).
+func inlineEntryEnd(body string, start int) (end, next int, ok bool) {
+	i := start
+	for i < len(body) {
+		switch body[i] {
+		case '"', '\'':
+			n := skipTomlString(body, i)
+			if n < 0 {
+				return 0, 0, false
 			}
-		case inSQ:
-			if ch == '\'' {
-				inSQ = false
+			i = n
+		case '{', '[':
+			n := skipTomlValue(body, i)
+			if n < 0 {
+				return 0, 0, false
 			}
-		case ch == '"':
-			inDQ = true
-		case ch == '\'':
-			inSQ = true
-		case ch == '{' || ch == '[':
-			depth++
-		case ch == '}' || ch == ']':
-			depth--
-		case ch == ',' && depth == 0:
-			parts = append(parts, strings.TrimSpace(body[start:i]))
-			start = i + 1
+			i = n
+		case ',', '#', '\r', '\n':
+			return trimmedEntryEnd(body, start, i), commaEnd(body, i), true
+		default:
+			i++
 		}
 	}
-	if trimmed := strings.TrimSpace(body[start:]); trimmed != "" {
-		parts = append(parts, trimmed)
+	return trimmedEntryEnd(body, start, i), i, true
+}
+
+func trimmedEntryEnd(body string, start, end int) int {
+	for end > start && isInlineTableSpace(body[end-1]) {
+		end--
+	}
+	return end
+}
+
+func commaEnd(body string, i int) int {
+	if body[i] == ',' {
+		return i + 1
+	}
+	return i
+}
+
+func isInlineTableSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+// splitInlineTableEntries splits the body of an inline table on top-level commas into the text of
+// each entry (nil when the body cannot be read).
+func splitInlineTableEntries(body string) []string {
+	entries, ok := inlineTableEntries(body)
+	if !ok {
+		return nil
+	}
+	parts := make([]string, len(entries))
+	for i, e := range entries {
+		parts[i] = body[e.start:e.end]
 	}
 	return parts
 }
 
+// inlineEntryKey returns the key of the entry text, a plain assignment, or "" when it has none.
+func inlineEntryKey(text string) string {
+	k, _, ok := parseAssignmentLHS(text)
+	if !ok || len(k) != 1 {
+		return ""
+	}
+	return k[0]
+}
+
+// upsertInlineTableKey sets key=valueExpr inside a single-line TOML inline table assignment. An
+// entry for the key already there has only its value replaced: the key as written, the spacing
+// around it and everything else on the line — the other entries, their spacing, a trailing comma
+// (TOML 1.1), the comment behind the table — stay as they are. A new entry is appended behind the
+// last one, in front of a trailing comma, so that removing it again gives the body the user wrote.
+func upsertInlineTableKey(line, key, valueExpr string) (string, bool) {
+	openIdx, closeIdx, ok := inlineTableBounds(line)
+	if !ok {
+		return "", false
+	}
+	body := line[openIdx+1 : closeIdx]
+	entries, ok := inlineTableEntries(body)
+	if !ok {
+		return "", false
+	}
+	for _, e := range entries {
+		text := body[e.start:e.end]
+		if inlineEntryKey(text) != key {
+			continue
+		}
+		body = body[:e.start] + lineWithValue(text, valueExpr) + body[e.end:]
+		return line[:openIdx+1] + body + line[closeIdx:], true
+	}
+	entry := formatTomlKey(key) + " = " + valueExpr
+	if len(entries) == 0 {
+		return line[:openIdx+1] + " " + entry + " " + line[closeIdx:], true
+	}
+	last := entries[len(entries)-1]
+	p := last.end
+	for p < len(body) && (body[p] == ' ' || body[p] == '\t') {
+		p++
+	}
+	if p < len(body) && body[p] == ',' {
+		// Behind a trailing comma the entry takes the place of the whitespace in front of the
+		// closing brace, and the comma stays the last one. Writing `, entry` behind it produced
+		// `a = 1, , b = 2`.
+		return line[:openIdx+1] + body[:last.end] + ", " + entry + body[p:] + line[closeIdx:], true
+	}
+	return line[:openIdx+1] + body[:last.end] + ", " + entry + body[last.end:] + line[closeIdx:], true
+}
+
+// removeInlineTableKeys takes the entries for keys out of the single-line inline table assigned
+// on line. changed says whether one was there, and empty whether the table is left without an
+// entry. Such a table — agent-hud's command was all it held, as in
+// `status_line = { command = "agent-hud render --host kimi" }` — goes with the entry, its line
+// included, so that unwire leaves no empty table behind whose command the host would look for in
+// vain.
+func removeInlineTableKeys(line string, keys []string) (newLine string, changed, empty bool) {
+	openIdx, closeIdx, ok := inlineTableBounds(line)
+	if !ok {
+		return "", false, false
+	}
+	body := line[openIdx+1 : closeIdx]
+	entries, ok := inlineTableEntries(body)
+	if !ok {
+		return "", false, false
+	}
+	var kept []int
+	for i, e := range entries {
+		if containsString(keys, inlineEntryKey(body[e.start:e.end])) {
+			changed = true
+			continue
+		}
+		kept = append(kept, i)
+	}
+	if !changed {
+		return "", false, false
+	}
+	if len(kept) == 0 {
+		return "", true, true
+	}
+	return line[:openIdx+1] + joinInlineEntries(body, entries, kept) + line[closeIdx:], true, false
+}
+
+// joinInlineEntries spells the entries kept of body again as the body of an inline table, the way
+// they were written: the whitespace that opens the body, the gap between two kept entries that
+// were neighbors, and behind the last one what was written behind it when it was the last entry.
+// Where entries were taken out, one comma takes their place with the whitespace that followed the
+// earlier entry's comma, and behind the last kept entry a trailing comma is written only when the
+// body ended with one. An inline table in a TOML 1.0 document never gains a trailing comma, and
+// one that had it (TOML 1.1) keeps it.
+func joinInlineEntries(body string, entries []inlineEntry, kept []int) string {
+	out := body[:len(body)-len(strings.TrimLeft(body, " \t"))]
+	out += body[entries[kept[0]].start:entries[kept[0]].end]
+	for j := 1; j < len(kept); j++ {
+		prev, cur := kept[j-1], kept[j]
+		switch cur {
+		case prev + 1:
+			out += body[entries[prev].end:entries[cur].start]
+		default:
+			p := entries[prev].end
+			for p < len(body) && isInlineTableSpace(body[p]) {
+				p++
+			}
+			if p < len(body) && body[p] == ',' {
+				p++
+			}
+			q := p
+			for q < len(body) && isInlineTableSpace(body[q]) {
+				q++
+			}
+			out += "," + body[p:q]
+		}
+		out += body[entries[cur].start:entries[cur].end]
+	}
+	last := kept[len(kept)-1]
+	if last == len(entries)-1 {
+		return out + body[entries[last].end:]
+	}
+	// The entries behind the last kept one are gone, and with them the comma that joined the
+	// last kept entry to the first of them. What closed the body closes it now: a trailing
+	// comma with the whitespace behind it, or just the whitespace in front of the brace.
+	tail := body[entries[len(entries)-1].end:]
+	if p := len(tail) - len(strings.TrimLeft(tail, " \t")); p < len(tail) && tail[p] == ',' {
+		out += ","
+	}
+	return out + tail[len(strings.TrimRight(tail, " \t")):]
+}
+
 // deleteInlineTableKeys removes the given keys from the single-line inline table assigned to
 // fullPath (e.g. `status_line = { command = "..." }`). It reports whether anything changed and
-// whether the inline table became empty (so the caller can drop the whole assignment).
+// whether the inline table became empty, in which case the whole assignment goes with the entry.
 // Assignments inside an array-of-tables element are skipped for the same reason as deleteKeyExact.
 func (d *tomlLayout) deleteInlineTableKeys(fullPath, keys []string) (changed bool, empty bool) {
 	for _, a := range d.assignments {
 		if a.inArrayTable || !equalPath(a.fullPath, fullPath) || a.startLine != a.endLine {
 			continue
 		}
-		line := d.lines[a.startLine]
-		_, eqIdx, ok := parseAssignmentLHS(line)
-		if !ok {
-			return false, false
-		}
-		rhs := line[eqIdx+1:]
-		openRel := strings.IndexByte(rhs, '{')
-		closeRel := strings.LastIndexByte(rhs, '}')
-		if openRel < 0 || closeRel <= openRel {
-			return false, false
-		}
-		openIdx := eqIdx + 1 + openRel
-		closeIdx := eqIdx + 1 + closeRel
-		parts := splitInlineTableEntries(line[openIdx+1 : closeIdx])
-		kept := parts[:0]
-		for _, part := range parts {
-			k, _, ok := parseAssignmentLHS(part)
-			if ok && len(k) == 1 && containsString(keys, k[0]) {
-				changed = true
-				continue
-			}
-			kept = append(kept, part)
-		}
+		newLine, changed, empty := removeInlineTableKeys(d.lines[a.startLine], keys)
 		if !changed {
 			return false, false
 		}
-		if len(kept) == 0 {
-			// Drop the assignment line entirely (plus a comment-only remainder, if any).
+		if empty {
+			// The whole assignment goes with the entry it held — its line, the comment at the end
+			// of the line included, and the lines of a comment block below it.
 			d.deleteLineRange(a.startLine, a.endLine)
 			return true, true
 		}
-		d.lines[a.startLine] = line[:openIdx+1] + " " + strings.Join(kept, ", ") + " " + line[closeIdx:]
+		d.lines[a.startLine] = newLine
 		d.rescan()
 		return true, false
 	}
@@ -898,22 +1300,20 @@ func containsString(list []string, s string) bool {
 	return false
 }
 
+// render gives the document back: every line with the line break that ended it, the UTF-8 BOM in
+// front when the document had one, and nothing added or dropped at either end.
 func (d *tomlLayout) render() string {
-	lines := d.lines
-	for len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
-		lines = lines[1:]
-	}
-	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
-		lines = lines[:len(lines)-1]
-	}
-	var body string
-	if len(lines) > 0 {
-		body = strings.Join(lines, d.eol) + d.eol
-	}
+	var b strings.Builder
 	if d.hasBOM {
-		return utf8BOM + body
+		b.WriteString(utf8BOM)
 	}
-	return body
+	for i, line := range d.lines {
+		b.WriteString(line)
+		if i < len(d.eols) {
+			b.WriteString(d.eols[i])
+		}
+	}
+	return b.String()
 }
 
 func formatKeyRelative(section, fullPath []string) string {
@@ -1290,11 +1690,25 @@ func isBareKeyChar(c byte) bool {
 // scanTomlLexState tracks multiline basic/literal strings (including 4/5 consecutive closing quotes)
 // and bracket depth across a line.
 func scanTomlLexState(s string, inBasicML, inLitML bool, bracketDepth int) (bool, bool, int) {
+	_, inBasicML, inLitML, bracketDepth = scanTomlLex(s, inBasicML, inLitML, bracketDepth)
+	return inBasicML, inLitML, bracketDepth
+}
+
+// scanTomlLex is scanTomlLexState that also reports where the value that was open at the start of
+// s closes on s: the index just past the delimiter run, quote or bracket that closes it. closedAt
+// is -1 when no value was open at the start of s and when the value is still open at the end.
+func scanTomlLex(s string, inBasicML, inLitML bool, bracketDepth int) (closedAt int, outBasicML, outLitML bool, outDepth int) {
+	wasOpen := inBasicML || inLitML || bracketDepth > 0
+	closedAt = -1
 	inBasic := false
 	inLit := false
 	escaped := false
 
 	for i := 0; i < len(s); {
+		if wasOpen && closedAt < 0 && !inBasicML && !inLitML && !inBasic && !inLit && bracketDepth == 0 {
+			// The token before i closed the value.
+			closedAt = i
+		}
 		if inBasicML {
 			if escaped {
 				escaped = false
@@ -1384,5 +1798,9 @@ func scanTomlLexState(s string, inBasicML, inLitML bool, bracketDepth int) (bool
 		}
 		i++
 	}
-	return inBasicML, inLitML, bracketDepth
+	if wasOpen && closedAt < 0 && !inBasicML && !inLitML && !inBasic && !inLit && bracketDepth == 0 {
+		// The closing token ends the line.
+		closedAt = len(s)
+	}
+	return closedAt, inBasicML, inLitML, bracketDepth
 }

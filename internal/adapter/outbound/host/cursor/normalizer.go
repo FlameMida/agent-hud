@@ -11,7 +11,6 @@ import (
 )
 
 const (
-	defaultWidth = 120
 	// maxColumns is far above any real terminal and only guards against nonsensical host input.
 	maxColumns = 1000
 	minColumns = 20
@@ -289,7 +288,7 @@ func baseName(p string) string {
 	if p == "" {
 		return ""
 	}
-	// Normalise backslashes even in mixed-separator paths (e.g. C:\\Users\\dev\\proj/mix\\x)
+	// Normalize backslashes even in mixed-separator paths (e.g. C:\\Users\\dev\\proj/mix\\x)
 	// so the final segment is still isolated on every platform.
 	p = strings.ReplaceAll(p, "\\", "/")
 	b := path.Base(p)

@@ -7,7 +7,7 @@ import (
 
 // Width limits shared by every host whose status-line command agent-hud spawns.
 //
-// The width budget is honoured by the ANSI emitter, which pads right-aligned rows out to the full
+// The width budget is honored by the ANSI emitter, which pads right-aligned rows out to the full
 // budget with spaces. An absurd value therefore does not merely look wrong: it allocates a
 // multi-megabyte string on every status refresh. A width can arrive from three places, and only
 // one of them (a payload field) was ever capped, so COLUMNS stayed unbounded.

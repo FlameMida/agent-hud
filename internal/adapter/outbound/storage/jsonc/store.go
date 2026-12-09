@@ -1,13 +1,16 @@
 package jsonc
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"time"
@@ -141,8 +144,10 @@ func applyGlobalProfile(base, loaded config.Profile) config.Profile {
 	return merged
 }
 
+// parseProfileJSONC reads a profile out of config.jsonc. It accepts every document the editors
+// here accept (see Parse).
 func parseProfileJSONC(raw []byte) (config.Profile, bool, error) {
-	v, err := hujson.Parse(raw)
+	v, err := Parse(raw)
 	if err != nil {
 		return config.Profile{}, false, err
 	}
@@ -159,7 +164,8 @@ func parseProfileJSONC(raw []byte) (config.Profile, bool, error) {
 }
 
 // Set validates all assignments up front, backs up the prior file for Undo, and updates JSONC in-place
-// while preserving comments and blank lines.
+// while preserving comments and blank lines. A setting that already has the value it is given is
+// left as it is written, and a command that changes nothing writes nothing.
 func (s *Store) Set(targetProject bool, cwd string, kvs map[string]string) error {
 	if len(kvs) == 0 {
 		return fmt.Errorf("no config assignments provided")
@@ -178,6 +184,8 @@ func (s *Store) Set(targetProject bool, cwd string, kvs map[string]string) error
 	type validatedOp struct {
 		ptr string
 		val any
+		// askedFor is the value as typed when that is a JSON document of its own, else nil.
+		askedFor []byte
 	}
 	ops := make([]validatedOp, 0, len(keys))
 	for _, k := range keys {
@@ -185,7 +193,7 @@ func (s *Store) Set(targetProject bool, cwd string, kvs map[string]string) error
 		if vErr != nil {
 			return vErr
 		}
-		ops = append(ops, validatedOp{ptr: ptr, val: typed})
+		ops = append(ops, validatedOp{ptr: ptr, val: typed, askedFor: typedDocument(kvs[k], typed)})
 	}
 
 	origBytes, exists, err := readFileOrEmpty(cfgPath)
@@ -197,15 +205,39 @@ func (s *Store) Set(targetProject bool, cwd string, kvs map[string]string) error
 		src = []byte("{\n}\n")
 	}
 
-	doc, err := hujson.Parse(src)
+	// From a private copy, as Unset and SaveDraft parse theirs. A document aliases the bytes it was
+	// parsed from, and an edit that removes a member writes into them (Unset says how); origBytes is
+	// what the undo backup holds and what the result is compared with. Set only swaps values and
+	// appends members, so none of its edits does today; the copy keeps the three paths alike, so that
+	// an edit added here cannot corrupt the backup unnoticed.
+	doc, err := Parse(bytes.Clone(src))
 	if err != nil {
 		return fmt.Errorf("parse %s: %w", cfgPath, err)
 	}
 
 	for _, op := range ops {
+		// A setting that already holds the value as typed is left as it is written, whatever the
+		// coercion makes of that value. Rows typed in the row shorthand [["git","quota"]] are handed
+		// on as [{"left":["git","quota"]}] and 85.0 as 85, so a file compared with the coerced value
+		// alone would have the very value it holds replaced, to no effect but the loss of the
+		// shorthand and of the comments inside it.
+		if len(op.askedFor) > 0 && holdsDocumentAt(&doc, op.ptr, op.askedFor) {
+			continue
+		}
 		if err := setPointerLossless(&doc, op.ptr, op.val); err != nil {
 			return fmt.Errorf("apply %s: %w", op.ptr, err)
 		}
+	}
+
+	// A command that changes nothing writes nothing: the file keeps its time stamp and the undo
+	// backup still holds what the last real change replaced.
+	packed := doc.Pack()
+	if exists && sameDocument(origBytes, packed) {
+		return nil
+	}
+	// Nothing is written that does not read back.
+	if _, ok := decodeVerbatimJSONC(packed); !ok {
+		return fmt.Errorf("internal error: setting %s would leave %s unreadable; nothing was written", strings.Join(keys, ", "), cfgPath)
 	}
 
 	if exists {
@@ -216,7 +248,12 @@ func (s *Store) Set(targetProject bool, cwd string, kvs map[string]string) error
 	return writeFileAtomic(cfgPath, doc.Pack())
 }
 
-// Unset removes validated keys from JSONC while preserving surrounding comments.
+// Unset removes validated keys from JSONC while preserving every comment that does not belong to
+// the removed setting itself (removeMember states the rules), so a key that was added by Set and is
+// removed again leaves the document as it was. An object that the removal leaves without a member
+// and that keeps no comment goes with the setting (removeWithin): the file does not end up with
+// the empty "layout": {} of a setting that is gone. One that keeps a comment stays, and so does
+// anything behind a name that is written twice.
 func (s *Store) Unset(targetProject bool, cwd string, keys []string) error {
 	if len(keys) == 0 {
 		return fmt.Errorf("no config keys provided")
@@ -243,33 +280,47 @@ func (s *Store) Unset(targetProject bool, cwd string, keys []string) error {
 		return nil
 	}
 
-	doc, err := hujson.Parse(origBytes)
+	// The document is parsed from a private copy: it aliases the bytes it is parsed from, and
+	// removing a member rewrites parts of them in place (the comment an earlier member keeps
+	// behind its comma, to begin with). origBytes is what the undo backup must hold, byte for
+	// byte, and what the result is checked against, so it must not be what the edit writes into.
+	// It used to be parsed in place, and the backup then held a file that no longer parsed.
+	doc, err := Parse(bytes.Clone(origBytes))
 	if err != nil {
 		return fmt.Errorf("parse %s: %w", cfgPath, err)
 	}
 
+	// A root that is not an object holds no setting to remove. hujson removes a member by name
+	// from whatever object the pointer leads to and is silent when the name is not there, so this
+	// used to answer success and leave an array or a scalar as the document.
+	if _, isObject := doc.Value.(*hujson.Object); !isObject {
+		return fmt.Errorf("cannot unset from %s: the document's root is not a JSON object", cfgPath)
+	}
+
 	changed := false
+	// The objects that went with their last setting (removePointerReporting).
+	var gone []string
 	for _, ptr := range ptrs {
-		if doc.Find(ptr) == nil {
-			continue
+		removed, pruned, rErr := removePointerReporting(&doc, ptr)
+		if rErr != nil {
+			return fmt.Errorf("remove %s: %w", ptr, rErr)
 		}
-		patchBytes, mErr := json.Marshal([]map[string]any{{"op": "remove", "path": ptr}})
-		if mErr != nil {
-			return mErr
-		}
-		if pErr := doc.Patch(patchBytes); pErr != nil {
-			return fmt.Errorf("remove %s: %w", ptr, pErr)
-		}
-		changed = true
+		changed = changed || removed
+		gone = append(gone, pruned...)
 	}
 	if !changed {
 		return nil
 	}
 
+	// What the document says about every other setting must survive the removal untouched.
+	packed := doc.Pack()
+	if err := removalPreservesMeaning(origBytes, packed, append(append([]string(nil), ptrs...), gone...)); err != nil {
+		return err
+	}
 	if err := writeFileAtomic(undoPath, origBytes); err != nil {
 		return fmt.Errorf("write undo backup: %w", err)
 	}
-	return writeFileAtomic(cfgPath, doc.Pack())
+	return writeFileAtomic(cfgPath, packed)
 }
 
 // Undo restores the most recent backup captured prior to the last write.
@@ -387,7 +438,9 @@ func (s *Store) SaveDraft(targetProject bool, cwd string, base, draft config.Pro
 			return "", err
 		}
 	} else {
-		doc, parseErr := hujson.Parse(diskBytes)
+		// From a private copy, for the reason Unset gives: diskBytes is written back as the undo
+		// backup and compared with the result, and the edit rewrites the bytes it parses.
+		doc, parseErr := Parse(bytes.Clone(diskBytes))
 		var diskProfile config.Profile
 		var profErr error
 		if parseErr == nil {
@@ -413,18 +466,17 @@ func (s *Store) SaveDraft(targetProject bool, cwd string, base, draft config.Pro
 			// Compute minimal diff against actual disk profile so force=true converges cleanly
 			// while preserving 100% of existing comments, blank lines, and shorthand arrays.
 			ops := config.DiffProfile(diskProfile, draft)
+			removed := make([]string, 0, len(ops))
 			for _, op := range ops {
 				if op.Remove {
-					if doc.Find(op.Pointer) == nil {
-						continue
+					// The same comment rules as an unset: what the setting leaves behind stays, and
+					// an object left without a member and without a comment goes with the setting.
+					_, pruned, rErr := removePointerReporting(&doc, op.Pointer)
+					if rErr != nil {
+						return "", fmt.Errorf("remove %s: %w", op.Pointer, rErr)
 					}
-					patchBytes, mErr := json.Marshal([]map[string]any{{"op": "remove", "path": op.Pointer}})
-					if mErr != nil {
-						return "", mErr
-					}
-					if pErr := doc.Patch(patchBytes); pErr != nil {
-						return "", fmt.Errorf("remove %s: %w", op.Pointer, pErr)
-					}
+					removed = append(removed, op.Pointer)
+					removed = append(removed, pruned...)
 					continue
 				}
 				if sErr := setPointerLossless(&doc, op.Pointer, op.Value); sErr != nil {
@@ -432,7 +484,23 @@ func (s *Store) SaveDraft(targetProject bool, cwd string, base, draft config.Pro
 				}
 			}
 			outBytes = doc.Pack()
+			// Nothing is written that does not read back. A draft that only removes settings must
+			// leave every other setting meaning what it meant on disk.
+			if len(removed) == len(ops) {
+				if mErr := removalPreservesMeaning(diskBytes, outBytes, removed); mErr != nil {
+					return "", mErr
+				}
+			} else if _, ok := decodeVerbatimJSONC(outBytes); !ok {
+				return "", fmt.Errorf("internal error: saving the draft would leave %s unreadable; nothing was written", cfgPath)
+			}
 		}
+	}
+
+	// A draft that changes nothing writes nothing: the file keeps its time stamp and the undo
+	// backup still holds what the last real change replaced. It used to be written out again
+	// as it was, with the undo backup replaced by the very content it was there to bring back.
+	if exists && sameDocument(diskBytes, outBytes) {
+		return diskSHA, nil
 	}
 
 	if exists {
@@ -475,20 +543,9 @@ func setPointerLossless(doc *hujson.Value, ptr string, val any) error {
 		return fmt.Errorf("empty JSON pointer")
 	}
 
-	// If the target leaf already exists, swap only its Value in-place so all
-	// BeforeExtra and AfterExtra comments (including inline comments on the same line) remain untouched.
-	if existing := doc.Find(ptr); existing != nil {
-		indent := strings.Repeat("  ", len(tokens))
-		parsedVal, pErr := parseIndentedValue(val, indent)
-		if pErr != nil {
-			return pErr
-		}
-		existing.Value = parsedVal.Value
-		return nil
-	}
-
-	// Walk down existing ancestor objects; insert any missing subtree with clean local 2-space indentation
-	// without reformatting unrelated sections of the user's JSONC document.
+	// Walk down existing ancestor objects. Duplicate names resolve to the LAST member, the one a
+	// JSON decoder honors (hujson's Find would return the first).
+	eol := lineEnding(doc)
 	cur := doc
 	for i := 0; i < len(tokens); i++ {
 		obj, ok := cur.Value.(*hujson.Object)
@@ -496,19 +553,28 @@ func setPointerLossless(doc *hujson.Value, ptr string, val any) error {
 			return fmt.Errorf("ancestor at depth %d is not a JSON object", i)
 		}
 		key := tokens[i]
-		var found *hujson.Value
-		for idx := range obj.Members {
-			if nameLit, ok := obj.Members[idx].Name.Value.(hujson.Literal); ok && nameLit.String() == key {
-				found = &obj.Members[idx].Value
-				break
+
+		// If the target leaf already exists, swap only its Value in-place so all BeforeExtra and
+		// AfterExtra comments (including inline comments on the same line) remain untouched.
+		if idx := lastMember(obj, key); idx >= 0 {
+			if i == len(tokens)-1 {
+				parsedVal, pErr := parseIndentedValue(val, strings.Repeat("  ", len(tokens)))
+				if pErr != nil {
+					return pErr
+				}
+				if sameSetting(&obj.Members[idx].Value, &parsedVal) {
+					return nil
+				}
+				useLineEnding(&parsedVal, eol)
+				obj.Members[idx].Value.Value = parsedVal.Value
+				return nil
 			}
-		}
-		if found != nil {
-			cur = found
+			cur = &obj.Members[idx].Value
 			continue
 		}
 
-		// Build nested value for remaining tokens[i+1:] -> val.
+		// Insert the missing subtree with clean local 2-space indentation without reformatting
+		// unrelated sections of the user's JSONC document.
 		nested := val
 		for j := len(tokens) - 1; j > i; j-- {
 			nested = map[string]any{tokens[j]: nested}
@@ -526,30 +592,139 @@ func setPointerLossless(doc *hujson.Value, ptr string, val any) error {
 		if err != nil {
 			return err
 		}
+		useLineEnding(&parsedVal, eol)
 
-		lead := "\n" + memberIndent
-		if len(obj.Members) > 0 {
-			prevAfter := string(obj.Members[len(obj.Members)-1].Value.AfterExtra)
-			if strings.HasSuffix(prevAfter, "\n") {
-				lead = memberIndent
-			}
-		}
+		// A comment that shared the last line of the document with the current last member belongs
+		// to that member, not to the one appended below: hand it back before anything is emitted
+		// after it. One the object kept on the line of its opening brace belongs to the object: it
+		// is written in front of the first member instead, on that same line. A trailing comma
+		// moves to the member appended last, so the document keeps its style.
+		comma := inheritedComma(obj)
+		header := takeBraceLineComment(obj, eol)
+		peelEndOfLineComment(obj)
+
 		obj.Members = append(obj.Members, hujson.ObjectMember{
+			// The new member starts on a line of its own, whatever the last member keeps behind
+			// its value: the comma is written after that, so it ends up on the comma's line, where
+			// the document had it.
 			Name: hujson.Value{
-				BeforeExtra: hujson.Extra(lead),
+				BeforeExtra: hujson.Extra(header + eol + memberIndent),
 				Value:       hujson.Literal(quotedKey),
 			},
 			Value: hujson.Value{
 				BeforeExtra: hujson.Extra(" "),
 				Value:       parsedVal.Value,
+				AfterExtra:  comma,
 			},
 		})
-		if len(strings.TrimSpace(string(obj.AfterExtra))) == 0 && !strings.Contains(string(obj.AfterExtra), "\n") {
-			obj.AfterExtra = hujson.Extra("\n" + parentIndent)
-		}
+		// The line break and indentation in front of the object's closing brace.
+		ensureClosingNewline(obj, eol+parentIndent)
 		return nil
 	}
 	return nil
+}
+
+// sameSetting reports whether the member already holds the value the coercion hands on. A setting
+// that is set to the value it already has is then left exactly as it is written: re-encoding it
+// would drop the comments inside an array or an object and normalize its layout, to no effect.
+// Store.Set also compares the member with the value as typed (holdsDocumentAt), which covers a
+// file that holds the shorthand the coercion has unfolded.
+//
+// Both values are decoded with their numbers kept verbatim before they are compared, so "2" and
+// "2.0" are different (the document then gets the literal that was asked for), while two spellings
+// of one string (an escaped "ja" and "ja") are the same and the user's is kept. A value that
+// cannot be decoded is never the same, so it is replaced.
+func sameSetting(existing, parsed *hujson.Value) bool {
+	return holdsDocument(existing, parsed.Pack())
+}
+
+// holdsDocumentAt reports whether the member at ptr already is the JSON document raw. The member
+// is looked up the way setPointerLossless edits it: through the LAST of duplicate names, the one a
+// JSON reader honors. A pointer that leads to no existing member holds nothing.
+func holdsDocumentAt(doc *hujson.Value, ptr string, raw []byte) bool {
+	tokens := splitJSONPointer(ptr)
+	cur := doc
+	for i, key := range tokens {
+		obj, ok := cur.Value.(*hujson.Object)
+		if !ok {
+			return false
+		}
+		idx := lastMember(obj, key)
+		if idx < 0 {
+			return false
+		}
+		if i == len(tokens)-1 {
+			return holdsDocument(&obj.Members[idx].Value, raw)
+		}
+		cur = &obj.Members[idx].Value
+	}
+	return false
+}
+
+// typedDocument returns the value as typed when that is a JSON document of its own, and nil when
+// it is not. The text of a string setting is not one: it is the value itself, quotes included
+// (`locale="ja"` sets the string "ja" with its quotes). An array, an object, a number or a boolean
+// typed on the command line is the document the user asked for, and the coercion may hand it on in
+// another shape (rows: the shorthand [["git","quota"]] becomes [{"left":["git","quota"]}]), so the
+// file is compared with the typed one as well as with the coerced one. A list that is not JSON
+// ("git,quota") has no document: the file is compared with the coerced value, as before.
+func typedDocument(raw string, typed any) []byte {
+	if _, isText := typed.(string); isText {
+		return nil
+	}
+	if _, ok := decodeVerbatim([]byte(raw)); !ok {
+		return nil
+	}
+	return []byte(raw)
+}
+
+// holdsDocument reports whether the member value existing already is the JSON document raw: both
+// decoded as a JSON reader sees them, comments apart and with their numbers kept as written, so
+// "2" and "2.0" are different while two spellings of one string are the same. A value that cannot
+// be decoded is never the same, so it is replaced.
+func holdsDocument(existing *hujson.Value, raw []byte) bool {
+	a, ok := decodeVerbatimJSONC(existing.Pack())
+	if !ok {
+		return false
+	}
+	b, ok := decodeVerbatimJSONC(raw)
+	return ok && reflect.DeepEqual(a, b)
+}
+
+// sameDocument reports whether two JSONC documents mean the same thing, comments, whitespace and
+// the spelling of numbers apart.
+func sameDocument(a, b []byte) bool {
+	x, ok := decodeVerbatimJSONC(a)
+	if !ok {
+		return false
+	}
+	y, ok := decodeVerbatimJSONC(b)
+	return ok && reflect.DeepEqual(x, y)
+}
+
+// decodeVerbatimJSONC strips what JSONC allows beyond JSON and decodes the rest with its numbers
+// kept as written.
+func decodeVerbatimJSONC(raw []byte) (any, bool) {
+	strict, err := StandardizeToJSON(raw)
+	if err != nil {
+		return nil, false
+	}
+	return decodeVerbatim(strict)
+}
+
+// decodeVerbatim decodes one JSON document with numbers kept as written. Anything behind that one
+// document makes the input no document at all.
+func decodeVerbatim(raw []byte) (any, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, false
+	}
+	if rest, err := io.ReadAll(dec.Buffered()); err != nil || len(bytes.TrimSpace(rest)) > 0 {
+		return nil, false
+	}
+	return v, true
 }
 
 func parseIndentedValue(val any, prefixIndent string) (hujson.Value, error) {

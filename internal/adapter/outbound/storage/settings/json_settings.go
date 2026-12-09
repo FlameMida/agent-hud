@@ -414,8 +414,47 @@ func formatRenderCommand(binaryPath, host string) string {
 	return fmt.Sprintf("%s render --host %s", bin, host)
 }
 
+// isAgentHUDCommand reports whether cmd runs the agent-hud program. The program is what counts,
+// spelled as a whole name: agent-hud, or agent-hud.exe on Windows, bare, as a path, or quoted or
+// escaped the way formatRenderCommand spells it, on its own or behind a launcher (npx agent-hud …,
+// sudo agent-hud …, FOO=bar agent-hud …). A command that merely contains the letters as part of a
+// longer name is somebody else's: a plug-in under /opt/agent-hud-plugins/, a script called
+// agent-hud-statusline.js, a program that lives in a directory named agent-hud, an agent-hudify.
+// Such a line is protected like any third party's: wire refuses it without --replace and backs it
+// up with it, and unwire brings it back. It used to be taken for agent-hud's own, was overwritten
+// without a backup and was deleted by unwire.
 func isAgentHUDCommand(cmd string) bool {
-	return strings.Contains(strings.ToLower(cmd), "agent-hud")
+	const name = "agent-hud"
+	low := strings.ToLower(cmd)
+	for from := 0; from < len(low); {
+		i := strings.Index(low[from:], name)
+		if i < 0 {
+			return false
+		}
+		i += from
+		from = i + 1
+		end := i + len(name)
+		if strings.HasPrefix(low[end:], ".exe") {
+			end += len(".exe")
+		}
+		if (i == 0 || beforeName(low[i-1])) && (end == len(low) || afterName(low[end])) {
+			return true
+		}
+	}
+	return false
+}
+
+// beforeName reports whether c may stand in front of a program name: whitespace, a quote, a path
+// separator or a shell operator.
+func beforeName(c byte) bool {
+	return strings.IndexByte(" \t\r\n\f\v/\\'\"`;|&(", c) >= 0
+}
+
+// afterName reports whether c may stand behind a program name: whitespace, a quote, a shell
+// operator or the @ of a package version (npx agent-hud@1.2.3). A path separator is not one: a
+// program that lives in a directory called agent-hud (…/agent-hud/bin/other) is another program.
+func afterName(c byte) bool {
+	return strings.IndexByte(" \t\r\n\f\v'\"`;|&)@", c) >= 0
 }
 
 func extractStatusLineCommand(raw json.RawMessage) string {
@@ -477,7 +516,7 @@ func writeBackup(path string, b statusLineBackup) error {
 
 func writeAtomicWithPerm(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil { // #nosec G703 -- the directory of the user's own settings or backup file, which agent-hud edits by design
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".agent-hud-settings-*")
@@ -488,7 +527,7 @@ func writeAtomicWithPerm(path string, data []byte, perm os.FileMode) error {
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = os.Remove(tmpName)
+			_ = os.Remove(tmpName) // #nosec G703 -- the temporary file this function created a moment ago
 		}
 	}()
 
@@ -507,7 +546,7 @@ func writeAtomicWithPerm(path string, data []byte, perm os.FileMode) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err := os.Rename(tmpName, path); err != nil { // #nosec G703 -- the user's own settings or backup file, which agent-hud edits by design
 		return err
 	}
 	cleanup = false

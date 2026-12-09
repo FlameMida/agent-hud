@@ -1,12 +1,14 @@
 package settings_test
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -351,7 +353,6 @@ func TestCommandHostWireWritesValidDocuments(t *testing.T) {
 				if _, err := toml.Decode(raw, &doc); err != nil {
 					t.Fatalf("wired TOML is invalid: %v\n%s", err, raw)
 				}
-				section := "status_line"
 				if host == "grok" {
 					ui, ok := doc["ui"].(map[string]any)
 					if !ok {
@@ -360,8 +361,6 @@ func TestCommandHostWireWritesValidDocuments(t *testing.T) {
 					if typ, _ := ui["status_line"].(map[string]any)["type"].(string); typ != "command" {
 						t.Fatalf("grok ui.status_line.type = %q, want command:\n%s", typ, raw)
 					}
-					section = "status_line"
-					_ = section
 					if cmd, _ := ui["status_line"].(map[string]any)["command"].(string); !strings.HasSuffix(cmd, "render --host grok") {
 						t.Fatalf("grok ui.status_line.command = %q:\n%s", cmd, raw)
 					}
@@ -464,7 +463,7 @@ func TestCommandHostEnvOverridesRelocateSettings(t *testing.T) {
 			}
 		})
 	}
-	// Cursor also honours XDG_CONFIG_HOME/cursor.
+	// Cursor also honors XDG_CONFIG_HOME/cursor.
 	t.Run("cursor xdg", func(t *testing.T) {
 		home := t.TempDir()
 		env := isolatedEnv(home, filepath.Join(home, "xdg-config"))
@@ -721,12 +720,16 @@ func TestCommandHostUnwireKeepsChangesMadeAfterWiring(t *testing.T) {
 // TestCommandHostWireInlineTable covers kimi/grok configs that define the status line as a TOML
 // inline table (`status_line = { command = "..." }`), which must be edited in place, never duplicated.
 func TestCommandHostWireInlineTable(t *testing.T) {
-	cases := map[string]struct{ before string }{
-		"kimi": {before: "status_line = { command = \"/old/agent-hud render --host kimi\" }\n"},
-		"grok": {before: "[ui]\nstatus_line = { command = \"/old/agent-hud render --host grok\" }\ntheme = \"dark\"\n"},
+	cases := []struct{ name, host, before string }{
+		{"kimi", "kimi", "status_line = { command = \"/old/agent-hud render --host kimi\" }\n"},
+		{"grok", "grok", "[ui]\nstatus_line = { command = \"/old/agent-hud render --host grok\" }\ntheme = \"dark\"\n"},
+		// An empty table of the user's that wire filled: nothing of the user's is left to keep once
+		// agent-hud's entry is out, so the line goes with it, the comment at its end included.
+		{"kimi filled from an empty table", "kimi", "status_line = {} # note\n\n[other]\nx = 1\n"},
 	}
-	for host, tc := range cases {
-		t.Run(host, func(t *testing.T) {
+	for _, tc := range cases {
+		host := tc.host
+		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
 			cfgHome := filepath.Join(home, "xdg-config")
 			sp := commandHostPaths(home, cfgHome)[host]
@@ -766,6 +769,9 @@ func TestCommandHostWireInlineTable(t *testing.T) {
 			}
 			if host == "grok" && !strings.Contains(after, "theme = \"dark\"") {
 				t.Fatalf("unwire dropped sibling [ui] settings:\n%s", after)
+			}
+			if tc.name == "kimi filled from an empty table" && after != "\n[other]\nx = 1\n" {
+				t.Fatalf("unwire of a table wire filled did not write the file it must:\n%q", after)
 			}
 		})
 	}
@@ -950,7 +956,7 @@ func TestCommandHostUnwireKeepsWhitespaceEditInsideMultilineString(t *testing.T)
 }
 
 // TestCommandHostUnwireReplaysBackupForWhitespaceOnlyChangeOutsideStrings pins the other side of
-// the contract: whitespace that a TOML editor may normalise (indentation, blank lines, trailing
+// the contract: whitespace that a TOML editor may normalize (indentation, blank lines, trailing
 // newline OUTSIDE any string) is not a user edit, so the byte-exact backup is still replayed.
 func TestCommandHostUnwireReplaysBackupForWhitespaceOnlyChangeOutsideStrings(t *testing.T) {
 	foreign := "/usr/local/bin/other-hud"
@@ -1487,11 +1493,10 @@ func TestCommandHostUnwireUnusableBackupKeepsLaterChanges(t *testing.T) {
 func TestCommandHostWireWhenSectionExistsOnlyAsSubtable(t *testing.T) {
 	ours := testBin + " render --host "
 	type fx struct {
-		before     string
-		section    string
-		wantKeys   []string
-		keepLines  []string
-		oursAbsent bool
+		before    string
+		section   string
+		wantKeys  []string
+		keepLines []string
 	}
 	cases := map[string]fx{
 		"kimi": {
@@ -1579,7 +1584,7 @@ func TestCommandHostWireWhenSectionExistsOnlyAsSubtable(t *testing.T) {
 	}
 }
 
-// TestCommandHostWireSubtableShapes adds the neighbouring layouts in which the status-line table
+// TestCommandHostWireSubtableShapes adds the neighboring layouts in which the status-line table
 // exists only through its children: the subtable being followed by other tables, a comment trailing
 // the subtable at EOF, and a parent that exists as an explicit header placed AFTER its subtable.
 // Two hand-written layouts that unwire must leave byte-identically are pinned as well: an empty
@@ -1933,4 +1938,361 @@ func statusLineSubtable(t *testing.T, raw, section string) map[string]any {
 		t.Fatalf("[%s] has %d child tables, want exactly one:\n%s", section, len(subs), raw)
 	}
 	return subs[0]
+}
+
+// TestCommandHostUnwireRestoresBOMBackup: a Copilot settings.json saved with a UTF-8 BOM can be
+// wired (the editors strip and re-add the BOM), so the byte-exact backup they write carries the
+// BOM too. The restore path must accept it just the same, or unwire would report the backup as
+// unusable, drop the user's third-party statusLine and park the backup as .corrupt.
+func TestCommandHostUnwireRestoresBOMBackup(t *testing.T) {
+	for _, eol := range []string{"\n", "\r\n"} {
+		home := t.TempDir()
+		env := isolatedEnv(home, filepath.Join(home, "cfg"))
+		sp := filepath.Join(home, ".copilot", "settings.json")
+		writeFile(t, sp, "// Copilot CLI settings. See docs."+eol+"{"+eol+
+			"  \"enableAutoUpdate\": true,"+eol+
+			"  \"statusLine\": {"+eol+
+			"    \"type\": \"command\","+eol+
+			"    \"command\": \"/usr/local/bin/other-hud\","+eol+
+			"    \"padding\": 2 // my padding"+eol+
+			"  }"+eol+
+			"}"+eol)
+		raw, err := os.ReadFile(sp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		withBOM := append([]byte("\xef\xbb\xbf"), raw...)
+		if err := os.WriteFile(sp, withBOM, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		store := settings.NewJSONSettingsStore(settings.WithEnv(env))
+		wres, err := store.WireWithOptions("copilot", testBin, port.WireOptions{Replace: true})
+		if err != nil {
+			t.Fatalf("eol=%q wire: %v", eol, err)
+		}
+		wired, err := os.ReadFile(sp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.HasPrefix(wired, []byte("\xef\xbb\xbf")) || bytes.Contains(wired, []byte("\r\r\n")) {
+			t.Fatalf("eol=%q wired file must keep its BOM and clean line endings: %q", eol, wired)
+		}
+		// An unrelated edit in between forces the transplant path rather than a byte-exact replay.
+		edited := bytes.Replace(wired, []byte(`"enableAutoUpdate": true`), []byte(`"enableAutoUpdate": false`), 1)
+		if bytes.Equal(edited, wired) {
+			t.Fatalf("eol=%q: edit did not apply", eol)
+		}
+		if err := os.WriteFile(sp, edited, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		res, err := store.Unwire("copilot")
+		if err != nil {
+			t.Fatalf("eol=%q unwire: %v", eol, err)
+		}
+		if !res.RestoredBackup || res.SkippedBackupReason != "" {
+			t.Fatalf("eol=%q: backup must be restorable, got restored=%v skip=%q", eol, res.RestoredBackup, res.SkippedBackupReason)
+		}
+		final, err := os.ReadFile(sp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"\xef\xbb\xbf", `"enableAutoUpdate": false`, "/usr/local/bin/other-hud", "// my padding", "agent-hud"} {
+			has := bytes.Contains(final, []byte(want))
+			if want == "agent-hud" {
+				if has {
+					t.Errorf("eol=%q: agent-hud's entry survived unwire:\n%q", eol, final)
+				}
+				continue
+			}
+			if !has {
+				t.Errorf("eol=%q: final file lost %q:\n%q", eol, want, final)
+			}
+		}
+		if bytes.Contains(final, []byte("\r\r\n")) {
+			t.Errorf("eol=%q: carriage return doubled:\n%q", eol, final)
+		}
+		if _, err := os.Stat(wres.BackupPath); !os.IsNotExist(err) {
+			t.Errorf("eol=%q: consumed backup must be removed (stat err=%v)", eol, err)
+		}
+	}
+}
+
+// TestCommandHostUnwireKeepsTheCurrentLead: unwire puts the backed-up status line back into the
+// member agent-hud's entry occupies and changes nothing else in front of it. Wire swapped the
+// value in that very member, so whatever leads the entry in the file is the user's: a note on the
+// opening brace line they have edited since, a lead comment they have rewritten, one they have
+// added while wired. None of it is rewritten from the backup, and the backup's own lead is not
+// written over it; only the entry itself comes back, with the comment inside it.
+func TestCommandHostUnwireKeepsTheCurrentLead(t *testing.T) {
+	const oldEntry = "  \"statusLine\": {\n" +
+		"    \"type\": \"command\",\n" +
+		"    \"command\": \"/usr/local/bin/other-hud\",\n" +
+		"    \"padding\": 2 // my padding\n" +
+		"  },\n"
+	for _, eol := range []string{"\n", "\r\n"} {
+		for _, tc := range []struct {
+			name   string
+			before string // the file agent-hud backs up
+			edits  [][2]string
+			after  string // what unwire must leave behind
+		}{
+			{
+				name:   "note on the brace line edited since the wire",
+				before: "{ /* file note */\n" + oldEntry + "  \"enableAutoUpdate\": true\n}\n",
+				edits: [][2]string{
+					{"/* file note */", "/* file note, edited by me */"},
+					{`"enableAutoUpdate": true`, `"enableAutoUpdate": false`},
+				},
+				after: "{ /* file note, edited by me */\n" + oldEntry + "  \"enableAutoUpdate\": false\n}\n",
+			},
+			{
+				name:   "lead comment rewritten since the wire",
+				before: "{\n  \"enableAutoUpdate\": true,\n  // status line settings\n" + oldEntry + "}\n",
+				edits: [][2]string{
+					{"// status line settings", "// status line settings, in my words"},
+				},
+				after: "{\n  \"enableAutoUpdate\": true,\n  // status line settings, in my words\n" + oldEntry + "}\n",
+			},
+			{
+				name:   "lead comment added in front of agent-hud's entry",
+				before: "{\n  \"enableAutoUpdate\": true,\n" + oldEntry + "}\n",
+				edits: [][2]string{
+					{"\"enableAutoUpdate\": true,\n", "\"enableAutoUpdate\": false,\n\n  // added while wired\n"},
+				},
+				after: "{\n  \"enableAutoUpdate\": false,\n\n  // added while wired\n" + oldEntry + "}\n",
+			},
+		} {
+			home := t.TempDir()
+			env := isolatedEnv(home, filepath.Join(home, "cfg"))
+			sp := filepath.Join(home, ".copilot", "settings.json")
+			before := strings.ReplaceAll(tc.before, "\n", eol)
+			after := strings.ReplaceAll(tc.after, "\n", eol)
+			writeFile(t, sp, before)
+			store := settings.NewJSONSettingsStore(settings.WithEnv(env))
+			wres, err := store.WireWithOptions("copilot", testBin, port.WireOptions{Replace: true})
+			if err != nil {
+				t.Fatalf("eol=%q %s: wire: %v", eol, tc.name, err)
+			}
+			wired, err := os.ReadFile(sp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The user's edits while wired. Each one must apply, or the test proves nothing.
+			edited := wired
+			for _, e := range tc.edits {
+				from, to := strings.ReplaceAll(e[0], "\n", eol), strings.ReplaceAll(e[1], "\n", eol)
+				next := bytes.Replace(edited, []byte(from), []byte(to), 1)
+				if bytes.Equal(next, edited) {
+					t.Fatalf("eol=%q %s: edit %q did not apply to:\n%q", eol, tc.name, from, wired)
+				}
+				edited = next
+			}
+			if bytes.Contains(edited, []byte("other-hud")) {
+				t.Fatalf("eol=%q %s: the third-party command survived the wire:\n%q", eol, tc.name, edited)
+			}
+			if err := os.WriteFile(sp, edited, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			res, err := store.Unwire("copilot")
+			if err != nil {
+				t.Fatalf("eol=%q %s: unwire: %v", eol, tc.name, err)
+			}
+			if !res.RestoredBackup || res.SkippedBackupReason != "" {
+				t.Fatalf("eol=%q %s: backup must be restorable, got restored=%v skip=%q", eol, tc.name, res.RestoredBackup, res.SkippedBackupReason)
+			}
+			final, err := os.ReadFile(sp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(final) != after {
+				t.Errorf("eol=%q %s: unwire changed more than the entry\nwant: %q\ngot:  %q", eol, tc.name, after, final)
+			}
+			if _, err := os.Stat(wres.BackupPath); !os.IsNotExist(err) {
+				t.Errorf("eol=%q %s: consumed backup must be removed (stat err=%v)", eol, tc.name, err)
+			}
+		}
+	}
+}
+
+// TestCommandHostUnwireKeepsTOMLComments: for the TOML hosts (kimi, grok) a wire -> edit -> unwire
+// cycle gives the file back as it was, plus whatever the user changed in between. Wire replaces the
+// value on the command's own line and keeps what is written around it. Unwire, when the file was
+// changed in between, puts the backed-up values back into those same lines: the table keeps its
+// place in the file with its header and the comments around and inside it, a key agent-hud added
+// goes, and the value keeps the quoting the user chose. When nothing changed the backup is
+// replayed byte for byte.
+//
+// What the user made of the entry's own lines while wired stays made: a comment on the command's
+// line rewritten or deleted, and a sibling key edited or deleted, even when it is named like one
+// of agent-hud's (kimi's `type`, which agent-hud never writes). Only a value the backup writes on
+// one line keeps its spelling: one spread over several lines comes back as a basic string.
+func TestCommandHostUnwireKeepsTOMLComments(t *testing.T) {
+	for _, tc := range []struct {
+		name, host, before, from, to string
+		after                        string // the file unwire must leave, when it is not before + edit
+	}{
+		{"kimi: note at the end of the command line, another setting changed", "kimi",
+			"# Kimi TUI settings\n[status_line]\ncommand = \"/old/other-hud\" # my note\n\n[other]\nx = 1\n", "x = 1", "x = 2", ""},
+		{"kimi: nothing changed", "kimi",
+			"# Kimi TUI settings\n[status_line]\ncommand = \"/old/other-hud\" # my note\n\n[other]\nx = 1\n", "", "", ""},
+		{"kimi: note on the table header", "kimi",
+			"[status_line] # header note\ncommand = \"/old/other-hud\"\n\n[other]\nx = 1\n", "x = 1", "x = 2", ""},
+		{"kimi: a comment inside the table", "kimi",
+			"[status_line]\n# about the status line\ncommand = \"/old/other-hud\"\n\n[other]\nx = 1\n", "x = 1", "x = 2", ""},
+		{"kimi: the comment in front of the table, edited while wired", "kimi",
+			"# about to start\n[status_line]\ncommand = \"/old/other-hud\"\n\n[other]\nx = 1\n", "# about to start", "# about to start (edited)", ""},
+		{"kimi: a literal string keeps its quoting", "kimi",
+			"[status_line]\ncommand = '/old/other-hud'\n\n[other]\nx = 1\n", "x = 1", "x = 2", ""},
+		{"kimi: an inline table", "kimi",
+			"status_line = { command = \"/old/other-hud\" }\n\n[other]\nx = 1\n", "x = 1", "x = 2", ""},
+		{"kimi: a dotted key", "kimi",
+			"status_line.command = \"/old/other-hud\" # dotted\n\n[other]\nx = 1\n", "x = 1", "x = 2", ""},
+		{"kimi: a sibling setting in the same table", "kimi",
+			"[status_line]\ncommand = \"/old/other-hud\"\nitems = [\"model\"]\n\n[other]\nx = 1\n", "x = 1", "x = 2", ""},
+		{"kimi: indentation with tabs", "kimi",
+			"[status_line]\n\tcommand = \"/old/other-hud\"\t# tab note\n\n[other]\nx = 1\n", "x = 1", "x = 2", ""},
+		{"grok: notes on both keys, another setting changed", "grok",
+			"[ui.status_line]\ntype = \"command\" # the type\ncommand = \"/old/other-hud\" # my note\n\n[other]\nx = 1\n", "x = 1", "x = 2", ""},
+		{"grok: the backup has no type, agent-hud's goes", "grok",
+			"[ui.status_line]\ncommand = \"/old/other-hud\" # my note\n\n[other]\nx = 1\n", "x = 1", "x = 2", ""},
+		{"grok: an inline table under [ui]", "grok",
+			"[ui]\nstatus_line = { command = \"/old/other-hud\" }\n\n[other]\nx = 1\n", "x = 1", "x = 2", ""},
+		{"grok: dotted keys under [ui]", "grok",
+			"[ui]\nstatus_line.type = \"command\"\nstatus_line.command = \"/old/other-hud\" # note\n\n[other]\nx = 1\n", "x = 1", "x = 2", ""},
+		// The comment on the entry's own lines, made while wired.
+		{"kimi: the note on the command line, rewritten while wired", "kimi",
+			"[status_line]\ncommand = \"/old/other-hud\" # third party\n\n[other]\nx = 1\n", "# third party", "# my new note", ""},
+		{"kimi: the note on the command line, deleted while wired", "kimi",
+			"[status_line]\ncommand = \"/old/other-hud\" # third party\n\n[other]\nx = 1\n", " # third party", "", ""},
+		{"grok: the note on the type line, rewritten while wired", "grok",
+			"[ui.status_line]\ntype = \"command\" # the type\ncommand = \"/old/other-hud\"\n\n[other]\nx = 1\n", "# the type", "# renamed", ""},
+		// A sibling key that shares the name of one of agent-hud's. Kimi's `type` is the user's:
+		// wire leaves it alone, so unwire leaves it as the user has it now.
+		{"kimi: a sibling key named type, edited while wired", "kimi",
+			"[status_line]\ntype = \"other\"\ncommand = \"/old/other-hud\"\n\n[other]\nx = 1\n", "type = \"other\"", "type = \"renamed\"", ""},
+		{"kimi: a sibling key named type, deleted while wired", "kimi",
+			"[status_line]\ntype = \"other\"\ncommand = \"/old/other-hud\"\n\n[other]\nx = 1\n", "type = \"other\"\n", "", ""},
+		{"grok: a sibling key named refresh_ms, edited while wired", "grok",
+			"[ui.status_line]\ntype = \"command\"\ncommand = \"/old/other-hud\"\nrefresh_ms = 250\n\n[other]\nx = 1\n", "refresh_ms = 250", "refresh_ms = 500", ""},
+		// A command written on one line in triple quotes. Its opening delimiter is not the end of a
+		// multi-line string: the note behind it is the line's, and is written once, as it is now.
+		{"kimi: a triple-quoted command on one line with a note", "kimi",
+			"[status_line]\ncommand = \"\"\"a, b\"\"\" # note\n\n[other]\nx = 1\n", "x = 1", "x = 2", ""},
+		{"kimi: a triple-quoted command on one line, its note rewritten while wired", "kimi",
+			"[status_line]\ncommand = '''a, b''' # note\n\n[other]\nx = 1\n", "# note", "# mine", ""},
+		{"kimi: a triple-quoted command on one line, its note deleted while wired", "kimi",
+			"[status_line]\ncommand = \"\"\"a b\"\"\" # note\n\n[other]\nx = 1\n", " # note", "", ""},
+		// A command spread over several lines: the value is the backup's, spelled as a basic string
+		// on agent-hud's line, and the note on the closing line is that line's.
+		{"kimi: a command over several lines, closing behind its last words", "kimi",
+			"[status_line]\ncommand = \"\"\"\n/old/other-hud --flag\"\"\" # my note\n\n[other]\nx = 1\n", "x = 1", "x = 2",
+			"[status_line]\ncommand = \"/old/other-hud --flag\" # my note\n\n[other]\nx = 2\n"},
+	} {
+		// LF and CRLF, with and without a UTF-8 BOM (Windows PowerShell 5.1 writes one).
+		for _, eol := range []string{"\n", "\r\n"} {
+			for _, bom := range []string{"", "\xef\xbb\xbf"} {
+				home := t.TempDir()
+				cfgHome := filepath.Join(home, "xdg-config")
+				env := isolatedEnv(home, cfgHome)
+				sp := commandHostPaths(home, cfgHome)[tc.host]
+				before := bom + strings.ReplaceAll(tc.before, "\n", eol)
+				from, to := strings.ReplaceAll(tc.from, "\n", eol), strings.ReplaceAll(tc.to, "\n", eol)
+				// What unwire must leave behind: the backed-up file, plus the user's edit.
+				expected := strings.Replace(before, from, to, 1)
+				if tc.after != "" {
+					expected = bom + strings.ReplaceAll(tc.after, "\n", eol)
+				}
+				want := expected
+				writeFile(t, sp, before)
+				store := settings.NewJSONSettingsStore(settings.WithEnv(env))
+				wres, err := store.WireWithOptions(tc.host, testBin, port.WireOptions{Replace: true})
+				if err != nil || !wres.Replaced {
+					t.Fatalf("eol=%q bom=%d %s: wire: err=%v replaced=%v", eol, len(bom), tc.name, err, wres.Replaced)
+				}
+				wired := readFileT(t, sp)
+				if strings.Contains(wired, "/old/other-hud") {
+					t.Fatalf("eol=%q bom=%d %s: the third-party command survived the wire:\n%s", eol, len(bom), tc.name, wired)
+				}
+				// Wire keeps every comment that was in the file.
+				for _, m := range tomlComment.FindAllString(before, -1) {
+					if strings.Count(wired, m) < strings.Count(before, m) {
+						t.Errorf("eol=%q bom=%d %s: wire lost the comment %q:\n%s", eol, len(bom), tc.name, m, wired)
+					}
+				}
+				if from != "" {
+					edited := strings.Replace(wired, from, to, 1)
+					if edited == wired {
+						t.Fatalf("eol=%q bom=%d %s: the edit did not apply to:\n%s", eol, len(bom), tc.name, wired)
+					}
+					writeFile(t, sp, edited)
+				}
+				res, err := store.Unwire(tc.host)
+				if err != nil {
+					t.Fatalf("eol=%q bom=%d %s: unwire: %v", eol, len(bom), tc.name, err)
+				}
+				if !res.RestoredBackup || res.SkippedBackupReason != "" {
+					t.Fatalf("eol=%q bom=%d %s: backup must be restorable, got restored=%v skip=%q", eol, len(bom), tc.name, res.RestoredBackup, res.SkippedBackupReason)
+				}
+				if got := readFileT(t, sp); got != want {
+					t.Errorf("eol=%q bom=%d %s: unwire did not give the file back\nwant:\n%q\ngot:\n%q", eol, len(bom), tc.name, want, got)
+				}
+				if _, err := os.Stat(wres.BackupPath); !os.IsNotExist(err) {
+					t.Errorf("eol=%q bom=%d %s: consumed backup must be removed (stat err=%v)", eol, len(bom), tc.name, err)
+				}
+			}
+		}
+	}
+}
+
+// tomlComment matches a comment in the documents of the test above (none of them holds a '#' in a
+// value).
+var tomlComment = regexp.MustCompile(`#[^\n\r]*`)
+
+// TestCommandHostRestoreUsesLastDuplicateStatusLine: the reader honors the LAST of duplicated
+// top-level keys (encoding/json into a map keeps the later one), so the transplant must carry
+// that member over. Taking the first would restore a stale entry the host never ran.
+func TestCommandHostRestoreUsesLastDuplicateStatusLine(t *testing.T) {
+	home := t.TempDir()
+	env := isolatedEnv(home, filepath.Join(home, "cfg"))
+	sp := filepath.Join(home, ".copilot", "settings.json")
+	// Duplicated statusLine, as a hand-edited or tool-merged file may contain. The host runs the
+	// second one, so that is the status line a backup must bring back.
+	writeFile(t, sp, "{\n"+
+		"  \"statusLine\": { \"type\": \"command\", \"command\": \"/stale/other-hud\" },\n"+
+		"  \"enableAutoUpdate\": true,\n"+
+		"  \"statusLine\": { \"type\": \"command\", \"command\": \"/live/other-hud\" }\n"+
+		"}\n")
+	store := settings.NewJSONSettingsStore(settings.WithEnv(env))
+	if _, err := store.WireWithOptions("copilot", testBin, port.WireOptions{Replace: true}); err != nil {
+		t.Fatalf("wire: %v", err)
+	}
+	wired, err := os.ReadFile(sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(wired), "/stale/other-hud") || strings.Contains(string(wired), "/live/other-hud") {
+		t.Fatalf("wire must replace the effective (last) entry and keep the stale one:\n%s", wired)
+	}
+	// An unrelated edit forces the transplant path.
+	edited := bytes.Replace(wired, []byte(`"enableAutoUpdate": true`), []byte(`"enableAutoUpdate": false`), 1)
+	if err := os.WriteFile(sp, edited, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := store.Unwire("copilot")
+	if err != nil {
+		t.Fatalf("unwire: %v", err)
+	}
+	if !res.RestoredBackup || res.RestoredCommand != "/live/other-hud" {
+		t.Fatalf("restore must bring back the effective entry: restored=%v cmd=%q skip=%q", res.RestoredBackup, res.RestoredCommand, res.SkippedBackupReason)
+	}
+	final, err := os.ReadFile(sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(final), "/live/other-hud") || strings.Contains(string(final), "agent-hud") {
+		t.Fatalf("final file must carry the live third-party statusLine and no agent-hud entry:\n%s", final)
+	}
+	if n := strings.Count(string(final), "/stale/other-hud"); n != 1 {
+		t.Fatalf("the stale duplicate must be left exactly as it was (found %d):\n%s", n, final)
+	}
 }

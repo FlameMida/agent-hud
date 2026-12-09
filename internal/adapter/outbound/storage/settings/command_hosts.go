@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -134,11 +135,6 @@ var commandHosts = map[string]commandHost{
 // CommandHostIDs lists the paradigm-A command hosts registered here, in a stable display order.
 func CommandHostIDs() []string { return []string{"kimi", "qwen", "cursor", "grok", "copilot"} }
 
-func isCommandHost(host string) bool {
-	_, ok := commandHosts[strings.ToLower(strings.TrimSpace(host))]
-	return ok
-}
-
 // commandHostBackup stores the byte-exact previous settings document of a command host so that
 // unwire can restore it verbatim (including comments, key order and whitespace). Text is stored
 // base64-encoded because TOML documents are not valid JSON and must not be re-serialized.
@@ -148,9 +144,21 @@ type commandHostBackup struct {
 	HadPrevious bool   `json:"hadPrevious"`
 	PreviousB64 string `json:"previousB64,omitempty"`
 	PreviousCmd string `json:"previousCmd,omitempty"`
+	// WiredB64 is the document wire wrote over PreviousB64: the settings file exactly as the wire
+	// left it. Unwire replays the backup while the file still equals this document, so the decision
+	// rests on what the wire that did the write recorded rather than on re-rendering the backup
+	// with whichever renderer runs at unwire time. Re-rendering alone ties the replay to that
+	// renderer: once a later version edits the file differently on wire, every file wired by an
+	// earlier version and untouched since is judged "changed" and only transplanted into, and
+	// whatever the earlier wire had dropped from agent-hud's own lines is lost for good. Backups
+	// written before this field existed carry nothing and are judged by re-rendering (see
+	// restoreCommandHostBackup).
+	WiredB64 string `json:"wiredB64,omitempty"`
 }
 
-func (s *JSONSettingsStore) writeCommandHostBackup(host string, previous []byte, prevCmd string) (string, error) {
+// writeCommandHostBackup stores previous, the byte-exact document wire replaces, together with
+// wired, the document wire writes in its place.
+func (s *JSONSettingsStore) writeCommandHostBackup(host string, previous []byte, prevCmd string, wired []byte) (string, error) {
 	bp := s.backupPath(host)
 	encoded, err := json.MarshalIndent(commandHostBackup{
 		Host:        host,
@@ -158,6 +166,7 @@ func (s *JSONSettingsStore) writeCommandHostBackup(host string, previous []byte,
 		HadPrevious: true,
 		PreviousB64: base64.StdEncoding.EncodeToString(previous),
 		PreviousCmd: prevCmd,
+		WiredB64:    base64.StdEncoding.EncodeToString(wired),
 	}, "", "  ")
 	if err != nil {
 		return "", err
@@ -166,21 +175,38 @@ func (s *JSONSettingsStore) writeCommandHostBackup(host string, previous []byte,
 	return bp, writeAtomicWithPerm(bp, encoded, 0o600)
 }
 
-// readCommandHostBackup returns the previously backed-up document, or nil when none exists.
-func (s *JSONSettingsStore) readCommandHostBackup(host string) (previous []byte, prevCmd string, ok bool) {
-	raw, err := os.ReadFile(s.backupPath(host))
-	if err != nil {
-		return nil, "", false
+// readCommandHostBackup returns the previously backed-up document and, when the backup records
+// it, the document wire wrote over it (nil for a backup that predates that record). ok is false
+// and err nil when there is no backup. A backup that exists but cannot be used is an error that
+// says why, instead of being mistaken for "no backup": unwire then removes agent-hud's entry all
+// the same, but tells the user that nothing was restored and sets the file aside, rather than
+// falling silent over a stale document that will never come back. A WiredB64 that does not decode
+// is treated as absent: the record only widens the cases in which the backup is replayed, so a
+// defect in it must not make the backup unusable.
+func (s *JSONSettingsStore) readCommandHostBackup(host string) (previous []byte, prevCmd string, wired []byte, ok bool, err error) {
+	raw, rErr := os.ReadFile(s.backupPath(host))
+	if rErr != nil {
+		if errors.Is(rErr, os.ErrNotExist) {
+			return nil, "", nil, false, nil
+		}
+		return nil, "", nil, false, fmt.Errorf("the backup file cannot be read (%w)", rErr)
 	}
 	var b commandHostBackup
-	if json.Unmarshal(raw, &b) != nil || !b.HadPrevious || b.PreviousB64 == "" {
-		return nil, "", false
+	if uErr := json.Unmarshal(raw, &b); uErr != nil {
+		return nil, "", nil, false, fmt.Errorf("the backup file is not a valid backup record (%v)", uErr)
 	}
-	decoded, err := base64.StdEncoding.DecodeString(b.PreviousB64)
-	if err != nil {
-		return nil, "", false
+	if !b.HadPrevious || b.PreviousB64 == "" {
+		return nil, "", nil, false, errors.New("the backup record holds no previous statusLine document")
 	}
-	return decoded, b.PreviousCmd, true
+	decoded, dErr := base64.StdEncoding.DecodeString(b.PreviousB64)
+	if dErr != nil {
+		return nil, "", nil, false, fmt.Errorf("the previous statusLine document is not valid base64 (%v)", dErr)
+	}
+	recorded, wErr := base64.StdEncoding.DecodeString(b.WiredB64)
+	if wErr != nil {
+		recorded = nil
+	}
+	return decoded, b.PreviousCmd, recorded, true, nil
 }
 
 // inspectCommandHost reports wiring state without mutating the host's settings file.
@@ -209,23 +235,28 @@ func (s *JSONSettingsStore) inspectCommandHost(h commandHost) (port.HostWireStat
 		return st, err
 	}
 
-	cmd, foreign, unsupported, err := s.readCommandHostCommand(h, raw)
+	cmd, foreign, shape, err := s.readCommandHostCommand(h, raw)
 	if err != nil {
 		return st, fmt.Errorf("parse %s: %w", sp, err)
 	}
 	st.Command = cmd
 	switch {
-	case unsupported:
-		// The status line is an array of tables: not the documented `[section] command` shape, so
-		// agent-hud never reports it as wired and never edits it. The element's command is still
+	case shape.unmanageable():
+		// The status line is written in a shape agent-hud cannot edit: an array of tables, or an
+		// inline table its line editor cannot reach. Neither is the documented `[section] command`
+		// shape, so agent-hud never reports it as wired and never edits it. The command is still
 		// reported truthfully — as the foreign owner when it is a third-party command, or as
-		// agent-hud's own (not wired) command otherwise — and the message always names the array so
-		// the user learns why wire/unwire refuse to manage the file.
+		// agent-hud's own (not wired) command otherwise — and the message names the shape so the
+		// user learns why wire/unwire refuse to manage the file.
 		st.ForeignOwner = foreign
+		what := "as an array of tables"
+		if shape == tomlShapeInline {
+			what = "as an inline table agent-hud cannot edit"
+		}
 		if foreign {
-			st.StatusMessage = fmt.Sprintf("foreign statusLine configured as an array of tables (%s); agent-hud cannot manage it, edit it manually", cmd)
+			st.StatusMessage = fmt.Sprintf("foreign statusLine configured %s (%s); agent-hud cannot manage it, edit it manually", what, cmd)
 		} else {
-			st.StatusMessage = "status_line is an array of tables, which agent-hud cannot manage; edit it manually"
+			st.StatusMessage = fmt.Sprintf("status_line is written %s; agent-hud cannot manage it, edit it manually", what)
 		}
 	case cmd != "" && foreign:
 		st.ForeignOwner = true
@@ -240,55 +271,52 @@ func (s *JSONSettingsStore) inspectCommandHost(h commandHost) (port.HostWireStat
 }
 
 // readCommandHostCommand extracts the status-line command, whether it belongs to a third party and
-// whether the status line is written in a shape agent-hud cannot manage (unsupported).
+// the shape the status line is written in. The shape is tomlShapeTable for every JSON host and for
+// a TOML status line in the documented shape; tomlShapeNone when nothing is configured; and
+// tomlShapeArray or tomlShapeInline for a TOML status line agent-hud cannot manage.
 //
-// unsupported is true only for TOML hosts whose status line is an array of tables ([[status_line]],
-// [[ui.status_line]], an array ancestor, or an inline array of tables). In that case cmd carries the
-// array element's command (possibly empty) and foreign says whether that command is third-party, so
-// callers can report the owner truthfully — but the document must never be edited: there is no
-// single `[section] command` key to replace, restore or delete.
-func (s *JSONSettingsStore) readCommandHostCommand(h commandHost, raw []byte) (cmd string, foreign bool, unsupported bool, err error) {
+// An unmanageable shape means the document must never be edited: there is no single
+// `[section] command` key to replace, restore or delete. In the array case cmd carries the array
+// element's command (possibly empty); in the inline case the command itself. foreign says whether
+// that command is third-party, so callers can report the owner truthfully.
+func (s *JSONSettingsStore) readCommandHostCommand(h commandHost, raw []byte) (cmd string, foreign bool, shape tomlStatusLineShape, err error) {
 	// A blank (missing or empty) settings file is equivalent to an empty document for every format.
 	if len(strings.TrimSpace(string(raw))) == 0 {
-		return "", false, false, nil
+		return "", false, tomlShapeNone, nil
 	}
 	switch h.kind {
 	case kindTOMLSection:
-		var shape tomlStatusLineShape
 		cmd, shape, err = parseTomlLayoutCommand(raw, commandHostTOMLSection(h.id), "command")
 		if err != nil {
-			return "", false, false, err
-		}
-		if shape == tomlShapeArray {
-			unsupported = true
+			return "", false, tomlShapeNone, err
 		}
 	case kindJSONC:
 		strict, stdErr := jsonc.StandardizeToJSON(raw)
 		if stdErr != nil {
-			return "", false, false, stdErr
+			return "", false, tomlShapeNone, stdErr
 		}
 		doc, pErr := parseSettingsObject(strict)
 		if pErr != nil {
-			return "", false, false, pErr
+			return "", false, tomlShapeNone, pErr
 		}
 		cmd = extractStatusLineCommand(doc["statusLine"])
 	case kindJSONNested:
 		doc, pErr := parseSettingsObject(raw)
 		if pErr != nil {
-			return "", false, false, pErr
+			return "", false, tomlShapeNone, pErr
 		}
 		cmd = extractStatusLineCommand(nestedStatusLine(doc["ui"]))
 	default:
 		doc, pErr := parseSettingsObject(raw)
 		if pErr != nil {
-			return "", false, false, pErr
+			return "", false, tomlShapeNone, pErr
 		}
 		cmd = extractStatusLineCommand(doc["statusLine"])
 	}
 	cmd = strings.TrimSpace(cmd)
 	// A document that failed to parse MUST surface an error: treating a corrupt file as
 	// "not wired" would let wire/unwire silently rewrite (or skip) a file the host cannot read.
-	return cmd, cmd != "" && !isAgentHUDCommand(cmd), unsupported, err
+	return cmd, cmd != "" && !isAgentHUDCommand(cmd), shape, err
 }
 
 // commandHostTOMLSection returns the TOML section path holding the status-line command.
@@ -299,19 +327,90 @@ func commandHostTOMLSection(hostID string) []string {
 	return []string{"status_line"}
 }
 
-// errUnsupportedStatusLineShape is the refusal every entry point returns for a status line written
-// as an array of tables. It is a deliberate, explained refusal (not an "internal error"): there is
-// no single `[section] command` key that agent-hud could replace, restore or delete, so the only
-// safe action is to leave the user's document untouched and say why. The message names the host and
-// the array shape so users (and tests) can recognise it, and never contains "internal error".
-func errUnsupportedStatusLineShape(h commandHost, settingsPath, cmd string) error {
-	dotted := strings.Join(commandHostTOMLSection(h.id), ".")
-	msg := fmt.Sprintf("cannot manage %s status line in %s: [[%s]] is an array of tables, which agent-hud cannot edit safely; convert it to a single [%s] table with command = \"...\" to wire it, or remove it manually to unwire",
-		h.id, settingsPath, dotted, dotted)
+// commandHostOwnKeys lists the keys of the status-line table that belong to agent-hud, the only
+// ones it replaces, restores or deletes: the command, and the type for the host whose status line
+// needs one (grok). Sibling settings a user put in the same table (kimi's items) are not among them.
+func commandHostOwnKeys(hostID string) []string {
+	if hostID == "grok" {
+		return []string{"command", "type"}
+	}
+	return []string{"command"}
+}
+
+// errUnmanageableStatusLine is the refusal every entry point returns for a status line written in a
+// shape agent-hud cannot edit: an array of tables, or an inline table the line editor cannot reach.
+// It is a deliberate, explained refusal (not an "internal error"): there is no single
+// `[section] command` key that agent-hud could replace, restore or delete, so the only safe action
+// is to leave the user's document untouched and say why. The message names the host and the shape
+// so users (and tests) can recognize it, and never contains "internal error". The array is named
+// where it is written: the section's own `[[section]]` header, an array given to the section as
+// its value, or a table on the way to the section (`[[ui]]`), for which the advice differs.
+//
+// A table on the way to the section that is written as an inline table (`ui = { ... }`) is not an
+// unmanageable status line — there is none — but a place agent-hud cannot write one; that refusal
+// is tomlSectionWireRefusal, and only wire needs it.
+func errUnmanageableStatusLine(h commandHost, settingsPath string, raw []byte, cmd string) error {
+	section := commandHostTOMLSection(h.id)
+	dotted := strings.Join(section, ".")
+	var msg string
+	_, shape, _ := parseTomlLayoutCommand(raw, section, "command")
+	arrayAt := tomlArrayPrefix(raw, section)
+	switch {
+	case shape == tomlShapeInline:
+		where := fmt.Sprintf("%s is written inside a larger inline table", dotted)
+		if tomlSectionIsOwnInlineTable(string(raw), section) {
+			where = fmt.Sprintf("%s is written as an inline table over several lines", dotted)
+		}
+		msg = fmt.Sprintf("cannot manage %s status line in %s: %s, which agent-hud cannot edit line by line; rewrite it as a single [%s] table with command = \"...\" (or as a one-line inline table) to wire it, or remove it manually to unwire",
+			h.id, settingsPath, where, dotted)
+	case len(arrayAt) > 0 && len(arrayAt) < len(section):
+		// The array is a table on the way to the section (`[[ui]]`): the status line has no
+		// table of its own at all, so the advice is about that table.
+		arrays := strings.Join(arrayAt, ".")
+		msg = fmt.Sprintf("cannot manage %s status line in %s: %s is an array of tables, so there is no single [%s] table agent-hud could address; write %s as a single [%s] table to wire it, or remove the status line manually to unwire",
+			h.id, settingsPath, arrays, dotted, arrays, arrays)
+	case arrayWrittenAsHeader(string(raw), section):
+		msg = fmt.Sprintf("cannot manage %s status line in %s: [[%s]] is an array of tables, which agent-hud cannot edit safely; convert it to a single [%s] table with command = \"...\" to wire it, or remove it manually to unwire",
+			h.id, settingsPath, dotted, dotted)
+	default:
+		msg = fmt.Sprintf("cannot manage %s status line in %s: %s is an array of tables (%s = [ ... ]), which agent-hud cannot edit safely; convert it to a single [%s] table with command = \"...\" to wire it, or remove it manually to unwire",
+			h.id, settingsPath, dotted, dotted, dotted)
+	}
 	if cmd != "" {
 		msg += fmt.Sprintf(" (command %q is left untouched)", cmd)
 	}
 	return errors.New(msg)
+}
+
+// tomlArrayPrefix returns the shortest prefix of section whose value in raw is an array — an
+// array of tables (`[[ui]]`, `status_line = [{ ... }]`) or of anything else — or nil when none is.
+func tomlArrayPrefix(raw []byte, section []string) []string {
+	var doc map[string]any
+	if _, err := toml.Decode(string(raw), &doc); err != nil {
+		return nil
+	}
+	for n := 1; n <= len(section); n++ {
+		if v, ok := tomlValueAt(doc, section[:n]); ok && tomlIsArray(v) {
+			return section[:n]
+		}
+	}
+	return nil
+}
+
+func tomlIsArray(v any) bool {
+	_, a := v.([]any)
+	_, b := v.([]map[string]any)
+	return a || b
+}
+
+// arrayWrittenAsHeader reports whether section is written as an array-of-tables header (`[[s]]`).
+func arrayWrittenAsHeader(src string, section []string) bool {
+	for _, sec := range parseTomlLayout(src).sections {
+		if sec.isArray && equalPath(sec.path, section) {
+			return true
+		}
+	}
+	return false
 }
 
 func nestedStatusLine(uiRaw json.RawMessage) []byte {
@@ -338,19 +437,229 @@ const (
 	// those as []map[string]any / []any, not map[string]any. The key then belongs to ONE element of
 	// an array, which agent-hud cannot address by path, so it never claims or edits this shape.
 	tomlShapeArray
+	// tomlShapeInline: the section is a table in the decoded document, but not one the line editor
+	// can reach (see tomlStatusLineAddressable): it is an inline table spread over several lines,
+	// or it sits inside a larger inline table (`ui = { status_line = { command = "..." } }`). No
+	// line holds the table's keys on their own, and a key appended under a new `[section]` header
+	// would define the table a second time, which TOML rejects. The decoded command is still
+	// reported, but the shape is never claimed or edited.
+	tomlShapeInline
 )
+
+// unmanageable reports whether shape is one agent-hud refuses to edit.
+func (shape tomlStatusLineShape) unmanageable() bool {
+	return shape == tomlShapeArray || shape == tomlShapeInline
+}
 
 // parseTomlLayoutCommand reads section.key from a TOML document and reports in which shape the
 // section is written. For tomlShapeArray the returned command is the key's value found inside the
 // first array element that carries it (possibly empty) so callers can report the owner, but it is
 // NOT the documented status-line setting.
+//
+// A table that decodes but is written where the line editor cannot reach it is tomlShapeInline,
+// whether or not it holds the key: adding the key there is as impossible as replacing it.
 func parseTomlLayoutCommand(raw []byte, section []string, key string) (string, tomlStatusLineShape, error) {
 	var doc map[string]any
 	if _, err := toml.Decode(string(raw), &doc); err != nil {
 		return "", tomlShapeNone, err
 	}
 	cmd, shape := walkTomlStatusLine(doc, section, key)
+	if shape != tomlShapeArray && !tomlStatusLineAddressable(string(raw), section, key) {
+		if _, ok := tomlTableAt(doc, section); ok {
+			shape = tomlShapeInline
+		}
+	}
 	return cmd, shape, nil
+}
+
+// tomlStatusLineAddressable reports whether the TOML line editor can reach the table at section.
+// It can when the table, or anything under it, is written on lines of its own: the key itself
+// (under a `[section]` header, or as a dotted key), a header for the section or for one of its
+// subtables, a dotted key that reaches inside it — setKey has a step for each, and the last step
+// appends a fresh `[section]` header. It cannot when the table is an inline table that spans
+// several lines, or sits inside a larger inline table (`ui = { status_line = { command = ... } }`):
+// an inline table of its own on ONE line is the only inline shape the editor edits in place.
+func tomlStatusLineAddressable(src string, section []string, key string) bool {
+	doc := parseTomlLayout(src)
+	full := append(append([]string(nil), section...), key)
+	for _, a := range doc.assignments {
+		if a.inArrayTable {
+			continue
+		}
+		if equalPath(a.fullPath, full) || (equalPath(a.fullPath, section) && a.startLine == a.endLine) {
+			return true
+		}
+		if hasPathPrefix(a.fullPath, section) && len(a.fullPath) > len(section) {
+			return true
+		}
+	}
+	for _, sec := range doc.sections {
+		if equalPath(sec.path, section) && !sec.isArray {
+			return true
+		}
+		if hasPathPrefix(sec.path, section) {
+			return true
+		}
+	}
+	return false
+}
+
+// tomlSectionIsOwnInlineTable reports whether section is written as an inline table of its own
+// that spans several lines (`status_line = {` ... `}`), as opposed to one nested in a larger
+// inline table. Only the wording of the refusal depends on the difference.
+func tomlSectionIsOwnInlineTable(src string, section []string) bool {
+	for _, a := range parseTomlLayout(src).assignments {
+		if equalPath(a.fullPath, section) {
+			return true
+		}
+	}
+	return false
+}
+
+// tomlTableAt returns the table at path in a decoded TOML document.
+func tomlTableAt(node any, path []string) (map[string]any, bool) {
+	for _, seg := range path {
+		m, ok := node.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		if node, ok = m[seg]; !ok {
+			return nil, false
+		}
+	}
+	m, ok := node.(map[string]any)
+	return m, ok
+}
+
+// tomlSectionWireRefusal explains why wire cannot give host h a status line while its settings
+// raw hold nothing of the status-line section yet. agent-hud would then append a [section] table
+// header (the last step of setKey), which TOML allows only under a parent table that is open to
+// extension: one written with a header of its own, or created by dotted keys. A parent written as
+// an inline table is closed when its line ends — TOML does not let a header add a table to it —
+// and a parent that is no table at all cannot take the entry either. The TOML reader agent-hud
+// uses accepts the former, so without this check the file would be written and a stricter reader,
+// the host's, would reject it. The refusal names what to rewrite; the settings file, the backups
+// and the lock are left as they are.
+//
+// Only a section below another table can be refused (grok's ui.status_line), and only while
+// nothing of the section is written: where the key, a dotted key or a header exists it is edited
+// in place, whatever the parent looks like.
+func tomlSectionWireRefusal(h commandHost, settingsPath string, raw []byte) error {
+	section := commandHostTOMLSection(h.id)
+	if len(section) < 2 || tomlStatusLineAddressable(string(raw), section, "command") {
+		return nil
+	}
+	var doc map[string]any
+	if _, err := toml.Decode(string(raw), &doc); err != nil {
+		return nil // the caller has read the document already and reports this
+	}
+	layout := parseTomlLayout(string(raw))
+	for n := 1; n < len(section); n++ {
+		parent := section[:n]
+		value, present := tomlValueAt(doc, parent)
+		if !present {
+			continue
+		}
+		dotted := strings.Join(parent, ".")
+		if _, isTable := value.(map[string]any); !isTable {
+			return fmt.Errorf("cannot wire %s status line in %s: %s is %s, not a table, so there is no place for a [%s] entry; write %s as a [%s] table, or remove it, and run wire again",
+				h.id, settingsPath, dotted, tomlValueKind(value), strings.Join(section, "."), dotted, dotted)
+		}
+		if tomlPathIsInlineTable(layout, parent) {
+			return fmt.Errorf("cannot wire %s status line in %s: %s is written as an inline table (%s = { ... }), which TOML does not let a [%s] table extend; write %s with a [%s] table header instead and run wire again",
+				h.id, settingsPath, dotted, dotted, strings.Join(section, "."), dotted, dotted)
+		}
+	}
+	return nil
+}
+
+// tomlValueAt returns the value at path in a decoded TOML document.
+func tomlValueAt(doc map[string]any, path []string) (any, bool) {
+	var node any = doc
+	for _, seg := range path {
+		m, ok := node.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		if node, ok = m[seg]; !ok {
+			return nil, false
+		}
+	}
+	return node, true
+}
+
+// tomlValueKind names the kind of a decoded TOML value for a message.
+func tomlValueKind(v any) string {
+	switch v.(type) {
+	case string:
+		return "a string"
+	case bool:
+		return "a boolean"
+	case int64, float64:
+		return "a number"
+	case time.Time:
+		return "a date-time"
+	case []any, []map[string]any:
+		return "an array"
+	}
+	return "a value"
+}
+
+// tomlPathIsInlineTable reports whether path is assigned as an inline table in doc — written on
+// one line or spread over several — as opposed to being defined by a table header or by dotted keys.
+func tomlPathIsInlineTable(doc *tomlLayout, path []string) bool {
+	for _, a := range doc.assignments {
+		if a.inArrayTable || !equalPath(a.fullPath, path) {
+			continue
+		}
+		if assignmentHoldsInlineTable(doc.lines[a.startLine]) {
+			return true
+		}
+	}
+	return false
+}
+
+// assignmentHoldsInlineTable reports whether the assignment on line gives an inline table as its
+// value, on that line or on the lines below it.
+func assignmentHoldsInlineTable(line string) bool {
+	_, eq, ok := parseAssignmentLHS(line)
+	if !ok {
+		return false
+	}
+	i := eq + 1
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	return i < len(line) && line[i] == '{'
+}
+
+// tomlExtendsInlineTable reports whether the document holds a table header or a dotted key that
+// reaches into a table written as an inline table (`ui = { … }` followed by `[ui.status_line]`).
+// TOML forbids both — an inline table is closed when its line ends — and the reader agent-hud
+// uses accepts both, so the editors check for themselves that they never write one.
+func tomlExtendsInlineTable(src string) bool {
+	doc := parseTomlLayout(src)
+	for _, sec := range doc.sections {
+		if tomlPathExtendsInlineTable(doc, sec.path) {
+			return true
+		}
+	}
+	for _, a := range doc.assignments {
+		if len(a.fullPath) > len(a.section)+1 && tomlPathExtendsInlineTable(doc, a.fullPath) {
+			return true
+		}
+	}
+	return false
+}
+
+// tomlPathExtendsInlineTable reports whether a proper ancestor of path is an inline table.
+func tomlPathExtendsInlineTable(doc *tomlLayout, path []string) bool {
+	for n := 1; n < len(path); n++ {
+		if tomlPathIsInlineTable(doc, path[:n]) {
+			return true
+		}
+	}
+	return false
 }
 
 // walkTomlStatusLine descends a decoded TOML document along path and reads key, reporting the shape
@@ -424,21 +733,29 @@ func (s *JSONSettingsStore) wireCommandHost(h commandHost, binaryPath string, op
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return port.WireResult{}, err
 	}
-	existingCmd, foreign, unsupported, err := s.readCommandHostCommand(h, existing)
+	existingCmd, foreign, shape, err := s.readCommandHostCommand(h, existing)
 	if err != nil {
 		return port.WireResult{}, fmt.Errorf("parse %s: %w", sp, err)
 	}
-	// An array-of-tables status line cannot be edited by path. This is checked BEFORE the foreign
-	// guard on purpose: exit 3 / ErrForeignStatusLine promises "re-run with --replace", and for this
-	// shape --replace cannot work (appending [status_line] next to [[status_line]] is a TOML
-	// redefinition, and editing inside an array element would touch a line agent-hud does not own).
-	// So refuse with the accurate explanation instead, and leave the document and the backup
+	// A status line in a shape the editor cannot reach (an array of tables, an inline table) cannot
+	// be edited by path. This is checked BEFORE the foreign guard on purpose: exit 3 /
+	// ErrForeignStatusLine promises "re-run with --replace", and for these shapes --replace cannot
+	// work (appending [status_line] next to [[status_line]] or to `ui = { status_line = {...} }` is
+	// a TOML redefinition, and editing inside such a construct would touch a line agent-hud does not
+	// own). So refuse with the accurate explanation instead, and leave the document and the backup
 	// directory untouched.
-	if unsupported {
-		return port.WireResult{}, errUnsupportedStatusLineShape(h, sp, existingCmd)
+	if shape.unmanageable() {
+		return port.WireResult{}, errUnmanageableStatusLine(h, sp, existing, existingCmd)
 	}
 	if foreign && !opts.Replace {
 		return port.WireResult{}, port.ErrForeignStatusLine
+	}
+	// Nothing of the status line is written yet and the table it goes into would have to be
+	// appended under a parent that cannot take it (grok's ui, written as an inline table): refuse
+	// here too, before any backup or edit, for the same reason as above — --replace cannot work,
+	// and the edit would make a file a stricter TOML reader than agent-hud's rejects.
+	if err := tomlSectionWireRefusal(h, sp, existing); err != nil {
+		return port.WireResult{}, err
 	}
 
 	cmdStr := formatRenderCommand(bin, h.id)
@@ -447,11 +764,11 @@ func (s *JSONSettingsStore) wireCommandHost(h commandHost, binaryPath string, op
 		return port.WireResult{}, err
 	}
 	// Verify the edited document in memory BEFORE any backup or disk mutation.
-	verifyCmd, verifyForeign, verifyUnsupported, err := s.readCommandHostCommand(h, updated)
+	verifyCmd, verifyForeign, verifyShape, err := s.readCommandHostCommand(h, updated)
 	if err != nil {
 		return port.WireResult{}, fmt.Errorf("internal error: edited %s failed validation: %w", sp, err)
 	}
-	if verifyCmd != cmdStr || verifyForeign || verifyUnsupported {
+	if verifyCmd != cmdStr || verifyForeign || verifyShape.unmanageable() {
 		return port.WireResult{}, fmt.Errorf("internal error: edited %s did not yield the expected command (%q)", sp, verifyCmd)
 	}
 
@@ -464,7 +781,9 @@ func (s *JSONSettingsStore) wireCommandHost(h commandHost, binaryPath string, op
 			prevBackup = prev
 			hadPrevBackup = true
 		}
-		if backupPath, err = s.writeCommandHostBackup(h.id, existing, existingCmd); err != nil {
+		// The backup also records the document written in place of the previous one: unwire
+		// compares the settings file with it to recognize "untouched since the wire".
+		if backupPath, err = s.writeCommandHostBackup(h.id, existing, existingCmd, updated); err != nil {
 			return port.WireResult{}, fmt.Errorf("backup previous statusLine: %w", err)
 		}
 	}
@@ -474,7 +793,7 @@ func (s *JSONSettingsStore) wireCommandHost(h commandHost, binaryPath string, op
 			if hadPrevBackup {
 				_ = writeAtomicWithPerm(backupPath, prevBackup, 0o600)
 			} else {
-				_ = os.Remove(backupPath)
+				_ = os.Remove(backupPath) // #nosec G703 -- the backup agent-hud wrote a moment ago, under its own data directory
 			}
 		}
 		return port.WireResult{}, err
@@ -515,10 +834,11 @@ func removeEmptyTOMLTable(doc *tomlLayout, section []string) {
 		if hasSubtableAfter(doc, section, idx) {
 			return
 		}
-		// Swallow the blank line that separated the header from what precedes it, as deleteSubtable
-		// does, so no gap is left behind in the middle of a document.
+		// The one blank line that separated the header from what precedes it goes with it, as
+		// deleteSubtable does, so no gap is left behind in the middle of a document. Blank lines
+		// of the user's own, a run of several in front of the header, stay where they are.
 		start := sec.startLine
-		if start > 0 && strings.TrimSpace(doc.lines[start-1]) == "" {
+		if doc.blankSeparatorBefore(start) {
 			start--
 		}
 		doc.deleteLineRange(start, doc.sectionBodyEnd(idx))
@@ -560,6 +880,12 @@ func renderCommandHostDocument(h commandHost, existing []byte, cmd string) ([]by
 		// Verify with a real TOML parser before anything touches disk.
 		if _, err := toml.Decode(out, &map[string]any{}); err != nil {
 			return nil, fmt.Errorf("internal error: edited TOML for %s is invalid: %w", h.id, err)
+		}
+		// …and with the one rule that parser does not enforce, so that an edit can never be the
+		// reason a host stricter than agent-hud's reader rejects the file. (A header of the
+		// user's own that already extends an inline table is left as it is.)
+		if tomlExtendsInlineTable(out) && !tomlExtendsInlineTable(string(existing)) {
+			return nil, fmt.Errorf("internal error: edited TOML for %s adds a table to an inline table, which TOML does not allow; nothing was written", h.id)
 		}
 		return []byte(out), nil
 
@@ -670,19 +996,22 @@ func (s *JSONSettingsStore) unwireCommandHost(h commandHost) (port.UnwireResult,
 	// Ownership guard MUST run before touching any backup or deleting keys.
 	// cmd is non-empty only when the current document carries a status-line command that passed the
 	// foreign check, i.e. agent-hud's own (a third-party owner returned early just above).
-	curCmd, foreign, unsupported, err := s.readCommandHostCommand(h, raw)
+	curCmd, foreign, shape, err := s.readCommandHostCommand(h, raw)
 	if err != nil {
 		return port.UnwireResult{}, fmt.Errorf("parse %s: %w", sp, err)
 	}
-	// Data-loss guard for an array-of-tables status line, checked BEFORE the foreign guard. The
-	// section is not a table, so it used to read as command "" and pass the ownership guard; the
-	// editor then matched the `command` key INSIDE the user's array element by path and deleted it.
-	// agent-hud never writes this shape, so it refuses here and leaves the document byte-identical
-	// — also when the element holds agent-hud's own command (a silent "unwired" would be a false
-	// success) and also when it holds a third-party command (ErrForeignStatusLine would promise a
-	// --replace that cannot work for this shape). One accurate explanation for every entry point.
-	if unsupported {
-		return port.UnwireResult{}, errUnsupportedStatusLineShape(h, sp, curCmd)
+	// Data-loss guard for a status line in a shape the editor cannot reach, checked BEFORE the
+	// foreign guard. An array of tables is not a table, so it used to read as command "" and pass
+	// the ownership guard; the editor then matched the `command` key INSIDE the user's array element
+	// by path and deleted it. An inline table (`ui = { status_line = { command = ... } }`) went the
+	// other way: the editor found no line of its own and changed nothing, while unwire reported
+	// success. agent-hud never writes these shapes, so it refuses here and leaves the document
+	// byte-identical — also when the entry holds agent-hud's own command (a silent "unwired" would
+	// be a false success) and also when it holds a third-party command (ErrForeignStatusLine would
+	// promise a --replace that cannot work for this shape). One accurate explanation for every
+	// entry point.
+	if shape.unmanageable() {
+		return port.UnwireResult{}, errUnmanageableStatusLine(h, sp, raw, curCmd)
 	}
 	if foreign {
 		return port.UnwireResult{}, port.ErrForeignStatusLine
@@ -704,18 +1033,19 @@ func (s *JSONSettingsStore) unwireCommandHost(h commandHost) (port.UnwireResult,
 	var updated []byte
 	var skipErr error
 	bp := s.backupPath(h.id)
-	if previous, prevCmd, ok := s.readCommandHostBackup(h.id); ok {
-		if backupCmd, vErr := s.restorableCommandHostBackupCommand(h, previous); vErr != nil {
+	if previous, prevCmd, recorded, ok, bErr := s.readCommandHostBackup(h.id); ok || bErr != nil {
+		if bErr != nil {
+			skipErr = bErr
+		} else if backupCmd, vErr := s.restorableCommandHostBackupCommand(h, previous); vErr != nil {
 			skipErr = vErr
 		} else {
 			// Strip our entry from the CURRENT file first. Unlike every other step of the restore this
 			// is about the live settings document, which the plain-removal fallback below edits the
 			// same way, so a failure here stays a hard error rather than degrading to "skip backup".
-			withoutOurs, sErr := removeCommandHostEntry(h, raw)
-			if sErr != nil {
+			if _, sErr := removeCommandHostEntry(h, raw); sErr != nil {
 				return port.UnwireResult{}, sErr
 			}
-			restoredDoc, rErr := s.restoreCommandHostBackup(h, raw, previous, withoutOurs)
+			restoredDoc, rErr := s.restoreCommandHostBackup(h, raw, previous, recorded, curCmd)
 			if rErr != nil {
 				skipErr = rErr
 			} else {
@@ -749,6 +1079,15 @@ func (s *JSONSettingsStore) unwireCommandHost(h commandHost) (port.UnwireResult,
 		}
 		return port.UnwireResult{Host: h.id, SettingsPath: sp, SkippedBackupReason: skipped}, nil
 	}
+	// "Unwired" must be true: whatever path produced the document, no status-line command of
+	// agent-hud's may be left in it (a hand-made second copy of the entry, say). A document that
+	// still carries one is never written; this is a defect of the editor, not a state to report.
+	if left, lErr := s.agentHUDCommandsLeft(h, updated); lErr != nil || left > 0 {
+		if lErr != nil {
+			return port.UnwireResult{}, fmt.Errorf("internal error: unwired %s failed validation: %w", sp, lErr)
+		}
+		return port.UnwireResult{}, fmt.Errorf("internal error: unwiring %s would leave agent-hud's command in %s; nothing was written", h.id, sp)
+	}
 
 	if err := writeAtomicWithPerm(realTarget, updated, perm); err != nil {
 		return port.UnwireResult{}, err
@@ -773,11 +1112,11 @@ func (s *JSONSettingsStore) unwireCommandHost(h commandHost) (port.UnwireResult,
 // parse in the host's format and hold a third-party status-line command. An error is always a defect
 // of the backup, never of the current settings file.
 func (s *JSONSettingsStore) restorableCommandHostBackupCommand(h commandHost, previous []byte) (string, error) {
-	backupCmd, backupForeign, backupUnsupported, err := s.readCommandHostCommand(h, previous)
+	backupCmd, backupForeign, shape, err := s.readCommandHostCommand(h, previous)
 	if err != nil {
 		return "", err
 	}
-	if backupCmd == "" || !backupForeign || backupUnsupported {
+	if backupCmd == "" || !backupForeign || shape.unmanageable() {
 		return "", errors.New("backup does not contain a third-party statusLine")
 	}
 	return backupCmd, nil
@@ -785,30 +1124,42 @@ func (s *JSONSettingsStore) restorableCommandHostBackupCommand(h commandHost, pr
 
 // restoreCommandHostBackup returns the document that reinstates the third-party status line stored
 // in previous (the byte-exact backed-up document) on top of current, which still holds agent-hud's
-// entry; withoutOurs is current minus agent-hud's entry. When the current file differs from the backup
-// only in that entry the backup is replayed verbatim so comments and formatting come back untouched;
-// otherwise only the status-line entry is transplanted into the current file. Every error describes
-// a defect of the backup.
-func (s *JSONSettingsStore) restoreCommandHostBackup(h commandHost, current, previous, withoutOurs []byte) ([]byte, error) {
-	withoutTheirs, err := removeCommandHostEntry(h, previous)
-	if err != nil {
-		return nil, err
-	}
-	same := sameSettingsDocument(withoutOurs, withoutTheirs)
-	if same && h.kind == kindTOMLSection {
-		// TOML needs a second, value-level check. sameSettingsDocument trims every line, but
-		// inside a multi-line string (triple-quoted) leading whitespace and blank lines are
-		// part of the VALUE. An edit there therefore looks like "nothing changed" and the
-		// stale backup would be replayed over it; the decoded values differ, so the transplant
-		// path is taken instead.
-		//
-		// This refines the textual check rather than replacing it: comment, quoting and
-		// key-order edits decode identically, and the textual check keeps them significant.
-		valuesSame, tErr := sameTomlValues(withoutOurs, withoutTheirs)
-		if tErr != nil {
-			return nil, fmt.Errorf("backup is not comparable with the current settings: %w", tErr)
+// entry written with curCmd. recorded is the document the wire noted in the backup as written in
+// place of previous, or nil for a backup that predates that record.
+//
+// The backup is replayed verbatim, so that comments and formatting come back untouched, when the
+// current file is still what wire made of it, whitespace aside. Two documents bear witness to
+// that, and either one is enough:
+//
+//   - recorded, what the wire itself wrote. It is compared first and as is, so that the verdict
+//     does not depend on the renderer that happens to run at unwire time. Judged by re-rendering
+//     alone, a file wired by an earlier version and untouched since is "changed" as soon as a
+//     later version edits the file differently on wire, and whatever that earlier wire had dropped
+//     from agent-hud's own lines is lost for good by the transplant.
+//   - agent-hud's command rendered into the backed-up document with the current renderer. That is
+//     the only witness a backup that predates the record has, and it also covers a file that a
+//     re-wire over agent-hud's own command left behind, which the record no longer describes.
+//
+// Anything else made since, a setting or a comment anywhere in the file, means the document is no
+// longer the wire's doing and only the status-line entry is transplanted into it. (The two
+// documents used to be compared with the entry removed from both; removing an entry takes the
+// comments on its lines along, so a comment edited there looked like no change and the edit was
+// reverted by the replay.) Every error describes a defect of the backup.
+func (s *JSONSettingsStore) restoreCommandHostBackup(h commandHost, current, previous, recorded []byte, curCmd string) ([]byte, error) {
+	if len(recorded) > 0 {
+		// A record that cannot be compared with the file is ignored rather than reported: the
+		// re-render below still decides, exactly as it does for a backup without a record.
+		if same, _ := unchangedSinceWire(h, current, recorded); same {
+			return previous, nil
 		}
-		same = valuesSame
+	}
+	wired, err := renderCommandHostDocument(h, previous, curCmd)
+	if err != nil {
+		return nil, fmt.Errorf("backup does not take agent-hud's command: %w", err)
+	}
+	same, err := unchangedSinceWire(h, current, wired)
+	if err != nil {
+		return nil, fmt.Errorf("backup is not comparable with the current settings: %w", err)
 	}
 	if same {
 		return previous, nil
@@ -819,11 +1170,80 @@ func (s *JSONSettingsStore) restoreCommandHostBackup(h commandHost, current, pre
 	}
 	// The transplant must yield a file the host can parse and that carries the old command.
 	backupCmd, _, _, _ := s.readCommandHostCommand(h, previous)
-	gotCmd, gotForeign, gotUnsupported, err := s.readCommandHostCommand(h, transplanted)
-	if err != nil || gotCmd != backupCmd || !gotForeign || gotUnsupported {
+	gotCmd, gotForeign, gotShape, err := s.readCommandHostCommand(h, transplanted)
+	if err != nil || gotCmd != backupCmd || !gotForeign || gotShape.unmanageable() {
 		return nil, fmt.Errorf("restored settings would not carry the previous statusLine (got %q, err=%v)", gotCmd, err)
 	}
 	return transplanted, nil
+}
+
+// unchangedSinceWire reports whether current is still the document wired: equal line by line with
+// every line trimmed and blank lines dropped. For the TOML hosts it adds a second, value-level
+// check. sameSettingsDocument trims every line, but inside a multi-line string (triple-quoted)
+// leading whitespace and blank lines are part of the VALUE. An edit there therefore looks like
+// "nothing changed" and the stale backup would be replayed over it; the decoded values differ, so
+// the transplant path is taken instead.
+//
+// This refines the textual check rather than replacing it: comment, quoting and key-order edits
+// decode identically, and the textual check keeps them significant. An error means wired does not
+// decode; current was read by the caller already.
+func unchangedSinceWire(h commandHost, current, wired []byte) (bool, error) {
+	if !sameSettingsDocument(current, wired) {
+		return false, nil
+	}
+	if h.kind != kindTOMLSection {
+		return true, nil
+	}
+	return sameTomlValues(current, wired)
+}
+
+// agentHUDCommandsLeft counts the status-line entries of doc that carry agent-hud's own command.
+// A JSON reader honors the last of duplicate names, so readCommandHostCommand reports one command
+// for the document however many entries there are; this looks at every copy.
+func (s *JSONSettingsStore) agentHUDCommandsLeft(h commandHost, doc []byte) (int, error) {
+	if len(strings.TrimSpace(string(doc))) == 0 {
+		return 0, nil
+	}
+	if h.kind != kindJSONC {
+		cmd, _, shape, err := s.readCommandHostCommand(h, doc)
+		if err != nil || shape.unmanageable() {
+			return 0, err
+		}
+		if isAgentHUDCommand(cmd) {
+			return 1, nil
+		}
+		return 0, nil
+	}
+	src, _ := jsonc.StripBOM(doc)
+	parsed, err := jsonc.Parse(src)
+	if err != nil {
+		return 0, err
+	}
+	obj, ok := parsed.Value.(*hujson.Object)
+	if !ok {
+		return 0, fmt.Errorf("settings root is not a JSON object")
+	}
+	left := 0
+	for i := range obj.Members {
+		if lit, ok := obj.Members[i].Name.Value.(hujson.Literal); !ok || lit.String() != "statusLine" {
+			continue
+		}
+		if isAgentHUDCommand(statusLineCommandOf(obj.Members[i].Value.Pack())) {
+			left++
+		}
+	}
+	return left, nil
+}
+
+// statusLineCommandOf reads the command out of a packed statusLine value; "" when there is none.
+// A packed value keeps the comments and the whitespace of the document, which encoding/json
+// rejects: it is standardized first, or a hand-made copy with a comment inside would read as
+// "no command" and survive an unwire that reports success.
+func statusLineCommandOf(packed []byte) string {
+	if std, err := jsonc.StandardizeToJSON(packed); err == nil {
+		packed = std
+	}
+	return strings.TrimSpace(extractStatusLineCommand(packed))
 }
 
 // setAsideUnusableBackup moves an unusable backup out of the backups directory under a ".corrupt"
@@ -862,10 +1282,7 @@ func removeCommandHostEntry(h commandHost, raw []byte) ([]byte, error) {
 		// Delete ONLY agent-hud's own keys so sibling settings the user placed in the same
 		// table (e.g. kimi's `items = [...]`) survive. The section header itself is dropped
 		// afterwards when nothing else lives in it (see removeEmptyTOMLTable).
-		own := []string{"command"}
-		if h.id == "grok" {
-			own = append(own, "type")
-		}
+		own := commandHostOwnKeys(h.id)
 		// The table may also be written as an inline-table assignment
 		// (`status_line = { command = "..." }`); handle that shape before the explicit keys.
 		if changed, _ := doc.deleteInlineTableKeys(section, own); changed {
@@ -913,10 +1330,10 @@ func removeCommandHostEntry(h commandHost, raw []byte) ([]byte, error) {
 }
 
 // sameSettingsDocument compares two documents of the same host format ignoring whitespace
-// differences that the editors may normalise (indentation, blank lines, trailing newline).
+// differences that the editors may normalize (indentation, blank lines, trailing newline).
 //
 // For the TOML hosts this alone is NOT sufficient to conclude "nothing else changed": the
-// normalisation also discards whitespace inside multi-line strings, where it is significant.
+// normalization also discards whitespace inside multi-line strings, where it is significant.
 // Callers combine it with sameTomlValues for those hosts.
 func sameSettingsDocument(a, b []byte) bool {
 	norm := func(x []byte) string {
@@ -948,14 +1365,19 @@ func sameTomlValues(a, b []byte) (bool, error) {
 }
 
 // tomlValuesEqual is reflect.DeepEqual for values produced by toml.Decode into map[string]any,
-// with the one adjustment that type makes necessary: time.Time is compared with Equal. Decoding
+// with the two adjustments that type makes necessary: time.Time is compared with Equal (decoding
 // keeps the written offset, so DeepEqual reports the same instant written as "Z" and as "-07:00"
-// as different values.
+// as different values), and two NaN are the same value (NaN is not equal to itself, so a document
+// holding one anywhere would never compare equal to its own rendering). Every other float64 is
+// compared as before, with ==.
 func tomlValuesEqual(a, b any) bool {
 	switch x := a.(type) {
 	case time.Time:
 		y, ok := b.(time.Time)
 		return ok && x.Equal(y)
+	case float64:
+		y, ok := b.(float64)
+		return ok && (x == y || (math.IsNaN(x) && math.IsNaN(y)))
 	case map[string]any:
 		y, ok := b.(map[string]any)
 		if !ok || len(x) != len(y) {
@@ -995,37 +1417,54 @@ func tomlValuesEqual(a, b any) bool {
 	}
 }
 
-// restoreCommandHostEntry transplants the third-party status-line entry from backup into current,
-// leaving every other current setting and comment in place. current holds agent-hud's own entry.
+// restoreCommandHostEntry puts the third-party status-line entry from backup back into current,
+// which holds agent-hud's own entry, leaving every other current setting and comment in place.
+//
+// For TOML and JSONC the backed-up values go back into the very lines agent-hud's occupy (they
+// are the same lines: wire replaced the values in place). The entry keeps its position in the
+// document, with the comments around it, whatever has been made of them since the wire; only the
+// values are the backup's. The strict-JSON hosts (qwen, cursor) are written out again by the
+// encoder, as wire writes them; those files cannot hold comments.
 func restoreCommandHostEntry(h commandHost, current, backup []byte) ([]byte, error) {
 	switch h.kind {
 	case kindTOMLSection:
 		section := commandHostTOMLSection(h.id)
-		// 1. Strip agent-hud's keys from the current document.
-		stripped, err := removeCommandHostEntry(h, current)
+		table, err := commandHostBackupTable(backup, section)
 		if err != nil {
 			return nil, err
 		}
-		// 2. Re-apply the backed-up table's keys (command, and type when present) in their original order.
-		var old map[string]any
-		if _, dErr := toml.Decode(string(backup), &old); dErr != nil {
-			return nil, dErr
-		}
-		table := old
-		for _, seg := range section {
-			next, ok := table[seg].(map[string]any)
-			if !ok {
-				return nil, fmt.Errorf("backup lacks [%s]", strings.Join(section, "."))
+		// agent-hud's values occupy the lines the backed-up ones did, so they are put back there,
+		// one for one: the table stays where the user has it, with its header, its comments and
+		// whatever else lives in it. (Taking the keys out first emptied the table, and its header
+		// went with them; the table then came back at the end of the file without either.)
+		out := parseTomlLayout(string(current))
+		// A key agent-hud added that the backup does not have (grok's type) goes.
+		var added []string
+		for _, k := range commandHostOwnKeys(h.id) {
+			if _, ok := table[k]; !ok {
+				added = append(added, k)
 			}
-			table = next
 		}
-		out := parseTomlLayout(string(stripped))
+		if len(added) > 0 {
+			out.deleteInlineTableKeys(section, added)
+			for _, k := range added {
+				out.deleteKeyExact(append(append([]string(nil), section...), k))
+			}
+		}
+		// Only agent-hud's own keys are put back, in the order wire writes them (grok's type before
+		// its command). A sibling that merely shares the name of one of them is the user's: kimi's
+		// `type` is not a key agent-hud ever writes, so it keeps whatever the user made of it while
+		// wired, an edit as well as a deletion.
+		own := commandHostOwnKeys(h.id)
 		for _, key := range []string{"type", "command"} {
+			if !containsString(own, key) {
+				continue
+			}
 			v, ok := table[key]
 			if !ok {
 				continue
 			}
-			expr, qErr := tomlValueExpr(v)
+			expr, qErr := tomlValueExprAsWritten(backup, section, key, v)
 			if qErr != nil {
 				return nil, qErr
 			}
@@ -1053,7 +1492,11 @@ func restoreCommandHostEntry(h commandHost, current, backup []byte) ([]byte, err
 
 	case kindJSONC:
 		// Carry the backed-up statusLine object (comments and all) into the current JSONC document.
-		doc, err := hujson.Parse(bytes.Clone(backup))
+		// The backup is the settings file byte for byte, so it may carry the UTF-8 BOM the editors
+		// strip (and write back); strip it here too or every restore of such a file would fail.
+		// A duplicated statusLine resolves to the LAST member, the one the reader honors.
+		src, _ := jsonc.StripBOM(bytes.Clone(backup))
+		doc, err := jsonc.Parse(src)
 		if err != nil {
 			return nil, err
 		}
@@ -1067,13 +1510,21 @@ func restoreCommandHostEntry(h commandHost, current, backup []byte) ([]byte, err
 			if lit, ok := obj.Members[i].Name.Value.(hujson.Literal); ok && lit.String() == "statusLine" {
 				previousValue = &obj.Members[i].Value
 				lead = string(obj.Members[i].Name.BeforeExtra)
-				break
 			}
 		}
 		if previousValue == nil {
 			return nil, fmt.Errorf("backup lacks statusLine")
 		}
-		return jsonc.SetTopLevelValue(current, "statusLine", previousValue.Pack(), lead)
+		transplanted, err := jsonc.SetTopLevelValue(current, "statusLine", previousValue.Pack(), lead)
+		if err != nil {
+			return nil, err
+		}
+		// The swap above replaces the LAST statusLine, the one a reader honors. A second copy of
+		// agent-hud's entry made by hand would stay in the document in front of it, still naming
+		// agent-hud; every copy that carries agent-hud's command goes with the one that was swapped.
+		return jsonc.DeleteTopLevelKeyMatching(transplanted, "statusLine", func(packed []byte) bool {
+			return isAgentHUDCommand(statusLineCommandOf(packed))
+		})
 
 	default: // kindJSONTopLevel
 		cur, err := parseSettingsObjectLoose(current)
@@ -1107,4 +1558,91 @@ func tomlValueExpr(v any) (string, error) {
 	default:
 		return "", fmt.Errorf("unsupported TOML value type %T", v)
 	}
+}
+
+// commandHostBackupTable decodes the status-line table section of a backed-up TOML document.
+func commandHostBackupTable(backup []byte, section []string) (map[string]any, error) {
+	var old map[string]any
+	if _, dErr := toml.Decode(string(backup), &old); dErr != nil {
+		return nil, dErr
+	}
+	table := old
+	for _, seg := range section {
+		next, ok := table[seg].(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("backup lacks [%s]", strings.Join(section, "."))
+		}
+		table = next
+	}
+	return table, nil
+}
+
+// tomlValueExprAsWritten returns the value of section.key as the backup spells it, so that a
+// restored entry keeps the quoting the user chose ("…", '…'). It falls back to rendering the
+// decoded value when the text cannot be found in the backup or does not read back as that value.
+//
+// Only a value written on one line is spelled as the backup spells it. A value spread over several
+// lines cannot go back onto the one line agent-hud's value occupies, so it is rendered as a basic
+// string with the same content.
+func tomlValueExprAsWritten(backup []byte, section []string, key string, v any) (string, error) {
+	doc := parseTomlLayout(string(backup))
+	full := append(append([]string(nil), section...), key)
+	for _, a := range doc.assignments {
+		if a.startLine != a.endLine {
+			continue // a value spread over several lines is rendered afresh
+		}
+		var text string
+		switch {
+		case equalPath(a.fullPath, full):
+			text = assignmentValueText(doc.lines[a.startLine])
+		case equalPath(a.fullPath, section):
+			text = inlineTableValueText(doc.lines[a.startLine], key)
+		}
+		if text != "" && tomlTextReadsBackAs(text, v) {
+			return text, nil
+		}
+	}
+	return tomlValueExpr(v)
+}
+
+// assignmentValueText returns the value of the single-line assignment line without the comment at
+// its end, or "" when line is not an assignment. The comment is found behind the whole value, not
+// behind the right-hand side read on its own: a value that starts with three quotes would otherwise
+// be taken for the closing delimiter of a multi-line string, and the comment would stay part of the
+// value and be written a second time behind it.
+func assignmentValueText(line string) string {
+	if _, eq, ok := parseAssignmentLHS(line); ok {
+		if comment := trailingTomlComment(line); comment != "" {
+			line = strings.TrimSuffix(line, comment)
+		}
+		return strings.TrimSpace(line[eq+1:])
+	}
+	return ""
+}
+
+// inlineTableValueText returns the value written for key inside the single-line inline table
+// assigned on line, or "" when there is none. The entry is found the way the editors find it
+// (see inlineTableEntries), so a value with an odd number of quote characters is read whole, and
+// a '}' in the comment behind the table does not cut it short.
+func inlineTableValueText(line, key string) string {
+	openIdx, closeIdx, ok := inlineTableBounds(line)
+	if !ok {
+		return ""
+	}
+	for _, part := range splitInlineTableEntries(line[openIdx+1 : closeIdx]) {
+		if k, kEq, ok := parseAssignmentLHS(part); ok && len(k) == 1 && k[0] == key {
+			return strings.TrimSpace(part[kEq+1:])
+		}
+	}
+	return ""
+}
+
+// tomlTextReadsBackAs reports whether the TOML value text decodes to v.
+func tomlTextReadsBackAs(text string, v any) bool {
+	var doc map[string]any
+	if _, err := toml.Decode("value = "+text, &doc); err != nil {
+		return false
+	}
+	got, ok := doc["value"]
+	return ok && tomlValuesEqual(got, v)
 }
