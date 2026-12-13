@@ -13,3 +13,15 @@ To review an older PR or retry an unavailable model, use **Actions → Local AI 
 - AI can miss defects or get details wrong. No model output approves, requests changes or merges PRs. To pause inference, disable **Local AI review** under Actions.
 
 Run `python3 -B -m unittest discover -s .github/review` to check selection, reporting and comment safeguards without network access.
+
+For a preview from the GitHub CLI, replace `123` with the PR number.
+
+```sh
+gh workflow run pr-review.yml --ref main -f pr_number=123 -f publish=false
+```
+
+## Design references
+
+[Go's bug form](https://github.com/golang/go/blob/master/.github/ISSUE_TEMPLATE/00-bug.yml) separates environment, reproduction and expected behavior. [uv](https://github.com/astral-sh/uv/tree/main/.github/ISSUE_TEMPLATE) provides separate paths for defects and feature requests. [Transformers](https://github.com/huggingface/transformers/blob/main/.github/workflows/ai-review.yml) limits its review workflow's authority. Here, inference runs locally and only the publisher can comment.
+
+For billing assumptions see [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions). Use the standard public runner. Changing repository visibility or runner class requires a fresh cost check.
