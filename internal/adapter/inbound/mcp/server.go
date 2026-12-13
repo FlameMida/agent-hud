@@ -9,34 +9,61 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 const (
-	// DefaultRenderTimeout leaves ample headroom inside Codex CLI's 1-second hard read timeout.
-	DefaultRenderTimeout = 550 * time.Millisecond
+	// DefaultRenderTimeout is the 220ms internal competition deadline leaving >=30ms headroom
+	// for JSON-RPC serialization and framing so resources/read always generates <=250ms.
+	DefaultRenderTimeout = 220 * time.Millisecond
+	defaultMaxInFlight   = 2
+	maxCachedFrames      = 64
+	shutdownBudget       = 450 * time.Millisecond
+	flusherStepBudget    = 150 * time.Millisecond
 	maxFrameBytes        = 4 << 20 // 4 MiB per NDJSON request line
 )
 
 var errFrameTooLarge = errors.New("frame exceeds maximum size")
+
+type contextLedgerFlusher interface {
+	FlushWithContext(ctx context.Context, now time.Time) error
+}
 
 // Options configures the stdio MCP server.
 type Options struct {
 	Version       string
 	Render        port.RenderUseCase
 	Ledger        port.LedgerStore
+	Flushers      []port.Flusher
 	BaseEnv       map[string]string
 	RenderTimeout time.Duration
+	MaxInFlight   int
 	NowFn         func() time.Time
 }
 
-// Server serves Codex custom statusline MCP JSON-RPC 2.0 requests over newline-delimited stdio.
+type cachedFrame struct {
+	text                 string
+	seq                  uint64
+	frameExpiresAtUnixMs int64
+	updatedAt            time.Time
+}
+
+// Server serves Codex custom statusline MCP JSON-RPC 2.0 requests over newline-delimited stdio
+// with bounded concurrency, decoupled compute/commit 220ms hard deadlines, activity-expiry-aware
+// fallback frames, and bounded <=450ms shutdown flushing.
 type Server struct {
-	opts  Options
-	wmu   sync.Mutex
-	nowFn func() time.Time
+	opts    Options
+	wmu     sync.Mutex
+	nowFn   func() time.Time
+	sem     chan struct{}
+	seq     atomic.Uint64
+	closing atomic.Bool
+
+	frameMu sync.Mutex
+	frames  map[string]cachedFrame
 }
 
 // NewServer constructs a stdio MCP server.
@@ -47,24 +74,26 @@ func NewServer(opts Options) *Server {
 	if opts.RenderTimeout <= 0 {
 		opts.RenderTimeout = DefaultRenderTimeout
 	}
+	maxInFlight := opts.MaxInFlight
+	if maxInFlight <= 0 {
+		maxInFlight = defaultMaxInFlight
+	}
 	nowFn := opts.NowFn
 	if nowFn == nil {
 		nowFn = time.Now
 	}
 	return &Server{
-		opts:  opts,
-		nowFn: nowFn,
+		opts:   opts,
+		nowFn:  nowFn,
+		sem:    make(chan struct{}, maxInFlight),
+		frames: make(map[string]cachedFrame),
 	}
 }
 
-// Serve runs the NDJSON JSON-RPC 2.0 loop until stdin EOF or context cancellation,
-// strictly writing only JSON-RPC response lines to w and flushing LedgerStore on exit.
+// Serve runs the NDJSON JSON-RPC 2.0 loop until stdin EOF, context cancellation, or write error,
+// strictly writing only JSON-RPC response lines to w and executing bounded shutdown flushing.
 func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
-	defer func() {
-		if s.opts.Ledger != nil {
-			_ = s.opts.Ledger.Flush(s.nowFn())
-		}
-	}()
+	defer s.shutdown()
 
 	if r == nil || w == nil {
 		return nil
@@ -139,6 +168,60 @@ func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 
 			if errors.Is(res.err, io.EOF) {
 				return nil
+			}
+		}
+	}
+}
+
+// HandleJSONRPC processes a single JSON-RPC 2.0 request line and returns the serialized response
+// (or nil for notifications). Safe for concurrent callers sharing the bounded worker pool.
+func (s *Server) HandleJSONRPC(ctx context.Context, raw []byte) []byte {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	resp, shouldReply := s.handleLine(ctx, trimmed)
+	if !shouldReply {
+		return nil
+	}
+	data, err := json.Marshal(resp)
+	if err != nil {
+		return nil
+	}
+	return data
+}
+
+func (s *Server) shutdown() {
+	s.closing.Store(true)
+
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownBudget)
+	defer cancel()
+
+	// 1. Drain registered Flushers (e.g., SWRCoordinator, AsyncSessionSnapshotStore) within bounded steps.
+	for _, f := range s.opts.Flushers {
+		if f == nil || ctx.Err() != nil {
+			continue
+		}
+		stepCtx, stepCancel := context.WithTimeout(ctx, flusherStepBudget)
+		_ = f.FlushContext(stepCtx)
+		stepCancel()
+	}
+
+	// 2. Flush CostLedger within remaining budget (capped at 150ms lock wait).
+	if s.opts.Ledger != nil && ctx.Err() == nil {
+		ledgerCtx, ledgerCancel := context.WithTimeout(ctx, flusherStepBudget)
+		defer ledgerCancel()
+		if cl, ok := s.opts.Ledger.(contextLedgerFlusher); ok {
+			_ = cl.FlushWithContext(ledgerCtx, s.nowFn())
+		} else {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_ = s.opts.Ledger.Flush(s.nowFn())
+			}()
+			select {
+			case <-done:
+			case <-ledgerCtx.Done():
 			}
 		}
 	}
@@ -324,7 +407,7 @@ func (s *Server) renderSafe(ctx context.Context, stateJSON []byte) (resultText s
 		return "null"
 	}
 
-	cwd := extractThreadCWD(stateJSON)
+	threadKey, cwd := extractThreadMeta(stateJSON)
 	effEnv := make(map[string]string, len(s.opts.BaseEnv)+1)
 	for k, v := range s.opts.BaseEnv {
 		effEnv[k] = v
@@ -335,38 +418,177 @@ func (s *Server) renderSafe(ctx context.Context, stateJSON []byte) (resultText s
 		cwd = effEnv["PWD"]
 	}
 
-	renderCtx, cancel := context.WithTimeout(ctx, s.opts.RenderTimeout)
-	defer cancel()
-
-	out, err := s.opts.Render.Render(renderCtx, port.RenderRequest{
+	req := port.RenderRequest{
 		HostID:   "codex",
 		RawStdin: stateJSON,
 		Env:      effEnv,
 		CWD:      cwd,
 		Format:   "uitree",
-	})
-	if err != nil {
-		return "null"
 	}
-	trimmed := bytes.TrimSpace(out)
-	if len(trimmed) == 0 || !json.Valid(trimmed) {
-		return "null"
+
+	// Non-blocking acquire on bounded worker pool (maxInFlight=2): when full, degrade IMMEDIATELY!
+	select {
+	case s.sem <- struct{}{}:
+	default:
+		return s.degradeFrame(threadKey, req)
 	}
-	return string(trimmed)
+
+	reqSeq := s.seq.Add(1)
+	renderCtx, cancel := context.WithTimeout(ctx, s.opts.RenderTimeout)
+
+	type workerResult struct {
+		text       string
+		expiryMs   int64
+		commitFn   func()
+		validFrame bool
+	}
+	resCh := make(chan workerResult, 1)
+
+	go func() {
+		defer func() {
+			<-s.sem
+		}()
+		var out workerResult
+		defer func() {
+			if recover() != nil {
+				out = workerResult{}
+			}
+			resCh <- out
+		}()
+
+		if dec, ok := s.opts.Render.(port.DeferredCommitRenderUseCase); ok {
+			prep, err := dec.PrepareRender(renderCtx, req)
+			if err != nil {
+				return
+			}
+			trimmed := bytes.TrimSpace(prep.Output)
+			if len(trimmed) > 0 && json.Valid(trimmed) && !bytes.Equal(trimmed, []byte("null")) {
+				out = workerResult{
+					text:       string(trimmed),
+					expiryMs:   prep.NextActivityExpiryUnixMs,
+					commitFn:   prep.Commit,
+					validFrame: true,
+				}
+			}
+			return
+		}
+
+		// Legacy non-deferred RenderUseCase fallback.
+		raw, err := s.opts.Render.Render(renderCtx, req)
+		if err != nil {
+			return
+		}
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) > 0 && json.Valid(trimmed) && !bytes.Equal(trimmed, []byte("null")) {
+			out = workerResult{
+				text:       string(trimmed),
+				validFrame: true,
+			}
+		}
+	}()
+
+	timer := time.NewTimer(s.opts.RenderTimeout)
+	defer timer.Stop()
+
+	select {
+	case res := <-resCh:
+		cancel()
+		if !res.validFrame {
+			return s.degradeFrame(threadKey, req)
+		}
+		// Commit side effects ONLY in the winning branch and ONLY if not shutting down.
+		if !s.closing.Load() {
+			s.storeCachedFrame(threadKey, cachedFrame{
+				text:                 res.text,
+				seq:                  reqSeq,
+				frameExpiresAtUnixMs: res.expiryMs,
+				updatedAt:            s.nowFn(),
+			})
+			if res.commitFn != nil {
+				res.commitFn()
+			}
+		}
+		return res.text
+
+	case <-timer.C:
+		// Hard deadline hit: abandon slow worker immediately (worker NEVER calls commitFn or storeCachedFrame).
+		cancel()
+		return s.degradeFrame(threadKey, req)
+
+	case <-ctx.Done():
+		cancel()
+		return s.degradeFrame(threadKey, req)
+	}
 }
 
-func extractThreadCWD(stateJSON []byte) string {
+func (s *Server) storeCachedFrame(threadKey string, frame cachedFrame) {
+	s.frameMu.Lock()
+	defer s.frameMu.Unlock()
+	if prev, ok := s.frames[threadKey]; ok && frame.seq <= prev.seq {
+		return
+	}
+	if len(s.frames) >= maxCachedFrames {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, f := range s.frames {
+			if oldestKey == "" || f.updatedAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = f.updatedAt
+			}
+		}
+		if oldestKey != "" {
+			delete(s.frames, oldestKey)
+		}
+	}
+	s.frames[threadKey] = frame
+}
+
+func (s *Server) degradeFrame(threadKey string, req port.RenderRequest) string {
+	nowMs := s.nowFn().UnixMilli()
+
+	// 1. Prefer the last valid frame for this thread ONLY if its transient activity has NOT expired.
+	s.frameMu.Lock()
+	cf, hasCached := s.frames[threadKey]
+	s.frameMu.Unlock()
+
+	if hasCached && cf.text != "" && cf.text != "null" {
+		if cf.frameExpiresAtUnixMs == 0 || nowMs < cf.frameExpiresAtUnixMs {
+			return cf.text
+		}
+	}
+
+	// 2. Cached frame absent or past FrameExpiresAtUnixMs: rebuild a clean stdin-only UiTree frame
+	//    (zero external collectors, zero disk writes, zero expired tool chips).
+	if dec, ok := s.opts.Render.(port.DeferredCommitRenderUseCase); ok {
+		if out, err := dec.RenderFallback(req); err == nil {
+			trimmed := bytes.TrimSpace(out)
+			if len(trimmed) > 0 && json.Valid(trimmed) {
+				return string(trimmed)
+			}
+		}
+	}
+	return "null"
+}
+
+func extractThreadMeta(stateJSON []byte) (threadKey, cwd string) {
 	var probe struct {
 		Thread *struct {
+			ID        string `json:"id"`
 			Workspace *struct {
 				CWD string `json:"cwd"`
 			} `json:"workspace"`
 		} `json:"thread"`
 	}
-	if json.Unmarshal(stateJSON, &probe) == nil && probe.Thread != nil && probe.Thread.Workspace != nil {
-		return strings.TrimSpace(probe.Thread.Workspace.CWD)
+	if json.Unmarshal(stateJSON, &probe) == nil && probe.Thread != nil {
+		threadKey = strings.TrimSpace(probe.Thread.ID)
+		if probe.Thread.Workspace != nil {
+			cwd = strings.TrimSpace(probe.Thread.Workspace.CWD)
+		}
 	}
-	return ""
+	if threadKey == "" {
+		threadKey = "default"
+	}
+	return threadKey, cwd
 }
 
 func (s *Server) writeResp(w io.Writer, resp rpcResponse) error {

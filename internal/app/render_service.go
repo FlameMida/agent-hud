@@ -33,6 +33,7 @@ type RenderService struct {
 	quotaSnap     port.QuotaSnapshotStore
 	sessionSnap   port.SessionSnapshotStore
 	hookStore     port.HookEventStore
+	swr           *SWRCoordinator
 	builder       *layout.Builder
 	emitter       port.TargetEmitter
 	namedEmitters map[string]port.TargetEmitter
@@ -80,6 +81,11 @@ func (s *RenderService) SetSessionSnapshotStore(store port.SessionSnapshotStore)
 // SetHookEventStore configures optional lightweight per-session CC/Agy hook sidecar reads.
 func (s *RenderService) SetHookEventStore(store port.HookEventStore) {
 	s.hookStore = store
+}
+
+// SetSWRCoordinator enables domain-scoped SWR caching and circuit breaking for long-lived processes.
+func (s *RenderService) SetSWRCoordinator(swr *SWRCoordinator) {
+	s.swr = swr
 }
 
 // SetNowFn overrides the clock source (primarily for deterministic testing).
@@ -134,6 +140,34 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 // RenderWithMeta executes a single HUD render pass and returns both emitted bytes and
 // render-derived scheduling metadata (such as NextActivityExpiryUnixMs for transient chips).
 func (s *RenderService) RenderWithMeta(ctx context.Context, req port.RenderRequest) (port.RenderResult, error) {
+	prep, err := s.renderCore(ctx, req, false)
+	if err != nil {
+		return port.RenderResult{}, err
+	}
+	return port.RenderResult{
+		Output:                   prep.Output,
+		NextActivityExpiryUnixMs: prep.NextActivityExpiryUnixMs,
+	}, nil
+}
+
+// PrepareRender computes a HUD frame without performing persistence writes (SessionSnapshot,
+// QuotaSnapshot, CostLedger) and returns a Commit callback that the caller invokes ONLY if
+// the request completes within its hard deadline.
+func (s *RenderService) PrepareRender(ctx context.Context, req port.RenderRequest) (port.PreparedRender, error) {
+	return s.renderCore(ctx, req, true)
+}
+
+// RenderFallback synchronously builds a stdin-only fallback frame with zero external collectors,
+// zero custom commands, and zero disk writes.
+func (s *RenderService) RenderFallback(req port.RenderRequest) ([]byte, error) {
+	fbReq := req
+	fbReq.ReadOnly = true
+	fbReq.SkipSnapshot = true
+	res, err := s.RenderWithMeta(context.Background(), fbReq)
+	return res.Output, err
+}
+
+func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, deferCommit bool) (port.PreparedRender, error) {
 	hostID := strings.ToLower(strings.TrimSpace(req.HostID))
 	norm := s.hosts[hostID]
 
@@ -252,6 +286,12 @@ func (s *RenderService) RenderWithMeta(ctx context.Context, req port.RenderReque
 					}
 					resCh <- collectorDone{idx: idx, state: st, ok: ok}
 				}()
+				if s.swr != nil {
+					if swrState, hit := s.swr.Collect(colCtx, c, st, req.ReadOnly); hit {
+						st = swrState
+					}
+					return
+				}
 				_ = c.Collect(colCtx, &st)
 			}(i, col, local)
 		}
@@ -273,6 +313,7 @@ func (s *RenderService) RenderWithMeta(ctx context.Context, req port.RenderReque
 		results := make([]hud.CanonicalState, len(activeCollectors))
 		collected := make([]bool, len(activeCollectors))
 		var customOut map[string]string
+		collectorTimedOut := false
 
 	waitLoop:
 		for remaining > 0 {
@@ -296,14 +337,23 @@ func (s *RenderService) RenderWithMeta(ctx context.Context, req port.RenderReque
 							results[done.idx] = done.state
 							collected[done.idx] = true
 						}
+						remaining--
 					case out := <-customCh:
 						customOut = out
 						customCh = nil
+						remaining--
 					default:
+						if remaining > 0 {
+							collectorTimedOut = true
+						}
 						break waitLoop
 					}
 				}
 			}
+		}
+
+		if deferCommit && collectorTimedOut {
+			return port.PreparedRender{}, context.DeadlineExceeded
 		}
 
 		for i := range activeCollectors {
@@ -340,7 +390,12 @@ func (s *RenderService) RenderWithMeta(ctx context.Context, req port.RenderReque
 	// Skip ALL disk writes when ReadOnly is set or ctx is canceled/expired (Canceled OR DeadlineExceeded).
 	skipWrites := req.ReadOnly || ctx.Err() != nil
 
-	s.applyQuotaAccessMatrix(&state, hostID, activeSet, now, skipWrites)
+	var deferredCommits []func()
+
+	quotaCommit := s.applyQuotaAccessMatrix(&state, hostID, activeSet, now, skipWrites, deferCommit)
+	if quotaCommit != nil {
+		deferredCommits = append(deferredCommits, quotaCommit)
+	}
 
 	if s.ledger != nil && !skipWrites && state.Cost != nil && state.Cost.HasSession {
 		if _, wantCost := activeSet["cost"]; wantCost && (effProfile.ShowDailyEnabled() || effProfile.ShowWeeklyEnabled()) {
@@ -352,7 +407,23 @@ func (s *RenderService) RenderWithMeta(ctx context.Context, req port.RenderReque
 			if hostID != "" {
 				ledgerKey = hostID + ":" + sid
 			}
-			if todayUSD, weekUSD, err := s.ledger.RecordAndSummarize(ledgerKey, state.Cost.SessionUSD, now); err == nil {
+			sessionUSD := state.Cost.SessionUSD
+			if deferCommit {
+				todayUSD, weekUSD, _ := s.ledger.Summarize(now)
+				if todayUSD < sessionUSD {
+					todayUSD = sessionUSD
+				}
+				if weekUSD < todayUSD {
+					weekUSD = todayUSD
+				}
+				state.Cost.TodayUSD = todayUSD
+				state.Cost.HasToday = true
+				state.Cost.WeekUSD = weekUSD
+				state.Cost.HasWeek = true
+				deferredCommits = append(deferredCommits, func() {
+					_, _, _ = s.ledger.RecordAndSummarize(ledgerKey, sessionUSD, now)
+				})
+			} else if todayUSD, weekUSD, err := s.ledger.RecordAndSummarize(ledgerKey, sessionUSD, now); err == nil {
 				state.Cost.TodayUSD = todayUSD
 				state.Cost.HasToday = true
 				state.Cost.WeekUSD = weekUSD
@@ -363,14 +434,21 @@ func (s *RenderService) RenderWithMeta(ctx context.Context, req port.RenderReque
 
 	// Persist lightweight session snapshot for `agent-hud inspect` on non-smoke, writable renders.
 	if s.sessionSnap != nil && !req.SkipSnapshot && !skipWrites {
-		_ = s.sessionSnap.SaveIfChanged(port.SessionSnapshot{
+		snap := port.SessionSnapshot{
 			SchemaVersion:  1,
 			CapturedAtUnix: now.UTC().Unix(),
 			HostID:         hostID,
 			SessionID:      state.Workspace.SessionID,
 			CWD:            state.Workspace.CWD,
-			State:          state,
-		}, now)
+			State:          cloneCanonicalState(state),
+		}
+		if deferCommit {
+			deferredCommits = append(deferredCommits, func() {
+				_ = s.sessionSnap.SaveIfChanged(snap, now)
+			})
+		} else {
+			_ = s.sessionSnap.SaveIfChanged(snap, now)
+		}
 	}
 
 	// 7. Build LayoutIR and attach config recovery notice if global/workspace JSONC was invalid.
@@ -393,17 +471,24 @@ func (s *RenderService) RenderWithMeta(ctx context.Context, req port.RenderReque
 		ir.Notice = notice
 	}
 
+	commitFn := func() {
+		for _, fn := range deferredCommits {
+			fn()
+		}
+	}
+
 	targetEmitter := s.selectEmitter(hostID, req.Format)
 	if targetEmitter == nil {
-		return port.RenderResult{NextActivityExpiryUnixMs: nextExpiryMs}, nil
+		return port.PreparedRender{NextActivityExpiryUnixMs: nextExpiryMs, Commit: commitFn}, nil
 	}
 	out, err := targetEmitter.Emit(ir, effProfile.EffectiveTheme(), widthBudget)
 	if err != nil {
-		return port.RenderResult{NextActivityExpiryUnixMs: nextExpiryMs}, nil
+		return port.PreparedRender{NextActivityExpiryUnixMs: nextExpiryMs, Commit: commitFn}, nil
 	}
-	return port.RenderResult{
+	return port.PreparedRender{
 		Output:                   out,
 		NextActivityExpiryUnixMs: nextExpiryMs,
+		Commit:                   commitFn,
 	}, nil
 }
 
@@ -413,11 +498,12 @@ func (s *RenderService) applyQuotaAccessMatrix(
 	activeSet map[string]struct{},
 	now time.Time,
 	skipWrites bool,
-) {
+	deferCommit bool,
+) func() {
 	// Agy strong/weak API/BYOM mode clears inline subscription buckets and forbids snapshot read/write.
 	if hostID == "agy" && strings.EqualFold(strings.TrimSpace(state.BillingMode), "api") {
 		state.Quotas = nil
-		return
+		return nil
 	}
 
 	ttl := 5 * time.Minute
@@ -448,7 +534,7 @@ func (s *RenderService) applyQuotaAccessMatrix(
 	}
 
 	if s.quotaSnap == nil {
-		return
+		return nil
 	}
 
 	emailHash := ""
@@ -458,7 +544,7 @@ func (s *RenderService) applyQuotaAccessMatrix(
 	scopeKey := hud.QuotaScopeKey(hostID, state.Model.Provider, state.Model.ID, state.BillingMode, emailHash)
 	if scopeKey == "" {
 		// Isolated API mode, unknown Agy billing mode, or third-party gateway: never read/write shared snapshots.
-		return
+		return nil
 	}
 
 	if len(state.Quotas) > 0 {
@@ -467,12 +553,19 @@ func (s *RenderService) applyQuotaAccessMatrix(
 			if state.QuotaObservedAtUnix > 0 {
 				obsAt = time.Unix(state.QuotaObservedAtUnix, 0).UTC()
 			}
-			saveQuotaWithObserved(s.quotaSnap, scopeKey, state.Quotas, obsAt, nowUTC)
-			if hostID == "claude" && scopeKey == "provider-anthropic" {
-				saveQuotaWithObserved(s.quotaSnap, "claude", state.Quotas, obsAt, nowUTC)
+			quotasCopy := append([]hud.QuotaBucket(nil), state.Quotas...)
+			commit := func() {
+				saveQuotaWithObserved(s.quotaSnap, scopeKey, quotasCopy, obsAt, nowUTC)
+				if hostID == "claude" && scopeKey == "provider-anthropic" {
+					saveQuotaWithObserved(s.quotaSnap, "claude", quotasCopy, obsAt, nowUTC)
+				}
 			}
+			if deferCommit {
+				return commit
+			}
+			commit()
 		}
-		return
+		return nil
 	}
 
 	if _, wantQuota := activeSet["quota"]; wantQuota {
@@ -484,6 +577,7 @@ func (s *RenderService) applyQuotaAccessMatrix(
 			}
 		}
 	}
+	return nil
 }
 
 func saveQuotaWithObserved(store port.QuotaSnapshotStore, scopeKey string, quotas []hud.QuotaBucket, observedAt, now time.Time) {
@@ -760,6 +854,7 @@ func mergeCollectorResult(dst, src *hud.CanonicalState) {
 }
 
 var (
-	_ port.RenderUseCase         = (*RenderService)(nil)
-	_ port.RenderWithMetaUseCase = (*RenderService)(nil)
+	_ port.RenderUseCase               = (*RenderService)(nil)
+	_ port.RenderWithMetaUseCase       = (*RenderService)(nil)
+	_ port.DeferredCommitRenderUseCase = (*RenderService)(nil)
 )

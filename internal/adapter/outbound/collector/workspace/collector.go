@@ -41,13 +41,25 @@ type cachedWorkspaceInfo struct {
 }
 
 // Collect populates workspace rule file counts, hooks, and MCP server counts (2s cached).
-func (c *Collector) Collect(_ context.Context, state *hud.CanonicalState) error {
+func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) error {
+	_, _ = c.CollectWithStatus(ctx, state)
+	return nil
+}
+
+// CollectWithStatus executes lightweight workspace inspection and classifies status for SWR.
+func (c *Collector) CollectWithStatus(ctx context.Context, state *hud.CanonicalState) (port.CollectStatus, error) {
 	if state == nil {
-		return nil
+		return port.CollectStatusEmptyOrUnsupported, nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return port.CollectStatusCanceled, nil
 	}
 	cwd := strings.TrimSpace(state.Workspace.CWD)
 	if cwd == "" {
-		return nil
+		return port.CollectStatusEmptyOrUnsupported, nil
+	}
+	if _, err := os.Stat(cwd); err != nil {
+		return port.CollectStatusEmptyOrUnsupported, nil
 	}
 
 	var info cachedWorkspaceInfo
@@ -62,7 +74,7 @@ func (c *Collector) Collect(_ context.Context, state *hud.CanonicalState) error 
 
 	if !hit {
 		info = scanWorkspace(cwd)
-		if c.cache != nil {
+		if c.cache != nil && (ctx == nil || ctx.Err() == nil) {
 			if encoded, err := json.Marshal(info); err == nil {
 				_ = c.cache.WriteAtomic(cacheBucketWorkspace, cwd, encoded)
 			}
@@ -82,8 +94,10 @@ func (c *Collector) Collect(_ context.Context, state *hud.CanonicalState) error 
 		}
 		state.MCP.ServerCount = info.MCPServers
 	}
-	return nil
+	return port.CollectStatusOK, nil
 }
+
+var _ port.StatusCollector = (*Collector)(nil)
 
 func scanWorkspace(cwd string) cachedWorkspaceInfo {
 	var info cachedWorkspaceInfo

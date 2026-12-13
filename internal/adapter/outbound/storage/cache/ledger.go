@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"context"
 	"encoding/json"
 	"math"
 	"os"
@@ -10,28 +11,31 @@ import (
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 const (
-	ledgerFileName     = "daily-cost.json"
-	ledgerLockStaleAge = 2 * time.Second
-	ledgerWriteWindow  = 30 * time.Second
-	ledgerRetainDays   = 14
-	maxSessionsPerDay  = 512
-	maxOverflowTracked = 2048
-	overflowSessionKey = "_overflow"
+	ledgerFileName       = "daily-cost.json"
+	ledgerLockStaleAge   = 2 * time.Second
+	ledgerFlushLockLimit = 150 * time.Millisecond
+	ledgerWriteWindow    = 30 * time.Second
+	ledgerRetainDays     = 14
+	maxSessionsPerDay    = 512
+	maxOverflowTracked   = 2048
+	overflowSessionKey   = "_overflow"
 )
 
 // CostLedger maintains cross-session daily and weekly spend totals with O_EXCL file locking,
 // bounded daily session cardinality, delta-tracked overflow watermarks, 30-second write throttling,
-// and explicit Flush for long-lived daemons.
+// non-blocking long-lived in-memory hot path, and context-bounded Flush.
 type CostLedger struct {
-	cacheDir      string
-	writeThrottle time.Duration
-	mu            sync.Mutex
-	mem           *ledgerPayload
-	overflowSeen  map[string]map[string]float64 // day -> sessionID -> max cumulative USD folded into _overflow
-	dirty         bool
+	cacheDir        string
+	writeThrottle   time.Duration
+	mu              sync.Mutex
+	inMemoryHotPath bool
+	mem             *ledgerPayload
+	overflowSeen    map[string]map[string]float64 // day -> sessionID -> max cumulative USD folded into _overflow
+	dirty           bool
 }
 
 type ledgerPayload struct {
@@ -45,6 +49,17 @@ func NewCostLedger(cacheDir string) *CostLedger {
 		cacheDir:      cacheDir,
 		writeThrottle: ledgerWriteWindow,
 	}
+}
+
+// SetInMemoryHotPath configures long-lived MCP/Daemon mode where RecordAndSummarize updates
+// memory directly with zero file-lock contention and disk persistence is deferred to FlushWithContext.
+func (l *CostLedger) SetInMemoryHotPath(enabled bool) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.inMemoryHotPath = enabled
+	l.mu.Unlock()
 }
 
 // RecordAndSummarize records the session's cumulative USD spend without double-counting
@@ -67,7 +82,16 @@ func (l *CostLedger) RecordAndSummarize(sessionID string, sessionUSD float64, no
 	ledgerPath := filepath.Join(l.cacheDir, ledgerFileName)
 
 	// Load latest state from disk merged with in-memory buffered updates.
-	data := l.loadUnlocked(ledgerPath)
+	// In long-lived in-memory hot-path mode, read disk at most once (cold seed) and never acquire locks on hot path.
+	var data *ledgerPayload
+	if l.inMemoryHotPath {
+		if l.mem == nil {
+			l.mem = l.loadFromDisk(ledgerPath)
+		}
+		data = l.mem
+	} else {
+		data = l.loadUnlocked(ledgerPath)
+	}
 	if data.Days == nil {
 		data.Days = make(map[string]map[string]float64)
 	}
@@ -103,9 +127,15 @@ func (l *CostLedger) RecordAndSummarize(sessionID string, sessionUSD float64, no
 	pruneOldDays(l.overflowSeen, now.UTC(), ledgerRetainDays)
 
 	todayUSD, weekUSD = summarizeDays(data.Days, now.UTC())
-	l.mem = cloneLedger(data)
+	if !l.inMemoryHotPath {
+		l.mem = cloneLedger(data)
+	}
 	if changed {
 		l.dirty = true
+	}
+
+	if l.inMemoryHotPath {
+		return todayUSD, weekUSD, nil
 	}
 
 	// Decide whether to flush to disk: always write on brand-new session/file,
@@ -125,9 +155,35 @@ func (l *CostLedger) RecordAndSummarize(sessionID string, sessionUSD float64, no
 // Flush persists any buffered in-memory ledger updates under file lock.
 // Intended to be called before a long-lived companion daemon exits cleanly.
 func (l *CostLedger) Flush(now time.Time) error {
+	return l.FlushWithContext(context.Background(), now)
+}
+
+// FlushWithContext persists buffered in-memory ledger updates with a file-lock budget capped at
+// min(150ms, remaining ctx deadline) so EOF shutdown never stalls on external lock contention.
+func (l *CostLedger) FlushWithContext(ctx context.Context, now time.Time) error {
 	if l == nil || l.cacheDir == "" {
 		return nil
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	lockWait := ledgerFlushLockLimit
+	if ctx != nil {
+		if dl, ok := ctx.Deadline(); ok {
+			rem := time.Until(dl)
+			if rem <= 0 {
+				return ctx.Err()
+			}
+			if rem < lockWait {
+				lockWait = rem
+			}
+		}
+	}
+
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -135,9 +191,16 @@ func (l *CostLedger) Flush(now time.Time) error {
 		return nil
 	}
 	ledgerPath := filepath.Join(l.cacheDir, ledgerFileName)
-	_, _, err := l.persistUnlocked(ledgerPath, now, 250*time.Millisecond, "", "")
+	_, _, err := l.persistUnlocked(ledgerPath, now, lockWait, "", "")
 	return err
 }
+
+// FlushContext satisfies port.Flusher by delegating to FlushWithContext using time.Now.
+func (l *CostLedger) FlushContext(ctx context.Context) error {
+	return l.FlushWithContext(ctx, time.Now())
+}
+
+var _ port.Flusher = (*CostLedger)(nil)
 
 // Summarize returns read-only daily and 7-day rolling spend totals plus distinct session count.
 func (l *CostLedger) Summarize(now time.Time) (todayUSD, weekUSD float64, sessionCount int) {

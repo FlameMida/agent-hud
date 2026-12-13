@@ -3,6 +3,7 @@ package sysmem
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"runtime"
@@ -39,8 +40,20 @@ func (c *Collector) RequiredBy() []string { return []string{"memory"} }
 
 // Collect populates state.Memory with used/total memory ratio, silently omitting on failure.
 func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) error {
+	_, _ = c.CollectWithStatus(ctx, state)
+	return nil
+}
+
+// CollectWithStatus probes host memory usage and classifies the outcome for SWR.
+func (c *Collector) CollectWithStatus(ctx context.Context, state *hud.CanonicalState) (port.CollectStatus, error) {
 	if state == nil {
-		return nil
+		return port.CollectStatusEmptyOrUnsupported, nil
+	}
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		return port.CollectStatusEmptyOrUnsupported, nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return port.CollectStatusCanceled, nil
 	}
 
 	if c.cache != nil {
@@ -48,23 +61,28 @@ func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) erro
 			var ratio hud.MetricRatio
 			if json.Unmarshal(raw, &ratio) == nil && ratio.HasPct {
 				state.Memory = &ratio
-				return nil
+				return port.CollectStatusOK, nil
 			}
 		}
 	}
 
 	ratio, ok := probeMemory(ctx)
 	if !ok {
-		return nil
+		if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
+			return port.CollectStatusCanceled, nil
+		}
+		return port.CollectStatusFailedOrTimeout, nil
 	}
 	state.Memory = &ratio
-	if c.cache != nil {
+	if c.cache != nil && (ctx == nil || ctx.Err() == nil) {
 		if encoded, err := json.Marshal(ratio); err == nil {
 			_ = c.cache.WriteAtomic(cacheBucketSysmem, "host", encoded)
 		}
 	}
-	return nil
+	return port.CollectStatusOK, nil
 }
+
+var _ port.StatusCollector = (*Collector)(nil)
 
 func probeMemory(ctx context.Context) (hud.MetricRatio, bool) {
 	switch runtime.GOOS {

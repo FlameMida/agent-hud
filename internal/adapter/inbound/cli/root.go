@@ -66,6 +66,7 @@ type Deps struct {
 	Translator  port.Translator
 	ConfigStore port.ConfigStore
 	Ledger      port.LedgerStore
+	Flushers    []port.Flusher
 	IsTTY       func(in io.Reader, out io.Writer) bool
 	RunStudio   func(ctx context.Context, deps tui.Deps, opts tui.StudioOptions, in io.Reader, out io.Writer) (bool, error)
 	RunWizard   func(ctx context.Context, deps tui.Deps, opts tui.WizardOptions, in io.Reader, out io.Writer) (tui.WizardResult, error)
@@ -82,73 +83,25 @@ func NewRunner(deps Deps) *Runner {
 	return &Runner{deps: deps}
 }
 
-// NewDefaultRunner constructs the full hexagonal dependency graph from env (shared by main and tests).
-func NewDefaultRunner(env map[string]string) *Runner {
-	hosts := map[string]port.HostNormalizer{
-		"claude": claude.NewNormalizer(),
-		"agy":    agy.NewNormalizer(),
-		"pi":     pi.NewNormalizer(),
-		"codex":  codex.NewNormalizer(),
-	}
-	cfgDir := paths.ConfigDir(env)
-	cacheDir := paths.CacheDir(env)
-	binPath := paths.StableBinaryPath(env)
-
-	emitter := ansi.NewEmitter()
-	uiEmitter := uitree.NewEmitter()
-	tr, _ := i18n.NewEmbedTranslator(filepath.Join(cfgDir, "locales"))
-	cfgStore := jsonc.NewStore(cfgDir)
-	settingsStore := settings.NewJSONSettingsStore(
-		settings.WithEnv(env),
-		settings.WithEmbeddedPiPackage(agenthud.PiPackageFS, Version),
-	)
-	fileCache := cache.NewFileCache(cacheDir)
-	ledger := cache.NewCostLedger(cacheDir)
-	quotaSnap := cache.NewQuotaSnapshotStore(cacheDir, quotaSnapshotTTL)
-	sessionSnap := cache.NewSessionSnapshotStore(cacheDir)
-	builder := layout.NewBuilder(tr)
-
-	collectors := []port.Collector{
-		gitcol.NewCollector(fileCache, gitCmdTimeout),
-		transcript.NewCollector(fileCache),
-		workspace.NewCollector(fileCache),
-		sysmem.NewCollector(fileCache),
-	}
-
-	renderSvc := app.NewRenderService(hosts, cfgStore, collectors, ledger, quotaSnap, builder, emitter, tr)
-	renderSvc.SetCustomSegmentRunner(custom.NewRunner(fileCache))
-	renderSvc.SetNamedEmitter("uitree", uiEmitter)
-	renderSvc.SetSessionSnapshotStore(sessionSnap)
-	previewSvc := app.NewPreviewService(cfgStore, builder, emitter, tr)
-	previewSvc.SetNamedEmitter("uitree", uiEmitter)
-	configSvc := app.NewConfigService(cfgStore)
-	doctorSvc := app.NewDoctorService(Version, cfgStore, renderSvc, settingsStore)
-	doctorSvc.SetDaemonProber(daemonProberFunc(func(ctx context.Context) (port.DaemonCheck, error) {
-		return daemon.Probe(ctx, paths.RuntimeSocketPath(env), 150*time.Millisecond)
-	}))
-	wireSvc := app.NewWireService(settingsStore, binPath)
-	inspectSvc := app.NewInspectService(sessionSnap, collectors, ledger, quotaSnap)
-
-	return NewRunner(Deps{
-		Render:      renderSvc,
-		Preview:     previewSvc,
-		Config:      configSvc,
-		Doctor:      doctorSvc,
-		Wire:        wireSvc,
-		Inspect:     inspectSvc,
-		Translator:  tr,
-		ConfigStore: cfgStore,
-		Ledger:      ledger,
-		IsTTY:       isInteractiveTTY,
-		RunStudio:   tui.RunStudio,
-		RunWizard:   tui.RunWizard,
-		RunInspect:  tui.RunInspect,
-	})
+type renderPipeline struct {
+	cfgStore    *jsonc.Store
+	ledger      *cache.CostLedger
+	quotaSnap   *cache.QuotaSnapshotStore
+	sessionSnap port.SessionSnapshotStore
+	hookStore   *cache.HookEventStore
+	collectors  []port.Collector
+	renderSvc   *app.RenderService
+	builder     *layout.Builder
+	emitter     port.TargetEmitter
+	uiEmitter   port.TargetEmitter
+	tr          port.Translator
+	flushers    []port.Flusher
 }
 
-// newFastRenderRunner constructs only the minimal dependency graph needed for hot-path
-// `render`, `daemon`, and `mcp` commands (skipping preview/config/doctor/wire/inspect/settings).
-func newFastRenderRunner(env map[string]string, singleHost string) *Runner {
+// buildRenderPipeline is the unified render assembly shared by NewDefaultRunner and newFastRenderRunner.
+// When longLived is true (daemon/mcp), it performs startup orphan sweeping and mounts SWRCoordinator,
+// AsyncSessionSnapshotStore, and non-blocking in-memory CostLedger hot-path updates.
+func buildRenderPipeline(env map[string]string, singleHost string, longLived bool) *renderPipeline {
 	hosts := make(map[string]port.HostNormalizer, 4)
 	switch strings.ToLower(strings.TrimSpace(singleHost)) {
 	case "claude":
@@ -168,6 +121,15 @@ func newFastRenderRunner(env map[string]string, singleHost string) *Runner {
 
 	cfgDir := paths.ConfigDir(env)
 	cacheDir := paths.CacheDir(env)
+	dataDir := paths.DataDir(env)
+
+	if longLived {
+		_ = paths.SweepOrphans(paths.SweepDirs{
+			CacheDir:  cacheDir,
+			DataDir:   dataDir,
+			ConfigDir: cfgDir,
+		}, time.Now())
+	}
 
 	emitter := ansi.NewEmitter()
 	uiEmitter := uitree.NewEmitter()
@@ -176,26 +138,119 @@ func newFastRenderRunner(env map[string]string, singleHost string) *Runner {
 	fileCache := cache.NewFileCache(cacheDir)
 	ledger := cache.NewCostLedger(cacheDir)
 	quotaSnap := cache.NewQuotaSnapshotStore(cacheDir, quotaSnapshotTTL)
-	sessionSnap := cache.NewSessionSnapshotStore(cacheDir)
+	hookStore := cache.NewHookEventStore(cacheDir)
+	diskSessionSnap := cache.NewSessionSnapshotStore(cacheDir)
+	var sessionSnap port.SessionSnapshotStore = diskSessionSnap
+	var flushers []port.Flusher
 	builder := layout.NewBuilder(tr)
 
 	collectors := []port.Collector{
 		gitcol.NewCollector(fileCache, gitCmdTimeout),
-		transcript.NewCollector(fileCache),
+		transcript.NewCollector(fileCache, transcript.WithEnv(env)),
 		workspace.NewCollector(fileCache),
 		sysmem.NewCollector(fileCache),
+	}
+
+	if longLived {
+		ledger.SetInMemoryHotPath(true)
+		asyncSnap := cache.NewAsyncSessionSnapshotStore(diskSessionSnap, time.Now)
+		sessionSnap = asyncSnap
+		swr := app.NewSWRCoordinator(collectors, time.Now)
+		flushers = append(flushers, swr, asyncSnap)
+
+		renderSvc := app.NewRenderService(hosts, cfgStore, collectors, ledger, quotaSnap, builder, emitter, tr)
+		renderSvc.SetCustomSegmentRunner(custom.NewRunner(fileCache))
+		renderSvc.SetNamedEmitter("uitree", uiEmitter)
+		renderSvc.SetSessionSnapshotStore(sessionSnap)
+		renderSvc.SetHookEventStore(hookStore)
+		renderSvc.SetSWRCoordinator(swr)
+
+		return &renderPipeline{
+			cfgStore:    cfgStore,
+			ledger:      ledger,
+			quotaSnap:   quotaSnap,
+			sessionSnap: sessionSnap,
+			hookStore:   hookStore,
+			collectors:  collectors,
+			renderSvc:   renderSvc,
+			builder:     builder,
+			emitter:     emitter,
+			uiEmitter:   uiEmitter,
+			tr:          tr,
+			flushers:    flushers,
+		}
 	}
 
 	renderSvc := app.NewRenderService(hosts, cfgStore, collectors, ledger, quotaSnap, builder, emitter, tr)
 	renderSvc.SetCustomSegmentRunner(custom.NewRunner(fileCache))
 	renderSvc.SetNamedEmitter("uitree", uiEmitter)
 	renderSvc.SetSessionSnapshotStore(sessionSnap)
+	renderSvc.SetHookEventStore(hookStore)
+
+	return &renderPipeline{
+		cfgStore:    cfgStore,
+		ledger:      ledger,
+		quotaSnap:   quotaSnap,
+		sessionSnap: sessionSnap,
+		hookStore:   hookStore,
+		collectors:  collectors,
+		renderSvc:   renderSvc,
+		builder:     builder,
+		emitter:     emitter,
+		uiEmitter:   uiEmitter,
+		tr:          tr,
+		flushers:    flushers,
+	}
+}
+
+// NewDefaultRunner constructs the full hexagonal dependency graph from env (shared by main and tests).
+func NewDefaultRunner(env map[string]string) *Runner {
+	p := buildRenderPipeline(env, "", false)
+	binPath := paths.StableBinaryPath(env)
+	settingsStore := settings.NewJSONSettingsStore(
+		settings.WithEnv(env),
+		settings.WithEmbeddedPiPackage(agenthud.PiPackageFS, Version),
+	)
+
+	previewSvc := app.NewPreviewService(p.cfgStore, p.builder, p.emitter, p.tr)
+	previewSvc.SetNamedEmitter("uitree", p.uiEmitter)
+	configSvc := app.NewConfigService(p.cfgStore)
+	doctorSvc := app.NewDoctorService(Version, p.cfgStore, p.renderSvc, settingsStore)
+	doctorSvc.SetDaemonProber(daemonProberFunc(func(ctx context.Context) (port.DaemonCheck, error) {
+		return daemon.Probe(ctx, paths.RuntimeSocketPath(env), 150*time.Millisecond)
+	}))
+	wireSvc := app.NewWireService(settingsStore, binPath)
+	inspectSvc := app.NewInspectService(p.sessionSnap, p.collectors, p.ledger, p.quotaSnap)
+	inspectSvc.SetHookEventStore(p.hookStore)
 
 	return NewRunner(Deps{
-		Render:      renderSvc,
-		Translator:  tr,
-		ConfigStore: cfgStore,
-		Ledger:      ledger,
+		Render:      p.renderSvc,
+		Preview:     previewSvc,
+		Config:      configSvc,
+		Doctor:      doctorSvc,
+		Wire:        wireSvc,
+		Inspect:     inspectSvc,
+		Translator:  p.tr,
+		ConfigStore: p.cfgStore,
+		Ledger:      p.ledger,
+		Flushers:    p.flushers,
+		IsTTY:       isInteractiveTTY,
+		RunStudio:   tui.RunStudio,
+		RunWizard:   tui.RunWizard,
+		RunInspect:  tui.RunInspect,
+	})
+}
+
+// newFastRenderRunner constructs only the minimal dependency graph needed for hot-path
+// `render`, `daemon`, and `mcp` commands (skipping preview/config/doctor/wire/inspect/settings).
+func newFastRenderRunner(env map[string]string, singleHost string, longLived bool) *Runner {
+	p := buildRenderPipeline(env, singleHost, longLived)
+	return NewRunner(Deps{
+		Render:      p.renderSvc,
+		Translator:  p.tr,
+		ConfigStore: p.cfgStore,
+		Ledger:      p.ledger,
+		Flushers:    p.flushers,
 	})
 }
 
@@ -220,13 +275,13 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 			_, _ = fmt.Fprintf(stdout, "agent-hud %s\n", Version)
 			return 0
 		case "render":
-			return newFastRenderRunner(env, extractHostFlag(args[1:])).Run(ctx, args, stdin, stdout, stderr, env)
+			return newFastRenderRunner(env, extractHostFlag(args[1:]), false).Run(ctx, args, stdin, stdout, stderr, env)
 		case "hook":
 			return runHook(ctx, args[1:], stdin, stdout, env)
 		case "daemon":
-			return newFastRenderRunner(env, "").Run(ctx, args, stdin, stdout, stderr, env)
+			return newFastRenderRunner(env, "", true).Run(ctx, args, stdin, stdout, stderr, env)
 		case "mcp":
-			return newFastRenderRunner(env, "codex").Run(ctx, args, stdin, stdout, stderr, env)
+			return newFastRenderRunner(env, "codex", true).Run(ctx, args, stdin, stdout, stderr, env)
 		}
 	}
 	return NewDefaultRunner(env).Run(ctx, args, stdin, stdout, stderr, env)
@@ -915,10 +970,25 @@ func (r *Runner) runDaemon(ctx context.Context, args []string, stderr io.Writer,
 		Env:         env,
 	})
 	if err := srv.Run(sigCtx); err != nil {
+		r.flushAll()
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
+	r.flushAll()
 	return 0
+}
+
+func (r *Runner) flushAll() {
+	if len(r.deps.Flushers) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	for _, f := range r.deps.Flushers {
+		if f != nil {
+			_ = f.FlushContext(ctx)
+		}
+	}
 }
 
 func (r *Runner) runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
@@ -936,10 +1006,11 @@ func (r *Runner) runMCP(ctx context.Context, args []string, stdin io.Reader, std
 	defer stop()
 
 	srv := mcp.NewServer(mcp.Options{
-		Version: Version,
-		Render:  r.deps.Render,
-		Ledger:  r.deps.Ledger,
-		BaseEnv: env,
+		Version:  Version,
+		Render:   r.deps.Render,
+		Ledger:   r.deps.Ledger,
+		Flushers: r.deps.Flushers,
+		BaseEnv:  env,
 	})
 	if err := srv.Serve(sigCtx, stdin, stdout); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())

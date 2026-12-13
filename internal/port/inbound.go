@@ -58,6 +58,22 @@ type RenderWithMetaUseCase interface {
 	RenderWithMeta(ctx context.Context, req RenderRequest) (RenderResult, error)
 }
 
+// PreparedRender holds a computed HUD frame and a deferred commit callback.
+// Discarding PreparedRender without calling Commit guarantees zero disk writes or ledger updates.
+type PreparedRender struct {
+	Output                   []byte
+	NextActivityExpiryUnixMs int64
+	Commit                   func()
+}
+
+// DeferredCommitRenderUseCase is an optional extension of RenderUseCase separating read-only
+// frame computation from persistence side effects so hard-deadline servers (e.g., MCP 220ms)
+// can abandon slow renders with zero late writes and build instant stdin-only fallback frames.
+type DeferredCommitRenderUseCase interface {
+	PrepareRender(ctx context.Context, req RenderRequest) (PreparedRender, error)
+	RenderFallback(req RenderRequest) ([]byte, error)
+}
+
 // PreviewRequest configures an offline HUD preview render.
 type PreviewRequest struct {
 	HostID        string

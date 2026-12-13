@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	json "encoding/json/v2"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -104,13 +105,22 @@ func (c *Collector) resolvePath(state *hud.CanonicalState) string {
 // Collect scans only newly appended bytes of the resolved transcript/rollout file, resetting
 // automatically when truncated/rewritten or when upgrading from legacy v1 cursors.
 func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) error {
+	_, _ = c.CollectWithStatus(ctx, state)
+	return nil
+}
+
+// CollectWithStatus executes incremental transcript/rollout scanning and classifies the outcome for SWR.
+func (c *Collector) CollectWithStatus(ctx context.Context, state *hud.CanonicalState) (port.CollectStatus, error) {
 	c.lastBytesRead.Store(0)
 	if state == nil {
-		return nil
+		return port.CollectStatusEmptyOrUnsupported, nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return port.CollectStatusCanceled, nil
 	}
 	path := c.resolvePath(state)
 	if path == "" {
-		return nil
+		return port.CollectStatusEmptyOrUnsupported, nil
 	}
 	// Persist resolved canonical path back onto state for downstream SWR/diagnostics.
 	if state.Workspace.TranscriptPath == "" {
@@ -119,19 +129,22 @@ func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) erro
 
 	f, err := os.Open(path)
 	if err != nil {
-		return nil
+		if errors.Is(err, os.ErrNotExist) {
+			return port.CollectStatusEmptyOrUnsupported, nil
+		}
+		return port.CollectStatusFailedOrTimeout, err
 	}
 	defer func() { _ = f.Close() }()
 
 	fi, err := f.Stat()
 	if err != nil || fi.IsDir() {
-		return nil
+		return port.CollectStatusEmptyOrUnsupported, nil
 	}
 	fileSize := fi.Size()
 	inode := fileInode(fi)
 	prefixSHA, err := computePrefixSHA256(f, fileSize)
 	if err != nil {
-		return nil
+		return port.CollectStatusFailedOrTimeout, err
 	}
 
 	cur := newEmptyCursor(inode, prefixSHA)
@@ -148,11 +161,11 @@ func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) erro
 
 	if startOffset < fileSize {
 		if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
-			return nil
+			return port.CollectStatusFailedOrTimeout, err
 		}
 		reader := bufio.NewReaderSize(f, 64*1024)
 		var scanned int64
-		for ctx.Err() == nil {
+		for ctx == nil || ctx.Err() == nil {
 			line, readErr := reader.ReadBytes('\n')
 			if len(line) > 0 {
 				scanned += int64(len(line))
@@ -166,6 +179,13 @@ func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) erro
 			}
 		}
 		c.lastBytesRead.Store(scanned)
+	}
+
+	if ctx != nil && ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return port.CollectStatusCanceled, nil
+		}
+		return port.CollectStatusFailedOrTimeout, ctx.Err()
 	}
 
 	now := time.Now()
@@ -183,10 +203,12 @@ func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) erro
 	cur.PrefixSHA256 = prefixSHA
 	cur.applyToState(state, sub, now)
 
-	if c.cache != nil {
+	if c.cache != nil && (ctx == nil || ctx.Err() == nil) {
 		if encoded, mErr := json.Marshal(cur); mErr == nil {
 			_ = c.cache.WriteAtomic(cacheBucketTranscript, path, encoded)
 		}
 	}
-	return nil
+	return port.CollectStatusOK, nil
 }
+
+var _ port.StatusCollector = (*Collector)(nil)

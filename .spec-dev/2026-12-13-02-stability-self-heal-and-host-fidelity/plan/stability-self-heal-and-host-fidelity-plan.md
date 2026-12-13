@@ -470,7 +470,7 @@
   - `mcp.Server`（`DefaultRenderTimeout = 220 * time.Millisecond` 内部竞争截止、满池即降级、计算/提交解耦、500ms 有界退场）
   - `cli.buildRenderPipeline(env map[string]string, singleHost string, longLived bool)`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - 在 `internal/app/swr_coordinator_test.go` 编写：
     - `TestSWRDomainScopedCircuitBreakerAndColdFirstProbe`：Git 采集器对同一 `repoRoot` 连续 3 次返回 `StatusFailedOrTimeout` → 第 4 次在 30s 内零等待跳过，30s 后单次半开探测恢复；`StatusDegraded`/`StatusEmptyOrUnsupported` 不触发熔断；冷未命中在预算内首采返回真实结果（兼容 `HOT_DAEMON_OK`）；不同会话共享同一 `repoRoot` 缓存。
   - 在 `internal/adapter/inbound/mcp/deadline_isolation_test.go` 编写：
@@ -478,25 +478,25 @@
     - `TestMCPFallbackFrameRespectsActivityExpiry`：连续超时场景下推进时间超过 `FrameExpiresAtUnixMs` → 降级帧重建为干净 stdin 帧，不再重放已过期完成工具芯片。
     - `TestMCPEOFShutdownCompletesWithin500msUnderLedgerLockContention`：高频轮询 10 次后（另挂占用外部账本锁），关闭 stdin → `Serve` 在 `<= 500ms` 内返回且已接受提交的快照已 flush。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/app ./internal/adapter/inbound/mcp -run "TestSWRDomainScoped|TestMCPHardDeadline|TestMCPFallbackFrame|TestMCPEOFShutdown"`
   预期：编译/断言失败（`SWRCoordinator` 未实现、MCP 仍同步阻塞且超时后允许迟到写盘）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 在四个采集器上补充 `CollectWithStatus(ctx, state) (port.CollectStatus, error)`，保持原 `Collect` 签名和 `git/collector_test.go` 降级 `err == nil` 行为不变。
   - 实现 `app/swr_coordinator.go`：数据域 key 解析、64 项容量与 10m 闲置回收、freshTTL（Git 3s/Workspace 10s/SysMem 5s）与 maxStale 60s、冷首采、后台单飞刷新（单调版本防旧覆新）与 3 次/30s 熔断。
   - 更新 `cache/ledger.go`：支持长驻纯内存热路径更新与带 context 超时的 `FlushWithContext`（150ms 锁预算）。
   - 重构 `mcp/server.go` 与 `app/render_service.go` 延迟提交模式：入站有界池 `maxInFlight=2`（满池即降级）、`220ms` 竞争、`abandoned atomic.Bool` 严禁迟到提交、缓存帧携带 `FrameExpiresAtUnixMs`、EOF/SIGTERM 统一有序关闭（`<= 450ms` 排空预算）。
   - 在 `cli/root.go` 抽出 `buildRenderPipeline` 统一 `NewDefaultRunner` 与 `newFastRenderRunner`（`mcp`/`daemon` 传 `longLived=true` 挂载 `SWRCoordinator`、异步快照、长驻内存账本与启动孤儿清扫）。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/adapter/outbound/collector/... ./internal/adapter/outbound/storage/cache ./internal/app ./internal/adapter/inbound/mcp && go vet ./...`
   预期：全部新增与既有测试通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T10): add domain-scoped SWR, circuit breaker, decoupled 220ms MCP deadline, and non-blocking ledger flush"`
 
-红转绿记录：
+红转绿记录：先行红绿。红态：`app` 与 `mcp` 新增测试因 `NewSWRCoordinator`/`SetInMemoryHotPath`/`Flushers`/`HandleJSONRPC` 未实现编译失败；实现后初跑由 TDD 捕到一处真实缺陷：`PrepareRender` 在内部采集器超时后仍返回无错结果导致 MCP 误提交并覆写合法缓存帧，已补充 `deferCommit && collectorTimedOut` 返回 `context.DeadlineExceeded` 强制降级与零提交；绿态：11 包（`collector/...`/`cache`/`app`/`mcp`/`daemon`/`cli`/`internal`）87/87 测试（含 `-race` 与 `HOT_DAEMON_OK`）+ `go vet ./...` 全绿。
 
 ---
 
