@@ -124,6 +124,14 @@ func validateProfileRecursive(p Profile, targetProject bool, inHostOverride bool
 		return fmt.Errorf("%scost.fxRateCNY must be > 0", prefix)
 	}
 
+	// Behavior
+	if p.Behavior.ActivityRetentionSec != nil {
+		v := *p.Behavior.ActivityRetentionSec
+		if v < 0 || v > 60 {
+			return fmt.Errorf("%sbehavior.activityRetentionSec must be integer 0..60", prefix)
+		}
+	}
+
 	// CustomSegments
 	if len(p.CustomSegments) > 0 {
 		if targetProject {
@@ -379,6 +387,11 @@ func isKnownPath(parts []string) bool {
 			return true
 		}
 		return false
+	case "behavior":
+		if len(parts) == 2 && parts[1] == "activityRetentionSec" {
+			return true
+		}
+		return false
 	case "customSegments":
 		if len(parts) == 2 && parts[1] != "" {
 			return true
@@ -539,6 +552,15 @@ func validatePartsAndCoerce(parts []string, raw string) (any, error) {
 				}
 				return b, nil
 			}
+		}
+
+	case "behavior":
+		if len(parts) == 2 && parts[1] == "activityRetentionSec" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 0 || n > 60 {
+				return nil, fmt.Errorf("behavior.activityRetentionSec must be integer 0..60")
+			}
+			return n, nil
 		}
 
 	case "customSegments":

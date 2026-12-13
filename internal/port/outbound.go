@@ -50,6 +50,24 @@ type Collector interface {
 	Collect(ctx context.Context, state *hud.CanonicalState) error
 }
 
+// CollectStatus classifies the outcome of an optional StatusCollector probe for SWR/circuit breaking.
+type CollectStatus string
+
+const (
+	CollectStatusOK                 CollectStatus = "ok"
+	CollectStatusEmptyOrUnsupported CollectStatus = "empty_or_unsupported"
+	CollectStatusDegraded           CollectStatus = "degraded"
+	CollectStatusFailedOrTimeout    CollectStatus = "failed_or_timeout"
+	CollectStatusCanceled           CollectStatus = "canceled"
+)
+
+// StatusCollector is an optional extension of Collector distinguishing real errors/timeouts
+// from benign empty/degraded results so SWR circuit breakers never trip on non-git workspaces.
+type StatusCollector interface {
+	Collector
+	CollectWithStatus(ctx context.Context, state *hud.CanonicalState) (CollectStatus, error)
+}
+
 // CustomSegmentRunner dynamically executes globally configured customSegments
 // matching the current viewport's active segment set.
 type CustomSegmentRunner interface {
@@ -65,10 +83,11 @@ type LedgerStore interface {
 
 // ScopedQuotaSnapshot represents a cached local quota snapshot for a host or provider scope.
 type ScopedQuotaSnapshot struct {
-	ScopeKey    string            `json:"scopeKey"`
-	SavedAtUnix int64             `json:"savedAtUnix"`
-	Stale       bool              `json:"stale"`
-	Quotas      []hud.QuotaBucket `json:"quotas"`
+	ScopeKey       string            `json:"scopeKey"`
+	SavedAtUnix    int64             `json:"savedAtUnix"`
+	ObservedAtUnix int64             `json:"observedAtUnix,omitempty"`
+	Stale          bool              `json:"stale"`
+	Quotas         []hud.QuotaBucket `json:"quotas"`
 }
 
 // QuotaSnapshotStore persists and retrieves recent local quota snapshots by scope key (provider or host).
@@ -102,6 +121,9 @@ type HostWireStatus struct {
 	SettingsPath  string `json:"settingsPath"`
 	Wired         bool   `json:"wired"`
 	ForeignOwner  bool   `json:"foreignOwner"`
+	Ownership     string `json:"ownership,omitempty"`
+	HooksWired    bool   `json:"hooksWired,omitempty"`
+	HooksPath     string `json:"hooksPath,omitempty"`
 	Command       string `json:"command,omitempty"`
 	BackupExists  bool   `json:"backupExists"`
 	StatusMessage string `json:"statusMessage,omitempty"`
@@ -110,6 +132,89 @@ type HostWireStatus struct {
 // DaemonProber performs read-only companion daemon health probes without starting a daemon.
 type DaemonProber interface {
 	Probe(ctx context.Context) (DaemonCheck, error)
+}
+
+// DaemonShutdownResult describes the outcome of a version-arbitrated, OS-peer-verified daemon shutdown check.
+type DaemonShutdownResult struct {
+	Action        string `json:"action"` // "shutdown" | "removed_stale_socket" | "skipped" | "failed"
+	RunningBefore bool   `json:"runningBefore"`
+	DaemonVersion string `json:"daemonVersion,omitempty"`
+	PID           int    `json:"pid,omitempty"`
+	Method        string `json:"method,omitempty"` // "ipc_shutdown" | "verified_pid" | "stale_socket" | ""
+	Message       string `json:"message,omitempty"`
+}
+
+// DaemonController performs safe, version-arbitrated and OS-peer-verified companion daemon shutdowns.
+type DaemonController interface {
+	ShutdownIfOutdated(ctx context.Context, expectedVersion string) (DaemonShutdownResult, error)
+}
+
+// Flusher drains buffered asynchronous persistence within the caller's context deadline.
+type Flusher interface {
+	FlushContext(ctx context.Context) error
+}
+
+// HookEvent represents a single allowlisted, redacted host hook lifecycle event.
+type HookEvent struct {
+	HostID          string `json:"hostId"`
+	SessionID       string `json:"sessionId"`
+	Event           string `json:"event"`
+	TimestampUnixMs int64  `json:"timestampUnixMs"`
+	ToolID          string `json:"toolId,omitempty"`
+	ToolName        string `json:"toolName,omitempty"`
+	Target          string `json:"target,omitempty"`
+	Category        string `json:"category,omitempty"` // "tool" | "mcp" | "agent"
+	IsMCP           bool   `json:"isMcp,omitempty"`
+	HasError        bool   `json:"hasError,omitempty"`
+	AgentID         string `json:"agentId,omitempty"`
+	AgentRole       string `json:"agentRole,omitempty"`
+	FullyIdle       *bool  `json:"fullyIdle,omitempty"`
+	CWD             string `json:"cwd,omitempty"`
+	TranscriptPath  string `json:"transcriptPath,omitempty"`
+	ModelName       string `json:"modelName,omitempty"`
+}
+
+// HookCompletedRecord records one completed tool/MCP/agent event for watermark deduplication.
+type HookCompletedRecord struct {
+	ID              string `json:"id"`
+	Name            string `json:"name,omitempty"`
+	Target          string `json:"target,omitempty"`
+	Category        string `json:"category"` // "tool" | "mcp" | "agent"
+	IsMCP           bool   `json:"isMcp,omitempty"`
+	HasError        bool   `json:"hasError,omitempty"`
+	StartedAtUnixMs int64  `json:"startedAtUnixMs,omitempty"`
+	CompletedAtMs   int64  `json:"completedAtUnixMs"`
+}
+
+// HookActiveAgent tracks one currently running subagent reported via hooks.
+type HookActiveAgent struct {
+	ID              string `json:"id"`
+	Role            string `json:"role,omitempty"`
+	StartedAtUnixMs int64  `json:"startedAtUnixMs,omitempty"`
+}
+
+// HookSessionState is the per-session atomic sidecar persisted under <cacheDir>/hooks/.
+type HookSessionState struct {
+	SchemaVersion    int                   `json:"schemaVersion"`
+	HostID           string                `json:"hostId"`
+	SessionID        string                `json:"sessionId"`
+	UpdatedAtUnixMs  int64                 `json:"updatedAtUnixMs"`
+	ActiveTools      []hud.ToolChip        `json:"activeTools,omitempty"`
+	ActiveAgents     []HookActiveAgent     `json:"activeAgents,omitempty"`
+	CompletedEvents  []HookCompletedRecord `json:"completedEvents,omitempty"`
+	Tombstones       map[string]int64      `json:"tombstones,omitempty"`
+	PendingConfirm   bool                  `json:"pendingConfirm,omitempty"`
+	PendingConfirmAt int64                 `json:"pendingConfirmAtUnixMs,omitempty"`
+	ToolsCompleted   int                   `json:"toolsCompleted,omitempty"`
+	MCPCompleted     int                   `json:"mcpCompleted,omitempty"`
+	MCPErrors        int                   `json:"mcpErrors,omitempty"`
+	AgentsCompleted  int                   `json:"agentsCompleted,omitempty"`
+}
+
+// HookEventStore persists and reads per-session lightweight hook sidecar files.
+type HookEventStore interface {
+	Apply(event HookEvent, now time.Time) error
+	LoadFresh(hostID, sessionID string, now time.Time) (HookSessionState, bool)
 }
 
 // HostSettingsStore safely reads, backs up, and updates host settings.json files.

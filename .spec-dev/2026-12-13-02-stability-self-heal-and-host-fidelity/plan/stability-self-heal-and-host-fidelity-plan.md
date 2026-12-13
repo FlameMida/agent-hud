@@ -67,29 +67,29 @@
   - `config.BehaviorSpec { ActivityRetentionSec *int }` 与 `(p Profile) ActivityRetentionSecValue() int`
   - `port.ErrConfigRecoveredFromUndo`、`port.RenderRequest.ReadOnly bool`、`port.RenderResult`、`port.RenderWithMetaUseCase`、`port.CollectStatus`、`port.StatusCollector`、`port.HookEvent`、`port.HookSessionState`、`port.HookEventStore`、`port.RepairAction`、`port.RepairReport`、`port.RepairUseCase`、`port.DaemonShutdownResult`、`port.DaemonController`、`port.Flusher`、`port.HostWireStatus.{Ownership,HooksWired,HooksPath}`、`port.HostCheck.{Ownership,HooksWired,HooksPath}`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - 在 `internal/domain/hud/v2_helpers_test.go` 编写：`TestDefaultContextWindowStripsGatewayPrefixes`（覆盖 `magpie/google/models/gemini-4-neon`→`1000000`、`claude-opus-4-6[1m]`→`1000000`、`claude-sonnet-4-5`→`200000`、`gpt-6.3-astra`→`1000000`、`gpt-5.4`→`400000`、`glm-5.4`→`200000`、`deepseek-r1`→`128000`、未知模型→`0`）、`TestResolveEffortTokenThreeState`（`"off"`/`"none"`/`"disabled"`→`EffortDisabled`；`""`/`"auto"`/`"default"`→`EffortUnset`；`"XHigh"`→`(EffortSet,"xhigh")`）、`TestQuotaScopeKeyPreservesProviderSharingAndIsolatesAgyAccounts`（Claude/Pi Anthropic→`"provider-anthropic"`，Codex/Pi OpenAI→`"provider-openai"`，Agy 订阅带邮箱哈希→`"agy-<hash12>"`，Agy 无邮箱→`"agy"`，任意 `billingMode=="api"`→`""`）。
   - 在 `internal/domain/layout/redact_test.go` 编写：`TestRedactSensitiveMasksSecretsEmailsAndCapsLength`（验证 `Bearer sk-secret123`、`dev@example.com`、`ghp_abcdef1234567890`、`?api_key=xyz` 全部被掩码且控制符清理、超过 48 列截断）。
   - 在 `internal/domain/config/behavior_config_test.go` 编写：`TestBehaviorActivityRetentionSecZeroRoundTripAndOverrides`（完整覆盖 8 组矩阵：未配→`5`、显式 `0`→`0`、显式 `60`→`60`、`-1`/`61` 校验报错、全局 `5`+宿主 `0`→宿主得 `0`、全局 `0`+宿主未配→继承 `0`、`unset` 宿主恢复继承、`DiffProfile` 保留显式 `0` 不误删、`isEmptyProfile` 对仅含 `Behavior` 宿主覆写返回 `false`、`CloneProfile` 深拷贝指针隔离）。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/domain/hud ./internal/domain/layout ./internal/domain/config -run "TestDefaultContextWindow|TestResolveEffortToken|TestQuotaScopeKey|TestRedactSensitive|TestBehaviorActivityRetentionSec"`
   预期：编译/断言失败（新增函数与 `BehaviorSpec` 尚未实现）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 按「产出」签名实现 `internal/domain/hud/{state.go,provider.go,context_window.go,effort.go}` 与 `internal/domain/layout/redact.go`（零 IO 遵守 `internal/arch_test.go`）。
   - 在 `internal/domain/config/{profile.go,merge.go,validate.go,diff.go}` 与 `schemas/config.schema.json` 完整接入 `BehaviorSpec { ActivityRetentionSec *int }`（含指针感知 `diffOptInt`、`isEmptyProfile`、`CloneProfile`、`ValidateProfile` 递归校验、`ValidateAndCoerceSet`、`ValidateUnsetPath`、`isKnownPath`、`MergeWorkspaceOverlay`、`WithHostOverride`）。
   - 在 `internal/port/{inbound.go,outbound.go}` 新增全部非破坏端口/类型/字段（不改任何既有方法签名）。
   - 在 5 份 `locales/*.json` 同步补齐 `hud.config_undo_recovered_notice`、`doctor.pi_legacy_npm_notice`、`doctor.daemon_mismatch_notice`、`doctor.fix_summary`（保持五语键集合 100% 相等）。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/domain/... ./internal/adapter/outbound/i18n ./internal -run "TestDefaultContextWindow|TestResolveEffortToken|TestQuotaScopeKey|TestRedactSensitive|TestBehaviorActivityRetentionSec|TestFiveLanguage|TestASTArchitectureBoundaries" && go vet ./...`
   预期：全部通过，零架构违规，五语词典键对齐全绿。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T01): add v2 domain contracts, redaction, behavior config chain, i18n keys, and segregated ports"`
 
-红转绿记录：
+红转绿记录：先行红绿。红态：`TestDefaultContextWindow*`/`TestResolveEffortToken*`/`TestQuotaScopeKey*`/`TestRedactSensitive*`/`TestBehaviorActivityRetentionSec*` 编译失败且 `TestFiveLanguageV2KeysPresentAndNonEmpty` 断言缺失 4 个新词条失败（另在首次实现中捕获 `reFlagSecret` 误吞 `?api_key=***&ok=1` 参数并修复）；绿态：5 包 23 测试 + `TestASTArchitectureBoundaries` + `go vet ./...` 全绿。
 
 ---
 

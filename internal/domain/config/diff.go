@@ -102,6 +102,9 @@ func diffProfileAt(prefix string, base, draft Profile, inHostOverride bool, out 
 	diffBoolPtr(prefix+"/cost/showDaily", base.Cost.ShowDaily, draft.Cost.ShowDaily, out)
 	diffBoolPtr(prefix+"/cost/showWeekly", base.Cost.ShowWeekly, draft.Cost.ShowWeekly, out)
 
+	// Behavior
+	diffOptInt(prefix+"/behavior/activityRetentionSec", base.Behavior.ActivityRetentionSec, draft.Behavior.ActivityRetentionSec, out)
+
 	// CustomSegments
 	csKeys := sortedUnionKeys(base.CustomSegments, draft.CustomSegments)
 	for _, name := range csKeys {
@@ -200,6 +203,17 @@ func diffBoolPtr(ptr string, base, draft *bool, out *[]PatchOp) {
 	*out = append(*out, PatchOp{Pointer: ptr, Value: *draft})
 }
 
+func diffOptInt(ptr string, base, draft *int, out *[]PatchOp) {
+	if (base == nil && draft == nil) || (base != nil && draft != nil && *base == *draft) {
+		return
+	}
+	if draft == nil {
+		*out = append(*out, PatchOp{Remove: true, Pointer: ptr})
+		return
+	}
+	*out = append(*out, PatchOp{Pointer: ptr, Value: *draft})
+}
+
 func rowsEqual(a, b []RowSpec) bool {
 	if len(a) != len(b) {
 		return false
@@ -264,6 +278,9 @@ func isEmptyProfile(p Profile) bool {
 		return false
 	}
 	if p.Cost.Currency != "" || p.Cost.FXRateCNY != 0 || p.Cost.ShowDaily != nil || p.Cost.ShowWeekly != nil {
+		return false
+	}
+	if p.Behavior.ActivityRetentionSec != nil {
 		return false
 	}
 	for _, seg := range p.CustomSegments {

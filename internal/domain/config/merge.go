@@ -108,6 +108,12 @@ func MergeWorkspaceOverlay(global, workspace Profile, hasWorkspaceCustomCmds boo
 		merged.Cost.ShowWeekly = &v
 	}
 
+	// Behavior
+	if workspace.Behavior.ActivityRetentionSec != nil {
+		v := *workspace.Behavior.ActivityRetentionSec
+		merged.Behavior.ActivityRetentionSec = &v
+	}
+
 	// Host overrides (recursively stripping any nested customSegments).
 	if len(workspace.HostOverrides) > 0 {
 		if merged.HostOverrides == nil {
@@ -194,6 +200,10 @@ func cloneProfile(p Profile) Profile {
 	if p.Cost.ShowWeekly != nil {
 		v := *p.Cost.ShowWeekly
 		out.Cost.ShowWeekly = &v
+	}
+	if p.Behavior.ActivityRetentionSec != nil {
+		v := *p.Behavior.ActivityRetentionSec
+		out.Behavior.ActivityRetentionSec = &v
 	}
 	if p.CustomSegments != nil {
 		out.CustomSegments = make(map[string]CustomSegmentSpec, len(p.CustomSegments))

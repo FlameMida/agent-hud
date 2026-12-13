@@ -101,6 +101,14 @@ type CostSpec struct {
 	ShowWeekly *bool   `json:"showWeekly,omitempty"`
 }
 
+// BehaviorSpec configures runtime HUD behavior such as transient activity retention.
+type BehaviorSpec struct {
+	ActivityRetentionSec *int `json:"activityRetentionSec,omitempty"`
+}
+
+// DefaultActivityRetentionSec is the default post-completion transient activity retention window in seconds.
+const DefaultActivityRetentionSec = 5
+
 // CustomSegmentSpec defines a user-global custom command segment.
 type CustomSegmentSpec struct {
 	Command    string `json:"command,omitempty"`
@@ -120,6 +128,7 @@ type Profile struct {
 	Theme          ThemeSpec                    `json:"theme,omitempty"`
 	Thresholds     ThresholdsSpec               `json:"thresholds,omitempty"`
 	Cost           CostSpec                     `json:"cost,omitempty"`
+	Behavior       BehaviorSpec                 `json:"behavior,omitempty"`
 	CustomSegments map[string]CustomSegmentSpec `json:"customSegments,omitempty"`
 	HostOverrides  map[string]*Profile          `json:"hostOverrides,omitempty"`
 }
@@ -295,6 +304,15 @@ func (p Profile) ShowWeeklyEnabled() bool {
 	return *p.Cost.ShowWeekly
 }
 
+// ActivityRetentionSecValue returns the effective transient activity retention window in seconds
+// (defaults to 5 when unset; explicit 0 disables post-completion retention).
+func (p Profile) ActivityRetentionSecValue() int {
+	if p.Behavior.ActivityRetentionSec == nil {
+		return DefaultActivityRetentionSec
+	}
+	return *p.Behavior.ActivityRetentionSec
+}
+
 // EffectiveRows computes the active 2D row layout for the given host and terminal width.
 func (p Profile) EffectiveRows(hostID string, widthBudget int) []RowSpec {
 	eff := p.WithHostOverride(hostID)
@@ -409,6 +427,11 @@ func (p Profile) WithHostOverride(hostID string) Profile {
 	if over.Cost.ShowWeekly != nil {
 		v := *over.Cost.ShowWeekly
 		out.Cost.ShowWeekly = &v
+	}
+	// Behavior
+	if over.Behavior.ActivityRetentionSec != nil {
+		v := *over.Behavior.ActivityRetentionSec
+		out.Behavior.ActivityRetentionSec = &v
 	}
 	// Global host-specific CustomSegments (workspace customSegments are already stripped during load).
 	if len(over.CustomSegments) > 0 {

@@ -88,6 +88,18 @@
         "showWeekly": { "type": "boolean", "default": false }
       }
     },
+    "behavior": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "activityRetentionSec": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 60,
+          "default": 5
+        }
+      }
+    },
     "customSegments": {
       "type": "object",
       "description": "User-global custom command segments. Ignored and blocked in workspace .agent-hud.jsonc.",

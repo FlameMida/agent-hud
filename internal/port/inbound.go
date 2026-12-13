@@ -15,6 +15,10 @@ var ErrForeignStatusLine = errors.New("existing third-party statusLine detected;
 // ErrConfigConflict indicates the target configuration file changed on disk since it was loaded.
 var ErrConfigConflict = errors.New("configuration file changed on disk since load")
 
+// ErrConfigRecoveredFromUndo indicates the global config.jsonc failed syntax or semantic
+// validation and was transparently recovered using the sibling config.undo.jsonc backup.
+var ErrConfigRecoveredFromUndo = errors.New("global configuration invalid; recovered from undo backup")
+
 // EditableConfig represents a single-scope sparse configuration document with its content digest.
 type EditableConfig struct {
 	Scope     string         `json:"scope"`
@@ -34,11 +38,24 @@ type RenderRequest struct {
 	CWD           string
 	Format        string // "", "ansi", or "uitree" (empty auto-selects "uitree" for codex, "ansi" otherwise)
 	SkipSnapshot  bool   // When true (e.g. doctor smoke render), skips persisting SessionSnapshot
+	ReadOnly      bool   // When true (e.g. doctor), disables all disk writes, custom segment execs, and background refreshes
 }
 
 // RenderUseCase renders a normalized HUD statusline for a host.
 type RenderUseCase interface {
 	Render(ctx context.Context, req RenderRequest) ([]byte, error)
+}
+
+// RenderResult carries rendered output bytes together with render-derived scheduling metadata.
+type RenderResult struct {
+	Output                   []byte
+	NextActivityExpiryUnixMs int64
+}
+
+// RenderWithMetaUseCase is an optional non-breaking extension of RenderUseCase that returns
+// render-derived metadata (such as the next transient activity expiry timestamp for Pi redraws).
+type RenderWithMetaUseCase interface {
+	RenderWithMeta(ctx context.Context, req RenderRequest) (RenderResult, error)
 }
 
 // PreviewRequest configures an offline HUD preview render.
@@ -81,6 +98,9 @@ type HostCheck struct {
 	SettingsPath  string `json:"settingsPath,omitempty"`
 	Command       string `json:"command,omitempty"`
 	ForeignOwner  bool   `json:"foreignOwner,omitempty"`
+	Ownership     string `json:"ownership,omitempty"`
+	HooksWired    bool   `json:"hooksWired,omitempty"`
+	HooksPath     string `json:"hooksPath,omitempty"`
 	StatusMessage string `json:"statusMessage,omitempty"`
 }
 
@@ -111,6 +131,26 @@ type DoctorReport struct {
 // DoctorUseCase diagnoses runtime wiring, config validity, security warnings, and smoke rendering.
 type DoctorUseCase interface {
 	Diagnose(ctx context.Context, hostFilter string, cwd string) (DoctorReport, error)
+}
+
+// RepairAction records one idempotent self-heal step performed by doctor --fix.
+type RepairAction struct {
+	ID      string `json:"id"`
+	Target  string `json:"target,omitempty"`
+	Status  string `json:"status"` // "fixed" | "skipped" | "failed"
+	Message string `json:"message,omitempty"`
+}
+
+// RepairReport summarizes doctor --fix actions and post-repair verification.
+type RepairReport struct {
+	OK         bool           `json:"ok"`
+	Actions    []RepairAction `json:"actions"`
+	PostReport DoctorReport   `json:"postReport"`
+}
+
+// RepairUseCase runs safe, idempotent runtime repairs with per-action post-condition verification.
+type RepairUseCase interface {
+	Repair(ctx context.Context, hostFilter string, cwd string) (RepairReport, error)
 }
 
 // WireResult describes the outcome of wiring a host statusLine configuration.
