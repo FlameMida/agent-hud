@@ -1,0 +1,494 @@
+package cache
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
+	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
+	"github.com/FlameMida/agent-hud/internal/port"
+)
+
+const (
+	hookSidecarSchemaVersion = 1
+	hookLockStaleAge         = 2 * time.Second
+	hookLockWaitBudget       = 50 * time.Millisecond
+	hookSidecarFreshTTL      = 30 * time.Minute
+	hookSidecarMaxFiles      = 50
+	hookSidecarMaxAge        = 24 * time.Hour
+	hookMaxActiveItems       = 32
+	hookMaxCompletedEvents   = 256
+	hookMaxTombstones        = 512
+	hookTombstoneTTLMs       = int64(10 * time.Minute / time.Millisecond)
+	hookPendingConfirmTTLMs  = int64(5 * time.Minute / time.Millisecond)
+)
+
+// HookEventStore persists per-session lightweight hook sidecar files under <cacheDir>/hooks/
+// with 0600 atomic writes, 50ms per-session locking, tombstone out-of-order protection,
+// and bounded 50-file / 24h retention.
+type HookEventStore struct {
+	hooksDir string
+}
+
+// NewHookEventStore creates a HookEventStore rooted at <cacheDir>/hooks.
+func NewHookEventStore(cacheDir string) *HookEventStore {
+	return &HookEventStore{
+		hooksDir: filepath.Join(cacheDir, "hooks"),
+	}
+}
+
+func (s *HookEventStore) sidecarPath(hostID, sessionID string) string {
+	host := paths.SanitizeKeyToken(strings.ToLower(strings.TrimSpace(hostID)))
+	sum := sha256.Sum256([]byte(strings.TrimSpace(sessionID)))
+	prefix := hex.EncodeToString(sum[:])[:12]
+	return filepath.Join(s.hooksDir, host+"-"+prefix+".json")
+}
+
+// Apply atomically folds one allowlisted, redacted HookEvent into the per-session sidecar file.
+// If the per-session lock cannot be acquired within 50ms, Apply degrades gracefully without blocking.
+func (s *HookEventStore) Apply(event port.HookEvent, now time.Time) error {
+	if s == nil || strings.TrimSpace(s.hooksDir) == "" {
+		return nil
+	}
+	host := strings.ToLower(strings.TrimSpace(event.HostID))
+	sid := strings.TrimSpace(event.SessionID)
+	if host == "" || sid == "" {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	sidecar := s.sidecarPath(host, sid)
+	unlock, err := paths.AcquireFileLock(sidecar+".lock", hookLockStaleAge, hookLockWaitBudget)
+	if err != nil {
+		// Non-blocking contract: drop update on lock contention rather than stalling host.
+		return nil
+	}
+	defer unlock()
+
+	var st port.HookSessionState
+	isNewFile := false
+	raw, rErr := os.ReadFile(sidecar)
+	if rErr != nil {
+		if !errors.Is(rErr, os.ErrNotExist) {
+			return rErr
+		}
+		isNewFile = true
+		st = port.HookSessionState{
+			SchemaVersion: hookSidecarSchemaVersion,
+			HostID:        host,
+			SessionID:     sid,
+		}
+	} else {
+		if json.Unmarshal(raw, &st) != nil || st.SchemaVersion != hookSidecarSchemaVersion {
+			st = port.HookSessionState{
+				SchemaVersion: hookSidecarSchemaVersion,
+				HostID:        host,
+				SessionID:     sid,
+			}
+		}
+	}
+
+	ts := event.TimestampUnixMs
+	if ts <= 0 {
+		ts = now.UnixMilli()
+	}
+	if st.Tombstones == nil {
+		st.Tombstones = make(map[string]int64)
+	}
+	pruneTombstones(st.Tombstones, ts)
+	st.UpdatedAtUnixMs = ts
+
+	applyHookEventToState(&st, event, ts)
+
+	encoded, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	if err := writeHookFileAtomic(sidecar, encoded); err != nil {
+		return err
+	}
+	if isNewFile {
+		s.pruneOldSidecars(now)
+	}
+	return nil
+}
+
+// LoadFresh reads the session's hook sidecar if it exists and is within the 30-minute freshness window.
+func (s *HookEventStore) LoadFresh(hostID, sessionID string, now time.Time) (port.HookSessionState, bool) {
+	if s == nil || strings.TrimSpace(s.hooksDir) == "" {
+		return port.HookSessionState{}, false
+	}
+	host := strings.ToLower(strings.TrimSpace(hostID))
+	sid := strings.TrimSpace(sessionID)
+	if host == "" || sid == "" {
+		return port.HookSessionState{}, false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	raw, err := os.ReadFile(s.sidecarPath(host, sid))
+	if err != nil {
+		return port.HookSessionState{}, false
+	}
+	var st port.HookSessionState
+	if json.Unmarshal(raw, &st) != nil || st.SchemaVersion != hookSidecarSchemaVersion {
+		return port.HookSessionState{}, false
+	}
+	nowMs := now.UnixMilli()
+	if st.UpdatedAtUnixMs <= 0 || nowMs-st.UpdatedAtUnixMs > hookSidecarFreshTTL.Milliseconds() {
+		return port.HookSessionState{}, false
+	}
+	// Auto-expire stale permission confirmation state after 5 minutes.
+	if st.PendingConfirm && st.PendingConfirmAt > 0 && nowMs-st.PendingConfirmAt > hookPendingConfirmTTLMs {
+		st.PendingConfirm = false
+		st.PendingConfirmAt = 0
+	}
+	return st, true
+}
+
+func applyHookEventToState(st *port.HookSessionState, ev port.HookEvent, ts int64) {
+	cat := normalizeHookCategory(ev.Category, ev.IsMCP)
+	safeTarget := layout.RedactSensitive(ev.Target)
+	safeToolName := layout.RedactSensitive(ev.ToolName)
+	safeAgentRole := layout.RedactSensitive(ev.AgentRole)
+
+	switch ev.Event {
+	case "pre-tool":
+		st.PendingConfirm = false
+		st.PendingConfirmAt = 0
+		if ev.ToolID != "" && st.Tombstones[ev.ToolID] > 0 {
+			// Completed earlier (out-of-order delivery): never resurrect.
+			return
+		}
+		chip := hud.ToolChip{
+			ID:              ev.ToolID,
+			Name:            safeToolName,
+			Target:          safeTarget,
+			Running:         true,
+			StartedAtUnixMs: ts,
+			IsMCP:           ev.IsMCP || cat == "mcp",
+			Category:        cat,
+		}
+		// Deduplicate by ToolID if present.
+		replaced := false
+		if ev.ToolID != "" {
+			for i := range st.ActiveTools {
+				if st.ActiveTools[i].ID == ev.ToolID {
+					st.ActiveTools[i] = chip
+					replaced = true
+					break
+				}
+			}
+		}
+		if !replaced {
+			st.ActiveTools = append(st.ActiveTools, chip)
+			if len(st.ActiveTools) > hookMaxActiveItems {
+				st.ActiveTools = st.ActiveTools[len(st.ActiveTools)-hookMaxActiveItems:]
+			}
+		}
+
+	case "post-tool", "post-tool-failure":
+		st.PendingConfirm = false
+		st.PendingConfirmAt = 0
+		hasErr := ev.HasError || ev.Event == "post-tool-failure"
+		if ev.ToolID != "" && st.Tombstones[ev.ToolID] > 0 {
+			// Already recorded completion for this ToolID.
+			return
+		}
+		// Remove from ActiveTools and inherit startedAt/metadata if missing from post-tool payload.
+		var startedAt int64
+		name := safeToolName
+		target := safeTarget
+		isMCP := ev.IsMCP || cat == "mcp"
+		if idx := findActiveToolIndex(st.ActiveTools, ev.ToolID, name); idx >= 0 {
+			prev := st.ActiveTools[idx]
+			startedAt = prev.StartedAtUnixMs
+			if name == "" {
+				name = prev.Name
+			}
+			if target == "" {
+				target = prev.Target
+			}
+			if prev.IsMCP {
+				isMCP = true
+				cat = "mcp"
+			} else if prev.Category != "" && ev.Category == "" {
+				cat = prev.Category
+			}
+			st.ActiveTools = append(st.ActiveTools[:idx], st.ActiveTools[idx+1:]...)
+		}
+
+		if ev.ToolID != "" {
+			st.Tombstones[ev.ToolID] = ts
+		}
+		rec := port.HookCompletedRecord{
+			ID:              ev.ToolID,
+			Name:            name,
+			Target:          target,
+			Category:        cat,
+			IsMCP:           isMCP,
+			HasError:        hasErr,
+			StartedAtUnixMs: startedAt,
+			CompletedAtMs:   ts,
+		}
+		st.CompletedEvents = appendCompletedBounded(st.CompletedEvents, rec)
+		switch cat {
+		case "mcp":
+			st.MCPCompleted++
+			if hasErr {
+				st.MCPErrors++
+			}
+		case "agent":
+			st.AgentsCompleted++
+		default:
+			st.ToolsCompleted++
+		}
+
+	case "permission":
+		st.PendingConfirm = true
+		st.PendingConfirmAt = ts
+
+	case "subagent-start":
+		if ev.AgentID != "" && st.Tombstones[ev.AgentID] > 0 {
+			return
+		}
+		item := port.HookActiveAgent{
+			ID:              ev.AgentID,
+			Role:            safeAgentRole,
+			StartedAtUnixMs: ts,
+		}
+		replaced := false
+		if ev.AgentID != "" {
+			for i := range st.ActiveAgents {
+				if st.ActiveAgents[i].ID == ev.AgentID {
+					st.ActiveAgents[i] = item
+					replaced = true
+					break
+				}
+			}
+		}
+		if !replaced {
+			st.ActiveAgents = append(st.ActiveAgents, item)
+			if len(st.ActiveAgents) > hookMaxActiveItems {
+				st.ActiveAgents = st.ActiveAgents[len(st.ActiveAgents)-hookMaxActiveItems:]
+			}
+		}
+
+	case "subagent-stop":
+		if ev.AgentID != "" && st.Tombstones[ev.AgentID] > 0 {
+			return
+		}
+		role := safeAgentRole
+		var startedAt int64
+		if idx := findActiveAgentIndex(st.ActiveAgents, ev.AgentID, role); idx >= 0 {
+			prev := st.ActiveAgents[idx]
+			startedAt = prev.StartedAtUnixMs
+			if role == "" {
+				role = prev.Role
+			}
+			st.ActiveAgents = append(st.ActiveAgents[:idx], st.ActiveAgents[idx+1:]...)
+		}
+		if ev.AgentID != "" {
+			st.Tombstones[ev.AgentID] = ts
+		}
+		st.CompletedEvents = appendCompletedBounded(st.CompletedEvents, port.HookCompletedRecord{
+			ID:              ev.AgentID,
+			Name:            role,
+			Category:        "agent",
+			StartedAtUnixMs: startedAt,
+			CompletedAtMs:   ts,
+		})
+		st.AgentsCompleted++
+
+	case "user-prompt":
+		st.PendingConfirm = false
+		st.PendingConfirmAt = 0
+
+	case "session-start", "pre-invocation", "post-invocation":
+		// Metadata/liveness update only; MUST NOT clear ActiveTools or ActiveAgents.
+
+	case "stop":
+		st.PendingConfirm = false
+		st.PendingConfirmAt = 0
+		// Agy Stop respects fullyIdle: when explicitly false, keep running background tools/agents.
+		if strings.EqualFold(ev.HostID, "agy") && ev.FullyIdle != nil && !*ev.FullyIdle {
+			return
+		}
+		for _, t := range st.ActiveTools {
+			if t.ID != "" {
+				st.Tombstones[t.ID] = ts
+			}
+		}
+		for _, a := range st.ActiveAgents {
+			if a.ID != "" {
+				st.Tombstones[a.ID] = ts
+			}
+		}
+		st.ActiveTools = nil
+		st.ActiveAgents = nil
+	}
+}
+
+func normalizeHookCategory(cat string, isMCP bool) string {
+	switch strings.ToLower(strings.TrimSpace(cat)) {
+	case "mcp":
+		return "mcp"
+	case "agent":
+		return "agent"
+	case "tool":
+		return "tool"
+	default:
+		if isMCP {
+			return "mcp"
+		}
+		return "tool"
+	}
+}
+
+func findActiveToolIndex(list []hud.ToolChip, id, name string) int {
+	if id != "" {
+		for i := range list {
+			if list[i].ID == id {
+				return i
+			}
+		}
+	}
+	if name != "" {
+		for i := len(list) - 1; i >= 0; i-- {
+			if list[i].Name == name {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func findActiveAgentIndex(list []port.HookActiveAgent, id, role string) int {
+	if id != "" {
+		for i := range list {
+			if list[i].ID == id {
+				return i
+			}
+		}
+	}
+	if role != "" {
+		for i := len(list) - 1; i >= 0; i-- {
+			if list[i].Role == role {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func appendCompletedBounded(list []port.HookCompletedRecord, rec port.HookCompletedRecord) []port.HookCompletedRecord {
+	list = append(list, rec)
+	if len(list) > hookMaxCompletedEvents {
+		list = list[len(list)-hookMaxCompletedEvents:]
+	}
+	return list
+}
+
+func pruneTombstones(m map[string]int64, nowMs int64) {
+	for k, ts := range m {
+		if nowMs-ts > hookTombstoneTTLMs {
+			delete(m, k)
+		}
+	}
+	if len(m) <= hookMaxTombstones {
+		return
+	}
+	type pair struct {
+		k  string
+		ts int64
+	}
+	all := make([]pair, 0, len(m))
+	for k, ts := range m {
+		all = append(all, pair{k: k, ts: ts})
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].ts < all[j].ts })
+	drop := len(all) - hookMaxTombstones
+	for i := 0; i < drop; i++ {
+		delete(m, all[i].k)
+	}
+}
+
+func (s *HookEventStore) pruneOldSidecars(now time.Time) {
+	entries, err := os.ReadDir(s.hooksDir)
+	if err != nil {
+		return
+	}
+	type item struct {
+		path    string
+		modTime time.Time
+	}
+	var kept []item
+	for _, ent := range entries {
+		name := ent.Name()
+		if ent.IsDir() || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		p := filepath.Join(s.hooksDir, name)
+		fi, sErr := os.Lstat(p)
+		if sErr != nil || fi.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if now.Sub(fi.ModTime()) > hookSidecarMaxAge {
+			_ = os.Remove(p)
+			continue
+		}
+		kept = append(kept, item{path: p, modTime: fi.ModTime()})
+	}
+	if len(kept) <= hookSidecarMaxFiles {
+		return
+	}
+	sort.Slice(kept, func(i, j int) bool { return kept[i].modTime.Before(kept[j].modTime) })
+	for i := 0; i < len(kept)-hookSidecarMaxFiles; i++ {
+		_ = os.Remove(kept[i].path)
+	}
+}
+
+func writeHookFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}

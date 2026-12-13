@@ -221,6 +221,8 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 			return 0
 		case "render":
 			return newFastRenderRunner(env, extractHostFlag(args[1:])).Run(ctx, args, stdin, stdout, stderr, env)
+		case "hook":
+			return runHook(ctx, args[1:], stdin, stdout, env)
 		case "daemon":
 			return newFastRenderRunner(env, "").Run(ctx, args, stdin, stdout, stderr, env)
 		case "mcp":
@@ -233,7 +235,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 // Run executes the parsed command against the configured use cases.
 func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
 	if len(args) == 0 {
-		_, _ = fmt.Fprintln(stderr, "usage: agent-hud <render|preview|setup|config|inspect|-p|wire|unwire|doctor|daemon|mcp> [flags]")
+		_, _ = fmt.Fprintln(stderr, "usage: agent-hud <render|hook|preview|setup|config|inspect|-p|wire|unwire|doctor|daemon|mcp> [flags]")
 		return 2
 	}
 
@@ -243,6 +245,8 @@ func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		return 0
 	case "render":
 		return r.runRender(ctx, args[1:], stdin, stdout, env)
+	case "hook":
+		return runHook(ctx, args[1:], stdin, stdout, env)
 	case "preview":
 		return r.runPreview(ctx, args[1:], stdout, stderr, env)
 	case "setup":

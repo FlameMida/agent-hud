@@ -337,28 +337,28 @@
   - `(*app.HookService).Handle(ctx context.Context, hostID, event string, rawStdin []byte) (stdoutBytes []byte)`（永远返回合法 protojson，永不抛阻断错误）
   - CLI `agent-hud hook --host <claude|agy> --event <...>`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - 在 `internal/adapter/outbound/storage/cache/hook_store_test.go` 编写：`TestHookStoreConcurrentProcessesNoLostUpdatesAndTombstonePreventsResurrection`（4 并发协程同会话同时写入不同 `post-tool` → 计数准确 +4；先写 `post-tool(id="x1")` 后写迟到 `pre-tool(id="x1")` → `x1` 不复活为运行中；验证侧车内无明文敏感串）。
   - 在 `internal/app/hook_service_test.go` 编写：`TestHookServiceAgyProtojsonFullyIdleAndMCPClassification`（验证 Agy `pre-tool` 与 `stop` 输出 `{"decision":"allow"}\n`、`post-tool`/`post-invocation`/`pre-invocation`/`session-start` 与 Claude 全 8 事件输出 `{}\n`；`call_mcp_tool`+`ServerName:"codegraph"` 归类 `mcp`、`Target` 脱敏 `Bearer sk-secret` 与 `dev@example.com`；`post-invocation` 与 `stop(fullyIdle:false)` 保留运行中工具，`stop(fullyIdle:true)` 清扫残留；`permission` 在后续 `pre-tool`/`stop` 或 >5m 自动清除）。
   - 在 `internal/adapter/inbound/cli/hook_cli_test.go` 编写：`TestHookCLIOversizedMalformedAndBadArgsAlwaysExitZero`（传入 300 KiB 超限 stdin、截断 JSON、未知事件与缺少参数 → 每次调用退出码恒 `0` 且 stdout 恒为 1 行合法 JSON）。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/outbound/storage/cache ./internal/app ./internal/adapter/inbound/cli -run "TestHookStore|TestHookService|TestHookCLI"`
   预期：编译/断言失败（`hook_store.go`/`hook_service.go`/`hook_cmd.go` 尚未存在）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 实现 `cache/hook_store.go`：per-session `AcquireFileLock(..., staleAge=2s, waitBudget=50ms)` 内完成读-去重-tombstone 校验-更新-0600 原子写盘（锁忙降级忽略），记录 `CompletedEvents`（上限 256 含 `ID/Category/HasError/CompletedAtUnixMs`）与 `ActiveTools`/`ActiveAgents`/`PendingConfirm`。
   - 实现 `app/hook_service.go`：白名单解析 Claude snake_case 与 Agy camelCase（绝不保留原 `tool_input`/`args`/错误原文），调用 `layout.RedactSensitive` 清洗 `Target`，实现 11 事件状态机与按宿主/事件的严格 protojson 响应生成。
   - 实现 `cli/hook_cmd.go` 并在 `cli/root.go` 注册：独立 `100ms` 读取超时 + `256 KiB` 严格拒收超限（不截断继续解析）+ `defer recover()`，所有路径只输出一次合法 JSON 并返回退出码 `0`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/adapter/outbound/storage/cache ./internal/app ./internal/adapter/inbound/cli -run "TestHook" && go vet ./...`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T07): add lightweight CC/Agy hook sidecar store, service, and non-blocking hook CLI"`
 
-红转绿记录：
+红转绿记录：先行红绿。红态：`cache`/`app` 编译失败，`cli` 报 `unknown command: hook`（退出码 2）；绿态：4 包 9 测试（含 `TestASTArchitectureBoundaries`）+ `go vet ./...` 全部通过。
 
 ---
 
