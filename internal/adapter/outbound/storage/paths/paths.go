@@ -6,9 +6,105 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
+
+// LockLiveness classifies the liveness of a lock file's owning process.
+type LockLiveness int
+
+const (
+	// LockUnknown indicates the lock owner PID could not be verified (e.g. EPERM,
+	// access denied, corrupt/empty content, or symlink); callers must wait for staleAge.
+	LockUnknown LockLiveness = iota
+	// LockAlive indicates the owning PID is currently alive; callers must never break the lock.
+	LockAlive
+	// LockDead indicates the owning PID has exited and the lock is safely reclaimable.
+	LockDead
+)
+
+var pidProbeFn = probePIDLiveness
+
+// CheckLockLiveness inspects lockPath without following symlinks and returns the three-state
+// liveness of its recorded PID, raw lock token content, and file age.
+func CheckLockLiveness(lockPath string) (liveness LockLiveness, token string, age time.Duration) {
+	liveness, token, age, _ = checkLockLivenessAt(lockPath, time.Now())
+	return liveness, token, age
+}
+
+func checkLockLivenessAt(lockPath string, now time.Time) (LockLiveness, string, time.Duration, os.FileInfo) {
+	fi, err := os.Lstat(lockPath)
+	if err != nil {
+		return LockUnknown, "", 0, nil
+	}
+	age := now.Sub(fi.ModTime())
+	if age < 0 {
+		age = 0
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return LockUnknown, "", age, fi
+	}
+	raw, err := os.ReadFile(lockPath)
+	if err != nil {
+		return LockUnknown, "", age, fi
+	}
+	token := string(raw)
+	pid, ok := parseLockPID(token)
+	if !ok {
+		return LockUnknown, token, age, fi
+	}
+	return pidProbeFn(pid), token, age, fi
+}
+
+func parseLockPID(token string) (int, bool) {
+	trimmed := strings.TrimSpace(token)
+	if trimmed == "" {
+		return 0, false
+	}
+	pidPart := trimmed
+	if idx := strings.IndexByte(trimmed, '-'); idx >= 0 {
+		pidPart = trimmed[:idx]
+	}
+	pid, err := strconv.Atoi(pidPart)
+	if err != nil || pid <= 0 {
+		return 0, false
+	}
+	return pid, true
+}
+
+func removeLockIfUnchanged(lockPath, expectedToken string, expectedInfo os.FileInfo) (bool, error) {
+	curInfo, err := os.Lstat(lockPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if curInfo.Mode()&os.ModeSymlink != 0 {
+		return false, nil
+	}
+	if expectedInfo != nil && !os.SameFile(expectedInfo, curInfo) {
+		return false, nil
+	}
+	curRaw, err := os.ReadFile(lockPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if string(curRaw) != expectedToken {
+		return false, nil
+	}
+	if err := os.Remove(lockPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
 
 func envVal(env map[string]string, key string) string {
 	if env != nil {
@@ -97,8 +193,9 @@ func StableBinaryPath(env map[string]string) string {
 	return filepath.Join(dd, "bin", binName)
 }
 
-// AcquireFileLock acquires an exclusive lock file with bounded deadline, single-attempt stale
-// lock cleanup (never looping infinitely on permission errors), and token-checked release.
+// AcquireFileLock acquires an exclusive lock file with bounded deadline, three-state PID+token
+// liveness protection (never breaking live locks even past staleAge), single-attempt stale/dead
+// cleanup with SameFile+token re-verification, and token-checked release.
 func AcquireFileLock(lockPath string, staleAge, waitBudget time.Duration) (func(), error) {
 	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
 		return nil, err
@@ -108,35 +205,46 @@ func AcquireFileLock(lockPath string, staleAge, waitBudget time.Duration) (func(
 	}
 	token := fmt.Sprintf("%d-%d\n", os.Getpid(), time.Now().UnixNano())
 	deadline := time.Now().Add(waitBudget)
-	attemptedStaleBreak := false
+	attemptedBreak := false
 
 	for {
 		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err == nil {
 			_, _ = f.WriteString(token)
+			fi, _ := f.Stat()
 			_ = f.Close()
 			return func() {
-				// Only remove lock file if it still belongs to this acquisition token.
-				if cur, rErr := os.ReadFile(lockPath); rErr == nil && string(cur) == token {
-					_ = os.Remove(lockPath)
-				}
+				_, _ = removeLockIfUnchanged(lockPath, token, fi)
 			}, nil
 		}
 		if !errors.Is(err, os.ErrExist) {
 			return nil, err
 		}
 
-		// Try breaking a stale lock at most once, and only continue immediately if removal succeeded.
-		if !attemptedStaleBreak && staleAge > 0 {
-			if fi, sErr := os.Stat(lockPath); sErr == nil && time.Since(fi.ModTime()) > staleAge {
-				attemptedStaleBreak = true
-				if rmErr := os.Remove(lockPath); rmErr == nil {
-					if time.Now().Before(deadline) {
-						continue
-					}
-				} else {
-					// Stale lock cannot be removed (e.g. read-only directory); fail fast.
+		// Inspect lock ownership using three-state liveness before breaking.
+		if !attemptedBreak {
+			liveness, existingToken, age, fi := checkLockLivenessAt(lockPath, time.Now())
+			shouldBreak := false
+			switch liveness {
+			case LockDead:
+				shouldBreak = true
+			case LockUnknown:
+				if staleAge > 0 && age > staleAge && fi != nil && fi.Mode()&os.ModeSymlink == 0 {
+					shouldBreak = true
+				}
+			case LockAlive:
+				// Never break a lock held by a live process, regardless of age.
+				shouldBreak = false
+			}
+			if shouldBreak {
+				attemptedBreak = true
+				removed, rmErr := removeLockIfUnchanged(lockPath, existingToken, fi)
+				if rmErr != nil {
+					// Lock cannot be removed (e.g. read-only directory); fail fast.
 					return nil, fmt.Errorf("cannot clear stale lock %s: %w", lockPath, rmErr)
+				}
+				if removed && time.Now().Before(deadline) {
+					continue
 				}
 			}
 		}

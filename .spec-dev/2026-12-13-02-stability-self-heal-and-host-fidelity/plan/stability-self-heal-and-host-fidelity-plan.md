@@ -110,28 +110,28 @@
   - `paths.AcquireFileLock(lockPath string, staleAge, waitBudget time.Duration) (func(), error)`（统一走 3 态存活判定与删除前令牌/文件身份重检）
   - `paths.SweepOrphans(dirs SweepDirs, now time.Time) SweepReport`（`SweepDirs{CacheDir, DataDir, ConfigDir}`；拒绝空/相对路径、禁跟软链）
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - 在 `internal/adapter/outbound/storage/paths/sweeper_test.go` 编写：
     - `TestAcquireFileLockProtectsLiveLongLockAndClearsDeadPIDLock`：创建持有当前进程 PID 且 mtime 回拨 5s（超过 `staleAge=2s`）的活跃锁文件 → `AcquireFileLock` 必须超时拒绝而非强删；创建记录已退出 PID（如不可达高 PID 或已结束子进程 PID）的锁文件 → `AcquireFileLock` 重检令牌后清除并成功加锁；创建 `LockUnknown` 模拟（通过可注入测试钩子返回 `LockUnknown`）未超 `staleAge` 时不删、超 `staleAge` 且令牌一致时清除。
     - `TestSweepOrphansClearsStaleTempAndDeadLocksAcrossAllManagedDirs`：在临时 `cacheDir`（含 `buckets/git/`、`sessions/`、`hooks/`）、`dataDir`、`configDir` 写入 >60s 的 `.tmp-1`、`.agent-hud-cfg-1`、`.agent-hud-settings-1`、死 PID `.lock`、活跃 PID `.lock`、指向目录外的软链以及正常 `.json` → 验证仅孤儿临时文件与死锁被删，活跃锁、正常文件与软链目标完好；传入相对路径或空路径时跳过清扫返回 `0` 删除。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/outbound/storage/paths -run "TestAcquireFileLockProtectsLiveLongLock|TestSweepOrphansClears"`
   预期：现有 `AcquireFileLock` 仅按 `mtime > staleAge` 误删了当前活跃进程的锁，且 `SweepOrphans` 尚未实现。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 新增 `lock_unix.go`（`!windows`：`syscall.Kill(pid, 0)` 区分 `nil`→`LockAlive`、`ESRCH`→`LockDead`、`EPERM`→`LockUnknown`）与 `lock_windows.go`（`windows`：`golang.org/x/sys/windows.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetExitCodeProcess`，`ERROR_ACCESS_DENIED`→`LockUnknown`、`STILL_ACTIVE`→`LockAlive`、已退出/无效→`LockDead`）。
   - 改造 `paths.go` `AcquireFileLock`：解析 `pid-nanos\n`（兼容纯数字），仅 `LockDead` 或（`LockUnknown`/损坏且 `age > staleAge`）时重读内容比对令牌与 `os.SameFile` 后删除。
   - 实现 `sweeper.go`：校验所有目标目录非空且 `filepath.IsAbs`，用 `os.Lstat` 禁跟软链，清理 >60s 的 `.tmp-*`/`.agent-hud-cfg-*`/`.agent-hud-settings-*` 与已确认死锁/超龄未知锁，返回 `SweepReport{RemovedTemp, RemovedLocks, Skipped}`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/adapter/outbound/storage/paths && go vet ./...`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T02): unify cross-platform three-state lock liveness and safe orphan sweeper"`
 
-红转绿记录：
+红转绿记录：先行红绿。红态：`TestAcquireFileLockProtectsLiveLongLockAndClearsDeadPIDLock` 与 `TestSweepOrphansClearsStaleTempAndDeadLocksAcrossAllManagedDirs` 因 `LockLiveness`/`SweepOrphans` 未实现失败；绿态：`paths` 包 3/3 测试 + `go vet ./...` + `GOOS=windows go vet` 全部通过。
 
 ---
 
