@@ -194,7 +194,7 @@
   - `settings.WithEmbeddedPiPackage(fsys fs.FS, version string) settings.Option`
   - `settings.EnsureEmbeddedPiPackage(dataDir string, fsys fs.FS, version string) (pkgDir string, updated bool, err error)`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - 在 `pi_embed_arch_test.go` 编写：`TestRootPiEmbedPackageOnlyDeclaresEmbeddedAssets`（AST 检查仓库根 `pi_embed.go` 仅含 `//go:embed` 变量声明，禁止业务逻辑、禁止 `init()`、仅允许标准库 `embed`/`io/fs`，且验证嵌入的 `SKILL.md` 与 `extension.ts` 不含 `pi install npm:agent-hud` 或 `scripts/ensure-binary.sh`）。
   - 在 `internal/adapter/outbound/storage/settings/pi_embed_wire_test.go` 编写：
     - `TestPiWireStandaloneBinaryExtractsEmbeddedPackageOffline`：无源码仓库的独立二进制路径下调用 `WireWithOptions("pi", stableBin, WireOptions{})` → `<DataDir>/pi-package/` 生成完整文件与 `.manifest.json`，`settings.json` 写入 `<DataDir>/pi-package` 绝对路径且不含 `"npm:agent-hud"`。
@@ -203,25 +203,25 @@
       - 场景 B：`packages` 同存 `"git:github.com/FlameMida/agent-hud"` + `"npm:agent-hud"` → 清除失效 npm 且保留单一 Git 源不重复注册。
     - `TestPiEmbeddedPackageDetectsCorruptedFileAndRecoversPreviousDir`：破坏 `<DataDir>/pi-package/adapters/pi/client.ts` 后再次 `Wire` 自动通过 SHA-256 校验分段重建；模拟残留 `pi-package.prev` 且目标缺失时自动恢复。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 . ./internal/adapter/outbound/storage/settings -run "TestRootPiEmbed|TestPiWireStandalone|TestPiInspectAndMigrate|TestPiEmbeddedPackageDetects"`
   预期：现有 `pi_settings.go:300` 返回 `"npm:agent-hud"`、`Inspect("pi")` 误报 `Wired: true`、且 `pi_embed.go` 尚未存在。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 同步更新 `skills/agent-hud/SKILL.md`（将 `pi install npm:agent-hud` 改为 `agent-hud wire --host pi` 本地离线绑定，并把 `scripts/ensure-binary.sh` 改为稳定安装二进制路径提示）与 `adapters/pi/extension.ts:29`。
   - 在仓库根创建 `pi_embed.go`（显式逐文件 `//go:embed package.json adapters/pi/index.ts adapters/pi/extension.ts adapters/pi/client.ts adapters/pi/state.ts adapters/pi/binary.ts skills/agent-hud/SKILL.md`）。
   - 在 `pi_extract.go` 实现 `EnsureEmbeddedPiPackage`：持 `<DataDir>/pi-package.lock`，若目标已存在且 `.manifest.json` 版本与逐文件 SHA-256 全匹配则零写盘直接返回；否则释放至 `<DataDir>/pi-package.stage-<rand>` 写入 `.manifest.json`，经 `pi-package.prev` 安全切换并清理旧备份（启动发现目标缺失但 `pi-package.prev` 存在时先恢复）。
   - 更新 `pi_settings.go`：`resolvePiPackageSource` 依次检查 `opts.PackageDir`/`AGENT_HUD_PACKAGE_DIR` → 本地源码仓库（同时校验 `binaryPath` 与 `os.Executable()`）→ `EnsureEmbeddedPiPackage`，彻底删除 `"npm:agent-hud"`；`inspectPi` 全量扫描区分合法本地/Git 源与失效 `npm:agent-hud*`；`wirePi` 迁移失效 npm 条目、保留对象过滤字段且避免与已有合法 Git/本地源重复注册。
   - 在 `internal/adapter/inbound/cli/root.go` 注入 `settings.WithEmbeddedPiPackage(agenthud.PiPackageFS, Version)`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 . ./internal/adapter/outbound/storage/settings ./internal/adapter/inbound/cli -run "TestRootPiEmbed|TestPi|TestASTArchitectureBoundaries" && node --test adapters/pi/__tests__/extension_ui.test.ts && go vet ./...`
   预期：全部新增与既有 Pi 设置/CLI/TS 测试全绿。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T04): embed offline pi package in root binary with staged upgrade and legacy npm migration"`
 
-红转绿记录：
+红转绿记录：先行红绿。红态：`TestRootPiEmbed*`/`TestPiWireStandalone*`/`TestPiInspectAndMigrate*`/`TestPiEmbeddedPackageDetects*` 因根包 `pi_embed.go` 与 `EnsureEmbeddedPiPackage` 未实现失败；绿态：Go 4 包 9 测试 + `extension_ui.test.ts` 4/4 + `go vet ./...` 全部通过。
 
 ---
 

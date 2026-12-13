@@ -14,7 +14,7 @@ Manage the **agent-hud** Go single-binary statusline across **Claude Code**, **A
 
 ## Deterministic CLI Commands
 
-Always invoke the deterministic `agent-hud` binary (installed at `${XDG_DATA_HOME:-~/.local/share}/agent-hud/bin/agent-hud` via `scripts/ensure-binary.sh`). Never hand-edit `config.jsonc`, host `settings.json`, or `~/.codex/config.toml` with ad-hoc `sed`/`jq`.
+Always invoke the deterministic `agent-hud` binary (installed at `${XDG_DATA_HOME:-~/.local/share}/agent-hud/bin/agent-hud` or on `PATH`). Never hand-edit `config.jsonc`, host `settings.json`, or `~/.codex/config.toml` with ad-hoc `sed`/`jq`.
 
 | Command | Purpose |
 | --- | --- |
@@ -36,7 +36,7 @@ Always invoke the deterministic `agent-hud` binary (installed at `${XDG_DATA_HOM
 
 ## Pi-Specific Integration
 
-- **Install natively**: `pi install npm:agent-hud` or `pi install git:github.com/FlameMida/agent-hud` (or `agent-hud wire --host pi --package-dir <path>` for a local checkout).
+- **Install natively**: `agent-hud wire --host pi` (offline local binding from the embedded Pi extension package) or `pi install git:github.com/FlameMida/agent-hud` (or `agent-hud wire --host pi --package-dir <path>` for a local checkout).
 - **Live Surface Switching in Pi**: Run `/agent-hud footer` (default, replaces built-in footer), `/agent-hud below` (`belowEditor` widget), `/agent-hud above` (`aboveEditor` widget), `/agent-hud off` (restores built-in footer and disconnects daemon), `/agent-hud status`, or `/agent-hud reload`.
 
 ## Codex-Specific Integration
@@ -47,7 +47,7 @@ Always invoke the deterministic `agent-hud` binary (installed at `${XDG_DATA_HOM
 
 ## Standard Workflow
 
-1. **Bootstrap & Diagnose**: Ensure the native binary is present via `scripts/ensure-binary.sh`, then run `agent-hud doctor`.
+1. **Bootstrap & Diagnose**: Ensure the native `agent-hud` binary is installed at `${XDG_DATA_HOME:-~/.local/share}/agent-hud/bin/agent-hud` (or on `PATH`), then run `agent-hud doctor`.
 2. **Wire Safely**: Never pass `--replace` without first informing the user if `agent-hud wire` exits with code `3` (foreign statusLine/provider detected) and getting confirmation. For Pi, `wire --host pi` preserves all existing packages; for Codex, `wire --host codex` preserves all TOML comments and unrelated tables.
 3. **Customize Losslessly**: Map user requests (presets, orthogonal `metrics.default.valueFormat` × `metrics.default.barStyle`, `theme.colors.*`, `locale` vs `hudLocale`, `layout.narrow.*`, `hostOverrides.<host>.*`) to `agent-hud config set ...`.
 4. **Security Boundary**: Workspace `.agent-hud.jsonc` (`--project`) strictly blocks `customSegments` executable commands; define custom commands only in global `config.jsonc`.

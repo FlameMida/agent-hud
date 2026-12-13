@@ -58,6 +58,28 @@ func (s *JSONSettingsStore) writePiWireRecord(source string) error {
 	return writeAtomicWithPerm(s.piWireRecordPath(), encoded, 0o600)
 }
 
+func isLegacyNpmAgentHUD(source string) bool {
+	low := strings.ToLower(strings.TrimSpace(source))
+	return low == "npm:agent-hud" || strings.HasPrefix(low, "npm:agent-hud@")
+}
+
+func isValidRemoteAgentHUDPiSource(source string) bool {
+	low := strings.ToLower(strings.TrimSpace(source))
+	if isLegacyNpmAgentHUD(low) || !isRemotePiSource(low) {
+		return false
+	}
+	noRef := low
+	lastSlash := strings.LastIndex(noRef, "/")
+	if lastAt := strings.LastIndex(noRef, "@"); lastAt > lastSlash {
+		noRef = noRef[:lastAt]
+	}
+	if lastHash := strings.LastIndex(noRef, "#"); lastHash > lastSlash {
+		noRef = noRef[:lastHash]
+	}
+	noRef = strings.TrimSuffix(strings.TrimRight(noRef, "/"), ".git")
+	return strings.HasSuffix(noRef, "/agent-hud")
+}
+
 func (s *JSONSettingsStore) inspectPi() (port.HostWireStatus, error) {
 	sp, err := s.piSettingsPath()
 	if err != nil {
@@ -67,6 +89,7 @@ func (s *JSONSettingsStore) inspectPi() (port.HostWireStatus, error) {
 		Host:         "pi",
 		SettingsPath: sp,
 		Detected:     s.detectHost(sp, hostBinaries("pi")...),
+		Ownership:    "none",
 	}
 	recorded := s.readPiWireRecord()
 	if recorded != "" {
@@ -90,22 +113,66 @@ func (s *JSONSettingsStore) inspectPi() (port.HostWireStatus, error) {
 	}
 	settingsDir := filepath.Dir(sp)
 	home := paths.HomeDir(s.env)
+	managedDir := ""
+	if dd := paths.DataDir(s.env); dd != "" {
+		managedDir = filepath.Clean(filepath.Join(dd, piPackageDirName))
+	}
+
+	var validSrc string
+	var legacyNpmSrc string
 	for _, entry := range pkgs {
-		if matched, _, src := matchAgentHUDPiEntry(entry, settingsDir, home, recorded); matched {
-			st.Wired = true
-			st.Command = src
-			break
+		matched, _, src := matchAgentHUDPiEntry(entry, settingsDir, home, recorded)
+		if !matched {
+			continue
 		}
+		if isLegacyNpmAgentHUD(src) {
+			if legacyNpmSrc == "" {
+				legacyNpmSrc = src
+			}
+			continue
+		}
+		if validSrc == "" {
+			validSrc = src
+		}
+	}
+
+	if validSrc != "" {
+		st.Command = validSrc
+		st.Ownership = "owned"
+		resolved := resolveLocalPiPath(validSrc, settingsDir, home)
+		if managedDir != "" && !isRemotePiSource(validSrc) && filepath.Clean(resolved) == managedDir && s.piPackageFS != nil {
+			if !VerifyEmbeddedPiPackage(managedDir, s.piPackageFS, s.binaryVersion) {
+				st.Wired = false
+				st.StatusMessage = "embedded Pi package is missing or corrupted; run `agent-hud doctor --fix --host pi`"
+				return st, nil
+			}
+		}
+		st.Wired = true
+		if legacyNpmSrc != "" {
+			st.StatusMessage = "legacy npm:agent-hud entry present alongside valid source; run `agent-hud doctor --fix --host pi` to clean up"
+		}
+		return st, nil
+	}
+
+	if legacyNpmSrc != "" {
+		st.Wired = false
+		st.Command = legacyNpmSrc
+		st.Ownership = "owned"
+		st.StatusMessage = "legacy invalid npm:agent-hud entry detected; run `agent-hud doctor --fix --host pi` to migrate offline"
 	}
 	return st, nil
 }
 
+func resolveLocalPiPath(source, settingsDir, home string) string {
+	p := expandTildePath(source, home)
+	if !filepath.IsAbs(p) && settingsDir != "" {
+		p = filepath.Join(settingsDir, p)
+	}
+	return filepath.Clean(p)
+}
+
 func (s *JSONSettingsStore) wirePi(binaryPath string, opts port.WireOptions) (port.WireResult, error) {
 	sp, err := s.piSettingsPath()
-	if err != nil {
-		return port.WireResult{}, err
-	}
-	targetSource, err := s.resolvePiPackageSource(binaryPath, opts)
 	if err != nil {
 		return port.WireResult{}, err
 	}
@@ -141,16 +208,45 @@ func (s *JSONSettingsStore) wirePi(binaryPath string, opts port.WireOptions) (po
 	recorded := s.readPiWireRecord()
 	settingsDir := filepath.Dir(sp)
 	home := paths.HomeDir(s.env)
+
+	// Check if an explicit user-configured remote git/URL agent-hud source already exists
+	// when no explicit --package-dir / AGENT_HUD_PACKAGE_DIR override was supplied.
+	explicitOverride := strings.TrimSpace(opts.PackageDir) != "" || strings.TrimSpace(s.envVal("AGENT_HUD_PACKAGE_DIR")) != ""
+	existingRemote := ""
+	if !explicitOverride {
+		for _, entry := range pkgs {
+			matched, _, src := matchAgentHUDPiEntry(entry, settingsDir, home, recorded)
+			if matched && isValidRemoteAgentHUDPiSource(src) {
+				existingRemote = src
+				break
+			}
+		}
+	}
+
+	targetSource := existingRemote
+	if targetSource == "" {
+		targetSource, err = s.resolvePiPackageSource(binaryPath, opts)
+		if err != nil {
+			return port.WireResult{}, err
+		}
+	}
+
 	updated := make([]json.RawMessage, 0, len(pkgs)+1)
 	inserted := false
 	for _, entry := range pkgs {
-		matched, isObj, _ := matchAgentHUDPiEntry(entry, settingsDir, home, recorded)
+		matched, isObj, src := matchAgentHUDPiEntry(entry, settingsDir, home, recorded)
 		if !matched {
 			updated = append(updated, entry)
 			continue
 		}
+		if existingRemote != "" {
+			if src == existingRemote && !inserted {
+				updated = append(updated, entry)
+				inserted = true
+			}
+			continue
+		}
 		if inserted {
-			// Deduplicate any secondary agent-hud entry.
 			continue
 		}
 		if isObj {
@@ -279,15 +375,45 @@ func (s *JSONSettingsStore) resolvePiPackageSource(binaryPath string, opts port.
 		return normalizePiSource(raw, cwd, paths.HomeDir(s.env))
 	}
 
-	// Check if binaryPath sits inside a local agent-hud package tree (e.g., <repo>/bin/agent-hud).
-	if bin := strings.TrimSpace(binaryPath); bin != "" {
-		dir := filepath.Dir(bin)
+	// Check if binaryPath or running os.Executable() sits inside a local agent-hud package tree.
+	if repoDir := findLocalAgentHUDRepo(binaryPath); repoDir != "" {
+		return repoDir, nil
+	}
+	if exe, err := os.Executable(); err == nil && !isGoTestBinary(exe) {
+		if repoDir := findLocalAgentHUDRepo(exe); repoDir != "" {
+			return repoDir, nil
+		}
+	}
+
+	// Offline standalone binary: extract and verify embedded Pi package into <DataDir>/pi-package/.
+	if s.piPackageFS != nil {
+		pkgDir, _, err := EnsureEmbeddedPiPackage(paths.DataDir(s.env), s.piPackageFS, s.binaryVersion)
+		if err != nil {
+			return "", err
+		}
+		return pkgDir, nil
+	}
+
+	return "", fmt.Errorf("cannot resolve Pi package source: no local repository or embedded Pi package available (pass --package-dir)")
+}
+
+func findLocalAgentHUDRepo(binPath string) string {
+	bin := strings.TrimSpace(binPath)
+	if bin == "" {
+		return ""
+	}
+	candidates := []string{bin}
+	if resolved, err := filepath.EvalSymlinks(bin); err == nil && resolved != "" && resolved != bin {
+		candidates = append(candidates, resolved)
+	}
+	for _, cand := range candidates {
+		dir := filepath.Dir(cand)
 		for i := 0; i < 3; i++ {
 			if isAgentHUDPackageDir(dir) {
 				if abs, err := filepath.Abs(dir); err == nil {
-					return filepath.Clean(abs), nil
+					return filepath.Clean(abs)
 				}
-				return filepath.Clean(dir), nil
+				return filepath.Clean(dir)
 			}
 			parent := filepath.Dir(dir)
 			if parent == dir {
@@ -296,8 +422,12 @@ func (s *JSONSettingsStore) resolvePiPackageSource(binaryPath string, opts port.
 			dir = parent
 		}
 	}
+	return ""
+}
 
-	return "npm:agent-hud", nil
+func isGoTestBinary(exePath string) bool {
+	base := strings.ToLower(filepath.Base(exePath))
+	return strings.HasSuffix(base, ".test") || strings.HasSuffix(base, ".test.exe")
 }
 
 func normalizePiSource(raw, cwd, home string) (string, error) {

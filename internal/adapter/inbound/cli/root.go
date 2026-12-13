@@ -17,6 +17,7 @@ import (
 
 	"github.com/charmbracelet/x/term"
 
+	agenthud "github.com/FlameMida/agent-hud"
 	"github.com/FlameMida/agent-hud/internal/adapter/inbound/daemon"
 	"github.com/FlameMida/agent-hud/internal/adapter/inbound/mcp"
 	"github.com/FlameMida/agent-hud/internal/adapter/inbound/tui"
@@ -97,7 +98,10 @@ func NewDefaultRunner(env map[string]string) *Runner {
 	uiEmitter := uitree.NewEmitter()
 	tr, _ := i18n.NewEmbedTranslator(filepath.Join(cfgDir, "locales"))
 	cfgStore := jsonc.NewStore(cfgDir)
-	settingsStore := settings.NewJSONSettingsStore(settings.WithEnv(env))
+	settingsStore := settings.NewJSONSettingsStore(
+		settings.WithEnv(env),
+		settings.WithEmbeddedPiPackage(agenthud.PiPackageFS, Version),
+	)
 	fileCache := cache.NewFileCache(cacheDir)
 	ledger := cache.NewCostLedger(cacheDir)
 	quotaSnap := cache.NewQuotaSnapshotStore(cacheDir, quotaSnapshotTTL)

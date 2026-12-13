@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -24,9 +25,20 @@ func WithEnv(env map[string]string) Option {
 	return func(s *JSONSettingsStore) { s.env = env }
 }
 
-// JSONSettingsStore manages transactional statusLine wiring for Claude Code and Agy CLI.
+// WithEmbeddedPiPackage injects the single-source embedded Pi package FS and binary version
+// for offline standalone extraction into <DataDir>/pi-package/.
+func WithEmbeddedPiPackage(fsys fs.FS, version string) Option {
+	return func(s *JSONSettingsStore) {
+		s.piPackageFS = fsys
+		s.binaryVersion = strings.TrimSpace(version)
+	}
+}
+
+// JSONSettingsStore manages transactional statusLine wiring for Claude Code, Agy CLI, Pi, and Codex.
 type JSONSettingsStore struct {
-	env map[string]string
+	env           map[string]string
+	piPackageFS   fs.FS
+	binaryVersion string
 }
 
 // NewJSONSettingsStore creates a JSONSettingsStore with optional environment overrides.
