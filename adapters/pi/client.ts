@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createConnection, type Socket } from "node:net";
 import { homedir } from "node:os";
@@ -10,7 +10,10 @@ const MAX_LINE_BYTES = 1024 * 1024; // 1 MiB
 // then backs off smoothly if the host is under heavy load.
 const CONNECT_BACKOFF_MS = [4, 6, 8, 12, 16, 25, 40, 80, 150, 250, 400, 500];
 const DEFAULT_REQUEST_TIMEOUT_MS = 1000;
+const DEFAULT_RESTART_BUDGET_MS = 3000;
 const DEFAULT_SPAWN_COOLDOWN_MS = 3000;
+
+export type ClientState = "idle" | "connecting" | "handshaking" | "ready" | "restarting" | "closed";
 
 function trimTrailingPOSIXSlash(p: string): string {
   const cleaned = posixPath.normalize(p.trim());
@@ -77,13 +80,70 @@ export function resolveSocketPath(
   return `/tmp/ahud-${uid}/d-${hash.slice(0, 8)}.sock`;
 }
 
+interface Semver {
+  major: number;
+  minor: number;
+  patch: number;
+  pre: string;
+}
+
+function parseStrictSemver(raw: string): Semver | null {
+  let s = (raw ?? "").trim().replace(/^v/, "");
+  if (!s) return null;
+  const plusIdx = s.indexOf("+");
+  if (plusIdx >= 0) s = s.slice(0, plusIdx);
+  let pre = "";
+  const dashIdx = s.indexOf("-");
+  if (dashIdx >= 0) {
+    pre = s.slice(dashIdx + 1);
+    s = s.slice(0, dashIdx);
+  }
+  const parts = s.split(".");
+  if (parts.length !== 3) return null;
+  const major = Number(parts[0]);
+  const minor = Number(parts[1]);
+  const patch = Number(parts[2]);
+  if (
+    !Number.isInteger(major) ||
+    !Number.isInteger(minor) ||
+    !Number.isInteger(patch) ||
+    major < 0 ||
+    minor < 0 ||
+    patch < 0 ||
+    !/^\d+$/.test(parts[0]!) ||
+    !/^\d+$/.test(parts[1]!) ||
+    !/^\d+$/.test(parts[2]!)
+  ) {
+    return null;
+  }
+  return { major, minor, patch, pre };
+}
+
+/**
+ * Compares two strict SemVer strings; returns -1, 0, 1, or null when either side is non-semver (e.g. "dev").
+ */
+export function compareSemver(a: string, b: string): -1 | 0 | 1 | null {
+  const va = parseStrictSemver(a);
+  const vb = parseStrictSemver(b);
+  if (!va || !vb) return null;
+  if (va.major !== vb.major) return va.major < vb.major ? -1 : 1;
+  if (va.minor !== vb.minor) return va.minor < vb.minor ? -1 : 1;
+  if (va.patch !== vb.patch) return va.patch < vb.patch ? -1 : 1;
+  if (va.pre === vb.pre) return 0;
+  if (va.pre === "") return 1;
+  if (vb.pre === "") return -1;
+  return va.pre < vb.pre ? -1 : 1;
+}
+
 export interface DaemonClientOptions {
   binaryPath?: string | null;
+  expectedVersion?: string;
   socketPath?: string;
   idleTimeout?: string;
   env?: NodeJS.ProcessEnv;
   spawnCooldownMs?: number;
   requestTimeoutMs?: number;
+  restartBudgetMs?: number;
 }
 
 export interface RenderRequestArgs {
@@ -98,10 +158,12 @@ export interface RenderResult {
   lines: string[];
   width: number;
   elapsedMs: number;
+  nextActivityExpiryUnixMs?: number;
 }
 
 export interface DaemonClientStatus {
   connected: boolean;
+  state?: ClientState;
   socketPath: string;
   version: string;
   pid: number;
@@ -114,9 +176,17 @@ interface PendingReq {
   timer: ReturnType<typeof setTimeout>;
 }
 
+interface HelloInfo {
+  version: string;
+  pid: number;
+  capabilities: string[];
+}
+
 /**
  * Zero-dependency Node.js net NDJSON client for the companion agent-hud daemon.
- * Supports lazy detached auto-spawn with fork-storm cooldown, auto-reconnect, and clean disconnect.
+ * Implements an explicit connection/handshake/restart state machine bound to the actual
+ * selected binaryPath version, safely upgrading older daemons via negotiated IPC shutdown
+ * without ever terminating newer or incomparable daemons.
  */
 export class DaemonClient {
   private readonly binaryPath: string | null;
@@ -126,7 +196,13 @@ export class DaemonClient {
   private readonly env: NodeJS.ProcessEnv;
   private readonly spawnCooldownMs: number;
   private readonly requestTimeoutMs: number;
+  private readonly restartBudgetMs: number;
 
+  private expectedVersion: string | undefined;
+  private versionProbed = false;
+  private upgradedOnce = false;
+
+  private state: ClientState = "idle";
   private socket: Socket | null = null;
   private connectPromise: Promise<Socket | null> | null = null;
   private recvBuf = "";
@@ -136,25 +212,32 @@ export class DaemonClient {
   private lastSpawnMs = 0;
   private daemonVersion = "";
   private daemonPid = 0;
+  private daemonCapabilities: string[] = [];
   private closed = false;
 
   constructor(opts: DaemonClientOptions = {}) {
     this.env = opts.env ?? process.env;
     this.binaryPath = opts.binaryPath ?? null;
+    this.expectedVersion = opts.expectedVersion?.trim() || undefined;
+    if (this.expectedVersion) {
+      this.versionProbed = true;
+    }
     this.explicitSocket = opts.socketPath?.trim() || undefined;
     this.socketPath = this.explicitSocket ?? resolveSocketPath(this.env);
     this.idleTimeout = opts.idleTimeout ?? this.env.AGENT_HUD_DAEMON_IDLE_TIMEOUT ?? "15s";
     this.spawnCooldownMs = opts.spawnCooldownMs ?? DEFAULT_SPAWN_COOLDOWN_MS;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    this.restartBudgetMs = opts.restartBudgetMs ?? DEFAULT_RESTART_BUDGET_MS;
   }
 
   isConnected(): boolean {
-    return this.socket !== null && !this.socket.destroyed;
+    return this.socket !== null && !this.socket.destroyed && this.state === "ready";
   }
 
   getStatus(): DaemonClientStatus {
     return {
       connected: this.isConnected(),
+      state: this.state,
       socketPath: this.socketPath,
       version: this.daemonVersion,
       pid: this.daemonPid,
@@ -164,6 +247,7 @@ export class DaemonClient {
 
   disconnect(): void {
     this.closed = true;
+    this.state = "closed";
     this.activeSleepCancel?.();
     this.activeSleepCancel = null;
     this.teardownSocket();
@@ -172,18 +256,22 @@ export class DaemonClient {
   /** Re-enables a previously disconnected client without disturbing an already healthy socket. */
   resume(): void {
     this.closed = false;
+    if (this.state === "closed") {
+      this.state = "idle";
+    }
   }
 
   /** Forces socket teardown and allows re-establishing a fresh connection on next render. */
   reconnect(): void {
     this.closed = false;
+    this.state = "idle";
     this.teardownSocket();
   }
 
   /** Eagerly connects to or spawns the companion daemon in the background without blocking startup. */
   prewarm(sessionId: string): void {
     if (this.closed || !this.binaryPath) return;
-    if (this.socket && !this.socket.destroyed) return;
+    if (this.isConnected()) return;
     void this.ensureConnected(sessionId).catch(() => {
       /* tolerate background prewarm failure */
     });
@@ -192,7 +280,7 @@ export class DaemonClient {
   async render(req: RenderRequestArgs): Promise<RenderResult | null> {
     if (this.closed || !this.binaryPath) return null;
     const sock = await this.ensureConnected(req.sessionId);
-    if (!sock) return null;
+    if (!sock || this.closed) return null;
 
     try {
       const resp = await this.sendRequest(sock, {
@@ -209,6 +297,8 @@ export class DaemonClient {
           lines: resp.lines.filter((l: unknown): l is string => typeof l === "string"),
           width: typeof resp.width === "number" ? resp.width : req.width,
           elapsedMs: typeof resp.elapsedMs === "number" ? resp.elapsedMs : 0,
+          nextActivityExpiryUnixMs:
+            typeof resp.nextActivityExpiryUnixMs === "number" ? resp.nextActivityExpiryUnixMs : 0,
         };
       }
       return null;
@@ -217,19 +307,44 @@ export class DaemonClient {
     }
   }
 
+  private resolveExpectedBinaryVersion(): string {
+    if (this.versionProbed) return this.expectedVersion ?? "";
+    this.versionProbed = true;
+    if (!this.binaryPath) return "";
+    try {
+      const out = execFileSync(this.binaryPath, ["--version"], {
+        encoding: "utf8",
+        timeout: 2000,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      // Expected format: "agent-hud 2.0.0\n"
+      const m = out.trim().match(/agent-hud\s+([^\s]+)/i);
+      if (m && m[1]) {
+        this.expectedVersion = m[1].trim();
+      }
+    } catch {
+      this.expectedVersion = "";
+    }
+    return this.expectedVersion ?? "";
+  }
+
   private async ensureConnected(sessionId: string): Promise<Socket | null> {
     if (this.closed) return null;
-    if (this.socket && !this.socket.destroyed) return this.socket;
+    if (this.isConnected()) return this.socket;
     if (this.connectPromise) return this.connectPromise;
 
-    this.connectPromise = this.connectWithAutoSpawn(sessionId).finally(() => {
+    this.connectPromise = this.connectStateMachine(sessionId).finally(() => {
       this.connectPromise = null;
     });
     return this.connectPromise;
   }
 
-  private async connectWithAutoSpawn(sessionId: string): Promise<Socket | null> {
+  private async connectStateMachine(sessionId: string): Promise<Socket | null> {
+    if (this.closed || !this.binaryPath) return null;
+
     // 1. Try existing live daemon first.
+    this.state = "connecting";
     const existing = await this.tryConnectOnce(300);
     if (existing) {
       if (this.closed) {
@@ -237,27 +352,87 @@ export class DaemonClient {
         return null;
       }
       this.attachSocket(existing);
-      this.sendHelloPipelined(existing, sessionId);
-      if (this.closed || existing.destroyed) {
+      const hello = await this.performHandshake(existing, sessionId);
+      if (!hello || this.closed || existing.destroyed) {
         this.teardownSocket();
         return null;
       }
+
+      // Check strict semver arbitration against the actual selected binaryPath version.
+      const expectedVer = this.resolveExpectedBinaryVersion();
+      const cmp = expectedVer ? compareSemver(hello.version, expectedVer) : null;
+      const shouldUpgrade =
+        cmp === -1 &&
+        !this.upgradedOnce &&
+        hello.capabilities.includes("shutdown");
+
+      if (shouldUpgrade) {
+        this.upgradedOnce = true;
+        const upgradedSock = await this.restartOutdatedDaemon(existing, sessionId);
+        if (upgradedSock && !this.closed && !upgradedSock.destroyed) {
+          this.state = "ready";
+          return upgradedSock;
+        }
+        return null;
+      }
+
+      this.state = "ready";
       return existing;
     }
 
+    // 2. Spawn detached companion daemon respecting fork-storm cooldown.
+    return this.spawnAndConnect(sessionId, Date.now() + this.restartBudgetMs, false);
+  }
+
+  private async restartOutdatedDaemon(oldSock: Socket, sessionId: string): Promise<Socket | null> {
+    this.state = "restarting";
+    const deadline = Date.now() + this.restartBudgetMs;
+
+    // Request graceful IPC shutdown and wait for OK ACK within independent restart budget.
+    try {
+      const ack = await this.sendRequest(oldSock, { type: "shutdown" }, Math.min(500, this.restartBudgetMs));
+      if (!ack || ack.type !== "ok") {
+        // Fallback safely: keep existing live daemon if ACK wasn't ok.
+        return oldSock;
+      }
+    } catch {
+      this.teardownSocket();
+      return null;
+    }
+
+    // Close client socket so old daemon can finish draining & unlinking.
+    this.teardownSocket();
+
+    // Wait briefly for the old endpoint to stop accepting connections before spawning replacement.
+    while (Date.now() < deadline && !this.closed) {
+      const probe = await this.tryConnectOnce(60);
+      if (!probe) {
+        break;
+      }
+      probe.destroy();
+      await this.sleepAbortable(25);
+    }
+
+    return this.spawnAndConnect(sessionId, deadline, true);
+  }
+
+  private async spawnAndConnect(
+    sessionId: string,
+    deadlineMs: number,
+    bypassCooldown: boolean,
+  ): Promise<Socket | null> {
     if (this.closed || !this.binaryPath) return null;
 
-    // 2. Spawn detached companion daemon respecting fork-storm cooldown.
     const now = Date.now();
-    if (now - this.lastSpawnMs >= this.spawnCooldownMs) {
+    if (bypassCooldown || now - this.lastSpawnMs >= this.spawnCooldownMs) {
       this.lastSpawnMs = now;
       this.spawnDetachedDaemon();
     }
 
-    // 3. Retry connection with tight initial polling then exponential backoff.
+    this.state = "connecting";
     for (const delayMs of CONNECT_BACKOFF_MS) {
-      if (this.closed) return null;
-      await this.sleepAbortable(delayMs);
+      if (this.closed || Date.now() >= deadlineMs) return null;
+      await this.sleepAbortable(Math.min(delayMs, Math.max(1, deadlineMs - Date.now())));
       if (this.closed) return null;
       const sock = await this.tryConnectOnce(300);
       if (sock) {
@@ -266,15 +441,47 @@ export class DaemonClient {
           return null;
         }
         this.attachSocket(sock);
-        this.sendHelloPipelined(sock, sessionId);
-        if (this.closed || sock.destroyed) {
+        const hello = await this.performHandshake(sock, sessionId);
+        if (!hello || this.closed || sock.destroyed) {
           this.teardownSocket();
           return null;
         }
+        this.state = "ready";
         return sock;
       }
     }
     return null;
+  }
+
+  private async performHandshake(sock: Socket, sessionId: string): Promise<HelloInfo | null> {
+    this.state = "handshaking";
+    try {
+      const resp = await this.sendRequest(
+        sock,
+        {
+          type: "hello",
+          protocol: 1,
+          host: "pi",
+          sessionId,
+          clientPid: process.pid,
+        },
+        Math.min(500, this.requestTimeoutMs),
+      );
+      if (resp?.type === "hello_ok") {
+        const version = typeof resp.version === "string" ? resp.version : "";
+        const pid = typeof resp.pid === "number" ? resp.pid : 0;
+        const capabilities = Array.isArray(resp.capabilities)
+          ? resp.capabilities.filter((c: unknown): c is string => typeof c === "string")
+          : [];
+        this.daemonVersion = version;
+        this.daemonPid = pid;
+        this.daemonCapabilities = capabilities;
+        return { version, pid, capabilities };
+      }
+      return null;
+    } catch {
+      return null;
+    }
   }
 
   private sleepAbortable(ms: number): Promise<void> {
@@ -381,6 +588,9 @@ export class DaemonClient {
       s.removeAllListeners();
       s.destroy();
     }
+    if (!this.closed && this.state === "ready") {
+      this.state = "idle";
+    }
     this.recvBuf = "";
     for (const [id, req] of this.pending) {
       clearTimeout(req.timer);
@@ -405,39 +615,18 @@ export class DaemonClient {
     waiter.resolve(msg);
   }
 
-  /**
-   * Pipelines the hello handshake onto the freshly connected NDJSON stream without
-   * waiting a full RTT before sending the first render request. The daemon processes
-   * requests strictly FIFO per connection, so hello_ok always populates daemonVersion
-   * and daemonPid before the subsequent render_result resolves.
-   */
-  private sendHelloPipelined(sock: Socket, sessionId: string): void {
-    void this.sendRequest(sock, {
-      type: "hello",
-      protocol: 1,
-      host: "pi",
-      sessionId,
-      clientPid: process.pid,
-    })
-      .then((resp) => {
-        if (resp?.type === "hello_ok") {
-          if (typeof resp.version === "string") this.daemonVersion = resp.version;
-          if (typeof resp.pid === "number") this.daemonPid = resp.pid;
-        }
-      })
-      .catch(() => {
-        /* tolerate handshake failure */
-      });
-  }
-
-  private sendRequest(sock: Socket, body: Record<string, unknown>): Promise<any> {
+  private sendRequest(
+    sock: Socket,
+    body: Record<string, unknown>,
+    timeoutMs: number = this.requestTimeoutMs,
+  ): Promise<any> {
     const id = String(this.nextId++);
     const line = `${JSON.stringify({ id, ...body })}\n`;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new Error("daemon request timed out"));
-      }, this.requestTimeoutMs);
+      }, timeoutMs);
       timer.unref?.();
 
       this.pending.set(id, { resolve, reject, timer });

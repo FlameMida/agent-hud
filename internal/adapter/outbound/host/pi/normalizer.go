@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
 )
 
 const defaultWidth = 120
@@ -109,21 +110,34 @@ type payload struct {
 	} `json:"usage"`
 
 	Tools []struct {
-		Name       string `json:"name"`
-		Target     string `json:"target"`
-		Running    bool   `json:"running"`
-		DurationMs int64  `json:"duration_ms"`
-		Count      int    `json:"count"`
-		HasError   bool   `json:"has_error"`
+		ID            string `json:"id"`
+		Name          string `json:"name"`
+		Target        string `json:"target"`
+		Running       bool   `json:"running"`
+		StartedAtMs   int64  `json:"started_at_ms"`
+		CompletedAtMs int64  `json:"completed_at_ms"`
+		DurationMs    int64  `json:"duration_ms"`
+		Count         int    `json:"count"`
+		HasError      bool   `json:"has_error"`
+		IsMCP         bool   `json:"is_mcp"`
+		Category      string `json:"category"`
 	} `json:"tools"`
+
+	Activity *struct {
+		ToolsCompleted  int `json:"tools_completed"`
+		MCPCompleted    int `json:"mcp_completed"`
+		MCPErrors       int `json:"mcp_errors"`
+		AgentsCompleted int `json:"agents_completed"`
+	} `json:"activity"`
 
 	MCP *struct {
 		ServerCount int `json:"server_count"`
 		ErrorCount  int `json:"error_count"`
 	} `json:"mcp"`
 
-	RateLimitStatus  int               `json:"rate_limit_status"`
-	RateLimitHeaders map[string]string `json:"rate_limit_headers"`
+	RateLimitStatus       int               `json:"rate_limit_status"`
+	RateLimitHeaders      map[string]string `json:"rate_limit_headers"`
+	RateLimitObservedAtMs int64             `json:"rate_limit_observed_at_ms"`
 }
 
 // Normalize translates Pi JSON payload and allowlisted rate-limit headers into CanonicalState.
@@ -279,14 +293,45 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 			if name == "" {
 				continue
 			}
+			isMCP := t.IsMCP
+			cat := strings.ToLower(strings.TrimSpace(t.Category))
+			lowName := strings.ToLower(name)
+			if !isMCP && (strings.HasPrefix(lowName, "mcp__") || strings.HasPrefix(lowName, "mcp_") || lowName == "call_mcp_tool") {
+				isMCP = true
+			}
+			if cat == "" {
+				switch {
+				case isMCP:
+					cat = "mcp"
+				case lowName == "agent" || lowName == "task" || lowName == "invoke_subagent":
+					cat = "agent"
+				default:
+					cat = "tool"
+				}
+			}
 			state.Tools = append(state.Tools, hud.ToolChip{
-				Name:       name,
-				Target:     t.Target,
-				Running:    t.Running,
-				DurationMs: t.DurationMs,
-				Count:      t.Count,
-				HasError:   t.HasError,
+				ID:                strings.TrimSpace(t.ID),
+				Name:              layout.RedactSensitive(name),
+				Target:            layout.RedactSensitive(t.Target),
+				Running:           t.Running,
+				DurationMs:        t.DurationMs,
+				StartedAtUnixMs:   t.StartedAtMs,
+				CompletedAtUnixMs: t.CompletedAtMs,
+				Count:             t.Count,
+				HasError:          t.HasError,
+				IsMCP:             isMCP,
+				Category:          cat,
 			})
+		}
+	}
+
+	// Session-lifetime mutually-exclusive activity summary from Pi.
+	if p.Activity != nil && (p.Activity.ToolsCompleted > 0 || p.Activity.MCPCompleted > 0 || p.Activity.MCPErrors > 0 || p.Activity.AgentsCompleted > 0) {
+		state.Activity = &hud.ActivitySummary{
+			ToolsCompleted:  p.Activity.ToolsCompleted,
+			MCPCompleted:    p.Activity.MCPCompleted,
+			MCPErrors:       p.Activity.MCPErrors,
+			AgentsCompleted: p.Activity.AgentsCompleted,
 		}
 	}
 
@@ -314,9 +359,21 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		}
 	}
 
-	// Rate-limit headers -> normalized Quotas by explicit family precedence.
-	if len(p.RateLimitHeaders) > 0 {
-		state.Quotas = parseRateLimitHeaders(p.RateLimitHeaders, p.RateLimitStatus, now)
+	// Rate-limit headers -> normalized Quotas by explicit family precedence, anchored to
+	// rate_limit_observed_at_ms when provided so UI redraws never renew TTL or drift ResetAtUnix.
+	if len(p.RateLimitHeaders) > 0 || p.RateLimitStatus == 429 {
+		obsTime := now
+		if p.RateLimitObservedAtMs > 0 {
+			obsTime = time.UnixMilli(p.RateLimitObservedAtMs).UTC()
+			state.QuotaObservedAtUnix = obsTime.Unix()
+		}
+		quotas := parseRateLimitHeaders(p.RateLimitHeaders, p.RateLimitStatus, obsTime)
+		for i := range quotas {
+			if quotas[i].ResetAtUnix == 0 && quotas[i].ResetInSec > 0 {
+				quotas[i].ResetAtUnix = obsTime.UTC().Unix() + quotas[i].ResetInSec
+			}
+		}
+		state.Quotas = quotas
 	}
 
 	return state, nil

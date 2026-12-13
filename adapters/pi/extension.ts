@@ -105,17 +105,41 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
         ? process.stdout.columns
         : 120;
     let renderTimer: ReturnType<typeof setTimeout> | undefined;
+    let expiryTimer: ReturnType<typeof setTimeout> | undefined;
     let inFlight = false;
     let dirty = false;
     let isTuiActive = false;
     let initialRenderPending = false;
     let hasSettledRender = false;
+    let hasValidEmptyFrame = false;
+    let sessionGeneration = 0;
 
     function clearTimer(): void {
       if (renderTimer !== undefined) {
         clearTimeout(renderTimer);
         renderTimer = undefined;
       }
+    }
+
+    function clearExpiryTimer(): void {
+      if (expiryTimer !== undefined) {
+        clearTimeout(expiryTimer);
+        expiryTimer = undefined;
+      }
+    }
+
+    function scheduleExpiryRedraw(nextExpiryUnixMs: number, gen: number): void {
+      clearExpiryTimer();
+      if (!nextExpiryUnixMs || nextExpiryUnixMs <= 0 || !isTuiActive || surface === "off") {
+        return;
+      }
+      const delayMs = Math.max(10, nextExpiryUnixMs - Date.now() + 20);
+      expiryTimer = setTimeout(() => {
+        expiryTimer = undefined;
+        if (gen !== sessionGeneration || !isTuiActive || surface === "off") return;
+        scheduleRender(0);
+      }, delayMs);
+      expiryTimer.unref?.();
     }
 
     function resolveBinaryOnce(): string | null {
@@ -137,6 +161,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
 
     function disconnectClient(): void {
       clearTimer();
+      clearExpiryTimer();
       dirty = false;
       if (client) {
         client.disconnect();
@@ -172,6 +197,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
       inFlight = true;
       dirty = false;
 
+      const reqGen = sessionGeneration;
       const reqWidth = lastWidth > 0 ? lastWidth : 120;
       const gitBranch = activeFooterData?.getGitBranch?.() ?? null;
       const payload = state.toPayload(reqWidth, gitBranch);
@@ -183,21 +209,30 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
           cwd: state.cwd,
           payload,
         });
+        // Drop late responses from a previous session, reload, or /agent-hud off.
+        if (reqGen !== sessionGeneration || !isTuiActive || surface === "off") {
+          return;
+        }
         initialRenderPending = false;
         hasSettledRender = true;
-        if (res && res.ok && res.lines.length > 0) {
+        if (res && res.ok) {
           cachedLines = res.lines;
+          hasValidEmptyFrame = res.lines.length === 0;
+          scheduleExpiryRedraw(res.nextActivityExpiryUnixMs ?? 0, reqGen);
           activeTui?.requestRender?.();
         } else if (cachedLines.length === 0) {
+          hasValidEmptyFrame = false;
           // Trigger repaint so offline modelLabel fallback appears cleanly if initial render failed.
           activeTui?.requestRender?.();
         }
       } finally {
-        initialRenderPending = false;
-        inFlight = false;
-        if (dirty && isTuiActive && surface !== "off") {
-          dirty = false;
-          scheduleRender(NORMAL_DEBOUNCE_MS);
+        if (reqGen === sessionGeneration) {
+          initialRenderPending = false;
+          inFlight = false;
+          if (dirty && isTuiActive && surface !== "off") {
+            dirty = false;
+            scheduleRender(NORMAL_DEBOUNCE_MS);
+          }
         }
       }
     }
@@ -235,8 +270,8 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
 
       if (out.length === 0) {
         // Avoid flashing a 1-line placeholder while the initial multi-row daemon render is in-flight;
-        // once the first response arrives, all rows paint atomically together in one frame.
-        if (initialRenderPending && !hasSettledRender) {
+        // also honor a valid empty frame ({ok:true, lines:[]}) by keeping rendered lines empty.
+        if ((initialRenderPending && !hasSettledRender) || hasValidEmptyFrame) {
           return [];
         }
         const modelLabel = state.model.displayName || state.model.id || "agent-hud";
@@ -249,6 +284,8 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
       if (!ctx?.ui || ctx.mode !== "tui") return;
 
       if (surface === "off") {
+        sessionGeneration++;
+        hasValidEmptyFrame = false;
         disconnectClient();
         activeFooterData = null;
         activeTui = null;
@@ -336,6 +373,10 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
           return;
         }
         if (arg === "reload") {
+          sessionGeneration++;
+          cachedLines = [];
+          hasValidEmptyFrame = false;
+          inFlight = false;
           disconnectClient();
           client = null;
           binaryResolved = false;
@@ -363,6 +404,12 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
 
     // ── Lifecycle Events (NOTE: intentionally NEVER subscribes to mcp_servers_change) ──
     pi.on("session_start", (_event: any, ctx: any) => {
+      sessionGeneration++;
+      cachedLines = [];
+      hasValidEmptyFrame = false;
+      inFlight = false;
+      clearTimer();
+      clearExpiryTimer();
       if (ctx?.mode !== "tui") {
         isTuiActive = false;
         return;
@@ -373,6 +420,8 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
     });
 
     pi.on("session_shutdown", () => {
+      sessionGeneration++;
+      hasValidEmptyFrame = false;
       isTuiActive = false;
       disconnectClient();
     });
@@ -436,6 +485,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
 
     pi.on("agent_end", (_event: any, ctx: any) => {
       if (!isTuiActive) return;
+      state.onAgentEnd();
       state.refreshUsageFromBranch(ctx);
       state.refreshContextUsage(ctx);
       scheduleRender(NORMAL_DEBOUNCE_MS);

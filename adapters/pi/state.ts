@@ -1,4 +1,6 @@
 const MAX_TRACKED_TOOLS = 20;
+const MAX_COUNTED_IDS = 512;
+const REDACT_MAX_LEN = 48;
 
 const ALLOWLIST_PREFIXES = [
   "anthropic-ratelimit-",
@@ -7,6 +9,41 @@ const ALLOWLIST_PREFIXES = [
 ];
 
 const ALLOWLIST_EXACT = new Set(["retry-after"]);
+
+const RE_CONTROL = /[\x00-\x1f\x7f]/g;
+const RE_ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const RE_BEARER = /\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{4,}/gi;
+const RE_JWT = /eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g;
+const RE_API_KEY = /\b(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|AIza[0-9A-Za-z_-]{8,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{8,}|glpat-[A-Za-z0-9_-]{8,}|npm_[A-Za-z0-9]{8,})\b/g;
+const RE_QUERY_KEY = /([?&](?:api[_-]?key|apikey|token|access[_-]?token|secret|password|passwd|auth|key|signature|sig)=)([^&\s'"#]+)/gi;
+const RE_FLAG_SECRET = /((?:--?(?:api[-_]?key|token|secret|password)|\b(?:api_key|auth_token|access_token|secret_key|password))[=\s]+)([^\s'"&#]+)/gi;
+const RE_EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+
+/**
+ * Redacts credentials, tokens, URL query secrets, and email addresses before IPC transmission,
+ * stripping control/escape sequences and capping output to 48 characters.
+ */
+export function redactSensitive(raw: string): string {
+  if (!raw) return "";
+  let s = raw
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(RE_ANSI, "")
+    .replace(RE_CONTROL, "");
+  if (!s) return "";
+  s = s
+    .replace(RE_BEARER, "***")
+    .replace(RE_JWT, "***")
+    .replace(RE_API_KEY, "***")
+    .replace(RE_QUERY_KEY, "$1***")
+    .replace(RE_FLAG_SECRET, "$1***")
+    .replace(RE_EMAIL, "***")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (s.length > REDACT_MAX_LEN) {
+    return `${s.slice(0, REDACT_MAX_LEN - 1)}…`;
+  }
+  return s;
+}
 
 /**
  * Strictly filters provider HTTP response headers to allowlisted rate-limit headers only.
@@ -44,8 +81,11 @@ interface ToolEntry {
   target: string;
   running: boolean;
   startMs: number;
+  completedAtMs: number;
   durationMs: number;
   hasError: boolean;
+  isMcp: boolean;
+  category: "tool" | "mcp" | "agent";
 }
 
 interface ModelSnapshot {
@@ -66,10 +106,12 @@ interface ContextSnapshot {
  * Zero disk I/O and zero subprocesses; produces JSON matching Go host/pi.Normalizer.
  */
 export class PiSessionState {
+  private readonly nowFn: () => number;
+
   sessionId = "";
   sessionName = "";
   cwd = "";
-  sessionStartMs = Date.now();
+  sessionStartMs: number;
   hostVersion = "";
 
   runState: "ready" | "working" | "confirm" = "ready";
@@ -98,19 +140,39 @@ export class PiSessionState {
   compactions = 0;
   mcpServerCount = 0;
 
+  // Session-lifetime independent mutually-exclusive activity counters (never truncated by MAX_TRACKED_TOOLS).
+  private toolsCompleted = 0;
+  private mcpCompleted = 0;
+  private mcpErrors = 0;
+  private agentsCompleted = 0;
+  private countedCompletedIds: string[] = [];
+  private countedCompletedSet = new Set<string>();
+
   private streamStartMs = 0;
   private streamChars = 0;
   private tools: ToolEntry[] = [];
   private rateLimitStatus: number | undefined = undefined;
   private rateLimitHeaders: Record<string, string> | undefined = undefined;
+  private rateLimitObservedAtMs: number | undefined = undefined;
+
+  constructor(nowFn: () => number = Date.now) {
+    this.nowFn = nowFn;
+    this.sessionStartMs = this.nowFn();
+  }
 
   resetForSession(ctx: any, pi: any): void {
-    this.sessionStartMs = Date.now();
+    this.sessionStartMs = this.nowFn();
     this.runState = "ready";
     this.agentWorking = false;
     this.pendingConfirmations = 0;
     this.activeThinking = false;
     this.tools = [];
+    this.toolsCompleted = 0;
+    this.mcpCompleted = 0;
+    this.mcpErrors = 0;
+    this.agentsCompleted = 0;
+    this.countedCompletedIds = [];
+    this.countedCompletedSet.clear();
     this.streamStartMs = 0;
     this.streamChars = 0;
     this.speedTokSec = 0;
@@ -238,6 +300,7 @@ export class PiSessionState {
   clearRateLimitCache(): void {
     this.rateLimitHeaders = undefined;
     this.rateLimitStatus = undefined;
+    this.rateLimitObservedAtMs = undefined;
   }
 
   onModelSelect(model: { id?: string; name?: string; provider?: string } | undefined): void {
@@ -277,6 +340,8 @@ export class PiSessionState {
     if (Object.keys(filtered).length > 0 || status === 429) {
       this.rateLimitStatus = status;
       this.rateLimitHeaders = filtered;
+      // Capture observation timestamp ONCE when provider response arrives; redraws NEVER refresh this.
+      this.rateLimitObservedAtMs = this.nowFn();
     }
   }
 
@@ -284,6 +349,20 @@ export class PiSessionState {
     this.agentWorking = true;
     if (this.pendingConfirmations === 0) {
       this.runState = "working";
+    }
+  }
+
+  /** Terminates any orphaned running tools when an agent run ends and folds them into lifetime counters. */
+  onAgentEnd(): void {
+    const now = this.nowFn();
+    this.activeThinking = false;
+    for (const entry of this.tools) {
+      if (entry.running) {
+        entry.running = false;
+        entry.completedAtMs = now;
+        entry.durationMs = Math.max(0, now - entry.startMs);
+        this.incrementLifetimeCounter(entry.id, entry.category, entry.hasError);
+      }
     }
   }
 
@@ -309,7 +388,7 @@ export class PiSessionState {
 
   onMessageStart(role: string | undefined): void {
     if (role !== "assistant") return;
-    this.streamStartMs = Date.now();
+    this.streamStartMs = this.nowFn();
     this.streamChars = 0;
   }
 
@@ -325,7 +404,7 @@ export class PiSessionState {
     if (delta.length === 0) return false;
 
     this.streamChars += delta.length;
-    const elapsedSec = (Date.now() - this.streamStartMs) / 1000;
+    const elapsedSec = (this.nowFn() - this.streamStartMs) / 1000;
     if (elapsedSec >= 0.25) {
       // Conservative ~4 chars/token streaming estimate until authoritative message_end usage arrives.
       this.speedTokSec = Math.round((this.streamChars / 4 / elapsedSec) * 10) / 10;
@@ -338,7 +417,7 @@ export class PiSessionState {
     this.activeThinking = false;
     const usage = message.usage;
     if (usage && typeof usage === "object") {
-      const elapsedSec = this.streamStartMs > 0 ? (Date.now() - this.streamStartMs) / 1000 : 0;
+      const elapsedSec = this.streamStartMs > 0 ? (this.nowFn() - this.streamStartMs) / 1000 : 0;
       if (elapsedSec >= 0.1 && typeof usage.output === "number" && usage.output > 0) {
         this.speedTokSec = Math.round((usage.output / elapsedSec) * 10) / 10;
       }
@@ -348,15 +427,20 @@ export class PiSessionState {
   }
 
   onToolExecutionStart(toolCallId: string, toolName: string, args: any): void {
+    const now = this.nowFn();
+    const { displayName, isMcp, category } = classifyPiTool(toolName, args);
     const target = extractToolTarget(args);
     this.tools.unshift({
-      id: toolCallId || `${toolName}-${Date.now()}`,
-      name: toolName,
+      id: toolCallId || `${toolName}-${now}`,
+      name: displayName,
       target,
       running: true,
-      startMs: Date.now(),
+      startMs: now,
+      completedAtMs: 0,
       durationMs: 0,
       hasError: false,
+      isMcp,
+      category,
     });
     if (this.tools.length > MAX_TRACKED_TOOLS) {
       this.tools.length = MAX_TRACKED_TOOLS;
@@ -364,20 +448,66 @@ export class PiSessionState {
   }
 
   onToolExecutionEnd(toolCallId: string, toolName: string, isError: boolean, durationMs?: number): void {
+    const now = this.nowFn();
+    const { displayName, isMcp, category } = classifyPiTool(toolName, undefined);
     let idx = toolCallId ? this.tools.findIndex((t) => t.id === toolCallId) : -1;
     if (idx < 0) {
-      idx = this.tools.findIndex((t) => t.running && t.name === toolName);
+      idx = this.tools.findIndex((t) => t.running && (t.name === displayName || t.name === toolName));
     }
     if (idx >= 0) {
       const entry = this.tools[idx]!;
+      const wasRunning = entry.running;
       entry.running = false;
       entry.hasError = Boolean(isError);
-      entry.durationMs = typeof durationMs === "number" ? durationMs : Math.max(0, Date.now() - entry.startMs);
+      entry.completedAtMs = now;
+      entry.durationMs = typeof durationMs === "number" ? durationMs : Math.max(0, now - entry.startMs);
+      if (wasRunning) {
+        this.incrementLifetimeCounter(entry.id, entry.category, entry.hasError);
+      }
+      return;
+    }
+    // End arrived without matching tracked start (e.g., evicted): still record chip & lifetime counter.
+    const id = toolCallId || `${toolName}-end-${now}`;
+    this.tools.unshift({
+      id,
+      name: displayName,
+      target: "",
+      running: false,
+      startMs: now,
+      completedAtMs: now,
+      durationMs: typeof durationMs === "number" ? durationMs : 0,
+      hasError: Boolean(isError),
+      isMcp,
+      category,
+    });
+    if (this.tools.length > MAX_TRACKED_TOOLS) {
+      this.tools.length = MAX_TRACKED_TOOLS;
+    }
+    this.incrementLifetimeCounter(id, category, Boolean(isError));
+  }
+
+  private incrementLifetimeCounter(id: string, category: "tool" | "mcp" | "agent", hasError: boolean): void {
+    if (id) {
+      if (this.countedCompletedSet.has(id)) return;
+      this.countedCompletedSet.add(id);
+      this.countedCompletedIds.push(id);
+      if (this.countedCompletedIds.length > MAX_COUNTED_IDS) {
+        const evicted = this.countedCompletedIds.shift();
+        if (evicted) this.countedCompletedSet.delete(evicted);
+      }
+    }
+    if (category === "mcp") {
+      this.mcpCompleted++;
+      if (hasError) this.mcpErrors++;
+    } else if (category === "agent") {
+      this.agentsCompleted++;
+    } else {
+      this.toolsCompleted++;
     }
   }
 
   toPayload(width: number, gitBranch?: string | null): Record<string, unknown> {
-    const now = Date.now();
+    const now = this.nowFn();
     const durationSec = Math.max(0, Math.floor((now - this.sessionStartMs) / 1000));
 
     const payload: Record<string, unknown> = {
@@ -426,13 +556,27 @@ export class PiSessionState {
       const completed = this.tools.filter((t) => !t.running);
       const ordered = [...running, ...completed].slice(0, 6);
       payload.tools = ordered.map((t) => ({
+        id: t.id,
         name: t.name,
         target: t.target,
         running: t.running,
+        started_at_ms: t.startMs,
+        completed_at_ms: t.completedAtMs,
         duration_ms: t.running ? Math.max(0, now - t.startMs) : t.durationMs,
         count: 1,
         has_error: t.hasError,
+        is_mcp: t.isMcp,
+        category: t.category,
       }));
+    }
+
+    if (this.toolsCompleted > 0 || this.mcpCompleted > 0 || this.mcpErrors > 0 || this.agentsCompleted > 0) {
+      payload.activity = {
+        tools_completed: this.toolsCompleted,
+        mcp_completed: this.mcpCompleted,
+        mcp_errors: this.mcpErrors,
+        agents_completed: this.agentsCompleted,
+      };
     }
 
     if (this.mcpServerCount > 0) {
@@ -448,12 +592,53 @@ export class PiSessionState {
       if (this.rateLimitStatus !== undefined) {
         payload.rate_limit_status = this.rateLimitStatus;
       }
+      if (this.rateLimitObservedAtMs !== undefined) {
+        payload.rate_limit_observed_at_ms = this.rateLimitObservedAtMs;
+      }
     } else if (this.rateLimitStatus === 429) {
       payload.rate_limit_status = 429;
+      if (this.rateLimitObservedAtMs !== undefined) {
+        payload.rate_limit_observed_at_ms = this.rateLimitObservedAtMs;
+      }
     }
 
     return payload;
   }
+}
+
+function classifyPiTool(
+  rawName: string,
+  args: any,
+): { displayName: string; isMcp: boolean; category: "tool" | "mcp" | "agent" } {
+  const name = (rawName ?? "").trim();
+  const low = name.toLowerCase();
+  if (low === "agent" || low === "task" || low === "invoke_subagent") {
+    const role = typeof args?.role === "string" && args.role.trim()
+      ? redactSensitive(args.role)
+      : typeof args?.subagent_type === "string" && args.subagent_type.trim()
+        ? redactSensitive(args.subagent_type)
+        : redactSensitive(name);
+    return { displayName: role || "agent", isMcp: false, category: "agent" };
+  }
+  if (low === "call_mcp_tool") {
+    const srv = typeof args?.ServerName === "string" ? args.ServerName.trim()
+      : typeof args?.serverName === "string" ? args.serverName.trim()
+        : typeof args?.server === "string" ? args.server.trim() : "";
+    return { displayName: srv ? `mcp:${redactSensitive(srv)}` : "mcp", isMcp: true, category: "mcp" };
+  }
+  if (low.startsWith("mcp__")) {
+    const rest = name.slice(5);
+    const sep = rest.indexOf("__");
+    const srv = redactSensitive(sep > 0 ? rest.slice(0, sep) : rest);
+    return { displayName: srv ? `mcp:${srv}` : "mcp", isMcp: true, category: "mcp" };
+  }
+  if (low.startsWith("mcp_")) {
+    const rest = name.slice(4);
+    const sep = rest.indexOf("_");
+    const srv = redactSensitive(sep > 0 ? rest.slice(0, sep) : rest);
+    return { displayName: srv ? `mcp:${srv}` : "mcp", isMcp: true, category: "mcp" };
+  }
+  return { displayName: redactSensitive(name), isMcp: false, category: "tool" };
 }
 
 function extractToolTarget(args: any): string {
@@ -461,7 +646,8 @@ function extractToolTarget(args: any): string {
   for (const key of ["path", "filePath", "command", "pattern", "query", "url"]) {
     const val = args[key];
     if (typeof val === "string" && val.trim() !== "") {
-      return val.trim().split(/\r?\n/, 1)[0] ?? "";
+      const firstLine = val.trim().split(/\r?\n/, 1)[0] ?? "";
+      return redactSensitive(firstLine);
     }
   }
   return "";

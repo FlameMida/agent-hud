@@ -192,7 +192,16 @@ func (s *Server) Run(ctx context.Context) error {
 		go func(c net.Conn) {
 			defer connWG.Done()
 			defer s.onConnClosed()
-			s.handleConn(serveCtx, c)
+			s.handleConn(serveCtx, c, func() {
+				s.stateMu.Lock()
+				s.shuttingDown = true
+				if s.idleTimer != nil {
+					s.idleTimer.Stop()
+				}
+				s.stateMu.Unlock()
+				serveCancel()
+				closeListener()
+			})
 		}(conn)
 	}
 
@@ -227,7 +236,7 @@ func (s *Server) onConnClosed() {
 	}
 }
 
-func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
+func (s *Server) handleConn(ctx context.Context, conn net.Conn, triggerShutdown func()) {
 	defer func() { _ = conn.Close() }()
 
 	// Close connection proactively when daemon shuts down so blocked readers unblock cleanly.
@@ -302,10 +311,22 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 				Protocol:     ProtocolVersion,
 				Version:      s.cfg.Version,
 				PID:          os.Getpid(),
-				Capabilities: []string{"render", "ping"},
+				Capabilities: []string{"render", "ping", "shutdown"},
 			}); wErr != nil {
 				return
 			}
+
+		case "shutdown":
+			// Strictly write and flush OK ACK BEFORE triggering serveCtx cancellation so the
+			// caller reliably observes confirmation while Run() proceeds to drain & Ledger.Flush().
+			_ = writeJSON(OKResponse{
+				ID:   req.ID,
+				Type: "ok",
+			})
+			if triggerShutdown != nil {
+				triggerShutdown()
+			}
+			return
 
 		case "ping":
 			uptime := int64(time.Since(s.started).Seconds())
@@ -400,14 +421,24 @@ func (s *Server) executeRender(ctx context.Context, req Request) RenderResponse 
 		cwd = effEnv["PWD"]
 	}
 
-	out, err := s.cfg.Render.Render(renderCtx, port.RenderRequest{
+	renderReq := port.RenderRequest{
 		HostID:        hostID,
 		RawStdin:      req.Payload,
 		Env:           effEnv,
 		WidthOverride: req.Width,
 		ConfigPath:    req.ConfigPath,
 		CWD:           cwd,
-	})
+	}
+	var out []byte
+	var err error
+	if rwm, ok := s.cfg.Render.(port.RenderWithMetaUseCase); ok {
+		res, rErr := rwm.RenderWithMeta(renderCtx, renderReq)
+		out = res.Output
+		resp.NextActivityExpiryUnixMs = res.NextActivityExpiryUnixMs
+		err = rErr
+	} else {
+		out, err = s.cfg.Render.Render(renderCtx, renderReq)
+	}
 	resp.ElapsedMs = time.Since(start).Milliseconds()
 	if err != nil {
 		resp.OK = false

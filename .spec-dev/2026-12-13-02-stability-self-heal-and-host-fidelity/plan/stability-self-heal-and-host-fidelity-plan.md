@@ -516,7 +516,7 @@
   - `daemon.ShutdownIfOutdated(ctx, socketPath, cacheDir, expectedVersion) (port.DaemonShutdownResult, error)`（实现 `port.DaemonController`）
   - Pi IPC payload 新增 `rate_limit_observed_at_ms?: number`、`tools[].{id,started_at_ms,completed_at_ms,is_mcp}`、`activity?: {tools_completed,mcp_completed,mcp_errors,agents_completed}`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - 在 `internal/adapter/inbound/daemon/shutdown_test.go` 编写：
     - `TestDaemonShutdownCapabilityACKBeforeExitAndSemverArbitration`：旧版 `1.5.0` 支持 `shutdown`、客户端 `2.0.0` → 客户端先收到 `{"type":"ok"}` ACK，Daemon 完成 `Ledger.Flush()` 并退出；新版 `2.1.0` 运行中、客户端 `2.0.0` → 返回 `Skipped` 不发送 `shutdown`；非可比版本（`dev`）默认跳过不杀。
     - `TestDaemonLegacyFallbackRejectsSpoofedPIDAndNonDaemonProcesses`：伪造 `pong.PID` 指向同用户另一非 daemon 进程（如测试中拉起的子进程模拟 `agent-hud mcp`）、或模拟网络超时 → 严禁发送任何信号，子进程完好存活且返回诊断失败/跳过；验证 `daemon-upgrade.lock` 与 `daemon-start.lock` 协调无死锁。
@@ -525,24 +525,24 @@
     - `Pi clears stale rendered lines on valid empty frame and rejects stale session generation`：`render` 返回 `{ok:true, lines:[]}` 清空缓存行；切换会话/reload 后旧代次响应被丢弃；`agent_end` 终结所有 running 工具且 lifetime 计数器超过 20 条工具后仍准确累计；收到 `nextActivityExpiryUnixMs` 触发独立定时器到期自动重绘。
     - `Pi client state machine upgrades older daemon once without killing newer daemon`：连真 Go Daemon 测试版本升级平滑切换与不杀新版。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/inbound/daemon ./internal/adapter/outbound/host/pi -run "TestDaemonShutdown|TestDaemonLegacyFallback|TestPi"` 与 `node --test adapters/pi/__tests__/v2_activity_and_restart.test.ts`
   预期：Daemon 无 `shutdown` 能力与 OS 对端校验，Pi 无 `rate_limit_observed_at_ms`/空帧清除/独立到期定时器与代次检查。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 更新 `daemon/protocol.go` & `daemon/server.go`：`hello` 广播 `"shutdown"`；处理 `type == "shutdown"` 先写回 `{"id":...,"type":"ok"}\n` 并 flush，再 `serveCancel()`；`executeRender` 优先调用 `port.RenderWithMetaUseCase` 透传 `NextActivityExpiryUnixMs`。
   - 实现 `peer_*.go`（macOS `LOCAL_PEERPID`/`LOCAL_PEERCRED`、Linux `SO_PEERCRED`、Windows `GetNamedPipeServerProcessId`、其他平台安全返回不支持）与 `shutdown.go`（semver 比较、四重校验——验证 peerPID==hello.PID 且真实进程为 `agent-hud` `daemon` 子命令、`daemon-upgrade.lock` 与 `daemon-start.lock` 协调）。
   - 更新 `host/pi/normalizer.go`：解析 `rate_limit_observed_at_ms` 锚定 `ResetAtUnix` 与 `QuotaObservedAtUnix`，映射 `tools[].{id,started_at_ms,completed_at_ms,is_mcp}` 与 `activity`。
   - 更新 `adapters/pi/{state.ts,client.ts,extension.ts}`：捕获 `rateLimitObservedAtMs`、会话级独立计数器、`agent_end` 终结运行中工具、显式连接/握手/重启状态机（绑定实际选中 `binaryPath` 版本、3s 独立重启预算、合并待渲染最新 1 帧）、空帧清除、`sessionGeneration` 防迟到覆盖与独立 `expiryTimer`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/adapter/inbound/daemon ./internal/adapter/outbound/host/pi && node --test adapters/pi/__tests__/*.test.ts && go vet ./...`
   预期：全部 Go 与 Node TS 测试（含既有 `daemon_ipc_e2e.test.ts`、`extension_ui.test.ts`、`review_fixes.test.ts`）通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T11): add daemon shutdown capability with OS peer verification and align Pi TS expiry/restart/observedAt"`
 
-红转绿记录：
+红转绿记录：先行红绿。红态：Go `daemon` 因 `NextActivityExpiryUnixMs`/`ShutdownIfOutdated` 未实现编译失败，Go `pi` 断言 `QuotaObservedAtUnix` 失败，TS `v2_activity_and_restart.test.ts` 3/3 断言失败；实现后连带发现 `cmd/agent-hud/main.go` 仍在直接调用 `cli.NewDefaultRunner(env)` 绕过了 `cli.Run` 的快速路由（`--version`/`hook`/`render`/`daemon`/`mcp` 长驻模式），已一并切换至 `cli.Run`；绿态：Go 3 包 15/15 测试 + `GOOS=windows`/`GOOS=linux` `go vet` + Node TS 全部 5 文件 13/13 测试 + `go vet ./...` 全绿。
 
 ---
 
@@ -596,4 +596,5 @@
 - **隔离工作区**：`/Users/maverick/workspace/agent-hud/.worktrees/feature/hud-v2-overhaul`（复用已有独立 worktree）
 - **开发分支**：`feature/hud-v2-overhaul`（起点提交：`5855138`）
 - **环境就绪**：Go `go1.27.5 darwin/arm64`，Node `v26.8.2`（零外部 TS 依赖），未运行开前测试。
-- **偏差与任务外发现**：（执行中补充）
+- **偏差与任务外发现**：
+  - T11 实测发现 `cmd/agent-hud/main.go` 此前直接调用 `cli.NewDefaultRunner(env).Run(...)` 而非 `cli.Run(...)`，导致编译产出的二进制绕过 `--version`/`hook`/`render`/`daemon`/`mcp` 的快速路由与长驻 SWR/内存账本装配；已一并修复为调用 `cli.Run(...)`。

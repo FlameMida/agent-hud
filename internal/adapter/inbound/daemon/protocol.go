@@ -40,14 +40,22 @@ type HelloResponse struct {
 	Capabilities []string `json:"capabilities"`
 }
 
-// RenderResponse replies to a "render" request with pre-rendered sanitized ANSI lines.
+// RenderResponse replies to a "render" request with pre-rendered sanitized ANSI lines
+// and optional transient activity expiry metadata for Pi auto-redraw scheduling.
 type RenderResponse struct {
-	ID        string   `json:"id,omitempty"`
-	Type      string   `json:"type"`
-	OK        bool     `json:"ok"`
-	Lines     []string `json:"lines"`
-	Width     int      `json:"width"`
-	ElapsedMs int64    `json:"elapsedMs"`
+	ID                       string   `json:"id,omitempty"`
+	Type                     string   `json:"type"`
+	OK                       bool     `json:"ok"`
+	Lines                    []string `json:"lines"`
+	Width                    int      `json:"width"`
+	ElapsedMs                int64    `json:"elapsedMs"`
+	NextActivityExpiryUnixMs int64    `json:"nextActivityExpiryUnixMs,omitempty"`
+}
+
+// OKResponse acknowledges a control request (such as graceful "shutdown") before acting on it.
+type OKResponse struct {
+	ID   string `json:"id,omitempty"`
+	Type string `json:"type"`
 }
 
 // PongResponse replies to a "ping" health/status probe.
