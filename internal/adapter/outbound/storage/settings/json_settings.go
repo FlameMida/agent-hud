@@ -117,6 +117,21 @@ func (s *JSONSettingsStore) Inspect(host string) (port.HostWireStatus, error) {
 		Host:         h,
 		SettingsPath: sp,
 		Detected:     s.detectHost(sp, hostBinaries(h)...),
+		Ownership:    string(OwnershipNone),
+	}
+	if h == "claude" {
+		st.HooksPath = sp
+	} else if h == "agy" {
+		if hp, hErr := s.AgyHooksPath(); hErr == nil {
+			st.HooksPath = hp
+			if hOwn, hWired, iErr := s.inspectAgyHooks(hp); iErr == nil {
+				st.HooksWired = hWired
+				if hOwn.IsBlockingConflict() {
+					st.ForeignOwner = true
+					st.Ownership = string(hOwn)
+				}
+			}
+		}
 	}
 	if _, bErr := os.Stat(s.backupPath(h)); bErr == nil {
 		st.BackupExists = true
@@ -133,14 +148,19 @@ func (s *JSONSettingsStore) Inspect(host string) (port.HostWireStatus, error) {
 	if err != nil {
 		return st, err
 	}
-	cmd := extractStatusLineCommand(doc["statusLine"])
+	own, cmd := ClassifyStatusLineOwnership(h, doc["statusLine"])
 	st.Command = cmd
-	if cmd != "" {
-		if isAgentHUDCommand(cmd) {
-			st.Wired = true
-		} else {
-			st.ForeignOwner = true
-		}
+	if own != OwnershipNone {
+		st.Ownership = string(own)
+	}
+	switch own {
+	case OwnershipOwned:
+		st.Wired = true
+	case OwnershipForeign, OwnershipUnknown:
+		st.ForeignOwner = true
+	}
+	if h == "claude" {
+		st.HooksWired = isClaudeHooksWired(doc)
 	}
 	return st, nil
 }
@@ -180,7 +200,11 @@ func (s *JSONSettingsStore) WireWithOptions(host string, binaryPath string, opts
 	defer unlock()
 
 	doc := make(map[string]json.RawMessage)
+	var origSettingsBytes []byte
+	hadOrigSettings := false
 	if raw, rErr := os.ReadFile(realTarget); rErr == nil {
+		origSettingsBytes = raw
+		hadOrigSettings = true
 		if len(strings.TrimSpace(string(raw))) > 0 {
 			parsed, pErr := parseSettingsObject(raw)
 			if pErr != nil {
@@ -193,26 +217,88 @@ func (s *JSONSettingsStore) WireWithOptions(host string, binaryPath string, opts
 	}
 
 	existingSL, hasSL := doc["statusLine"]
-	existingCmd := extractStatusLineCommand(existingSL)
+	slOwn, _ := ClassifyStatusLineOwnership(h, existingSL)
+
+	// Pre-check Agy hooks.json ownership before writing either file.
+	var agyHooksPath, realAgyHooks string
+	var agyHooksPerm os.FileMode
+	var agyHooksDoc map[string]json.RawMessage
+	var agyHooksOrigBytes []byte
+	var hadAgyHooksFile bool
+	var agyHooksOwn OwnershipState
+	var agyExistingHooksEntry json.RawMessage
+	var unlockAgyHooks func()
+
+	if h == "agy" {
+		agyHooksPath, err = s.AgyHooksPath()
+		if err != nil {
+			return port.WireResult{}, err
+		}
+		realAgyHooks, agyHooksPerm, err = resolveTargetAndPerm(agyHooksPath)
+		if err != nil {
+			return port.WireResult{}, err
+		}
+		// Read existing hooks.json for ownership pre-check before mutating settings.json.
+		agyHooksDoc = make(map[string]json.RawMessage)
+		if hRaw, hErr := os.ReadFile(realAgyHooks); hErr == nil {
+			agyHooksOrigBytes = hRaw
+			hadAgyHooksFile = true
+			if len(strings.TrimSpace(string(hRaw))) > 0 {
+				parsedHooks, pErr := parseSettingsObject(hRaw)
+				if pErr != nil {
+					return port.WireResult{}, fmt.Errorf("parse %s: %w", agyHooksPath, pErr)
+				}
+				agyHooksDoc = parsedHooks
+			}
+		} else if !errors.Is(hErr, os.ErrNotExist) {
+			return port.WireResult{}, hErr
+		}
+		agyExistingHooksEntry = agyHooksDoc["agent-hud"]
+		agyHooksOwn, _ = classifyAgyHooksEntry(agyExistingHooksEntry)
+	}
+
+	if slOwn.IsBlockingConflict() && !replace {
+		return port.WireResult{}, port.ErrForeignStatusLine
+	}
+	if h == "agy" && agyHooksOwn.IsBlockingConflict() && !replace {
+		return port.WireResult{}, port.ErrForeignStatusLine
+	}
 
 	replaced := false
 	backupPath := ""
 	createdFreshBackup := false
-	if existingCmd != "" && !isAgentHUDCommand(existingCmd) {
-		if !replace {
-			return port.WireResult{}, port.ErrForeignStatusLine
-		}
+	if slOwn.IsBlockingConflict() {
 		backupPath = s.backupPath(h)
 		_, hadBackup := os.Stat(backupPath)
 		if err := writeBackup(backupPath, statusLineBackup{
 			Host:        h,
-			BackedUpAt:  time.Now().UTC().Format(time.RFC3339),
+			BackedUpAt:  currentTimeRFC3339(),
 			HadPrevious: hasSL,
 			Previous:    existingSL,
 		}); err != nil {
 			return port.WireResult{}, fmt.Errorf("backup previous statusLine: %w", err)
 		}
 		createdFreshBackup = errors.Is(hadBackup, os.ErrNotExist)
+		replaced = true
+	}
+
+	agyHooksBackupPath := ""
+	createdFreshAgyHooksBackup := false
+	if h == "agy" && agyHooksOwn.IsBlockingConflict() {
+		agyHooksBackupPath = s.agyHooksBackupPath()
+		_, hadHB := os.Stat(agyHooksBackupPath)
+		if err := writeAgyHooksBackup(agyHooksBackupPath, agyHooksBackup{
+			Host:        "agy",
+			BackedUpAt:  currentTimeRFC3339(),
+			HadPrevious: true,
+			Previous:    agyExistingHooksEntry,
+		}); err != nil {
+			if createdFreshBackup && backupPath != "" {
+				_ = os.Remove(backupPath)
+			}
+			return port.WireResult{}, fmt.Errorf("backup previous agy hooks: %w", err)
+		}
+		createdFreshAgyHooksBackup = errors.Is(hadHB, os.ErrNotExist)
 		replaced = true
 	}
 
@@ -237,6 +323,15 @@ func (s *JSONSettingsStore) WireWithOptions(host string, binaryPath string, opts
 	}
 	doc["statusLine"] = encodedSL
 
+	if h == "claude" {
+		if err := upsertClaudeHooks(doc, binaryPath); err != nil {
+			if createdFreshBackup && backupPath != "" {
+				_ = os.Remove(backupPath)
+			}
+			return port.WireResult{}, err
+		}
+	}
+
 	outBytes, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return port.WireResult{}, err
@@ -247,7 +342,89 @@ func (s *JSONSettingsStore) WireWithOptions(host string, binaryPath string, opts
 		if createdFreshBackup && backupPath != "" {
 			_ = os.Remove(backupPath)
 		}
+		if createdFreshAgyHooksBackup && agyHooksBackupPath != "" {
+			_ = os.Remove(agyHooksBackupPath)
+		}
 		return port.WireResult{}, err
+	}
+
+	var agyHooksOut []byte
+	if h == "agy" {
+		cleanupAgyRollback := func() {
+			rollbackFileBytes(realTarget, hadOrigSettings, origSettingsBytes, perm)
+			if createdFreshBackup && backupPath != "" {
+				_ = os.Remove(backupPath)
+			}
+			if createdFreshAgyHooksBackup && agyHooksBackupPath != "" {
+				_ = os.Remove(agyHooksBackupPath)
+			}
+		}
+
+		unlockAgyHooks, err = paths.AcquireFileLock(realAgyHooks+".lock", lockStaleAge, 200*time.Millisecond)
+		if err != nil {
+			cleanupAgyRollback()
+			return port.WireResult{}, fmt.Errorf("lock %s: %w", realAgyHooks, err)
+		}
+		defer unlockAgyHooks()
+
+		// Re-read hooks.json under lock before writing.
+		lockedHooksDoc := make(map[string]json.RawMessage)
+		if hRaw, hErr := os.ReadFile(realAgyHooks); hErr == nil && len(strings.TrimSpace(string(hRaw))) > 0 {
+			parsedHooks, pErr := parseSettingsObject(hRaw)
+			if pErr != nil {
+				cleanupAgyRollback()
+				return port.WireResult{}, fmt.Errorf("parse %s: %w", agyHooksPath, pErr)
+			}
+			lockedHooksDoc = parsedHooks
+		} else if hErr != nil && !errors.Is(hErr, os.ErrNotExist) {
+			cleanupAgyRollback()
+			return port.WireResult{}, hErr
+		}
+
+		entry, mErr := buildAgyHooksEntry(binaryPath)
+		if mErr != nil {
+			cleanupAgyRollback()
+			return port.WireResult{}, mErr
+		}
+		lockedHooksDoc["agent-hud"] = entry
+		agyHooksOut, err = json.MarshalIndent(lockedHooksDoc, "", "  ")
+		if err != nil {
+			cleanupAgyRollback()
+			return port.WireResult{}, err
+		}
+		agyHooksOut = append(agyHooksOut, '\n')
+		if wErr := writeAtomicWithPerm(realAgyHooks, agyHooksOut, agyHooksPerm); wErr != nil {
+			cleanupAgyRollback()
+			return port.WireResult{}, wErr
+		}
+	}
+
+	hooksPathRec := sp
+	digest := sha256HexBytes(outBytes)
+	if h == "agy" {
+		hooksPathRec = agyHooksPath
+		digest = sha256HexBytes(outBytes, agyHooksOut)
+	}
+	if wsErr := s.writeWireState(WireStateRecord{
+		Host:           h,
+		BinaryPath:     binaryPath,
+		SettingsPath:   sp,
+		StatusLineCmd:  cmdStr,
+		HooksPath:      hooksPathRec,
+		HooksInstalled: true,
+		ContentSHA256:  digest,
+	}); wsErr != nil {
+		rollbackFileBytes(realTarget, hadOrigSettings, origSettingsBytes, perm)
+		if h == "agy" {
+			rollbackFileBytes(realAgyHooks, hadAgyHooksFile, agyHooksOrigBytes, agyHooksPerm)
+		}
+		if createdFreshBackup && backupPath != "" {
+			_ = os.Remove(backupPath)
+		}
+		if createdFreshAgyHooksBackup && agyHooksBackupPath != "" {
+			_ = os.Remove(agyHooksBackupPath)
+		}
+		return port.WireResult{}, fmt.Errorf("write wire-state for %s: %w", h, wsErr)
 	}
 
 	return port.WireResult{
@@ -296,37 +473,32 @@ func (s *JSONSettingsStore) Unwire(host string) (port.UnwireResult, error) {
 		return port.UnwireResult{}, fmt.Errorf("parse %s: %w", sp, err)
 	}
 
-	// Ownership guard MUST execute before restoring any stale backup.
-	existingCmd := extractStatusLineCommand(doc["statusLine"])
-	if existingCmd != "" && !isAgentHUDCommand(existingCmd) {
+	// Real-time ownership guard MUST execute before restoring any stale backup or removing hooks.
+	slOwn, _ := ClassifyStatusLineOwnership(h, doc["statusLine"])
+	if slOwn.IsBlockingConflict() {
 		return port.UnwireResult{}, port.ErrForeignStatusLine
 	}
 
+	if h == "claude" {
+		_ = removeClaudeHooks(doc)
+	}
+
+	restoredBackup := false
+	restoredCmd := ""
 	bp := s.backupPath(h)
 	backupRaw, bErr := os.ReadFile(bp)
 	if bErr == nil {
 		var b statusLineBackup
 		if uErr := json.Unmarshal(backupRaw, &b); uErr == nil && b.HadPrevious && len(b.Previous) > 0 {
 			doc["statusLine"] = b.Previous
-			outBytes, mErr := json.MarshalIndent(doc, "", "  ")
-			if mErr != nil {
-				return port.UnwireResult{}, mErr
-			}
-			outBytes = append(outBytes, '\n')
-			if wErr := writeAtomicWithPerm(realTarget, outBytes, perm); wErr != nil {
-				return port.UnwireResult{}, wErr
-			}
-			_ = os.Remove(bp)
-			return port.UnwireResult{
-				Host:            h,
-				SettingsPath:    sp,
-				RestoredBackup:  true,
-				RestoredCommand: extractStatusLineCommand(b.Previous),
-			}, nil
+			restoredBackup = true
+			restoredCmd = extractStatusLineCommand(b.Previous)
 		}
 	}
+	if !restoredBackup {
+		delete(doc, "statusLine")
+	}
 
-	delete(doc, "statusLine")
 	outBytes, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
 		return port.UnwireResult{}, err
@@ -335,10 +507,78 @@ func (s *JSONSettingsStore) Unwire(host string) (port.UnwireResult, error) {
 	if err := writeAtomicWithPerm(realTarget, outBytes, perm); err != nil {
 		return port.UnwireResult{}, err
 	}
+	if restoredBackup {
+		_ = os.Remove(bp)
+	}
+
+	if h == "agy" {
+		if hp, hErr := s.AgyHooksPath(); hErr == nil {
+			_ = s.unwireAgyHooks(hp)
+		}
+	}
+	s.removeWireState(h)
+
 	return port.UnwireResult{
-		Host:         h,
-		SettingsPath: sp,
+		Host:            h,
+		SettingsPath:    sp,
+		RestoredBackup:  restoredBackup,
+		RestoredCommand: restoredCmd,
 	}, nil
+}
+
+func (s *JSONSettingsStore) unwireAgyHooks(hooksPath string) error {
+	realHooks, hooksPerm, err := resolveTargetAndPerm(hooksPath)
+	if err != nil {
+		return err
+	}
+	unlock, err := paths.AcquireFileLock(realHooks+".lock", lockStaleAge, 200*time.Millisecond)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	raw, err := os.ReadFile(realHooks)
+	if err != nil {
+		return nil
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
+	}
+	doc, err := parseSettingsObject(raw)
+	if err != nil {
+		return err
+	}
+	own, _ := classifyAgyHooksEntry(doc["agent-hud"])
+	if own != OwnershipOwned {
+		// Never touch foreign/unknown "agent-hud" hooks key on unwire.
+		return nil
+	}
+
+	hbPath := s.agyHooksBackupPath()
+	restoredHooks := false
+	if bRaw, bErr := os.ReadFile(hbPath); bErr == nil {
+		var hb agyHooksBackup
+		if json.Unmarshal(bRaw, &hb) == nil && hb.HadPrevious && len(hb.Previous) > 0 {
+			doc["agent-hud"] = hb.Previous
+			restoredHooks = true
+		}
+	}
+	if !restoredHooks {
+		delete(doc, "agent-hud")
+	}
+
+	outBytes, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	outBytes = append(outBytes, '\n')
+	if err := writeAtomicWithPerm(realHooks, outBytes, hooksPerm); err != nil {
+		return err
+	}
+	if restoredHooks {
+		_ = os.Remove(hbPath)
+	}
+	return nil
 }
 
 func hostBinaries(host string) []string {
@@ -412,10 +652,6 @@ func formatRenderCommand(binaryPath, host string) string {
 		return fmt.Sprintf("%s render --host %s", escaped, host)
 	}
 	return fmt.Sprintf("%s render --host %s", bin, host)
-}
-
-func isAgentHUDCommand(cmd string) bool {
-	return strings.Contains(strings.ToLower(cmd), "agent-hud")
 }
 
 func extractStatusLineCommand(raw json.RawMessage) string {

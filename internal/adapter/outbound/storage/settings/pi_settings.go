@@ -282,6 +282,13 @@ func (s *JSONSettingsStore) wirePi(binaryPath string, opts port.WireOptions) (po
 		return port.WireResult{}, err
 	}
 	_ = s.writePiWireRecord(targetSource)
+	_ = s.writeWireState(WireStateRecord{
+		Host:            "pi",
+		BinaryPath:      binaryPath,
+		SettingsPath:    sp,
+		PiPackageSource: targetSource,
+		ContentSHA256:   sha256HexBytes(outBytes),
+	})
 
 	return port.WireResult{
 		Host:         "pi",
@@ -351,6 +358,7 @@ func (s *JSONSettingsStore) unwirePi() (port.UnwireResult, error) {
 		}
 	}
 	_ = os.Remove(s.piWireRecordPath())
+	s.removeWireState("pi")
 
 	return port.UnwireResult{
 		Host:         "pi",

@@ -242,7 +242,7 @@
   - `JSONSettingsStore.AgyHooksPath() (string, error)`（默认 `~/.gemini/config/hooks.json`，支持 `ANTIGRAVITY_HOOKS_PATH`/`AGY_HOOKS_PATH`）
   - `JSONSettingsStore.{WireWithOptions,Unwire,Inspect}`（完整填充 `Ownership`/`ForeignOwner`/`HooksWired`/`HooksPath` 并支持 `EnsureHooksOnly(host, binaryPath)` 供 `T12` 修复已绑宿主缺失 Hooks）
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - 在 `internal/adapter/outbound/storage/settings/ownership_and_hooks_test.go` 编写：
     - `TestThreeStateOwnershipProtectsWrapperUnknownObjectAndCodexRemoteMCP`：
       - Claude `statusLine` 为 `/bin/wrap --note agent-hud` 与未知对象 `{"custom":1}` → `Inspect` 返回 `Ownership="foreign"`/`"unknown"` 且 `ForeignOwner=true`、`Wire` 无 `--replace` 返回 `ErrForeignStatusLine` 且零修改 `settings.json` 与 `hooks`；
@@ -254,24 +254,24 @@
       - 正常接线后用户把 `statusLine` 改写为第三方命令 → `Unwire` 重检拒绝覆盖；正常 `Unwire` 精准清除自有 Hooks 并保留 `"Bash"` 与 `"orca-status"`。
     - `TestCodexWireBacksUpFeatureThreeStateAndRestoresUnwire`：Codex 原 `tui_extensions_statusline = false`（另测缺失与 `true`）及被 `--replace` 替换的原 `[mcp_servers.agent-hud]`，验证备份文件完整记录三态与原表。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/outbound/storage/settings -run "TestThreeStateOwnership|TestClaudeAndAgyHooksWiring|TestCodexWireBacksUp"`
   预期：现有 `isAgentHUDCommand` 误判包装脚本为自有、未知对象绕过冲突检查、未写 Hooks 与 `wire-state`、Codex 远程 MCP 在 `wire` 未做三态冲突保护。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 实现 `ownership.go`：按分宿主命令解析器校验首词规范基名 `agent-hud`/`agent-hud.exe` + 精确子命令与参数（Claude/Agy `render --host <h>` 与 `hook --host <h> --event <ev>`；Codex `args == ["mcp"]` 且无 `url` 字段）；未知非空对象标为 `"unknown"` 并置 `ForeignOwner = true`。
   - 实现 `wire_state.go`：读写 `<DataDir>/wire-state/<host>.json`（`0600` 原子写入含写入内容 SHA-256 指纹）。
   - 实现 `hooks_settings.go`：Claude `settings.json` `hooks` 8 事件幂等增删与 Agy `~/.gemini/config/hooks.json` 顶层 `"agent-hud"` 6 事件按官方分组/扁平格式增删（`--replace` 时备份原第三方 `"agent-hud"` 键）；`WireWithOptions` 双文件失败时自动回滚 `statusLine`；`unwire` 实时重检当前所有权。
   - 更新 `codex_settings.go`：校验 `[mcp_servers.agent-hud]` 三态归属、在备份中记录原 `tui_extensions_statusline` 三态（`absent`/`false`/`true`）与被替换原 MCP 表，并同步写 `wire-state/codex.json`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/adapter/outbound/storage/settings && go vet ./...`
   预期：全部新增与既有 settings 测试（含 `review_fixes_test.go`、`codex_settings_test.go`）通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T05): enforce per-host three-state ownership, full backups, wire-state, and official CC/Agy hooks wiring"`
 
-红转绿记录：
+红转绿记录：先行红绿。红态：`TestThreeStateOwnership*`/`TestClaudeAndAgyHooksWiring*`/`TestCodexWireBacksUp*` 因三态归属、Hooks 接线与 `wire-state` 尚未实现编译失败；绿态：`settings` 包 25/25 全部测试（含既有 `review_fixes_test.go`/`json_settings_test.go`/`codex_settings_test.go`/`pi_settings_test.go`）+ `go vet ./...` 全部通过。
 
 ---
 

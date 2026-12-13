@@ -26,12 +26,14 @@ const (
 )
 
 type codexProviderBackup struct {
-	Host        string `json:"host"`
-	BackedUpAt  string `json:"backedUpAt"`
-	HadPrevious bool   `json:"hadPrevious"`
-	Server      string `json:"server,omitempty"`
-	Tool        string `json:"tool,omitempty"`
-	Literal     string `json:"literal,omitempty"`
+	Host                string `json:"host"`
+	BackedUpAt          string `json:"backedUpAt"`
+	HadPrevious         bool   `json:"hadPrevious"`
+	Server              string `json:"server,omitempty"`
+	Tool                string `json:"tool,omitempty"`
+	Literal             string `json:"literal,omitempty"`
+	FeaturePrevious     string `json:"featurePrevious,omitempty"` // "absent" | "false" | "true"
+	ReplacedMCPTableRaw string `json:"replacedMcpTableRaw,omitempty"`
 }
 
 func (s *JSONSettingsStore) codexConfigPath() (string, error) {
@@ -50,22 +52,30 @@ func (s *JSONSettingsStore) codexBackupPath() string {
 }
 
 type codexParsedState struct {
-	hasProvider      bool
-	providerLiteral  string // e.g. "default"
-	providerServer   string
-	providerTool     string
-	providerOurs     bool
-	providerForeign  bool
-	featureEnabled   bool
-	hasMCPServer     bool
-	mcpCommand       string
-	mcpArgs          []string
-	mcpEnabled       bool
-	hasEnabledPlugin bool
+	hasProvider       bool
+	providerLiteral   string // e.g. "default"
+	providerServer    string
+	providerTool      string
+	providerOurs      bool
+	providerForeign   bool
+	providerOwnership OwnershipState
+	featureEnabled    bool
+	featureState      string // "absent" | "false" | "true"
+	hasMCPServer      bool
+	mcpCommand        string
+	mcpArgs           []string
+	mcpHasURL         bool
+	mcpEnabled        bool
+	mcpOwnership      OwnershipState
+	hasEnabledPlugin  bool
 }
 
 func analyzeCodexTOML(raw string) (codexParsedState, error) {
-	var st codexParsedState
+	st := codexParsedState{
+		providerOwnership: OwnershipNone,
+		featureState:      "absent",
+		mcpOwnership:      OwnershipNone,
+	}
 	trimmed := strings.TrimPrefix(raw, utf8BOM)
 	if strings.TrimSpace(trimmed) == "" {
 		return st, nil
@@ -75,10 +85,17 @@ func analyzeCodexTOML(raw string) (codexParsedState, error) {
 		return st, err
 	}
 
-	// 1. Inspect features.tui_extensions_statusline
+	// 1. Inspect features.tui_extensions_statusline (three-state: absent / false / true)
 	if feat, ok := doc["features"].(map[string]any); ok {
-		if b, ok := feat[codexFeatureFlag].(bool); ok && b {
-			st.featureEnabled = true
+		if rawFlag, exists := feat[codexFeatureFlag]; exists {
+			if b, ok := rawFlag.(bool); ok {
+				if b {
+					st.featureEnabled = true
+					st.featureState = "true"
+				} else {
+					st.featureState = "false"
+				}
+			}
 		}
 	}
 
@@ -92,6 +109,7 @@ func analyzeCodexTOML(raw string) (codexParsedState, error) {
 				// "default" is Codex's built-in status line, NOT a third-party conflict.
 				if !strings.EqualFold(st.providerLiteral, "default") && st.providerLiteral != "" {
 					st.providerForeign = true
+					st.providerOwnership = OwnershipForeign
 				}
 			case map[string]any:
 				srv, _ := v["server"].(string)
@@ -100,9 +118,17 @@ func analyzeCodexTOML(raw string) (codexParsedState, error) {
 				st.providerTool = strings.TrimSpace(tool)
 				if st.providerServer == codexMCPServerName && st.providerTool == codexStatuslineTool {
 					st.providerOurs = true
+					st.providerOwnership = OwnershipOwned
 				} else if st.providerServer != "" || st.providerTool != "" {
 					st.providerForeign = true
+					st.providerOwnership = OwnershipForeign
+				} else if len(v) > 0 {
+					st.providerForeign = true
+					st.providerOwnership = OwnershipUnknown
 				}
+			default:
+				st.providerForeign = true
+				st.providerOwnership = OwnershipUnknown
 			}
 		}
 	}
@@ -112,6 +138,9 @@ func analyzeCodexTOML(raw string) (codexParsedState, error) {
 		if ahud, ok := mcps[codexMCPServerName].(map[string]any); ok {
 			st.hasMCPServer = true
 			st.mcpEnabled = true // Codex defaults enabled=true when omitted
+			if u, ok := ahud["url"].(string); ok && strings.TrimSpace(u) != "" {
+				st.mcpHasURL = true
+			}
 			if cmd, ok := ahud["command"].(string); ok {
 				st.mcpCommand = strings.TrimSpace(cmd)
 			}
@@ -126,6 +155,7 @@ func analyzeCodexTOML(raw string) (codexParsedState, error) {
 			if en, ok := ahud["enabled"].(bool); ok {
 				st.mcpEnabled = en
 			}
+			st.mcpOwnership = ClassifyCodexMCPOwnership(true, st.mcpCommand, st.mcpArgs, st.mcpHasURL)
 		}
 	}
 
@@ -155,6 +185,7 @@ func (s *JSONSettingsStore) inspectCodex() (port.HostWireStatus, error) {
 		Host:         "codex",
 		SettingsPath: sp,
 		Detected:     s.detectHost(sp, hostBinaries("codex")...),
+		Ownership:    string(OwnershipNone),
 	}
 	if _, bErr := os.Stat(s.codexBackupPath()); bErr == nil {
 		st.BackupExists = true
@@ -179,20 +210,35 @@ func (s *JSONSettingsStore) inspectCodex() (port.HostWireStatus, error) {
 	} else if parsed.hasEnabledPlugin {
 		st.Command = "plugin:agent-hud"
 	}
-	st.ForeignOwner = parsed.providerForeign
+	mcpConflict := parsed.mcpOwnership.IsBlockingConflict()
+	provConflict := parsed.providerOwnership.IsBlockingConflict()
+	st.ForeignOwner = provConflict || mcpConflict
 
-	hasWorkingMCP := (parsed.hasMCPServer && parsed.mcpEnabled) || parsed.hasEnabledPlugin
-	st.Wired = parsed.providerOurs && parsed.featureEnabled && hasWorkingMCP
+	switch {
+	case provConflict:
+		st.Ownership = string(parsed.providerOwnership)
+	case mcpConflict:
+		st.Ownership = string(parsed.mcpOwnership)
+	case parsed.providerOurs || parsed.mcpOwnership == OwnershipOwned || parsed.hasEnabledPlugin:
+		st.Ownership = string(OwnershipOwned)
+	default:
+		st.Ownership = string(OwnershipNone)
+	}
+
+	hasWorkingMCP := (parsed.hasMCPServer && parsed.mcpEnabled && parsed.mcpOwnership == OwnershipOwned) || parsed.hasEnabledPlugin
+	st.Wired = parsed.providerOurs && parsed.featureEnabled && hasWorkingMCP && !mcpConflict
 
 	switch {
 	case st.Wired:
 		st.StatusMessage = "wired"
-	case parsed.providerForeign:
+	case provConflict:
 		if parsed.providerLiteral != "" {
 			st.StatusMessage = fmt.Sprintf("foreign status_line_provider configured (%q)", parsed.providerLiteral)
 		} else {
 			st.StatusMessage = fmt.Sprintf("foreign status_line_provider configured (%s/%s)", parsed.providerServer, parsed.providerTool)
 		}
+	case mcpConflict:
+		st.StatusMessage = "foreign [mcp_servers.agent-hud] entry configured"
 	case parsed.hasMCPServer && !parsed.mcpEnabled && !hasWorkingMCP:
 		st.StatusMessage = "mcp_servers.agent-hud is disabled (enabled = false)"
 	case (parsed.providerOurs || hasWorkingMCP) && !parsed.featureEnabled:
@@ -239,53 +285,75 @@ func (s *JSONSettingsStore) wireCodex(binaryPath string, opts port.WireOptions) 
 		return port.WireResult{}, fmt.Errorf("parse %s: %w", sp, err)
 	}
 
-	if parsed.providerForeign && !opts.Replace {
+	mcpConflict := parsed.mcpOwnership.IsBlockingConflict()
+	provConflict := parsed.providerOwnership.IsBlockingConflict()
+	if (provConflict || mcpConflict) && !opts.Replace {
 		return port.WireResult{}, port.ErrForeignStatusLine
 	}
 
+	// Capture raw foreign [mcp_servers.agent-hud] table before editing if being replaced.
+	replacedMCPRaw := ""
+	if mcpConflict {
+		replacedMCPRaw = extractCodexMCPTableRaw(existing)
+	}
+
 	// Compute edited TOML and verify via BurntSushi/toml in memory BEFORE mutating any backup or disk file.
-	updated := applyCodexWireEdits(existing, bin)
+	updated := applyCodexWireEdits(existing, bin, mcpConflict)
 	verified, vErr := analyzeCodexTOML(updated)
 	if vErr != nil {
 		return port.WireResult{}, fmt.Errorf("internal error: edited codex config.toml failed validation: %w", vErr)
 	}
-	if !verified.featureEnabled || !verified.providerOurs || !verified.hasMCPServer || !verified.mcpEnabled || verified.mcpCommand != bin || !slices.Equal(verified.mcpArgs, []string{"mcp"}) {
+	if !verified.featureEnabled || !verified.providerOurs || !verified.hasMCPServer || !verified.mcpEnabled || verified.mcpHasURL || verified.mcpCommand != bin || !slices.Equal(verified.mcpArgs, []string{"mcp"}) {
 		return port.WireResult{}, fmt.Errorf("internal error: edited codex config.toml did not satisfy expected state (%+v)", verified)
 	}
 
-	replaced := false
-	backupPath := ""
+	replaced := provConflict || mcpConflict
+	backupPath := s.codexBackupPath()
 	var prevBackupBytes []byte
 	hadPrevBackup := false
-	if parsed.providerForeign {
-		backupPath = s.codexBackupPath()
-		if oldB, rErr := os.ReadFile(backupPath); rErr == nil {
-			prevBackupBytes = oldB
-			hadPrevBackup = true
-		}
-		if err := writeCodexBackup(backupPath, codexProviderBackup{
-			Host:        "codex",
-			BackedUpAt:  time.Now().UTC().Format(time.RFC3339),
-			HadPrevious: true,
-			Server:      parsed.providerServer,
-			Tool:        parsed.providerTool,
-			Literal:     parsed.providerLiteral,
-		}); err != nil {
-			return port.WireResult{}, fmt.Errorf("backup codex status_line_provider: %w", err)
-		}
-		replaced = true
+	var existingBackup codexProviderBackup
+	if oldB, rErr := os.ReadFile(backupPath); rErr == nil {
+		prevBackupBytes = oldB
+		hadPrevBackup = true
+		_ = json.Unmarshal(oldB, &existingBackup)
+	}
+
+	nextBackup := existingBackup
+	nextBackup.Host = "codex"
+	nextBackup.BackedUpAt = time.Now().UTC().Format(time.RFC3339)
+	if !hadPrevBackup || nextBackup.FeaturePrevious == "" {
+		nextBackup.FeaturePrevious = parsed.featureState
+	}
+	if provConflict {
+		nextBackup.HadPrevious = true
+		nextBackup.Server = parsed.providerServer
+		nextBackup.Tool = parsed.providerTool
+		nextBackup.Literal = parsed.providerLiteral
+	}
+	if mcpConflict && replacedMCPRaw != "" {
+		nextBackup.ReplacedMCPTableRaw = replacedMCPRaw
+	}
+
+	if err := writeCodexBackup(backupPath, nextBackup); err != nil {
+		return port.WireResult{}, fmt.Errorf("backup codex status_line_provider: %w", err)
 	}
 
 	if err := writeAtomicWithPerm(realTarget, []byte(updated), perm); err != nil {
-		if backupPath != "" {
-			if hadPrevBackup {
-				_ = writeAtomicWithPerm(backupPath, prevBackupBytes, 0o600)
-			} else {
-				_ = os.Remove(backupPath)
-			}
+		if hadPrevBackup {
+			_ = writeAtomicWithPerm(backupPath, prevBackupBytes, 0o600)
+		} else {
+			_ = os.Remove(backupPath)
 		}
 		return port.WireResult{}, err
 	}
+
+	_ = s.writeWireState(WireStateRecord{
+		Host:          "codex",
+		BinaryPath:    bin,
+		SettingsPath:  sp,
+		StatusLineCmd: bin + " mcp",
+		ContentSHA256: sha256HexBytes([]byte(updated)),
+	})
 
 	return port.WireResult{
 		Host:         "codex",
@@ -327,33 +395,44 @@ func (s *JSONSettingsStore) unwireCodex() (port.UnwireResult, error) {
 	}
 
 	// Ownership guard MUST execute before restoring any backup or deleting entries.
-	if parsed.providerForeign {
+	if parsed.providerOwnership.IsBlockingConflict() {
 		return port.UnwireResult{}, port.ErrForeignStatusLine
 	}
 
 	var restoreVal string
 	var restoredCmd string
 	restoredBackup := false
+	var featureRestore string
+	var restoreMCPRaw string
+	hasBackupFile := false
 	bp := s.codexBackupPath()
 	if bRaw, bErr := os.ReadFile(bp); bErr == nil {
 		var b codexProviderBackup
-		if json.Unmarshal(bRaw, &b) == nil && b.HadPrevious {
-			if b.Server != "" || b.Tool != "" {
-				restoreVal = fmt.Sprintf("{ server = %s, tool = %s }", tomlQuote(b.Server), tomlQuote(b.Tool))
-				restoredCmd = b.Server + "/" + b.Tool
-				restoredBackup = true
-			} else if b.Literal != "" {
-				restoreVal = tomlQuote(b.Literal)
-				restoredCmd = b.Literal
-				restoredBackup = true
+		if json.Unmarshal(bRaw, &b) == nil {
+			hasBackupFile = true
+			featureRestore = b.FeaturePrevious
+			restoreMCPRaw = b.ReplacedMCPTableRaw
+			if b.HadPrevious {
+				if b.Server != "" || b.Tool != "" {
+					restoreVal = fmt.Sprintf("{ server = %s, tool = %s }", tomlQuote(b.Server), tomlQuote(b.Tool))
+					restoredCmd = b.Server + "/" + b.Tool
+					restoredBackup = true
+				} else if b.Literal != "" {
+					restoreVal = tomlQuote(b.Literal)
+					restoredCmd = b.Literal
+					restoredBackup = true
+				}
 			}
 		}
 	}
 
-	// Only remove [mcp_servers.agent-hud] when its command explicitly belongs to agent-hud
-	// (never delete a remote HTTP/SSE server entry that has no command field).
-	removeMCP := parsed.hasMCPServer && parsed.mcpCommand != "" && isAgentHUDCommand(parsed.mcpCommand)
-	updated := applyCodexUnwireEdits(existing, restoreVal, removeMCP)
+	// Only remove [mcp_servers.agent-hud] when its ownership is strictly verified as agent-hud
+	// (never delete a remote HTTP/SSE server entry or third-party command).
+	removeMCP := parsed.mcpOwnership == OwnershipOwned
+	if !removeMCP {
+		restoreMCPRaw = ""
+	}
+	updated := applyCodexUnwireEdits(existing, restoreVal, removeMCP, featureRestore, restoreMCPRaw)
 
 	if _, vErr := analyzeCodexTOML(updated); vErr != nil {
 		return port.UnwireResult{}, fmt.Errorf("internal error: unwired codex config.toml failed validation: %w", vErr)
@@ -362,9 +441,10 @@ func (s *JSONSettingsStore) unwireCodex() (port.UnwireResult, error) {
 	if err := writeAtomicWithPerm(realTarget, []byte(updated), perm); err != nil {
 		return port.UnwireResult{}, err
 	}
-	if restoredBackup {
+	if hasBackupFile {
 		_ = os.Remove(bp)
 	}
+	s.removeWireState("codex")
 
 	return port.UnwireResult{
 		Host:            "codex",
@@ -407,7 +487,28 @@ type tomlLayout struct {
 	assignments []tomlAssignment
 }
 
-func applyCodexWireEdits(src, binPath string) string {
+func extractCodexMCPTableRaw(src string) string {
+	doc := parseTomlLayout(src)
+	mcpPath := []string{"mcp_servers", codexMCPServerName}
+	var chunks []string
+	for idx, sec := range doc.sections {
+		if !sec.isArray && hasPathPrefix(sec.path, mcpPath) {
+			end := doc.sectionBodyEnd(idx)
+			chunks = append(chunks, strings.Join(doc.lines[sec.startLine:end+1], doc.eol))
+		}
+	}
+	if len(chunks) > 0 {
+		return strings.Join(chunks, doc.eol+doc.eol)
+	}
+	for _, a := range doc.assignments {
+		if hasPathPrefix(a.fullPath, mcpPath) {
+			chunks = append(chunks, strings.Join(doc.lines[a.startLine:a.endLine+1], doc.eol))
+		}
+	}
+	return strings.Join(chunks, doc.eol)
+}
+
+func applyCodexWireEdits(src, binPath string, replaceForeignMCP bool) string {
 	doc := parseTomlLayout(src)
 
 	// 1. Set features.tui_extensions_statusline = true.
@@ -419,9 +520,14 @@ func applyCodexWireEdits(src, binPath string) string {
 	provVal := fmt.Sprintf("{ server = %s, tool = %s }", tomlQuote(codexMCPServerName), tomlQuote(codexStatuslineTool))
 	doc.setKey([]string{"tui"}, "status_line_provider", provVal)
 
-	// 3. Upsert [mcp_servers.agent-hud] (handling quoted [mcp_servers."agent-hud"] and removing dotted conflicts).
+	// 3. Upsert [mcp_servers.agent-hud] (clearing foreign url/keys when replacing a foreign MCP entry).
 	mcpPath := []string{"mcp_servers", codexMCPServerName}
-	doc.deleteAssignmentsOutsideSection(mcpPath)
+	if replaceForeignMCP {
+		doc.deleteSubtable(mcpPath)
+		doc.deleteAssignmentsWithPrefix(mcpPath)
+	} else {
+		doc.deleteAssignmentsOutsideSection(mcpPath)
+	}
 	doc.setKey(mcpPath, "command", tomlQuote(binPath))
 	doc.setKey(mcpPath, "args", `["mcp"]`)
 	// Remove explicit enabled = false so Codex loads the server.
@@ -430,7 +536,7 @@ func applyCodexWireEdits(src, binPath string) string {
 	return doc.render()
 }
 
-func applyCodexUnwireEdits(src, restoreProviderVal string, removeMCP bool) string {
+func applyCodexUnwireEdits(src, restoreProviderVal string, removeMCP bool, featureRestore, restoreMCPRaw string) string {
 	doc := parseTomlLayout(src)
 
 	doc.deleteSubtable([]string{"tui", "status_line_provider"})
@@ -439,10 +545,25 @@ func applyCodexUnwireEdits(src, restoreProviderVal string, removeMCP bool) strin
 		doc.setKey([]string{"tui"}, "status_line_provider", restoreProviderVal)
 	}
 
+	switch featureRestore {
+	case "false":
+		doc.setKey([]string{"features"}, codexFeatureFlag, "false")
+	case "absent":
+		doc.deleteKeyExact([]string{"features", codexFeatureFlag})
+	}
+
 	if removeMCP {
 		mcpPath := []string{"mcp_servers", codexMCPServerName}
 		doc.deleteSubtable(mcpPath)
 		doc.deleteAssignmentsWithPrefix(mcpPath)
+		if strings.TrimSpace(restoreMCPRaw) != "" {
+			if len(doc.lines) > 0 && strings.TrimSpace(doc.lines[len(doc.lines)-1]) != "" {
+				doc.lines = append(doc.lines, "")
+			}
+			norm := strings.ReplaceAll(strings.TrimRight(restoreMCPRaw, "\r\n"), "\r\n", "\n")
+			doc.lines = append(doc.lines, strings.Split(norm, "\n")...)
+			doc.rescan()
+		}
 	}
 
 	return doc.render()
