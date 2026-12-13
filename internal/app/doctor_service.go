@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
@@ -92,8 +93,11 @@ func (s *DoctorService) Diagnose(ctx context.Context, hostFilter string, cwd str
 				Detected:      st.Detected,
 				Wired:         st.Wired,
 				SettingsPath:  st.SettingsPath,
-				Command:       st.Command,
+				Command:       layout.RedactSensitive(st.Command),
 				ForeignOwner:  st.ForeignOwner,
+				Ownership:     st.Ownership,
+				HooksWired:    st.HooksWired,
+				HooksPath:     st.HooksPath,
 				StatusMessage: msg,
 			})
 		} else {
@@ -127,6 +131,7 @@ func (s *DoctorService) Diagnose(ctx context.Context, hostFilter string, cwd str
 				WidthOverride: 100,
 				CWD:           cwd,
 				SkipSnapshot:  true,
+				ReadOnly:      true,
 			}
 			if h == "codex" {
 				req.Format = "uitree"

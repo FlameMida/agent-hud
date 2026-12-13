@@ -61,6 +61,7 @@ type Deps struct {
 	Preview     port.PreviewUseCase
 	Config      port.ConfigUseCase
 	Doctor      port.DoctorUseCase
+	Repair      port.RepairUseCase
 	Wire        port.WireUseCase
 	Inspect     port.InspectUseCase
 	Translator  port.Translator
@@ -215,10 +216,36 @@ func NewDefaultRunner(env map[string]string) *Runner {
 	previewSvc := app.NewPreviewService(p.cfgStore, p.builder, p.emitter, p.tr)
 	previewSvc.SetNamedEmitter("uitree", p.uiEmitter)
 	configSvc := app.NewConfigService(p.cfgStore)
+	sockPath := paths.RuntimeSocketPath(env)
+	cacheDir := paths.CacheDir(env)
+	dataDir := paths.DataDir(env)
+	cfgDir := paths.ConfigDir(env)
+
 	doctorSvc := app.NewDoctorService(Version, p.cfgStore, p.renderSvc, settingsStore)
 	doctorSvc.SetDaemonProber(daemonProberFunc(func(ctx context.Context) (port.DaemonCheck, error) {
-		return daemon.Probe(ctx, paths.RuntimeSocketPath(env), 150*time.Millisecond)
+		return daemon.Probe(ctx, sockPath, 150*time.Millisecond)
 	}))
+	daemonCtrl := daemon.NewController(sockPath, cacheDir)
+	repairSvc := app.NewRepairService(
+		Version,
+		binPath,
+		p.cfgStore,
+		settingsStore,
+		doctorSvc,
+		daemonCtrl,
+		func(now time.Time) app.OrphanSweepReport {
+			sw := paths.SweepOrphans(paths.SweepDirs{
+				CacheDir:  cacheDir,
+				DataDir:   dataDir,
+				ConfigDir: cfgDir,
+			}, now)
+			return app.OrphanSweepReport{
+				RemovedTemp:  sw.RemovedTemp,
+				RemovedLocks: sw.RemovedLocks,
+				Skipped:      sw.Skipped,
+			}
+		},
+	)
 	wireSvc := app.NewWireService(settingsStore, binPath)
 	inspectSvc := app.NewInspectService(p.sessionSnap, p.collectors, p.ledger, p.quotaSnap)
 	inspectSvc.SetHookEventStore(p.hookStore)
@@ -228,6 +255,7 @@ func NewDefaultRunner(env map[string]string) *Runner {
 		Preview:     previewSvc,
 		Config:      configSvc,
 		Doctor:      doctorSvc,
+		Repair:      repairSvc,
 		Wire:        wireSvc,
 		Inspect:     inspectSvc,
 		Translator:  p.tr,
@@ -768,14 +796,11 @@ func (r *Runner) resolveConfiguredLocale(cwd string, env map[string]string) stri
 }
 
 func (r *Runner) runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer, env map[string]string) int {
-	if r.deps.Doctor == nil {
-		_, _ = fmt.Fprintln(stderr, "doctor service unavailable")
-		return 1
-	}
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	host := fs.String("host", "all", "host filter (claude|agy|pi|codex|all)")
 	asJSON := fs.Bool("json", false, "output report as JSON")
+	fix := fs.Bool("fix", false, "run safe idempotent runtime repairs with post-condition verification")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -787,6 +812,38 @@ func (r *Runner) runDoctor(ctx context.Context, args []string, stdout, stderr io
 	cwd := ""
 	if env != nil {
 		cwd = env["PWD"]
+	}
+
+	if *fix {
+		if r.deps.Repair == nil {
+			_, _ = fmt.Fprintln(stderr, "repair service unavailable")
+			return 1
+		}
+		rep, err := r.deps.Repair.Repair(ctx, *host, cwd)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 2
+		}
+		if *asJSON {
+			enc, _ := json.MarshalIndent(rep, "", "  ")
+			_, _ = fmt.Fprintln(stdout, string(enc))
+		} else {
+			r.printRepairReport(rep, cwd, stdout, env)
+		}
+		for _, a := range rep.Actions {
+			if a.Status == "failed" {
+				return 1
+			}
+		}
+		if !rep.OK {
+			return 1
+		}
+		return 0
+	}
+
+	if r.deps.Doctor == nil {
+		_, _ = fmt.Fprintln(stderr, "doctor service unavailable")
+		return 1
 	}
 
 	report, err := r.deps.Doctor.Diagnose(ctx, *host, cwd)
@@ -847,6 +904,40 @@ func (r *Runner) runDoctor(ctx context.Context, args []string, stdout, stderr io
 		return 1
 	}
 	return 0
+}
+
+func (r *Runner) printRepairReport(rep port.RepairReport, cwd string, stdout io.Writer, env map[string]string) {
+	loc := r.resolveConfiguredLocale(cwd, env)
+	title := "agent-hud doctor"
+	if r.deps.Translator != nil {
+		title = r.deps.Translator.Text(loc, "doctor.title", nil)
+	}
+	_, _ = fmt.Fprintf(stdout, "%s --fix (%s)\n", title, rep.PostReport.BinaryVersion)
+
+	fixedCount, skippedCount, failedCount := 0, 0, 0
+	for _, a := range rep.Actions {
+		switch a.Status {
+		case "fixed":
+			fixedCount++
+		case "skipped":
+			skippedCount++
+		case "failed":
+			failedCount++
+		}
+		_, _ = fmt.Fprintf(stdout, "  [%s] %s: %s\n", a.Status, a.ID, a.Message)
+	}
+
+	summary := fmt.Sprintf("Repair complete: %d fixed, %d skipped, %d failed.", fixedCount, skippedCount, failedCount)
+	if r.deps.Translator != nil {
+		if localized := r.deps.Translator.Text(loc, "doctor.fix_summary", map[string]any{
+			"Fixed":   fixedCount,
+			"Skipped": skippedCount,
+			"Failed":  failedCount,
+		}); localized != "" && localized != "doctor.fix_summary" {
+			summary = localized
+		}
+	}
+	_, _ = fmt.Fprintln(stdout, summary)
 }
 
 func (r *Runner) runWire(ctx context.Context, args []string, stdout, stderr io.Writer, env map[string]string) int {

@@ -561,7 +561,7 @@
   - `app.NewRepairService(...) *app.RepairService`（实现 `port.RepairUseCase`）
   - CLI `agent-hud doctor [--host <name>] [--fix] [--json]`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - 在 `internal/app/repair_service_test.go` 编写：
     - `TestDoctorReadOnlyZeroDiskSideEffectsAndRedactsCommand`：空 `cacheDir` + 带 `Bearer sk-secret` 参数的第三方 `statusLine` + 全局 `customSegments` 命令（会创建哨兵文件）→ 执行 `DoctorService.Diagnose` 后验证 `cacheDir` 零新建文件、哨兵文件未创建、`HostCheck.Command` 不含 `sk-secret`。
     - `TestRepairServiceIdempotentPostConditionsAndProtectsForeignOwners`：
@@ -571,23 +571,25 @@
       - 场景 D：无运行 Daemon 且无死 socket → `skipped` 不拉起常驻；运行中旧版 Daemon → 优雅关闭记 `fixed` 且不额外拉起闲置进程。
   - 在 `internal/adapter/inbound/cli/doctor_fix_cli_test.go` 编写：`TestCLIDoctorFixJSONExitCodes`（验证 CLI 端 `--fix --json` 退出码 `0`/`1` 与 JSON 结构完整性）。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/app ./internal/adapter/inbound/cli -run "TestDoctorReadOnly|TestRepairService|TestCLIDoctorFix"`
   预期：当前 `doctor` 仍写缓存并执行自定义命令、未脱敏第三方命令且无 `--fix` 实现。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 更新 `app/doctor_service.go`：冒烟渲染设 `ReadOnly: true, SkipSnapshot: true`；对 `HostCheck.Command` 执行 `layout.RedactSensitive` 并映射 `Ownership`/`HooksWired`/`HooksPath`；不改变现有 `DoctorUseCase` 接口与 v1 告警兼容。
   - 实现 `app/repair_service.go`：按序执行（1）`SweepOrphans`、（2）损坏全局配置恢复、（3）`--host` 范围内的已绑/失效宿主修复（Pi 迁移/校验、已归属 Claude/Agy 缺失 Hooks 补齐；绝不自动绑定未选宿主或替换第三方）、（4）Daemon 死 socket 清理或版本漂移安全关闭；执行复检 `Diagnose` 并校验每项具体后置条件计算 `RepairReport.OK`。
   - 在 `cli/root.go` 装配 `RepairService` 与 `DaemonController`，支持 `doctor --fix [--json]`（无 `failed` 且 `RepairReport.OK` 返回 `0`，否则返回 `1`）。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/app ./internal/adapter/inbound/cli -run "TestDoctor|TestRepair|TestCLIDoctor" && go vet ./...`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T12): make doctor strictly read-only with redacted output and add idempotent doctor --fix repair service"`
 
 红转绿记录：
+- 有效红：`go test -race -count=1 ./internal/app ./internal/adapter/inbound/cli -run "TestDoctorReadOnly|TestRepairService|TestCLIDoctorFix"` 报 `undefined: app.RepairService` / `undefined: app.NewRepairService` / `undefined: app.OrphanSweepReport` 与 CLI `flag provided but not defined: -fix`。
+- 最小实现并转绿：更新 `internal/app/doctor_service.go`（`ReadOnly: true` + `layout.RedactSensitive(st.Command)` + 映射 `Ownership`/`HooksWired`/`HooksPath`）、新增 `internal/app/repair_service.go`（零 adapter 依赖，按序执行孤儿清扫/损坏全局配置恢复/已归属宿主修复/Daemon 安全关闭，并在 `Diagnose` 复检中逐项核验后置条件）、在 `internal/adapter/inbound/cli/root.go` 装配 `RepairService` + `daemon.NewController` 与 `doctor --fix [--json]`；运行 `go test -race -count=1 ./internal/app ./internal/adapter/inbound/cli ./internal . && go vet ./...` 全部 67 项测试通过且零架构越界。
 
 ---
 
