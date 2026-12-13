@@ -52,7 +52,6 @@ const copy = {
     manual: '请选中命令复制',
     guide: '安装指南',
     issues: '反馈问题',
-    downloadVideo: '下载宣传片',
     title: '不同的编程助手，同一套终端状态栏',
   },
   'zh-TW': {
@@ -92,7 +91,6 @@ const copy = {
     manual: '請選取指令複製',
     guide: '安裝指南',
     issues: '問題回報',
-    downloadVideo: '下載宣傳短片',
     title: '不同的程式設計助手，同一套終端機狀態列',
   },
   ja: {
@@ -133,7 +131,6 @@ const copy = {
     manual: 'コマンドを選択してコピーしてください',
     guide: '導入ガイド',
     issues: '問題を報告',
-    downloadVideo: '動画をダウンロード',
     title: 'コーディングエージェントに共通のステータスライン',
   },
   ko: {
@@ -175,7 +172,6 @@ const copy = {
     manual: '명령을 선택하고 복사하세요',
     guide: '설치 가이드',
     issues: '문제 신고',
-    downloadVideo: '영상 다운로드',
     title: '코딩 에이전트를 위한 통합 상태 표시줄',
   },
 };
@@ -380,7 +376,6 @@ function refreshControls() {
   volume.style.setProperty('--amount', volume.value * 100 + '%');
 }
 function setFilm(source) {
-  $('.movie-link').href = source;
   if (video.getAttribute('src') !== source) {
     const position = video.currentTime,
       playing = !video.paused;

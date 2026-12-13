@@ -304,7 +304,6 @@ em {
   max-width: 88%;
 }
 .ctas {
-  gap: 28px;
   margin-top: 35px;
   font-size: 15px;
   font-weight: 720;
@@ -786,7 +785,6 @@ video::cue {
     background: #fff;
   }
   .textlink:hover,
-  .movie-link:hover,
   .snippet-bottom a:hover {
     text-decoration: underline;
   }
@@ -852,7 +850,6 @@ video::cue {
     font-size: 15.5px;
   }
   .ctas {
-    gap: 19px;
     font-size: 14px;
   }
   .primary {
@@ -1058,9 +1055,6 @@ video::cue {
     max-width: 100%;
     font-size: 15px;
   }
-  .ctas {
-    gap: 21px;
-  }
   .primary {
     gap: 12px;
     height: 48px;
@@ -1208,9 +1202,6 @@ video::cue {
   }
 }
 @media (max-width: 365px) {
-  .ctas {
-    gap: 14px;
-  }
   .hosts a {
     font-size: 13px;
   }
@@ -1254,9 +1245,6 @@ video::cue {
   }
 }
 @media (max-width: 480px) {
-  .ctas {
-    gap: 17px;
-  }
   .primary {
     padding-inline: 16px;
   }
@@ -1322,20 +1310,6 @@ html[lang='en'] h1 {
 }
 :lang(ko) h1 {
   font-size: clamp(29px, 3.44vw, 48px);
-}
-.movie-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  font-size: 14px;
-  font-weight: 680;
-  white-space: nowrap;
-}
-.movie-link svg {
-  width: 19px;
-  height: 19px;
-  color: var(--violet);
-  stroke-width: 2.2;
 }
 .deck {
   margin: 0;
@@ -1557,12 +1531,6 @@ video {
   .intro {
     padding-block: 45px 65px;
   }
-  .ctas {
-    gap: 17px;
-  }
-  .movie-link {
-    font-size: 13px;
-  }
   .primary {
     padding: 0 15px;
   }
@@ -1589,9 +1557,6 @@ video {
   }
   .deck {
     margin: 0 auto;
-  }
-  .ctas {
-    gap: 24px;
   }
   .total {
     display: inline;
@@ -1644,12 +1609,6 @@ video {
   .timestamp {
     font-size: 11px;
   }
-  .movie-link {
-    gap: 7px;
-  }
-  .movie-link svg {
-    width: 16px;
-  }
   .volume-pop {
     display: none;
   }
@@ -1657,12 +1616,6 @@ video {
 @media (max-width: 370px) {
   .total {
     display: none;
-  }
-  .ctas {
-    gap: 13px;
-  }
-  .movie-link {
-    font-size: 12px;
   }
   .primary {
     padding-inline: 13px;

@@ -22,7 +22,7 @@
     <link rel="icon" type="image/svg+xml" href="media/logo-light.svg" />
     <link rel="preload" href="media/jakarta.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="site.css" />
-    <script src="site.js" defer></script>
+    <script src="site.js?v=2" defer></script>
   </head>
   <body>
     <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -48,7 +48,6 @@
       <symbol id="play" viewBox="0 0 24 24">
         <path d="M6 5q0-2 2-1l12 7q1.5 1 0 2l-12 7q-2 1-2-1z" stroke="none" fill="currentColor" />
       </symbol>
-      <symbol id="download" viewBox="0 0 24 24"><path d="M12 2v13m-5-5 5 5 5-5M4 16v4h16v-4" /></symbol>
       <symbol id="pause" viewBox="0 0 24 24"><path stroke-width="4.5" d="M7 5v14m10-14v14" /></symbol>
       <symbol id="loud" viewBox="0 0 24 24">
         <path d="M3 9v6h4l5 4V5L7 9H3m13-1q3.5 4 0 8m3-11q6 7 0 14" />
@@ -106,15 +105,13 @@
               <a href="#install" class="primary"
                 ><span data-i="start">Get started</span><svg><use href="#arr" /></svg
               ></a>
-              <a class="movie-link" href="media/agent-hud.mp4" download
-                ><svg><use href="#download" /></svg><span data-i="downloadVideo">Download film</span></a
-              >
             </div>
           </div>
           <figure id="film" class="deck">
             <div class="screen">
               <video
                 controls
+                controlslist="nodownload"
                 playsinline
                 preload="metadata"
                 poster="media/cover.webp"
