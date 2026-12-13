@@ -600,3 +600,9 @@
 - **环境就绪**：Go `go1.27.5 darwin/arm64`，Node `v26.8.2`（零外部 TS 依赖），未运行开前测试。
 - **偏差与任务外发现**：
   - T11 实测发现 `cmd/agent-hud/main.go` 此前直接调用 `cli.NewDefaultRunner(env).Run(...)` 而非 `cli.Run(...)`，导致编译产出的二进制绕过 `--version`/`hook`/`render`/`daemon`/`mcp` 的快速路由与长驻 SWR/内存账本装配；已一并修复为调用 `cli.Run(...)`。
+  - 独立双视角只读审查发现并经 TDD 补测修复的高/中/低优先级缺陷（提交 `e1c189e` 与本提交）：
+    - Claude 5 级思考强度链运行期 Tier 3/4/5 抢占 Tier 2（引入 `EffortSource` 并允许 Tier 2 覆盖非 stdin 回落及 `"auto"` 清除旧值）、`claude/normalizer.go` 移除墙钟 `QuotaObservedAtUnix` 与 `ANTHROPIC_BASE_URL` 严格 `Hostname()` 校验；
+    - Agy `Stop` Hook 在 protojson 省略 `fullyIdle`（默认 `false`→`nil`）时误清扫、Hook 子代理工具（`Agent`/`Task`/`invoke_subagent`）互斥归类、Agy `Tasks.Background`/`ArtifactCount` 合并保留、`cost.subagent_usd` 兜底映射及 `isRegularFileNoEscape` 软链 fail-closed；
+    - Codex/Pi `wire` 写 `wire-state` 失败原子回滚、Claude 混合 matcher group 摘除、Agy `Inspect` hooks 冲突/损坏优先级与持锁预读、Codex 非表/非字符串 `args` 归属与内联表备份恢复位置、Pi 受管目录归属与本地有效源码保留；
+    - Pi `extension.ts` `/agent-hud off` / `session_shutdown` 重置 `inFlight` 防重启用死锁与 `client.ts` 失败状态复位；
+    - 异步快照请求受理时刻预分配单调 `Seq`、`PrepareRender` + SWR `colCtx` 超时竞态消除、`CostLedger` 长驻纯内存 `Summarize`/`PreviewSummary` 与低频后台刷盘、`QuotaSnapshotStore` 严守文件锁、`daemon` 严格 `argv[1] == "daemon"` 校验、以及修正 `TestDoctorReadOnly` 配置键 `"layout.rows"` 消除假绿。

@@ -424,27 +424,20 @@ func verifyDaemonExecutableAndArgs(execPath string, argv []string, expectedSocke
 	if len(argv) < 2 {
 		return errors.New("process command line missing subcommand")
 	}
-	// First non-flag positional argument after argv[0] MUST be strictly "daemon".
-	subcmd := ""
+	// CLI routing strictly requires argv[1] == "daemon" (no leading global flags).
+	subcmd := strings.ToLower(strings.TrimSpace(argv[1]))
+	if subcmd != "daemon" {
+		return fmt.Errorf("subcommand is %q, want \"daemon\"", subcmd)
+	}
 	var explicitSock string
-	for i := 1; i < len(argv); i++ {
+	for i := 2; i < len(argv); i++ {
 		arg := strings.TrimSpace(argv[i])
-		if subcmd == "" {
-			if strings.HasPrefix(arg, "-") {
-				continue
-			}
-			subcmd = strings.ToLower(arg)
-			continue
-		}
 		if arg == "--socket" && i+1 < len(argv) {
 			explicitSock = strings.TrimSpace(argv[i+1])
 			i++
 		} else if strings.HasPrefix(arg, "--socket=") {
 			explicitSock = strings.TrimSpace(strings.TrimPrefix(arg, "--socket="))
 		}
-	}
-	if subcmd != "daemon" {
-		return fmt.Errorf("subcommand is %q, want \"daemon\"", subcmd)
 	}
 	if explicitSock != "" && strings.TrimSpace(expectedSocketPath) != "" {
 		if filepath.Clean(explicitSock) != filepath.Clean(expectedSocketPath) {

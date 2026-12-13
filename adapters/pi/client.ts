@@ -373,6 +373,9 @@ export class DaemonClient {
           this.state = "ready";
           return upgradedSock;
         }
+        if (!this.closed) {
+          this.state = "idle";
+        }
         return null;
       }
 
@@ -397,6 +400,9 @@ export class DaemonClient {
       }
     } catch {
       this.teardownSocket();
+      if (!this.closed) {
+        this.state = "idle";
+      }
       return null;
     }
 
@@ -431,7 +437,10 @@ export class DaemonClient {
 
     this.state = "connecting";
     for (const delayMs of CONNECT_BACKOFF_MS) {
-      if (this.closed || Date.now() >= deadlineMs) return null;
+      if (this.closed || Date.now() >= deadlineMs) {
+        if (!this.closed) this.state = "idle";
+        return null;
+      }
       await this.sleepAbortable(Math.min(delayMs, Math.max(1, deadlineMs - Date.now())));
       if (this.closed) return null;
       const sock = await this.tryConnectOnce(300);
@@ -444,11 +453,15 @@ export class DaemonClient {
         const hello = await this.performHandshake(sock, sessionId);
         if (!hello || this.closed || sock.destroyed) {
           this.teardownSocket();
+          if (!this.closed) this.state = "idle";
           return null;
         }
         this.state = "ready";
         return sock;
       }
+    }
+    if (!this.closed) {
+      this.state = "idle";
     }
     return null;
   }

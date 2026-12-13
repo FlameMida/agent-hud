@@ -84,9 +84,10 @@ func (s *QuotaSnapshotStore) SaveObserved(scopeKey string, quotas []hud.QuotaBuc
 
 	filePath := s.hostFile(scopeKey)
 	unlock, lockErr := paths.AcquireFileLock(filePath+".lock", quotaLockStaleAge, quotaLockWaitBudget)
-	if lockErr == nil {
-		defer unlock()
+	if lockErr != nil {
+		return lockErr
 	}
+	defer unlock()
 
 	if raw, err := os.ReadFile(filePath); err == nil {
 		var prev hostQuotaSnapshot

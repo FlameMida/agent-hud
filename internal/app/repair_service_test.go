@@ -212,9 +212,11 @@ func TestDoctorReadOnlyZeroDiskSideEffectsAndRedactsCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	globalCfg := `{
-  "rows": [
-    { "left": ["model", "context", "custom:sentinel"], "right": ["git"] }
-  ],
+  "layout": {
+    "rows": [
+      { "left": ["model", "context", "custom:sentinel"], "right": ["git"] }
+    ]
+  },
   "customSegments": {
     "sentinel": {
       "command": ` + strconv.Quote("touch "+sentinelFile) + `,
@@ -225,6 +227,22 @@ func TestDoctorReadOnlyZeroDiskSideEffectsAndRedactsCommand(t *testing.T) {
 `
 	if err := os.WriteFile(filepath.Join(cfgDir, "config.jsonc"), []byte(globalCfg), 0o600); err != nil {
 		t.Fatal(err)
+	}
+	// Guard against silent fixture schema drift: verify custom:sentinel is genuinely active in loaded rows.
+	loadedProf, _, loadErr := jsonc.NewStore(cfgDir).LoadEffective(wsDir, "")
+	if loadErr != nil {
+		t.Fatalf("LoadEffective globalCfg failed: %v", loadErr)
+	}
+	foundSentinelInLayout := false
+	for _, r := range loadedProf.EffectiveRows("claude", 100) {
+		for _, seg := range r.Left {
+			if seg == "custom:sentinel" {
+				foundSentinelInLayout = true
+			}
+		}
+	}
+	if !foundSentinelInLayout {
+		t.Fatalf("test fixture broken: custom:sentinel not active in EffectiveRows: %+v", loadedProf.EffectiveRows("claude", 100))
 	}
 
 	// Third-party Claude statusLine containing credentials and an email.

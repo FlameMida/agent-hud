@@ -285,6 +285,9 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
 
       if (surface === "off") {
         sessionGeneration++;
+        inFlight = false;
+        dirty = false;
+        initialRenderPending = false;
         hasValidEmptyFrame = false;
         disconnectClient();
         activeFooterData = null;
@@ -421,6 +424,9 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
 
     pi.on("session_shutdown", () => {
       sessionGeneration++;
+      inFlight = false;
+      dirty = false;
+      initialRenderPending = false;
       hasValidEmptyFrame = false;
       isTuiActive = false;
       disconnectClient();

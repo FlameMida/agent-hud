@@ -202,6 +202,87 @@ func (l *CostLedger) FlushContext(ctx context.Context) error {
 
 var _ port.Flusher = (*CostLedger)(nil)
 
+// StartPeriodicFlush runs a low-frequency background ticker that flushes dirty in-memory
+// ledger updates with FlushWithContext until ctx is canceled. Returns a stop function that
+// cancels the ticker and waits for the goroutine to exit cleanly.
+func (l *CostLedger) StartPeriodicFlush(ctx context.Context, interval time.Duration) func() {
+	if l == nil || interval <= 0 {
+		return func() {}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	flushCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-flushCtx.Done():
+				return
+			case <-ticker.C:
+				_ = l.FlushWithContext(flushCtx, time.Now())
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+// PreviewSummary computes today's and 7-day rolling spend including a hypothetical update for
+// (sessionID, sessionUSD) without mutating ledger state or performing disk writes.
+// In long-lived in-memory hot-path mode it reads only from memory after a single cold seed.
+func (l *CostLedger) PreviewSummary(sessionID string, sessionUSD float64, now time.Time) (todayUSD, weekUSD float64) {
+	if l == nil || l.cacheDir == "" {
+		return sessionUSD, sessionUSD
+	}
+	if sessionUSD < 0 || math.IsNaN(sessionUSD) || math.IsInf(sessionUSD, 0) {
+		sessionUSD = 0
+	}
+	if sessionID == "" {
+		sessionID = "_anonymous"
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	ledgerPath := filepath.Join(l.cacheDir, ledgerFileName)
+	var data *ledgerPayload
+	if l.inMemoryHotPath {
+		if l.mem == nil {
+			l.mem = l.loadFromDisk(ledgerPath)
+		}
+		data = l.mem
+	} else {
+		data = l.loadUnlocked(ledgerPath)
+	}
+
+	nowUTC := now.UTC()
+	todayUSD, weekUSD = summarizeDays(data.Days, nowUTC)
+
+	dayKey := nowUTC.Format("2006-01-02")
+	var prev float64
+	if dayMap := data.Days[dayKey]; dayMap != nil {
+		if v, ok := dayMap[sessionID]; ok {
+			prev = v
+		} else if l.overflowSeen != nil && l.overflowSeen[dayKey] != nil {
+			prev = l.overflowSeen[dayKey][sessionID]
+		}
+	}
+	if delta := sessionUSD - prev; delta > 0 {
+		todayUSD += delta
+		weekUSD += delta
+	}
+	return todayUSD, weekUSD
+}
+
 // Summarize returns read-only daily and 7-day rolling spend totals plus distinct session count.
 func (l *CostLedger) Summarize(now time.Time) (todayUSD, weekUSD float64, sessionCount int) {
 	if l == nil || l.cacheDir == "" {
@@ -214,7 +295,15 @@ func (l *CostLedger) Summarize(now time.Time) (todayUSD, weekUSD float64, sessio
 	defer l.mu.Unlock()
 
 	ledgerPath := filepath.Join(l.cacheDir, ledgerFileName)
-	data := l.loadUnlocked(ledgerPath)
+	var data *ledgerPayload
+	if l.inMemoryHotPath {
+		if l.mem == nil {
+			l.mem = l.loadFromDisk(ledgerPath)
+		}
+		data = l.mem
+	} else {
+		data = l.loadUnlocked(ledgerPath)
+	}
 	nowUTC := now.UTC()
 	todayUSD, weekUSD = summarizeDays(data.Days, nowUTC)
 

@@ -237,6 +237,73 @@ test("Pi clears stale rendered lines on valid empty frame, rejects stale session
   await host.emit("session_shutdown", { reason: "quit" });
 });
 
+test("Pi /agent-hud off during in-flight render does not deadlock subsequent re-enable", async () => {
+  let resolveHung: ((val: any) => void) | undefined;
+  let calls = 0;
+
+  const mockClient = {
+    connected: true,
+    async render(req: { width: number }) {
+      calls++;
+      if (calls === 1) {
+        return await new Promise((resolve) => {
+          resolveHung = resolve;
+        });
+      }
+      return {
+        ok: true,
+        width: req.width,
+        elapsedMs: 1,
+        lines: ["RE-ENABLED-OK"],
+        nextActivityExpiryUnixMs: 0,
+      };
+    },
+    disconnect() {
+      this.connected = false;
+    },
+    resume() {
+      this.connected = true;
+    },
+    isConnected() {
+      return this.connected;
+    },
+    getStatus() {
+      return { connected: this.connected, socketPath: "/tmp/s", version: "2.0.0", pid: 1, binaryMissing: false };
+    },
+  };
+
+  let cmdHandler: ((args: string, ctx: any) => Promise<void>) | undefined;
+  const host = makeHost();
+  (host.pi as any).registerCommand = (_name: string, def: { handler: (args: string, ctx: any) => Promise<void> }) => {
+    cmdHandler = def.handler;
+  };
+  const ext = createAgentHudExtension({
+    clientFactory: () => mockClient,
+    resolveBinary: () => "/usr/local/bin/agent-hud",
+  });
+  ext(host.pi);
+
+  // Start initial session -> render #1 stays in-flight.
+  await host.emit("session_start", { reason: "startup" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(resolveHung, "expected initial render to be in-flight");
+  assert.ok(cmdHandler, "expected /agent-hud command handler registered");
+
+  // Disable HUD via /agent-hud off WHILE render #1 is still in-flight!
+  await cmdHandler("off", host.ctx);
+  // Resolve the old in-flight promise AFTER sessionGeneration was bumped.
+  resolveHung({ ok: true, width: 100, elapsedMs: 1, lines: ["STALE-OFF"] });
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Re-enable HUD via /agent-hud footer -> MUST dispatch render #2 and NOT be deadlocked by inFlight!
+  await cmdHandler("footer", host.ctx);
+  await new Promise((r) => setTimeout(r, 35));
+  assert.ok(calls >= 2, `expected render #2 after re-enabling HUD, calls=${calls}`);
+  assert.deepEqual(host.getFooter().render(100), ["RE-ENABLED-OK"]);
+
+  await host.emit("session_shutdown", { reason: "quit" });
+});
+
 test("Pi client state machine upgrades older daemon once without killing newer daemon", async () => {
   if (process.platform === "win32") {
     return;

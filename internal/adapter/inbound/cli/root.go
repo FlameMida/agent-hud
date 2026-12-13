@@ -1051,6 +1051,9 @@ func (r *Runner) runDaemon(ctx context.Context, args []string, stderr io.Writer,
 	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	stopPeriodicFlush := startLedgerPeriodicFlush(sigCtx, r.deps.Ledger, 30*time.Second)
+	defer stopPeriodicFlush()
+
 	srv := daemon.NewServer(daemon.ServerConfig{
 		SocketPath:  resolvedSock,
 		CacheDir:    paths.CacheDir(env),
@@ -1096,6 +1099,9 @@ func (r *Runner) runMCP(ctx context.Context, args []string, stdin io.Reader, std
 	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	stopPeriodicFlush := startLedgerPeriodicFlush(sigCtx, r.deps.Ledger, 30*time.Second)
+	defer stopPeriodicFlush()
+
 	srv := mcp.NewServer(mcp.Options{
 		Version:  Version,
 		Render:   r.deps.Render,
@@ -1108,6 +1114,17 @@ func (r *Runner) runMCP(ctx context.Context, args []string, stdin io.Reader, std
 		return 1
 	}
 	return 0
+}
+
+type periodicLedgerFlusher interface {
+	StartPeriodicFlush(ctx context.Context, interval time.Duration) func()
+}
+
+func startLedgerPeriodicFlush(ctx context.Context, ledger port.LedgerStore, interval time.Duration) func() {
+	if p, ok := ledger.(periodicLedgerFlusher); ok {
+		return p.StartPeriodicFlush(ctx, interval)
+	}
+	return func() {}
 }
 
 type daemonProberFunc func(ctx context.Context) (port.DaemonCheck, error)

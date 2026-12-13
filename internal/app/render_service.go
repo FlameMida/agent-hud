@@ -23,6 +23,15 @@ type quotaSnapshotTTLProvider interface {
 	TTL() time.Duration
 }
 
+type sequencedSessionSnapshotStore interface {
+	NextSeq() uint64
+	SaveWithSeq(seq uint64, snap port.SessionSnapshot, now time.Time) error
+}
+
+type ledgerSummaryPreviewer interface {
+	PreviewSummary(sessionID string, sessionUSD float64, now time.Time) (todayUSD, weekUSD float64)
+}
+
 // RenderService orchestrates host normalization, lazy collector scheduling, layout building, and emission.
 type RenderService struct {
 	hosts         map[string]port.HostNormalizer
@@ -168,6 +177,13 @@ func (s *RenderService) RenderFallback(req port.RenderRequest) ([]byte, error) {
 }
 
 func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, deferCommit bool) (port.PreparedRender, error) {
+	// Reserve monotonic snapshot sequence at request intake BEFORE slow collectors run,
+	// so concurrent older slow renders can never overwrite newer fast renders.
+	var intakeSnapSeq uint64
+	if seqStore, ok := s.sessionSnap.(sequencedSessionSnapshotStore); ok {
+		intakeSnapSeq = seqStore.NextSeq()
+	}
+
 	hostID := strings.ToLower(strings.TrimSpace(req.HostID))
 	norm := s.hosts[hostID]
 
@@ -264,9 +280,10 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 		defer cancel()
 
 		type collectorDone struct {
-			idx   int
-			state hud.CanonicalState
-			ok    bool
+			idx      int
+			state    hud.CanonicalState
+			ok       bool
+			timedOut bool
 		}
 		resCh := make(chan collectorDone, len(activeCollectors))
 		var customCh chan map[string]string
@@ -280,19 +297,26 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 			local := cloneStateForCollector(state)
 			go func(idx int, c port.Collector, st hud.CanonicalState) {
 				ok := true
+				timedOut := false
 				defer func() {
 					if recover() != nil {
 						ok = false
 					}
-					resCh <- collectorDone{idx: idx, state: st, ok: ok}
+					resCh <- collectorDone{idx: idx, state: st, ok: ok, timedOut: timedOut}
 				}()
 				if s.swr != nil {
 					if swrState, hit := s.swr.Collect(colCtx, c, st, req.ReadOnly); hit {
 						st = swrState
+					} else if colCtx.Err() != nil {
+						timedOut = true
+						ok = false
 					}
 					return
 				}
-				_ = c.Collect(colCtx, &st)
+				if cErr := c.Collect(colCtx, &st); cErr != nil && colCtx.Err() != nil {
+					timedOut = true
+					ok = false
+				}
 			}(i, col, local)
 		}
 		if hasDynamicCustom {
@@ -319,6 +343,9 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 		for remaining > 0 {
 			select {
 			case done := <-resCh:
+				if done.timedOut {
+					collectorTimedOut = true
+				}
 				if done.ok {
 					results[done.idx] = done.state
 					collected[done.idx] = true
@@ -333,6 +360,9 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 				for {
 					select {
 					case done := <-resCh:
+						if done.timedOut {
+							collectorTimedOut = true
+						}
 						if done.ok {
 							results[done.idx] = done.state
 							collected[done.idx] = true
@@ -409,12 +439,17 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 			}
 			sessionUSD := state.Cost.SessionUSD
 			if deferCommit {
-				todayUSD, weekUSD, _ := s.ledger.Summarize(now)
-				if todayUSD < sessionUSD {
-					todayUSD = sessionUSD
-				}
-				if weekUSD < todayUSD {
-					weekUSD = todayUSD
+				var todayUSD, weekUSD float64
+				if prev, ok := s.ledger.(ledgerSummaryPreviewer); ok {
+					todayUSD, weekUSD = prev.PreviewSummary(ledgerKey, sessionUSD, now)
+				} else {
+					todayUSD, weekUSD, _ = s.ledger.Summarize(now)
+					if todayUSD < sessionUSD {
+						todayUSD = sessionUSD
+					}
+					if weekUSD < todayUSD {
+						weekUSD = todayUSD
+					}
 				}
 				state.Cost.TodayUSD = todayUSD
 				state.Cost.HasToday = true
@@ -442,12 +477,17 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 			CWD:            state.Workspace.CWD,
 			State:          cloneCanonicalState(state),
 		}
-		if deferCommit {
-			deferredCommits = append(deferredCommits, func() {
-				_ = s.sessionSnap.SaveIfChanged(snap, now)
-			})
-		} else {
+		saveSnap := func() {
+			if seqStore, ok := s.sessionSnap.(sequencedSessionSnapshotStore); ok && intakeSnapSeq > 0 {
+				_ = seqStore.SaveWithSeq(intakeSnapSeq, snap, now)
+				return
+			}
 			_ = s.sessionSnap.SaveIfChanged(snap, now)
+		}
+		if deferCommit {
+			deferredCommits = append(deferredCommits, saveSnap)
+		} else {
+			saveSnap()
 		}
 	}
 
