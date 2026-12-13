@@ -13,3 +13,8 @@
 - `actionlint`、Shell 语法检查、Issue 表单结构校验及 9 个 Python 测试通过。模拟 GitHub CLI 验证了新增评论、更新同一条评论和相同内容免写。
 - [真实推理预览](https://github.com/FlameMida/agent-hud/actions/runs/49090758066)在 PR #1 上成功，未发布评论。该次补丁超过审查预算，仅验证部分覆盖。没有执行贡献者代码。
 - [原 CI](https://github.com/FlameMida/agent-hud/actions/runs/49090750928) 另有快照测试时钟与标准库告警，未更改这些检查。
+
+## Issue 分类与指派
+
+- [x] 验证标签与默认负责人的可用性，覆盖表单、空白 Issue、已有指派及免写入场景。
+- [ ] 发布新建 Issue 工作流，在 GitHub Actions 中预览分流结果，确认不会创建测试 Issue。

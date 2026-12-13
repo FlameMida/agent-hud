@@ -1,0 +1,76 @@
+name: Issue triage
+
+on:
+  issues:
+    types: [opened]
+  workflow_dispatch:
+    inputs:
+      sample_title:
+        description: Preview routing for this title without changing any issues
+        type: string
+        required: true
+        default: "[Host] Example CLI"
+
+permissions:
+  issues: write
+
+jobs:
+  triage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Classify and assign new issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSIGNEE: ${{ vars.ISSUE_ASSIGNEE || github.repository_owner }}
+        shell: python
+        run: |
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          def api(endpoint, **payload):
+              args = ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/{endpoint}"]
+              if payload:
+                  args += ["--method", "POST", "--input", "-"]
+              reply = subprocess.run(args, input=json.dumps(payload) if payload else None,
+                                     text=True, stdout=subprocess.PIPE, check=True)
+              return json.loads(reply.stdout) if reply.stdout.strip() else None
+
+          def classify(title):
+              rules = [
+                  (r"^\[host\]|new host|host adapter|新宿主|适配新助手|新增宿主", {"enhancement", "host-adapter"}),
+                  (r"^\[docs?\]|^docs?[: ]|documentation|translation|文档|翻译", {"documentation"}),
+                  (r"^\[bug\]|^bug[: ]|\b(crash(es)?|panic|regression)\b|崩溃|报错|故障", {"bug"}),
+                  (r"^\[feature\]|feature request|^feat[: ]|功能建议|建议新增|功能请求", {"enhancement"}),
+                  (r"^\[question\]|^how (do|can|to)\b|如何|怎么|[?？]$", {"question"}),
+              ]
+              for pattern, labels in rules:
+                  if re.search(pattern, title.strip(), re.IGNORECASE):
+                      return labels
+              return {"needs-triage"}
+
+          # Read issue text as data, never as shell commands or as a source of logins.
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+          preview = os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
+          login = os.environ["ASSIGNEE"]
+          if preview:
+              labels = sorted(classify(event["inputs"]["sample_title"]))
+              api(f"assignees/{login}")
+              for label in labels:
+                  api(f"labels/{label}")
+              print(f"Preview only: {', '.join(labels)} → {login}")
+          else:
+              endpoint = f"issues/{int(event['issue']['number'])}"
+              issue = api(endpoint)
+              if issue["state"] != "open" or "pull_request" in issue:
+                  raise SystemExit(0)
+              # Read live state and use additive endpoints to preserve manual decisions.
+              if not issue["labels"]:
+                  api(f"{endpoint}/labels", labels=sorted(classify(issue["title"])))
+              if not issue["assignees"]:
+                  result = api(f"{endpoint}/assignees", assignees=[login])
+                  if not any(a["login"].casefold() == login.casefold() for a in result["assignees"]):
+                      raise SystemExit("The configured account is not assignable in this repository.")

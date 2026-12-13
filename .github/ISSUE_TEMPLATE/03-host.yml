@@ -1,7 +1,7 @@
 name: New host adapter / 新宿主适配
 description: Request support for another coding agent. / 建议接入新的编程助手。
 title: "[Host] "
-labels: [enhancement]
+labels: [enhancement, host-adapter]
 body:
   - type: markdown
     attributes:
