@@ -1,0 +1,90 @@
+name: Local AI review
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Open PR number targeting main
+        required: true
+        type: string
+      publish:
+        description: Update the PR comment (otherwise preview in the run summary)
+        type: boolean
+        default: false
+
+# Only trusted base-branch scripts run. Never check out a PR head or execute its artifacts.
+permissions: {}
+
+concurrency:
+  group: local-review-${{ github.event.pull_request.number || inputs.pr_number }}-${{ github.event_name == 'workflow_dispatch' && !inputs.publish && 'preview' || 'comment' }}
+  cancel-in-progress: true
+
+env:
+  PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+
+jobs:
+  review:
+    if: >-
+      github.ref == 'refs/heads/main' && github.event.repository.private == false &&
+      (github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      sha: ${{ steps.collect.outputs.sha }}
+      body: ${{ steps.model.outputs.body }}
+    steps:
+      - name: Load trusted review scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/review
+      - name: Check review safeguards
+        run: python3 -B -m unittest discover -s .github/review
+      - name: Read the PR patch as data
+        id: collect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 -B .github/review/review.py collect
+      - name: Review with local Qwen2.5-Coder 7B
+        id: model
+        if: steps.collect.outputs.sha != ''
+        env:
+          NEEDS_MODEL: ${{ steps.collect.outputs.needs_model }}
+        run: |
+          if [ "$NEEDS_MODEL" = yes ]; then
+            bash .github/review/run-model.sh
+          else
+            python3 -B .github/review/review.py infer
+          fi
+
+  publish:
+    needs: review
+    if: >-
+      needs.review.outputs.body != '' &&
+      (github.event_name == 'pull_request_target' || inputs.publish)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Load trusted publisher
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/review
+      - name: Check the current head and upsert the advisory comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEWED_SHA: ${{ needs.review.outputs.sha }}
+          REVIEW_BODY: ${{ needs.review.outputs.body }}
+        run: python3 -B .github/review/review.py publish

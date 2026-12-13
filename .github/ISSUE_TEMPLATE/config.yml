@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Installation and setup / 安装与配置
+    url: https://github.com/FlameMida/agent-hud/blob/main/README.md#1-claude-code
+    about: Find installation commands for each host. / 查看各宿主的安装命令。
+  - name: Search existing issues / 搜索已有问题
+    url: https://github.com/FlameMida/agent-hud/issues?q=is%3Aissue
+    about: Check open and closed reports before filing a new one. / 查看已提交和已关闭的问题。

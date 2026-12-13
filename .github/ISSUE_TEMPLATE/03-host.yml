@@ -1,0 +1,49 @@
+name: New host adapter / 新宿主适配
+description: Request support for another coding agent. / 建议接入新的编程助手。
+title: "[Host] "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Redact identifiers and credentials. Use synthetic samples, never real session transcripts.
+        请脱敏，使用虚构数据示例，不要上传真实会话记录。
+  - type: input
+    id: host
+    attributes:
+      label: Agent name and version / 助手名称与版本
+    validations:
+      required: true
+  - type: input
+    id: reference
+    attributes:
+      label: Official docs or project URL / 官方文档或项目地址
+      description: A link to the statusline or extension API is especially helpful. / 优先提供状态栏或扩展接口资料。
+    validations:
+      required: true
+  - type: dropdown
+    id: transport
+    attributes:
+      label: How can the host expose status? / 可用的接入方式
+      multiple: true
+      options:
+        - Subprocess (stdin / stdout)
+        - Extension or plugin API / 扩展或插件接口
+        - Local IPC or socket / 本地进程通信
+        - MCP or structured UI / 结构化界面
+        - Other or unknown / 其他或暂不确定
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Desired metrics and behavior / 希望展示的指标与行为
+      description: Which values are available locally? Are quotas used or remaining? / 哪些指标可从本地获取？配额表示已用量还是剩余量？
+    validations:
+      required: true
+  - type: textarea
+    id: sample
+    attributes:
+      label: Example payload or event schema / 示例数据或事件结构
+      description: A short synthetic example is enough. / 可选，简短的虚构示例即可。
+      render: json

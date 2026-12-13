@@ -1,0 +1,28 @@
+name: Feature request / 功能建议
+description: Suggest a change to the terminal HUD or configuration tools. / 改进状态栏或配置工具。
+title: "[Feature] "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For a new coding agent, use **New host adapter**. Redact private data from all examples.
+        新增编程助手请用「新宿主适配」表单。所有示例请先脱敏。
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do? / 使用场景与问题
+      description: Where does the current behavior get in your way? / 当前行为给你带来了什么困难？
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Desired behavior / 期望的行为
+      description: Show an example command, config fragment or before-and-after statusline. / 可举例说明命令、配置或状态栏变化。
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Workarounds or alternatives / 现有替代方案

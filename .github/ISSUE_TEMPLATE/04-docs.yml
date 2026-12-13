@@ -1,0 +1,33 @@
+name: Documentation or translation / 文档与翻译
+description: Report an unclear instruction, broken link or translation. / 反馈文档、链接和翻译问题。
+title: "[Docs] "
+labels: [documentation]
+body:
+  - type: markdown
+    attributes:
+      value: Redact private data in screenshots and logs. / 截图和日志请先脱敏。
+  - type: input
+    id: location
+    attributes:
+      label: Page, section or UI location / 页面、章节或界面位置
+      placeholder: README.zh-CN.md, Config Studio, agent-hud setup…
+    validations:
+      required: true
+  - type: dropdown
+    id: language
+    attributes:
+      label: Language / 语言
+      multiple: true
+      options: [English, 简体中文, 繁體中文, 日本語, 한국어, Other / 其他]
+    validations:
+      required: true
+  - type: textarea
+    id: current
+    attributes:
+      label: What needs fixing? / 哪里需要修正？
+    validations:
+      required: true
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: Suggested wording or link / 建议文案或链接
