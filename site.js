@@ -239,7 +239,7 @@ function applyLanguage() {
   all('[data-i]').forEach((el) => (el.textContent = text(el.dataset.i)));
 
   const docs = repo + '/blob/main/README' + (locale === 'en' ? '' : '.' + locale) + '.md';
-  for (const el of all('[data-doc]')) el.href = el.dataset.doc === 'contribute' ? repo + '/issues/new' : docs;
+  for (const el of all('[data-doc]')) el.href = el.dataset.doc === 'contribute' ? repo + '/issues/new?template=03-host.yml' : docs;
   const suffix = locale === 'zh-CN' ? '-zh' : '';
   const source = 'media/agent-hud' + suffix + '.mp4';
   setFilm(source);
