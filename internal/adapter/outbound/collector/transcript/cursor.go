@@ -7,6 +7,7 @@ import (
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -14,50 +15,62 @@ import (
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
 )
 
 const (
-	prefixHashSize   = 4096
-	maxInspectDetail = 32
+	cursorSchemaVersion = 2
+	prefixHashSize      = 4096
+	maxInspectDetail    = 32
+	maxRecentCompleted  = 32
+	maxSeenCompletedIDs = 256
 )
 
-// CursorState stores incremental scan state for a single transcript file.
+// CursorState stores SchemaVersion=2 incremental scan state for a single transcript/rollout file.
 type CursorState struct {
-	Inode            uint64                  `json:"inode"`
-	Offset           int64                   `json:"offset"`
-	PrefixSHA256     string                  `json:"prefixSha256"`
-	InputTokens      int64                   `json:"inputTokens"`
-	OutputTokens     int64                   `json:"outputTokens"`
-	CacheReadTokens  int64                   `json:"cacheReadTokens"`
-	CacheWriteTokens int64                   `json:"cacheWriteTokens"`
-	TurnDelta        int64                   `json:"turnDelta"`
-	LastSpeedTokSec  float64                 `json:"lastSpeedTokSec"`
-	FirstTimestamp   int64                   `json:"firstTimestamp"`
-	LastTimestamp    int64                   `json:"lastTimestamp"`
-	Compactions      int                     `json:"compactions"`
-	MCPErrors        int                     `json:"mcpErrors"`
-	ActiveTools      map[string]hud.ToolChip `json:"activeTools,omitempty"`
-	CompletedTools   map[string]int          `json:"completedTools,omitempty"`
-	CompletedTargets map[string]string       `json:"completedTargets,omitempty"`
-	AgentRunning     int                     `json:"agentRunning"`
-	AgentTotal       int                     `json:"agentTotal"`
-	AgentRoles       []string                `json:"agentRoles,omitempty"`
-	AgentItems       []hud.AgentItem         `json:"agentItems,omitempty"`
-	AgentIDIndex     map[string]int          `json:"agentIdIndex,omitempty"`
-	TodosDone        int                     `json:"todosDone"`
-	TodosTotal       int                     `json:"todosTotal"`
-	TodoItems        []hud.TaskItem          `json:"todoItems,omitempty"`
-	LatestModel      string                  `json:"latestModel,omitempty"`
+	SchemaVersion     int                     `json:"schemaVersion"`
+	Inode             uint64                  `json:"inode"`
+	Offset            int64                   `json:"offset"`
+	PrefixSHA256      string                  `json:"prefixSha256"`
+	InputTokens       int64                   `json:"inputTokens"`
+	OutputTokens      int64                   `json:"outputTokens"`
+	CacheReadTokens   int64                   `json:"cacheReadTokens"`
+	CacheWriteTokens  int64                   `json:"cacheWriteTokens"`
+	TurnDelta         int64                   `json:"turnDelta"`
+	LastSpeedTokSec   float64                 `json:"lastSpeedTokSec"`
+	FirstTimestamp    int64                   `json:"firstTimestamp"`
+	LastTimestamp     int64                   `json:"lastTimestamp"`
+	LastTimestampMs   int64                   `json:"lastTimestampMs"`
+	Compactions       int                     `json:"compactions"`
+	ToolsCompleted    int                     `json:"toolsCompleted,omitempty"`
+	MCPCompleted      int                     `json:"mcpCompleted,omitempty"`
+	MCPErrors         int                     `json:"mcpErrors,omitempty"`
+	AgentsCompleted   int                     `json:"agentsCompleted,omitempty"`
+	ActiveTools       map[string]hud.ToolChip `json:"activeTools,omitempty"`
+	RecentCompleted   []hud.ToolChip          `json:"recentCompleted,omitempty"`
+	SeenCompletedIDs  []string                `json:"seenCompletedIds,omitempty"`
+	AgentRunning      int                     `json:"agentRunning"`
+	AgentTotal        int                     `json:"agentTotal"`
+	AgentRoles        []string                `json:"agentRoles,omitempty"`
+	AgentItems        []hud.AgentItem         `json:"agentItems,omitempty"`
+	AgentIDIndex      map[string]int          `json:"agentIdIndex,omitempty"`
+	TodosDone         int                     `json:"todosDone"`
+	TodosTotal        int                     `json:"todosTotal"`
+	TodoItems         []hud.TaskItem          `json:"todoItems,omitempty"`
+	LatestModel       string                  `json:"latestModel,omitempty"`
+	LatestEffortModel string                  `json:"latestEffortModel,omitempty"`
+	LatestEffort      string                  `json:"latestEffort,omitempty"`
+	LatestContextUsed int64                   `json:"latestContextUsed,omitempty"`
+	SawBYOM           bool                    `json:"sawByom,omitempty"`
 }
 
 func newEmptyCursor(inode uint64, prefixSHA string) CursorState {
 	return CursorState{
-		Inode:            inode,
-		PrefixSHA256:     prefixSHA,
-		ActiveTools:      make(map[string]hud.ToolChip),
-		CompletedTools:   make(map[string]int),
-		CompletedTargets: make(map[string]string),
-		AgentIDIndex:     make(map[string]int),
+		SchemaVersion: cursorSchemaVersion,
+		Inode:         inode,
+		PrefixSHA256:  prefixSHA,
+		ActiveTools:   make(map[string]hud.ToolChip),
+		AgentIDIndex:  make(map[string]int),
 	}
 }
 
@@ -80,6 +93,10 @@ func computePrefixSHA256(f *os.File, fileSize int64) (string, error) {
 }
 
 func canResumeCursor(cur CursorState, f *os.File, fileSize int64, inode uint64, prefixSHA string) bool {
+	// Legacy v1 cursors (SchemaVersion != 2) always trigger a clean v2 full rescan.
+	if cur.SchemaVersion != cursorSchemaVersion {
+		return false
+	}
 	if cur.Offset <= 0 || cur.Offset > fileSize {
 		return false
 	}
@@ -89,7 +106,6 @@ func canResumeCursor(cur CursorState, f *os.File, fileSize int64, inode uint64, 
 	if cur.PrefixSHA256 == "" || cur.PrefixSHA256 != prefixSHA {
 		return false
 	}
-	// Verify byte immediately before Offset is '\n' to confirm line alignment.
 	var prev [1]byte
 	if _, err := f.ReadAt(prev[:], cur.Offset-1); err != nil || prev[0] != '\n' {
 		return false
@@ -98,19 +114,49 @@ func canResumeCursor(cur CursorState, f *os.File, fileSize int64, inode uint64, 
 }
 
 type rawTranscriptLine struct {
-	Type       string         `json:"type"`
-	Subtype    string         `json:"subtype"`
-	Timestamp  jsontext.Value `json:"timestamp"`
-	Model      string         `json:"model"`
-	DurationMs float64        `json:"duration_ms"`
-	ElapsedMs  float64        `json:"elapsed_ms"`
-	Usage      *usageBlock    `json:"usage"`
-	Message    *struct {
-		Role    string         `json:"role"`
-		Model   string         `json:"model"`
-		Usage   *usageBlock    `json:"usage"`
-		Content jsontext.Value `json:"content"`
-	} `json:"message"`
+	Type            string          `json:"type"`
+	Subtype         string          `json:"subtype"`
+	Timestamp       jsontext.Value  `json:"timestamp"`
+	CreatedAt       jsontext.Value  `json:"created_at"`
+	Model           string          `json:"model"`
+	Effort          string          `json:"effort"`
+	PerTurnEffort   string          `json:"perTurnEffort"`
+	PerTurnEffortSn string          `json:"per_turn_effort"`
+	DurationMs      float64         `json:"duration_ms"`
+	ElapsedMs       float64         `json:"elapsed_ms"`
+	InputTokens     int64           `json:"input_tokens"`
+	OutputTokens    int64           `json:"output_tokens"`
+	CacheReadToks   int64           `json:"cache_read_tokens"`
+	CacheWriteToks  int64           `json:"cache_write_tokens"`
+	ToolCalls       []agyToolCall   `json:"tool_calls"`
+	Usage           *usageBlock     `json:"usage"`
+	Payload         *codexPayload   `json:"payload"`
+	Message         *transcriptMsg  `json:"message"`
+}
+
+type agyToolCall struct {
+	Name string         `json:"name"`
+	Args jsontext.Value `json:"args"`
+}
+
+type codexPayload struct {
+	Type      string         `json:"type"`
+	Name      string         `json:"name"`
+	CallID    string         `json:"call_id"`
+	Arguments jsontext.Value `json:"arguments"`
+	Input     jsontext.Value `json:"input"`
+	Output    jsontext.Value `json:"output"`
+	IsError   bool           `json:"is_error"`
+}
+
+type transcriptMsg struct {
+	Role            string         `json:"role"`
+	Model           string         `json:"model"`
+	Effort          string         `json:"effort"`
+	PerTurnEffort   string         `json:"perTurnEffort"`
+	PerTurnEffortSn string         `json:"per_turn_effort"`
+	Usage           *usageBlock    `json:"usage"`
+	Content         jsontext.Value `json:"content"`
 }
 
 type usageBlock struct {
@@ -137,12 +183,6 @@ func (cs *CursorState) applyLine(line []byte) {
 	if cs.ActiveTools == nil {
 		cs.ActiveTools = make(map[string]hud.ToolChip)
 	}
-	if cs.CompletedTools == nil {
-		cs.CompletedTools = make(map[string]int)
-	}
-	if cs.CompletedTargets == nil {
-		cs.CompletedTargets = make(map[string]string)
-	}
 	if cs.AgentIDIndex == nil {
 		cs.AgentIDIndex = make(map[string]int)
 	}
@@ -152,13 +192,21 @@ func (cs *CursorState) applyLine(line []byte) {
 		return
 	}
 
-	// Track timestamps for duration and token throughput.
-	if ts := parseTimestampSec(rec.Timestamp); ts > 0 {
-		if cs.FirstTimestamp == 0 || ts < cs.FirstTimestamp {
-			cs.FirstTimestamp = ts
+	// Track millisecond and second timestamps.
+	tsMs := parseTimestampMs(rec.Timestamp)
+	if tsMs == 0 {
+		tsMs = parseTimestampMs(rec.CreatedAt)
+	}
+	if tsMs > 0 {
+		tsSec := tsMs / 1000
+		if cs.FirstTimestamp == 0 || tsSec < cs.FirstTimestamp {
+			cs.FirstTimestamp = tsSec
 		}
-		if ts > cs.LastTimestamp {
-			cs.LastTimestamp = ts
+		if tsSec > cs.LastTimestamp {
+			cs.LastTimestamp = tsSec
+		}
+		if tsMs > cs.LastTimestampMs {
+			cs.LastTimestampMs = tsMs
 		}
 	}
 
@@ -167,12 +215,49 @@ func (cs *CursorState) applyLine(line []byte) {
 		cs.Compactions++
 	}
 
-	// Model tracking.
-	if rec.Model != "" {
-		cs.LatestModel = rec.Model
+	// Agy top-level PLANNER_RESPONSE line.
+	if strings.EqualFold(rec.Type, "PLANNER_RESPONSE") {
+		cs.applyAgyPlannerResponse(&rec, tsMs)
+		return
 	}
-	if rec.Message != nil && rec.Message.Model != "" {
-		cs.LatestModel = rec.Message.Model
+
+	// Codex persisted rollout lines (response_item / event_msg).
+	if (rec.Type == "response_item" || rec.Type == "event_msg") && rec.Payload != nil {
+		cs.applyCodexRolloutEvent(rec.Type, rec.Payload, tsMs)
+		return
+	}
+
+	// Model tracking & Claude Tier 2 per-model effort tracking.
+	turnModel := strings.TrimSpace(rec.Model)
+	if rec.Message != nil && strings.TrimSpace(rec.Message.Model) != "" {
+		turnModel = strings.TrimSpace(rec.Message.Model)
+	}
+	if turnModel != "" {
+		cs.LatestModel = turnModel
+	}
+	isAssistant := strings.EqualFold(rec.Type, "assistant") || (rec.Message != nil && strings.EqualFold(rec.Message.Role, "assistant"))
+	if isAssistant {
+		if turnModel != "" && !strings.EqualFold(turnModel, cs.LatestEffortModel) {
+			// Model switched -> clear stale effort from previous model!
+			cs.LatestEffortModel = turnModel
+			cs.LatestEffort = ""
+		}
+		rawEffort := firstNonEmpty(rec.PerTurnEffort, rec.PerTurnEffortSn, rec.Effort)
+		if rawEffort == "" && rec.Message != nil {
+			rawEffort = firstNonEmpty(rec.Message.PerTurnEffort, rec.Message.PerTurnEffortSn, rec.Message.Effort)
+		}
+		if rawEffort != "" {
+			st, tok := hud.ResolveEffortToken(rawEffort)
+			if turnModel != "" {
+				cs.LatestEffortModel = turnModel
+			}
+			switch st {
+			case hud.EffortSet:
+				cs.LatestEffort = tok
+			case hud.EffortDisabled:
+				cs.LatestEffort = "off"
+			}
+		}
 	}
 
 	// Token usage.
@@ -185,6 +270,10 @@ func (cs *CursorState) applyLine(line []byte) {
 		cs.OutputTokens += u.OutputTokens
 		cs.CacheReadTokens += u.CacheReadInputTokens
 		cs.CacheWriteTokens += u.CacheCreationInputTokens
+		ctxUsed := u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens
+		if ctxUsed > 0 {
+			cs.LatestContextUsed = ctxUsed
+		}
 		turnTot := u.InputTokens + u.OutputTokens
 		if turnTot > 0 {
 			cs.TurnDelta = turnTot
@@ -205,27 +294,32 @@ func (cs *CursorState) applyLine(line []byte) {
 			for _, blk := range blocks {
 				switch blk.Type {
 				case "tool_use":
-					id := blk.ID
+					id := strings.TrimSpace(blk.ID)
 					if id == "" {
 						id = blk.Name
 					}
+					dispName, isMCP, cat := classifyTranscriptTool(blk.Name, blk.Input)
 					target := extractToolTarget(blk.Name, blk.Input)
 					cs.ActiveTools[id] = hud.ToolChip{
-						Name:    blk.Name,
-						Target:  target,
-						Running: true,
+						ID:              id,
+						Name:            dispName,
+						Target:          target,
+						Running:         true,
+						StartedAtUnixMs: tsMs,
+						IsMCP:           isMCP,
+						Category:        cat,
 					}
-					if strings.EqualFold(blk.Name, "Agent") || strings.EqualFold(blk.Name, "Task") || strings.EqualFold(blk.Name, "invoke_subagent") {
+					if cat == "agent" {
 						cs.AgentTotal++
 						cs.AgentRunning++
-						role := extractField(blk.Input, "role", "subagent_type", "description")
+						role := layout.RedactSensitive(extractField(blk.Input, "role", "subagent_type", "description"))
 						if role != "" {
 							cs.AgentRoles = appendUniqueLimited(cs.AgentRoles, role, 3)
 						}
 						if len(cs.AgentItems) < maxInspectDetail {
 							itemRole := role
 							if itemRole == "" {
-								itemRole = blk.Name
+								itemRole = dispName
 							}
 							cs.AgentIDIndex[id] = len(cs.AgentItems)
 							cs.AgentItems = append(cs.AgentItems, hud.AgentItem{
@@ -246,14 +340,24 @@ func (cs *CursorState) applyLine(line []byte) {
 				case "tool_result":
 					if active, ok := cs.ActiveTools[blk.ToolUseID]; ok {
 						delete(cs.ActiveTools, blk.ToolUseID)
-						cs.CompletedTools[active.Name]++
-						if active.Target != "" {
-							cs.CompletedTargets[active.Name] = active.Target
+						durMs := int64(0)
+						if tsMs > 0 && active.StartedAtUnixMs > 0 && tsMs >= active.StartedAtUnixMs {
+							durMs = tsMs - active.StartedAtUnixMs
 						}
-						if strings.HasPrefix(strings.ToLower(active.Name), "mcp__") && blk.IsError {
-							cs.MCPErrors++
+						doneChip := hud.ToolChip{
+							ID:                blk.ToolUseID,
+							Name:              active.Name,
+							Target:            active.Target,
+							Running:           false,
+							DurationMs:        durMs,
+							StartedAtUnixMs:   active.StartedAtUnixMs,
+							CompletedAtUnixMs: tsMs,
+							HasError:          blk.IsError,
+							IsMCP:             active.IsMCP,
+							Category:          active.Category,
 						}
-						if strings.EqualFold(active.Name, "Agent") || strings.EqualFold(active.Name, "Task") || strings.EqualFold(active.Name, "invoke_subagent") {
+						cs.recordCompletedChip(doneChip)
+						if active.Category == "agent" {
 							if cs.AgentRunning > 0 {
 								cs.AgentRunning--
 							}
@@ -273,10 +377,138 @@ func (cs *CursorState) applyLine(line []byte) {
 	}
 }
 
-func (cs *CursorState) applyToState(state *hud.CanonicalState, transcriptPath string) {
-	subIn, subOut, subAgents := summarizeAgySubagents(transcriptPath)
-	totalIn := cs.InputTokens + subIn
-	totalOut := cs.OutputTokens + subOut
+func (cs *CursorState) applyAgyPlannerResponse(rec *rawTranscriptLine, tsMs int64) {
+	if model := strings.TrimSpace(rec.Model); model != "" {
+		cs.LatestModel = model
+		if strings.Contains(strings.ToLower(model), "byom") {
+			cs.SawBYOM = true
+		}
+	}
+	cs.InputTokens += rec.InputTokens
+	cs.OutputTokens += rec.OutputTokens
+	cs.CacheReadTokens += rec.CacheReadToks
+	cs.CacheWriteTokens += rec.CacheWriteToks
+	ctxUsed := rec.InputTokens + rec.CacheReadToks + rec.CacheWriteToks
+	if ctxUsed > 0 {
+		cs.LatestContextUsed = ctxUsed
+	}
+	if turnTot := rec.InputTokens + rec.OutputTokens; turnTot > 0 {
+		cs.TurnDelta = turnTot
+	}
+
+	// Non-hook fallback activity counts from PLANNER_RESPONSE.tool_calls[].
+	for _, tc := range rec.ToolCalls {
+		if strings.TrimSpace(tc.Name) == "" {
+			continue
+		}
+		dispName, isMCP, cat := classifyTranscriptTool(tc.Name, tc.Args)
+		target := extractToolTarget(tc.Name, tc.Args)
+		chip := hud.ToolChip{
+			Name:              dispName,
+			Target:            target,
+			Running:           false,
+			CompletedAtUnixMs: tsMs,
+			IsMCP:             isMCP,
+			Category:          cat,
+		}
+		cs.recordCompletedChip(chip)
+	}
+}
+
+func (cs *CursorState) applyCodexRolloutEvent(lineType string, p *codexPayload, tsMs int64) {
+	if lineType == "event_msg" {
+		if strings.EqualFold(p.Type, "task_complete") {
+			// Sweep any orphaned running tool calls on task completion.
+			clear(cs.ActiveTools)
+		}
+		return
+	}
+	// response_item
+	switch p.Type {
+	case "function_call", "custom_tool_call":
+		callID := strings.TrimSpace(p.CallID)
+		if callID == "" {
+			callID = p.Name
+		}
+		rawArgs := p.Arguments
+		if len(rawArgs) == 0 {
+			rawArgs = p.Input
+		}
+		dispName, isMCP, cat := classifyTranscriptTool(p.Name, rawArgs)
+		target := extractToolTarget(p.Name, rawArgs)
+		cs.ActiveTools[callID] = hud.ToolChip{
+			ID:              callID,
+			Name:            dispName,
+			Target:          target,
+			Running:         true,
+			StartedAtUnixMs: tsMs,
+			IsMCP:           isMCP,
+			Category:        cat,
+		}
+
+	case "function_call_output", "custom_tool_call_output":
+		callID := strings.TrimSpace(p.CallID)
+		if active, ok := cs.ActiveTools[callID]; ok {
+			delete(cs.ActiveTools, callID)
+			durMs := int64(0)
+			if tsMs > 0 && active.StartedAtUnixMs > 0 && tsMs >= active.StartedAtUnixMs {
+				durMs = tsMs - active.StartedAtUnixMs
+			}
+			hasErr := p.IsError || outputIndicatesError(p.Output)
+			doneChip := hud.ToolChip{
+				ID:                callID,
+				Name:              active.Name,
+				Target:            active.Target,
+				Running:           false,
+				DurationMs:        durMs,
+				StartedAtUnixMs:   active.StartedAtUnixMs,
+				CompletedAtUnixMs: tsMs,
+				HasError:          hasErr,
+				IsMCP:             active.IsMCP,
+				Category:          active.Category,
+			}
+			cs.recordCompletedChip(doneChip)
+		}
+	}
+}
+
+func (cs *CursorState) recordCompletedChip(chip hud.ToolChip) {
+	switch chip.Category {
+	case "mcp":
+		cs.MCPCompleted++
+		if chip.HasError {
+			cs.MCPErrors++
+		}
+	case "agent":
+		cs.AgentsCompleted++
+	default:
+		cs.ToolsCompleted++
+	}
+	if chip.ID != "" {
+		cs.SeenCompletedIDs = appendBoundedString(cs.SeenCompletedIDs, chip.ID, maxSeenCompletedIDs)
+	}
+	cs.RecentCompleted = append(cs.RecentCompleted, chip)
+	if len(cs.RecentCompleted) > maxRecentCompleted {
+		cs.RecentCompleted = cs.RecentCompleted[len(cs.RecentCompleted)-maxRecentCompleted:]
+	}
+}
+
+func appendBoundedString(list []string, val string, max int) []string {
+	for _, existing := range list {
+		if existing == val {
+			return list
+		}
+	}
+	list = append(list, val)
+	if len(list) > max {
+		list = list[len(list)-max:]
+	}
+	return list
+}
+
+func (cs *CursorState) applyToState(state *hud.CanonicalState, sub agySubagentSummary, now time.Time) {
+	totalIn := cs.InputTokens + sub.inTokens
+	totalOut := cs.OutputTokens + sub.outTokens
 	totalAll := totalIn + totalOut
 
 	if totalAll > 0 || cs.CacheReadTokens > 0 || cs.LastSpeedTokSec > 0 {
@@ -311,17 +543,58 @@ func (cs *CursorState) applyToState(state *hud.CanonicalState, transcriptPath st
 		}
 	}
 
+	// Agy BYOM detection from transcript PLANNER_RESPONSE.
+	if cs.SawBYOM && strings.EqualFold(state.HostID, "agy") {
+		state.BillingMode = "api"
+		state.Quotas = nil
+	}
+
+	// Context window backfill when Used or Limit is missing.
+	if state.Context.Used == 0 && cs.LatestContextUsed > 0 {
+		state.Context.Used = cs.LatestContextUsed
+	}
+	if state.Context.Limit == 0 && state.Context.Used > 0 {
+		modelForLimit := strings.TrimSpace(state.Model.ID)
+		if modelForLimit == "" {
+			modelForLimit = cs.LatestModel
+		}
+		if lim := hud.DefaultContextWindow(modelForLimit); lim > 0 {
+			state.Context.Limit = lim
+			state.Context.HasLimit = true
+		}
+	}
+	if state.Context.Limit > 0 && state.Context.Used > 0 && !state.Context.HasPct {
+		pct := float64(state.Context.Used) * 100.0 / float64(state.Context.Limit)
+		if pct > 100 {
+			pct = 100
+		}
+		state.Context.UsedPct = math.Round(pct*10) / 10
+		state.Context.HasPct = true
+	}
+
+	// Claude Tier 2 effort backfill matching current model only (never overriding explicit disable).
+	if strings.EqualFold(state.HostID, "claude") && state.Model.Effort == "" && !state.Model.ExplicitEffortDisabled && cs.LatestEffort != "" {
+		curModel := strings.TrimSpace(state.Model.ID)
+		if curModel == "" || strings.EqualFold(curModel, cs.LatestEffortModel) {
+			if cs.LatestEffort == "off" {
+				state.Model.ExplicitEffortDisabled = true
+			} else {
+				state.Model.Effort = cs.LatestEffort
+			}
+		}
+	}
+
 	if state.DurationSec == 0 && cs.FirstTimestamp > 0 {
 		endTS := cs.LastTimestamp
 		if endTS <= cs.FirstTimestamp {
-			endTS = time.Now().Unix()
+			endTS = now.Unix()
 		}
 		if d := endTS - cs.FirstTimestamp; d > 0 {
 			state.DurationSec = d
 		}
 	}
 
-	// Build deterministic ToolChip list (active tools first, then top completed tools).
+	// Build deterministic ToolChip list: active tools first, then recent completed tools (+ Agy subagent completed chips).
 	var tools []hud.ToolChip
 	if len(cs.ActiveTools) > 0 {
 		ids := make([]string, 0, len(cs.ActiveTools))
@@ -333,35 +606,43 @@ func (cs *CursorState) applyToState(state *hud.CanonicalState, transcriptPath st
 			tools = append(tools, cs.ActiveTools[id])
 		}
 	}
-	if len(cs.CompletedTools) > 0 {
-		names := make([]string, 0, len(cs.CompletedTools))
-		for name := range cs.CompletedTools {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		for _, name := range names {
-			tools = append(tools, hud.ToolChip{
-				Name:    name,
-				Target:  cs.CompletedTargets[name],
-				Running: false,
-				Count:   cs.CompletedTools[name],
-			})
-		}
+	if len(cs.RecentCompleted) > 0 {
+		tools = append(tools, cs.RecentCompleted...)
+	}
+	if len(sub.chips) > 0 {
+		tools = append(tools, sub.chips...)
 	}
 	if len(tools) > 0 {
 		state.Tools = tools
 	}
 
-	if state.Agents == nil && (cs.AgentTotal > 0 || subAgents > 0) {
-		tot := cs.AgentTotal
-		if subAgents > tot {
-			tot = subAgents
+	agentsCompleted := cs.AgentsCompleted + sub.completed
+	if cs.ToolsCompleted > 0 || cs.MCPCompleted > 0 || cs.MCPErrors > 0 || agentsCompleted > 0 || cs.LastTimestampMs > 0 {
+		state.Activity = &hud.ActivitySummary{
+			ToolsCompleted:     cs.ToolsCompleted,
+			MCPCompleted:       cs.MCPCompleted,
+			MCPErrors:          cs.MCPErrors,
+			AgentsCompleted:    agentsCompleted,
+			TranscriptLastTsMs: cs.LastTimestampMs,
+			TranscriptSeenIDs:  append([]string(nil), cs.SeenCompletedIDs...),
 		}
+	}
+
+	subTotal := sub.running + sub.completed
+	if state.Agents == nil && (cs.AgentTotal > 0 || subTotal > 0) {
+		running := cs.AgentRunning + sub.running
+		tot := cs.AgentTotal + subTotal
+		roles := append([]string(nil), cs.AgentRoles...)
+		for _, r := range sub.roles {
+			roles = appendUniqueLimited(roles, r, 3)
+		}
+		items := append([]hud.AgentItem(nil), cs.AgentItems...)
+		items = append(items, sub.items...)
 		state.Agents = &hud.AgentCounts{
-			Running: cs.AgentRunning,
+			Running: running,
 			Total:   tot,
-			Roles:   append([]string(nil), cs.AgentRoles...),
-			Items:   append([]hud.AgentItem(nil), cs.AgentItems...),
+			Roles:   roles,
+			Items:   items,
 		}
 	}
 
@@ -388,36 +669,51 @@ func (cs *CursorState) applyToState(state *hud.CanonicalState, transcriptPath st
 	}
 }
 
-func summarizeAgySubagents(transcriptPath string) (inTok, outTok int64, count int) {
-	if transcriptPath == "" {
-		return 0, 0, 0
+func classifyTranscriptTool(rawName string, input jsontext.Value) (displayName string, isMCP bool, category string) {
+	name := strings.TrimSpace(rawName)
+	low := strings.ToLower(name)
+	if low == "agent" || low == "task" || low == "invoke_subagent" {
+		role := layout.RedactSensitive(extractField(input, "role", "subagent_type", "description"))
+		if role != "" {
+			return role, false, "agent"
+		}
+		return layout.RedactSensitive(name), false, "agent"
 	}
-	subDir := filepath.Join(filepath.Dir(transcriptPath), ".system_generated", "subagents")
-	entries, err := os.ReadDir(subDir)
-	if err != nil {
-		return 0, 0, 0
+	if low == "call_mcp_tool" {
+		srv := layout.RedactSensitive(extractField(input, "ServerName", "serverName", "server_name", "server"))
+		if srv != "" {
+			return "mcp:" + srv, true, "mcp"
+		}
+		return "mcp", true, "mcp"
 	}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
-			continue
+	if strings.HasPrefix(low, "mcp__") {
+		rest := name[5:]
+		srv := rest
+		if idx := strings.Index(rest, "__"); idx > 0 {
+			srv = rest[:idx]
 		}
-		count++
-		raw, rErr := os.ReadFile(filepath.Join(subDir, entry.Name()))
-		if rErr != nil {
-			continue
+		srv = layout.RedactSensitive(srv)
+		if srv != "" {
+			return "mcp:" + srv, true, "mcp"
 		}
-		var sub struct {
-			Usage *usageBlock `json:"usage"`
-		}
-		if json.Unmarshal(raw, &sub) == nil && sub.Usage != nil {
-			inTok += sub.Usage.InputTokens
-			outTok += sub.Usage.OutputTokens
-		}
+		return "mcp", true, "mcp"
 	}
-	return inTok, outTok, count
+	if strings.HasPrefix(low, "mcp_") && len(name) > 4 {
+		rest := name[4:]
+		srv := rest
+		if idx := strings.IndexByte(rest, '_'); idx > 0 {
+			srv = rest[:idx]
+		}
+		srv = layout.RedactSensitive(srv)
+		if srv != "" {
+			return "mcp:" + srv, true, "mcp"
+		}
+		return "mcp", true, "mcp"
+	}
+	return layout.RedactSensitive(name), false, "tool"
 }
 
-func parseTimestampSec(raw jsontext.Value) int64 {
+func parseTimestampMs(raw jsontext.Value) int64 {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 {
 		return 0
@@ -427,42 +723,65 @@ func parseTimestampSec(raw jsontext.Value) int64 {
 		var s string
 		if json.Unmarshal(raw, &s) == nil && s != "" {
 			if ts, err := time.Parse(time.RFC3339Nano, s); err == nil {
-				return ts.Unix()
+				return ts.UnixMilli()
 			}
 			if ts, err := time.Parse(time.RFC3339, s); err == nil {
-				return ts.Unix()
+				return ts.UnixMilli()
 			}
 		}
 	case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
 		var num int64
 		if json.Unmarshal(raw, &num) == nil && num > 0 {
 			if num > 1_000_000_000_000 {
-				return num / 1000
+				return num
 			}
-			return num
+			return num * 1000
 		}
 	}
 	return 0
 }
 
+func outputIndicatesError(raw jsontext.Value) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		low := strings.ToLower(strings.TrimSpace(s))
+		return strings.HasPrefix(low, "error:") || strings.Contains(low, `"is_error":true`)
+	}
+	return false
+}
+
 func extractToolTarget(name string, input jsontext.Value) string {
+	var raw string
 	switch strings.ToLower(name) {
-	case "bash", "run_command":
-		return extractField(input, "command", "CommandLine", "cmd")
+	case "bash", "run_command", "shell_command":
+		raw = extractField(input, "command", "CommandLine", "cmd")
 	case "read", "edit", "write", "read_file", "edit_file", "write_file":
-		p := extractField(input, "file_path", "path", "Path")
+		p := extractField(input, "file_path", "path", "Path", "TargetFile")
 		if p != "" {
-			return filepath.Base(p)
+			raw = filepath.Base(p)
 		}
 	default:
-		return extractField(input, "command", "path", "pattern", "query")
+		raw = extractField(input, "command", "CommandLine", "path", "Path", "pattern", "query", "Query", "ToolName")
 	}
-	return ""
+	return layout.RedactSensitive(raw)
 }
 
 func extractField(input jsontext.Value, keys ...string) string {
 	input = bytes.TrimSpace(input)
-	if len(input) == 0 || input[0] != '{' || len(keys) == 0 {
+	if len(input) == 0 || len(keys) == 0 {
+		return ""
+	}
+	// Handle JSON-encoded string argument payloads (e.g. Codex function_call.arguments).
+	if input[0] == '"' {
+		var inner string
+		if json.Unmarshal(input, &inner) == nil {
+			input = bytes.TrimSpace([]byte(inner))
+		}
+	}
+	if len(input) == 0 || input[0] != '{' {
 		return ""
 	}
 	dec := jsontext.NewDecoder(bytes.NewReader(input))
@@ -532,13 +851,8 @@ func extractTodoDetails(input jsontext.Value) (done, total int, items []hud.Task
 			done++
 		}
 		if len(items) < maxInspectDetail {
-			txt := strings.TrimSpace(td.Content)
-			if txt == "" {
-				txt = strings.TrimSpace(td.Title)
-			}
-			if txt == "" {
-				txt = strings.TrimSpace(td.Text)
-			}
+			txt := firstNonEmpty(td.Content, td.Title, td.Text)
+			txt = layout.RedactSensitive(txt)
 			if txt != "" {
 				items = append(items, hud.TaskItem{
 					Text: txt,
@@ -548,6 +862,15 @@ func extractTodoDetails(input jsontext.Value) (done, total int, items []hud.Task
 		}
 	}
 	return done, total, items
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 func appendUniqueLimited(list []string, val string, max int) []string {

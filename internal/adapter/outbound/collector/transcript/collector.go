@@ -6,8 +6,11 @@ import (
 	json "encoding/json/v2"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
 	"github.com/FlameMida/agent-hud/internal/port"
@@ -15,15 +18,53 @@ import (
 
 const cacheBucketTranscript = "transcript"
 
-// Collector incrementally parses JSONL transcripts using byte-offset cursors.
-type Collector struct {
-	cache         port.CacheStore
-	lastBytesRead atomic.Int64
+// Option configures a transcript Collector.
+type Option func(*Collector)
+
+// WithEnv supplies environment variables (HOME, ANTIGRAVITY_CLI_CONFIG_DIR, AGY_CONFIG_DIR, CODEX_HOME).
+func WithEnv(env map[string]string) Option {
+	return func(c *Collector) { c.env = env }
 }
 
-// NewCollector constructs a transcript Collector backed by CacheStore.
-func NewCollector(cache port.CacheStore) *Collector {
-	return &Collector{cache: cache}
+// WithNowFn injects a controllable clock for subagent liveness and duration calculations.
+func WithNowFn(fn func() time.Time) Option {
+	return func(c *Collector) {
+		if fn != nil {
+			c.nowFn = fn
+		}
+	}
+}
+
+// Collector incrementally parses multi-host JSONL transcripts and persisted Codex rollouts
+// using SchemaVersion=2 byte-offset cursors.
+type Collector struct {
+	cache         port.CacheStore
+	env           map[string]string
+	nowFn         func() time.Time
+	lastBytesRead atomic.Int64
+
+	subMu     sync.Mutex
+	subCache  map[string]agySubagentCacheEntry
+	subParses atomic.Int64
+
+	rolloutMu    sync.Mutex
+	rolloutPaths map[string]string
+}
+
+// NewCollector constructs a transcript Collector backed by CacheStore with optional configuration.
+func NewCollector(cache port.CacheStore, opts ...Option) *Collector {
+	c := &Collector{
+		cache:        cache,
+		nowFn:        time.Now,
+		subCache:     make(map[string]agySubagentCacheEntry),
+		rolloutPaths: make(map[string]string),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(c)
+		}
+	}
+	return c
 }
 
 // Name returns the collector name.
@@ -39,16 +80,41 @@ func (c *Collector) LastBytesRead() int64 {
 	return c.lastBytesRead.Load()
 }
 
-// Collect scans only newly appended bytes of state.Workspace.TranscriptPath, resetting
-// automatically when the transcript is truncated or rewritten (e.g. after /compact).
+// SubagentFileParses reports cumulative disk parses of Agy subagent JSON files (for cache hit tests).
+func (c *Collector) SubagentFileParses() int64 {
+	return c.subParses.Load()
+}
+
+func (c *Collector) resolvePath(state *hud.CanonicalState) string {
+	host := strings.ToLower(strings.TrimSpace(state.HostID))
+	rawPath := strings.TrimSpace(state.Workspace.TranscriptPath)
+	switch host {
+	case "agy":
+		return resolveAgyTranscriptPath(rawPath, state.Workspace.SessionID, c.env)
+	case "codex":
+		if rawPath != "" {
+			return rawPath
+		}
+		return c.resolveCodexRolloutPath(state.Workspace.SessionID)
+	default:
+		return rawPath
+	}
+}
+
+// Collect scans only newly appended bytes of the resolved transcript/rollout file, resetting
+// automatically when truncated/rewritten or when upgrading from legacy v1 cursors.
 func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) error {
 	c.lastBytesRead.Store(0)
 	if state == nil {
 		return nil
 	}
-	path := strings.TrimSpace(state.Workspace.TranscriptPath)
+	path := c.resolvePath(state)
 	if path == "" {
 		return nil
+	}
+	// Persist resolved canonical path back onto state for downstream SWR/diagnostics.
+	if state.Workspace.TranscriptPath == "" {
+		state.Workspace.TranscriptPath = path
 	}
 
 	f, err := os.Open(path)
@@ -68,7 +134,6 @@ func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) erro
 		return nil
 	}
 
-	// Load existing cursor and validate whether we can safely resume from Offset.
 	cur := newEmptyCursor(inode, prefixSHA)
 	startOffset := int64(0)
 	if c.cache != nil {
@@ -95,8 +160,6 @@ func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) erro
 					cur.applyLine(line)
 					cur.Offset += int64(len(line))
 				}
-				// Trailing partial line without '\n' is intentionally NOT committed to Offset
-				// so the next render pass reads the completed line cleanly.
 			}
 			if readErr != nil {
 				break
@@ -105,9 +168,20 @@ func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) erro
 		c.lastBytesRead.Store(scanned)
 	}
 
+	now := time.Now()
+	if c.nowFn != nil {
+		now = c.nowFn()
+	}
+
+	var sub agySubagentSummary
+	if strings.EqualFold(state.HostID, "agy") || strings.Contains(filepath.ToSlash(path), "/.system_generated/") {
+		sub = c.scanAgySubagents(path, now)
+	}
+
+	cur.SchemaVersion = cursorSchemaVersion
 	cur.Inode = inode
 	cur.PrefixSHA256 = prefixSHA
-	cur.applyToState(state, path)
+	cur.applyToState(state, sub, now)
 
 	if c.cache != nil {
 		if encoded, mErr := json.Marshal(cur); mErr == nil {

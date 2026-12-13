@@ -112,10 +112,12 @@ type ToolChip struct {
 
 // ActivitySummary holds mutually-exclusive cumulative session activity counts.
 type ActivitySummary struct {
-	ToolsCompleted  int `json:"toolsCompleted,omitempty"`
-	MCPCompleted    int `json:"mcpCompleted,omitempty"`
-	MCPErrors       int `json:"mcpErrors,omitempty"`
-	AgentsCompleted int `json:"agentsCompleted,omitempty"`
+	ToolsCompleted     int      `json:"toolsCompleted,omitempty"`
+	MCPCompleted       int      `json:"mcpCompleted,omitempty"`
+	MCPErrors          int      `json:"mcpErrors,omitempty"`
+	AgentsCompleted    int      `json:"agentsCompleted,omitempty"`
+	TranscriptLastTsMs int64    `json:"-"` // internal watermark for Hook event deduplication
+	TranscriptSeenIDs  []string `json:"-"` // internal bounded 256 completed IDs for Hook deduplication
 }
 
 // AgentItem represents a single subagent execution entry for unclipped inspect details.

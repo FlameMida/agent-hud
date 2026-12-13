@@ -377,7 +377,7 @@
   - `transcript.CursorState`（`SchemaVersion: 2`、`LastTimestampMs int64`、`LatestEffortModel string`、`LatestEffort string`、`LatestContextUsed int64`、`SawBYOM bool`、`RecentCompleted []hud.ToolChip`、`SeenCompletedIDs []string`、`ToolsCompleted/MCPCompleted/MCPErrors/AgentsCompleted`）
   - `transcript.Collector`（新增 `WithEnv(env map[string]string)` 与 `WithNowFn(fn func() time.Time)` 选项，同步兼容既有无参 `NewCollector(cache)`）
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - 在 `internal/adapter/outbound/collector/transcript/v2_transcript_test.go` 编写：
     - `TestAgyTranscriptCliPathCorrectionPlannerResponseAndTraversalGuard`：构造不存在的 `~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl` 映射至真实 `~/.gemini/antigravity-cli/...` 且末条 `PLANNER_RESPONSE` 含 `input_tokens:3278, cache_read_tokens:36923, model:"MODEL_GOOGLE_GEMINI_INTERNAL_BYOM"` → 回填 `Context.Used=40201`、`Context.Limit=1000000`、`Context.UsedPct=4.0`、`BillingMode="api"`；构造 `session_id="../../etc/passwd"` → 安全跳过且无错误。
     - `TestAgySubagentsSiblingDirCachingAndStateParsing`：在 `.../.system_generated/subagents/` 放 1 个近期 `SUBAGENT_STATE_ALIVE`（`role:"Explorer"`）与 2 个 `SUBAGENT_STATE_KILLED`（`typeName:"research"`）→ 准确计 `Running=1`、`AgentsCompleted=2`、`Roles=["Explorer"]`，二次 mtime 未变命中文件缓存。
@@ -385,23 +385,23 @@
     - `TestCodexRolloutPersistedToolCallsAndThreadIDGuard`：在临时 `CODEX_HOME/sessions/2026/12/13/rollout-...-<tid>.jsonl` 写入 `response_item` `custom_tool_call`/`custom_tool_call_output`（`call_id:"c1"`）与 `function_call`/`function_call_output`（`call_id:"c2"`, `name:"mcp__codegraph__find"`）及 `event_msg:task_complete` → 准确解析开始/完成毫秒时间、互斥计数 `ToolsCompleted=1, MCPCompleted=1` 且 `task_complete` 清扫残留孤儿；`SessionID==""` 时绝不通配读取其他线程文件。
     - `TestTranscriptCursorV1AutoRebuildsAndRedactsSensitiveTargets`：缓存里放无 `SchemaVersion` 的旧 v1 游标 → 自动重建 v2 并正确填充毫秒时间戳；命令参数含 `Bearer sk-secret` 与邮箱 → 落盘游标与 `state.Tools` 均已脱敏。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/outbound/collector/transcript -run "TestAgyTranscript|TestAgySubagents|TestClaudeTranscriptEffort|TestCodexRollout|TestTranscriptCursorV1"`
   预期：现有游标忽略 `PLANNER_RESPONSE`、路径缺 `-cli` 直接 ENOENT、`summarizeAgySubagents` 拼出双层 `.system_generated/logs/.system_generated/subagents/`、不支持 Codex rollout 且无 `SchemaVersion=2`。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 实现 `agy.go`：`-cli` 路径修正（尊重 `ANTIGRAVITY_CLI_CONFIG_DIR > AGY_CONFIG_DIR > ~/.gemini/antigravity-cli`，兼容 Windows、`sessionID` 严格单段白名单防目录穿越/软链逃逸）与兄弟目录 `subagents/*.json` 按 `(name, mtime, size)` 缓存扫描（解析 `subagentDescriptor.role` 回落 `typeName`、`SUBAGENT_STATE_ALIVE` mtime<5m 为运行中、`SUBAGENT_STATE_KILLED` 为已完成）。
   - 实现 `codex_rollout.go`：非空 `threadID` 安全查找并缓存 `rollout-*<threadID>*.jsonl`，解析实机 `response_item`（`function_call`/`custom_tool_call` 及 `*_output` 按 `call_id` 关联）与 `event_msg:task_complete`。
   - 升级 `cursor.go` & `collector.go`：`SchemaVersion: 2`（v1 自动全量重扫）、毫秒时间戳 `parseTimestampMs`、互斥分类（`tool`/`mcp`/`agent`）、`SeenCompletedIDs`（256 项）、`RecentCompleted`、`LatestEffort`（按模型匹配）、`PLANNER_RESPONSE` 解析、`layout.RedactSensitive` 脱敏目标/任务/子代理描述，并向 `collector_test.go` 注入可控 `nowFn` 保护既有固定日期用例。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/adapter/outbound/collector/transcript && go vet ./...`
   预期：全部新增与既有 20MiB/截断重建测试通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T08): upgrade transcript cursor v2 with agy cli path/planner/subagents, claude effort, and codex rollout"`
 
-红转绿记录：
+红转绿记录：先行红绿。红态：5 项新增 v2 transcript 测试因 `WithEnv`/`WithNowFn`/`TranscriptLastTsMs` 未实现编译失败；绿态：`transcript` 包 6/6 测试（含既有 20MiB 增量游标与截断重建测试）+ `go vet ./...` 一次全绿。
 
 ---
 
