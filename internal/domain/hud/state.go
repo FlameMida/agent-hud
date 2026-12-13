@@ -12,13 +12,14 @@ type AgentStatus struct {
 
 // ModelInfo holds normalized model metadata.
 type ModelInfo struct {
-	ID          string `json:"id,omitempty"`
-	DisplayName string `json:"displayName,omitempty"`
-	Provider    string `json:"provider,omitempty"`
-	Effort      string `json:"effort,omitempty"`
-	Thinking    string `json:"thinking,omitempty"`
-	FastMode    bool   `json:"fastMode,omitempty"`
-	RouteTag    string `json:"routeTag,omitempty"`
+	ID                     string `json:"id,omitempty"`
+	DisplayName            string `json:"displayName,omitempty"`
+	Provider               string `json:"provider,omitempty"`
+	Effort                 string `json:"effort,omitempty"`
+	Thinking               string `json:"thinking,omitempty"`
+	FastMode               bool   `json:"fastMode,omitempty"`
+	RouteTag               string `json:"routeTag,omitempty"`
+	ExplicitEffortDisabled bool   `json:"-"` // internal marker preventing lower-tier/transcript effort fallback
 }
 
 // MetricRatio represents a ratio or capacity metric (context, quota, cache, memory).

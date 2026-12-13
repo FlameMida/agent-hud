@@ -170,8 +170,16 @@ func renderModel(rc renderCtx) (SegmentNode, bool) {
 	}
 	text := name
 	if !rc.narrow && !rc.compact {
-		if m.Effort != "" && !strings.Contains(strings.ToLower(text), "("+strings.ToLower(m.Effort)+")") {
-			text += " (" + m.Effort + ")"
+		eff := ""
+		if st, tok := hud.ResolveEffortToken(m.Effort); st == hud.EffortSet {
+			eff = tok
+		} else if st == hud.EffortUnset && !m.ExplicitEffortDisabled {
+			if tst, ttok := hud.ResolveEffortToken(m.Thinking); tst == hud.EffortSet {
+				eff = ttok
+			}
+		}
+		if eff != "" && !strings.Contains(strings.ToLower(text), "("+strings.ToLower(eff)+")") {
+			text += " (" + eff + ")"
 		}
 		if m.FastMode {
 			text += " [FAST]"

@@ -291,7 +291,7 @@
   - `claude.Normalizer.Normalize(rawStdin, env)`（兼容 `effort.level`/`thinking.enabled`/数字 `resets_at` + Tier 1/3/4/5 努力度解析，预留 Tier 2 transcript 结果注入点）
   - `claude.ResolveEffort(stdinEffort, stdinThinking string, thinkingEnabled *bool, transcriptEffort string, env map[string]string, modelID string, settingsReader *SettingsEffortCache) string`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - 在 `internal/adapter/outbound/host/agy/v2_normalizer_test.go` 编写：
     - `TestAgyNormalizeFullOfficialSchemaAndEmailHash`：输入含 `email:"Dev@Example.com"`（仅 email 也初始化 `SessionMeta`）、`plan_tier:"pro"`、空 `context:{}` + 有效 `context_window.{current_usage,total_input_tokens,total_output_tokens,remaining_percentage}`、`subagents:[{name:"a1",role:"Explorer",status:"running"},{name:"a2",role:"x",status:"unknown"}]`、`cost.{total_usd:0.42,estimated:true}`、`sandbox:{enabled:true}`、`vim:{mode:"INSERT"}`、`conversation_title`、`artifact_count:2`、`task_count:3`、`tool_confirmation_pending:true`、`quota.credits.remaining_amount:42`、`quota.disabled_b.disabled:true` → 断言 `AccountEmailHash == sha256("dev@example.com")`、`Tasks.Background == 3`（`Tasks.Total == 0`）、`Cost.Estimated == true`、非空 `Tokens`/`CacheRatio`、有效 `remaining_amount` 配额桶且忽略 `disabled` 与 `unknown` 状态子代理。
     - `TestAgyNormalizeBillingModeStage1Signals`：分别验证 `route_tag:"byom"`+原生 `quota` 判 `"api"` 并清空内存 `Quotas`；显式 `quota:{}` 判 `"api"`；`plan_tier:"pro"` 无冲突判 `"subscription"`；零信号判 `""`。
@@ -300,23 +300,23 @@
     - `TestClaudeEffortFiveTierChainAndDisabledStop`：覆盖 5 级优先级（stdin > transcript > `CLAUDE_CODE_EFFORT_LEVEL` > `settings.json` `modelSettings[modelID]` > 顶层 `effortLevel` > 模型后缀），及 `stdin effort="off"`+`thinking="high"`+`settings="max"` 立即终止返回空；验证 `thinking.enabled=false` 终止、`thinking.enabled=true` 不伪造档位；验证 `settings.json` 损坏时退出不报错且回落环境变量。
     - 在 `internal/domain/layout/polish_fixes_test.go` 补充：`TestRenderModelFallbackThinkingIgnoresOff`（Pi `Effort:"", Thinking:"off"` 不展示 `(off)`；`Effort:"", Thinking:"high"` 展示 `(high)`；既有 `(XHigh)` 大小写去重仍通过）。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/outbound/host/agy ./internal/adapter/outbound/host/claude ./internal/domain/layout -run "TestAgyNormalizeFullOfficial|TestAgyNormalizeBillingMode|TestClaudeNormalizeNumeric|TestClaudeEffortFiveTier|TestRenderModelFallback"`
   预期：数字 `resets_at` 触发 `json.Unmarshal` 失败、Agy `task_count`/`email`/`current_usage`/`remaining_amount` 未解析、Claude 缺 `effort.level` 与 5 级链。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 重构 `agy/normalizer.go`：字段级合并 `context` 与 `context_window`；完整映射官方字段与 `ResetAtUnix`；实现 Stage 1 `BillingMode` 裁决，强 `api` 立即清空内存 `state.Quotas`。
   - 新增 `claude/effort_settings.go`（按 mtime+size 缓存读取 `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json` 的 `modelSettings` 与 `effortLevel`）并改造 `claude/normalizer.go`（自定义 `flexibleTime` 解析 Unix 秒/RFC3339、支持顶层 `effort.level`/`thinking.enabled` 与 3 态 5 级链，保留 `ExplicitEffortDisabled` 标记防 `RenderService` 再次被 transcript 覆盖）。
   - 更新 `domain/layout/segments.go` `renderModel`：若 `Effort == ""` 仅在 `ResolveEffortToken(m.Thinking) == EffortSet` 时回落显示 `Thinking`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/adapter/outbound/host/agy ./internal/adapter/outbound/host/claude ./internal/adapter/outbound/host/pi ./internal/domain/layout && go vet ./...`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T06): map full agy official stdin, fix claude numeric resets_at, and add 3-state 5-tier effort chain"`
 
-红转绿记录：
+红转绿记录：先行红绿。红态：`TestAgyNormalize*` 断言失败、`TestClaude*` 编译失败、`TestRenderModelFallbackThinkingIgnoresOff` 断言失败；绿态：4 包 31 测试 + `go vet ./...` 全部通过。
 
 ---
 

@@ -152,3 +152,28 @@ func TestLayoutPolishAgyQuotaGroupingNoDupEffortNarrow80AndMutedColor(t *testing
 		}
 	})
 }
+
+func TestRenderModelFallbackThinkingIgnoresOff(t *testing.T) {
+	b := layout.NewBuilder(zhStubTranslator{})
+	prof, _ := config.PresetProfile("full")
+
+	// Pi thinking="off" with empty Effort must NOT render "(off)".
+	stOff := hud.CanonicalState{
+		HostID: "pi",
+		Model:  hud.ModelInfo{DisplayName: "Sonnet 4", Effort: "", Thinking: "off"},
+	}
+	plainOff := strings.Join(renderPlainRows(b.Build(stOff, prof, 120), 120), "\n")
+	if strings.Contains(strings.ToLower(plainOff), "(off)") {
+		t.Fatalf("thinking=off must not render (off), got: %q", plainOff)
+	}
+
+	// Pi thinking="high" with empty Effort must fall back and render "(high)".
+	stHigh := hud.CanonicalState{
+		HostID: "pi",
+		Model:  hud.ModelInfo{DisplayName: "Sonnet 4", Effort: "", Thinking: "high"},
+	}
+	plainHigh := strings.Join(renderPlainRows(b.Build(stHigh, prof, 120), 120), "\n")
+	if !strings.Contains(plainHigh, "Sonnet 4 (high)") {
+		t.Fatalf("thinking=high should render 'Sonnet 4 (high)', got: %q", plainHigh)
+	}
+}
