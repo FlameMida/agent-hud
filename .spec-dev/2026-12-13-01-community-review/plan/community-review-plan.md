@@ -17,4 +17,6 @@
 ## Issue 分类与指派
 
 - [x] 验证标签与默认负责人的可用性，覆盖表单、空白 Issue、已有指派及免写入场景。
-- [ ] 发布新建 Issue 工作流，在 GitHub Actions 中预览分流结果，确认不会创建测试 Issue。
+- [x] 发布新建 Issue 工作流，在 GitHub Actions 中预览分流结果，确认不会创建测试 Issue。
+
+2026-12-13，表单结构与实际标签校验通过，模拟 18 种分流场景。GitHub [只读预览](https://github.com/FlameMida/agent-hud/actions/runs/49093483785) 核对了真实标签和账号权限，输出 `enhancement, host-adapter → FlameMida`。没有创建公开测试 Issue。后续可在 Actions 的 Issue triage 中预览任意标题，或通过仓库变量 `ISSUE_ASSIGNEE` 更换默认负责人。
