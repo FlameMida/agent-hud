@@ -134,11 +134,12 @@ func isRegularFileNoEscape(target, requiredRoot string) bool {
 	if requiredRoot != "" {
 		realTarget, err1 := filepath.EvalSymlinks(cleanTarget)
 		realRoot, err2 := filepath.EvalSymlinks(requiredRoot)
-		if err1 == nil && err2 == nil {
-			rel, err := filepath.Rel(realRoot, realTarget)
-			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				return false
-			}
+		if err1 != nil || err2 != nil {
+			return false
+		}
+		rel, err := filepath.Rel(realRoot, realTarget)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return false
 		}
 	}
 	return fi.Mode().IsRegular()

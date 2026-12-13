@@ -456,6 +456,8 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 			costPtr = p.Cost.TotalUSD
 		} else if p.Cost.TotalCostUSD != nil {
 			costPtr = p.Cost.TotalCostUSD
+		} else if p.Cost.SubagentUSD != nil {
+			costPtr = p.Cost.SubagentUSD
 		}
 		if costPtr != nil {
 			state.Cost = &hud.CostInfo{

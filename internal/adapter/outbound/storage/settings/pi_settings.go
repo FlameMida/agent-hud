@@ -121,7 +121,7 @@ func (s *JSONSettingsStore) inspectPi() (port.HostWireStatus, error) {
 	var validSrc string
 	var legacyNpmSrc string
 	for _, entry := range pkgs {
-		matched, _, src := matchAgentHUDPiEntry(entry, settingsDir, home, recorded)
+		matched, _, src := matchAgentHUDPiEntry(entry, settingsDir, home, recorded, managedDir)
 		if !matched {
 			continue
 		}
@@ -188,7 +188,11 @@ func (s *JSONSettingsStore) wirePi(binaryPath string, opts port.WireOptions) (po
 	defer unlock()
 
 	doc := make(map[string]json.RawMessage)
+	var origSettingsBytes []byte
+	hadOrigSettings := false
 	if raw, rErr := os.ReadFile(realTarget); rErr == nil {
+		origSettingsBytes = raw
+		hadOrigSettings = true
 		if len(strings.TrimSpace(string(raw))) > 0 {
 			parsed, pErr := parseSettingsObject(raw)
 			if pErr != nil {
@@ -208,22 +212,37 @@ func (s *JSONSettingsStore) wirePi(binaryPath string, opts port.WireOptions) (po
 	recorded := s.readPiWireRecord()
 	settingsDir := filepath.Dir(sp)
 	home := paths.HomeDir(s.env)
+	managedDir := ""
+	if dd := paths.DataDir(s.env); dd != "" {
+		managedDir = filepath.Clean(filepath.Join(dd, piPackageDirName))
+	}
 
-	// Check if an explicit user-configured remote git/URL agent-hud source already exists
+	// Preserve an existing valid remote git/URL or valid local non-managed agent-hud source
 	// when no explicit --package-dir / AGENT_HUD_PACKAGE_DIR override was supplied.
 	explicitOverride := strings.TrimSpace(opts.PackageDir) != "" || strings.TrimSpace(s.envVal("AGENT_HUD_PACKAGE_DIR")) != ""
-	existingRemote := ""
+	existingPreferred := ""
 	if !explicitOverride {
 		for _, entry := range pkgs {
-			matched, _, src := matchAgentHUDPiEntry(entry, settingsDir, home, recorded)
-			if matched && isValidRemoteAgentHUDPiSource(src) {
-				existingRemote = src
+			matched, _, src := matchAgentHUDPiEntry(entry, settingsDir, home, recorded, managedDir)
+			if !matched || isLegacyNpmAgentHUD(src) {
+				continue
+			}
+			if isValidRemoteAgentHUDPiSource(src) {
+				existingPreferred = src
+				break
+			}
+			resolved := resolveLocalPiPath(src, settingsDir, home)
+			if managedDir != "" && filepath.Clean(resolved) == managedDir {
+				continue
+			}
+			if isAgentHUDPackageDir(resolved) {
+				existingPreferred = src
 				break
 			}
 		}
 	}
 
-	targetSource := existingRemote
+	targetSource := existingPreferred
 	if targetSource == "" {
 		targetSource, err = s.resolvePiPackageSource(binaryPath, opts)
 		if err != nil {
@@ -234,13 +253,13 @@ func (s *JSONSettingsStore) wirePi(binaryPath string, opts port.WireOptions) (po
 	updated := make([]json.RawMessage, 0, len(pkgs)+1)
 	inserted := false
 	for _, entry := range pkgs {
-		matched, isObj, src := matchAgentHUDPiEntry(entry, settingsDir, home, recorded)
+		matched, isObj, src := matchAgentHUDPiEntry(entry, settingsDir, home, recorded, managedDir)
 		if !matched {
 			updated = append(updated, entry)
 			continue
 		}
-		if existingRemote != "" {
-			if src == existingRemote && !inserted {
+		if existingPreferred != "" {
+			if src == existingPreferred && !inserted {
 				updated = append(updated, entry)
 				inserted = true
 			}
@@ -278,17 +297,27 @@ func (s *JSONSettingsStore) wirePi(binaryPath string, opts port.WireOptions) (po
 	}
 	outBytes = append(outBytes, '\n')
 
+	prevRecBytes, prevRecErr := os.ReadFile(s.piWireRecordPath())
+	hadPrevRec := prevRecErr == nil
+
 	if err := writeAtomicWithPerm(realTarget, outBytes, perm); err != nil {
 		return port.WireResult{}, err
 	}
-	_ = s.writePiWireRecord(targetSource)
-	_ = s.writeWireState(WireStateRecord{
+	if recErr := s.writePiWireRecord(targetSource); recErr != nil {
+		rollbackFileBytes(realTarget, hadOrigSettings, origSettingsBytes, perm)
+		return port.WireResult{}, fmt.Errorf("write pi wire record: %w", recErr)
+	}
+	if wsErr := s.writeWireState(WireStateRecord{
 		Host:            "pi",
 		BinaryPath:      binaryPath,
 		SettingsPath:    sp,
 		PiPackageSource: targetSource,
 		ContentSHA256:   sha256HexBytes(outBytes),
-	})
+	}); wsErr != nil {
+		rollbackFileBytes(realTarget, hadOrigSettings, origSettingsBytes, perm)
+		rollbackFileBytes(s.piWireRecordPath(), hadPrevRec, prevRecBytes, 0o600)
+		return port.WireResult{}, fmt.Errorf("write wire-state for pi: %w", wsErr)
+	}
 
 	return port.WireResult{
 		Host:         "pi",
@@ -334,9 +363,13 @@ func (s *JSONSettingsStore) unwirePi() (port.UnwireResult, error) {
 	recorded := s.readPiWireRecord()
 	settingsDir := filepath.Dir(sp)
 	home := paths.HomeDir(s.env)
+	managedDir := ""
+	if dd := paths.DataDir(s.env); dd != "" {
+		managedDir = filepath.Clean(filepath.Join(dd, piPackageDirName))
+	}
 	kept := make([]json.RawMessage, 0, len(pkgs))
 	for _, entry := range pkgs {
-		if matched, _, _ := matchAgentHUDPiEntry(entry, settingsDir, home, recorded); matched {
+		if matched, _, _ := matchAgentHUDPiEntry(entry, settingsDir, home, recorded, managedDir); matched {
 			continue
 		}
 		kept = append(kept, entry)
@@ -487,23 +520,23 @@ func parsePackagesArray(raw json.RawMessage) ([]json.RawMessage, error) {
 	return list, nil
 }
 
-func matchAgentHUDPiEntry(entry json.RawMessage, settingsDir, home, recordedSource string) (matched bool, isObj bool, source string) {
+func matchAgentHUDPiEntry(entry json.RawMessage, settingsDir, home, recordedSource, managedDir string) (matched bool, isObj bool, source string) {
 	var str string
 	if json.Unmarshal(entry, &str) == nil {
 		source = strings.TrimSpace(str)
-		return isAgentHUDPiSource(source, settingsDir, home, recordedSource), false, source
+		return isAgentHUDPiSource(source, settingsDir, home, recordedSource, managedDir), false, source
 	}
 	var obj struct {
 		Source string `json:"source"`
 	}
 	if json.Unmarshal(entry, &obj) == nil && strings.TrimSpace(obj.Source) != "" {
 		source = strings.TrimSpace(obj.Source)
-		return isAgentHUDPiSource(source, settingsDir, home, recordedSource), true, source
+		return isAgentHUDPiSource(source, settingsDir, home, recordedSource, managedDir), true, source
 	}
 	return false, false, ""
 }
 
-func isAgentHUDPiSource(source, settingsDir, home, recordedSource string) bool {
+func isAgentHUDPiSource(source, settingsDir, home, recordedSource, managedDir string) bool {
 	if source == "" {
 		return false
 	}
@@ -513,7 +546,7 @@ func isAgentHUDPiSource(source, settingsDir, home, recordedSource string) bool {
 	}
 
 	low := strings.ToLower(source)
-	// Tier 1: npm / git / URL / standard local directory basename.
+	// Tier 1: legacy npm / remote git or URL agent-hud package source.
 	if low == "npm:agent-hud" || strings.HasPrefix(low, "npm:agent-hud@") {
 		return true
 	}
@@ -531,15 +564,27 @@ func isAgentHUDPiSource(source, settingsDir, home, recordedSource string) bool {
 		return strings.HasSuffix(noRef, "/agent-hud")
 	}
 
-	// Local path: expand "~/" before resolving relative to settingsDir, then check basename & Tier 2 package.json.
+	// Local path: expand "~/" before resolving relative to settingsDir.
 	localPath := expandTildePath(source, home)
 	if !filepath.IsAbs(localPath) && settingsDir != "" {
 		localPath = filepath.Join(settingsDir, localPath)
 	}
 	localPath = filepath.Clean(localPath)
-	if strings.EqualFold(filepath.Base(localPath), "agent-hud") {
+	// Match managed offline embedded package directory even if package.json was corrupted/deleted.
+	if managedDir != "" && localPath == filepath.Clean(managedDir) {
 		return true
 	}
+	// Match normalized recorded local path (handles ~ vs absolute path variations).
+	if recordedSource != "" && !isRemotePiSource(strings.ToLower(recordedSource)) && !isLegacyNpmAgentHUD(recordedSource) {
+		recLocal := expandTildePath(recordedSource, home)
+		if !filepath.IsAbs(recLocal) && settingsDir != "" {
+			recLocal = filepath.Join(settingsDir, recLocal)
+		}
+		if localPath == filepath.Clean(recLocal) {
+			return true
+		}
+	}
+	// All other local directories MUST have a valid agent-hud package.json manifest (no blind basename match).
 	return isAgentHUDPackageDir(localPath)
 }
 

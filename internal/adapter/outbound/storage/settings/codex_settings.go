@@ -135,27 +135,40 @@ func analyzeCodexTOML(raw string) (codexParsedState, error) {
 
 	// 3. Inspect mcp_servers["agent-hud"]
 	if mcps, ok := doc["mcp_servers"].(map[string]any); ok {
-		if ahud, ok := mcps[codexMCPServerName].(map[string]any); ok {
+		if rawEntry, exists := mcps[codexMCPServerName]; exists {
 			st.hasMCPServer = true
-			st.mcpEnabled = true // Codex defaults enabled=true when omitted
-			if u, ok := ahud["url"].(string); ok && strings.TrimSpace(u) != "" {
-				st.mcpHasURL = true
-			}
-			if cmd, ok := ahud["command"].(string); ok {
-				st.mcpCommand = strings.TrimSpace(cmd)
-			}
-			if rawArgs, ok := ahud["args"].([]any); ok {
-				st.mcpArgs = make([]string, 0, len(rawArgs))
-				for _, a := range rawArgs {
-					if sArg, ok := a.(string); ok {
-						st.mcpArgs = append(st.mcpArgs, sArg)
-					}
+			if ahud, ok := rawEntry.(map[string]any); ok {
+				st.mcpEnabled = true // Codex defaults enabled=true when omitted
+				if u, ok := ahud["url"].(string); ok && strings.TrimSpace(u) != "" {
+					st.mcpHasURL = true
 				}
+				if cmd, ok := ahud["command"].(string); ok {
+					st.mcpCommand = strings.TrimSpace(cmd)
+				}
+				hasNonStringArg := false
+				if rawArgs, ok := ahud["args"].([]any); ok {
+					st.mcpArgs = make([]string, 0, len(rawArgs))
+					for _, a := range rawArgs {
+						if sArg, ok := a.(string); ok {
+							st.mcpArgs = append(st.mcpArgs, sArg)
+						} else {
+							hasNonStringArg = true
+						}
+					}
+				} else if _, hasArgs := ahud["args"]; hasArgs {
+					hasNonStringArg = true
+				}
+				if en, ok := ahud["enabled"].(bool); ok {
+					st.mcpEnabled = en
+				}
+				if hasNonStringArg {
+					st.mcpOwnership = OwnershipForeign
+				} else {
+					st.mcpOwnership = ClassifyCodexMCPOwnership(true, st.mcpCommand, st.mcpArgs, st.mcpHasURL)
+				}
+			} else {
+				st.mcpOwnership = OwnershipUnknown
 			}
-			if en, ok := ahud["enabled"].(bool); ok {
-				st.mcpEnabled = en
-			}
-			st.mcpOwnership = ClassifyCodexMCPOwnership(true, st.mcpCommand, st.mcpArgs, st.mcpHasURL)
 		}
 	}
 
@@ -274,7 +287,11 @@ func (s *JSONSettingsStore) wireCodex(binaryPath string, opts port.WireOptions) 
 	defer unlock()
 
 	var existing string
+	var origBytes []byte
+	hadOrigFile := false
 	if raw, rErr := os.ReadFile(realTarget); rErr == nil {
+		origBytes = raw
+		hadOrigFile = true
 		existing = string(raw)
 	} else if !errors.Is(rErr, os.ErrNotExist) {
 		return port.WireResult{}, rErr
@@ -347,13 +364,21 @@ func (s *JSONSettingsStore) wireCodex(binaryPath string, opts port.WireOptions) 
 		return port.WireResult{}, err
 	}
 
-	_ = s.writeWireState(WireStateRecord{
+	if wsErr := s.writeWireState(WireStateRecord{
 		Host:          "codex",
 		BinaryPath:    bin,
 		SettingsPath:  sp,
 		StatusLineCmd: bin + " mcp",
 		ContentSHA256: sha256HexBytes([]byte(updated)),
-	})
+	}); wsErr != nil {
+		rollbackFileBytes(realTarget, hadOrigFile, origBytes, perm)
+		if hadPrevBackup {
+			_ = writeAtomicWithPerm(backupPath, prevBackupBytes, 0o600)
+		} else {
+			_ = os.Remove(backupPath)
+		}
+		return port.WireResult{}, fmt.Errorf("write wire-state for codex: %w", wsErr)
+	}
 
 	return port.WireResult{
 		Host:         "codex",
@@ -557,11 +582,41 @@ func applyCodexUnwireEdits(src, restoreProviderVal string, removeMCP bool, featu
 		doc.deleteSubtable(mcpPath)
 		doc.deleteAssignmentsWithPrefix(mcpPath)
 		if strings.TrimSpace(restoreMCPRaw) != "" {
-			if len(doc.lines) > 0 && strings.TrimSpace(doc.lines[len(doc.lines)-1]) != "" {
-				doc.lines = append(doc.lines, "")
-			}
 			norm := strings.ReplaceAll(strings.TrimRight(restoreMCPRaw, "\r\n"), "\r\n", "\n")
-			doc.lines = append(doc.lines, strings.Split(norm, "\n")...)
+			restoreLines := strings.Split(norm, "\n")
+			firstTrim := strings.TrimSpace(norm)
+			if strings.HasPrefix(firstTrim, "[") {
+				if len(doc.lines) > 0 && strings.TrimSpace(doc.lines[len(doc.lines)-1]) != "" {
+					doc.lines = append(doc.lines, "")
+				}
+				doc.lines = append(doc.lines, restoreLines...)
+			} else if strings.HasPrefix(firstTrim, "mcp_servers.") {
+				// Top-level dotted assignment: place before the first table header so it stays at root.
+				insertAt := len(doc.lines)
+				if len(doc.sections) > 0 {
+					insertAt = doc.sections[0].startLine
+				}
+				doc.lines = slices.Insert(doc.lines, insertAt, restoreLines...)
+			} else {
+				// Bare assignment from [mcp_servers] (e.g. `agent-hud = { url = "..." }`).
+				secIdx := -1
+				for i, sec := range doc.sections {
+					if !sec.isArray && slices.Equal(sec.path, []string{"mcp_servers"}) {
+						secIdx = i
+						break
+					}
+				}
+				if secIdx >= 0 {
+					insertAt := doc.sectionBodyEnd(secIdx) + 1
+					doc.lines = slices.Insert(doc.lines, insertAt, restoreLines...)
+				} else {
+					if len(doc.lines) > 0 && strings.TrimSpace(doc.lines[len(doc.lines)-1]) != "" {
+						doc.lines = append(doc.lines, "")
+					}
+					doc.lines = append(doc.lines, "[mcp_servers]")
+					doc.lines = append(doc.lines, restoreLines...)
+				}
+			}
 			doc.rescan()
 		}
 	}

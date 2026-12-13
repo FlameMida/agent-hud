@@ -268,6 +268,16 @@ func classifyHookToolName(rawName string, args map[string]any) (displayName stri
 		return "mcp", true, "mcp"
 	}
 
+	// Subagent invocation tools map strictly to the "agent" category (mutually exclusive with "tool"/"mcp").
+	if low == "agent" || low == "task" || low == "invoke_subagent" || low == "subagent" {
+		role := extractStringField(args, "Role", "role", "subagent_type", "TypeName", "typeName")
+		role = layout.RedactSensitive(role)
+		if role != "" {
+			return role, false, "agent"
+		}
+		return layout.RedactSensitive(name), false, "agent"
+	}
+
 	return layout.RedactSensitive(name), false, "tool"
 }
 

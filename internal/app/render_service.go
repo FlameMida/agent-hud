@@ -514,21 +514,22 @@ func (s *RenderService) applyQuotaAccessMatrix(
 	nowUTC := now.UTC()
 	nowUnix := nowUTC.Unix()
 
-	// Enforce consistent ObservedAtUnix TTL and dynamic ResetInSec recalculation on in-memory echoed quotas.
-	if len(state.Quotas) > 0 && state.QuotaObservedAtUnix > 0 {
-		age := nowUTC.Sub(time.Unix(state.QuotaObservedAtUnix, 0).UTC())
-		if age > ttl {
-			state.Quotas = nil
-		} else {
-			for i := range state.Quotas {
-				if state.Quotas[i].ResetAtUnix > 0 {
-					rem := state.Quotas[i].ResetAtUnix - nowUnix
-					if rem < 0 {
-						rem = 0
-					}
-					state.Quotas[i].ResetInSec = rem
-					state.Quotas[i].ResetText = ""
+	// Enforce consistent ObservedAtUnix TTL and dynamic ResetInSec recalculation on in-memory quotas.
+	if len(state.Quotas) > 0 {
+		if state.QuotaObservedAtUnix > 0 {
+			age := nowUTC.Sub(time.Unix(state.QuotaObservedAtUnix, 0).UTC())
+			if age > ttl {
+				state.Quotas = nil
+			}
+		}
+		for i := range state.Quotas {
+			if state.Quotas[i].ResetAtUnix > 0 {
+				rem := state.Quotas[i].ResetAtUnix - nowUnix
+				if rem < 0 {
+					rem = 0
 				}
+				state.Quotas[i].ResetInSec = rem
+				state.Quotas[i].ResetText = ""
 			}
 		}
 	}
@@ -610,8 +611,7 @@ func shouldConditionallyRunTranscript(
 	}
 	if hostID == "claude" && !effProfile.IsNarrow(widthBudget) {
 		if _, wantModel := activeSet["model"]; wantModel &&
-			state.Model.Effort == "" &&
-			!state.Model.ExplicitEffortDisabled &&
+			state.Model.EffortSource != "stdin" &&
 			strings.TrimSpace(state.Workspace.TranscriptPath) != "" {
 			return true
 		}
@@ -715,7 +715,11 @@ func mergeCollectorResult(dst, src *hud.CanonicalState) {
 	if dst.Context.Unit == "" && src.Context.Unit != "" {
 		dst.Context.Unit = src.Context.Unit
 	}
-	if src.Model.ExplicitEffortDisabled && !dst.Model.ExplicitEffortDisabled {
+	if src.Model.EffortSource == "transcript" && dst.Model.EffortSource != "stdin" {
+		dst.Model.EffortSource = "transcript"
+		dst.Model.ExplicitEffortDisabled = src.Model.ExplicitEffortDisabled
+		dst.Model.Effort = src.Model.Effort
+	} else if src.Model.ExplicitEffortDisabled && !dst.Model.ExplicitEffortDisabled {
 		dst.Model.ExplicitEffortDisabled = true
 		dst.Model.Effort = ""
 	} else if dst.Model.Effort == "" && !dst.Model.ExplicitEffortDisabled && src.Model.Effort != "" {
@@ -799,6 +803,14 @@ func mergeCollectorResult(dst, src *hud.CanonicalState) {
 		if dst.Tasks == nil || len(src.Tasks.Items) > 0 || src.Tasks.Total > dst.Tasks.Total || src.Tasks.Done > dst.Tasks.Done {
 			t := *src.Tasks
 			t.Items = append([]hud.TaskItem(nil), src.Tasks.Items...)
+			if dst.Tasks != nil {
+				if t.Background == 0 && dst.Tasks.Background > 0 {
+					t.Background = dst.Tasks.Background
+				}
+				if t.ArtifactCount == 0 && dst.Tasks.ArtifactCount > 0 {
+					t.ArtifactCount = dst.Tasks.ArtifactCount
+				}
+			}
 			dst.Tasks = &t
 		}
 	}

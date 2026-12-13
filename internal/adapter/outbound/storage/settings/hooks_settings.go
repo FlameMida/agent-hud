@@ -108,7 +108,7 @@ func upsertClaudeHooks(doc map[string]json.RawMessage, binaryPath string) error 
 
 	for _, def := range claudeHookDefs {
 		existing := hooksMap[def.EventName]
-		kept := stripOwnedClaudeGroups(existing)
+		kept, _ := stripOwnedClaudeGroups(existing)
 		group := hookMatcherGroup{
 			Matcher: def.Matcher,
 			Hooks: []hookHandlerEntry{
@@ -148,12 +148,12 @@ func removeClaudeHooks(doc map[string]json.RawMessage) error {
 	}
 	changed := false
 	for ev, groups := range hooksMap {
-		kept := stripOwnedClaudeGroups(groups)
-		if len(kept) != len(groups) {
+		kept, removed := stripOwnedClaudeGroups(groups)
+		if removed || len(kept) != len(groups) {
 			changed = true
 		}
 		if len(kept) == 0 {
-			if len(groups) > 0 && changed {
+			if len(groups) > 0 && (removed || len(kept) != len(groups)) {
 				delete(hooksMap, ev)
 			}
 		} else {
@@ -175,11 +175,12 @@ func removeClaudeHooks(doc map[string]json.RawMessage) error {
 	return nil
 }
 
-func stripOwnedClaudeGroups(groups []json.RawMessage) []json.RawMessage {
+func stripOwnedClaudeGroups(groups []json.RawMessage) ([]json.RawMessage, bool) {
 	if len(groups) == 0 {
-		return nil
+		return nil, false
 	}
 	kept := make([]json.RawMessage, 0, len(groups))
+	anyRemoved := false
 	for _, rawGroup := range groups {
 		var obj map[string]json.RawMessage
 		if json.Unmarshal(rawGroup, &obj) != nil {
@@ -210,6 +211,7 @@ func stripOwnedClaudeGroups(groups []json.RawMessage) []json.RawMessage {
 			kept = append(kept, rawGroup)
 			continue
 		}
+		anyRemoved = true
 		if len(filtered) == 0 {
 			// Entire group belonged to agent-hud; drop it.
 			continue
@@ -227,7 +229,7 @@ func stripOwnedClaudeGroups(groups []json.RawMessage) []json.RawMessage {
 		}
 		kept = append(kept, encGroup)
 	}
-	return kept
+	return kept, anyRemoved
 }
 
 func isClaudeHooksWired(doc map[string]json.RawMessage) bool {

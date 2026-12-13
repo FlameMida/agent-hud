@@ -256,6 +256,9 @@ func (cs *CursorState) applyLine(line []byte) {
 				cs.LatestEffort = tok
 			case hud.EffortDisabled:
 				cs.LatestEffort = "off"
+			case hud.EffortUnset:
+				// Explicit reset (e.g. "auto"/"default") clears stale effort from an earlier turn of the same model.
+				cs.LatestEffort = ""
 			}
 		}
 	}
@@ -572,13 +575,16 @@ func (cs *CursorState) applyToState(state *hud.CanonicalState, sub agySubagentSu
 		state.Context.HasPct = true
 	}
 
-	// Claude Tier 2 effort backfill matching current model only (never overriding explicit disable).
-	if strings.EqualFold(state.HostID, "claude") && state.Model.Effort == "" && !state.Model.ExplicitEffortDisabled && cs.LatestEffort != "" {
+	// Claude Tier 2 effort backfill matching current model only (overrides Tier 3/4/5 fallback, never overrides Tier 1 stdin).
+	if strings.EqualFold(state.HostID, "claude") && state.Model.EffortSource != "stdin" && cs.LatestEffort != "" {
 		curModel := strings.TrimSpace(state.Model.ID)
 		if curModel == "" || strings.EqualFold(curModel, cs.LatestEffortModel) {
+			state.Model.EffortSource = "transcript"
 			if cs.LatestEffort == "off" {
 				state.Model.ExplicitEffortDisabled = true
+				state.Model.Effort = ""
 			} else {
+				state.Model.ExplicitEffortDisabled = false
 				state.Model.Effort = cs.LatestEffort
 			}
 		}

@@ -20,6 +20,7 @@ type ModelInfo struct {
 	FastMode               bool   `json:"fastMode,omitempty"`
 	RouteTag               string `json:"routeTag,omitempty"`
 	ExplicitEffortDisabled bool   `json:"-"` // internal marker preventing lower-tier/transcript effort fallback
+	EffortSource           string `json:"-"` // internal provenance: "stdin" | "transcript" | "fallback" | ""
 }
 
 // MetricRatio represents a ratio or capacity metric (context, quota, cache, memory).

@@ -37,7 +37,7 @@ func mergeHookActivity(state *hud.CanonicalState, hs *port.HookSessionState) {
 
 func mergeAgyHookAuthoritative(state *hud.CanonicalState, hs *port.HookSessionState) {
 	agentsCompleted := hs.AgentsCompleted
-	if agentsCompleted == 0 && state.Activity != nil && state.Activity.AgentsCompleted > 0 {
+	if state.Activity != nil && state.Activity.AgentsCompleted > agentsCompleted {
 		agentsCompleted = state.Activity.AgentsCompleted
 	}
 	state.Activity = &hud.ActivitySummary{
@@ -47,8 +47,9 @@ func mergeAgyHookAuthoritative(state *hud.CanonicalState, hs *port.HookSessionSt
 		AgentsCompleted: agentsCompleted,
 	}
 
-	// Keep subagent chips from Agy's subagents directory scan; replace tool/MCP chips with authoritative Hook chips.
+	// Keep subagent chips from Agy's subagents directory scan when hooks haven't already emitted completed agent chips.
 	var mergedTools []hud.ToolChip
+	hasHookCompletedAgent := false
 	for _, t := range hs.ActiveTools {
 		t.Name = layout.RedactSensitive(t.Name)
 		t.Target = layout.RedactSensitive(t.Target)
@@ -56,11 +57,17 @@ func mergeAgyHookAuthoritative(state *hud.CanonicalState, hs *port.HookSessionSt
 		mergedTools = append(mergedTools, t)
 	}
 	for _, ev := range hs.CompletedEvents {
-		mergedTools = append(mergedTools, hookCompletedToChip(ev))
+		chip := hookCompletedToChip(ev)
+		if strings.EqualFold(chip.Category, "agent") {
+			hasHookCompletedAgent = true
+		}
+		mergedTools = append(mergedTools, chip)
 	}
-	for _, existing := range state.Tools {
-		if strings.EqualFold(existing.Category, "agent") {
-			mergedTools = append(mergedTools, existing)
+	if !hasHookCompletedAgent {
+		for _, existing := range state.Tools {
+			if strings.EqualFold(existing.Category, "agent") {
+				mergedTools = append(mergedTools, existing)
+			}
 		}
 	}
 	state.Tools = mergedTools

@@ -119,16 +119,27 @@ func (s *JSONSettingsStore) Inspect(host string) (port.HostWireStatus, error) {
 		Detected:     s.detectHost(sp, hostBinaries(h)...),
 		Ownership:    string(OwnershipNone),
 	}
+	var agyHooksOwn OwnershipState
+	var agyHooksParseErr error
 	if h == "claude" {
 		st.HooksPath = sp
 	} else if h == "agy" {
 		if hp, hErr := s.AgyHooksPath(); hErr == nil {
 			st.HooksPath = hp
-			if hOwn, hWired, iErr := s.inspectAgyHooks(hp); iErr == nil {
+			hOwn, hWired, iErr := s.inspectAgyHooks(hp)
+			agyHooksOwn = hOwn
+			agyHooksParseErr = iErr
+			if iErr != nil {
+				agyHooksOwn = OwnershipUnknown
+				st.ForeignOwner = true
+				st.Ownership = string(OwnershipUnknown)
+				st.StatusMessage = fmt.Sprintf("invalid agy hooks.json: %v", iErr)
+			} else {
 				st.HooksWired = hWired
 				if hOwn.IsBlockingConflict() {
 					st.ForeignOwner = true
 					st.Ownership = string(hOwn)
+					st.StatusMessage = fmt.Sprintf("foreign or unknown agent-hud entry in %s", hp)
 				}
 			}
 		}
@@ -150,14 +161,18 @@ func (s *JSONSettingsStore) Inspect(host string) (port.HostWireStatus, error) {
 	}
 	own, cmd := ClassifyStatusLineOwnership(h, doc["statusLine"])
 	st.Command = cmd
-	if own != OwnershipNone {
-		st.Ownership = string(own)
-	}
-	switch own {
-	case OwnershipOwned:
-		st.Wired = true
-	case OwnershipForeign, OwnershipUnknown:
+	// Merge statusLine ownership with agy hooks ownership using strict conflict precedence:
+	// foreign > unknown > owned > none.
+	mergedOwn := mergeOwnershipPrecedence(own, agyHooksOwn)
+	st.Ownership = string(mergedOwn)
+	if mergedOwn.IsBlockingConflict() {
 		st.ForeignOwner = true
+		st.Wired = false
+		if agyHooksParseErr != nil && st.StatusMessage == "" {
+			st.StatusMessage = fmt.Sprintf("invalid agy hooks.json: %v", agyHooksParseErr)
+		}
+	} else if own == OwnershipOwned {
+		st.Wired = true
 	}
 	if h == "claude" {
 		st.HooksWired = isClaudeHooksWired(doc)
@@ -238,7 +253,14 @@ func (s *JSONSettingsStore) WireWithOptions(host string, binaryPath string, opts
 		if err != nil {
 			return port.WireResult{}, err
 		}
-		// Read existing hooks.json for ownership pre-check before mutating settings.json.
+		// Acquire hooks.json lock BEFORE reading original bytes and evaluating ownership
+		// (consistent lock order: settings.json.lock -> hooks.json.lock).
+		unlockAgyHooks, err = paths.AcquireFileLock(realAgyHooks+".lock", lockStaleAge, 200*time.Millisecond)
+		if err != nil {
+			return port.WireResult{}, fmt.Errorf("lock %s: %w", realAgyHooks, err)
+		}
+		defer unlockAgyHooks()
+
 		agyHooksDoc = make(map[string]json.RawMessage)
 		if hRaw, hErr := os.ReadFile(realAgyHooks); hErr == nil {
 			agyHooksOrigBytes = hRaw
@@ -360,34 +382,13 @@ func (s *JSONSettingsStore) WireWithOptions(host string, binaryPath string, opts
 			}
 		}
 
-		unlockAgyHooks, err = paths.AcquireFileLock(realAgyHooks+".lock", lockStaleAge, 200*time.Millisecond)
-		if err != nil {
-			cleanupAgyRollback()
-			return port.WireResult{}, fmt.Errorf("lock %s: %w", realAgyHooks, err)
-		}
-		defer unlockAgyHooks()
-
-		// Re-read hooks.json under lock before writing.
-		lockedHooksDoc := make(map[string]json.RawMessage)
-		if hRaw, hErr := os.ReadFile(realAgyHooks); hErr == nil && len(strings.TrimSpace(string(hRaw))) > 0 {
-			parsedHooks, pErr := parseSettingsObject(hRaw)
-			if pErr != nil {
-				cleanupAgyRollback()
-				return port.WireResult{}, fmt.Errorf("parse %s: %w", agyHooksPath, pErr)
-			}
-			lockedHooksDoc = parsedHooks
-		} else if hErr != nil && !errors.Is(hErr, os.ErrNotExist) {
-			cleanupAgyRollback()
-			return port.WireResult{}, hErr
-		}
-
 		entry, mErr := buildAgyHooksEntry(binaryPath)
 		if mErr != nil {
 			cleanupAgyRollback()
 			return port.WireResult{}, mErr
 		}
-		lockedHooksDoc["agent-hud"] = entry
-		agyHooksOut, err = json.MarshalIndent(lockedHooksDoc, "", "  ")
+		agyHooksDoc["agent-hud"] = entry
+		agyHooksOut, err = json.MarshalIndent(agyHooksDoc, "", "  ")
 		if err != nil {
 			cleanupAgyRollback()
 			return port.WireResult{}, err
@@ -637,6 +638,29 @@ func (s *JSONSettingsStore) hasBinaryInPath(names ...string) bool {
 		}
 	}
 	return false
+}
+
+func ownershipRank(o OwnershipState) int {
+	switch o {
+	case OwnershipForeign:
+		return 3
+	case OwnershipUnknown:
+		return 2
+	case OwnershipOwned:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func mergeOwnershipPrecedence(a, b OwnershipState) OwnershipState {
+	if ownershipRank(b) > ownershipRank(a) {
+		return b
+	}
+	if a == "" {
+		return OwnershipNone
+	}
+	return a
 }
 
 func formatRenderCommand(binaryPath, host string) string {

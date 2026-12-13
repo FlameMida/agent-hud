@@ -3,6 +3,7 @@ package claude
 import (
 	"encoding/json"
 	"math"
+	"net/url"
 	"path"
 	"path/filepath"
 	"sort"
@@ -266,17 +267,22 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 	t1State, t1Tok := ResolveEffortChain(stdinEffort, stdinThinking, thinkingEnabled, "", nil, "", nil)
 	effortVal := ""
 	explicitDisabled := false
+	effortSource := ""
 	switch t1State {
 	case hud.EffortDisabled:
 		explicitDisabled = true
+		effortSource = "stdin"
 	case hud.EffortSet:
 		effortVal = t1Tok
+		effortSource = "stdin"
 	default:
 		effState, effTok := ResolveEffortChain(stdinEffort, stdinThinking, thinkingEnabled, "", env, p.Model.ID, settingsCache)
 		if effState == hud.EffortDisabled {
 			explicitDisabled = true
+			effortSource = "fallback"
 		} else if effState == hud.EffortSet {
 			effortVal = effTok
+			effortSource = "fallback"
 		}
 	}
 
@@ -288,11 +294,12 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		Thinking:               stdinThinking,
 		FastMode:               p.Model.FastMode,
 		ExplicitEffortDisabled: explicitDisabled,
+		EffortSource:           effortSource,
 	}
 
 	// Detect custom third-party ANTHROPIC_BASE_URL gateway -> mark billingMode="api" to isolate official subscription snapshots.
 	if env != nil {
-		if baseURL := strings.ToLower(strings.TrimSpace(env["ANTHROPIC_BASE_URL"])); baseURL != "" && !strings.Contains(baseURL, "api.anthropic.com") {
+		if baseURL := strings.TrimSpace(env["ANTHROPIC_BASE_URL"]); baseURL != "" && !isOfficialAnthropicBaseURL(baseURL) {
 			state.BillingMode = "api"
 		}
 	}
@@ -391,9 +398,6 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 				ResetAtUnix: resetAtUnix,
 			})
 		}
-		if len(state.Quotas) > 0 {
-			state.QuotaObservedAtUnix = now.Unix()
-		}
 	}
 
 	// Cost & Duration
@@ -489,4 +493,19 @@ func quotaOrder(k string) string {
 	default:
 		return "2_" + k
 	}
+}
+
+func isOfficialAnthropicBaseURL(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return true
+	}
+	if !strings.Contains(s, "://") {
+		s = "https://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(u.Hostname()), "api.anthropic.com")
 }

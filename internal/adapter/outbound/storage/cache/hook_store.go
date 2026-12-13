@@ -167,6 +167,10 @@ func applyHookEventToState(st *port.HookSessionState, ev port.HookEvent, ts int6
 	case "pre-tool":
 		st.PendingConfirm = false
 		st.PendingConfirmAt = 0
+		if strings.EqualFold(ev.HostID, "claude") && cat == "agent" {
+			// Claude tracks subagents authoritatively via dedicated SubagentStart/SubagentStop hooks.
+			return
+		}
 		if ev.ToolID != "" && st.Tombstones[ev.ToolID] > 0 {
 			// Completed earlier (out-of-order delivery): never resurrect.
 			return
@@ -201,6 +205,10 @@ func applyHookEventToState(st *port.HookSessionState, ev port.HookEvent, ts int6
 	case "post-tool", "post-tool-failure":
 		st.PendingConfirm = false
 		st.PendingConfirmAt = 0
+		if strings.EqualFold(ev.HostID, "claude") && cat == "agent" {
+			// Claude tracks subagents authoritatively via dedicated SubagentStart/SubagentStop hooks.
+			return
+		}
 		hasErr := ev.HasError || ev.Event == "post-tool-failure"
 		if ev.ToolID != "" && st.Tombstones[ev.ToolID] > 0 {
 			// Already recorded completion for this ToolID.
@@ -321,8 +329,8 @@ func applyHookEventToState(st *port.HookSessionState, ev port.HookEvent, ts int6
 	case "stop":
 		st.PendingConfirm = false
 		st.PendingConfirmAt = 0
-		// Agy Stop respects fullyIdle: when explicitly false, keep running background tools/agents.
-		if strings.EqualFold(ev.HostID, "agy") && ev.FullyIdle != nil && !*ev.FullyIdle {
+		// Agy Stop respects fullyIdle: only clear when fullyIdle == true (protojson omits false -> nil).
+		if strings.EqualFold(ev.HostID, "agy") && (ev.FullyIdle == nil || !*ev.FullyIdle) {
 			return
 		}
 		for _, t := range st.ActiveTools {
