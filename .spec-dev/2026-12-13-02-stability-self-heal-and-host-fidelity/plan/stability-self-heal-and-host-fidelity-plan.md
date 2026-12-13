@@ -592,3 +592,8 @@
 ---
 
 ## 执行记录
+
+- **隔离工作区**：`/Users/maverick/workspace/agent-hud/.worktrees/feature/hud-v2-overhaul`（复用已有独立 worktree）
+- **开发分支**：`feature/hud-v2-overhaul`（起点提交：`5855138`）
+- **环境就绪**：Go `go1.27.5 darwin/arm64`，Node `v26.8.2`（零外部 TS 依赖），未运行开前测试。
+- **偏差与任务外发现**：（执行中补充）
