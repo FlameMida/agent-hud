@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="24" height="24" viewBox="0 0 24 24" xml:lang="en" role="img" aria-labelledby="title desc">
+<title id="title">context</title>
+<desc id="desc">agent-hud · context module</desc>
+<defs>
+
+</defs>
+<style>@media (prefers-color-scheme: dark){.hud-light{display:none}.hud-dark{display:inline}}</style>
+<g class="hud-light">
+<g transform="translate(0.000 0.000) scale(1.000000)"><rect x="1.2" y="2.6" width="21.6" height="18.8" rx="4.6" fill="#6942D5"/><rect x="5.0" y="12.5" width="3.2" height="5" rx="1.6" fill="#F9F7FF"/><rect x="10.4" y="6.5" width="3.2" height="11" rx="1.6" fill="#F9F7FF"/><rect x="15.8" y="9.5" width="3.2" height="8" rx="1.6" fill="#F9F7FF"/></g>
+</g>
+<g class="hud-dark" display="none">
+<g transform="translate(0.000 0.000) scale(1.000000)"><rect x="1.2" y="2.6" width="21.6" height="18.8" rx="4.6" fill="#B49AFF"/><rect x="5.0" y="12.5" width="3.2" height="5" rx="1.6" fill="#271D48"/><rect x="10.4" y="6.5" width="3.2" height="11" rx="1.6" fill="#271D48"/><rect x="15.8" y="9.5" width="3.2" height="8" rx="1.6" fill="#271D48"/></g>
+</g>
+</svg>

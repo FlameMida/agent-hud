@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="64" height="64" viewBox="0 0 64 64" xml:lang="en" role="img" aria-labelledby="title desc">
+<title id="title">agent-hud · Desk Console on light</title>
+<desc id="desc">Three keys, a terminal prompt and an orange dial.</desc>
+<defs>
+
+</defs>
+<g transform="translate(2.000 2.000) scale(1.395349)"><path d="M6 0H14Q20 0 20 6V14Q20 20 14 20H6Q0 20 0 14V6Q0 0 6 0ZM4 6L5.8 4.2L11.6 10L5.8 15.8L4 14L8 10ZM11 13H16.6V15.5H11Z" fill="#6942D5" fill-rule="evenodd"/><circle cx="33" cy="10" r="10" fill="#FC7839"/><rect x="0" y="23" width="20" height="20" rx="6" fill="#6942D5"/><rect x="23" y="23" width="20" height="20" rx="6" fill="#6942D5"/></g>
+
+</svg>

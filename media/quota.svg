@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="24" height="24" viewBox="0 0 24 24" xml:lang="en" role="img" aria-labelledby="title desc">
+<title id="title">quota</title>
+<desc id="desc">agent-hud · quota module</desc>
+<defs>
+
+</defs>
+<style>@media (prefers-color-scheme: dark){.hud-light{display:none}.hud-dark{display:inline}}</style>
+<g class="hud-light">
+<g transform="translate(0.000 0.000) scale(1.000000)"><path d="M3.7 18.3A9.5 9.5 0 1 1 20.3 18.3" fill="none" stroke="#251C4A" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 15L16 10" fill="none" stroke="#FC7839" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="15" r="2.55" fill="#FC7839"/></g>
+</g>
+<g class="hud-dark" display="none">
+<g transform="translate(0.000 0.000) scale(1.000000)"><path d="M3.7 18.3A9.5 9.5 0 1 1 20.3 18.3" fill="none" stroke="#F7F3FF" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 15L16 10" fill="none" stroke="#FFA25F" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="15" r="2.55" fill="#FFA25F"/></g>
+</g>
+</svg>
