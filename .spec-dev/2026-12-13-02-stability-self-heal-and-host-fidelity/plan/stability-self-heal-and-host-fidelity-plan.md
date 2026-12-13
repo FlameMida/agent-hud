@@ -423,7 +423,7 @@
   - `(*app.RenderService).RenderWithMeta(ctx context.Context, req port.RenderRequest) (port.RenderResult, error)`（实现 `port.RenderWithMetaUseCase`）
   - `(*app.RenderService).SetHookEventStore(store port.HookEventStore)`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - 修复并验证 `internal/adapter/outbound/storage/cache/session_snapshot_test.go`：注入 `baseTime` 时钟（解决 2026-12-07 在真实时钟过期问题）并补充 `TestAsyncSessionSnapshotSingleWriterOrderingAndPhysicalCap20`（旧请求晚完成不覆盖新序号、新增第 21 个会话磁盘物理文件立即 `<= 20`、`Flush` 排空最终帧）。
   - 在 `internal/app/v2_render_activity_quota_test.go` 编写：
     - `TestQuotaFourHostMatrixAndObservedAtNoRedrawRenewal`：覆盖 Agy 强 API 清空自带订阅桶且禁读写、Agy `unknown` 禁借用、Agy 账号 A/B 独立 `agy-<hash12>`、Claude↔Pi 与 Codex↔Pi 官方 Provider 共享、以及 Pi 纯重绘 6 分钟后准确过期而真实二次相同响应带更新 `ObservedAtUnix` 合法续期且 `ResetInSec` 动态递减。
@@ -432,24 +432,24 @@
     - `TestConditionalTranscriptBackfillRespectsNarrowPruning`：Agy 缺 `Used` 或仅缺 `Limit`（`Used=40201, Limit=0`）时条件触发补齐 `1000000` 与 `4.0%`；Claude 宽屏缺 effort 条件触发补齐；窄屏隐藏明细且上下文完整时仍零调用外部采集器。
     - `TestInspectRedactsTargetsAndHidesInternalAccountEmailHash`：`Inspect` 输出不含 `Bearer`/`dev@example.com` 且 `Quotas` 不暴露原始 `agy-<emailHash12>`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/outbound/storage/cache ./internal/app -run "TestSessionSnapshot|TestAsyncSessionSnapshot|TestQuotaFourHostMatrix|TestActivityMergeWatermark|TestFiveSecondTransient|TestConditionalTranscriptBackfill|TestInspectRedacts"`
   预期：`session_snapshot_test.go` 2026-12-07 失败、其余新增测试编译/断言失败。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 更新 `cache/quota_snapshot.go`：存储 `ObservedAtUnix` + `SavedAtUnix` + 每桶 `ResetAtUnix`；锁内按归一化内容哈希（基于 `QuotaBucket.Ratio` + 排序键 + 稳定 `ResetAtUnix`）与 `ObservedAtUnix` 判重，读时由 `ResetAtUnix` 动态重算 `ResetInSec` 并清冻结 `ResetText`。
   - 更新 `cache/session_snapshot.go`（注入 `nowFn`、新增文件立即 `prune()`、原地更新 `prune()` 限频 ≥60s）并新增 `session_snapshot_async.go`（深拷贝、单调 `Seq`、每会话单写者、64 键上限、`Flush/Close`）。
   - 实现 `app/activity_merge.go`（水位线事件 ID 合并 + Agy Hook 单一权威源 + 计算 `NextActivityExpiryUnixMs`）与 `app/render_service.go`（接入 `HookEventStore`、四宿主配额矩阵、`ReadOnly` 禁写盘/禁自定义段、`ctx.Err() != nil` 禁写、条件触发 `transcript.Collector`、通过 `ErrConfigRecoveredFromUndo` 渲染 undo 并挂五语恢复提示、`RenderWithMeta`）。
   - 更新 `domain/layout/segments.go`（`renderTools` 渲染运行中+宽限期内工具/MCP/已完成子代理芯片+`tools×N · mcp×M · agents×K`、`renderAgents` 仅 `Running > 0` 展示、`renderMCP` 解除历史错误永久锁红）、`app/preview_service.go`（固定 `previewNow` + 处理 `ErrConfigRecoveredFromUndo`）、`app/inspect_service.go` & `inbound/tui/inspect.go`（复用同一活动合并、脱敏 `Target`/输出、配额作用域展示脱敏标签、同步向 `preview_draft_and_inspect_test.go` 注入可控时钟）。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/adapter/outbound/storage/cache ./internal/domain/layout ./internal/app ./internal/adapter/inbound/tui && go vet ./...`
   预期：全部新增与既有测试（含 `TestNarrowHiddenSegmentsSkipExternalCollectors`、`TestRenderServiceDynamicGlobalCustomSegmentsAndWorkspaceBlock`、跨宿主配额测试与 `preview_draft_and_inspect_test.go`）全绿。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T09): add four-host quota matrix, ObservedAt/ResetAt, async snapshots, watermark activity merge, and 5s expiry"`
 
-红转绿记录：
+红转绿记录：先行红绿。红态：`cache` 与 `app` 新增测试因 `NewSessionSnapshotStoreWithClock`/`NewAsyncSessionSnapshotStore`/`SetHookEventStore`/`SetNowFn`/`RenderWithMeta` 未实现编译失败；实现后初跑发现 `agy/normalizer.go` 在无显式观测时间戳时误用真实墙钟 `time.Now()` 锚定 `QuotaObservedAtUnix` 导致可控时钟校验负龄，已改为留空由 `RenderService` 统一时钟锚定；绿态：`cache`/`layout`/`agy`/`app`/`tui`/`internal` 6 包 78/78 测试（含 `-race` 与架构边界测试）+ `go vet ./...` 全绿。
 
 ---
 

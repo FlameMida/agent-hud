@@ -4,14 +4,17 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
@@ -20,6 +23,7 @@ const (
 	sessionDedupeWindow     = 5 * time.Second
 	sessionMaxCount         = 20
 	sessionRetentionMaxAge  = 24 * time.Hour
+	sessionInPlacePruneMin  = 60 * time.Second
 	sessionSnapshotSchemaV1 = 1
 )
 
@@ -38,12 +42,33 @@ type sessionHashPayload struct {
 // SessionSnapshotStore persists recent render snapshots under <cacheDir>/sessions/
 // with 0600 atomic writes, 5s content-hash dedupe, max 20 sessions, and 24h pruning.
 type SessionSnapshotStore struct {
-	cacheDir string
+	cacheDir  string
+	nowFn     func() time.Time
+	pruneMu   sync.Mutex
+	lastPrune time.Time
 }
 
-// NewSessionSnapshotStore creates a SessionSnapshotStore rooted at cacheDir.
+// NewSessionSnapshotStore creates a SessionSnapshotStore rooted at cacheDir using time.Now.
 func NewSessionSnapshotStore(cacheDir string) *SessionSnapshotStore {
-	return &SessionSnapshotStore{cacheDir: cacheDir}
+	return NewSessionSnapshotStoreWithClock(cacheDir, time.Now)
+}
+
+// NewSessionSnapshotStoreWithClock creates a SessionSnapshotStore with an injectable clock.
+func NewSessionSnapshotStoreWithClock(cacheDir string, nowFn func() time.Time) *SessionSnapshotStore {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &SessionSnapshotStore{
+		cacheDir: cacheDir,
+		nowFn:    nowFn,
+	}
+}
+
+func (s *SessionSnapshotStore) now() time.Time {
+	if s != nil && s.nowFn != nil {
+		return s.nowFn()
+	}
+	return time.Now()
 }
 
 func (s *SessionSnapshotStore) sessionsDir() string {
@@ -76,15 +101,17 @@ func computeSnapshotContentHash(snap port.SessionSnapshot) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// SaveIfChanged persists snap atomically when content changed or >= 5s elapsed, enforcing cap=20 and 24h TTL.
+// SaveIfChanged persists snap atomically when content changed or >= 5s elapsed,
+// redacting sensitive targets before storage and enforcing physical cap=20 immediately on new sessions.
 func (s *SessionSnapshotStore) SaveIfChanged(snap port.SessionSnapshot, now time.Time) error {
 	if s == nil || s.cacheDir == "" {
 		return nil
 	}
 	if now.IsZero() {
-		now = time.Now()
+		now = s.now()
 	}
 	nowUTC := now.UTC()
+	snap = cloneAndRedactSessionSnapshot(snap)
 	if snap.SchemaVersion <= 0 {
 		snap.SchemaVersion = sessionSnapshotSchemaV1
 	}
@@ -100,7 +127,13 @@ func (s *SessionSnapshotStore) SaveIfChanged(snap port.SessionSnapshot, now time
 	contentHash := computeSnapshotContentHash(snap)
 	path := s.snapshotPath(snap.HostID, snap.SessionID)
 
-	if raw, err := os.ReadFile(path); err == nil {
+	isNewFile := false
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			isNewFile = true
+		}
+	} else {
 		var prev storedSessionSnapshot
 		if json.Unmarshal(raw, &prev) == nil && prev.ContentHash == contentHash {
 			elapsed := nowUTC.Sub(time.Unix(prev.CapturedAtUnix, 0).UTC())
@@ -121,8 +154,20 @@ func (s *SessionSnapshotStore) SaveIfChanged(snap port.SessionSnapshot, now time
 	if err := writeAtomic0600(path, encoded); err != nil {
 		return err
 	}
-	s.prune(nowUTC)
+	s.maybePrune(nowUTC, isNewFile)
 	return nil
+}
+
+func (s *SessionSnapshotStore) maybePrune(nowUTC time.Time, force bool) {
+	s.pruneMu.Lock()
+	shouldRun := force || s.lastPrune.IsZero() || nowUTC.Sub(s.lastPrune) >= sessionInPlacePruneMin
+	if shouldRun {
+		s.lastPrune = nowUTC
+	}
+	s.pruneMu.Unlock()
+	if shouldRun {
+		s.prune(nowUTC)
+	}
 }
 
 // LoadLatest returns the most recent non-expired snapshot matching optional hostFilter and sessionID.
@@ -132,7 +177,7 @@ func (s *SessionSnapshotStore) LoadLatest(hostFilter, sessionID string) (port.Se
 	}
 	hf := strings.ToLower(strings.TrimSpace(hostFilter))
 	sf := strings.TrimSpace(sessionID)
-	nowUTC := time.Now().UTC()
+	nowUTC := s.now().UTC()
 
 	records := s.readAllSorted()
 	for _, rec := range records {
@@ -231,4 +276,106 @@ func (s *SessionSnapshotStore) prune(nowUTC time.Time) {
 		}
 		kept++
 	}
+}
+
+func cloneSessionSnapshot(snap port.SessionSnapshot) port.SessionSnapshot {
+	cp := snap
+	st := snap.State
+	if st.Quotas != nil {
+		st.Quotas = append([]hud.QuotaBucket(nil), st.Quotas...)
+	}
+	if st.Git != nil {
+		g := *st.Git
+		st.Git = &g
+	}
+	if st.Tokens != nil {
+		t := *st.Tokens
+		if t.CacheRatio != nil {
+			cr := *t.CacheRatio
+			t.CacheRatio = &cr
+		}
+		st.Tokens = &t
+	}
+	if st.Cost != nil {
+		c := *st.Cost
+		st.Cost = &c
+	}
+	if st.Tools != nil {
+		st.Tools = append([]hud.ToolChip(nil), st.Tools...)
+	}
+	if st.Activity != nil {
+		a := *st.Activity
+		if a.TranscriptSeenIDs != nil {
+			a.TranscriptSeenIDs = append([]string(nil), a.TranscriptSeenIDs...)
+		}
+		st.Activity = &a
+	}
+	if st.Agents != nil {
+		a := *st.Agents
+		if a.Roles != nil {
+			a.Roles = append([]string(nil), a.Roles...)
+		}
+		if a.Items != nil {
+			a.Items = append([]hud.AgentItem(nil), a.Items...)
+		}
+		st.Agents = &a
+	}
+	if st.Tasks != nil {
+		t := *st.Tasks
+		if t.Items != nil {
+			t.Items = append([]hud.TaskItem(nil), t.Items...)
+		}
+		st.Tasks = &t
+	}
+	if st.MCP != nil {
+		m := *st.MCP
+		st.MCP = &m
+	}
+	if st.Env != nil {
+		e := *st.Env
+		st.Env = &e
+	}
+	if st.Memory != nil {
+		m := *st.Memory
+		st.Memory = &m
+	}
+	if st.Session != nil {
+		se := *st.Session
+		st.Session = &se
+	}
+	if st.Custom != nil {
+		cm := make(map[string]string, len(st.Custom))
+		for k, v := range st.Custom {
+			cm[k] = v
+		}
+		st.Custom = cm
+	}
+	cp.State = st
+	return cp
+}
+
+func cloneAndRedactSessionSnapshot(snap port.SessionSnapshot) port.SessionSnapshot {
+	cp := cloneSessionSnapshot(snap)
+	for i := range cp.State.Tools {
+		cp.State.Tools[i].Name = layout.RedactSensitive(cp.State.Tools[i].Name)
+		cp.State.Tools[i].Target = layout.RedactSensitive(cp.State.Tools[i].Target)
+	}
+	if cp.State.Tasks != nil {
+		for i := range cp.State.Tasks.Items {
+			cp.State.Tasks.Items[i].Text = layout.RedactSensitive(cp.State.Tasks.Items[i].Text)
+		}
+	}
+	if cp.State.Agents != nil {
+		for i := range cp.State.Agents.Roles {
+			cp.State.Agents.Roles[i] = layout.RedactSensitive(cp.State.Agents.Roles[i])
+		}
+		for i := range cp.State.Agents.Items {
+			cp.State.Agents.Items[i].Role = layout.RedactSensitive(cp.State.Agents.Items[i].Role)
+		}
+	}
+	if cp.State.Session != nil {
+		cp.State.Session.Title = layout.RedactSensitive(cp.State.Session.Title)
+		cp.State.Session.AccountEmailHash = ""
+	}
+	return cp
 }

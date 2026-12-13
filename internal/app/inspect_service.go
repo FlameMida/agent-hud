@@ -17,6 +17,7 @@ type InspectService struct {
 	collectors  []port.Collector
 	ledger      port.LedgerStore
 	quotaSnap   port.QuotaSnapshotStore
+	hookStore   port.HookEventStore
 	nowFn       func() time.Time
 }
 
@@ -33,6 +34,18 @@ func NewInspectService(
 		ledger:      ledger,
 		quotaSnap:   quotaSnap,
 		nowFn:       time.Now,
+	}
+}
+
+// SetHookEventStore configures optional lightweight per-session CC/Agy hook sidecar reads.
+func (s *InspectService) SetHookEventStore(store port.HookEventStore) {
+	s.hookStore = store
+}
+
+// SetNowFn overrides the clock source (primarily for deterministic testing).
+func (s *InspectService) SetNowFn(fn func() time.Time) {
+	if fn != nil {
+		s.nowFn = fn
 	}
 }
 
@@ -98,6 +111,12 @@ func (s *InspectService) Inspect(ctx context.Context, req port.InspectRequest) (
 			}
 		}
 		s.supplementState(ctx, &state)
+		if s.hookStore != nil && state.HostID != "" && strings.TrimSpace(state.Workspace.SessionID) != "" {
+			if hs, ok := s.hookStore.LoadFresh(state.HostID, state.Workspace.SessionID, now); ok {
+				mergeHookActivity(&state, &hs)
+			}
+		}
+		redactCanonicalState(&state)
 		age := now.Unix() - snap.CapturedAtUnix
 		if age < 0 {
 			age = 0
@@ -120,6 +139,7 @@ func (s *InspectService) Inspect(ctx context.Context, req port.InspectRequest) (
 			state.Workspace.ProjectName = filepath.Base(cwd)
 		}
 		s.supplementState(ctx, &state)
+		redactCanonicalState(&state)
 		report.FallbackEmpty = true
 		report.HostID = state.HostID
 		report.CWD = cwd
@@ -135,7 +155,7 @@ func (s *InspectService) Inspect(ctx context.Context, req port.InspectRequest) (
 		}
 	}
 	if s.quotaSnap != nil {
-		report.Quotas = s.quotaSnap.ListAll(now)
+		report.Quotas = maskScopedQuotaSnapshots(s.quotaSnap.ListAll(now))
 	}
 
 	return report, nil

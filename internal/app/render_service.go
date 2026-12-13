@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"time"
 
@@ -14,6 +15,14 @@ import (
 
 const collectorBudget = 700 * time.Millisecond
 
+type observedQuotaSnapshotStore interface {
+	SaveObserved(scopeKey string, quotas []hud.QuotaBucket, observedAt, now time.Time) error
+}
+
+type quotaSnapshotTTLProvider interface {
+	TTL() time.Duration
+}
+
 // RenderService orchestrates host normalization, lazy collector scheduling, layout building, and emission.
 type RenderService struct {
 	hosts         map[string]port.HostNormalizer
@@ -23,6 +32,7 @@ type RenderService struct {
 	ledger        port.LedgerStore
 	quotaSnap     port.QuotaSnapshotStore
 	sessionSnap   port.SessionSnapshotStore
+	hookStore     port.HookEventStore
 	builder       *layout.Builder
 	emitter       port.TargetEmitter
 	namedEmitters map[string]port.TargetEmitter
@@ -67,6 +77,18 @@ func (s *RenderService) SetSessionSnapshotStore(store port.SessionSnapshotStore)
 	s.sessionSnap = store
 }
 
+// SetHookEventStore configures optional lightweight per-session CC/Agy hook sidecar reads.
+func (s *RenderService) SetHookEventStore(store port.HookEventStore) {
+	s.hookStore = store
+}
+
+// SetNowFn overrides the clock source (primarily for deterministic testing).
+func (s *RenderService) SetNowFn(fn func() time.Time) {
+	if fn != nil {
+		s.nowFn = fn
+	}
+}
+
 // SetNamedEmitter registers an additional named TargetEmitter (e.g., "uitree", "ansi").
 func (s *RenderService) SetNamedEmitter(format string, e port.TargetEmitter) {
 	key := strings.ToLower(strings.TrimSpace(format))
@@ -105,6 +127,13 @@ func (s *RenderService) selectEmitter(hostID, requestedFormat string) port.Targe
 
 // Render executes a single HUD render pass with narrow-aware lazy collector pruning and zero-failure fallback.
 func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]byte, error) {
+	res, err := s.RenderWithMeta(ctx, req)
+	return res.Output, err
+}
+
+// RenderWithMeta executes a single HUD render pass and returns both emitted bytes and
+// render-derived scheduling metadata (such as NextActivityExpiryUnixMs for transient chips).
+func (s *RenderService) RenderWithMeta(ctx context.Context, req port.RenderRequest) (port.RenderResult, error) {
 	hostID := strings.ToLower(strings.TrimSpace(req.HostID))
 	norm := s.hosts[hostID]
 
@@ -124,12 +153,16 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 		prelimState.Workspace.CWD = cwd
 	}
 
-	// 2. Load effective config; fall back to default "full" preset on syntax error.
+	// 2. Load effective config; honor undo-recovered global profile or fall back to "full" preset on error.
 	profile, _ := config.PresetProfile("full")
 	configCorrupted := false
+	configRecoveredFromUndo := false
 	if s.cfgStore != nil {
 		loaded, _, err := s.cfgStore.LoadEffective(cwd, req.ConfigPath)
-		if err != nil {
+		if errors.Is(err, port.ErrConfigRecoveredFromUndo) {
+			configRecoveredFromUndo = true
+			profile = loaded
+		} else if err != nil {
 			configCorrupted = true
 			profile, _ = config.PresetProfile("full")
 		} else {
@@ -163,24 +196,28 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 	effectiveRows := effProfile.EffectiveRows(hostID, widthBudget)
 	activeSet := collectActiveSegments(effectiveRows)
 
-	// 5. Concurrently execute ONLY collectors whose RequiredBy() intersects activeSet,
-	//    with per-goroutine panic recovery and an overall bounded collector deadline.
+	// 5. Concurrently execute ONLY collectors whose RequiredBy() intersects activeSet
+	//    (plus conditional transcript backfill exceptions), skipping all external collectors
+	//    and custom commands when ReadOnly is set (e.g., doctor smoke render).
 	var activeCollectors []port.Collector
-	for _, col := range s.collectors {
-		if col == nil {
-			continue
+	hasDynamicCustom := false
+	if !req.ReadOnly {
+		for _, col := range s.collectors {
+			if col == nil {
+				continue
+			}
+			if hasSegmentOverlap(col.RequiredBy(), activeSet) ||
+				(col.Name() == "transcript" && shouldConditionallyRunTranscript(hostID, state, effProfile, activeSet, widthBudget)) {
+				activeCollectors = append(activeCollectors, col)
+			}
 		}
-		if hasSegmentOverlap(col.RequiredBy(), activeSet) {
-			activeCollectors = append(activeCollectors, col)
-		}
+		hasDynamicCustom = s.customRunner != nil && len(effProfile.CustomSegments) > 0 && hasAnyCustomActive(effProfile.CustomSegments, activeSet)
 	}
-
-	hasDynamicCustom := s.customRunner != nil && len(effProfile.CustomSegments) > 0 && hasAnyCustomActive(effProfile.CustomSegments, activeSet)
 
 	if len(activeCollectors) > 0 || hasDynamicCustom {
 		budget := collectorBudget
 		if dl, ok := ctx.Deadline(); ok {
-			// Reserve 120ms headroom for layout, emission, and snapshot/ledger persistence inside tight caller deadlines (e.g. MCP 1s limit).
+			// Reserve 120ms headroom for layout, emission, and snapshot/ledger persistence inside tight caller deadlines.
 			rem := time.Until(dl) - 120*time.Millisecond
 			if rem < 50*time.Millisecond {
 				rem = 50 * time.Millisecond
@@ -284,39 +321,28 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 		}
 	}
 
-	// 6. Cross-host provider-scoped quota snapshot & host-namespaced daily/weekly cost ledger.
-	// Skip disk writes if the caller explicitly canceled ctx (e.g. SIGTERM).
+	// Fill missing Context.Limit from static model table when Used > 0 and Limit == 0.
+	applyContextWindowFallback(&state)
+
+	// 6. Merge Hook sidecar, anchor render clock, apply four-host quota access matrix, and update ledger/snapshots.
 	now := s.nowFn()
-	ctxCanceled := errors.Is(ctx.Err(), context.Canceled)
-	if s.quotaSnap != nil {
-		prov := hud.CanonicalProvider(hostID, state.Model.Provider, state.Model.ID)
-		if len(state.Quotas) > 0 {
-			if !ctxCanceled {
-				if prov != "" {
-					_ = s.quotaSnap.Save("provider-"+prov, state.Quotas, now)
-					if hostID == "claude" {
-						_ = s.quotaSnap.Save(hostID, state.Quotas, now)
-					}
-				} else {
-					_ = s.quotaSnap.Save(hostID, state.Quotas, now)
-				}
-			}
-		} else if _, wantQuota := activeSet["quota"]; wantQuota {
-			if prov != "" {
-				if fresh, ok := s.quotaSnap.LoadFresh("provider-"+prov, now); ok {
-					state.Quotas = fresh
-				} else if hostID == "claude" {
-					if fresh, ok := s.quotaSnap.LoadFresh(hostID, now); ok {
-						state.Quotas = fresh
-					}
-				}
-			} else if fresh, ok := s.quotaSnap.LoadFresh(hostID, now); ok {
-				state.Quotas = fresh
-			}
+	nowMs := now.UnixMilli()
+	state.NowUnixMs = nowMs
+
+	if s.hookStore != nil && !req.ReadOnly && hostID != "" && strings.TrimSpace(state.Workspace.SessionID) != "" {
+		if hs, ok := s.hookStore.LoadFresh(hostID, state.Workspace.SessionID, now); ok {
+			mergeHookActivity(&state, &hs)
 		}
 	}
 
-	if s.ledger != nil && !ctxCanceled && state.Cost != nil && state.Cost.HasSession {
+	nextExpiryMs := computeNextActivityExpiry(&state, activeSet, nowMs, effProfile.ActivityRetentionSecValue())
+
+	// Skip ALL disk writes when ReadOnly is set or ctx is canceled/expired (Canceled OR DeadlineExceeded).
+	skipWrites := req.ReadOnly || ctx.Err() != nil
+
+	s.applyQuotaAccessMatrix(&state, hostID, activeSet, now, skipWrites)
+
+	if s.ledger != nil && !skipWrites && state.Cost != nil && state.Cost.HasSession {
 		if _, wantCost := activeSet["cost"]; wantCost && (effProfile.ShowDailyEnabled() || effProfile.ShowWeeklyEnabled()) {
 			sid := strings.TrimSpace(state.Workspace.SessionID)
 			if sid == "" {
@@ -335,9 +361,8 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 		}
 	}
 
-	// Persist lightweight session snapshot for `agent-hud inspect` on non-smoke renders.
-	// Any persistence error is silently ignored so render never fails or blocks.
-	if s.sessionSnap != nil && !req.SkipSnapshot && !ctxCanceled {
+	// Persist lightweight session snapshot for `agent-hud inspect` on non-smoke, writable renders.
+	if s.sessionSnap != nil && !req.SkipSnapshot && !skipWrites {
 		_ = s.sessionSnap.SaveIfChanged(port.SessionSnapshot{
 			SchemaVersion:  1,
 			CapturedAtUnix: now.UTC().Unix(),
@@ -348,9 +373,17 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 		}, now)
 	}
 
-	// 7. Build LayoutIR and attach config recovery notice if global/workspace JSONC was corrupted.
+	// 7. Build LayoutIR and attach config recovery notice if global/workspace JSONC was invalid.
 	ir := s.builder.Build(state, effProfile, widthBudget)
-	if configCorrupted {
+	if configRecoveredFromUndo {
+		notice := "Config error, recovered from undo backup. Run `agent-hud doctor --fix` to restore."
+		if s.tr != nil {
+			if localized := s.tr.HUD(effProfile.Locale, effProfile.HUDLocale, "hud.config_undo_recovered_notice", nil); localized != "" && localized != "hud.config_undo_recovered_notice" {
+				notice = localized
+			}
+		}
+		ir.Notice = notice
+	} else if configCorrupted {
 		notice := "Config error, using defaults. Type /agent-hud to fix config."
 		if s.tr != nil {
 			if localized := s.tr.HUD(effProfile.Locale, effProfile.HUDLocale, "hud.config_error_notice", nil); localized != "" && localized != "hud.config_error_notice" {
@@ -362,13 +395,161 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 
 	targetEmitter := s.selectEmitter(hostID, req.Format)
 	if targetEmitter == nil {
-		return nil, nil
+		return port.RenderResult{NextActivityExpiryUnixMs: nextExpiryMs}, nil
 	}
 	out, err := targetEmitter.Emit(ir, effProfile.EffectiveTheme(), widthBudget)
 	if err != nil {
-		return nil, nil
+		return port.RenderResult{NextActivityExpiryUnixMs: nextExpiryMs}, nil
 	}
-	return out, nil
+	return port.RenderResult{
+		Output:                   out,
+		NextActivityExpiryUnixMs: nextExpiryMs,
+	}, nil
+}
+
+func (s *RenderService) applyQuotaAccessMatrix(
+	state *hud.CanonicalState,
+	hostID string,
+	activeSet map[string]struct{},
+	now time.Time,
+	skipWrites bool,
+) {
+	// Agy strong/weak API/BYOM mode clears inline subscription buckets and forbids snapshot read/write.
+	if hostID == "agy" && strings.EqualFold(strings.TrimSpace(state.BillingMode), "api") {
+		state.Quotas = nil
+		return
+	}
+
+	ttl := 5 * time.Minute
+	if tp, ok := s.quotaSnap.(quotaSnapshotTTLProvider); ok && tp.TTL() > 0 {
+		ttl = tp.TTL()
+	}
+
+	nowUTC := now.UTC()
+	nowUnix := nowUTC.Unix()
+
+	// Enforce consistent ObservedAtUnix TTL and dynamic ResetInSec recalculation on in-memory echoed quotas.
+	if len(state.Quotas) > 0 && state.QuotaObservedAtUnix > 0 {
+		age := nowUTC.Sub(time.Unix(state.QuotaObservedAtUnix, 0).UTC())
+		if age > ttl {
+			state.Quotas = nil
+		} else {
+			for i := range state.Quotas {
+				if state.Quotas[i].ResetAtUnix > 0 {
+					rem := state.Quotas[i].ResetAtUnix - nowUnix
+					if rem < 0 {
+						rem = 0
+					}
+					state.Quotas[i].ResetInSec = rem
+					state.Quotas[i].ResetText = ""
+				}
+			}
+		}
+	}
+
+	if s.quotaSnap == nil {
+		return
+	}
+
+	emailHash := ""
+	if state.Session != nil {
+		emailHash = state.Session.AccountEmailHash
+	}
+	scopeKey := hud.QuotaScopeKey(hostID, state.Model.Provider, state.Model.ID, state.BillingMode, emailHash)
+	if scopeKey == "" {
+		// Isolated API mode, unknown Agy billing mode, or third-party gateway: never read/write shared snapshots.
+		return
+	}
+
+	if len(state.Quotas) > 0 {
+		if !skipWrites {
+			obsAt := nowUTC
+			if state.QuotaObservedAtUnix > 0 {
+				obsAt = time.Unix(state.QuotaObservedAtUnix, 0).UTC()
+			}
+			saveQuotaWithObserved(s.quotaSnap, scopeKey, state.Quotas, obsAt, nowUTC)
+			if hostID == "claude" && scopeKey == "provider-anthropic" {
+				saveQuotaWithObserved(s.quotaSnap, "claude", state.Quotas, obsAt, nowUTC)
+			}
+		}
+		return
+	}
+
+	if _, wantQuota := activeSet["quota"]; wantQuota {
+		if fresh, ok := s.quotaSnap.LoadFresh(scopeKey, nowUTC); ok {
+			state.Quotas = fresh
+		} else if hostID == "claude" && scopeKey == "provider-anthropic" {
+			if fresh, ok := s.quotaSnap.LoadFresh("claude", nowUTC); ok {
+				state.Quotas = fresh
+			}
+		}
+	}
+}
+
+func saveQuotaWithObserved(store port.QuotaSnapshotStore, scopeKey string, quotas []hud.QuotaBucket, observedAt, now time.Time) {
+	if obsStore, ok := store.(observedQuotaSnapshotStore); ok {
+		_ = obsStore.SaveObserved(scopeKey, quotas, observedAt, now)
+		return
+	}
+	_ = store.Save(scopeKey, quotas, now)
+}
+
+func shouldConditionallyRunTranscript(
+	hostID string,
+	state hud.CanonicalState,
+	effProfile config.Profile,
+	activeSet map[string]struct{},
+	widthBudget int,
+) bool {
+	hasSource := strings.TrimSpace(state.Workspace.TranscriptPath) != "" ||
+		(hostID == "agy" && strings.TrimSpace(state.Workspace.SessionID) != "")
+	if !hasSource {
+		return false
+	}
+	if hostID == "agy" {
+		if _, wantCtx := activeSet["context"]; wantCtx && (state.Context.Used == 0 || state.Context.Limit == 0) {
+			return true
+		}
+		if _, wantQuota := activeSet["quota"]; wantQuota && strings.TrimSpace(state.BillingMode) == "" {
+			return true
+		}
+	}
+	if hostID == "claude" && !effProfile.IsNarrow(widthBudget) {
+		if _, wantModel := activeSet["model"]; wantModel &&
+			state.Model.Effort == "" &&
+			!state.Model.ExplicitEffortDisabled &&
+			strings.TrimSpace(state.Workspace.TranscriptPath) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func applyContextWindowFallback(state *hud.CanonicalState) {
+	if state == nil || state.Context.Used <= 0 {
+		return
+	}
+	if state.Context.Limit == 0 {
+		lim := hud.DefaultContextWindow(state.Model.ID)
+		if lim == 0 {
+			lim = hud.DefaultContextWindow(state.Model.DisplayName)
+		}
+		if lim > 0 {
+			state.Context.Limit = lim
+			state.Context.HasLimit = true
+		}
+	}
+	if state.Context.Limit > 0 && !state.Context.HasPct {
+		pct := float64(state.Context.Used) * 100.0 / float64(state.Context.Limit)
+		if pct > 100 {
+			pct = 100
+		}
+		state.Context.UsedPct = math.Round(pct*10) / 10
+		state.Context.HasPct = true
+	}
+	if state.Context.Unit == "" {
+		state.Context.Unit = "tokens"
+	}
 }
 
 func collectActiveSegments(rows []config.RowSpec) map[string]struct{} {
@@ -402,18 +583,51 @@ func hasAnyCustomActive(specs map[string]config.CustomSegmentSpec, active map[st
 	return false
 }
 
-// cloneStateForCollector passes only read-only input context to each collector goroutine
-// so unrelated collectors never carry stale output fields (like Tokens) back into mergeCollectorResult.
+// cloneStateForCollector passes only read-only value input context to each collector goroutine
+// so unrelated collectors never carry stale pointer output fields (like Tokens) back into mergeCollectorResult.
 func cloneStateForCollector(s hud.CanonicalState) hud.CanonicalState {
 	return hud.CanonicalState{
 		HostID:      s.HostID,
 		WidthBudget: s.WidthBudget,
+		BillingMode: s.BillingMode,
+		Model:       s.Model,
+		Context:     s.Context,
 		Workspace:   s.Workspace,
 		DurationSec: s.DurationSec,
 	}
 }
 
 func mergeCollectorResult(dst, src *hud.CanonicalState) {
+	if dst.Workspace.TranscriptPath == "" && src.Workspace.TranscriptPath != "" {
+		dst.Workspace.TranscriptPath = src.Workspace.TranscriptPath
+	}
+	if strings.EqualFold(src.BillingMode, "api") && !strings.EqualFold(dst.BillingMode, "api") {
+		dst.BillingMode = "api"
+		if strings.EqualFold(dst.HostID, "agy") {
+			dst.Quotas = nil
+		}
+	}
+	if dst.Context.Used == 0 && src.Context.Used > 0 {
+		dst.Context.Used = src.Context.Used
+	}
+	if dst.Context.Limit == 0 && src.Context.Limit > 0 {
+		dst.Context.Limit = src.Context.Limit
+		dst.Context.HasLimit = src.Context.HasLimit
+	}
+	if !dst.Context.HasPct && src.Context.HasPct {
+		dst.Context.UsedPct = src.Context.UsedPct
+		dst.Context.HasPct = true
+	}
+	if dst.Context.Unit == "" && src.Context.Unit != "" {
+		dst.Context.Unit = src.Context.Unit
+	}
+	if src.Model.ExplicitEffortDisabled && !dst.Model.ExplicitEffortDisabled {
+		dst.Model.ExplicitEffortDisabled = true
+		dst.Model.Effort = ""
+	} else if dst.Model.Effort == "" && !dst.Model.ExplicitEffortDisabled && src.Model.Effort != "" {
+		dst.Model.Effort = src.Model.Effort
+	}
+
 	if src.Git != nil {
 		g := *src.Git
 		dst.Git = &g
@@ -452,6 +666,32 @@ func mergeCollectorResult(dst, src *hud.CanonicalState) {
 	}
 	if len(src.Tools) > 0 {
 		dst.Tools = append([]hud.ToolChip(nil), src.Tools...)
+	}
+	if src.Activity != nil {
+		a := *src.Activity
+		if a.TranscriptSeenIDs != nil {
+			a.TranscriptSeenIDs = append([]string(nil), src.Activity.TranscriptSeenIDs...)
+		}
+		if dst.Activity == nil {
+			dst.Activity = &a
+		} else {
+			if a.ToolsCompleted > dst.Activity.ToolsCompleted {
+				dst.Activity.ToolsCompleted = a.ToolsCompleted
+			}
+			if a.MCPCompleted > dst.Activity.MCPCompleted {
+				dst.Activity.MCPCompleted = a.MCPCompleted
+			}
+			if a.MCPErrors > dst.Activity.MCPErrors {
+				dst.Activity.MCPErrors = a.MCPErrors
+			}
+			if a.AgentsCompleted > dst.Activity.AgentsCompleted {
+				dst.Activity.AgentsCompleted = a.AgentsCompleted
+			}
+			if a.TranscriptLastTsMs > dst.Activity.TranscriptLastTsMs {
+				dst.Activity.TranscriptLastTsMs = a.TranscriptLastTsMs
+				dst.Activity.TranscriptSeenIDs = a.TranscriptSeenIDs
+			}
+		}
 	}
 	if src.Agents != nil {
 		if dst.Agents == nil || len(src.Agents.Items) > 0 || src.Agents.Total > dst.Agents.Total || src.Agents.Running != dst.Agents.Running {
@@ -518,3 +758,8 @@ func mergeCollectorResult(dst, src *hud.CanonicalState) {
 		}
 	}
 }
+
+var (
+	_ port.RenderUseCase         = (*RenderService)(nil)
+	_ port.RenderWithMetaUseCase = (*RenderService)(nil)
+)

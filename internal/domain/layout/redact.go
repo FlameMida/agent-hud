@@ -31,7 +31,7 @@ func RedactSensitive(s string) string {
 		return ""
 	}
 
-	s = reBearerAuth.ReplaceAllString(s, "$1 ***")
+	s = reBearerAuth.ReplaceAllString(s, "***")
 	s = reJWTToken.ReplaceAllString(s, "***")
 	s = reAPIKeys.ReplaceAllString(s, "***")
 	s = reQueryKey.ReplaceAllString(s, "${1}***")

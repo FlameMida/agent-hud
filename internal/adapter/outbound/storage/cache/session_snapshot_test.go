@@ -1,9 +1,12 @@
 package cache_test
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,8 +30,8 @@ func TestSessionSnapshotDedupeCap20AndPrune24h(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	store := cache.NewSessionSnapshotStore(cacheDir)
 	baseTime := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	store := cache.NewSessionSnapshotStoreWithClock(cacheDir, func() time.Time { return baseTime })
 
 	// 1. Save initial snapshot and verify 5s dedupe skips write when content hash unchanged.
 	snap1 := port.SessionSnapshot{
@@ -108,5 +111,114 @@ func TestSessionSnapshotDedupeCap20AndPrune24h(t *testing.T) {
 	}
 	if _, err := os.Stat(bucketFile); err != nil {
 		t.Fatalf("buckets/git/keep.json should be untouched: %v", err)
+	}
+}
+
+type delayedSnapshotStore struct {
+	inner     port.SessionSnapshotStore
+	mu        sync.Mutex
+	delayOnce map[string]time.Duration
+}
+
+func (d *delayedSnapshotStore) SaveIfChanged(snap port.SessionSnapshot, now time.Time) error {
+	d.mu.Lock()
+	delay := d.delayOnce[snap.State.Model.DisplayName]
+	delete(d.delayOnce, snap.State.Model.DisplayName)
+	d.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	return d.inner.SaveIfChanged(snap, now)
+}
+
+func (d *delayedSnapshotStore) LoadLatest(hostFilter, sessionID string) (port.SessionSnapshot, bool) {
+	return d.inner.LoadLatest(hostFilter, sessionID)
+}
+
+func (d *delayedSnapshotStore) List(now time.Time) []port.SessionSnapshot {
+	return d.inner.List(now)
+}
+
+func TestAsyncSessionSnapshotSingleWriterOrderingAndPhysicalCap20(t *testing.T) {
+	cacheDir := t.TempDir()
+	baseTime := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	now := baseTime
+	clock := func() time.Time { return now }
+
+	diskStore := cache.NewSessionSnapshotStoreWithClock(cacheDir, clock)
+	slowInner := &delayedSnapshotStore{
+		inner:     diskStore,
+		delayOnce: map[string]time.Duration{"Frame-1": 60 * time.Millisecond},
+	}
+	asyncStore := cache.NewAsyncSessionSnapshotStore(slowInner, clock)
+
+	// 1. Submit Frame-1 (slow), then Frame-2 and Frame-3 rapidly for the same session.
+	//    Single-writer coalescing + monotonic Seq MUST ensure Frame-3 is final and Frame-1 never overwrites it.
+	seq1 := asyncStore.NextSeq()
+	seq2 := asyncStore.NextSeq()
+	seq3 := asyncStore.NextSeq()
+
+	makeSnap := func(sid, model string, ts time.Time) port.SessionSnapshot {
+		return port.SessionSnapshot{
+			HostID:         "codex",
+			SessionID:      sid,
+			CapturedAtUnix: ts.Unix(),
+			State: hud.CanonicalState{
+				HostID: "codex",
+				Model:  hud.ModelInfo{DisplayName: model},
+			},
+		}
+	}
+
+	if err := asyncStore.SaveWithSeq(seq1, makeSnap("s-order", "Frame-1", baseTime), baseTime); err != nil {
+		t.Fatalf("SaveWithSeq(seq1) failed: %v", err)
+	}
+	if err := asyncStore.SaveWithSeq(seq3, makeSnap("s-order", "Frame-3", baseTime.Add(2*time.Second)), baseTime.Add(2*time.Second)); err != nil {
+		t.Fatalf("SaveWithSeq(seq3) failed: %v", err)
+	}
+	// Late arrival of older seq2 MUST be rejected and never overwrite seq3.
+	if err := asyncStore.SaveWithSeq(seq2, makeSnap("s-order", "Frame-2-STALE", baseTime.Add(1*time.Second)), baseTime.Add(1*time.Second)); err != nil {
+		t.Fatalf("SaveWithSeq(seq2) returned unexpected error: %v", err)
+	}
+
+	flushCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := asyncStore.FlushContext(flushCtx); err != nil {
+		t.Fatalf("FlushContext failed: %v", err)
+	}
+
+	got, ok := asyncStore.LoadLatest("codex", "s-order")
+	if !ok {
+		t.Fatalf("expected s-order snapshot after FlushContext")
+	}
+	if got.State.Model.DisplayName != "Frame-3" {
+		t.Fatalf("final persisted frame = %q, want Frame-3 (older seq must not overwrite newer)", got.State.Model.DisplayName)
+	}
+
+	// 2. Adding 21+ distinct sessions MUST immediately prune physical files on disk to <= 20.
+	for i := 1; i <= 22; i++ {
+		ts := baseTime.Add(time.Duration(10+i) * time.Second)
+		if err := asyncStore.SaveIfChanged(makeSnap(fmt.Sprintf("cap-%02d", i), fmt.Sprintf("Model-%02d", i), ts), ts); err != nil {
+			t.Fatalf("SaveIfChanged cap-%02d failed: %v", i, err)
+		}
+	}
+	flushCtx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2()
+	if err := asyncStore.FlushContext(flushCtx2); err != nil {
+		t.Fatalf("FlushContext 2 failed: %v", err)
+	}
+
+	entries, err := os.ReadDir(filepath.Join(cacheDir, "sessions"))
+	if err != nil {
+		t.Fatalf("ReadDir sessions: %v", err)
+	}
+	jsonCount := 0
+	for _, ent := range entries {
+		if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".json") {
+			jsonCount++
+		}
+	}
+	if jsonCount > 20 {
+		t.Fatalf("physical session snapshot files = %d, want <= 20 immediately after adding 21st+ session", jsonCount)
 	}
 }

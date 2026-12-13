@@ -440,7 +440,6 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		state.Quotas = nil // Strong API signal immediately clears any stale native subscription buckets.
 	case len(state.Quotas) > 0:
 		state.BillingMode = "subscription"
-		state.QuotaObservedAtUnix = now.Unix()
 	case weakAPI:
 		state.BillingMode = "api"
 		state.Quotas = nil

@@ -11,6 +11,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
@@ -419,9 +420,9 @@ func (m *InspectModel) renderSections(cardW int) string {
 				} else if tc.HasError {
 					stateTag = m.styles.Critical.Render("✗ ERR")
 				}
-				line := fmt.Sprintf("  %s %s", stateTag, tc.Name)
+				line := fmt.Sprintf("  %s %s", stateTag, layout.RedactSensitive(tc.Name))
 				if tc.Target != "" {
-					line += "  →  " + tc.Target
+					line += "  →  " + layout.RedactSensitive(tc.Target)
 				}
 				if tc.Count > 0 && !tc.Running {
 					line += fmt.Sprintf("  (×%d)", tc.Count)
@@ -445,7 +446,7 @@ func (m *InspectModel) renderSections(cardW int) string {
 				if it.Done {
 					mark = m.styles.OK.Render("[✓]")
 				}
-				rows = append(rows, fmt.Sprintf("  %s %s", mark, it.Text))
+				rows = append(rows, fmt.Sprintf("  %s %s", mark, layout.RedactSensitive(it.Text)))
 			}
 		}
 		cards = append(cards, m.styles.RowCard.Width(boxW).Render(strings.Join(rows, "\n")))
@@ -467,7 +468,7 @@ func (m *InspectModel) renderSections(cardW int) string {
 				if ag.Running {
 					tag = m.styles.Accent.Render(tText(tr, loc, "inspect.label.running", "running"))
 				}
-				rows = append(rows, fmt.Sprintf("  • %s  [%s]", ag.Role, tag))
+				rows = append(rows, fmt.Sprintf("  • %s  [%s]", layout.RedactSensitive(ag.Role), tag))
 			}
 		}
 		cards = append(cards, m.styles.RowCard.Width(boxW).Render(strings.Join(rows, "\n")))
@@ -517,7 +518,7 @@ func (m *InspectModel) renderSections(cardW int) string {
 			for _, b := range qs.Quotas {
 				parts = append(parts, formatBucket(b))
 			}
-			qRows = append(qRows, fmt.Sprintf("  %s%s: %s", qs.ScopeKey, tag, strings.Join(parts, " | ")))
+			qRows = append(qRows, fmt.Sprintf("  %s%s: %s", maskInspectQuotaScope(qs.ScopeKey), tag, strings.Join(parts, " | ")))
 		}
 		if len(rep.Quotas) == 0 && len(st.Quotas) > 0 {
 			var parts []string
@@ -600,7 +601,7 @@ func FormatInspectPlain(report port.InspectReport, tr port.Translator, locale st
 			if tc.Running {
 				state = "running"
 			}
-			fmt.Fprintf(&b, "  - [%s] %s %s\n", state, tc.Name, tc.Target)
+			fmt.Fprintf(&b, "  - [%s] %s %s\n", state, layout.RedactSensitive(tc.Name), layout.RedactSensitive(tc.Target))
 		}
 	}
 	if st.Tasks != nil && (st.Tasks.Total > 0 || len(st.Tasks.Items) > 0) {
@@ -610,7 +611,7 @@ func FormatInspectPlain(report port.InspectReport, tr port.Translator, locale st
 			if it.Done {
 				mark = "[x]"
 			}
-			fmt.Fprintf(&b, "  %s %s\n", mark, it.Text)
+			fmt.Fprintf(&b, "  %s %s\n", mark, layout.RedactSensitive(it.Text))
 		}
 	}
 	if st.Agents != nil && (st.Agents.Total > 0 || len(st.Agents.Items) > 0) {
@@ -620,7 +621,7 @@ func FormatInspectPlain(report port.InspectReport, tr port.Translator, locale st
 			if ag.Running {
 				state = "running"
 			}
-			fmt.Fprintf(&b, "  - %s (%s)\n", ag.Role, state)
+			fmt.Fprintf(&b, "  - %s (%s)\n", layout.RedactSensitive(ag.Role), state)
 		}
 	}
 
@@ -639,7 +640,7 @@ func FormatInspectPlain(report port.InspectReport, tr port.Translator, locale st
 		for _, q := range qs.Quotas {
 			parts = append(parts, formatQuotaPlain(q))
 		}
-		fmt.Fprintf(&b, "  Quota %s%s: %s\n", qs.ScopeKey, staleTag, strings.Join(parts, ", "))
+		fmt.Fprintf(&b, "  Quota %s%s: %s\n", maskInspectQuotaScope(qs.ScopeKey), staleTag, strings.Join(parts, ", "))
 	}
 	if len(report.Quotas) == 0 && len(st.Quotas) > 0 {
 		var parts []string
@@ -700,4 +701,11 @@ func nonEmptyOr(a, fallback string) string {
 		return a
 	}
 	return fallback
+}
+
+func maskInspectQuotaScope(scopeKey string) string {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(scopeKey)), "agy-") {
+		return "agy (account)"
+	}
+	return scopeKey
 }

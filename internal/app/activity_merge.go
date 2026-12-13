@@ -1,0 +1,374 @@
+package app
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
+	"github.com/FlameMida/agent-hud/internal/port"
+)
+
+const hookWatermarkSlackMs int64 = 5000
+
+// mergeHookActivity merges a fresh per-session HookSessionState into state using:
+//   - Agy: Hook sidecar as the single authoritative source for tool/MCP counts & chips
+//     (preserving subagent stats from Agy's .system_generated/subagents/ scan when hooks have no subagent events).
+//   - Claude/Codex/other: cursor watermark event-ID deduplication so hook events whose ID is
+//     in TranscriptSeenIDs OR whose CompletedAtMs <= TranscriptLastTsMs - 5000 are never double-counted.
+func mergeHookActivity(state *hud.CanonicalState, hs *port.HookSessionState) {
+	if state == nil || hs == nil {
+		return
+	}
+
+	if hs.PendingConfirm && (state.Status.State == "" || state.Status.State == "ready" || state.Status.State == "working") {
+		state.Status.State = "confirm"
+		if state.Status.PendingCount == 0 {
+			state.Status.PendingCount = 1
+		}
+	}
+
+	if strings.EqualFold(state.HostID, "agy") {
+		mergeAgyHookAuthoritative(state, hs)
+		return
+	}
+	mergeWatermarkHookActivity(state, hs)
+}
+
+func mergeAgyHookAuthoritative(state *hud.CanonicalState, hs *port.HookSessionState) {
+	agentsCompleted := hs.AgentsCompleted
+	if agentsCompleted == 0 && state.Activity != nil && state.Activity.AgentsCompleted > 0 {
+		agentsCompleted = state.Activity.AgentsCompleted
+	}
+	state.Activity = &hud.ActivitySummary{
+		ToolsCompleted:  hs.ToolsCompleted,
+		MCPCompleted:    hs.MCPCompleted,
+		MCPErrors:       hs.MCPErrors,
+		AgentsCompleted: agentsCompleted,
+	}
+
+	// Keep subagent chips from Agy's subagents directory scan; replace tool/MCP chips with authoritative Hook chips.
+	var mergedTools []hud.ToolChip
+	for _, t := range hs.ActiveTools {
+		t.Name = layout.RedactSensitive(t.Name)
+		t.Target = layout.RedactSensitive(t.Target)
+		t.Running = true
+		mergedTools = append(mergedTools, t)
+	}
+	for _, ev := range hs.CompletedEvents {
+		mergedTools = append(mergedTools, hookCompletedToChip(ev))
+	}
+	for _, existing := range state.Tools {
+		if strings.EqualFold(existing.Category, "agent") {
+			mergedTools = append(mergedTools, existing)
+		}
+	}
+	state.Tools = mergedTools
+
+	if hs.MCPErrors > 0 {
+		if state.MCP == nil {
+			state.MCP = &hud.MCPInfo{}
+		}
+		if hs.MCPErrors > state.MCP.ErrorCount {
+			state.MCP.ErrorCount = hs.MCPErrors
+		}
+	}
+
+	mergeHookActiveAgents(state, hs, nil)
+}
+
+func mergeWatermarkHookActivity(state *hud.CanonicalState, hs *port.HookSessionState) {
+	hasTranscriptActivity := state.Activity != nil && (state.Activity.ToolsCompleted > 0 ||
+		state.Activity.MCPCompleted > 0 ||
+		state.Activity.MCPErrors > 0 ||
+		state.Activity.AgentsCompleted > 0 ||
+		state.Activity.TranscriptLastTsMs > 0 ||
+		len(state.Activity.TranscriptSeenIDs) > 0)
+
+	seenSet := make(map[string]struct{})
+	var watermarkMs int64
+	if state.Activity != nil {
+		for _, id := range state.Activity.TranscriptSeenIDs {
+			if id != "" {
+				seenSet[id] = struct{}{}
+			}
+		}
+		if state.Activity.TranscriptLastTsMs > 0 {
+			watermarkMs = state.Activity.TranscriptLastTsMs - hookWatermarkSlackMs
+		}
+	}
+
+	if !hasTranscriptActivity {
+		if hs.ToolsCompleted > 0 || hs.MCPCompleted > 0 || hs.MCPErrors > 0 || hs.AgentsCompleted > 0 {
+			state.Activity = &hud.ActivitySummary{
+				ToolsCompleted:  hs.ToolsCompleted,
+				MCPCompleted:    hs.MCPCompleted,
+				MCPErrors:       hs.MCPErrors,
+				AgentsCompleted: hs.AgentsCompleted,
+			}
+		}
+	} else {
+		for _, ev := range hs.CompletedEvents {
+			if ev.ID != "" {
+				if _, seen := seenSet[ev.ID]; seen {
+					continue
+				}
+			}
+			if watermarkMs > 0 && ev.CompletedAtMs <= watermarkMs {
+				// Evicted from transcript's 256-entry SeenCompletedIDs window but older than watermark:
+				// already accounted for in transcript totals; MUST NOT double-count.
+				continue
+			}
+			switch normalizeActivityCategory(ev.Category, ev.IsMCP) {
+			case "mcp":
+				state.Activity.MCPCompleted++
+				if ev.HasError {
+					state.Activity.MCPErrors++
+				}
+			case "agent":
+				state.Activity.AgentsCompleted++
+			default:
+				state.Activity.ToolsCompleted++
+			}
+		}
+	}
+
+	// Merge chips:
+	// 1) Filter transcript running tools tombstoned by Hook (completed/stopped in hook before transcript flush).
+	// 2) Add Hook active tools not already completed in transcript.
+	// 3) Add Hook completed chips not already present by ID.
+	tombstones := hs.Tombstones
+	existingCompletedIDs := make(map[string]struct{}, len(state.Tools))
+	existingRunningIDs := make(map[string]struct{}, len(state.Tools))
+	var keptTools []hud.ToolChip
+	for _, t := range state.Tools {
+		if t.Running && t.ID != "" && tombstones != nil && tombstones[t.ID] > 0 {
+			continue
+		}
+		keptTools = append(keptTools, t)
+		if t.ID != "" {
+			if t.Running {
+				existingRunningIDs[t.ID] = struct{}{}
+			} else {
+				existingCompletedIDs[t.ID] = struct{}{}
+			}
+		}
+	}
+
+	var activeFromHook []hud.ToolChip
+	for _, t := range hs.ActiveTools {
+		if t.ID != "" {
+			if _, seen := seenSet[t.ID]; seen {
+				continue
+			}
+			if _, already := existingCompletedIDs[t.ID]; already {
+				continue
+			}
+			if _, already := existingRunningIDs[t.ID]; already {
+				continue
+			}
+		}
+		t.Name = layout.RedactSensitive(t.Name)
+		t.Target = layout.RedactSensitive(t.Target)
+		t.Running = true
+		activeFromHook = append(activeFromHook, t)
+	}
+
+	var completedFromHook []hud.ToolChip
+	for _, ev := range hs.CompletedEvents {
+		if ev.ID != "" {
+			if _, already := existingCompletedIDs[ev.ID]; already {
+				continue
+			}
+		}
+		if watermarkMs > 0 && ev.CompletedAtMs <= watermarkMs {
+			continue
+		}
+		completedFromHook = append(completedFromHook, hookCompletedToChip(ev))
+	}
+
+	if len(activeFromHook) > 0 || len(completedFromHook) > 0 {
+		merged := make([]hud.ToolChip, 0, len(activeFromHook)+len(keptTools)+len(completedFromHook))
+		merged = append(merged, activeFromHook...)
+		merged = append(merged, keptTools...)
+		merged = append(merged, completedFromHook...)
+		state.Tools = merged
+	} else {
+		state.Tools = keptTools
+	}
+
+	if state.Activity != nil && state.Activity.MCPErrors > 0 {
+		if state.MCP == nil {
+			state.MCP = &hud.MCPInfo{}
+		}
+		if state.Activity.MCPErrors > state.MCP.ErrorCount {
+			state.MCP.ErrorCount = state.Activity.MCPErrors
+		}
+	}
+
+	mergeHookActiveAgents(state, hs, seenSet)
+}
+
+func mergeHookActiveAgents(state *hud.CanonicalState, hs *port.HookSessionState, seenSet map[string]struct{}) {
+	if len(hs.ActiveAgents) == 0 {
+		return
+	}
+	var add []port.HookActiveAgent
+	for _, ag := range hs.ActiveAgents {
+		if ag.ID != "" && seenSet != nil {
+			if _, seen := seenSet[ag.ID]; seen {
+				continue
+			}
+		}
+		add = append(add, ag)
+	}
+	if len(add) == 0 {
+		return
+	}
+	if state.Agents == nil {
+		state.Agents = &hud.AgentCounts{}
+	}
+	existingRoles := make(map[string]struct{}, len(state.Agents.Roles))
+	for _, r := range state.Agents.Roles {
+		existingRoles[r] = struct{}{}
+	}
+	for _, ag := range add {
+		role := layout.RedactSensitive(ag.Role)
+		if role == "" {
+			role = "agent"
+		}
+		state.Agents.Running++
+		state.Agents.Total++
+		if _, ok := existingRoles[role]; !ok && len(state.Agents.Roles) < 3 {
+			state.Agents.Roles = append(state.Agents.Roles, role)
+			existingRoles[role] = struct{}{}
+		}
+		state.Agents.Items = append(state.Agents.Items, hud.AgentItem{
+			Role:    role,
+			Running: true,
+		})
+	}
+}
+
+func hookCompletedToChip(ev port.HookCompletedRecord) hud.ToolChip {
+	cat := normalizeActivityCategory(ev.Category, ev.IsMCP)
+	var durMs int64
+	if ev.StartedAtUnixMs > 0 && ev.CompletedAtMs >= ev.StartedAtUnixMs {
+		durMs = ev.CompletedAtMs - ev.StartedAtUnixMs
+	}
+	return hud.ToolChip{
+		ID:                ev.ID,
+		Name:              layout.RedactSensitive(ev.Name),
+		Target:            layout.RedactSensitive(ev.Target),
+		Running:           false,
+		DurationMs:        durMs,
+		StartedAtUnixMs:   ev.StartedAtUnixMs,
+		CompletedAtUnixMs: ev.CompletedAtMs,
+		HasError:          ev.HasError,
+		IsMCP:             ev.IsMCP || cat == "mcp",
+		Category:          cat,
+	}
+}
+
+func normalizeActivityCategory(cat string, isMCP bool) string {
+	switch strings.ToLower(strings.TrimSpace(cat)) {
+	case "mcp":
+		return "mcp"
+	case "agent":
+		return "agent"
+	case "tool":
+		return "tool"
+	default:
+		if isMCP {
+			return "mcp"
+		}
+		return "tool"
+	}
+}
+
+// computeNextActivityExpiry returns the earliest future expiry timestamp (Unix ms) among
+// currently visible completed transient chips, or 0 if no completed chips are awaiting expiry.
+func computeNextActivityExpiry(state *hud.CanonicalState, activeSet map[string]struct{}, nowMs int64, retentionSec int) int64 {
+	if state == nil || retentionSec <= 0 || nowMs <= 0 {
+		return 0
+	}
+	if activeSet != nil {
+		_, showTools := activeSet["tools"]
+		_, showMCP := activeSet["mcp"]
+		if !showTools && !showMCP {
+			return 0
+		}
+	}
+	retentionMs := int64(retentionSec) * 1000
+	var earliest int64
+	for _, t := range state.Tools {
+		if t.Running || t.CompletedAtUnixMs <= 0 {
+			continue
+		}
+		exp := t.CompletedAtUnixMs + retentionMs
+		if exp > nowMs {
+			if earliest == 0 || exp < earliest {
+				earliest = exp
+			}
+		}
+	}
+	return earliest
+}
+
+// redactCanonicalState defensively applies layout.RedactSensitive to all user/tool text fields
+// and strips internal-only identifiers (such as AccountEmailHash) before external inspection.
+func redactCanonicalState(state *hud.CanonicalState) {
+	if state == nil {
+		return
+	}
+	for i := range state.Tools {
+		state.Tools[i].Name = layout.RedactSensitive(state.Tools[i].Name)
+		state.Tools[i].Target = layout.RedactSensitive(state.Tools[i].Target)
+	}
+	if state.Tasks != nil {
+		for i := range state.Tasks.Items {
+			state.Tasks.Items[i].Text = layout.RedactSensitive(state.Tasks.Items[i].Text)
+		}
+	}
+	if state.Agents != nil {
+		for i := range state.Agents.Roles {
+			state.Agents.Roles[i] = layout.RedactSensitive(state.Agents.Roles[i])
+		}
+		for i := range state.Agents.Items {
+			state.Agents.Items[i].Role = layout.RedactSensitive(state.Agents.Items[i].Role)
+		}
+	}
+	if state.Session != nil {
+		state.Session.Title = layout.RedactSensitive(state.Session.Title)
+		state.Session.AccountEmailHash = ""
+	}
+}
+
+// maskScopedQuotaSnapshots replaces raw internal account-scoped keys ("agy-<emailHash12>")
+// with human-safe display labels ("agy (account)") so internal hashes are never exposed.
+func maskScopedQuotaSnapshots(in []port.ScopedQuotaSnapshot) []port.ScopedQuotaSnapshot {
+	if len(in) == 0 {
+		return in
+	}
+	agyAcctCount := 0
+	for _, qs := range in {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(qs.ScopeKey)), "agy-") {
+			agyAcctCount++
+		}
+	}
+	out := make([]port.ScopedQuotaSnapshot, len(in))
+	idx := 0
+	for i, qs := range in {
+		cp := qs
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(cp.ScopeKey)), "agy-") {
+			idx++
+			if agyAcctCount > 1 {
+				cp.ScopeKey = fmt.Sprintf("agy (account %d)", idx)
+			} else {
+				cp.ScopeKey = "agy (account)"
+			}
+		}
+		out[i] = cp
+	}
+	return out
+}

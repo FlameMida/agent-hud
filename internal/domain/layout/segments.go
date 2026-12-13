@@ -569,34 +569,100 @@ func formatDurationShort(sec int64) string {
 	return fmt.Sprintf("%dm", mins)
 }
 
+func isCompletedChipVisible(tool hud.ToolChip, nowMs, retentionMs int64) bool {
+	if tool.Running {
+		return true
+	}
+	// Strictly require NowUnixMs > 0, CompletedAtUnixMs > 0, and retentionMs > 0 (zero exemption for CompletedAtUnixMs == 0).
+	if retentionMs <= 0 || nowMs <= 0 || tool.CompletedAtUnixMs <= 0 {
+		return false
+	}
+	return nowMs-tool.CompletedAtUnixMs < retentionMs
+}
+
+func formatChipDisplayName(tool hud.ToolChip) string {
+	name := strings.TrimSpace(tool.Name)
+	if strings.EqualFold(strings.TrimSpace(tool.Category), "agent") {
+		if name == "" {
+			return "agent"
+		}
+		if !strings.HasPrefix(strings.ToLower(name), "agent:") {
+			return "agent:" + name
+		}
+	}
+	return name
+}
+
 func renderTools(rc renderCtx) (SegmentNode, bool) {
-	if len(rc.state.Tools) == 0 {
+	retentionMs := int64(rc.profile.ActivityRetentionSecValue()) * 1000
+	nowMs := rc.state.NowUnixMs
+
+	var runningChips []hud.ToolChip
+	var completedChips []hud.ToolChip
+	for _, tool := range rc.state.Tools {
+		if tool.Running {
+			runningChips = append(runningChips, tool)
+		} else if isCompletedChipVisible(tool, nowMs, retentionMs) {
+			completedChips = append(completedChips, tool)
+		}
+	}
+
+	limit := 3
+	if rc.narrow || rc.compact {
+		limit = 1
+	}
+	var visible []hud.ToolChip
+	for _, t := range runningChips {
+		if len(visible) >= limit {
+			break
+		}
+		visible = append(visible, t)
+	}
+	if rem := limit - len(visible); rem > 0 && len(completedChips) > 0 {
+		start := 0
+		if len(completedChips) > rem {
+			start = len(completedChips) - rem
+		}
+		visible = append(visible, completedChips[start:]...)
+	}
+
+	var counterParts []string
+	if a := rc.state.Activity; a != nil {
+		mul := rc.icon("×", "x")
+		if a.ToolsCompleted > 0 {
+			counterParts = append(counterParts, fmt.Sprintf("tools%s%d", mul, a.ToolsCompleted))
+		}
+		if a.MCPCompleted > 0 {
+			counterParts = append(counterParts, fmt.Sprintf("mcp%s%d", mul, a.MCPCompleted))
+		}
+		if a.AgentsCompleted > 0 {
+			counterParts = append(counterParts, fmt.Sprintf("agents%s%d", mul, a.AgentsCompleted))
+		}
+	}
+
+	if len(visible) == 0 && len(counterParts) == 0 {
 		return SegmentNode{}, false
 	}
+
+	dotSep := rc.icon(" · ", " . ")
 	var spans []Span
-	limit := len(rc.state.Tools)
-	if (rc.narrow || rc.compact) && limit > 1 {
-		limit = 1
-	} else if limit > 3 {
-		limit = 3
-	}
-	for i := 0; i < limit; i++ {
-		tool := rc.state.Tools[i]
+	for i, tool := range visible {
 		if i > 0 {
-			spans = append(spans, Span{Kind: SpanText, Text: rc.icon(" · ", " . "), Role: RoleMuted})
+			spans = append(spans, Span{Kind: SpanText, Text: dotSep, Role: RoleMuted})
 		}
+		dispName := formatChipDisplayName(tool)
 		if tool.Running {
 			role := RoleAccent
 			if tool.HasError {
 				role = RoleCritical
 			}
-			label := tool.Name
+			label := dispName
 			if tool.Target != "" {
 				target := TruncateVisible(tool.Target, 24, rc.icon("…", "."))
 				if rc.narrow {
 					label = TruncateVisible(tool.Target, 18, rc.icon("…", "."))
 				} else {
-					label = fmt.Sprintf("%s(%s)", tool.Name, target)
+					label = fmt.Sprintf("%s(%s)", dispName, target)
 				}
 			}
 			if !rc.narrow && tool.DurationMs > 0 {
@@ -614,7 +680,7 @@ func renderTools(rc renderCtx) (SegmentNode, bool) {
 				role = RoleCritical
 				prefix = rc.icon("⚠", "!")
 			}
-			label := tool.Name
+			label := dispName
 			if tool.Count > 1 {
 				label += fmt.Sprintf(" %s%d", rc.icon("×", "x"), tool.Count)
 			}
@@ -625,12 +691,24 @@ func renderTools(rc renderCtx) (SegmentNode, bool) {
 			})
 		}
 	}
+
+	if len(counterParts) > 0 {
+		if len(spans) > 0 {
+			spans = append(spans, Span{Kind: SpanText, Text: dotSep, Role: RoleMuted})
+		}
+		spans = append(spans, Span{
+			Kind: SpanText,
+			Text: strings.Join(counterParts, dotSep),
+			Role: RoleMuted,
+		})
+	}
+
 	return SegmentNode{ID: "tools", Spans: spans}, true
 }
 
 func renderAgents(rc renderCtx) (SegmentNode, bool) {
 	a := rc.state.Agents
-	if a == nil || (a.Total == 0 && a.Running == 0) {
+	if a == nil || a.Running <= 0 {
 		return SegmentNode{}, false
 	}
 	spans := []Span{
@@ -667,10 +745,38 @@ func renderTasks(rc renderCtx) (SegmentNode, bool) {
 
 func renderMCP(rc renderCtx) (SegmentNode, bool) {
 	m := rc.state.MCP
-	if m == nil || (m.ServerCount == 0 && m.ErrorCount == 0) {
+	retentionMs := int64(rc.profile.ActivityRetentionSecValue()) * 1000
+	nowMs := rc.state.NowUnixMs
+
+	visibleMCPErrs := 0
+	anyMCPErrChip := false
+	for _, tool := range rc.state.Tools {
+		if (tool.IsMCP || strings.EqualFold(tool.Category, "mcp")) && tool.HasError {
+			anyMCPErrChip = true
+			if isCompletedChipVisible(tool, nowMs, retentionMs) {
+				visibleMCPErrs++
+			}
+		}
+	}
+
+	if visibleMCPErrs > 0 {
+		return SegmentNode{
+			ID: "mcp",
+			Spans: []Span{{
+				Kind: SpanBadge,
+				Text: fmt.Sprintf("%s mcp:%d err", rc.icon("⚠", "!"), visibleMCPErrs),
+				Role: RoleCritical,
+				Bold: true,
+			}},
+		}, true
+	}
+
+	if m == nil {
 		return SegmentNode{}, false
 	}
-	if m.ErrorCount > 0 {
+	// Only show live direct MCP error count when no activity/transcript error history is tracking it
+	// (so expired historical MCP errors never permanently lock the MCP segment red).
+	if m.ErrorCount > 0 && rc.state.Activity == nil && !anyMCPErrChip {
 		return SegmentNode{
 			ID: "mcp",
 			Spans: []Span{{
@@ -680,6 +786,9 @@ func renderMCP(rc renderCtx) (SegmentNode, bool) {
 				Bold: true,
 			}},
 		}, true
+	}
+	if m.ServerCount <= 0 {
+		return SegmentNode{}, false
 	}
 	return SegmentNode{
 		ID: "mcp",

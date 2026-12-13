@@ -2,14 +2,18 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/FlameMida/agent-hud/internal/domain/config"
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
 	"github.com/FlameMida/agent-hud/internal/domain/layout"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
+
+var previewNow = time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 
 // PreviewService renders deterministic sample states using effective config.jsonc plus CLI overrides.
 type PreviewService struct {
@@ -82,7 +86,7 @@ func (s *PreviewService) Preview(_ context.Context, req port.PreviewRequest) ([]
 	} else {
 		prof, _ = config.PresetProfile("full")
 		if s.cfgStore != nil {
-			if loaded, _, err := s.cfgStore.LoadEffective(req.CWD, ""); err == nil {
+			if loaded, _, err := s.cfgStore.LoadEffective(req.CWD, ""); err == nil || errors.Is(err, port.ErrConfigRecoveredFromUndo) {
 				prof = loaded
 			}
 		}
@@ -247,6 +251,7 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 	return hud.CanonicalState{
 		HostID:      hostID,
 		WidthBudget: width,
+		NowUnixMs:   previewNow.UnixMilli(),
 		Status: hud.AgentStatus{
 			State:     "working",
 			CycleMode: "PLAN",
@@ -295,8 +300,12 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 		},
 		DurationSec: 840, // 14m
 		Tools: []hud.ToolChip{
-			{Name: "Bash", Target: "go test ./...", Running: true, DurationMs: 1200},
-			{Name: "Read", Target: "builder.go", Running: false, Count: 4},
+			{ID: "preview-bash", Name: "Bash", Target: "go test ./...", Running: true, DurationMs: 1200, StartedAtUnixMs: previewNow.Add(-1200 * time.Millisecond).UnixMilli(), Category: "tool"},
+			{ID: "preview-read", Name: "Read", Target: "builder.go", Running: false, Count: 4, CompletedAtUnixMs: previewNow.Add(-2 * time.Second).UnixMilli(), Category: "tool"},
+		},
+		Activity: &hud.ActivitySummary{
+			ToolsCompleted:  4,
+			AgentsCompleted: 1,
 		},
 		Agents: &hud.AgentCounts{
 			Running: 2,
