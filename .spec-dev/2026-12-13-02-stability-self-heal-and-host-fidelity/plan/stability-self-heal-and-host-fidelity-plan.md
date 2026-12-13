@@ -148,7 +148,7 @@
 - 消费：`config.ValidateProfile`, `port.ErrConfigRecoveredFromUndo`, `paths.AcquireFileLock`
 - 产出：`jsonc.Store.{LoadEffective,Set,Unset,Undo,Reset,SaveDraft}`（新增 `LoadStats()` 或缓存命中计数器供单测断言；新增 `RestoreCorruptFromUndo(now time.Time) (corruptBackupPath string, err error)` 供 `T12` `RepairService` 在锁内安全备份损坏原文并恢复）
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - 在 `internal/adapter/outbound/storage/jsonc/recovery_and_cache_test.go` 编写：
     - `TestSetRejectsCrossFieldInvalidThresholdsBeforeWriting`：执行 `Set(false, "", map[string]string{"thresholds.context.warn":"90", "thresholds.context.critical":"70"})` → 返回校验错误，原 `config.jsonc` 与 `config.undo.jsonc` 字节不变。
     - `TestLoadEffectiveGlobalUndoRecoveryAndWorkspaceIsolation`：
@@ -158,23 +158,23 @@
     - `TestLoadEffectiveFileFingerprintMemoryCacheHitAndReload`：连续两次调用 `LoadEffective` 期间文件不变，验证仅解析 1 次；修改 `config.jsonc` 或新建/更新 `config.undo.jsonc` 后第三次立即热加载新配置。
     - `TestRestoreCorruptFromUndoSavesUniqueBackupUnderLock`：在锁内将损坏 `config.jsonc` 备份为唯一 `config.corrupt-<unix>-<rand4>.jsonc`（`0600`）后恢复合法 undo；无合法 undo 时返回错误且不破坏损坏原文。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/outbound/storage/jsonc -run "TestSetRejectsCrossField|TestLoadEffectiveGlobalUndoRecovery|TestLoadEffectiveFileFingerprint|TestRestoreCorruptFromUndo"`
   预期：当前 `Set` 接受了 `warn=90/critical=70`、`LoadEffective` 未回退 undo 也无缓存、`RestoreCorruptFromUndo` 不存在。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 在 `store.go` 增加线程安全三文件指纹缓存（`globalPath`/`undoPath`/`wsPath` 的 `exists/mtime/size`）；`parseProfileJSONC` 解析后按全局/工作区分别校验——工作区先走 `MergeWorkspaceOverlay` 剥离 `customSegments` 并收集 `SecurityWarnings` 后再校验安全部分，全局直接校验 `ValidateProfile(applied, false)`。
   - 仅当 `overridePath == ""` 且全局 `config.jsonc` 失败时尝试解析并校验 `config.undo.jsonc`，合法则返回 `(mergedWithWs, warnings, fmt.Errorf("%w: %v", port.ErrConfigRecoveredFromUndo, origErr))`。
   - `Set`/`Unset`/`Undo`/`Reset`/`RestoreCorruptFromUndo` 全部复用 `paths.AcquireFileLock(target+".lock", ...)`；`Set`/`Unset` 在落盘前对候选合并配置跑 `ValidateProfile`；`RestoreCorruptFromUndo` 使用 `O_CREATE|O_EXCL` 写出 `config.corrupt-<unix>-<rand4>.jsonc` 再原子恢复 undo。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/adapter/outbound/storage/jsonc ./internal/adapter/inbound/cli -run "Test.*|TestDoctor" && go vet ./...`
   预期：全部新增与既有配置/doctor 测试通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T03): add semantic config validation, fingerprint cache, shared lock, and global undo recovery"`
 
-红转绿记录：
+红转绿记录：先行红绿。红态：`TestSetRejectsCrossField*`/`TestLoadEffectiveGlobalUndoRecovery*`/`TestLoadEffectiveFileFingerprint*`/`TestRestoreCorruptFromUndo*` 因 `LoadStats`/`RestoreCorruptFromUndo` 未实现编译失败；绿态：`jsonc` 15/15 + `cli` `TestDoctor` 1/1 + `go vet ./...` 全部通过。
 
 ---
 
