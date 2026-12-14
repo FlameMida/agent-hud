@@ -207,32 +207,32 @@
   - `layout.Builder.Build(state hud.CanonicalState, profile config.Profile, widthBudget int) LayoutIR`（`widthBudget < 0` 返回空 IR；`widthBudget == 0` 视作无横向限制；`widthBudget > 0` 严格单行零溢出）
   - 保留 `layout.FormatMetric` 既有导出签名不变（新增内部 `formatMetricEx(..., compactBars, omitExtra bool)`）
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `internal/domain/layout/phase3_layout_test.go`（严格纯 `domain` 导入）：
     - `TestBuilderWideRow1DynamicPathBudgetAndL2GitTrigger`（直译 ADDED Requirement 1 Scenario 2）：`style="full", maxLength=40, breakpoint=80, pad=2/2, minGap=4`，路径 28 列 + `(+2)` 5 列 + `siblingW=90`；在 `140`/`112`/`98` 列构建 Row 1 IR，断言 `140` 列得完整 28 列、`112` 列停在 `~/w/c/apps/MDM`（14 列）且保留完整 Git `[!4] +12 -3`、`98` 列守 8 列底线触发 L2 紧缩 Git 为 `⎇ feat/layout*` 后重跑 L1 停在 `~/w/c/apps/MDM`（总宽 `93 <= 94`）。
     - `TestBuilderMarginShrinkDeterministicAndExtremeNarrowCoreAllocation`（直译 MODIFIED Requirement 3 Scenario 1 纯 IR 部分）：验证 `2/2` 在 `21/22/23/24/100` 列收敛为 `1/0, 1/1, 2/1, 2/2, 2/2`、`6/1` 在 `24/100` 列收敛为 `3/1` 与 `6/1`（`ContentWidth=20/93`）；极窄 `1/2/8/10/12/13/16` 列与 `45` 列核心段可行分配零溢出零拆行；`widthBudget == -1` 输出空 IR；整行拼接 `⚠` + `"\uFE0F|"` + `1s` 于 `4` 列不超宽。
     - `TestBuilderFiveLanguages80ColFourBucketsL5bAnd76ColCacheBoundary`（直译 MODIFIED Requirement 3 Scenario 2 纯 IR 部分）：80 列满载 3 行状态（`tokens=12345`, `CacheRatio={HasPct:true, UsedPct:100}`, Agy 4×100%, 实测 `68 tok/s` & 估算 `~68 tok/s`）× 5 语 + `metrics.default.{barWidth:2, narrowBarWidth:20}` 变体，断言 `en`(65/66)、`zh-CN`/`zh-TW`/`ko`(73/74) 与全 5 语 2 格变体（含日文 74/75）提前停止保主柱（绝不反向扩大），日文默认 5 格触发 L5b 降至 71/72 并保留 `minGap=4` 与 `speed`；边界用例 `en` + 全局 `barWidth=2` + `tokens=100` + `CacheRatio={HasPct:true, UsedPct:1}` + 实测 `68 tok/s` 在 `76 <= 76` 列提前停止保 `cache`。
     - `TestApplyVerticalBudgetSevenBoundariesAndDurationDenoise`（直译 MODIFIED Requirement 3 Scenario 3）：验证全部 7 组垂直边界（① 24 行 `top=1,gap=1`+Notice -> 4 行；② 24 行 `top=1,gap=0`+Notice+ext -> 2 正文+Notice+ext；③ Pi footer 24 行 1 行 minimal `top=0` + ext -> Row 0 + ext；④⑤ H=7 / H=4 纯 Notice + ext -> `hudCapacity=0` 清空 HUD 仅留 ext；⑥ `reserved=6` 下 H=12 无 Notice 保 3 正文、H=12 含 Notice 保 2 正文+Notice、H=8 含 Notice 保 Row 0+Notice；⑦ H=24 纯 Notice 前置归零 `PaddingTop=0` 仅占 1 行）+ 参数化全域可行不变量扫测；验证 `DurationSec=0` 隐藏、`1/45` 显示 `1s/45s`、`60` 显示 `1m` 且 `ResetInSec=45` 不受影响。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/domain/layout -run "TestBuilderWideRow1Dynamic|TestBuilderMarginShrink|TestBuilderFiveLanguages80Col|TestApplyVerticalBudgetSeven"`
   预期：编译/断言失败（`LayoutIR` 新字段与 `ApplyVerticalBudget` 未定义，旧 `Builder` 未执行 5 级独立降级与确定性边距收缩）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 扩展 `ir.go`（`LayoutIR`/`RowNode.MinGap`/`Span.Capsule`/`SpanVisibleWidth`）。
   - 在 `metric.go` 新增内部 `formatMetricEx`（保持 `FormatMetric` 签名，窄屏与 L3 统一 `min(wideCells, narrowCells)`）。
   - 更新 `segments.go`：`renderProject` 接 `FormatSmartPath` 与 `sensitive` 隐私门（敏感时发 `SpanText` 关闭 `SpanLink`）；`renderDuration` 隐藏 `<=0s`、`1..59s -> Ns`；`status`/`model` 在 `theme.Capsule` 下设 `Span.Capsule=true`。
   - 重构 `builder.go`：确定性边距收缩、独立 `degradeState` 五级单行降级（L1→L2→L3→L4→L5a/b/c + `SanitizeSeparator` + 整行纯文本 `MeasureVisibleWidth` 复测护栏）、`ApplyVerticalBudget`（`bodyRows==0` 前置归零 + 双约束 `hudCapacity`）。
   - 同步迁移 `builder_test.go`、`polish_fixes_test.go` 的 `renderPlainRows` 辅助函数与单行断言（零 `adapter` 导入）。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/domain/layout ./internal -run "Test|TestASTArchitectureBoundaries" && go vet ./...`
   预期：`internal/domain/layout` 全部单测（含迁移后的旧测试与 `metric_test.go`）及 `TestASTArchitectureBoundaries` 全绿，`go vet` 零告警。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T04): extend LayoutIR, deterministic margin shrink, 5-level single-line degradation, and ApplyVerticalBudget"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：先行红绿 | `TestBuilderWideRow1DynamicPathBudgetAndL2GitTrigger`, `TestBuilderMarginShrinkDeterministicAndExtremeNarrowCoreAllocation`, `TestBuilderFiveLanguages80ColFourBucketsL5bAnd76ColCacheBoundary`, `TestApplyVerticalBudgetSevenBoundariesAndDurationDenoise` | 红：`LayoutIR` 几何字段/`Span.Capsule`/`RowNode.MinGap`/`ApplyVerticalBudget` 尚未定义 | 绿：`feat(T04)`（39 tests in layout/internal + `TestASTArchitectureBoundaries` + `go vet` 全通过）
 
 ---
 

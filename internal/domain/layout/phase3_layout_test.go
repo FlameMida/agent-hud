@@ -1,0 +1,588 @@
+package layout_test
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/FlameMida/agent-hud/internal/domain/config"
+	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
+)
+
+type multiLocaleStubTranslator struct{}
+
+func (multiLocaleStubTranslator) ResolveLocale(requested string, _ map[string]string) string {
+	if requested == "" || requested == "auto" {
+		return "en"
+	}
+	return requested
+}
+
+func (m multiLocaleStubTranslator) Text(locale, key string, _ map[string]any) string {
+	dict := map[string]map[string]string{
+		"en": {
+			"hud.status.ready": "READY", "hud.status.working": "WORKING", "hud.status.confirm": "CONFIRM",
+			"hud.ctx": "ctx", "hud.q5h": "5h", "hud.q7d": "7d", "hud.cache": "cache", "hud.tok": "tok",
+			"hud.agents": "agents", "hud.tasks": "tasks", "hud.sandbox": "sandbox", "hud.today": "Today", "hud.week": "Week",
+		},
+		"zh-CN": {
+			"hud.status.ready": "就绪", "hud.status.working": "运行中", "hud.status.confirm": "待确认",
+			"hud.ctx": "上下文", "hud.q5h": "5小时", "hud.q7d": "7天", "hud.cache": "缓存", "hud.tok": "令牌",
+			"hud.agents": "子代理", "hud.tasks": "任务", "hud.sandbox": "沙箱", "hud.today": "今日", "hud.week": "本周",
+		},
+		"zh-TW": {
+			"hud.status.ready": "就緒", "hud.status.working": "執行中", "hud.status.confirm": "待確認",
+			"hud.ctx": "上下文", "hud.q5h": "5小時", "hud.q7d": "7天", "hud.cache": "快取", "hud.tok": "權杖",
+			"hud.agents": "子代理", "hud.tasks": "任務", "hud.sandbox": "沙箱", "hud.today": "今日", "hud.week": "本週",
+		},
+		"ja": {
+			"hud.status.ready": "待機", "hud.status.working": "実行中", "hud.status.confirm": "承認待ち",
+			"hud.ctx": "文脈", "hud.q5h": "5時間", "hud.q7d": "7日間", "hud.cache": "キャッシュ", "hud.tok": "トークン",
+			"hud.agents": "サブ", "hud.tasks": "タスク", "hud.sandbox": "隔離", "hud.today": "今日", "hud.week": "今週",
+		},
+		"ko": {
+			"hud.status.ready": "대기", "hud.status.working": "실행중", "hud.status.confirm": "승인대기",
+			"hud.ctx": "컨텍스트", "hud.q5h": "5시간", "hud.q7d": "7일", "hud.cache": "캐시", "hud.tok": "토큰",
+			"hud.agents": "에이전트", "hud.tasks": "작업", "hud.sandbox": "샌드박스", "hud.today": "오늘", "hud.week": "이번주",
+		},
+	}
+	if tbl, ok := dict[locale]; ok {
+		if v, ok := tbl[key]; ok {
+			return v
+		}
+	}
+	return key
+}
+
+func (m multiLocaleStubTranslator) HUD(locale, hudLocale, key string, data map[string]any) string {
+	eff := locale
+	if hudLocale != "" && hudLocale != "inherit" {
+		eff = hudLocale
+	}
+	return m.Text(eff, key, data)
+}
+
+func renderIRRowPlain(row layout.RowNode, sep, alignMode string) string {
+	joinSegs := func(segs []layout.SegmentNode) string {
+		var parts []string
+		for _, s := range segs {
+			var sb strings.Builder
+			for _, sp := range s.Spans {
+				if sp.Capsule && sp.Text != "" {
+					sb.WriteString("[" + sp.Text + "]")
+				} else {
+					sb.WriteString(sp.Text)
+				}
+			}
+			parts = append(parts, sb.String())
+		}
+		return strings.Join(parts, sep)
+	}
+	l := joinSegs(row.Left)
+	r := joinSegs(row.Right)
+	if l != "" && r != "" {
+		if alignMode == "flow" {
+			return l + sep + r
+		}
+		gap := row.MinGap
+		if gap < 1 {
+			gap = 1
+		}
+		return l + strings.Repeat(" ", gap) + r
+	}
+	return l + r
+}
+
+func findSeg(row layout.RowNode, id string) (layout.SegmentNode, bool) {
+	for _, s := range row.Left {
+		if s.ID == id {
+			return s, true
+		}
+	}
+	for _, s := range row.Right {
+		if s.ID == id {
+			return s, true
+		}
+	}
+	return layout.SegmentNode{}, false
+}
+
+func segText(seg layout.SegmentNode) string {
+	var sb strings.Builder
+	for _, sp := range seg.Spans {
+		sb.WriteString(sp.Text)
+	}
+	return sb.String()
+}
+
+func TestBuilderWideRow1DynamicPathBudgetAndL2GitTrigger(t *testing.T) {
+	prof, err := config.PresetProfile("full")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prof.Layout.Rows = []config.RowSpec{
+		{
+			Left:  []string{"status", "model", "context", "project", "git"},
+			Right: []string{"duration", "cost"},
+		},
+	}
+	prof.Layout.Narrow.Breakpoint = 80
+	prof.Layout.PaddingLeft = intP(2)
+	prof.Layout.PaddingRight = intP(2)
+	prof.Layout.MinGap = intP(4)
+	prof.Layout.Path = config.PathSpec{Style: "full", MaxLength: intP(40)}
+	prof.Metrics.Modules = map[string]config.MetricDisplaySpec{
+		"context": {ValueFormat: "percent", BarStyle: "bar", BarWidth: 10},
+	}
+
+	state := hud.CanonicalState{
+		HostID: "claude",
+		Status: hud.AgentStatus{State: "ready"},
+		Model:  hud.ModelInfo{DisplayName: "Opus 4.6"},
+		Context: hud.MetricRatio{
+			UsedPct: 40, HasPct: true,
+		},
+		Workspace: hud.WorkspaceInfo{
+			HomeDir:       "/Users/maverick",
+			ProjectDir:    "/Users/maverick/workspace/company/apps/MDM",
+			ExtraDirCount: 2,
+		},
+		Git: &hud.GitInfo{
+			Branch:     "feat/layout",
+			Modified:   4,
+			AddedLines: 12,
+			DelLines:   3,
+			Dirty:      true,
+		},
+		DurationSec: 840, // 14m
+		Cost:        &hud.CostInfo{SessionUSD: 0.48, HasSession: true},
+	}
+
+	b := layout.NewBuilder(multiLocaleStubTranslator{})
+
+	// 140 cols (contentW=136): full 28-col path preserved + full Git.
+	ir140 := b.Build(state, prof, 140)
+	if ir140.HostWidth != 140 || ir140.ContentWidth != 136 || len(ir140.Rows) != 1 {
+		t.Fatalf("140 cols IR geometry = host:%d content:%d rows:%d", ir140.HostWidth, ir140.ContentWidth, len(ir140.Rows))
+	}
+	proj140, _ := findSeg(ir140.Rows[0], "project")
+	if proj140.Spans[0].Text != "~/workspace/company/apps/MDM" {
+		t.Errorf("140 cols path = %q, want ~/workspace/company/apps/MDM", proj140.Spans[0].Text)
+	}
+	git140, _ := findSeg(ir140.Rows[0], "git")
+	if !strings.Contains(segText(git140), "[!4]") || !strings.Contains(segText(git140), "+12") {
+		t.Errorf("140 cols git = %q, want full git badges/diff", segText(git140))
+	}
+
+	// 112 cols (contentW=108): availPathCols=18 -> left-to-right stop at "~/w/c/apps/MDM" (14 cols), full Git preserved.
+	ir112 := b.Build(state, prof, 112)
+	if ir112.ContentWidth != 108 || len(ir112.Rows) != 1 {
+		t.Fatalf("112 cols IR geometry = content:%d rows:%d", ir112.ContentWidth, len(ir112.Rows))
+	}
+	proj112, _ := findSeg(ir112.Rows[0], "project")
+	if proj112.Spans[0].Text != "~/w/c/apps/MDM" {
+		t.Errorf("112 cols path = %q, want ~/w/c/apps/MDM", proj112.Spans[0].Text)
+	}
+	git112, _ := findSeg(ir112.Rows[0], "git")
+	if !strings.Contains(segText(git112), "[!4]") || !strings.Contains(segText(git112), "+12") {
+		t.Errorf("112 cols git = %q, want full git preserved", segText(git112))
+	}
+	w112 := layout.MeasureVisibleWidth(renderIRRowPlain(ir112.Rows[0], ir112.Separator, ir112.AlignMode))
+	if w112 != 104 || w112 > 108 {
+		t.Errorf("112 cols row width = %d, want 104 <= 108", w112)
+	}
+
+	// 98 cols (contentW=94): availPathCols=4 < 8 -> guards 8-col floor, escalates L2 Git -> "⎇ feat/layout*", re-runs L1 -> "~/w/c/apps/MDM" (93 <= 94).
+	ir98 := b.Build(state, prof, 98)
+	if ir98.ContentWidth != 94 || len(ir98.Rows) != 1 {
+		t.Fatalf("98 cols IR geometry = content:%d rows:%d", ir98.ContentWidth, len(ir98.Rows))
+	}
+	proj98, _ := findSeg(ir98.Rows[0], "project")
+	if proj98.Spans[0].Text != "~/w/c/apps/MDM" {
+		t.Errorf("98 cols path = %q, want ~/w/c/apps/MDM", proj98.Spans[0].Text)
+	}
+	git98, _ := findSeg(ir98.Rows[0], "git")
+	if segText(git98) != "⎇ feat/layout*" {
+		t.Errorf("98 cols git = %q, want '⎇ feat/layout*'", segText(git98))
+	}
+	w98 := layout.MeasureVisibleWidth(renderIRRowPlain(ir98.Rows[0], ir98.Separator, ir98.AlignMode))
+	if w98 != 93 || w98 > 94 {
+		t.Errorf("98 cols row width = %d, want 93 <= 94", w98)
+	}
+}
+
+func TestBuilderMarginShrinkDeterministicAndExtremeNarrowCoreAllocation(t *testing.T) {
+	b := layout.NewBuilder(multiLocaleStubTranslator{})
+	prof, _ := config.PresetProfile("full")
+	state := hud.CanonicalState{
+		HostID: "claude",
+		Status: hud.AgentStatus{State: "working"},
+		Model:  hud.ModelInfo{DisplayName: "Claude Opus 4.6 Extended Preview Edition"},
+		Context: hud.MetricRatio{
+			Used: 120_000, Limit: 200_000, HasLimit: true, UsedPct: 60, HasPct: true,
+		},
+		Workspace:   hud.WorkspaceInfo{HomeDir: "/Users/maverick", ProjectDir: "/Users/maverick/workspace/agent-hud"},
+		Git:         &hud.GitInfo{Branch: "feat/hud-v2", Dirty: true},
+		DurationSec: 840,
+		Cost:        &hud.CostInfo{SessionUSD: 1.25, HasSession: true},
+	}
+
+	// Negative widthBudget -> empty IR.
+	irNeg := b.Build(state, prof, -1)
+	if len(irNeg.Rows) != 0 || irNeg.HostWidth != -1 {
+		t.Fatalf("widthBudget=-1 expected empty IR with HostWidth=-1, got %+v", irNeg)
+	}
+
+	// Default 2/2 convergence at 21, 22, 23, 24, 100.
+	symCases := []struct {
+		host, padL, padR, content int
+	}{
+		{20, 0, 0, 20},
+		{21, 1, 0, 20},
+		{22, 1, 1, 20},
+		{23, 2, 1, 20},
+		{24, 2, 2, 20},
+		{100, 2, 2, 96},
+	}
+	for _, tc := range symCases {
+		ir := b.Build(state, prof, tc.host)
+		if ir.PaddingLeft != tc.padL || ir.PaddingRight != tc.padR || ir.ContentWidth != tc.content {
+			t.Errorf("default 2/2 @ %d: got pad=%d/%d content=%d, want pad=%d/%d content=%d",
+				tc.host, ir.PaddingLeft, ir.PaddingRight, ir.ContentWidth, tc.padL, tc.padR, tc.content)
+		}
+	}
+
+	// Asymmetric 6/1 convergence at 24 and 100.
+	asymProf := config.CloneProfile(prof)
+	asymProf.Layout.PaddingLeft = intP(6)
+	asymProf.Layout.PaddingRight = intP(1)
+	irA24 := b.Build(state, asymProf, 24)
+	if irA24.PaddingLeft != 3 || irA24.PaddingRight != 1 || irA24.ContentWidth != 20 {
+		t.Errorf("asym 6/1 @ 24: got pad=%d/%d content=%d, want 3/1 content=20", irA24.PaddingLeft, irA24.PaddingRight, irA24.ContentWidth)
+	}
+	irA100 := b.Build(state, asymProf, 100)
+	if irA100.PaddingLeft != 6 || irA100.PaddingRight != 1 || irA100.ContentWidth != 93 {
+		t.Errorf("asym 6/1 @ 100: got pad=%d/%d content=%d, want 6/1 content=93", irA100.PaddingLeft, irA100.PaddingRight, irA100.ContentWidth)
+	}
+
+	// Extreme narrow 1, 2, 8, 10, 12, 13, 16, and 45 cols: zero overflow, zero row splitting.
+	for _, w := range []int{1, 2, 8, 10, 12, 13, 16, 45} {
+		ir := b.Build(state, prof, w)
+		if len(ir.Rows) != 1 {
+			t.Errorf("width=%d expected 1 single row (no splitting), got %d rows", w, len(ir.Rows))
+		}
+		plain := renderIRRowPlain(ir.Rows[0], ir.Separator, ir.AlignMode)
+		pw := layout.MeasureVisibleWidth(plain)
+		if pw == 0 || pw > ir.ContentWidth || pw+ir.PaddingLeft+ir.PaddingRight > w {
+			t.Errorf("width=%d overflow/empty: plain=%q pw=%d contentW=%d pad=%d/%d",
+				w, plain, pw, ir.ContentWidth, ir.PaddingLeft, ir.PaddingRight)
+		}
+		if w == 45 {
+			if _, ok := findSeg(ir.Rows[0], "context"); !ok {
+				t.Errorf("45 cols should retain context segment")
+			}
+			if _, ok := findSeg(ir.Rows[0], "model"); !ok {
+				t.Errorf("45 cols should retain model segment")
+			}
+		}
+	}
+
+	// Cross-segment VS16 separator guard: ⚠ + "\uFE0F|" + 1s at 4 cols must stay <= 4 cols.
+	vsProf := config.CloneProfile(prof)
+	vsProf.Layout.Rows = []config.RowSpec{{Left: []string{"custom:a", "duration"}}}
+	vsProf.Layout.PaddingLeft = intP(0)
+	vsProf.Layout.PaddingRight = intP(0)
+	vsProf.Theme.Separator = "\uFE0F|"
+	vsState := hud.CanonicalState{
+		HostID:      "claude",
+		DurationSec: 1,
+		Custom:      map[string]string{"a": "⚠"},
+	}
+	irVS := b.Build(vsState, vsProf, 4)
+	if irVS.Separator != "|" {
+		t.Fatalf("Builder did not sanitize separator: got %q, want |", irVS.Separator)
+	}
+	if len(irVS.Rows) != 1 {
+		t.Fatalf("expected 1 row for VS16 guard, got %d", len(irVS.Rows))
+	}
+	vsPlain := renderIRRowPlain(irVS.Rows[0], irVS.Separator, irVS.AlignMode)
+	if w := layout.MeasureVisibleWidth(vsPlain); w > 4 {
+		t.Fatalf("VS16 cross-segment width = %d > 4 (%q)", w, vsPlain)
+	}
+}
+
+func TestBuilderFiveLanguages80ColFourBucketsL5bAnd76ColCacheBoundary(t *testing.T) {
+	b := layout.NewBuilder(multiLocaleStubTranslator{})
+
+	makeLoadedState := func(estimatedSpeed bool) hud.CanonicalState {
+		prov := hud.SpeedProvenanceMeasured
+		if estimatedSpeed {
+			prov = hud.SpeedProvenanceEstimated
+		}
+		return hud.CanonicalState{
+			HostID: "agy",
+			Status: hud.AgentStatus{State: "working"},
+			Model:  hud.ModelInfo{DisplayName: "Gemini 4 Neon"},
+			Context: hud.MetricRatio{
+				Used: 400_000, Limit: 1_000_000, HasLimit: true, UsedPct: 40, HasPct: true,
+			},
+			Workspace: hud.WorkspaceInfo{HomeDir: "/Users/maverick", ProjectDir: "/Users/maverick/workspace/agent-hud"},
+			Git:       &hud.GitInfo{Branch: "main", Dirty: true},
+			Quotas: []hud.QuotaBucket{
+				{ID: "gemini-5h", Ratio: hud.MetricRatio{UsedPct: 100, HasPct: true}},
+				{ID: "gemini-weekly", Ratio: hud.MetricRatio{UsedPct: 100, HasPct: true}},
+				{ID: "3p-5h", Ratio: hud.MetricRatio{UsedPct: 100, HasPct: true}},
+				{ID: "3p-weekly", Ratio: hud.MetricRatio{UsedPct: 100, HasPct: true}},
+			},
+			Tokens: &hud.TokenStats{
+				Total: 12345, Input: 10000, Output: 2345,
+				CacheRatio: &hud.MetricRatio{UsedPct: 100, HasPct: true},
+			},
+			Speed: &hud.SpeedInfo{
+				CurrentTokSec: 68, CurrentProvenance: prov,
+				SessionAvgTokSec: 54, SampleCount: 3,
+				TTFTMs: 1200, TTFTProvenance: prov,
+			},
+			DurationSec: 840,
+			Cost:        &hud.CostInfo{SessionUSD: 0.48, HasSession: true},
+			Activity:    &hud.ActivitySummary{ToolsCompleted: 4, MCPCompleted: 2, AgentsCompleted: 1},
+			Agents:      &hud.AgentCounts{Running: 1, Total: 2},
+			Tasks:       &hud.TaskCounts{Done: 2, Total: 4},
+			MCP:         &hud.MCPInfo{ServerCount: 3},
+			Env:         &hud.EnvInfo{SandboxKnown: true, SandboxOn: true, RuleFiles: 2},
+			Session:     &hud.SessionMeta{Title: "Session Title"},
+		}
+	}
+
+	locales := []string{"en", "zh-CN", "zh-TW", "ja", "ko"}
+	for _, loc := range locales {
+		for _, est := range []bool{false, true} {
+			// A. Default bar widths (wide=10, narrow=5).
+			prof, _ := config.PresetProfile("full")
+			prof.Locale = loc
+			ir := b.Build(makeLoadedState(est), prof, 80)
+			if len(ir.Rows) != 3 {
+				t.Fatalf("loc=%s est=%v default 80 cols rows=%d, want 3", loc, est, len(ir.Rows))
+			}
+			row2 := ir.Rows[1]
+			if _, ok := findSeg(row2, "speed"); !ok {
+				t.Fatalf("loc=%s est=%v dropped Row2 right speed at 80 cols", loc, est)
+			}
+			if row2.MinGap != 4 {
+				t.Errorf("loc=%s est=%v Row2 MinGap=%d, want 4", loc, est, row2.MinGap)
+			}
+			qSeg, _ := findSeg(row2, "quota")
+			hasBar := strings.Contains(segText(qSeg), "█")
+			wantBar := loc != "ja"
+			if hasBar != wantBar {
+				t.Errorf("loc=%s est=%v quota primary bar=%v, want %v (quota=%q)", loc, est, hasBar, wantBar, segText(qSeg))
+			}
+			for i, r := range ir.Rows {
+				pw := layout.MeasureVisibleWidth(renderIRRowPlain(r, ir.Separator, ir.AlignMode))
+				if pw > 76 {
+					t.Errorf("loc=%s est=%v row %d width=%d > 76", loc, est, i, pw)
+				}
+			}
+
+			// B. Global metrics.default.{barWidth: 2, narrowBarWidth: 20} variant: NEVER expands above 2 cells, all 5 locales keep bar!
+			prof2, _ := config.PresetProfile("full")
+			prof2.Locale = loc
+			prof2.Metrics.Default.BarWidth = 2
+			prof2.Metrics.Default.NarrowBarWidth = 20
+			ir2 := b.Build(makeLoadedState(est), prof2, 80)
+			if len(ir2.Rows) != 3 {
+				t.Fatalf("loc=%s est=%v bar2 80 cols rows=%d, want 3", loc, est, len(ir2.Rows))
+			}
+			qSeg2, _ := findSeg(ir2.Rows[1], "quota")
+			if !strings.Contains(segText(qSeg2), "██") || strings.Contains(segText(qSeg2), "███") {
+				t.Errorf("loc=%s est=%v bar2 variant should keep exact 2-cell bar (never expand), got %q", loc, est, segText(qSeg2))
+			}
+			if _, ok := findSeg(ir2.Rows[1], "speed"); !ok {
+				t.Errorf("loc=%s est=%v bar2 variant dropped speed", loc, est)
+			}
+			pw2 := layout.MeasureVisibleWidth(renderIRRowPlain(ir2.Rows[1], ir2.Separator, ir2.AlignMode))
+			if pw2 > 76 {
+				t.Errorf("loc=%s est=%v bar2 Row2 width=%d > 76", loc, est, pw2)
+			}
+		}
+	}
+
+	// Boundary case: en + barWidth=2, narrowBarWidth=20 + tokens=100 + cache=1% + measured 68 tok/s -> 76 <= 76 keeps cache!
+	profBound, _ := config.PresetProfile("full")
+	profBound.Locale = "en"
+	profBound.Metrics.Default.BarWidth = 2
+	profBound.Metrics.Default.NarrowBarWidth = 20
+	stBound := makeLoadedState(false)
+	stBound.Tokens = &hud.TokenStats{
+		Total: 100,
+		CacheRatio: &hud.MetricRatio{UsedPct: 1, HasPct: true},
+	}
+	irBound := b.Build(stBound, profBound, 80)
+	if _, ok := findSeg(irBound.Rows[1], "cache"); !ok {
+		t.Fatalf("76-col boundary should stop after dropping tokens and KEEP cache; row2=%q", renderIRRowPlain(irBound.Rows[1], irBound.Separator, irBound.AlignMode))
+	}
+	if _, ok := findSeg(irBound.Rows[1], "speed"); !ok {
+		t.Fatalf("76-col boundary should KEEP speed")
+	}
+	wBound := layout.MeasureVisibleWidth(renderIRRowPlain(irBound.Rows[1], irBound.Separator, irBound.AlignMode))
+	if wBound != 76 {
+		t.Fatalf("76-col boundary Row2 width = %d, want exact 76 (%q)", wBound, renderIRRowPlain(irBound.Rows[1], irBound.Separator, irBound.AlignMode))
+	}
+}
+
+func TestApplyVerticalBudgetSevenBoundariesAndDurationDenoise(t *testing.T) {
+	makeIR := func(bodyCount, top, gap int, notice string) layout.LayoutIR {
+		rows := make([]layout.RowNode, bodyCount)
+		for i := range rows {
+			rows[i] = layout.RowNode{Left: []layout.SegmentNode{{ID: fmt.Sprintf("r%d", i), Spans: []layout.Span{{Text: "x"}}}}}
+		}
+		return layout.LayoutIR{Rows: rows, PaddingTop: top, RowGap: gap, Notice: notice}
+	}
+	hudHeight := func(ir layout.LayoutIR) int {
+		blocks := len(ir.Rows)
+		if strings.TrimSpace(layout.SanitizeText(ir.Notice)) != "" {
+			blocks++
+		}
+		if blocks == 0 {
+			return 0
+		}
+		return ir.PaddingTop + blocks + max(0, blocks-1)*ir.RowGap
+	}
+
+	// 1. H=24, 3 rows, top=1, gap=1 + Notice -> 4 lines (3 body + Notice, top=0, gap=0).
+	ir1 := makeIR(3, 1, 1, "Config error")
+	layout.ApplyVerticalBudget(&ir1, 24, 6, false)
+	if len(ir1.Rows) != 3 || ir1.Notice == "" || ir1.PaddingTop != 0 || ir1.RowGap != 0 || hudHeight(ir1) != 4 {
+		t.Errorf("case 1 failed: rows=%d notice=%q top=%d gap=%d h=%d", len(ir1.Rows), ir1.Notice, ir1.PaddingTop, ir1.RowGap, hudHeight(ir1))
+	}
+
+	// 2. H=24, 3 rows, top=1, gap=0 + Notice + ext -> 2 body + Notice + ext = 4 <= 4.
+	ir2 := makeIR(3, 1, 0, "Config error")
+	layout.ApplyVerticalBudget(&ir2, 24, 6, true)
+	if len(ir2.Rows) != 2 || ir2.Notice == "" || ir2.PaddingTop != 0 || hudHeight(ir2)+1 != 4 {
+		t.Errorf("case 2 failed: rows=%d notice=%q top=%d h+ext=%d", len(ir2.Rows), ir2.Notice, ir2.PaddingTop, hudHeight(ir2)+1)
+	}
+
+	// 3. Pi footer H=24, 1 row minimal, top=0 + ext -> keeps Row 0 + ext (total 2).
+	ir3 := makeIR(1, 0, 0, "")
+	layout.ApplyVerticalBudget(&ir3, 24, 6, true)
+	if len(ir3.Rows) != 1 || hudHeight(ir3)+1 != 2 {
+		t.Errorf("case 3 failed: rows=%d h+ext=%d", len(ir3.Rows), hudHeight(ir3)+1)
+	}
+
+	// 4. H=7, reserved=6, 3 rows + ext -> hudCapacity=0 clears HUD leaving ext only.
+	ir4 := makeIR(3, 1, 0, "Config error")
+	layout.ApplyVerticalBudget(&ir4, 7, 6, true)
+	if len(ir4.Rows) != 0 || ir4.Notice != "" || ir4.PaddingTop != 0 || ir4.RowGap != 0 {
+		t.Errorf("case 4 failed: expected cleared HUD, got %+v", ir4)
+	}
+
+	// 5. H=4, reserved=6, pure Notice + ext -> hudCapacity=0 clears HUD leaving ext only.
+	ir5 := makeIR(0, 1, 0, "Config error")
+	layout.ApplyVerticalBudget(&ir5, 4, 6, true)
+	if len(ir5.Rows) != 0 || ir5.Notice != "" || ir5.PaddingTop != 0 {
+		t.Errorf("case 5 failed: expected cleared HUD, got %+v", ir5)
+	}
+
+	// 6a. H=12, reserved=6, no Notice -> 3 body rows, top=0.
+	ir6a := makeIR(3, 1, 0, "")
+	layout.ApplyVerticalBudget(&ir6a, 12, 6, false)
+	if len(ir6a.Rows) != 3 || ir6a.PaddingTop != 0 || hudHeight(ir6a) != 3 {
+		t.Errorf("case 6a failed: rows=%d top=%d h=%d", len(ir6a.Rows), ir6a.PaddingTop, hudHeight(ir6a))
+	}
+	// 6b. H=12, reserved=6, with Notice -> 2 body rows + Notice = 3.
+	ir6b := makeIR(3, 1, 0, "Config error")
+	layout.ApplyVerticalBudget(&ir6b, 12, 6, false)
+	if len(ir6b.Rows) != 2 || ir6b.Notice == "" || hudHeight(ir6b) != 3 {
+		t.Errorf("case 6b failed: rows=%d notice=%q h=%d", len(ir6b.Rows), ir6b.Notice, hudHeight(ir6b))
+	}
+	// 6c. H=8, reserved=6, with Notice -> Row 0 + Notice = 2.
+	ir6c := makeIR(3, 1, 0, "Config error")
+	layout.ApplyVerticalBudget(&ir6c, 8, 6, false)
+	if len(ir6c.Rows) != 1 || ir6c.Notice == "" || hudHeight(ir6c) != 2 {
+		t.Errorf("case 6c failed: rows=%d notice=%q h=%d", len(ir6c.Rows), ir6c.Notice, hudHeight(ir6c))
+	}
+
+	// 7. H=24, pure Notice (bodyRows=0, top=1) -> pre-zeros PaddingTop=0, occupies 1 line.
+	ir7 := makeIR(0, 1, 1, "Config error")
+	layout.ApplyVerticalBudget(&ir7, 24, 6, false)
+	if ir7.PaddingTop != 0 || ir7.RowGap != 0 || ir7.Notice == "" || hudHeight(ir7) != 1 {
+		t.Errorf("case 7 failed: top=%d gap=%d notice=%q h=%d", ir7.PaddingTop, ir7.RowGap, ir7.Notice, hudHeight(ir7))
+	}
+
+	// Parameterized universal feasibility sweep: resultHUDLines + extRows <= targetMax, zero panic.
+	for _, H := range []int{0, 1, 4, 7, 8, 12, 19, 20, 24, 40} {
+		for _, res := range []int{0, 6, 8} {
+			for _, body := range []int{0, 1, 2, 3, 4} {
+				for _, top := range []int{0, 1, 4} {
+					for _, gap := range []int{0, 1, 2} {
+						for _, notice := range []string{"", "warn"} {
+							for _, ext := range []bool{false, true} {
+								ir := makeIR(body, top, gap, notice)
+								layout.ApplyVerticalBudget(&ir, H, res, ext)
+								extRows := 0
+								if ext {
+									extRows = 1
+								}
+								if H > 0 {
+									var hardMax int
+									if H >= 20 {
+										hardMax = max(1, H-res)
+									} else {
+										hardMax = max(1, min(max(1, H-res), max(1, H/4)))
+									}
+									if hudHeight(ir)+extRows > hardMax {
+										t.Fatalf("invariant violated H=%d res=%d body=%d top=%d gap=%d notice=%q ext=%v: got %d > hardMax %d",
+											H, res, body, top, gap, notice, ext, hudHeight(ir)+extRows, hardMax)
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Session duration denoise: <=0s hidden, 1..59s -> Ns, >=60s -> Nm; quota ResetInSec=45 unchanged ("0m").
+	b := layout.NewBuilder(multiLocaleStubTranslator{})
+	prof, _ := config.PresetProfile("full")
+	prof.Layout.Rows = []config.RowSpec{{Left: []string{"duration", "quota"}}}
+	durCases := []struct {
+		sec      int64
+		wantDur  string
+		wantHide bool
+	}{
+		{0, "", true},
+		{-5, "", true},
+		{1, "1s", false},
+		{45, "45s", false},
+		{60, "1m", false},
+	}
+	for _, tc := range durCases {
+		st := hud.CanonicalState{
+			HostID:      "claude",
+			DurationSec: tc.sec,
+			Quotas:      []hud.QuotaBucket{{ID: "5h", Ratio: hud.MetricRatio{UsedPct: 10, HasPct: true}, ResetInSec: 45}},
+		}
+		ir := b.Build(st, prof, 120)
+		if len(ir.Rows) != 1 {
+			t.Fatalf("sec=%d expected 1 row, got %d", tc.sec, len(ir.Rows))
+		}
+		durSeg, hasDur := findSeg(ir.Rows[0], "duration")
+		if tc.wantHide {
+			if hasDur {
+				t.Errorf("DurationSec=%d should hide duration segment, got %q", tc.sec, segText(durSeg))
+			}
+		} else {
+			if !hasDur || segText(durSeg) != tc.wantDur {
+				t.Errorf("DurationSec=%d got (%q, %v), want (%q, true)", tc.sec, segText(durSeg), hasDur, tc.wantDur)
+			}
+		}
+		qSeg, _ := findSeg(ir.Rows[0], "quota")
+		if !strings.Contains(segText(qSeg), "(0m)") {
+			t.Errorf("DurationSec=%d altered quota ResetInSec=45 formatting: got %q, want (0m)", tc.sec, segText(qSeg))
+		}
+	}
+}

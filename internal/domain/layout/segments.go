@@ -9,15 +9,27 @@ import (
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
 )
 
+type degradeState struct {
+	pathBudget              int  // >0 overrides effectivePathMaxLen during L1 compression
+	gitCompact              bool // L2: compact git branch*
+	compactBars             bool // L3: min(wide, narrow) bars & secondary quota percent-only
+	stripDetails            bool // L4: strip secondary parens/suffixes/reset/TTFT/avg/Today/Week/(+N)
+	quotaPrimaryPercentOnly bool // L5b: primary quota bucket percent-only to protect Row2 speed
+	contextPercentOnly      bool // L5c: strip context bar to percent-only during core allocation
+	rowMinGap               int  // per-row minimum gap in between mode
+}
+
 type renderCtx struct {
-	state      hud.CanonicalState
-	profile    config.Profile
-	theme      config.ThemeSpec
-	thresholds config.ThresholdsSpec
-	narrow     bool
-	compact    bool
-	ascii      bool
-	tr         Translator
+	state               hud.CanonicalState
+	profile             config.Profile
+	theme               config.ThemeSpec
+	thresholds          config.ThresholdsSpec
+	sep                 string
+	narrow              bool
+	ascii               bool
+	effectivePathMaxLen int
+	degrade             degradeState
+	tr                  Translator
 }
 
 func (rc renderCtx) hudLabel(key, fallback string) string {
@@ -131,7 +143,11 @@ func renderStatus(rc renderCtx) (SegmentNode, bool) {
 		}
 	}
 
-	if !rc.narrow && !rc.compact {
+	if rc.theme.Capsule && len(spans) > 0 {
+		spans[0].Capsule = true
+	}
+
+	if !rc.degrade.stripDetails {
 		var extras []string
 		if st.CycleMode != "" {
 			extras = append(extras, strings.ToUpper(st.CycleMode))
@@ -150,7 +166,7 @@ func renderStatus(rc renderCtx) (SegmentNode, bool) {
 			})
 		}
 	} else if len(spans) == 0 && st.VimMode != "" {
-		spans = append(spans, Span{Kind: SpanBadge, Text: "[" + st.VimMode + "]", Role: RoleMuted})
+		spans = append(spans, Span{Kind: SpanBadge, Text: "[" + st.VimMode + "]", Role: RoleMuted, Capsule: rc.theme.Capsule})
 	}
 
 	if len(spans) == 0 {
@@ -169,7 +185,7 @@ func renderModel(rc renderCtx) (SegmentNode, bool) {
 		name = "model:--"
 	}
 	text := name
-	if !rc.narrow && !rc.compact {
+	if !rc.degrade.stripDetails {
 		eff := ""
 		if st, tok := hud.ResolveEffortToken(m.Effort); st == hud.EffortSet {
 			eff = tok
@@ -190,17 +206,22 @@ func renderModel(rc renderCtx) (SegmentNode, bool) {
 	return SegmentNode{
 		ID: "model",
 		Spans: []Span{{
-			Kind: SpanText,
-			Text: text,
-			Role: RoleModel,
-			Bold: true,
+			Kind:    SpanText,
+			Text:    text,
+			Role:    RoleModel,
+			Bold:    true,
+			Capsule: rc.theme.Capsule,
 		}},
 	}, true
 }
 
 func renderContext(rc renderCtx) (SegmentNode, bool) {
 	spec := rc.profile.MetricSpecFor("context")
-	node := FormatMetric(rc.state.Context, spec, rc.narrow, rc.ascii)
+	if rc.degrade.contextPercentOnly {
+		spec.BarStyle = "none"
+		spec.ValueFormat = "percent"
+	}
+	node := formatMetricEx(rc.state.Context, spec, rc.degrade.compactBars, rc.degrade.stripDetails, rc.ascii)
 	role := thresholdColor(effectiveRatioPct(rc.state.Context), rc.thresholds.Context)
 
 	spans := []Span{{
@@ -214,28 +235,47 @@ func renderContext(rc renderCtx) (SegmentNode, bool) {
 
 func renderProject(rc renderCtx) (SegmentNode, bool) {
 	ws := rc.state.Workspace
-	name := ws.ProjectName
-	if name == "" {
+	rawPath := ws.ProjectDir
+	if rawPath == "" {
+		rawPath = ws.CWD
+	}
+	if rawPath == "" {
+		rawPath = ws.ProjectName
+	}
+	if rawPath == "" {
 		return SegmentNode{}, false
 	}
-	if rc.narrow {
-		name = TruncateVisible(name, 16, rc.icon("…", "."))
+
+	pathSpec := rc.profile.EffectivePathSpec()
+	limit := rc.effectivePathMaxLen
+	if limit <= 0 {
+		limit = rc.profile.EffectivePathMaxLength()
 	}
+	if rc.degrade.pathBudget > 0 {
+		limit = rc.degrade.pathBudget
+	}
+	display, sensitive := FormatSmartPath(rawPath, ws.HomeDir, pathSpec, limit, rc.ascii)
+	if display == "" {
+		return SegmentNode{}, false
+	}
+
 	sp := Span{
 		Kind: SpanText,
-		Text: name,
+		Text: display,
 		Role: RoleProject,
 	}
-	dir := ws.ProjectDir
-	if dir == "" {
-		dir = ws.CWD
-	}
-	if strings.HasPrefix(dir, "/") {
-		sp.Kind = SpanLink
-		sp.URL = "file://" + dir
+	if !sensitive {
+		linkTarget := ws.ProjectDir
+		if linkTarget == "" {
+			linkTarget = ws.CWD
+		}
+		if rawURL, ok := buildRawFileURL(linkTarget); ok {
+			sp.Kind = SpanLink
+			sp.URL = rawURL
+		}
 	}
 	spans := []Span{sp}
-	if !rc.narrow && ws.ExtraDirCount > 0 {
+	if !rc.degrade.stripDetails && ws.ExtraDirCount > 0 {
 		spans = append(spans, Span{
 			Kind: SpanText,
 			Text: fmt.Sprintf(" (+%d)", ws.ExtraDirCount),
@@ -243,6 +283,32 @@ func renderProject(rc renderCtx) (SegmentNode, bool) {
 		})
 	}
 	return SegmentNode{ID: "project", Spans: spans}, true
+}
+
+func buildRawFileURL(rawPath string) (string, bool) {
+	if rawPath == "" {
+		return "", false
+	}
+	for i := 0; i < len(rawPath); i++ {
+		if rawPath[i] < 0x20 || rawPath[i] == 0x7f {
+			return "", false
+		}
+	}
+	p := parseCrossPlatformPath(rawPath)
+	switch p.kind {
+	case pathPOSIX:
+		return "file://" + rawPath, true
+	case pathWinDrive:
+		if len(rawPath) < 3 || (rawPath[2] != '\\' && rawPath[2] != '/') {
+			return "", false
+		}
+		return "file:///" + strings.ReplaceAll(rawPath, `\`, "/"), true
+	case pathUNC:
+		norm := strings.ReplaceAll(rawPath, `\`, "/")
+		return "file://" + strings.TrimPrefix(norm, "//"), true
+	default:
+		return "", false
+	}
 }
 
 func renderGit(rc renderCtx) (SegmentNode, bool) {
@@ -256,10 +322,10 @@ func renderGit(rc renderCtx) (SegmentNode, bool) {
 	}
 	prefix := rc.icon("⎇ ", "git:")
 
-	if rc.narrow || rc.compact {
-		maxLen := 11
-		if rc.compact && !rc.narrow {
-			maxLen = 20
+	if rc.degrade.gitCompact {
+		maxLen := 20
+		if rc.narrow {
+			maxLen = 11
 		}
 		shortRef := TruncateVisible(ref, maxLen, rc.icon("…", "."))
 		if g.Dirty || g.Staged > 0 || g.Modified > 0 || g.Deleted > 0 || g.Untracked > 0 {
@@ -325,13 +391,10 @@ func renderQuota(rc renderCtx) (SegmentNode, bool) {
 		return SegmentNode{}, false
 	}
 	spec := rc.profile.MetricSpecFor("quota")
-	sep := rc.theme.Separator
-	if sep == "" {
-		sep = rc.icon(" │ ", " | ")
-	}
+	sep := rc.sep
 
 	buckets := groupQuotasByFamily(rc.state.Quotas, rc)
-	useCompactBar := rc.narrow
+	useCompactBar := rc.degrade.compactBars
 	if !useCompactBar && len(buckets) >= 3 && (rc.profile.Metrics.Modules == nil || rc.profile.Metrics.Modules["quota"].BarWidth <= 0) {
 		// Use compact 5-cell bars when rendering 3+ quota buckets (e.g. Agy Gemini + 3P pairs) unless barWidth was explicitly customized.
 		useCompactBar = true
@@ -358,15 +421,15 @@ func renderQuota(rc renderCtx) (SegmentNode, bool) {
 		role := thresholdColor(q.Ratio.UsedPct, rc.thresholds.Quota)
 
 		qSpec := spec
-		if rc.compact || (rc.narrow && i > 0) {
-			// Compact percentage when space-constrained or for secondary quota buckets on narrow viewports.
+		if (i == 0 && rc.degrade.quotaPrimaryPercentOnly) || (i > 0 && (rc.degrade.compactBars || rc.degrade.quotaPrimaryPercentOnly)) {
+			// Primary bucket drops bar only in L5b; secondary buckets drop bar in L3/narrow.
 			qSpec.BarStyle = "none"
 			qSpec.ValueFormat = "percent"
 		}
-		node := FormatMetric(q.Ratio, qSpec, useCompactBar, rc.ascii)
+		node := formatMetricEx(q.Ratio, qSpec, useCompactBar, rc.degrade.stripDetails, rc.ascii)
 		spans = append(spans, node.ApplyRole(role)...)
 
-		if !rc.narrow && !rc.compact {
+		if !rc.degrade.stripDetails {
 			resetStr := q.ResetText
 			if resetStr == "" && q.ResetInSec > 0 {
 				resetStr = formatDurationShort(q.ResetInSec)
@@ -447,12 +510,12 @@ func renderCache(rc renderCtx) (SegmentNode, bool) {
 		return SegmentNode{}, false
 	}
 	spec := rc.profile.MetricSpecFor("cache")
-	useNarrow := rc.narrow
+	useCompactBar := rc.degrade.compactBars
 	// Default cache bar uses compact 5-cell width unless explicitly overridden on metrics.modules.cache.
-	if !useNarrow && (rc.profile.Metrics.Modules == nil || rc.profile.Metrics.Modules["cache"].BarWidth <= 0) {
-		useNarrow = true
+	if !useCompactBar && (rc.profile.Metrics.Modules == nil || rc.profile.Metrics.Modules["cache"].BarWidth <= 0) {
+		useCompactBar = true
 	}
-	node := FormatMetric(*rc.state.Tokens.CacheRatio, spec, useNarrow, rc.ascii)
+	node := formatMetricEx(*rc.state.Tokens.CacheRatio, spec, useCompactBar, rc.degrade.stripDetails, rc.ascii)
 	spans := []Span{{Kind: SpanText, Text: rc.hudLabel("hud.cache", "cache") + " ", Role: RoleMuted}}
 	spans = append(spans, node.ApplyRole(RoleOK)...)
 	return SegmentNode{ID: "cache", Spans: spans}, true
@@ -467,7 +530,7 @@ func renderTokens(rc renderCtx) (SegmentNode, bool) {
 		{Kind: SpanText, Text: rc.hudLabel("hud.tok", "tok") + " ", Role: RoleMuted},
 		{Kind: SpanText, Text: FormatCompactCount(tok.Total), Role: RoleNumber, Bold: true},
 	}
-	if !rc.narrow && (tok.Input > 0 || tok.Output > 0) {
+	if !rc.degrade.stripDetails && (tok.Input > 0 || tok.Output > 0) {
 		up := rc.icon("↑", "^")
 		down := rc.icon("↓", "v")
 		spans = append(spans, Span{
@@ -518,8 +581,8 @@ func renderSpeed(rc renderCtx) (SegmentNode, bool) {
 		return fmt.Sprintf("%s%.0f tok/s", prefix, math.Round(tokSec))
 	}
 
-	// Narrow or compact mode: show ONLY the primary rate (omit TTFT and avg).
-	if rc.narrow || rc.compact {
+	// Narrow or stripped details mode: show ONLY the primary rate (omit TTFT and avg).
+	if rc.degrade.stripDetails {
 		var text string
 		switch {
 		case hasCurrent:
@@ -593,7 +656,7 @@ func renderCost(rc renderCtx) (SegmentNode, bool) {
 		Role: role,
 		Bold: true,
 	}}
-	if !rc.narrow && !rc.compact {
+	if !rc.degrade.stripDetails {
 		var parts []string
 		if rc.profile.ShowDailyEnabled() && c.HasToday {
 			parts = append(parts, rc.hudLabel("hud.today", "Today")+" "+formatMoney(c.TodayUSD, rc.profile.Cost))
@@ -628,14 +691,28 @@ func formatMoney(usd float64, spec config.CostSpec) string {
 }
 
 func renderDuration(rc renderCtx) (SegmentNode, bool) {
+	text, ok := formatSessionDuration(rc.state.DurationSec)
+	if !ok {
+		return SegmentNode{}, false
+	}
 	return SegmentNode{
 		ID: "duration",
 		Spans: []Span{{
 			Kind: SpanText,
-			Text: formatDurationShort(rc.state.DurationSec),
+			Text: text,
 			Role: RoleMuted,
 		}},
 	}, true
+}
+
+func formatSessionDuration(sec int64) (string, bool) {
+	if sec <= 0 {
+		return "", false
+	}
+	if sec < 60 {
+		return fmt.Sprintf("%ds", sec), true
+	}
+	return formatDurationShort(sec), true
 }
 
 func formatDurationShort(sec int64) string {
@@ -693,7 +770,7 @@ func renderTools(rc renderCtx) (SegmentNode, bool) {
 	}
 
 	limit := 3
-	if rc.narrow || rc.compact {
+	if rc.degrade.stripDetails {
 		limit = 1
 	}
 	var visible []hud.ToolChip
@@ -744,13 +821,13 @@ func renderTools(rc renderCtx) (SegmentNode, bool) {
 			label := dispName
 			if tool.Target != "" {
 				target := TruncateVisible(tool.Target, 24, rc.icon("…", "."))
-				if rc.narrow {
+				if rc.degrade.stripDetails {
 					label = TruncateVisible(tool.Target, 18, rc.icon("…", "."))
 				} else {
 					label = fmt.Sprintf("%s(%s)", dispName, target)
 				}
 			}
-			if !rc.narrow && tool.DurationMs > 0 {
+			if !rc.degrade.stripDetails && tool.DurationMs > 0 {
 				label += fmt.Sprintf(" %.1fs", float64(tool.DurationMs)/1000.0)
 			}
 			spans = append(spans, Span{
@@ -800,7 +877,7 @@ func renderAgents(rc renderCtx) (SegmentNode, bool) {
 		{Kind: SpanText, Text: rc.hudLabel("hud.agents", "agents") + " ", Role: RoleMuted},
 		{Kind: SpanText, Text: fmt.Sprintf("%d/%d", a.Running, a.Total), Role: RoleNumber, Bold: true},
 	}
-	if !rc.narrow && !rc.compact && len(a.Roles) > 0 {
+	if !rc.degrade.stripDetails && len(a.Roles) > 0 {
 		spans = append(spans, Span{
 			Kind: SpanText,
 			Text: " (" + strings.Join(a.Roles, ", ") + ")",
@@ -819,10 +896,10 @@ func renderTasks(rc renderCtx) (SegmentNode, bool) {
 		{Kind: SpanText, Text: rc.hudLabel("hud.tasks", "tasks") + " ", Role: RoleMuted},
 		{Kind: SpanText, Text: fmt.Sprintf("%d/%d", t.Done, t.Total), Role: RoleNumber, Bold: true},
 	}
-	if !rc.narrow && t.Background > 0 {
+	if !rc.degrade.stripDetails && t.Background > 0 {
 		spans = append(spans, Span{Kind: SpanText, Text: fmt.Sprintf(" bg:%d", t.Background), Role: RoleMuted})
 	}
-	if !rc.narrow && t.ArtifactCount > 0 {
+	if !rc.degrade.stripDetails && t.ArtifactCount > 0 {
 		spans = append(spans, Span{Kind: SpanText, Text: fmt.Sprintf(" art:%d", t.ArtifactCount), Role: RoleMuted})
 	}
 	return SegmentNode{ID: "tasks", Spans: spans}, true
@@ -919,7 +996,7 @@ func renderMemory(rc renderCtx) (SegmentNode, bool) {
 		return SegmentNode{}, false
 	}
 	spec := rc.profile.MetricSpecFor("memory")
-	node := FormatMetric(*rc.state.Memory, spec, rc.narrow, rc.ascii)
+	node := formatMetricEx(*rc.state.Memory, spec, rc.degrade.compactBars, rc.degrade.stripDetails, rc.ascii)
 	role := thresholdColor(effectiveRatioPct(*rc.state.Memory), rc.thresholds.Memory)
 	spans := []Span{{Kind: SpanText, Text: rc.hudLabel("hud.mem", "mem") + " ", Role: RoleMuted}}
 	spans = append(spans, node.ApplyRole(role)...)

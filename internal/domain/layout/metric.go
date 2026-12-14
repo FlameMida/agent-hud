@@ -13,6 +13,10 @@ import (
 // FormatMetric formats a ratio/capacity metric along orthogonal valueFormat x barStyle dimensions.
 // When HasLimit is false, fraction/both automatically fall back to percent (or LeftText if no pct).
 func FormatMetric(ratio hud.MetricRatio, spec config.MetricDisplaySpec, narrow bool, asciiIcons bool) MetricNode {
+	return formatMetricEx(ratio, spec, narrow, narrow, asciiIcons)
+}
+
+func formatMetricEx(ratio hud.MetricRatio, spec config.MetricDisplaySpec, compactBars, omitExtra, asciiIcons bool) MetricNode {
 	valFmt := strings.ToLower(strings.TrimSpace(spec.ValueFormat))
 	if valFmt == "" {
 		valFmt = "both"
@@ -38,17 +42,20 @@ func FormatMetric(ratio hud.MetricRatio, spec config.MetricDisplaySpec, narrow b
 	var node MetricNode
 	var filledPart, emptyPart string
 
-	// 1. Progress bar dimension (none | bar | blocks)
+	// 1. Progress bar dimension (none | bar | blocks | squares)
 	if barStyle != "none" {
 		cells := spec.BarWidth
 		if cells <= 0 {
 			cells = 10
 		}
-		if narrow {
-			if spec.NarrowBarWidth > 0 {
-				cells = spec.NarrowBarWidth
-			} else {
-				cells = 5
+		if compactBars {
+			narrowCells := spec.NarrowBarWidth
+			if narrowCells <= 0 {
+				narrowCells = 5
+			}
+			// Monotonic shrink: compact/narrow bars never expand wider than wide barWidth.
+			if narrowCells < cells {
+				cells = narrowCells
 			}
 		}
 		filledChar, emptyChar := barGlyphs(barStyle, spec.BarFilled, spec.BarEmpty, asciiIcons)
@@ -96,7 +103,7 @@ func FormatMetric(ratio hud.MetricRatio, spec config.MetricDisplaySpec, narrow b
 	case "both":
 		if hasFrac {
 			node.ValueText = pctStr
-			if !narrow {
+			if !omitExtra {
 				node.ExtraText = "(" + fracStr + ")"
 			}
 		} else if hasPct {
