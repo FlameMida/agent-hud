@@ -634,4 +634,8 @@
 
 ## 执行记录
 
-[执行时填写：工作区与分支、偏差、任务外发现、Requirement 对账、交付方式]
+- **工作区与分支**：复用已有隔离工作区 `/Users/maverick/workspace/agent-hud/.worktrees/feature/hud-v2-overhaul`，分支 `feature/hud-v2-overhaul`（起点提交 `382a517`），工具链 Go `1.27.5` / Node `v26.8.2` 就绪。
+- **偏差**：（待记录）
+- **任务外发现**：工作区已有未跟踪目录 `.spec-dev/2026-12-13-02-stability-self-heal-and-host-fidelity/acceptance/`，实施期间保持原样不纳入提交。
+- **Requirement 对账**：（全部任务完成后填写）
+- **交付方式**：（收尾询问门确定）
