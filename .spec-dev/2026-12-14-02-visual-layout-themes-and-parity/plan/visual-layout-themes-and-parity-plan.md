@@ -491,7 +491,7 @@
   - `adapters/pi/extension.ts`：`hasVisibleText(s)`、`layoutGeneration` 四元组同步、同步缓存限高裁剪与 `safeTruncate` 宿主 `visibleWidth` 纯文本字素重裁护栏
   - `adapters/pi/client.ts`：5 键白名单显式 `""` 清继承 + `AGENT_HUD_OFFLINE -> offline: true`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `internal/adapter/inbound/daemon/server_test.go`：
     - `TestDaemonEnvAllowlistMonotonicOfflineAndHudNormalHeightForwarding`：验证服务端透传 `hudNormalHeight`/`hudHasNotice`；验证非白名单 `req.Env` 键（如 `AGENT_HUD_CONFIG`/`HTTP_PROXY`）被服务端丢弃、白名单显式 `""` 清除 Daemon 启动期 `NO_COLOR` 继承；验证在线 Daemon 收到窗口 B `offline:true` 时零触发后台联网刷新，且窗口 A 在线请求无法放宽离线 Daemon；验证 `req.CWD="/tmp/repo "` 原值保真。
   - `adapters/pi/__tests__/extension_ui.test.ts` & `daemon_ipc_e2e.test.ts`（直译 MODIFIED Requirement 5 Scenario ①–⑤）：
@@ -501,26 +501,26 @@
     - ④ 纯色空白 `setStatus`（`"\x1b[32m  \x1b[0m"`）既不渲染也不触发 `hasVisibleExtensionStatus`；
     - ⑤ `below`/`above` 默认抑制顶空行、显式 `hostOverrides.pi.layout.paddingTop=1` 恢复顶空行、`{ok:true, lines:[]}` 清空 HUD 保留可见 `setStatus`；共享在线 Daemon 下窗口 A（`NO_COLOR=""`）收彩色胶囊、窗口 B（`NO_COLOR=1`, `AGENT_HUD_OFFLINE=1`）收零 SGR `[text]` 且零后台联网刷新。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/inbound/daemon -run TestDaemonEnvAllowlist && node --test --test-name-pattern "height|visibleWidth|SGR|offline|below" adapters/pi/__tests__/extension_ui.test.ts adapters/pi/__tests__/daemon_ipc_e2e.test.ts`
   预期：断言失败（`RenderResponse` 无 `hudNormalHeight`、Daemon 未过滤非白名单 `req.Env`、Pi 扩展无四元组/`visibleWidth` 复核/`AGENT_HUD_OFFLINE` 映射）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 更新 `daemon/protocol.go`（增可选 `HudNormalHeight`/`HudHasNotice`）与 `daemon/server.go`（转发两字段、接收侧 5 键白名单过滤、非空 CWD 不 `TrimSpace`、单调收紧 `reqOffline`）。
   - 更新 `adapters/pi/state.ts`（`toPayload` 透传 `surface`/`terminal_height`/`has_extension_status`）、`adapters/pi/client.ts`（发送 5 键白名单显式 `""` 清继承、`AGENT_HUD_OFFLINE` 映射 `offline: true`、解析可选两字段）与 `adapters/pi/extension.ts`（`hasVisibleText`、四元组与 `layoutGeneration`、同步限高裁剪优先剥顶空行 → 剥 `rowGap` 空行 → 截留并保 Notice、以及 `safeTruncate` 宿主 `visibleWidth` 复核 + 剥转义纯文本字素重裁）。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/adapter/inbound/daemon && node --test adapters/pi/__tests__/*.test.ts && go vet ./...`
   预期：Go Daemon 与 Pi 全部 TS 测试通过，`go vet` 零告警。
 
-- [ ] **步骤 5：还原自查**
+- [x] **步骤 5：还原自查**
   - 启动真实 Companion Daemon + Pi IPC 端到端测试脚本（`daemon_ipc_e2e.test.ts`）并在 `140` / `80` 列与 `footer`/`below`/`above` 下打印实际渲染行；
   - 对照定稿 `.spec-dev/2026-12-14-02-visual-layout-themes-and-parity/spec/assets/final-hud-v2-r5.html` Pi 屏确认：`footer` 带 1 行顶留白与 2 格左缩进、`below`/`above` 紧贴无顶留白、第三方 `setStatus` 同存不跳高、缩宽无溢出。
 
-- [ ] **步骤 6：提交**
+- [x] **步骤 6：提交**
   `git commit -m "feat(T10): align Pi quad-state sync, visibleWidth guard, bidirectional env allowlist, and monotonic offline"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：先行红绿 | `TestDaemonEnvAllowlistMonotonicOfflineAndHudNormalHeightForwarding`, `extension_ui.test.ts` (Phase 3 height/visibleWidth/SGR/empty), `daemon_ipc_e2e.test.ts` (Phase 3 below/above & NO_COLOR/offline isolation) | 红：Daemon 缺 `hudNormalHeight`、Pi `extension.ts` 未限高返回 4 行、未传 5 键白名单 | 绿：`feat(T10)`（11/11 Go daemon + 21/21 Pi TS tests + `go vet ./...` 零告警 + 实跑 Daemon IPC 140/80 × footer/below/above 还原自查全通过；同步在 `adapters/pi/index.ts` 接入宿主 `visibleWidth`）
 
 ---
 
@@ -624,3 +624,4 @@
 - **界面还原自查记录**：
   - T05：运行 `go run ./cmd/agent-hud preview --width 140` 与 `--width 80` 核对宽/窄屏 ANSI 输出，对照 `final-hud-v2-r5.html` 源码确认：顶留白 1 行、左缩进 2 格、行末零未着色空格、三行右锚点对齐（Row1 `14m │ $0.48`、Row2 `68 tok/s`、Row3 `沙箱/会话`）、全高 `█░` + ` │ ` 与 R5 TrueColor SGR 一致（注：`NO_COLOR` 环境变量贯通与深路径样例按计划在 T08 补齐，当前 `ir.NoColor` 已由单测验证；未启动浏览器，以源码与原始 CLI 输出字节逐项核对）。
   - T06：运行 `go run ./cmd/agent-hud preview --host codex --format uitree --width 120` 与 `--width 80` 核对合法 JSON `UiTree`：根 `col(gap:0)`、左右 `justify:"between"`、`gap:4`、段内 `row(gap:0)` 保空格与双色条、段间 `row(gap:1)` 显式元素无裸字符串、默认 `status-*` 语义色、无 `file://` 与伪造空白节点。
+  - T10：实跑真实 Go Companion Daemon + Pi `DaemonClient` 于 `140`/`80` 列 × `footer`/`below`/`above` 打印渲染行，对照 `final-hud-v2-r5.html` Pi 屏确认：`footer` 带 1 行顶留白（`hudNormalHeight=3`）与 2 格左缩进、`below`/`above` 紧贴无顶留白（`hudNormalHeight=2`）、80 列单行保留右锚点 `~68 tok/s` 且零溢出，共享在线 Daemon 下双窗口 `NO_COLOR`/胶囊降级与 `offline` 隔离全部生效。

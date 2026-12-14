@@ -447,19 +447,23 @@ func (s *Server) executeRender(ctx context.Context, req Request) RenderResponse 
 	if hostID == "" {
 		hostID = "pi"
 	}
-	effEnv := mergeEnv(s.cfg.Env, req.Env)
-	cwd := strings.TrimSpace(req.CWD)
-	if cwd != "" {
+	effEnv := mergeAllowlistedEnv(s.cfg.Env, req.Env)
+	cwd := ""
+	if strings.TrimSpace(req.CWD) != "" {
+		// Preserve raw non-empty CWD verbatim including legal trailing spaces.
+		cwd = req.CWD
 		if effEnv == nil {
 			effEnv = make(map[string]string, 1)
 		}
 		effEnv["PWD"] = cwd
-	} else if effEnv != nil {
+	} else if effEnv != nil && strings.TrimSpace(effEnv["PWD"]) != "" {
 		cwd = effEnv["PWD"]
 	}
 
-	// IPC ConfigPath is NEVER elevated to CLI explicit config trust; only allowlisted Offline & GatewayHost pass through.
-	reqOffline := req.Offline != nil && *req.Offline
+	// IPC ConfigPath is NEVER elevated to CLI explicit config trust; monotonic offline tightening
+	// guarantees online clients cannot relax an offline daemon and offline clients stay strictly offline.
+	daemonOffline := isEnvOfflineTruthy(s.cfg.Env)
+	reqOffline := daemonOffline || (req.Offline != nil && *req.Offline)
 	renderReq := port.RenderRequest{
 		HostID:              hostID,
 		RawStdin:            req.Payload,
@@ -476,6 +480,8 @@ func (s *Server) executeRender(ctx context.Context, req Request) RenderResponse 
 	if rwm, ok := s.cfg.Render.(port.RenderWithMetaUseCase); ok {
 		res, rErr := rwm.RenderWithMeta(renderCtx, renderReq)
 		out = res.Output
+		resp.HudNormalHeight = res.HudNormalHeight
+		resp.HudHasNotice = res.HudHasNotice
 		resp.NextActivityExpiryUnixMs = res.NextActivityExpiryUnixMs
 		resp.SessionStateRevision = res.SessionStateRevision
 		resp.SessionSourceGen = res.SessionSourceGen
@@ -496,18 +502,40 @@ func (s *Server) executeRender(ctx context.Context, req Request) RenderResponse 
 	return resp
 }
 
-func mergeEnv(base, overlay map[string]string) map[string]string {
+var allowedDaemonEnvKeys = map[string]struct{}{
+	"NO_COLOR":    {},
+	"TERM":        {},
+	"HOME":        {},
+	"USERPROFILE": {},
+	"LINES":       {},
+}
+
+func mergeAllowlistedEnv(base, overlay map[string]string) map[string]string {
 	if len(base) == 0 && len(overlay) == 0 {
 		return nil
 	}
-	merged := make(map[string]string, len(base)+len(overlay))
+	merged := make(map[string]string, len(base)+len(allowedDaemonEnvKeys))
 	for k, v := range base {
 		merged[k] = v
 	}
 	for k, v := range overlay {
-		merged[k] = v
+		if _, allowed := allowedDaemonEnvKeys[k]; allowed {
+			merged[k] = v
+		}
 	}
 	return merged
+}
+
+func isEnvOfflineTruthy(env map[string]string) bool {
+	if len(env) == 0 {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(env["AGENT_HUD_OFFLINE"])) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
 }
 
 // Dial opens a local IPC connection (Unix domain socket on POSIX, Named Pipe on Windows).

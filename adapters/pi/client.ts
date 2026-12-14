@@ -161,11 +161,29 @@ export interface SessionRevisionInfo {
   sessionLeafEntryId: string;
 }
 
+const DISPLAY_ENV_ALLOWLIST = ["NO_COLOR", "TERM", "HOME", "USERPROFILE", "LINES"] as const;
+
+function buildDisplayEnvAllowlist(env: NodeJS.ProcessEnv): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const key of DISPLAY_ENV_ALLOWLIST) {
+    const v = env[key];
+    out[key] = typeof v === "string" ? v : "";
+  }
+  return out;
+}
+
+function isEnvOfflineTruthy(env: NodeJS.ProcessEnv): boolean {
+  const v = (env.AGENT_HUD_OFFLINE ?? "").trim().toLowerCase();
+  return v === "1" || v === "true" || v === "yes" || v === "on";
+}
+
 export interface RenderResult {
   ok: boolean;
   lines: string[];
   width: number;
   elapsedMs: number;
+  hudNormalHeight?: number;
+  hudHasNotice?: boolean;
   nextActivityExpiryUnixMs?: number;
   sessionStateRevision?: number;
   sessionSourceGen?: number;
@@ -336,9 +354,12 @@ export class DaemonClient {
         sessionId: req.sessionId,
         width: req.width,
         cwd: req.cwd,
+        env: buildDisplayEnvAllowlist(this.env),
         payload: req.payload,
       };
-      if (typeof req.offline === "boolean") {
+      if (req.offline === true || isEnvOfflineTruthy(this.env)) {
+        body.offline = true;
+      } else if (typeof req.offline === "boolean") {
         body.offline = req.offline;
       }
       if (typeof req.gatewayHost === "string" && req.gatewayHost.trim() !== "") {
@@ -352,7 +373,7 @@ export class DaemonClient {
         if (rev > 0 || leaf !== "") {
           this.recordSessionRevision(req.sessionId, rev, gen, leaf);
         }
-        return {
+        const result: RenderResult = {
           ok: true,
           lines: resp.lines.filter((l: unknown): l is string => typeof l === "string"),
           width: typeof resp.width === "number" ? resp.width : req.width,
@@ -363,6 +384,13 @@ export class DaemonClient {
           sessionSourceGen: gen,
           sessionLeafEntryId: leaf,
         };
+        if (typeof resp.hudNormalHeight === "number" && resp.hudNormalHeight >= 0) {
+          result.hudNormalHeight = resp.hudNormalHeight;
+        }
+        if (typeof resp.hudHasNotice === "boolean") {
+          result.hudHasNotice = resp.hudHasNotice;
+        }
+        return result;
       }
       return null;
     } catch {

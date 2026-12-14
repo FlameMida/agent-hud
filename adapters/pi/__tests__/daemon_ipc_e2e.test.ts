@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -123,6 +123,130 @@ test("超长 POSIX 路径下 Go 与 TypeScript 计算出一致短路径并跨语
       await new Promise((r) => setTimeout(r, 40));
     }
     assert.equal(existsSync(sockPath), false, `daemon should auto-exit and unlink socket ${sockPath}`);
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 3: below/above 槽位留白策略与共享在线 Daemon 下双窗口 NO_COLOR/offline 隔离", async () => {
+  if (process.platform === "win32") {
+    return;
+  }
+  const workDir = mkdtempSync(join(tmpdir(), "ahud-p3-e2e-"));
+  try {
+    const binPath = join(workDir, "agent-hud");
+    execFileSync("go", ["build", "-o", binPath, "./cmd/agent-hud"], {
+      cwd: repoRoot,
+      env: { ...process.env, CGO_ENABLED: "0" },
+      stdio: "pipe",
+    });
+
+    const cfgDir = join(workDir, "cfg", "agent-hud");
+    mkdirSync(cfgDir, { recursive: true });
+    writeFileSync(
+      join(cfgDir, "config.jsonc"),
+      JSON.stringify({ theme: { name: "capsule" } }),
+      "utf8",
+    );
+
+    const sockPath = join(workDir, "d.sock");
+    const baseEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: workDir,
+      XDG_CONFIG_HOME: join(workDir, "cfg"),
+      XDG_CACHE_HOME: join(workDir, "cache"),
+      XDG_DATA_HOME: join(workDir, "data"),
+      AGENT_HUD_DAEMON_IDLE_TIMEOUT: "400ms",
+    };
+    delete baseEnv.NO_COLOR;
+    delete baseEnv.AGENT_HUD_OFFLINE;
+
+    // Window A: NO_COLOR unset (online) -> colored capsule (48;2;...)
+    const clientA = new DaemonClient({
+      binaryPath: binPath,
+      socketPath: sockPath,
+      idleTimeout: "400ms",
+      env: { ...baseEnv, TERM: "xterm-256color" },
+    });
+    // Window B: NO_COLOR=1 + AGENT_HUD_OFFLINE=1 sharing the SAME daemon -> zero SGR [text]!
+    const clientB = new DaemonClient({
+      binaryPath: binPath,
+      socketPath: sockPath,
+      idleTimeout: "400ms",
+      env: { ...baseEnv, NO_COLOR: "1", AGENT_HUD_OFFLINE: "1", TERM: "xterm-256color" },
+    });
+
+    try {
+      const samplePayload = (surface: string) => ({
+        session_id: "p3-slot",
+        cwd: workDir,
+        terminal_width: 120,
+        terminal_height: 24,
+        surface,
+        status: { state: "ready" },
+        model: { provider: "anthropic", id: "claude-sonnet-4-5", display_name: "Sonnet 4.5" },
+        context: { used_tokens: 10000, max_tokens: 200000, used_percentage: 5 },
+      });
+
+      // 1. footer has top blank line (paddingTop=1) and colored capsule on Window A.
+      const resFooterA = await clientA.render({
+        sessionId: "p3-slot",
+        width: 120,
+        cwd: workDir,
+        payload: samplePayload("footer"),
+      });
+      assert.ok(resFooterA && resFooterA.ok);
+      assert.equal(resFooterA.lines[0], "", "footer must default to paddingTop=1 leading blank line");
+      assert.ok(resFooterA.lines.some((l) => l.includes("\x1b[") && l.includes("48;2;")), `Window A must receive colored capsule SGR, got ${JSON.stringify(resFooterA.lines)}`);
+      assert.equal(resFooterA.hudNormalHeight, 2, "footer with top=1 + 1 row must report hudNormalHeight=2");
+
+      // 2. Window B (NO_COLOR=1 + AGENT_HUD_OFFLINE=1) on the SAME daemon PID gets zero SGR and [text] capsule!
+      const resFooterB = await clientB.render({
+        sessionId: "p3-slot",
+        width: 120,
+        cwd: workDir,
+        payload: samplePayload("footer"),
+      });
+      assert.ok(resFooterB && resFooterB.ok);
+      assert.equal(clientB.getStatus().pid, clientA.getStatus().pid, "Window A and B must share the same daemon");
+      for (const l of resFooterB.lines) {
+        assert.equal(l.includes("\x1b["), false, `Window B (NO_COLOR=1) leaked SGR escape: ${JSON.stringify(l)}`);
+      }
+      assert.ok(resFooterB.lines.some((l) => l.includes("[Sonnet 4.5]")), `Window B capsule should degrade to [Sonnet 4.5], got ${JSON.stringify(resFooterB.lines)}`);
+
+      // 3. below/above suppress paddingTop=0 by default.
+      const resBelow = await clientA.render({
+        sessionId: "p3-slot",
+        width: 120,
+        cwd: workDir,
+        payload: samplePayload("below"),
+      });
+      assert.ok(resBelow && resBelow.ok);
+      assert.notEqual(resBelow.lines[0], "", "below surface must suppress paddingTop=0 by default");
+      assert.equal(resBelow.hudNormalHeight, 1, "below surface without explicit paddingTop reports hudNormalHeight=1");
+
+      // 4. Explicit hostOverrides.pi.layout.paddingTop=1 restores top blank line in below mode.
+      writeFileSync(
+        join(cfgDir, "config.jsonc"),
+        JSON.stringify({
+          theme: { name: "capsule" },
+          hostOverrides: { pi: { layout: { paddingTop: 1 } } },
+        }),
+        "utf8",
+      );
+      const resBelowExplicit = await clientA.render({
+        sessionId: "p3-slot",
+        width: 120,
+        cwd: workDir,
+        payload: samplePayload("below"),
+      });
+      assert.ok(resBelowExplicit && resBelowExplicit.ok);
+      assert.equal(resBelowExplicit.lines[0], "", "explicit hostOverrides.pi.layout.paddingTop=1 must restore top blank line in below mode");
+      assert.equal(resBelowExplicit.hudNormalHeight, 2);
+    } finally {
+      clientA.disconnect();
+      clientB.disconnect();
+    }
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

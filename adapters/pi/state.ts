@@ -1022,7 +1022,11 @@ export class PiSessionState {
     return Object.keys(out).length > 0 ? out : undefined;
   }
 
-  toPayload(width: number, gitBranch?: string | null): Record<string, unknown> {
+  toPayload(
+    width: number,
+    gitBranch?: string | null,
+    layoutMeta?: { surface?: string; terminalHeight?: number; hasExtensionStatus?: boolean },
+  ): Record<string, unknown> {
     const now = this.nowFn();
     const durationSec = Math.max(0, Math.floor((now - this.sessionStartMs) / 1000));
 
@@ -1046,6 +1050,16 @@ export class PiSessionState {
         thinking_level: this.model.thinkingLevel,
       },
     };
+
+    if (layoutMeta?.surface) {
+      payload.surface = layoutMeta.surface;
+    }
+    if (typeof layoutMeta?.terminalHeight === "number" && layoutMeta.terminalHeight > 0) {
+      payload.terminal_height = Math.floor(layoutMeta.terminalHeight);
+    }
+    if (typeof layoutMeta?.hasExtensionStatus === "boolean") {
+      payload.has_extension_status = layoutMeta.hasExtensionStatus;
+    }
 
     if (this.gatewayHost) {
       payload.gateway_host = this.gatewayHost;

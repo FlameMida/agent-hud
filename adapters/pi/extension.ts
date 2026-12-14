@@ -28,6 +28,7 @@ export interface ExtensionClientLike {
 
 export interface ExtensionDeps {
   truncateToWidth?: (text: string, maxWidth: number, ellipsis?: string, pad?: boolean) => string;
+  visibleWidth?: (text: string) => number;
   clientFactory?: (opts: DaemonClientOptions) => ExtensionClientLike;
   resolveBinary?: (env?: NodeJS.ProcessEnv) => string | null;
   env?: NodeJS.ProcessEnv;
@@ -40,25 +41,74 @@ const WIDGET_KEY = "agent-hud";
 
 // Strip non-SGR control escapes (CSI cursor/clear, OSC-52, DCS/APC, raw CR/LF) while keeping SGR colors.
 const NON_SGR_ESCAPE_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-ln-z]|\x1b[PX^_][\s\S]*?\x1b\\/g;
+// Strip ALL ANSI terminal escape sequences (SGR + CSI + OSC + DCS/APC) for visibility and plain re-truncation.
+const ALL_ANSI_ESCAPE_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[PX^_][\s\S]*?\x1b\\/g;
+
+const graphemeSegmenter =
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+
+function splitGraphemes(text: string): string[] {
+  if (graphemeSegmenter) {
+    const out: string[] = [];
+    for (const { segment } of graphemeSegmenter.segment(text)) {
+      out.push(segment);
+    }
+    return out;
+  }
+  return Array.from(text);
+}
+
+function stripTerminalEscapes(raw: string): string {
+  return raw.replace(ALL_ANSI_ESCAPE_RE, "");
+}
+
+export function hasVisibleText(raw: string): boolean {
+  const plain = stripTerminalEscapes(raw)
+    .replace(/[\x00-\x1f\x7f]/g, "")
+    .trim();
+  return plain.length > 0;
+}
+
+function graphemeWidth(seg: string): number {
+  if (!seg) return 0;
+  const cp = seg.codePointAt(0) ?? 0;
+  if (cp < 0x20 || (cp >= 0x7f && cp < 0xa0)) return 0;
+  if (seg.includes("\uFE0F") || seg.includes("\u200D")) return 2;
+  if (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    (cp >= 0x2e80 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f300 && cp <= 0x1faff)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+function fallbackVisibleWidth(text: string): number {
+  const plain = stripTerminalEscapes(text);
+  let w = 0;
+  for (const seg of splitGraphemes(plain)) {
+    w += graphemeWidth(seg);
+  }
+  return w;
+}
 
 function fallbackTruncateToWidth(text: string, maxWidth: number): string {
   if (maxWidth <= 0) return "";
-  const clean = text.replace(/\x1b\[[0-9;]*m/g, "");
+  const clean = stripTerminalEscapes(text);
   let out = "";
   let w = 0;
-  for (const ch of clean) {
-    const cp = ch.codePointAt(0) ?? 0;
-    const cw =
-      (cp >= 0x1100 && cp <= 0x115f) ||
-      (cp >= 0x2e80 && cp <= 0xa4cf) ||
-      (cp >= 0xac00 && cp <= 0xd7a3) ||
-      (cp >= 0xf900 && cp <= 0xfaff) ||
-      (cp >= 0xff00 && cp <= 0xff60) ||
-      (cp >= 0x1f300 && cp <= 0x1faff)
-        ? 2
-        : 1;
+  for (const seg of splitGraphemes(clean)) {
+    const cw = graphemeWidth(seg);
     if (w + cw > maxWidth) break;
-    out += ch;
+    out += seg;
     w += cw;
   }
   return out;
@@ -86,6 +136,7 @@ function sanitizeSingleLine(raw: string): string {
  */
 export function createAgentHudExtension(deps: ExtensionDeps = {}) {
   const truncate = deps.truncateToWidth ?? fallbackTruncateToWidth;
+  const measureWidth = deps.visibleWidth ?? fallbackVisibleWidth;
   const env = deps.env ?? process.env;
   const resolveBin = deps.resolveBinary ?? ((e?: NodeJS.ProcessEnv) => resolveAgentHudBinary(e));
   const createClient =
@@ -94,7 +145,20 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
   function safeTruncate(line: string, width: number): string {
     if (width <= 0) return "";
     const noNewline = line.replace(/[\r\n]+/g, " ");
-    return truncate(noNewline, width, "");
+    const truncated = truncate(noNewline, width, "");
+    // Final host visibleWidth re-check guard: if segmented SGR across a grapheme cluster
+    // caused truncateToWidth to exceed width, strip all escapes and re-truncate plain graphemes.
+    if (measureWidth(truncated) <= width) {
+      return truncated;
+    }
+    const plain = stripTerminalEscapes(noNewline).replace(/[\x00-\x1f\x7f]/g, "");
+    let acc = "";
+    for (const seg of splitGraphemes(plain)) {
+      const next = acc + seg;
+      if (measureWidth(next) > width) break;
+      acc = next;
+    }
+    return acc;
   }
 
   return function agentHudPiExtension(pi: any): void {
@@ -108,10 +172,19 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
     let latestCtx: any = null;
 
     let cachedLines: string[] = [];
+    let cachedSurface: SurfaceMode | null = null;
+    let cachedHudNormalHeight: number | undefined = undefined;
+    let cachedHudHasNotice = false;
+
     let lastWidth =
       process.stdout?.isTTY && typeof process.stdout.columns === "number" && process.stdout.columns > 0
         ? process.stdout.columns
         : 120;
+    let lastHeight = 0;
+    let lastSurface: SurfaceMode = surface;
+    let lastHasExtStatus = false;
+    let layoutGeneration = 0;
+
     let renderTimer: ReturnType<typeof setTimeout> | undefined;
     let expiryTimer: ReturnType<typeof setTimeout> | undefined;
     let inFlight = false;
@@ -121,6 +194,97 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
     let hasSettledRender = false;
     let hasValidEmptyFrame = false;
     let sessionGeneration = 0;
+
+    function detectTerminalHeight(): number {
+      const tuiRows = activeTui?.terminal?.rows;
+      if (typeof tuiRows === "number" && Number.isFinite(tuiRows) && tuiRows > 0) {
+        return Math.floor(tuiRows);
+      }
+      if (process.stdout?.isTTY && typeof process.stdout.rows === "number" && process.stdout.rows > 0) {
+        return Math.floor(process.stdout.rows);
+      }
+      const envLines = Number.parseInt((env.LINES ?? "").trim(), 10);
+      if (Number.isFinite(envLines) && envLines > 0) {
+        return envLines;
+      }
+      return 0;
+    }
+
+    function extractVisibleExtensionStatus(footerData: any): { hasVisible: boolean; line: string } {
+      if (surface !== "footer" || !footerData?.getExtensionStatuses) {
+        return { hasVisible: false, line: "" };
+      }
+      const statusMap: ReadonlyMap<string, string> | undefined = footerData.getExtensionStatuses();
+      if (!statusMap || statusMap.size === 0) {
+        return { hasVisible: false, line: "" };
+      }
+      const parts: string[] = [];
+      for (const rawVal of statusMap.values()) {
+        const cleaned = sanitizeSingleLine(String(rawVal ?? ""));
+        if (cleaned && hasVisibleText(cleaned)) {
+          parts.push(cleaned);
+        }
+      }
+      if (parts.length === 0) {
+        return { hasVisible: false, line: "" };
+      }
+      return { hasVisible: true, line: parts.join(" · ") };
+    }
+
+    function capCachedLinesForSync(lines: string[], height: number, curSurface: SurfaceMode, extRows: number): string[] {
+      if (lines.length === 0) return [];
+      let syncTargetMax = Number.POSITIVE_INFINITY;
+      if (height > 0) {
+        const reserved = curSurface === "footer" ? 6 : 8;
+        const hardMax =
+          height >= 20
+            ? Math.max(1, height - reserved)
+            : Math.max(1, Math.min(Math.max(1, height - reserved), Math.max(1, Math.floor(height / 4))));
+        syncTargetMax = Math.min(syncTargetMax, hardMax);
+      }
+      if (
+        typeof cachedHudNormalHeight === "number" &&
+        cachedHudNormalHeight > 0 &&
+        cachedSurface === curSurface &&
+        (extRows > 0 || cachedHudHasNotice)
+      ) {
+        const stableMax = Math.max(cachedHudNormalHeight, extRows + 1);
+        syncTargetMax = Math.min(syncTargetMax, stableMax);
+      }
+      if (!Number.isFinite(syncTargetMax)) {
+        return lines;
+      }
+      const syncHudCap = Math.max(0, syncTargetMax - extRows);
+      if (lines.length <= syncHudCap) {
+        return lines;
+      }
+      if (syncHudCap === 0) {
+        return [];
+      }
+
+      const work = [...lines];
+      // 1. Strip leading paddingTop blank lines first.
+      while (work.length > syncHudCap && work.length > 0 && !hasVisibleText(work[0]!)) {
+        work.shift();
+      }
+      // 2. Strip internal rowGap blank lines next.
+      for (let i = work.length - 1; i >= 0 && work.length > syncHudCap; i--) {
+        if (!hasVisibleText(work[i]!)) {
+          work.splice(i, 1);
+        }
+      }
+      if (work.length <= syncHudCap) {
+        return work;
+      }
+      // 3. Truncate body rows while keeping trailing Notice when syncHudCap >= 2 && cachedHudHasNotice.
+      if (syncHudCap === 1) {
+        return [work[0]!];
+      }
+      if (syncHudCap >= 2 && cachedHudHasNotice && work.length >= 2) {
+        return [...work.slice(0, syncHudCap - 1), work[work.length - 1]!];
+      }
+      return work.slice(0, syncHudCap);
+    }
 
     function clearTimer(): void {
       if (renderTimer !== undefined) {
@@ -206,7 +370,15 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
       dirty = false;
 
       const reqGen = sessionGeneration;
+      const reqLayoutGen = layoutGeneration;
+      const reqSurface = surface;
       const reqWidth = lastWidth > 0 ? lastWidth : 120;
+      const reqHeight = detectTerminalHeight();
+      const extStatus = extractVisibleExtensionStatus(activeFooterData);
+      lastHeight = reqHeight;
+      lastSurface = reqSurface;
+      lastHasExtStatus = extStatus.hasVisible;
+
       const helloRev = c.getLastSessionRevision?.(state.sessionId);
       if (helloRev) {
         state.syncDaemonSessionRevision(
@@ -217,7 +389,11 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
         );
       }
       const gitBranch = activeFooterData?.getGitBranch?.() ?? null;
-      const payload = state.toPayload(reqWidth, gitBranch);
+      const payload = state.toPayload(reqWidth, gitBranch, {
+        surface: reqSurface,
+        terminalHeight: reqHeight,
+        hasExtensionStatus: extStatus.hasVisible,
+      });
 
       try {
         const res = await c.render({
@@ -227,8 +403,12 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
           payload,
           gatewayHost: state.gatewayHost || undefined,
         });
-        // Drop late responses from a previous session, reload, or /agent-hud off.
+        // Drop late responses from a previous session, stale layout quad generation, reload, or /agent-hud off.
         if (reqGen !== sessionGeneration || !isTuiActive || surface === "off") {
+          return;
+        }
+        if (reqLayoutGen !== layoutGeneration) {
+          dirty = true;
           return;
         }
         initialRenderPending = false;
@@ -243,6 +423,9 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
             );
           }
           cachedLines = res.lines;
+          cachedSurface = reqSurface;
+          cachedHudNormalHeight = typeof res.hudNormalHeight === "number" ? res.hudNormalHeight : undefined;
+          cachedHudHasNotice = Boolean(res.hudHasNotice);
           hasValidEmptyFrame = res.lines.length === 0;
           scheduleExpiryRedraw(res.nextActivityExpiryUnixMs ?? 0, reqGen);
           activeTui?.requestRender?.();
@@ -269,29 +452,33 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
         lastWidth = width;
         return [safeTruncate(OFFLINE_BINARY_HINT, width)];
       }
-      if (width !== lastWidth) {
+      const curHeight = detectTerminalHeight();
+      const extStatus = extractVisibleExtensionStatus(footerData);
+      const extRows = extStatus.hasVisible ? 1 : 0;
+
+      if (
+        width !== lastWidth ||
+        curHeight !== lastHeight ||
+        surface !== lastSurface ||
+        extStatus.hasVisible !== lastHasExtStatus
+      ) {
         lastWidth = width;
+        lastHeight = curHeight;
+        lastSurface = surface;
+        lastHasExtStatus = extStatus.hasVisible;
+        layoutGeneration++;
         scheduleRender(NORMAL_DEBOUNCE_MS);
       }
 
+      const cappedHudLines = capCachedLinesForSync(cachedLines, curHeight, surface, extRows);
       const out: string[] = [];
-      for (const line of cachedLines) {
+      for (const line of cappedHudLines) {
         out.push(safeTruncate(line, width));
       }
 
-      // In footer mode, pass through third-party extension setStatus entries on one sanitized clamped line.
-      if (surface === "footer" && footerData?.getExtensionStatuses) {
-        const statusMap: ReadonlyMap<string, string> | undefined = footerData.getExtensionStatuses();
-        if (statusMap && statusMap.size > 0) {
-          const parts: string[] = [];
-          for (const rawVal of statusMap.values()) {
-            const cleaned = sanitizeSingleLine(String(rawVal ?? ""));
-            if (cleaned) parts.push(cleaned);
-          }
-          if (parts.length > 0) {
-            out.push(safeTruncate(parts.join(" · "), width));
-          }
-        }
+      // Independently append visible third-party extension setStatus line (SGR-only blank statuses ignored).
+      if (extStatus.hasVisible) {
+        out.push(safeTruncate(extStatus.line, width));
       }
 
       if (out.length === 0) {
@@ -403,7 +590,11 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
         }
         if (arg === "reload") {
           sessionGeneration++;
+          layoutGeneration++;
           cachedLines = [];
+          cachedSurface = null;
+          cachedHudNormalHeight = undefined;
+          cachedHudHasNotice = false;
           hasValidEmptyFrame = false;
           inFlight = false;
           disconnectClient();
@@ -420,6 +611,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
         }
         if (arg === "footer" || arg === "below" || arg === "above" || arg === "off") {
           surface = arg;
+          layoutGeneration++;
           if (ctx?.mode === "tui") {
             isTuiActive = true;
             mountSurface(ctx);
@@ -434,7 +626,11 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
     // ── Lifecycle Events (NOTE: intentionally NEVER subscribes to mcp_servers_change) ──
     pi.on("session_start", (_event: any, ctx: any) => {
       sessionGeneration++;
+      layoutGeneration++;
       cachedLines = [];
+      cachedSurface = null;
+      cachedHudNormalHeight = undefined;
+      cachedHudHasNotice = false;
       hasValidEmptyFrame = false;
       inFlight = false;
       clearTimer();

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/emitter/ansi"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/pi"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/i18n"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/pricing"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/cache"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/jsonc"
 	"github.com/FlameMida/agent-hud/internal/app"
@@ -506,4 +508,182 @@ func TestDaemonProbeCancelledNotStaleAndProtocolErrors(t *testing.T) {
 
 	cancel()
 	<-done
+}
+
+type spySyncTrigger struct {
+	calls atomic.Int32
+}
+
+func (s *spySyncTrigger) Trigger(_ port.BackgroundSyncRequest) error {
+	s.calls.Add(1)
+	return nil
+}
+
+type capturingMetaRender struct {
+	mu      sync.Mutex
+	lastReq port.RenderRequest
+	res     port.RenderResult
+}
+
+func (c *capturingMetaRender) Render(ctx context.Context, req port.RenderRequest) ([]byte, error) {
+	r, err := c.RenderWithMeta(ctx, req)
+	return r.Output, err
+}
+
+func (c *capturingMetaRender) RenderWithMeta(_ context.Context, req port.RenderRequest) (port.RenderResult, error) {
+	c.mu.Lock()
+	c.lastReq = req
+	c.mu.Unlock()
+	return c.res, nil
+}
+
+func TestDaemonEnvAllowlistMonotonicOfflineAndHudNormalHeightForwarding(t *testing.T) {
+	// Part 1: Forwarding hudNormalHeight/hudHasNotice, strict 5-key receiving allowlist,
+	// explicit "" clearing Daemon startup NO_COLOR inheritance, and raw trailing-space CWD preservation.
+	t.Run("allowlist_forwarding_and_raw_cwd", func(t *testing.T) {
+		sockPath, cacheDir, _, _, _ := newTestDaemonEnv(t)
+		capRender := &capturingMetaRender{
+			res: port.RenderResult{
+				Output:          []byte("\n  row0\n  ⚠ notice"),
+				EmitSucceeded:   true,
+				HudNormalHeight: 3,
+				HudHasNotice:    true,
+			},
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			srv := daemon.NewServer(daemon.ServerConfig{
+				SocketPath:  sockPath,
+				CacheDir:    cacheDir,
+				IdleTimeout: 1 * time.Second,
+				Version:     "2.0.0-test",
+				Render:      capRender,
+				Env: map[string]string{
+					"NO_COLOR":         "1",
+					"AGENT_HUD_CONFIG": "/daemon/safe.jsonc",
+					"HOME":             "/daemon/home",
+				},
+			})
+			done <- srv.Run(ctx)
+		}()
+		waitForDaemonReady(t, sockPath)
+
+		resp := dialAndRoundTrip(t, sockPath, map[string]any{
+			"id":        "r-allow",
+			"type":      "render",
+			"host":      "pi",
+			"sessionId": "s-allow",
+			"width":     100,
+			"cwd":       "/tmp/repo ",
+			"env": map[string]string{
+				"NO_COLOR":         "",
+				"TERM":             "xterm-256color",
+				"HOME":             "/client/home",
+				"USERPROFILE":      "",
+				"LINES":            "24",
+				"AGENT_HUD_CONFIG": "/evil/injected.jsonc",
+				"HTTP_PROXY":       "http://evil.proxy:8080",
+			},
+			"payload": map[string]any{"cwd": "/tmp/repo "},
+		})
+		if resp["ok"] != true {
+			t.Fatalf("unexpected render resp: %+v", resp)
+		}
+		if gotH, _ := resp["hudNormalHeight"].(float64); int(gotH) != 3 {
+			t.Fatalf("hudNormalHeight = %v, want 3", resp["hudNormalHeight"])
+		}
+		if gotNotice, _ := resp["hudHasNotice"].(bool); !gotNotice {
+			t.Fatalf("hudHasNotice = %v, want true", resp["hudHasNotice"])
+		}
+
+		capRender.mu.Lock()
+		gotReq := capRender.lastReq
+		capRender.mu.Unlock()
+		if gotReq.CWD != "/tmp/repo " {
+			t.Fatalf("raw trailing-space CWD lost: got %q, want %q", gotReq.CWD, "/tmp/repo ")
+		}
+		if gotReq.Env["NO_COLOR"] != "" {
+			t.Fatalf("explicit empty NO_COLOR must clear daemon startup inheritance, got %q", gotReq.Env["NO_COLOR"])
+		}
+		if gotReq.Env["HOME"] != "/client/home" || gotReq.Env["LINES"] != "24" {
+			t.Fatalf("allowlisted env keys not applied: %+v", gotReq.Env)
+		}
+		if gotReq.Env["AGENT_HUD_CONFIG"] != "/daemon/safe.jsonc" {
+			t.Fatalf("non-allowlisted AGENT_HUD_CONFIG penetrated daemon env: %q", gotReq.Env["AGENT_HUD_CONFIG"])
+		}
+		if _, leaked := gotReq.Env["HTTP_PROXY"]; leaked {
+			t.Fatalf("non-allowlisted HTTP_PROXY penetrated daemon env: %+v", gotReq.Env)
+		}
+
+		cancel()
+		<-done
+	})
+
+	// Part 2: Monotonic offline tightening (online daemon + offline window B -> 0 syncs;
+	// offline daemon + online window A -> 0 syncs).
+	t.Run("monotonic_offline_tightening", func(t *testing.T) {
+		runCase := func(daemonOffline bool, reqOffline bool) int32 {
+			sockPath, cacheDir, _, renderSvc, ledger := newTestDaemonEnv(t)
+			catStore := pricing.NewCatalogStore(cacheDir) // empty -> IsStale() == true!
+			costState := cache.NewCostStateStore(cacheDir)
+			renderSvc.SetCostResolver(app.NewCostResolver(catStore, costState, ledger))
+			spy := &spySyncTrigger{}
+			renderSvc.SetSyncTrigger(spy)
+
+			daemonEnv := map[string]string{"HOME": cacheDir}
+			if daemonOffline {
+				daemonEnv["AGENT_HUD_OFFLINE"] = "1"
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				srv := daemon.NewServer(daemon.ServerConfig{
+					SocketPath:  sockPath,
+					CacheDir:    cacheDir,
+					IdleTimeout: 1 * time.Second,
+					Version:     "2.0.0-test",
+					Render:      renderSvc,
+					Ledger:      ledger,
+					Env:         daemonEnv,
+				})
+				done <- srv.Run(ctx)
+			}()
+			waitForDaemonReady(t, sockPath)
+
+			_ = dialAndRoundTrip(t, sockPath, map[string]any{
+				"id":        "r-off",
+				"type":      "render",
+				"host":      "pi",
+				"sessionId": "s-off",
+				"width":     100,
+				"cwd":       cacheDir,
+				"offline":   reqOffline,
+				"payload": map[string]any{
+					"session_id": "s-off",
+					"cwd":        cacheDir,
+					"model":      map[string]any{"provider": "anthropic", "id": "claude-sonnet-4", "display_name": "Sonnet"},
+				},
+			})
+			cancel()
+			<-done
+			return spy.calls.Load()
+		}
+
+		// Online daemon + online window A triggers background pricing refresh (>= 1).
+		if got := runCase(false, false); got < 1 {
+			t.Fatalf("online daemon + online client expected >= 1 background sync trigger, got %d", got)
+		}
+		// Online daemon + offline window B MUST trigger ZERO background refresh.
+		if got := runCase(false, true); got != 0 {
+			t.Fatalf("online daemon + offline client triggered %d background syncs, want 0", got)
+		}
+		// Offline daemon + online window A MUST NOT relax daemon offline policy (0 background syncs).
+		if got := runCase(true, false); got != 0 {
+			t.Fatalf("offline daemon + online client relaxed offline policy (triggered %d syncs), want 0", got)
+		}
+	})
 }
