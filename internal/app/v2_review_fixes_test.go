@@ -210,7 +210,7 @@ func TestReviewAgyStopOmittedFullyIdleSubagentMutualExclusionAndTasksMerge(t *te
 	if err := os.WriteFile(txPath, []byte(txTodo), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	snapStore := cache.NewSessionSnapshotStore(filepath.Join(tmp, "cache"))
+	snapStore := cache.NewSessionSnapshotStoreWithClock(filepath.Join(tmp, "cache"), func() time.Time { return now })
 	tr, _ := i18n.NewEmbedTranslator("")
 	renderSvc := app.NewRenderService(
 		map[string]port.HostNormalizer{"agy": agy.NewNormalizer()},

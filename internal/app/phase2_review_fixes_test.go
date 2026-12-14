@@ -345,7 +345,7 @@ func TestPhase2ReviewFixes_CatalogSourceAndLedgerNamespaceAndNoContextWindowRepr
 			t.Fatal(err)
 		}
 		resolver := app.NewCostResolver(catStore, costState, ledger)
-		sessionSnap := cache.NewSessionSnapshotStore(cacheDir)
+		sessionSnap := cache.NewSessionSnapshotStoreWithClock(cacheDir, func() time.Time { return now })
 
 		// Commit initial 1M tokens with GatewayHost relay.example.com -> 1M * $10 * 0.5 = $5.00, binding BoundChannelHost.
 		prof, _, _ := cfgStore.LoadEffective(tmp, "")

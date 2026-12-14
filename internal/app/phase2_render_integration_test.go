@@ -169,7 +169,7 @@ func TestPrepareRenderStagingZeroDiskAndDisklessRenderFallback(t *testing.T) {
 	ledger := cache.NewCostLedger(cacheDir)
 	quotaSnap := cache.NewQuotaSnapshotStore(cacheDir, 5*time.Minute)
 	costState := cache.NewCostStateStore(cacheDir)
-	snapStore := cache.NewSessionSnapshotStore(cacheDir)
+	snapStore := cache.NewSessionSnapshotStoreWithClock(cacheDir, func() time.Time { return now })
 	costResolver := app.NewCostResolver(nil, costState, ledger)
 
 	renderSvc := app.NewRenderService(

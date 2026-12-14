@@ -91,7 +91,7 @@ func TestInspectZeroDiskWritesParityWithRenderAndZeroSensitiveLeakage(t *testing
 	fileCache := cache.NewFileCache(cacheDir)
 	ledger := cache.NewCostLedger(cacheDir)
 	quotaSnap := cache.NewQuotaSnapshotStore(cacheDir, 5*time.Minute)
-	sessionSnap := cache.NewSessionSnapshotStore(cacheDir)
+	sessionSnap := cache.NewSessionSnapshotStoreWithClock(cacheDir, nowFn)
 	hookStore := cache.NewHookEventStore(cacheDir)
 	catStore := pricing.NewCatalogStore(cacheDir)
 	costState := cache.NewCostStateStore(cacheDir)
