@@ -4,9 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"math"
-	"os"
 	"path/filepath"
-	"sort"
 	"sync"
 	"time"
 
@@ -15,32 +13,33 @@ import (
 )
 
 const (
-	ledgerFileName       = "daily-cost.json"
 	ledgerLockStaleAge   = 2 * time.Second
 	ledgerFlushLockLimit = 150 * time.Millisecond
 	ledgerWriteWindow    = 30 * time.Second
 	ledgerRetainDays     = 14
 	maxSessionsPerDay    = 512
-	maxOverflowTracked   = 2048
 	overflowSessionKey   = "_overflow"
 )
 
-// CostLedger maintains cross-session daily and weekly spend totals with O_EXCL file locking,
-// bounded daily session cardinality, delta-tracked overflow watermarks, 30-second write throttling,
-// non-blocking long-lived in-memory hot path, and context-bounded Flush.
+// CostLedger maintains cross-session daily and weekly spend totals in version-isolated
+// daily-cost-v2.json using fixed-point int64 nanoUSD arithmetic, pure-disk ConfigSeq
+// lineage verification, causal FIFO outbox batches, per-session sparse archived watermarks,
+// and lock-free memVersion/flushedVersion disk flushes.
 type CostLedger struct {
 	cacheDir        string
 	writeThrottle   time.Duration
 	mu              sync.Mutex
 	inMemoryHotPath bool
-	mem             *ledgerPayload
-	overflowSeen    map[string]map[string]float64 // day -> sessionID -> max cumulative USD folded into _overflow
+	policyVerifier  port.PricingPolicyVerifier
+	mem             *ledgerV2Payload
+	pendingCommits  []port.LedgerOutboxCommit
+	memVersion      uint64
+	flushedVersion  uint64
 	dirty           bool
-}
 
-type ledgerPayload struct {
-	LastWriteUnix int64                         `json:"lastWriteUnix"`
-	Days          map[string]map[string]float64 `json:"days"`
+	// testBeforeDiskWriteHook is an optional test hook invoked in FlushWithContext
+	// right after snapshotting V1 and releasing l.mu, before writing disk.
+	testBeforeDiskWriteHook func()
 }
 
 // NewCostLedger creates a CostLedger rooted at cacheDir.
@@ -51,8 +50,8 @@ func NewCostLedger(cacheDir string) *CostLedger {
 	}
 }
 
-// SetInMemoryHotPath configures long-lived MCP/Daemon mode where RecordAndSummarize updates
-// memory directly with zero file-lock contention and disk persistence is deferred to FlushWithContext.
+// SetInMemoryHotPath configures long-lived MCP/Daemon mode where updates apply in memory
+// with zero file-lock contention and persistence is deferred to FlushWithContext.
 func (l *CostLedger) SetInMemoryHotPath(enabled bool) {
 	if l == nil {
 		return
@@ -62,8 +61,38 @@ func (l *CostLedger) SetInMemoryHotPath(enabled bool) {
 	l.mu.Unlock()
 }
 
-// RecordAndSummarize records the session's cumulative USD spend without double-counting
-// historical values for the same sessionID and returns today's and 7-day rolling totals.
+// SetPolicyVerifier injects the pure-disk configuration digest verifier checked under lock.
+func (l *CostLedger) SetPolicyVerifier(v port.PricingPolicyVerifier) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.policyVerifier = v
+	l.mu.Unlock()
+}
+
+// SetTestBeforeDiskWriteHook configures an optional hook called during FlushWithContext
+// after releasing l.mu and before writing disk (for concurrency race tests).
+func (l *CostLedger) SetTestBeforeDiskWriteHook(fn func()) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.testBeforeDiskWriteHook = fn
+	l.mu.Unlock()
+}
+
+// IsDirty reports whether unpersisted in-memory ledger mutations exist.
+func (l *CostLedger) IsDirty() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.dirty
+}
+
+// RecordAndSummarize implements backward-compatible port.LedgerStore over fixed-point v2 storage.
 func (l *CostLedger) RecordAndSummarize(sessionID string, sessionUSD float64, now time.Time) (todayUSD, weekUSD float64, err error) {
 	if l == nil || l.cacheDir == "" {
 		return sessionUSD, sessionUSD, nil
@@ -71,95 +100,215 @@ func (l *CostLedger) RecordAndSummarize(sessionID string, sessionUSD float64, no
 	if sessionUSD < 0 || math.IsNaN(sessionUSD) || math.IsInf(sessionUSD, 0) {
 		sessionUSD = 0
 	}
-	if sessionID == "" {
-		sessionID = "_anonymous"
+	if now.IsZero() {
+		now = time.Now()
+	}
+	return l.RecordSessionCost(port.LedgerOutboxCommit{
+		SessionID: sessionID,
+		UTCDay:    now.UTC().Format("2006-01-02"),
+		TotalNano: USDToNano(sessionUSD),
+	}, now)
+}
+
+// RecordSessionCost applies a single fixed-point LedgerOutboxCommit to the ledger.
+// Short-process mode bypasses the 30s write throttle immediately for brand-new sessions and
+// critical revisions (downward corrections, SourceGen/ConfigSeq bumps, ForceFlush).
+func (l *CostLedger) RecordSessionCost(commit port.LedgerOutboxCommit, now time.Time) (todayUSD, weekUSD float64, err error) {
+	if l == nil || l.cacheDir == "" {
+		usd := NanoToUSD(commit.TotalNano)
+		return usd, usd, nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if commit.UTCDay == "" {
+		commit.UTCDay = now.UTC().Format("2006-01-02")
 	}
 
 	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	dayKey := now.UTC().Format("2006-01-02")
-	ledgerPath := filepath.Join(l.cacheDir, ledgerFileName)
-
-	// Load latest state from disk merged with in-memory buffered updates.
-	// In long-lived in-memory hot-path mode, read disk at most once (cold seed) and never acquire locks on hot path.
-	var data *ledgerPayload
-	if l.inMemoryHotPath {
-		if l.mem == nil {
-			l.mem = l.loadFromDisk(ledgerPath)
+	verifier := l.policyVerifier
+	inMem := l.inMemoryHotPath
+	if l.mem == nil {
+		loaded, lErr := loadLedgerV2FromDisk(l.cacheDir)
+		if lErr != nil {
+			l.mu.Unlock()
+			return 0, 0, lErr
 		}
-		data = l.mem
-	} else {
-		data = l.loadUnlocked(ledgerPath)
-	}
-	if data.Days == nil {
-		data.Days = make(map[string]map[string]float64)
-	}
-	if data.Days[dayKey] == nil {
-		data.Days[dayKey] = make(map[string]float64)
-	}
-
-	dayMap := data.Days[dayKey]
-	prev, existed := dayMap[sessionID]
-	changed := false
-	isBrandNewSession := !existed
-
-	if !existed && sessionID != overflowSessionKey && countNonOverflowKeys(dayMap) >= maxSessionsPerDay {
-		// Day reached max distinct session cardinality; apply ONLY the positive delta over
-		// this session's watermark so repeated cumulative reports never double-count.
-		isBrandNewSession = false
-		delta := l.overflowDeltaUnlocked(dayKey, sessionID, sessionUSD)
-		if delta >= 1e-6 {
-			dayMap[overflowSessionKey] += delta
-			changed = true
+		l.mem = loaded
+	} else if !inMem {
+		// Short-process mode refreshes from disk before applying if no unpersisted changes or merges pending.
+		disk, lErr := loadLedgerV2FromDisk(l.cacheDir)
+		if lErr != nil {
+			l.mu.Unlock()
+			return 0, 0, lErr
 		}
-	} else {
-		newVal := sessionUSD
-		if existed && prev > newVal {
-			newVal = prev
+		for _, pc := range l.pendingCommits {
+			applyCommitToLedgerV2(disk, pc, now, verifier)
 		}
-		dayMap[sessionID] = newVal
-		changed = !existed || math.Abs(newVal-prev) >= 1e-6
+		l.mem = disk
 	}
 
-	l.capAllDaysUnlocked(data.Days, dayKey, sessionID, maxSessionsPerDay)
-	pruneOldDays(data.Days, now.UTC(), ledgerRetainDays)
-	pruneOldDays(l.overflowSeen, now.UTC(), ledgerRetainDays)
-
-	todayUSD, weekUSD = summarizeDays(data.Days, now.UTC())
-	if !l.inMemoryHotPath {
-		l.mem = cloneLedger(data)
+	outcome := applyCommitToLedgerV2(l.mem, commit, now, verifier)
+	if outcome.changed || outcome.isCriticalRevision {
+		l.pendingCommits = append(l.pendingCommits, commit)
+		l.memVersion++
+		l.dirty = l.memVersion > l.flushedVersion
 	}
-	if changed {
-		l.dirty = true
+	todayNano, weekNano := summarizeDaysV2(l.mem.Days, now.UTC())
+	lastWrite := l.mem.LastWriteUnix
+	dirty := l.dirty
+	l.mu.Unlock()
+
+	if inMem {
+		return NanoToUSD(todayNano), NanoToUSD(weekNano), nil
 	}
 
-	if l.inMemoryHotPath {
-		return todayUSD, weekUSD, nil
-	}
-
-	// Decide whether to flush to disk: always write on brand-new session/file,
-	// or when value changed and 30s write throttle window has elapsed.
-	elapsed := time.Duration(now.UTC().Unix()-data.LastWriteUnix) * time.Second
-	shouldFlush := isBrandNewSession || (changed && (data.LastWriteUnix == 0 || elapsed >= l.writeThrottle))
+	elapsed := time.Duration(now.UTC().Unix()-lastWrite) * time.Second
+	shouldFlush := outcome.isBrandNewSession ||
+		outcome.isCriticalRevision ||
+		(dirty && (lastWrite == 0 || elapsed >= l.writeThrottle))
 
 	if shouldFlush {
-		if flushedToday, flushedWeek, pErr := l.persistUnlocked(ledgerPath, now, 100*time.Millisecond, dayKey, sessionID); pErr == nil {
-			todayUSD, weekUSD = flushedToday, flushedWeek
+		if fToday, fWeek, fErr := l.flushReturningSummary(context.Background(), now, 100*time.Millisecond); fErr == nil {
+			return fToday, fWeek, nil
+		} else if fErr == errLedgerFutureSchema || isFutureSchemaErr(fErr) {
+			return 0, 0, fErr
+		}
+	}
+	return NanoToUSD(todayNano), NanoToUSD(weekNano), nil
+}
+
+// ApplyOutboxBatch applies a causal FIFO batch of commits: first idempotently acknowledging
+// any leading prefix already present in AppliedCommitIDs, then verifying PrevCommitID
+// sequentially for the remaining commits.
+func (l *CostLedger) ApplyOutboxBatch(commits []port.LedgerOutboxCommit, now time.Time) (ackedIDs []string, todayUSD, weekUSD float64, err error) {
+	if l == nil || l.cacheDir == "" {
+		return nil, 0, 0, nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	l.mu.Lock()
+	verifier := l.policyVerifier
+	inMem := l.inMemoryHotPath
+	if l.mem == nil {
+		loaded, lErr := loadLedgerV2FromDisk(l.cacheDir)
+		if lErr != nil {
+			l.mu.Unlock()
+			return nil, 0, 0, lErr
+		}
+		l.mem = loaded
+	} else if !inMem {
+		disk, lErr := loadLedgerV2FromDisk(l.cacheDir)
+		if lErr != nil {
+			l.mu.Unlock()
+			return nil, 0, 0, lErr
+		}
+		for _, pc := range l.pendingCommits {
+			applyCommitToLedgerV2(disk, pc, now, verifier)
+		}
+		l.mem = disk
+	}
+
+	anyCritical := false
+	for _, c := range commits {
+		if c.UTCDay == "" {
+			c.UTCDay = now.UTC().Format("2006-01-02")
+		}
+		out := applyCommitToLedgerV2(l.mem, c, now, verifier)
+		if !out.acked {
+			break
+		}
+		if c.CommitID != "" {
+			ackedIDs = append(ackedIDs, c.CommitID)
+		}
+		if out.changed || out.isCriticalRevision {
+			l.pendingCommits = append(l.pendingCommits, c)
+			l.memVersion++
+			l.dirty = l.memVersion > l.flushedVersion
+		}
+		if out.isCriticalRevision || out.isBrandNewSession {
+			anyCritical = true
+		}
+	}
+	todayNano, weekNano := summarizeDaysV2(l.mem.Days, now.UTC())
+	dirty := l.dirty
+	l.mu.Unlock()
+
+	if !inMem && (dirty || anyCritical) {
+		if fToday, fWeek, fErr := l.flushReturningSummary(context.Background(), now, 150*time.Millisecond); fErr == nil {
+			return ackedIDs, fToday, fWeek, nil
+		} else if isFutureSchemaErr(fErr) {
+			return nil, 0, 0, fErr
 		}
 	}
 
-	return todayUSD, weekUSD, nil
+	return ackedIDs, NanoToUSD(todayNano), NanoToUSD(weekNano), nil
 }
 
-// Flush persists any buffered in-memory ledger updates under file lock.
-// Intended to be called before a long-lived companion daemon exits cleanly.
+// PreviewSessionCost computes exact (todayUSD, weekUSD) for a hypothetical commit with zero
+// memory mutation and zero disk writes, matching RecordSessionCost bit-for-bit.
+func (l *CostLedger) PreviewSessionCost(commit port.LedgerOutboxCommit, now time.Time) (todayUSD, weekUSD float64) {
+	if l == nil || l.cacheDir == "" {
+		usd := NanoToUSD(commit.TotalNano)
+		return usd, usd
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if commit.UTCDay == "" {
+		commit.UTCDay = now.UTC().Format("2006-01-02")
+	}
+
+	l.mu.Lock()
+	verifier := l.policyVerifier
+	inMem := l.inMemoryHotPath
+	var base *ledgerV2Payload
+	if inMem {
+		if l.mem == nil {
+			loaded, _ := loadLedgerV2FromDisk(l.cacheDir)
+			l.mem = loaded
+		}
+		base = cloneLedgerV2(l.mem)
+	} else {
+		disk, err := loadLedgerV2FromDisk(l.cacheDir)
+		if err != nil {
+			base = cloneLedgerV2(l.mem)
+		} else {
+			for _, pc := range l.pendingCommits {
+				applyCommitToLedgerV2(disk, pc, now, verifier)
+			}
+			base = disk
+		}
+	}
+	l.mu.Unlock()
+
+	applyCommitToLedgerV2(base, commit, now, verifier)
+	todayNano, weekNano := summarizeDaysV2(base.Days, now.UTC())
+	return NanoToUSD(todayNano), NanoToUSD(weekNano)
+}
+
+// PreviewSummary preserves backward-compatible read-only cost preview over v2 fixed-point storage.
+func (l *CostLedger) PreviewSummary(sessionID string, sessionUSD float64, now time.Time) (todayUSD, weekUSD float64) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	return l.PreviewSessionCost(port.LedgerOutboxCommit{
+		SessionID: sessionID,
+		UTCDay:    now.UTC().Format("2006-01-02"),
+		TotalNano: USDToNano(sessionUSD),
+	}, now)
+}
+
+// Flush persists buffered in-memory ledger updates under file lock.
 func (l *CostLedger) Flush(now time.Time) error {
 	return l.FlushWithContext(context.Background(), now)
 }
 
-// FlushWithContext persists buffered in-memory ledger updates with a file-lock budget capped at
-// min(150ms, remaining ctx deadline) so EOF shutdown never stalls on external lock contention.
+// FlushWithContext persists buffered updates with lock-free memVersion/flushedVersion semantics:
+// snapshots (snapPending, snapVer) under l.mu, releases l.mu before acquiring the OS file lock
+// and writing disk, then re-acquires l.mu to merge disk cleanly without losing any concurrent V2.
 func (l *CostLedger) FlushWithContext(ctx context.Context, now time.Time) error {
 	if l == nil || l.cacheDir == "" {
 		return nil
@@ -184,27 +333,98 @@ func (l *CostLedger) FlushWithContext(ctx context.Context, now time.Time) error 
 		}
 	}
 
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	if !l.dirty || l.mem == nil {
-		return nil
-	}
-	ledgerPath := filepath.Join(l.cacheDir, ledgerFileName)
-	_, _, err := l.persistUnlocked(ledgerPath, now, lockWait, "", "")
+	_, _, err := l.flushReturningSummary(ctx, now, lockWait)
 	return err
 }
 
-// FlushContext satisfies port.Flusher by delegating to FlushWithContext using time.Now.
+func (l *CostLedger) flushReturningSummary(ctx context.Context, now time.Time, lockWait time.Duration) (float64, float64, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return 0, 0, ctx.Err()
+	}
+
+	// Phase 1: Snapshot under l.mu, then RELEASE l.mu before any disk/lock IO!
+	l.mu.Lock()
+	if !l.dirty || l.memVersion <= l.flushedVersion {
+		var tNano, wNano int64
+		if l.mem != nil {
+			tNano, wNano = summarizeDaysV2(l.mem.Days, now.UTC())
+		}
+		l.mu.Unlock()
+		return NanoToUSD(tNano), NanoToUSD(wNano), nil
+	}
+	snapVer := l.memVersion
+	snapPending := make([]port.LedgerOutboxCommit, len(l.pendingCommits))
+	copy(snapPending, l.pendingCommits)
+	snapPendingLen := len(snapPending)
+	verifier := l.policyVerifier
+	hook := l.testBeforeDiskWriteHook
+	l.mu.Unlock()
+
+	if hook != nil {
+		hook()
+	}
+
+	// Phase 2: Acquire file lock, load disk, replay snapPending, atomic write (no l.mu held!).
+	ledgerPath := filepath.Join(l.cacheDir, ledgerV2FileName)
+	unlock, err := paths.AcquireFileLock(ledgerPath+".lock", ledgerLockStaleAge, lockWait)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer unlock()
+
+	disk, err := loadLedgerV2FromDisk(l.cacheDir)
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, c := range snapPending {
+		applyCommitToLedgerV2(disk, c, now, verifier)
+	}
+	pruneOldDaysV2(disk, now.UTC(), ledgerRetainDays)
+	capArchivedWatermarksV2(disk)
+	disk.LastWriteUnix = now.UTC().Unix()
+
+	encoded, err := json.Marshal(disk)
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := writeAtomic0600(ledgerPath, encoded); err != nil {
+		return 0, 0, err
+	}
+	todayNano, weekNano := summarizeDaysV2(disk.Days, now.UTC())
+
+	// Phase 3: Re-acquire l.mu and merge disk into current memory without overwriting concurrent V2!
+	l.mu.Lock()
+	if snapVer > l.flushedVersion {
+		l.flushedVersion = snapVer
+	}
+	if len(l.pendingCommits) >= snapPendingLen {
+		remaining := make([]port.LedgerOutboxCommit, len(l.pendingCommits)-snapPendingLen)
+		copy(remaining, l.pendingCommits[snapPendingLen:])
+		l.pendingCommits = remaining
+	} else {
+		l.pendingCommits = nil
+	}
+
+	merged := cloneLedgerV2(disk)
+	for _, c := range l.pendingCommits {
+		applyCommitToLedgerV2(merged, c, now, l.policyVerifier)
+	}
+	l.mem = merged
+	l.dirty = l.memVersion > l.flushedVersion
+	if l.dirty {
+		todayNano, weekNano = summarizeDaysV2(l.mem.Days, now.UTC())
+	}
+	l.mu.Unlock()
+
+	return NanoToUSD(todayNano), NanoToUSD(weekNano), nil
+}
+
+// FlushContext satisfies port.Flusher.
 func (l *CostLedger) FlushContext(ctx context.Context) error {
 	return l.FlushWithContext(ctx, time.Now())
 }
 
-var _ port.Flusher = (*CostLedger)(nil)
-
-// StartPeriodicFlush runs a low-frequency background ticker that flushes dirty in-memory
-// ledger updates with FlushWithContext until ctx is canceled. Returns a stop function that
-// cancels the ticker and waits for the goroutine to exit cleanly.
+// StartPeriodicFlush runs a low-frequency background ticker flushing dirty state until ctx is canceled.
 func (l *CostLedger) StartPeriodicFlush(ctx context.Context, interval time.Duration) func() {
 	if l == nil || interval <= 0 {
 		return func() {}
@@ -233,56 +453,6 @@ func (l *CostLedger) StartPeriodicFlush(ctx context.Context, interval time.Durat
 	}
 }
 
-// PreviewSummary computes today's and 7-day rolling spend including a hypothetical update for
-// (sessionID, sessionUSD) without mutating ledger state or performing disk writes.
-// In long-lived in-memory hot-path mode it reads only from memory after a single cold seed.
-func (l *CostLedger) PreviewSummary(sessionID string, sessionUSD float64, now time.Time) (todayUSD, weekUSD float64) {
-	if l == nil || l.cacheDir == "" {
-		return sessionUSD, sessionUSD
-	}
-	if sessionUSD < 0 || math.IsNaN(sessionUSD) || math.IsInf(sessionUSD, 0) {
-		sessionUSD = 0
-	}
-	if sessionID == "" {
-		sessionID = "_anonymous"
-	}
-	if now.IsZero() {
-		now = time.Now()
-	}
-
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	ledgerPath := filepath.Join(l.cacheDir, ledgerFileName)
-	var data *ledgerPayload
-	if l.inMemoryHotPath {
-		if l.mem == nil {
-			l.mem = l.loadFromDisk(ledgerPath)
-		}
-		data = l.mem
-	} else {
-		data = l.loadUnlocked(ledgerPath)
-	}
-
-	nowUTC := now.UTC()
-	todayUSD, weekUSD = summarizeDays(data.Days, nowUTC)
-
-	dayKey := nowUTC.Format("2006-01-02")
-	var prev float64
-	if dayMap := data.Days[dayKey]; dayMap != nil {
-		if v, ok := dayMap[sessionID]; ok {
-			prev = v
-		} else if l.overflowSeen != nil && l.overflowSeen[dayKey] != nil {
-			prev = l.overflowSeen[dayKey][sessionID]
-		}
-	}
-	if delta := sessionUSD - prev; delta > 0 {
-		todayUSD += delta
-		weekUSD += delta
-	}
-	return todayUSD, weekUSD
-}
-
 // Summarize returns read-only daily and 7-day rolling spend totals plus distinct session count.
 func (l *CostLedger) Summarize(now time.Time) (todayUSD, weekUSD float64, sessionCount int) {
 	if l == nil || l.cacheDir == "" {
@@ -291,21 +461,30 @@ func (l *CostLedger) Summarize(now time.Time) (todayUSD, weekUSD float64, sessio
 	if now.IsZero() {
 		now = time.Now()
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
 
-	ledgerPath := filepath.Join(l.cacheDir, ledgerFileName)
-	var data *ledgerPayload
+	l.mu.Lock()
+	var data *ledgerV2Payload
 	if l.inMemoryHotPath {
 		if l.mem == nil {
-			l.mem = l.loadFromDisk(ledgerPath)
+			loaded, _ := loadLedgerV2FromDisk(l.cacheDir)
+			l.mem = loaded
 		}
-		data = l.mem
+		data = cloneLedgerV2(l.mem)
 	} else {
-		data = l.loadUnlocked(ledgerPath)
+		disk, err := loadLedgerV2FromDisk(l.cacheDir)
+		if err != nil {
+			data = cloneLedgerV2(l.mem)
+		} else {
+			for _, pc := range l.pendingCommits {
+				applyCommitToLedgerV2(disk, pc, now, l.policyVerifier)
+			}
+			data = disk
+		}
 	}
+	l.mu.Unlock()
+
 	nowUTC := now.UTC()
-	todayUSD, weekUSD = summarizeDays(data.Days, nowUTC)
+	todayNano, weekNano := summarizeDaysV2(data.Days, nowUTC)
 
 	todayKey := nowUTC.Format("2006-01-02")
 	weekCutoff := nowUTC.AddDate(0, 0, -6).Format("2006-01-02")
@@ -321,179 +500,19 @@ func (l *CostLedger) Summarize(now time.Time) (todayUSD, weekUSD float64, sessio
 			uniqueSessions[sid] = struct{}{}
 		}
 	}
-	return todayUSD, weekUSD, len(uniqueSessions)
+	return NanoToUSD(todayNano), NanoToUSD(weekNano), len(uniqueSessions)
 }
 
-func (l *CostLedger) persistUnlocked(ledgerPath string, now time.Time, lockWait time.Duration, protectDay, protectKey string) (float64, float64, error) {
-	unlock, err := paths.AcquireFileLock(ledgerPath+".lock", ledgerLockStaleAge, lockWait)
-	if err != nil {
-		return 0, 0, err
+func isFutureSchemaErr(err error) bool {
+	if err == nil {
+		return false
 	}
-	defer unlock()
-
-	disk := l.loadFromDisk(ledgerPath)
-	mergeLedgerDays(disk.Days, l.mem.Days)
-	l.capAllDaysUnlocked(disk.Days, protectDay, protectKey, maxSessionsPerDay)
-	pruneOldDays(disk.Days, now.UTC(), ledgerRetainDays)
-	pruneOldDays(l.overflowSeen, now.UTC(), ledgerRetainDays)
-	disk.LastWriteUnix = now.UTC().Unix()
-
-	encoded, err := json.Marshal(disk)
-	if err != nil {
-		return 0, 0, err
-	}
-	if err := writeAtomic0600(ledgerPath, encoded); err != nil {
-		return 0, 0, err
-	}
-	l.mem = cloneLedger(disk)
-	l.dirty = false
-	todayUSD, weekUSD := summarizeDays(disk.Days, now.UTC())
-	return todayUSD, weekUSD, nil
+	return err == errLedgerFutureSchema || filepath.Base(err.Error()) == errLedgerFutureSchema.Error() ||
+		len(err.Error()) >= len(errLedgerFutureSchema.Error()) && err.Error()[:len(errLedgerFutureSchema.Error())] == errLedgerFutureSchema.Error()
 }
 
-func (l *CostLedger) overflowDeltaUnlocked(dayKey, sessionID string, sessionUSD float64) float64 {
-	if l.overflowSeen == nil {
-		l.overflowSeen = make(map[string]map[string]float64)
-	}
-	seenDay := l.overflowSeen[dayKey]
-	if seenDay == nil {
-		seenDay = make(map[string]float64)
-		l.overflowSeen[dayKey] = seenDay
-	}
-	prev := seenDay[sessionID]
-	if sessionUSD <= prev {
-		return 0
-	}
-	if _, existed := seenDay[sessionID]; !existed && len(seenDay) >= maxOverflowTracked {
-		// Bound in-memory watermark table against pathological infinite-session-ID callers.
-		return 0
-	}
-	seenDay[sessionID] = sessionUSD
-	return sessionUSD - prev
-}
-
-func (l *CostLedger) loadUnlocked(path string) *ledgerPayload {
-	disk := l.loadFromDisk(path)
-	if l.mem != nil {
-		mergeLedgerDays(disk.Days, l.mem.Days)
-		if l.mem.LastWriteUnix > disk.LastWriteUnix {
-			disk.LastWriteUnix = l.mem.LastWriteUnix
-		}
-	}
-	return disk
-}
-
-func (l *CostLedger) loadFromDisk(path string) *ledgerPayload {
-	p := &ledgerPayload{Days: make(map[string]map[string]float64)}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return p
-	}
-	if err := json.Unmarshal(raw, p); err != nil || p.Days == nil {
-		return &ledgerPayload{Days: make(map[string]map[string]float64)}
-	}
-	return p
-}
-
-func mergeLedgerDays(dst, src map[string]map[string]float64) {
-	for day, sessions := range src {
-		if dst[day] == nil {
-			dst[day] = make(map[string]float64, len(sessions))
-		}
-		for sid, val := range sessions {
-			if val > dst[day][sid] {
-				dst[day][sid] = val
-			}
-		}
-	}
-}
-
-func countNonOverflowKeys(dayMap map[string]float64) int {
-	n := len(dayMap)
-	if _, has := dayMap[overflowSessionKey]; has {
-		n--
-	}
-	return n
-}
-
-func (l *CostLedger) capAllDaysUnlocked(days map[string]map[string]float64, protectDay, protectKey string, limit int) {
-	if limit <= 0 {
-		return
-	}
-	for day, dayMap := range days {
-		if countNonOverflowKeys(dayMap) <= limit {
-			continue
-		}
-		keys := make([]string, 0, len(dayMap))
-		for k := range dayMap {
-			if k == overflowSessionKey {
-				continue
-			}
-			if day == protectDay && k == protectKey {
-				continue
-			}
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		keepLimit := limit
-		if day == protectDay && protectKey != "" && protectKey != overflowSessionKey {
-			if _, has := dayMap[protectKey]; has && keepLimit > 0 {
-				keepLimit--
-			}
-		}
-		if len(keys) <= keepLimit {
-			continue
-		}
-		for _, k := range keys[keepLimit:] {
-			delta := l.overflowDeltaUnlocked(day, k, dayMap[k])
-			if delta > 0 {
-				dayMap[overflowSessionKey] += delta
-			}
-			delete(dayMap, k)
-		}
-	}
-}
-
-func pruneOldDays(days map[string]map[string]float64, now time.Time, retain int) {
-	if len(days) == 0 {
-		return
-	}
-	cutoff := now.AddDate(0, 0, -retain).Format("2006-01-02")
-	for day := range days {
-		if day < cutoff {
-			delete(days, day)
-		}
-	}
-}
-
-func summarizeDays(days map[string]map[string]float64, now time.Time) (todayUSD, weekUSD float64) {
-	todayKey := now.Format("2006-01-02")
-	weekCutoff := now.AddDate(0, 0, -6).Format("2006-01-02")
-	for day, sessions := range days {
-		var sum float64
-		for _, v := range sessions {
-			sum += v
-		}
-		if day == todayKey {
-			todayUSD += sum
-		}
-		if day >= weekCutoff && day <= todayKey {
-			weekUSD += sum
-		}
-	}
-	return todayUSD, weekUSD
-}
-
-func cloneLedger(src *ledgerPayload) *ledgerPayload {
-	cp := &ledgerPayload{
-		LastWriteUnix: src.LastWriteUnix,
-		Days:          make(map[string]map[string]float64, len(src.Days)),
-	}
-	for day, sessions := range src.Days {
-		cp.Days[day] = make(map[string]float64, len(sessions))
-		for sid, v := range sessions {
-			cp.Days[day][sid] = v
-		}
-	}
-	return cp
-}
+var (
+	_ port.Flusher              = (*CostLedger)(nil)
+	_ port.LedgerStore          = (*CostLedger)(nil)
+	_ port.VersionedLedgerStore = (*CostLedger)(nil)
+)

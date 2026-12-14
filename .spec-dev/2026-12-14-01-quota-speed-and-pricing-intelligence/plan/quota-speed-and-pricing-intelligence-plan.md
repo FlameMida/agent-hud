@@ -261,7 +261,7 @@
     - `FlushWithContext(ctx context.Context, now time.Time) error`（锁内拷贝 `(snapMem, snapPending, snapVer)` 后释锁写盘，回锁合并保 V2，更新 `flushedVersion`）
     - `FormatNanoUSD(nano int64) string`（定点两位小数四舍五入，保证 `$0.505` = `505_000_000` 恒定输出 `$0.51`）
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `internal/adapter/outbound/storage/cache/cost_state_test.go` 新增 `TestCostStateOutboxChainAndPruneProtectsNonEmptyOutbox`：
     - 验证 10 维双桶水位、`SourceGen`、`PendingLedgerCommits`（含 `PrevCommitID`）原子往返与 `AckOutbox` 按前缀移除；
     - 写入 260 个会话文件（其中最老 3 个含非空 `PendingLedgerCommits`）并触发 `Prune` → 非空 Outbox 文件绝不被淘汰。
@@ -277,11 +277,11 @@
       - `ApplyOutboxBatch` 重放 `[c1, c2]`（`c1` 已落盘）→ 幂等跳过 `c1` 顺序应用 `c2`（`D1=$1.25, D2=$0.25`）；
       - 短进程模式下 5s 内发生高可信校正 → 不受 30s 节流拦截即时落盘；`PreviewSessionCost` 与真实提交结果一致且磁盘零变更。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/outbound/storage/cache -run "TestCostStateOutbox|TestLedgerV2"`
   预期：编译/断言失败（`CostStateStore` 与 `daily-cost-v2.json` 定点整数账本尚未实现）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 实现 `internal/adapter/outbound/storage/cache/cost_state.go`（`0600` 原子写 + per-file 锁 + 非空 Outbox 免疫淘汰）。
   - 实现 `internal/adapter/outbound/storage/cache/ledger_v2.go` 并对接 `ledger.go`：
     - 入口 `usdToNano(usd float64) int64 { return int64(math.Round(usd * 1e9)) }`，全部内部日总额、会话明细、`DayContribution{Nano, Overflowed}`、`PrunedHistoricalNano`、归档 `RetainedDaysNano`/`UnappliedCreditNano` 与多日按比例下调（余数 1 nano 归入最新保留日）全量 `int64` 精确整数运算；
@@ -289,14 +289,14 @@
     - `ApplyOutboxBatch` 先确认开头连续 `CommitID ∈ AppliedCommitIDs` 前缀，再校验首个未应用条目的 `PrevCommitID == session.LastAppliedCommitID` 顺序落盘；
     - `FlushWithContext` 实现 `memVersion`/`flushedVersion` 释锁写盘与回锁无损合并。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/adapter/outbound/storage/cache -run "TestCostStateOutbox|TestLedgerV2|TestCostLedger|TestFileCachePrune" && go vet ./...`
   预期：全部通过（含已迁移至 v2 的 `ledger_concurrency_test.go` 与 `review_fixes_test.go`），零竞态。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T05): add fixed-point nanoUSD CostLedger v2 and causal Outbox CostStateStore"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：TestCostStateOutboxChainAndPruneProtectsNonEmptyOutbox / TestLedgerV2FixedPointEliminatesFloatCentDriftAndArchivedCrossSessionCommutes / TestLedgerV2PureDiskConfigSeqLockFreeFlushAndOutboxPrefixIdempotency | 红：CostStateStore 与 VersionedLedgerStore v2 方法均未定义 | 绿：T05 提交（19 passed，含迁移的 ledger_concurrency_test.go 与 review_fixes_test.go，go vet 零告警）
 
 ---
 
