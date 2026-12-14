@@ -9,6 +9,19 @@ import (
 	"github.com/FlameMida/agent-hud/internal/domain/layout"
 )
 
+type elemRole uint8
+
+const (
+	roleGeneric elemRole = iota
+	roleRoot
+	roleRow
+	roleSide
+	roleSegment
+	roleSeparator
+	roleBar
+	roleNotice
+)
+
 type uiChild struct {
 	text string
 	elem *element
@@ -16,6 +29,7 @@ type uiChild struct {
 
 type element struct {
 	Type      string
+	Role      elemRole
 	RowProps  *rowProps
 	ColProps  *colProps
 	TextProps *textProps
@@ -50,96 +64,160 @@ func NewEmitter() *Emitter {
 	return &Emitter{}
 }
 
-// Emit serializes LayoutIR into Codex UiTree JSON constrained by Codex version gates and hard limits.
-func (e *Emitter) Emit(ir layout.LayoutIR, theme config.ThemeSpec, _ int) ([]byte, error) {
+type sepClass struct {
+	gap     int
+	sepText string // "" omits separator element node
+}
+
+// classifySeparator maps a sanitized separator string into 4 exact classes guaranteeing
+// zero logical column width drift against ansi.Emitter:
+//  1. Zero-width ("" or MeasureVisibleWidth == 0, e.g., sanitized "\t"): gap=0, omit separator node
+//  2. Pure ASCII spaces ' ' (e.g., "  "): gap=len(sep), omit separator node
+//  3. Exactly 1 leading & 1 trailing ASCII space around non-empty core (e.g., " │ "): gap=1, core
+//  4. All other non-empty separators ("|", " |", "| ", "  |  ", "\u3000|\u3000"): gap=0, verbatim sep
+func classifySeparator(sep string) sepClass {
+	if sep == "" || layout.MeasureVisibleWidth(sep) == 0 {
+		return sepClass{gap: 0, sepText: ""}
+	}
+	if strings.Trim(sep, " ") == "" {
+		return sepClass{gap: len(sep), sepText: ""}
+	}
+	if len(sep) >= 3 && sep[0] == ' ' && sep[len(sep)-1] == ' ' {
+		core := sep[1 : len(sep)-1]
+		if core != "" && core[0] != ' ' && core[len(core)-1] != ' ' && layout.MeasureVisibleWidth(core) > 0 {
+			return sepClass{gap: 1, sepText: core}
+		}
+	}
+	return sepClass{gap: 0, sepText: sep}
+}
+
+// Emit serializes LayoutIR into Codex UiTree JSON constrained by Codex version gates,
+// 4-class zero-drift separators, explicit theme overrides, and width-aware hard limits.
+func (e *Emitter) Emit(ir layout.LayoutIR, theme config.ThemeSpec, widthBudget int) ([]byte, error) {
+	if ir.HostWidth < 0 || widthBudget < 0 {
+		return []byte("null"), nil
+	}
 	if theme.Colors == (config.ColorPalette{}) {
 		theme.Colors = config.DefaultTheme().Colors
 	}
 	ascii := strings.EqualFold(theme.Icons, "ascii")
-	sep := ir.Separator
-	if sep == "" {
-		sep = theme.Separator
+
+	var sep string
+	if ir.Separator != "" {
+		sep = layout.SanitizeSeparator(ir.Separator)
+	} else if theme.Separator != "" {
+		sep = layout.SanitizeSeparator(theme.Separator)
+	} else if ascii {
+		sep = " | "
+	} else {
+		sep = " │ "
 	}
-	if sep == "" {
-		if ascii {
-			sep = " | "
-		} else {
-			sep = " │ "
-		}
-	}
-	sep = layout.SanitizeText(sep)
+	sc := classifySeparator(sep)
 
 	ellipsis := "…"
 	if ascii {
 		ellipsis = "."
 	}
 
+	effWidth := ir.ContentWidth
+	if effWidth == 0 && widthBudget > 0 {
+		effWidth = widthBudget
+	}
+
+	alignMode := ir.AlignMode
+	if alignMode != "flow" {
+		alignMode = "between"
+	}
+
 	var rows []*element
 	for _, r := range ir.Rows {
-		leftSpans := joinCleanedSegments(r.Left, sep)
-		rightSpans := joinCleanedSegments(r.Right, sep)
-		if len(leftSpans) == 0 && len(rightSpans) == 0 {
-			continue
-		}
-
-		leftKids := spansToChildren(leftSpans, theme)
-		rightKids := spansToChildren(rightSpans, theme)
+		leftKids := buildSideChildren(r.Left, sc, theme)
+		rightKids := buildSideChildren(r.Right, sc, theme)
 		if len(leftKids) == 0 && len(rightKids) == 0 {
 			continue
 		}
 
+		rowMinGap := r.MinGap
+		if rowMinGap <= 0 {
+			rowMinGap = ir.MinGap
+		}
+		if rowMinGap <= 0 {
+			rowMinGap = config.DefaultMinGap
+		}
+
 		switch {
 		case len(leftKids) > 0 && len(rightKids) > 0:
-			leftRow := &element{
-				Type:     "row",
-				RowProps: &rowProps{Gap: 1, Wrap: "wrap"},
-				Children: leftKids,
+			if alignMode == "flow" {
+				combined := make([]uiChild, 0, len(leftKids)+1+len(rightKids))
+				combined = append(combined, leftKids...)
+				if sc.sepText != "" {
+					combined = append(combined, makeSeparatorChild(sc.sepText, theme))
+				}
+				combined = append(combined, rightKids...)
+				rows = append(rows, &element{
+					Type:     "row",
+					Role:     roleSide,
+					RowProps: &rowProps{Gap: sc.gap, Wrap: "wrap"},
+					Children: combined,
+				})
+			} else {
+				leftRow := &element{
+					Type:     "row",
+					Role:     roleSide,
+					RowProps: &rowProps{Gap: sc.gap, Wrap: "wrap"},
+					Children: leftKids,
+				}
+				rightRow := &element{
+					Type:     "row",
+					Role:     roleSide,
+					RowProps: &rowProps{Gap: sc.gap, Wrap: "wrap"},
+					Children: rightKids,
+				}
+				rows = append(rows, &element{
+					Type:     "row",
+					Role:     roleRow,
+					RowProps: &rowProps{Gap: rowMinGap, Justify: "between", Wrap: "wrap"},
+					Children: []uiChild{{elem: leftRow}, {elem: rightRow}},
+				})
 			}
-			rightRow := &element{
-				Type:     "row",
-				RowProps: &rowProps{Gap: 1, Wrap: "wrap"},
-				Children: rightKids,
-			}
-			rows = append(rows, &element{
-				Type:     "row",
-				RowProps: &rowProps{Gap: 1, Justify: "between", Wrap: "wrap"},
-				Children: []uiChild{{elem: leftRow}, {elem: rightRow}},
-			})
 		case len(rightKids) > 0:
+			justify := "end"
+			if alignMode == "flow" {
+				justify = ""
+			}
 			rows = append(rows, &element{
 				Type:     "row",
-				RowProps: &rowProps{Gap: 1, Justify: "end", Wrap: "wrap"},
+				Role:     roleSide,
+				RowProps: &rowProps{Gap: sc.gap, Justify: justify, Wrap: "wrap"},
 				Children: rightKids,
 			})
 		default:
 			rows = append(rows, &element{
 				Type:     "row",
-				RowProps: &rowProps{Gap: 1, Wrap: "wrap"},
+				Role:     roleSide,
+				RowProps: &rowProps{Gap: sc.gap, Wrap: "wrap"},
 				Children: leftKids,
 			})
 		}
 	}
 
-	if notice := layout.SanitizeText(strings.TrimSpace(ir.Notice)); notice != "" {
-		prefix := "⚠ "
-		if ascii {
-			prefix = "! "
-		}
+	if noticeLine := layout.FormatNoticeLine(ir.Notice, ascii, effWidth); noticeLine != "" {
 		noticeColor := resolveColor(layout.RoleWarn, theme)
-		noticeChild := uiChild{text: prefix + notice}
+		var tp *textProps
 		if noticeColor != "" {
-			noticeChild = uiChild{
-				elem: &element{
-					Type:      "text",
-					TextProps: &textProps{Color: noticeColor},
-					Children:  []uiChild{{text: prefix + notice}},
-				},
-			}
+			tp = &textProps{Color: noticeColor}
+		}
+		noticeElem := &element{
+			Type:      "text",
+			Role:      roleNotice,
+			TextProps: tp,
+			Children:  []uiChild{{text: noticeLine}},
 		}
 		rows = append(rows, &element{
 			Type:     "row",
+			Role:     roleRow,
 			RowProps: &rowProps{Gap: 0, Wrap: "wrap"},
-			Children: []uiChild{noticeChild},
+			Children: []uiChild{{elem: noticeElem}},
 		})
 	}
 
@@ -156,48 +234,58 @@ func (e *Emitter) Emit(ir layout.LayoutIR, theme config.ThemeSpec, _ int) ([]byt
 			rowKids[i] = uiChild{elem: r}
 		}
 		if SupportsCol(ir.HostVersion) {
+			colGap := ir.RowGap
+			if colGap < 0 {
+				colGap = 0
+			}
 			root = &element{
 				Type:     "col",
-				ColProps: &colProps{Gap: 0},
+				Role:     roleRoot,
+				ColProps: &colProps{Gap: colGap},
 				Children: rowKids,
 			}
 		} else {
 			root = &element{
 				Type:     "row",
+				Role:     roleRoot,
 				RowProps: &rowProps{Gap: 3, Wrap: "wrap"},
 				Children: rowKids,
 			}
 		}
 	}
 
-	return enforceLimits(root, ellipsis)
+	return enforceLimits(root, ellipsis, effWidth)
 }
 
-func joinCleanedSegments(segs []layout.SegmentNode, sep string) []layout.Span {
-	var out []layout.Span
+func makeSeparatorChild(sepText string, theme config.ThemeSpec) uiChild {
+	sepColor := resolveColor(layout.RoleSeparator, theme)
+	var tp *textProps
+	if sepColor != "" {
+		tp = &textProps{Color: sepColor}
+	}
+	// Always emit an explicit element node (never bare string) so row(gap > 0) never merges children.
+	return uiChild{
+		elem: &element{
+			Type:      "text",
+			Role:      roleSeparator,
+			TextProps: tp,
+			Children:  []uiChild{{text: sepText}},
+		},
+	}
+}
+
+func buildSideChildren(segs []layout.SegmentNode, sc sepClass, theme config.ThemeSpec) []uiChild {
+	var out []uiChild
 	first := true
 	for _, seg := range segs {
-		var cleaned []layout.Span
-		for _, sp := range seg.Spans {
-			txt := layout.SanitizeText(sp.Text)
-			if txt == "" {
-				continue
-			}
-			cp := sp
-			cp.Text = txt
-			cleaned = append(cleaned, cp)
-		}
-		if len(cleaned) == 0 {
+		el, ok := segmentToElement(seg, theme)
+		if !ok {
 			continue
 		}
-		if !first && sep != "" {
-			out = append(out, layout.Span{
-				Kind: layout.SpanText,
-				Text: sep,
-				Role: layout.RoleSeparator,
-			})
+		if !first && sc.sepText != "" {
+			out = append(out, makeSeparatorChild(sc.sepText, theme))
 		}
-		out = append(out, cleaned...)
+		out = append(out, uiChild{elem: el})
 		first = false
 	}
 	return out
@@ -211,42 +299,21 @@ type styledRun struct {
 	isBar bool
 }
 
-func runToChild(r styledRun) (uiChild, bool) {
-	txt := strings.TrimSpace(r.text)
-	if txt == "" {
-		return uiChild{}, false
-	}
-	inner := uiChild{text: txt}
-	if r.color != "" || r.bold {
-		tp := &textProps{Color: r.color}
-		if r.bold {
-			tp.Weight = "bold"
-		}
-		inner = uiChild{
-			elem: &element{
-				Type:      "text",
-				TextProps: tp,
-				Children:  []uiChild{{text: txt}},
-			},
-		}
-	}
-	if r.href != "" {
-		return uiChild{
-			elem: &element{
-				Type:      "link",
-				LinkProps: &linkProps{Href: r.href},
-				Children:  []uiChild{inner},
-			},
-		}, true
-	}
-	return inner, true
-}
-
-func spansToChildren(spans []layout.Span, theme config.ThemeSpec) []uiChild {
+// segmentToElement converts a single SegmentNode into an explicit UiTree element
+// (text, link, or gap=0 row preserving exact intra-segment spaces without TrimSpace).
+// Always returns a non-nil *element (never a bare string) so parent row(gap > 0) containers
+// never allow Codex to merge adjacent bare string children.
+func segmentToElement(seg layout.SegmentNode, theme config.ThemeSpec) (*element, bool) {
 	var runs []styledRun
-	for _, sp := range spans {
-		if sp.Text == "" {
+	for _, sp := range seg.Spans {
+		txt := layout.SanitizeText(sp.Text)
+		if txt == "" {
 			continue
+		}
+		bold := sp.Bold
+		if sp.Capsule {
+			txt = "[" + txt + "]"
+			bold = true
 		}
 		col := resolveColor(sp.Role, theme)
 		href := ""
@@ -257,24 +324,29 @@ func spansToChildren(spans []layout.Span, theme config.ThemeSpec) []uiChild {
 
 		if len(runs) > 0 {
 			last := &runs[len(runs)-1]
-			if last.color == col && last.bold == sp.Bold && last.href == href && last.isBar == isBar {
-				last.text += sp.Text
+			if last.color == col && last.bold == bold && last.href == href && last.isBar == isBar {
+				last.text += txt
 				continue
 			}
 		}
 		runs = append(runs, styledRun{
-			text:  sp.Text,
+			text:  txt,
 			color: col,
-			bold:  sp.Bold,
+			bold:  bold,
 			href:  href,
 			isBar: isBar,
 		})
 	}
 
-	out := make([]uiChild, 0, len(runs))
+	if len(runs) == 0 {
+		return nil, false
+	}
+	if len(runs) == 1 {
+		return runToExplicitElement(runs[0], roleSegment), true
+	}
+
+	kids := make([]uiChild, 0, len(runs))
 	for i := 0; i < len(runs); {
-		// Group adjacent two-tone SpanBar runs (filled + muted empty) into a gap=0 row
-		// so the parent row's gap=1 never splits the progress bar with a space.
 		if runs[i].isBar {
 			j := i + 1
 			for j < len(runs) && runs[j].isBar {
@@ -283,31 +355,59 @@ func spansToChildren(spans []layout.Span, theme config.ThemeSpec) []uiChild {
 			if j-i > 1 {
 				barKids := make([]uiChild, 0, j-i)
 				for k := i; k < j; k++ {
-					if ch, ok := runToChild(runs[k]); ok {
-						barKids = append(barKids, ch)
-					}
+					barKids = append(barKids, uiChild{elem: runToExplicitElement(runs[k], roleBar)})
 				}
-				if len(barKids) == 1 {
-					out = append(out, barKids[0])
-				} else if len(barKids) > 1 {
-					out = append(out, uiChild{
-						elem: &element{
-							Type:     "row",
-							RowProps: &rowProps{Gap: 0},
-							Children: barKids,
-						},
-					})
-				}
+				kids = append(kids, uiChild{
+					elem: &element{
+						Type:     "row",
+						Role:     roleBar,
+						RowProps: &rowProps{Gap: 0},
+						Children: barKids,
+					},
+				})
 				i = j
 				continue
 			}
 		}
-		if ch, ok := runToChild(runs[i]); ok {
-			out = append(out, ch)
-		}
+		kids = append(kids, uiChild{elem: runToExplicitElement(runs[i], roleGeneric)})
 		i++
 	}
-	return out
+
+	if len(kids) == 1 && kids[0].elem != nil {
+		kids[0].elem.Role = roleSegment
+		return kids[0].elem, true
+	}
+	return &element{
+		Type:     "row",
+		Role:     roleSegment,
+		RowProps: &rowProps{Gap: 0},
+		Children: kids,
+	}, true
+}
+
+func runToExplicitElement(r styledRun, role elemRole) *element {
+	var tp *textProps
+	if r.color != "" || r.bold {
+		tp = &textProps{Color: r.color}
+		if r.bold {
+			tp.Weight = "bold"
+		}
+	}
+	textEl := &element{
+		Type:      "text",
+		Role:      role,
+		TextProps: tp,
+		Children:  []uiChild{{text: r.text}},
+	}
+	if r.href != "" {
+		return &element{
+			Type:      "link",
+			Role:      role,
+			LinkProps: &linkProps{Href: r.href},
+			Children:  []uiChild{{elem: textEl}},
+		}
+	}
+	return textEl
 }
 
 // sanitizeCodexLinkHref enforces Codex LinkHref rules:

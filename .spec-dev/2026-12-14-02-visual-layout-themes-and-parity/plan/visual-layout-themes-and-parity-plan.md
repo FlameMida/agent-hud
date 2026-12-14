@@ -304,34 +304,34 @@
   - `uitree.Emitter.Emit(ir layout.LayoutIR, theme config.ThemeSpec, widthBudget int) ([]byte, error)`（保持 `port.TargetEmitter` 签名；`ir.HostWidth < 0 || widthBudget < 0` 返 `"null"`）
   - `uitree.enforceLimits(root *element, ellipsis string, effWidth int) ([]byte, error)`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `internal/adapter/outbound/emitter/uitree/emitter_test.go` & `spacing_test.go`：
     - `TestUiTreeFourClassSeparatorsCrossGraphemeAndNoBareStringMerge`（直译 MODIFIED Requirement 4 Scenario 分隔符部分）：测试八种分隔符（`" │ "`、`"|"`、`"  "`、`" |"`、`"| "`、`"\t"`、`"\u3000|\u3000"`、`"\uFE0F|"` 拼 `⚠` + `1s` 于 `4` 列），断言与 `ansi.Emitter` 逻辑列宽 100% 一致；纯空格 `"  "` 下 `row(gap:2)` 左右段均为显式元素节点而非相邻裸字符串；段内 `"ctx "`/`" 40%"` 空格在 `row(gap:0)` 完整保留。
     - `TestUiTreeExplicitColorMaskSameHexOverrideAndCapsulePlainLink`（直译 ADDED Requirement 2 & MODIFIED Requirement 4 颜色/胶囊部分）：未显式设置主题时输出 `status-*` 语义色；显式 `theme.name="default"` 输出 R5 `#RRGGBB`；显式单槽同值 `theme.colors.model="#7aa2f7"` 仅该槽输出 `#7AA2F7` 其余保持语义色；`capsule` 降级粗体 `"[text]"`；路径无 `file://`。
     - `TestUiTreeNoticeWidthClipAnd259NodeWidthAwareLimits`（直译 MODIFIED Requirement 4 Scenario 限额/Notice 部分）：现代 Codex `COLUMNS=8, LINES=8` 与手工 `IR(ContentWidth=0, widthBudget=8)` 下 62 列英文 `Notice` 裁至 `<= 8` 列；86 行每行恰满 `8` 列共 `259` 节点含组合 Emoji 的 `LayoutIR` 裁剪后满足四项硬上限、零孤立分隔符、省略号在真末尾、Emoji 完整且末行逻辑宽仍 `<= 8` 列；旧版 `<0.174.0` 树中绝不含 `col`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/outbound/emitter/uitree -run "TestUiTreeFourClass|TestUiTreeExplicitColorMask|TestUiTreeNoticeWidthClip"`
   预期：断言失败（旧 `color.go` 用 `DefaultTheme()` 值判等、旧 `emitter.go` 忽略 `widthBudget` 未裁剪 `Notice` 且未按 4 分类处理分隔符/显式元素、旧 `limits.go` 缺少 `effWidth` 参数导致 8 列行加省略号变为 9 列）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 重构 `uitree/color.go`：`resolveColor` 仅在 `!theme.ExplicitName && !theme.ExplicitColors.Has(slot)` 时映射 `semanticCodexColor(role)`，否则输出标准化合法色/`#RRGGBB`。
   - 重构 `uitree/emitter.go`：前置 `< 0` 宽度返回 `"null"`；段内多 run 包裹 `row(gap:0)` 保空格；所有 `row(gap>0)` 子项包装为显式 `text`/`row` 元素禁裸字符串；共用 `layout.SanitizeSeparator` 落实 4 分类分隔符与 `AlignMode`（`between`/`flow`）及行级 `MinGap`；`SupportsCol` 输出 `col(gap:ir.RowGap)`；`Span.Capsule` 输出粗体 `"[<text>]"`；用 `layout.FormatNoticeLine(ir.Notice, ascii, effWidth)`（`effWidth = ir.ContentWidth > 0 ? ir.ContentWidth : widthBudget`）发射 `Notice`。
   - 重构 `uitree/limits.go`：给容器标注角色（`root`/`side`/`segment`/`bar`），连带相邻分隔符整段裁剪，向真正末尾保留行追加省略号前按 `effWidth` 预留列宽（必要时以 `layout.TruncateVisible` 就地截断末文本节点），全字素边界截断不撕裂 Emoji/ZWJ。
   - 同步迁移 `uitree/emitter_test.go`、`uitree/spacing_test.go` 中依赖旧 `DefaultTheme()` 判等或旧 `TrimSpace` 的测试断言。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/adapter/outbound/emitter/uitree && go vet ./...`
   预期：全部通过，`go vet` 零告警。
 
-- [ ] **步骤 5：还原自查**
+- [x] **步骤 5：还原自查**
   - 运行 `go run ./cmd/agent-hud preview --host codex --format uitree --width 120` 与 `--width 80`，检查输出合法 JSON `UiTree`；
   - 对照定稿 `.spec-dev/2026-12-14-02-visual-layout-themes-and-parity/spec/assets/final-hud-v2-r5.html` Codex 屏与 `statusline.d.ts` 核对：无伪造空白外边距节点、多行 `col(gap:0)`、左右 `justify:"between"`、`gap:rowMinGap`、默认 `status-*` 语义色、无 `file://`、四项硬上限达标。
 
-- [ ] **步骤 6：提交**
+- [x] **步骤 6：提交**
   `git commit -m "feat(T06): implement explicit Codex theme overrides, 4-class zero-drift separators, notice clip, and width-aware limits"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：先行红绿 | `TestUiTreeFourClassSeparatorsCrossGraphemeAndNoBareStringMerge`, `TestUiTreeExplicitColorMaskSameHexOverrideAndCapsulePlainLink`, `TestUiTreeNoticeWidthClipAnd259NodeWidthAwareLimits` | 红：分隔符漂移/裸字符串合并/段内空格丢失/Notice 62 列溢出/胶囊未降级 | 绿：`feat(T06)`（17 tests in `emitter/uitree` + `go vet` + Codex 120/80 预览还原自查全通过）
 
 ---
 
@@ -623,3 +623,4 @@
 - **偏差与任务外发现**：（执行过程中持续补充）
 - **界面还原自查记录**：
   - T05：运行 `go run ./cmd/agent-hud preview --width 140` 与 `--width 80` 核对宽/窄屏 ANSI 输出，对照 `final-hud-v2-r5.html` 源码确认：顶留白 1 行、左缩进 2 格、行末零未着色空格、三行右锚点对齐（Row1 `14m │ $0.48`、Row2 `68 tok/s`、Row3 `沙箱/会话`）、全高 `█░` + ` │ ` 与 R5 TrueColor SGR 一致（注：`NO_COLOR` 环境变量贯通与深路径样例按计划在 T08 补齐，当前 `ir.NoColor` 已由单测验证；未启动浏览器，以源码与原始 CLI 输出字节逐项核对）。
+  - T06：运行 `go run ./cmd/agent-hud preview --host codex --format uitree --width 120` 与 `--width 80` 核对合法 JSON `UiTree`：根 `col(gap:0)`、左右 `justify:"between"`、`gap:4`、段内 `row(gap:0)` 保空格与双色条、段间 `row(gap:1)` 显式元素无裸字符串、默认 `status-*` 语义色、无 `file://` 与伪造空白节点。

@@ -139,11 +139,12 @@ func TestUiTreeThemeAdaptiveAndExplicitColorOverrides(t *testing.T) {
 		}
 	}
 
-	// Explicit user overrides (deviating from DefaultTheme()) -> #RRGGBB passthrough & bright_*/256 conversion to valid #RRGGBB.
-	customTheme := config.DefaultTheme()
-	customTheme.Colors.Model = "#FF5500"
-	customTheme.Colors.Git = "bright_green" // default Git is "magenta", so this is a real override
-	customTheme.Colors.Muted = "245"
+	// Explicit user overrides via Profile.EffectiveTheme() -> #RRGGBB passthrough & bright_*/256 conversion to valid #RRGGBB.
+	customProf, _ := config.PresetProfile("full")
+	customProf.Theme.Colors.Model = "#FF5500"
+	customProf.Theme.Colors.Git = "bright_green"
+	customProf.Theme.Colors.Muted = "245"
+	customTheme := customProf.EffectiveTheme()
 
 	rawCustom, err := e.Emit(ir, customTheme, 120)
 	if err != nil {
@@ -349,6 +350,226 @@ func TestUiTreeReviewEdgeCases(t *testing.T) {
 	if !strings.Contains(string(rawRight), `"justify":"end"`) {
 		t.Fatalf("Right-only row missing justify=end: %s", string(rawRight))
 	}
+}
+
+func TestUiTreeExplicitColorMaskSameHexOverrideAndCapsulePlainLink(t *testing.T) {
+	e := uitree.NewEmitter()
+	ir := layout.LayoutIR{
+		HostVersion: "0.174.0",
+		Separator:   " │ ",
+		Rows: []layout.RowNode{{
+			Left: []layout.SegmentNode{
+				{ID: "model", Spans: []layout.Span{{Kind: layout.SpanText, Text: "Opus 4.6", Role: layout.RoleModel, Bold: true, Capsule: true}}},
+				{ID: "project", Spans: []layout.Span{{Kind: layout.SpanLink, Text: "~/w/MDM", URL: "file:///Users/maverick/w/MDM", Role: layout.RoleProject}}},
+				{ID: "git", Spans: []layout.Span{{Kind: layout.SpanText, Text: "main", Role: layout.RoleGit}}},
+			},
+		}},
+	}
+
+	// 1. Default unset theme -> semantic Codex colors + capsule degrades to bold "[Opus 4.6]" + file:// plain text.
+	fullProf, _ := config.PresetProfile("full")
+	rawDef, err := e.Emit(ir, fullProf.EffectiveTheme(), 120)
+	if err != nil {
+		t.Fatalf("default Emit: %v", err)
+	}
+	sDef := string(rawDef)
+	if !strings.Contains(sDef, `"status-model"`) || !strings.Contains(sDef, `"status-path"`) || !strings.Contains(sDef, `"status-branch"`) {
+		t.Fatalf("unset theme must emit Codex semantic colors, got: %s", sDef)
+	}
+	if !strings.Contains(sDef, `"[Opus 4.6]"`) || !strings.Contains(sDef, `"weight":"bold"`) {
+		t.Fatalf("capsule span must degrade to bold [text], got: %s", sDef)
+	}
+	if strings.Contains(sDef, "file://") || strings.Contains(sDef, `"background"`) {
+		t.Fatalf("Codex UiTree must never emit file:// or background: %s", sDef)
+	}
+
+	// 2. Explicit theme.name="default" -> emits R5 TrueColor #RRGGBB (not semantic status-*).
+	expDefProf := config.CloneProfile(fullProf)
+	expDefProf.Theme.Name = "default"
+	rawExpDef, err := e.Emit(ir, expDefProf.EffectiveTheme(), 120)
+	if err != nil {
+		t.Fatalf("explicit default Emit: %v", err)
+	}
+	sExpDef := string(rawExpDef)
+	if !strings.Contains(sExpDef, `"#7AA2F7"`) || !strings.Contains(sExpDef, `"#73DACA"`) {
+		t.Fatalf("explicit theme.name=default must emit R5 #RRGGBB hexes, got: %s", sExpDef)
+	}
+
+	// 3. Explicit same-hex single-slot override theme.colors.model="#7aa2f7": ONLY model emits #7AA2F7, others stay semantic!
+	sameHexProf := config.CloneProfile(fullProf)
+	sameHexProf.Theme.Colors.Model = "#7aa2f7"
+	rawSameHex, err := e.Emit(ir, sameHexProf.EffectiveTheme(), 120)
+	if err != nil {
+		t.Fatalf("same-hex Emit: %v", err)
+	}
+	sSameHex := string(rawSameHex)
+	if !strings.Contains(sSameHex, `"#7AA2F7"`) {
+		t.Fatalf("same-hex model override must emit #7AA2F7, got: %s", sSameHex)
+	}
+	if !strings.Contains(sSameHex, `"status-path"`) || !strings.Contains(sSameHex, `"status-branch"`) {
+		t.Fatalf("non-overridden slots must remain semantic colors, got: %s", sSameHex)
+	}
+
+	// 4. Negative widthBudget -> "null".
+	rawNeg, err := e.Emit(ir, fullProf.EffectiveTheme(), -1)
+	if err != nil || string(rawNeg) != "null" {
+		t.Fatalf("widthBudget=-1 expected null, got %q err=%v", string(rawNeg), err)
+	}
+}
+
+func TestUiTreeNoticeWidthClipAnd259NodeWidthAwareLimits(t *testing.T) {
+	e := uitree.NewEmitter()
+	theme := config.DefaultTheme()
+
+	// 1. Notice clipped to <= 8 cols both via ContentWidth=8 and manual IR(ContentWidth=0, widthBudget=8).
+	longNotice := "Config error, using defaults. Type /agent-hud to fix config."
+	for _, tc := range []struct {
+		name string
+		ir   layout.LayoutIR
+		wb   int
+	}{
+		{"ContentWidth=8", layout.LayoutIR{HostVersion: "0.174.0", HostWidth: 8, ContentWidth: 8, Notice: longNotice}, 8},
+		{"Manual ContentWidth=0 widthBudget=8", layout.LayoutIR{HostVersion: "0.174.0", Notice: longNotice}, 8},
+	} {
+		raw, err := e.Emit(tc.ir, theme, tc.wb)
+		if err != nil {
+			t.Fatalf("%s Emit: %v", tc.name, err)
+		}
+		var tree any
+		if err := json.Unmarshal(raw, &tree); err != nil {
+			t.Fatalf("%s invalid JSON: %v", tc.name, err)
+		}
+		w := logicalUiTreeMaxRowWidth(tree)
+		if w == 0 || w > 8 {
+			t.Fatalf("%s Notice logical width = %d, want 1..8 (json=%s)", tc.name, w, string(raw))
+		}
+	}
+
+	// 2. 86 rows x exact 8 cols (containing ZWJ family emoji) = 259 nodes > 256:
+	// must satisfy all 4 hard limits, zero orphan separators, ellipsis on true last surviving row,
+	// intact emoji (valid UTF-8 & no partial ZWJ), and last row logical width <= 8!
+	rows := make([]layout.RowNode, 86)
+	for i := range rows {
+		rows[i] = layout.RowNode{
+			Left: []layout.SegmentNode{{
+				ID: fmt.Sprintf("r%d", i),
+				Spans: []layout.Span{{
+					Kind: layout.SpanText,
+					Text: "123456👨‍👩‍👧‍👦", // 6 + 2 = 8 cols
+					Role: layout.RoleModel,
+				}},
+			}},
+		}
+	}
+	bigIR := layout.LayoutIR{
+		HostVersion:  "0.174.0",
+		HostWidth:    8,
+		ContentWidth: 8,
+		Separator:    " │ ",
+		Rows:         rows,
+	}
+	rawBig, err := e.Emit(bigIR, theme, 8)
+	if err != nil {
+		t.Fatalf("259-node Emit: %v", err)
+	}
+	stats, err := uitree.MeasureTree(rawBig)
+	if err != nil {
+		t.Fatalf("MeasureTree: %v", err)
+	}
+	if stats.JSONBytes > uitree.MaxJSONBytes || stats.NonNullNodes > uitree.MaxNodes ||
+		stats.MaxDepth > uitree.MaxDepth || stats.LeafUTF8Bytes > uitree.MaxLeafUTF8Bytes {
+		t.Fatalf("259-node stats exceeded hard limits: %+v", stats)
+	}
+	var rootObj map[string]any
+	if err := json.Unmarshal(rawBig, &rootObj); err != nil {
+		t.Fatalf("expected structured UiTree, got: %s", string(rawBig))
+	}
+	kids, _ := rootObj["children"].([]any)
+	if len(kids) == 0 {
+		t.Fatalf("expected non-empty surviving rows")
+	}
+	lastRow := kids[len(kids)-1]
+	lastRowText := flattenUiTreeNodeText(lastRow)
+	if !strings.HasSuffix(lastRowText, "…") {
+		t.Fatalf("expected ellipsis at true end of last surviving row, got %q", lastRowText)
+	}
+	if strings.Contains(lastRowText, "\u200d") {
+		t.Fatalf("ZWJ emoji was torn in last row: %q", lastRowText)
+	}
+	if w := logicalUiTreeRowWidth(lastRow); w > 8 {
+		t.Fatalf("last surviving row with ellipsis exceeded 8 cols: w=%d text=%q (json=%s)", w, lastRowText, string(rawBig))
+	}
+
+	// 3. Legacy version <0.174.0 must NEVER emit "col".
+	legacyIR := bigIR
+	legacyIR.HostVersion = "0.173.9"
+	rawLeg, err := e.Emit(legacyIR, theme, 8)
+	if err != nil {
+		t.Fatalf("legacy Emit: %v", err)
+	}
+	if strings.Contains(string(rawLeg), `"type":"col"`) {
+		t.Fatalf("legacy <0.174.0 must never emit col: %s", string(rawLeg[:min(len(rawLeg), 300)]))
+	}
+}
+
+func flattenUiTreeNodeText(node any) string {
+	switch v := node.(type) {
+	case string:
+		return v
+	case map[string]any:
+		var sb strings.Builder
+		if kids, ok := v["children"].([]any); ok {
+			for _, k := range kids {
+				sb.WriteString(flattenUiTreeNodeText(k))
+			}
+		}
+		return sb.String()
+	default:
+		return ""
+	}
+}
+
+func logicalUiTreeRowWidth(node any) int {
+	switch v := node.(type) {
+	case string:
+		return layout.MeasureVisibleWidth(v)
+	case map[string]any:
+		typ, _ := v["type"].(string)
+		kids, _ := v["children"].([]any)
+		if typ == "row" {
+			gap := 0
+			if p, ok := v["props"].(map[string]any); ok {
+				if g, ok := p["gap"].(float64); ok {
+					gap = int(g)
+				}
+			}
+			total := 0
+			for i, k := range kids {
+				if i > 0 {
+					total += gap
+				}
+				total += logicalUiTreeRowWidth(k)
+			}
+			return total
+		}
+		if typ == "col" {
+			best := 0
+			for _, k := range kids {
+				if w := logicalUiTreeRowWidth(k); w > best {
+					best = w
+				}
+			}
+			return best
+		}
+		// text / link / etc.: concatenate children text without gap.
+		return layout.MeasureVisibleWidth(flattenUiTreeNodeText(v))
+	default:
+		return 0
+	}
+}
+
+func logicalUiTreeMaxRowWidth(node any) int {
+	return logicalUiTreeRowWidth(node)
 }
 
 func collectAllColors(t *testing.T, raw []byte) []string {

@@ -40,17 +40,18 @@ var brightColorHex = map[string]string{
 }
 
 // resolveColor maps a LayoutIR ColorRole + ThemeSpec into a valid Codex UiTree Color token.
-// Unmodified default palette slots use Codex native theme/status semantic colors;
-// explicitly customized user slots are passed through as valid Codex colors or converted to #RRGGBB.
+// Unmodified themes (!ExplicitName && !ExplicitColors.Has(slot)) use Codex native semantic colors;
+// any explicit theme.name (including "default") or explicit theme.colors.<slot> (even matching default hex)
+// passes through as a valid Codex color or normalized #RRGGBB.
 func resolveColor(role layout.ColorRole, theme config.ThemeSpec) string {
 	if role == layout.RoleDefault {
 		return ""
 	}
-	defaults := config.DefaultTheme().Colors
+	if !theme.ExplicitName && !theme.ExplicitColors.Has(string(role)) {
+		return semanticCodexColor(role)
+	}
 	configured := strings.TrimSpace(paletteSlot(role, theme.Colors))
-	defaultVal := strings.TrimSpace(paletteSlot(role, defaults))
-
-	if configured == "" || strings.EqualFold(configured, defaultVal) {
+	if configured == "" {
 		return semanticCodexColor(role)
 	}
 	return normalizeExplicitCodexColor(configured)
