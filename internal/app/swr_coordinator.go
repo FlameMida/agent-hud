@@ -530,6 +530,24 @@ func cloneCanonicalState(st hud.CanonicalState) hud.CanonicalState {
 		c := *st.Cost
 		cp.Cost = &c
 	}
+	if st.Speed != nil {
+		sp := *st.Speed
+		cp.Speed = &sp
+	}
+	if st.ModelUsage != nil {
+		mu := make(map[string]hud.ModelTokenUsage, len(st.ModelUsage))
+		for k, v := range st.ModelUsage {
+			mu[k] = v
+		}
+		cp.ModelUsage = mu
+	}
+	if st.BranchProof != nil {
+		bp := *st.BranchProof
+		if st.BranchProof.RecentAncestorIDs != nil {
+			bp.RecentAncestorIDs = append([]string(nil), st.BranchProof.RecentAncestorIDs...)
+		}
+		cp.BranchProof = &bp
+	}
 	if st.Tools != nil {
 		cp.Tools = append([]hud.ToolChip(nil), st.Tools...)
 	}

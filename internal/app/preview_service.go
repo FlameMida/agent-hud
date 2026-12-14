@@ -248,6 +248,20 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 			},
 		}
 	}
+	speedSample := &hud.SpeedInfo{
+		CurrentTokSec:     68,
+		CurrentProvenance: hud.SpeedProvenanceMeasured,
+		SessionAvgTokSec:  54,
+		SampleCount:       4,
+		TTFTMs:            1200,
+		TTFTProvenance:    hud.SpeedProvenanceMeasured,
+	}
+	if hostID == "agy" || hostID == "codex" {
+		speedSample.TTFTMs = 0
+		speedSample.TTFTProvenance = hud.SpeedProvenanceUnavailable
+	} else if hostID == "claude" {
+		speedSample.TTFTProvenance = hud.SpeedProvenanceEstimated
+	}
 	return hud.CanonicalState{
 		HostID:      hostID,
 		WidthBudget: width,
@@ -290,6 +304,7 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 			CacheHot:    true,
 			CacheRatio:  &hud.MetricRatio{UsedPct: 88, HasPct: true},
 		},
+		Speed: speedSample,
 		Cost: &hud.CostInfo{
 			SessionUSD: 0.48,
 			HasSession: true,

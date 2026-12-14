@@ -741,16 +741,28 @@ func mergeCollectorResult(dst, src *hud.CanonicalState) {
 			dst.Quotas = nil
 		}
 	}
+	if src.TranscriptComplete {
+		dst.TranscriptComplete = true
+	}
+	if src.SourceGen > dst.SourceGen {
+		dst.SourceGen = src.SourceGen
+	}
 	if dst.Context.Used == 0 && src.Context.Used > 0 {
 		dst.Context.Used = src.Context.Used
 	}
 	if dst.Context.Limit == 0 && src.Context.Limit > 0 {
 		dst.Context.Limit = src.Context.Limit
 		dst.Context.HasLimit = src.Context.HasLimit
+		if dst.Context.LimitSource == "" && src.Context.LimitSource != "" {
+			dst.Context.LimitSource = src.Context.LimitSource
+		}
 	}
 	if !dst.Context.HasPct && src.Context.HasPct {
 		dst.Context.UsedPct = src.Context.UsedPct
 		dst.Context.HasPct = true
+		if dst.Context.PctSource == "" && src.Context.PctSource != "" {
+			dst.Context.PctSource = src.Context.PctSource
+		}
 	}
 	if dst.Context.Unit == "" && src.Context.Unit != "" {
 		dst.Context.Unit = src.Context.Unit
@@ -798,6 +810,22 @@ func mergeCollectorResult(dst, src *hud.CanonicalState) {
 				dst.Tokens.CacheRatio = &cr
 			}
 		}
+	}
+	if src.Speed != nil {
+		sp := *src.Speed
+		dst.Speed = &sp
+	}
+	if len(src.ModelUsage) > 0 {
+		if dst.ModelUsage == nil {
+			dst.ModelUsage = make(map[string]hud.ModelTokenUsage, len(src.ModelUsage))
+		}
+		for k, v := range src.ModelUsage {
+			dst.ModelUsage[k] = v
+		}
+	}
+	if src.Cost != nil && src.Cost.HasSession && (dst.Cost == nil || !dst.Cost.HasSession) {
+		c := *src.Cost
+		dst.Cost = &c
 	}
 	if dst.DurationSec == 0 && src.DurationSec > 0 {
 		dst.DurationSec = src.DurationSec

@@ -479,18 +479,99 @@ func renderTokens(rc renderCtx) (SegmentNode, bool) {
 	return SegmentNode{ID: "tokens", Spans: spans}, true
 }
 
+func formatTTFTDuration(ms int64) string {
+	if ms >= 1000 {
+		return fmt.Sprintf("%.1fs", float64(ms)/1000.0)
+	}
+	return fmt.Sprintf("%dms", ms)
+}
+
 func renderSpeed(rc renderCtx) (SegmentNode, bool) {
-	if rc.state.Tokens == nil || rc.state.Tokens.SpeedTokSec <= 0 {
+	sp := rc.state.Speed
+	if sp == nil {
+		if rc.state.Tokens == nil || rc.state.Tokens.SpeedTokSec <= 0 {
+			return SegmentNode{}, false
+		}
+		return SegmentNode{
+			ID: "speed",
+			Spans: []Span{{
+				Kind: SpanText,
+				Text: fmt.Sprintf("%.0f tok/s", math.Round(rc.state.Tokens.SpeedTokSec)),
+				Role: RoleAccent,
+			}},
+		}, true
+	}
+
+	hasCurrent := sp.CurrentTokSec > 0 && !math.IsNaN(sp.CurrentTokSec) && !math.IsInf(sp.CurrentTokSec, 0)
+	hasTTFT := sp.TTFTMs > 0 && sp.TTFTProvenance != "" && sp.TTFTProvenance != hud.SpeedProvenanceUnavailable
+	hasAvg := sp.SampleCount >= 2 && sp.SessionAvgTokSec > 0 && !math.IsNaN(sp.SessionAvgTokSec) && !math.IsInf(sp.SessionAvgTokSec, 0)
+
+	if !hasCurrent && !hasTTFT && !hasAvg {
 		return SegmentNode{}, false
 	}
-	return SegmentNode{
-		ID: "speed",
-		Spans: []Span{{
-			Kind: SpanText,
-			Text: fmt.Sprintf("%.0f tok/s", math.Round(rc.state.Tokens.SpeedTokSec)),
-			Role: RoleAccent,
-		}},
-	}, true
+
+	formatRate := func(tokSec float64, prov hud.SpeedProvenance) string {
+		prefix := ""
+		if prov == hud.SpeedProvenanceEstimated {
+			prefix = "~"
+		}
+		return fmt.Sprintf("%s%.0f tok/s", prefix, math.Round(tokSec))
+	}
+
+	// Narrow or compact mode: show ONLY the primary rate (omit TTFT and avg).
+	if rc.narrow || rc.compact {
+		var text string
+		switch {
+		case hasCurrent:
+			text = formatRate(sp.CurrentTokSec, sp.CurrentProvenance)
+		case hasAvg:
+			text = fmt.Sprintf("avg %.0f tok/s", math.Round(sp.SessionAvgTokSec))
+		default:
+			prefix := ""
+			if sp.TTFTProvenance == hud.SpeedProvenanceEstimated {
+				prefix = "~"
+			}
+			text = "TTFT " + prefix + formatTTFTDuration(sp.TTFTMs)
+		}
+		return SegmentNode{
+			ID: "speed",
+			Spans: []Span{{
+				Kind: SpanText,
+				Text: text,
+				Role: RoleAccent,
+			}},
+		}, true
+	}
+
+	// Wide mode: combine rate, TTFT (when available), and session avg (when SampleCount >= 2).
+	dotSep := rc.icon(" · ", " . ")
+	var spans []Span
+	appendPart := func(text string, role ColorRole) {
+		if len(spans) > 0 {
+			spans = append(spans, Span{Kind: SpanText, Text: dotSep, Role: RoleMuted})
+		}
+		spans = append(spans, Span{Kind: SpanText, Text: text, Role: role})
+	}
+
+	if hasCurrent {
+		appendPart(formatRate(sp.CurrentTokSec, sp.CurrentProvenance), RoleAccent)
+	}
+	if hasTTFT {
+		prefix := ""
+		if sp.TTFTProvenance == hud.SpeedProvenanceEstimated {
+			prefix = "~"
+		}
+		appendPart("TTFT "+prefix+formatTTFTDuration(sp.TTFTMs), RoleMuted)
+	}
+	if hasAvg {
+		if hasCurrent {
+			appendPart(fmt.Sprintf("avg %.0f", math.Round(sp.SessionAvgTokSec)), RoleMuted)
+		} else {
+			appendPart(fmt.Sprintf("avg %.0f tok/s", math.Round(sp.SessionAvgTokSec)), RoleAccent)
+		}
+	}
+
+	return SegmentNode{ID: "speed", Spans: spans}, true
 }
 
 func renderCost(rc renderCtx) (SegmentNode, bool) {
@@ -502,9 +583,13 @@ func renderCost(rc renderCtx) (SegmentNode, bool) {
 	if c.SessionUSD >= 5.0 {
 		role = RoleCritical
 	}
+	moneyText := formatMoney(c.SessionUSD, rc.profile.Cost)
+	if c.Estimated {
+		moneyText = "~" + moneyText
+	}
 	spans := []Span{{
 		Kind: SpanText,
-		Text: formatMoney(c.SessionUSD, rc.profile.Cost),
+		Text: moneyText,
 		Role: role,
 		Bold: true,
 	}}

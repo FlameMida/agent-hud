@@ -130,3 +130,108 @@ func TestTwoColumnRightAlignFallsBackOnNarrowTerminal(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderSpeedWideCompactASCIIAndEstimatedCostPrefix(t *testing.T) {
+	b := layout.NewBuilder(nil)
+
+	makeProf := func(icons string, breakpoint int) config.Profile {
+		prof, _ := config.PresetProfile("full")
+		prof.Layout.Rows = []config.RowSpec{
+			{Left: []string{"speed", "cost"}},
+		}
+		prof.Layout.Narrow = config.NarrowSpec{Breakpoint: breakpoint}
+		prof.Theme.Icons = icons
+		return prof
+	}
+
+	// 1. Wide Unicode: combined tok/s · TTFT · avg + estimated cost ~ prefix.
+	stFull := hud.CanonicalState{
+		HostID: "pi",
+		Speed: &hud.SpeedInfo{
+			CurrentTokSec:     68,
+			CurrentProvenance: hud.SpeedProvenanceMeasured,
+			SessionAvgTokSec:  54,
+			SampleCount:       3,
+			TTFTMs:            1200,
+			TTFTProvenance:    hud.SpeedProvenanceMeasured,
+		},
+		Cost: &hud.CostInfo{
+			SessionUSD: 0.48,
+			HasSession: true,
+			Estimated:  true,
+		},
+	}
+	irWide := b.Build(stFull, makeProf("unicode", 80), 120)
+	lineWide := strings.Join(renderPlainRows(irWide, 120), "\n")
+	if !strings.Contains(lineWide, "68 tok/s · TTFT 1.2s · avg 54") {
+		t.Errorf("wide Unicode speed mismatch: %q", lineWide)
+	}
+	if !strings.Contains(lineWide, "~$0.48") {
+		t.Errorf("estimated cost missing ~ prefix: %q", lineWide)
+	}
+
+	// 2. Wide ASCII with estimated speed & estimated TTFT.
+	stEst := stFull
+	spEst := *stFull.Speed
+	spEst.CurrentProvenance = hud.SpeedProvenanceEstimated
+	spEst.TTFTProvenance = hud.SpeedProvenanceEstimated
+	stEst.Speed = &spEst
+	irASCII := b.Build(stEst, makeProf("ascii", 80), 120)
+	lineASCII := strings.Join(renderPlainRows(irASCII, 120), "\n")
+	if !strings.Contains(lineASCII, "~68 tok/s . TTFT ~1.2s . avg 54") {
+		t.Errorf("wide ASCII estimated speed mismatch: %q", lineASCII)
+	}
+
+	// 3. Agy (unavailable TTFT) + SampleCount < 2 -> omits both TTFT and avg.
+	stAgy := hud.CanonicalState{
+		HostID: "agy",
+		Speed: &hud.SpeedInfo{
+			CurrentTokSec:     68,
+			CurrentProvenance: hud.SpeedProvenanceMeasured,
+			SessionAvgTokSec:  68,
+			SampleCount:       1,
+			TTFTMs:            0,
+			TTFTProvenance:    hud.SpeedProvenanceUnavailable,
+		},
+	}
+	irAgy := b.Build(stAgy, makeProf("unicode", 80), 120)
+	lineAgy := strings.Join(renderPlainRows(irAgy, 120), "\n")
+	if strings.Contains(lineAgy, "TTFT") || strings.Contains(lineAgy, "avg") || !strings.Contains(lineAgy, "68 tok/s") {
+		t.Errorf("Agy/SampleCount<2 speed should omit TTFT & avg: %q", lineAgy)
+	}
+
+	// 4. Narrow (width <= breakpoint) OR compact (width > breakpoint but row overflows wide format) -> shows ONLY rate.
+	irNarrow := b.Build(stFull, makeProf("unicode", 80), 60)
+	lineNarrow := strings.Join(renderPlainRows(irNarrow, 60), "\n")
+	if strings.Contains(lineNarrow, "TTFT") || strings.Contains(lineNarrow, "avg") || !strings.Contains(lineNarrow, "68 tok/s") {
+		t.Errorf("narrow speed should show rate only: %q", lineNarrow)
+	}
+	// Breakpoint=20, width=25: !narrow, wide line (~38 cols) overflows 25 -> triggers compactRC (rc.compact=true), fitting "68 tok/s │ ~$0.48" (~17 cols)!
+	irCompact := b.Build(stFull, makeProf("unicode", 20), 25)
+	lineCompact := strings.Join(renderPlainRows(irCompact, 25), "\n")
+	if strings.Contains(lineCompact, "TTFT") || strings.Contains(lineCompact, "avg") || !strings.Contains(lineCompact, "68 tok/s") {
+		t.Errorf("compact speed should show rate only: %q", lineCompact)
+	}
+
+	// 5. Existing presets without 'speed' activated (compact, minimal, zen) and narrow 'full' MUST NOT render speed.
+	for _, presetName := range []string{"compact", "minimal", "zen"} {
+		p, _ := config.PresetProfile(presetName)
+		irPreset := b.Build(stFull, p, 120)
+		for _, r := range irPreset.Rows {
+			for _, seg := range append(r.Left, r.Right...) {
+				if seg.ID == "speed" {
+					t.Errorf("preset %q unexpectedly activated speed segment", presetName)
+				}
+			}
+		}
+	}
+	fullProf, _ := config.PresetProfile("full")
+	irFullNarrow := b.Build(stFull, fullProf, 80)
+	for _, r := range irFullNarrow.Rows {
+		for _, seg := range append(r.Left, r.Right...) {
+			if seg.ID == "speed" {
+				t.Errorf("narrow 'full' preset should hide speed per HideSegments")
+			}
+		}
+	}
+}

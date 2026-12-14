@@ -300,6 +300,24 @@ func cloneSessionSnapshot(snap port.SessionSnapshot) port.SessionSnapshot {
 		c := *st.Cost
 		st.Cost = &c
 	}
+	if st.Speed != nil {
+		sp := *st.Speed
+		st.Speed = &sp
+	}
+	if st.ModelUsage != nil {
+		mu := make(map[string]hud.ModelTokenUsage, len(st.ModelUsage))
+		for k, v := range st.ModelUsage {
+			mu[k] = v
+		}
+		st.ModelUsage = mu
+	}
+	if st.BranchProof != nil {
+		bp := *st.BranchProof
+		if st.BranchProof.RecentAncestorIDs != nil {
+			bp.RecentAncestorIDs = append([]string(nil), st.BranchProof.RecentAncestorIDs...)
+		}
+		st.BranchProof = &bp
+	}
 	if st.Tools != nil {
 		st.Tools = append([]hud.ToolChip(nil), st.Tools...)
 	}

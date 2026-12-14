@@ -467,7 +467,7 @@
   - `app.EvaluateTelemetryReadOnly(state *hud.CanonicalState, prof config.Profile, deps TelemetryReadOnlyDeps, now time.Time) TelemetryEvalResult`
   - `layout.renderSpeed`（宽屏 `68 tok/s · TTFT 1.2s · avg 54`、ASCII ` . `、估算 `~`、省略不可用 TTFT、`SampleCount >= 2` 才显均速、窄/紧凑仅显速率）与 `layout.renderCost`（`Estimated==true` 前缀 `~`）
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `internal/app/cost_resolver_test.go` 直接映射 Scenario：
     - `TestCostResolverAntiRetroactiveDecoupledWindowAndPiAncestryRules`：
       - 历史已定价请求在 24h 目录价格变化后，新增量仅按新目录定价，历史锁价不动；
@@ -476,22 +476,22 @@
       - Outbox 已落 `c1` 后重放 `[c1, c2]` → 幂等跳过 `c1` 顺序应用 `c2`（`D1=$1.25, D2=$0.25`）。
   - `internal/domain/layout/builder_test.go` 新增 `TestRenderSpeedWideCompactASCIIAndEstimatedCostPrefix`：验证宽屏合显（Unicode ` · ` 与 ASCII ` . `）、无 TTFT（Agy）省略 TTFT、`SampleCount < 2` 省略 `avg`、`rc.narrow || rc.compact` 仅显速率、估算速率/费用带 `~` 前缀，且不改变未激活 `speed` 的既有预设行编排。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/app ./internal/domain/layout -run "TestCostResolverAntiRetroactive|TestRenderSpeedWideCompact"`
   预期：编译/断言失败（`CostResolver`、`EvaluateTelemetryReadOnly` 尚未实现，且 `renderSpeed`/`renderCost` 仍为旧实现）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 实现 `internal/app/cost_resolver.go` 与 `internal/app/telemetry_eval.go`（零 `adapter`/`paths` 导入，严守 `internal/arch_test.go`）；完整更新 `cloneCanonicalState`、`mergeCollectorResult` 与 `preview_service.go` `sampleState`。
   - 更新 `internal/domain/layout/segments.go` `renderSpeed` 与 `renderCost`（保持既有预设行不动）。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/app ./internal/domain/layout ./internal -run "TestCostResolverAntiRetroactive|TestRenderSpeedWideCompact|TestASTArchitectureBoundaries" && go vet ./...`
   预期：全部通过，零架构违规。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T09): add CostResolver, shared read-only telemetry evaluator, and speed/cost layout rendering"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：TestCostResolverAntiRetroactiveDecoupledWindowAndPiAncestryRules / TestRenderSpeedWideCompactASCIIAndEstimatedCostPrefix | 红：CostResolver、EvaluateTelemetryReadOnly 尚未实现，renderSpeed/renderCost 尚未支持宽屏合显/估算前缀 | 绿：T09 提交（7 passed across 3 packages 含 TestASTArchitectureBoundaries 与 -race，go vet 零告警）
 
 ---
 

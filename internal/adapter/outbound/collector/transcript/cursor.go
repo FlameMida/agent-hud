@@ -714,6 +714,9 @@ func (cs *CursorState) applyToState(state *hud.CanonicalState, sub agySubagentSu
 	if cs.Codex != nil && cs.Codex.SessionMismatch {
 		return
 	}
+	if cs.SourceGen > 0 {
+		state.SourceGen = cs.SourceGen
+	}
 
 	totalIn := cs.InputTokens + sub.inTokens
 	totalOut := cs.OutputTokens + sub.outTokens
