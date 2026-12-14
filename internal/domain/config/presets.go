@@ -21,7 +21,7 @@ func PresetProfile(preset string) (Profile, error) {
 		Metrics: MetricsConfig{
 			Default: DefaultMetricDisplaySpec(),
 		},
-		Theme:      DefaultTheme(),
+		Theme:      ThemeSpec{Icons: "unicode"},
 		Thresholds: DefaultThresholds(),
 		Cost: CostSpec{
 			Currency:   "$",
@@ -40,15 +40,17 @@ func PresetProfile(preset string) (Profile, error) {
 					Right: []string{"duration", "cost"},
 				},
 				{
-					Left: []string{"quota", "cache", "tokens", "speed"},
+					Left:  []string{"quota", "cache", "tokens"},
+					Right: []string{"speed"},
 				},
 				{
-					Left: []string{"tools", "agents", "tasks", "mcp", "environment", "session"},
+					Left:  []string{"tools", "agents", "tasks", "mcp"},
+					Right: []string{"environment", "session"},
 				},
 			},
 			Narrow: NarrowSpec{
 				Breakpoint:   100,
-				HideSegments: []string{"speed", "environment", "session"},
+				HideSegments: []string{"environment", "session"},
 			},
 		}
 		return base, nil

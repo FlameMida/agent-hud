@@ -40,6 +40,41 @@ func validateProfileRecursive(p Profile, targetProject bool, inHostOverride bool
 	if p.Layout.HorizontalPadding < 0 || p.Layout.HorizontalPadding > 20 {
 		return fmt.Errorf("%slayout.horizontalPadding must be integer 0..20", prefix)
 	}
+	if p.Layout.PaddingLeft != nil && (*p.Layout.PaddingLeft < 0 || *p.Layout.PaddingLeft > 20) {
+		return fmt.Errorf("%slayout.paddingLeft must be integer 0..20", prefix)
+	}
+	if p.Layout.PaddingRight != nil && (*p.Layout.PaddingRight < 0 || *p.Layout.PaddingRight > 20) {
+		return fmt.Errorf("%slayout.paddingRight must be integer 0..20", prefix)
+	}
+	if p.Layout.PaddingTop != nil && (*p.Layout.PaddingTop < 0 || *p.Layout.PaddingTop > 4) {
+		return fmt.Errorf("%slayout.paddingTop must be integer 0..4", prefix)
+	}
+	if p.Layout.RowGap != nil && (*p.Layout.RowGap < 0 || *p.Layout.RowGap > 2) {
+		return fmt.Errorf("%slayout.rowGap must be integer 0..2", prefix)
+	}
+	if p.Layout.AlignMode != "" {
+		switch p.Layout.AlignMode {
+		case "between", "flow":
+		default:
+			return fmt.Errorf("invalid %slayout.alignMode %q (expected between or flow)", prefix, p.Layout.AlignMode)
+		}
+	}
+	if p.Layout.MinGap != nil && (*p.Layout.MinGap < 1 || *p.Layout.MinGap > 16) {
+		return fmt.Errorf("%slayout.minGap must be integer 1..16", prefix)
+	}
+	if p.Layout.Path.Style != "" {
+		switch p.Layout.Path.Style {
+		case "basename", "tail", "fish", "full":
+		default:
+			return fmt.Errorf("invalid %slayout.path.style %q (expected basename, tail, fish, or full)", prefix, p.Layout.Path.Style)
+		}
+	}
+	if p.Layout.Path.Depth != nil && (*p.Layout.Path.Depth < 1 || *p.Layout.Path.Depth > 10) {
+		return fmt.Errorf("%slayout.path.depth must be integer 1..10", prefix)
+	}
+	if p.Layout.Path.MaxLength != nil && (*p.Layout.Path.MaxLength < 8 || *p.Layout.Path.MaxLength > 120) {
+		return fmt.Errorf("%slayout.path.maxLength must be integer 8..120", prefix)
+	}
 	if p.Layout.Narrow.Breakpoint != 0 && (p.Layout.Narrow.Breakpoint < 40 || p.Layout.Narrow.Breakpoint > 300) {
 		return fmt.Errorf("%slayout.narrow.breakpoint must be integer 40..300", prefix)
 	}
@@ -71,6 +106,11 @@ func validateProfileRecursive(p Profile, targetProject bool, inHostOverride bool
 	}
 
 	// Theme
+	if p.Theme.Name != "" {
+		if _, ok := ThemePreset(p.Theme.Name); !ok {
+			return fmt.Errorf("invalid %stheme.name %q (expected %s)", prefix, p.Theme.Name, strings.Join(ThemeNames(), ", "))
+		}
+	}
 	if p.Theme.Icons != "" {
 		switch p.Theme.Icons {
 		case "nerd", "unicode", "ascii":
@@ -413,11 +453,18 @@ func isKnownPath(parts []string) bool {
 	case "$schema", "preset", "locale", "hudLocale":
 		return len(parts) == 1
 	case "layout":
-		if len(parts) == 2 && (parts[1] == "rows" || parts[1] == "horizontalPadding") {
-			return true
+		if len(parts) == 2 {
+			switch parts[1] {
+			case "rows", "horizontalPadding", "paddingLeft", "paddingRight", "paddingTop", "rowGap", "alignMode", "minGap", "path":
+				return true
+			}
 		}
 		if len(parts) == 3 && parts[1] == "narrow" &&
 			(parts[2] == "breakpoint" || parts[2] == "rows" || parts[2] == "hideSegments") {
+			return true
+		}
+		if len(parts) == 3 && parts[1] == "path" &&
+			(parts[2] == "style" || parts[2] == "depth" || parts[2] == "maxLength") {
 			return true
 		}
 		return false
@@ -433,7 +480,7 @@ func isKnownPath(parts []string) bool {
 		}
 		return false
 	case "theme":
-		if len(parts) == 2 && (parts[1] == "icons" || parts[1] == "separator") {
+		if len(parts) == 2 && (parts[1] == "name" || parts[1] == "icons" || parts[1] == "separator") {
 			return true
 		}
 		if len(parts) == 3 && parts[1] == "colors" {
@@ -524,19 +571,81 @@ func validatePartsAndCoerce(parts []string, raw string) (any, error) {
 		return raw, nil
 
 	case "layout":
-		if len(parts) == 2 && parts[1] == "horizontalPadding" {
-			n, err := strconv.Atoi(raw)
-			if err != nil || n < 0 || n > 20 {
-				return nil, fmt.Errorf("layout.horizontalPadding must be integer 0..20")
+		if len(parts) == 2 {
+			switch parts[1] {
+			case "horizontalPadding":
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 0 || n > 20 {
+					return nil, fmt.Errorf("layout.horizontalPadding must be integer 0..20")
+				}
+				return n, nil
+			case "paddingLeft":
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 0 || n > 20 {
+					return nil, fmt.Errorf("layout.paddingLeft must be integer 0..20")
+				}
+				return n, nil
+			case "paddingRight":
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 0 || n > 20 {
+					return nil, fmt.Errorf("layout.paddingRight must be integer 0..20")
+				}
+				return n, nil
+			case "paddingTop":
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 0 || n > 4 {
+					return nil, fmt.Errorf("layout.paddingTop must be integer 0..4")
+				}
+				return n, nil
+			case "rowGap":
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 0 || n > 2 {
+					return nil, fmt.Errorf("layout.rowGap must be integer 0..2")
+				}
+				return n, nil
+			case "alignMode":
+				switch raw {
+				case "between", "flow":
+					return raw, nil
+				default:
+					return nil, fmt.Errorf("invalid layout.alignMode %q (expected between or flow)", raw)
+				}
+			case "minGap":
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 1 || n > 16 {
+					return nil, fmt.Errorf("layout.minGap must be integer 1..16")
+				}
+				return n, nil
+			case "rows":
+				var rows []RowSpec
+				if err := json.Unmarshal([]byte(raw), &rows); err != nil {
+					return nil, fmt.Errorf("layout.rows must be valid JSON array of row specs: %w", err)
+				}
+				return rows, nil
 			}
-			return n, nil
 		}
-		if len(parts) == 2 && parts[1] == "rows" {
-			var rows []RowSpec
-			if err := json.Unmarshal([]byte(raw), &rows); err != nil {
-				return nil, fmt.Errorf("layout.rows must be valid JSON array of row specs: %w", err)
+		if len(parts) == 3 && parts[1] == "path" {
+			switch parts[2] {
+			case "style":
+				switch raw {
+				case "basename", "tail", "fish", "full":
+					return raw, nil
+				default:
+					return nil, fmt.Errorf("invalid layout.path.style %q (expected basename, tail, fish, or full)", raw)
+				}
+			case "depth":
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 1 || n > 10 {
+					return nil, fmt.Errorf("layout.path.depth must be integer 1..10")
+				}
+				return n, nil
+			case "maxLength":
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 8 || n > 120 {
+					return nil, fmt.Errorf("layout.path.maxLength must be integer 8..120")
+				}
+				return n, nil
 			}
-			return rows, nil
 		}
 		if len(parts) == 3 && parts[1] == "narrow" {
 			switch parts[2] {
@@ -584,6 +693,12 @@ func validatePartsAndCoerce(parts []string, raw string) (any, error) {
 		}
 
 	case "theme":
+		if len(parts) == 2 && parts[1] == "name" {
+			if _, ok := ThemePreset(raw); !ok {
+				return nil, fmt.Errorf("invalid theme.name %q (expected %s)", raw, strings.Join(ThemeNames(), ", "))
+			}
+			return raw, nil
+		}
 		if len(parts) == 2 && parts[1] == "icons" {
 			switch raw {
 			case "nerd", "unicode", "ascii":

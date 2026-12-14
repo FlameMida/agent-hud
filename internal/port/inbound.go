@@ -60,6 +60,9 @@ type RenderResult struct {
 	SessionStateRevision     uint64
 	SessionSourceGen         uint64
 	SessionLeafEntryID       string
+	EmitSucceeded            bool
+	HudNormalHeight          int
+	HudHasNotice             bool
 }
 
 // RenderWithMetaUseCase is an optional non-breaking extension of RenderUseCase that returns
@@ -76,6 +79,9 @@ type PreparedRender struct {
 	SessionStateRevision     uint64
 	SessionSourceGen         uint64
 	SessionLeafEntryID       string
+	EmitSucceeded            bool
+	HudNormalHeight          int
+	HudHasNotice             bool
 	Commit                   func()
 }
 
@@ -92,6 +98,7 @@ type PreviewRequest struct {
 	HostID        string
 	Width         int
 	Preset        string
+	Theme         string
 	Locale        string
 	HUDLocale     string
 	Icons         string
@@ -248,8 +255,9 @@ type InspectReport struct {
 	CWD            string                `json:"cwd,omitempty"`
 	State          hud.CanonicalState    `json:"state"`
 	Quotas         []ScopedQuotaSnapshot `json:"quotas,omitempty"`
-	Ledger         CostLedgerSummary     `json:"ledger"`
-	Sessions       []SessionSummary      `json:"sessions,omitempty"`
+	Ledger          CostLedgerSummary     `json:"ledger"`
+	Sessions        []SessionSummary      `json:"sessions,omitempty"`
+	EffectiveLocale string                `json:"effectiveLocale,omitempty"`
 }
 
 // InspectUseCase inspects full unclipped session details and recent cached sessions.

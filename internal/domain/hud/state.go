@@ -44,6 +44,7 @@ type WorkspaceInfo struct {
 	ExtraDirCount  int    `json:"extraDirCount,omitempty"`
 	TranscriptPath string `json:"transcriptPath,omitempty"`
 	SessionID      string `json:"sessionId,omitempty"`
+	HomeDir        string `json:"-"`
 }
 
 // QuotaBucket represents a single rate-limit or quota window.
@@ -190,6 +191,10 @@ type CanonicalState struct {
 	TranscriptComplete  bool                       `json:"-"` // internal proof that scan covered all complete lines on disk
 	SourceGen           uint64                     `json:"-"` // internal transcript/session source generation for CostResolver
 	BranchProof         *PiBranchProof             `json:"-"` // internal Pi session-tree ancestry proof for CostResolver
+	Surface             string                     `json:"-"` // internal host surface slot (e.g. "footer" | "below" | "above")
+	HeightBudget        int                        `json:"-"` // internal terminal height in rows (0 = unknown)
+	NoColor             bool                       `json:"-"` // internal NO_COLOR / TERM=dumb indicator
+	HasExtensionStatus  bool                       `json:"-"` // internal visible third-party extension status row indicator
 	Status              AgentStatus                `json:"status"`
 	Model               ModelInfo                  `json:"model"`
 	Context             MetricRatio                `json:"context"`

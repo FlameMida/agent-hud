@@ -78,29 +78,29 @@
   - `hud.WorkspaceInfo.HomeDir string`（`json:"-"`）、`hud.CanonicalState.{Surface string, HeightBudget int, NoColor bool, HasExtensionStatus bool}`（均 `json:"-"`）
   - `port.PreviewRequest.Theme string`、`port.PreparedRender.{EmitSucceeded bool, HudNormalHeight int, HudHasNotice bool}`、`port.RenderResult.{EmitSucceeded bool, HudNormalHeight int, HudHasNotice bool}`、`port.InspectReport.EffectiveLocale string`、`port.BackgroundSyncRequest.NoWorkspace bool`、`port.SessionSnapshot.{CWDDigest string, CWDWasRedacted bool, TranscriptPathRedacted bool, NoWorkspace bool}`、`port.DisklessNormalizer`、`port.MemoryOnlyTranslator`、`port.SnapshotCWDVerifier`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `internal/domain/config/phase3_config_test.go`：
     - `TestBuiltinThemesSixPalettesAndExplicitOverrideMask`：验证 6 套内置主题调色板、空轨复用 `Separator`、`capsule.Capsule==true`；验证默认 `PresetProfile("full").EffectiveTheme()` 的 `ExplicitName==false && !ExplicitColors.Any()`；显式设置 `theme.name="default"` 时 `ExplicitName==true`；显式设置与默认色同值的 `theme.colors.model="#7aa2f7"` 时仅 `ExplicitColors.Has("model")==true` 其余槽为 `false`。
     - `TestResolveForHostSingleEntryAndCLIOverridePrecedence`：全局 `theme.colors.model="#FF5500"` + `hostOverrides.codex.theme.name="capsule"` + `hostOverrides.pi.layout.paddingTop=1`，调用 `ResolveForHost(p, "codex")` 后再叠加 CLI `theme.name="nord"`，断言 `HostOverrides == nil`、二次调用幂等、最终 `Theme.Name=="nord"` 且 `Colors.Model=="#FF5500"`；调用 `ResolveForHost(p, "pi")` 断言 `PiPaddingTopExplicit==true`。
     - `TestLayoutAndPathValidationMergeDiffZeroPreservation`：验证全局 `horizontalPadding=4` + 工作区 `paddingLeft=0` 合并后 `paddingLeft==0`（非 nil）、`DiffProfile` 对显式 `0` 产出 Set 操作、往返 `CloneProfile`/`isEmptyProfile` 无损；拒绝 `path.depth=0`、`path.maxLength=7`、`paddingLeft=21`、`paddingTop=5`、`rowGap=3`、`minGap=0`、`alignMode="center"`、`theme.name="unknown"`；验证 `ValidateAndCoerceSet` 白名单覆盖全部新路径；验证 `PresetProfile("full")` 三行右锚点与 `narrow.hideSegments=["environment","session"]`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/domain/config -run "TestBuiltinThemes|TestResolveForHost|TestLayoutAndPathValidation"`
   预期：编译/断言失败（`ThemePreset`、`ColorOverrideMask`、`ResolveForHost`、`PathSpec` 与新 `LayoutSpec` 字段尚未定义）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 新建 `internal/domain/config/themes.go`，按 `final-hud-v2-r5` 调色板定义 6 套 R5 TrueColor 主题、`ThemeNames()`、`ThemePreset(name)` 与值类型 `ColorOverrideMask`（绝不导入 `domain/layout`）。
   - 扩展 `profile.go`（`PathSpec`、`LayoutSpec` 6 字段、`ThemeSpec` 新字段、`DefaultTheme()` 对齐 R5 `default` 调色板、`EffectiveTheme()` 填充所选主题并记录 `ExplicitName`/`ExplicitColors`、`ResolveForHost`、`PiPaddingTopExplicit`、有效边距/路径 helper）；同步更新 `presets.go`、`validate.go`（含 `barStyle="squares"` 与全部新字段范围/白名单/coerce）、`merge.go`、`diff.go`（含 `diffOptInt` 对 `*int` 显式 `0` 保真与 `isEmptyProfile` 覆盖全部新字段，忽略 `json:"-"` 标记）。
   - 扩展 `internal/domain/hud/state.go`、`internal/port/inbound.go` 与 `internal/port/outbound.go` 非破坏新字段与可选端口接口。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/domain/config ./internal/domain/hud ./internal -run "TestBuiltinThemes|TestResolveForHost|TestLayoutAndPathValidation|TestASTArchitectureBoundaries" && go vet ./...`
   预期：全部通过，`TestASTArchitectureBoundaries` 零违规，`go vet` 零告警。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T01): add built-in themes, ColorOverrideMask, layout/path config model, ResolveForHost, and ports"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：先行红绿 | `TestBuiltinThemesSixPalettesAndExplicitOverrideMask`, `TestResolveForHostSingleEntryAndCLIOverridePrecedence`, `TestLayoutAndPathValidationMergeDiffZeroPreservation` | 红：`ThemeNames`/`ThemePreset`/`ColorOverrideMask`/`ResolveForHost`/新配置字段尚未定义 | 绿：`feat(T01)`（68 tests in config/hud/internal + `TestASTArchitectureBoundaries` + `go vet` 全通过）
 
 ---
 

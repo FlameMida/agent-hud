@@ -193,6 +193,40 @@ func overlayProfileFields(dst *Profile, src Profile) {
 	if src.Layout.HorizontalPadding > 0 {
 		dst.Layout.HorizontalPadding = src.Layout.HorizontalPadding
 	}
+	if src.Layout.PaddingLeft != nil {
+		v := *src.Layout.PaddingLeft
+		dst.Layout.PaddingLeft = &v
+	}
+	if src.Layout.PaddingRight != nil {
+		v := *src.Layout.PaddingRight
+		dst.Layout.PaddingRight = &v
+	}
+	if src.Layout.PaddingTop != nil {
+		v := *src.Layout.PaddingTop
+		dst.Layout.PaddingTop = &v
+	}
+	if src.Layout.RowGap != nil {
+		v := *src.Layout.RowGap
+		dst.Layout.RowGap = &v
+	}
+	if src.Layout.AlignMode != "" {
+		dst.Layout.AlignMode = src.Layout.AlignMode
+	}
+	if src.Layout.MinGap != nil {
+		v := *src.Layout.MinGap
+		dst.Layout.MinGap = &v
+	}
+	if src.Layout.Path.Style != "" {
+		dst.Layout.Path.Style = src.Layout.Path.Style
+	}
+	if src.Layout.Path.Depth != nil {
+		v := *src.Layout.Path.Depth
+		dst.Layout.Path.Depth = &v
+	}
+	if src.Layout.Path.MaxLength != nil {
+		v := *src.Layout.Path.MaxLength
+		dst.Layout.Path.MaxLength = &v
+	}
 	if src.Layout.Narrow.Breakpoint > 0 {
 		dst.Layout.Narrow.Breakpoint = src.Layout.Narrow.Breakpoint
 	}
@@ -215,6 +249,9 @@ func overlayProfileFields(dst *Profile, src Profile) {
 	}
 
 	// Theme
+	if src.Theme.Name != "" {
+		dst.Theme.Name = src.Theme.Name
+	}
 	if src.Theme.Icons != "" {
 		dst.Theme.Icons = src.Theme.Icons
 	}
@@ -362,6 +399,34 @@ func cloneProfile(p Profile) Profile {
 	out.Layout.Narrow.Rows = cloneRows(p.Layout.Narrow.Rows)
 	if p.Layout.Narrow.HideSegments != nil {
 		out.Layout.Narrow.HideSegments = cloneStringSlice(p.Layout.Narrow.HideSegments)
+	}
+	if p.Layout.PaddingLeft != nil {
+		v := *p.Layout.PaddingLeft
+		out.Layout.PaddingLeft = &v
+	}
+	if p.Layout.PaddingRight != nil {
+		v := *p.Layout.PaddingRight
+		out.Layout.PaddingRight = &v
+	}
+	if p.Layout.PaddingTop != nil {
+		v := *p.Layout.PaddingTop
+		out.Layout.PaddingTop = &v
+	}
+	if p.Layout.RowGap != nil {
+		v := *p.Layout.RowGap
+		out.Layout.RowGap = &v
+	}
+	if p.Layout.MinGap != nil {
+		v := *p.Layout.MinGap
+		out.Layout.MinGap = &v
+	}
+	if p.Layout.Path.Depth != nil {
+		v := *p.Layout.Path.Depth
+		out.Layout.Path.Depth = &v
+	}
+	if p.Layout.Path.MaxLength != nil {
+		v := *p.Layout.Path.MaxLength
+		out.Layout.Path.MaxLength = &v
 	}
 	if p.Metrics.Modules != nil {
 		out.Metrics.Modules = make(map[string]MetricDisplaySpec, len(p.Metrics.Modules))

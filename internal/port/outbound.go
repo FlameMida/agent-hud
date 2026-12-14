@@ -20,6 +20,25 @@ type HostNormalizer interface {
 	Normalize(rawStdin []byte, env map[string]string) (hud.CanonicalState, error)
 }
 
+// DisklessNormalizer is an optional non-breaking extension of HostNormalizer that normalizes
+// strictly from in-memory stdin/env without performing any disk reads.
+type DisklessNormalizer interface {
+	HostNormalizer
+	NormalizeDiskless(rawStdin []byte, env map[string]string) (hud.CanonicalState, error)
+}
+
+// MemoryOnlyTranslator is an optional non-breaking extension of Translator returning a lock-free
+// in-memory Translator view safe for latency-sensitive fallback rendering.
+type MemoryOnlyTranslator interface {
+	MemoryOnlyView() Translator
+}
+
+// SnapshotCWDVerifier is an optional non-breaking extension of SessionSnapshotStore that verifies
+// a caller's absolute working directory against a snapshot's HMAC-SHA256 CWDDigest in constant time.
+type SnapshotCWDVerifier interface {
+	VerifyCWDDigest(absCWD, digest string) bool
+}
+
 // TargetEmitter serializes a LayoutIR into target-specific output (e.g., ANSI text).
 type TargetEmitter interface {
 	Emit(ir layout.LayoutIR, theme config.ThemeSpec, widthBudget int) ([]byte, error)
@@ -107,12 +126,16 @@ type QuotaSnapshotStore interface {
 
 // SessionSnapshot stores a persisted render snapshot for agent-hud inspect.
 type SessionSnapshot struct {
-	SchemaVersion  int                `json:"schemaVersion"`
-	CapturedAtUnix int64              `json:"capturedAtUnix"`
-	HostID         string             `json:"hostId"`
-	SessionID      string             `json:"sessionId"`
-	CWD            string             `json:"cwd,omitempty"`
-	State          hud.CanonicalState `json:"state"`
+	SchemaVersion          int                `json:"schemaVersion"`
+	CapturedAtUnix         int64              `json:"capturedAtUnix"`
+	HostID                 string             `json:"hostId"`
+	SessionID              string             `json:"sessionId"`
+	CWD                    string             `json:"cwd,omitempty"`
+	CWDDigest              string             `json:"cwdDigest,omitempty"`
+	CWDWasRedacted         bool               `json:"cwdWasRedacted,omitempty"`
+	TranscriptPathRedacted bool               `json:"transcriptPathRedacted,omitempty"`
+	NoWorkspace            bool               `json:"noWorkspace,omitempty"`
+	State                  hud.CanonicalState `json:"state"`
 }
 
 // SessionSnapshotStore persists and retrieves recent render snapshots.
@@ -368,6 +391,7 @@ type BackgroundSyncRequest struct {
 	ConfigPath          string
 	IsCLIExplicitConfig bool
 	CWD                 string
+	NoWorkspace         bool
 	HostID              string
 }
 
