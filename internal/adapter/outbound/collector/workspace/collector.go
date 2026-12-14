@@ -62,9 +62,16 @@ func (c *Collector) CollectWithStatus(ctx context.Context, state *hud.CanonicalS
 	if ctx != nil && ctx.Err() != nil {
 		return port.CollectStatusCanceled, nil
 	}
-	cwd := strings.TrimSpace(state.Workspace.CWD)
-	if cwd == "" {
+	if strings.TrimSpace(state.Workspace.CWD) == "" {
 		return port.CollectStatusEmptyOrUnsupported, nil
+	}
+	cwd := state.Workspace.CWD
+	if !filepath.IsAbs(cwd) {
+		if abs, err := filepath.Abs(cwd); err == nil {
+			cwd = abs
+		}
+	} else {
+		cwd = filepath.Clean(cwd)
 	}
 	if _, err := os.Stat(cwd); err != nil {
 		return port.CollectStatusEmptyOrUnsupported, nil

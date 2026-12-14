@@ -219,6 +219,17 @@ func (a *AsyncSessionSnapshotStore) List(now time.Time) []port.SessionSnapshot {
 	return a.inner.List(now)
 }
 
+// VerifyCWDDigest delegates constant-time HMAC verification to the underlying store when supported.
+func (a *AsyncSessionSnapshotStore) VerifyCWDDigest(absCWD, digest string) bool {
+	if a == nil || a.inner == nil {
+		return false
+	}
+	if v, ok := a.inner.(port.SnapshotCWDVerifier); ok {
+		return v.VerifyCWDDigest(absCWD, digest)
+	}
+	return false
+}
+
 func asyncSessionKey(hostID, sessionID string) string {
 	h := strings.ToLower(strings.TrimSpace(hostID))
 	if h == "" {
@@ -233,5 +244,6 @@ func asyncSessionKey(hostID, sessionID string) string {
 
 var (
 	_ port.SessionSnapshotStore = (*AsyncSessionSnapshotStore)(nil)
+	_ port.SnapshotCWDVerifier  = (*AsyncSessionSnapshotStore)(nil)
 	_ port.Flusher              = (*AsyncSessionSnapshotStore)(nil)
 )

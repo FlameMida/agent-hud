@@ -36,13 +36,14 @@ type widthProbe struct {
 }
 
 // DetectWidth prefers terminal_width from Agy stdin JSON, falling back to COLUMNS or 120.
+// Known positive widths are never artificially inflated to 20.
 func (n *Normalizer) DetectWidth(rawStdin []byte, env map[string]string, horizPadding int) int {
 	if len(rawStdin) > 0 {
 		var probe widthProbe
 		if err := json.Unmarshal(rawStdin, &probe); err == nil && probe.TerminalWidth > 0 {
 			w := probe.TerminalWidth - 2*horizPadding
-			if w < 20 {
-				return 20
+			if w <= 0 {
+				return -1
 			}
 			return w
 		}
@@ -51,16 +52,16 @@ func (n *Normalizer) DetectWidth(rawStdin []byte, env map[string]string, horizPa
 		if raw, ok := env["COLUMNS"]; ok && strings.TrimSpace(raw) != "" {
 			if cols, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && cols > 0 {
 				w := cols - 2*horizPadding
-				if w < 20 {
-					return 20
+				if w <= 0 {
+					return -1
 				}
 				return w
 			}
 		}
 	}
 	w := defaultWidth - 2*horizPadding
-	if w < 20 {
-		return 20
+	if w <= 0 {
+		return -1
 	}
 	return w
 }
@@ -186,7 +187,7 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 			state.GatewayHost = gw
 		}
 	}
-	if env != nil && env["PWD"] != "" {
+	if env != nil && strings.TrimSpace(env["PWD"]) != "" {
 		state.Workspace.CWD = env["PWD"]
 		state.Workspace.ProjectName = baseName(env["PWD"])
 	}
@@ -199,12 +200,13 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		return state, err
 	}
 
-	// Workspace
-	cwd := p.Workspace.CurrentDir
-	if cwd == "" {
+	// Workspace (preserve raw non-empty CWD including legal trailing spaces).
+	cwd := ""
+	if strings.TrimSpace(p.Workspace.CurrentDir) != "" {
+		cwd = p.Workspace.CurrentDir
+	} else if strings.TrimSpace(p.CWD) != "" {
 		cwd = p.CWD
-	}
-	if cwd == "" && env != nil {
+	} else if env != nil && strings.TrimSpace(env["PWD"]) != "" {
 		cwd = env["PWD"]
 	}
 	projName := p.Workspace.Name
@@ -642,10 +644,10 @@ func parseFlexibleUnix(raw json.RawMessage) int64 {
 		if str == "" {
 			return 0
 		}
-		if ts, err := time.Parse(time.RFC3339Nano, str); err == nil {
+		if ts, err := time.ParseInLocation(time.RFC3339Nano, str, time.UTC); err == nil {
 			return ts.Unix()
 		}
-		if ts, err := time.Parse(time.RFC3339, str); err == nil {
+		if ts, err := time.ParseInLocation(time.RFC3339, str, time.UTC); err == nil {
 			return ts.Unix()
 		}
 		if v, err := strconv.ParseInt(str, 10, 64); err == nil && v > 0 {
@@ -669,8 +671,7 @@ func clampPct(v float64) float64 {
 }
 
 func baseName(p string) string {
-	p = strings.TrimSpace(p)
-	if p == "" {
+	if strings.TrimSpace(p) == "" {
 		return ""
 	}
 	b := filepath.Base(p)

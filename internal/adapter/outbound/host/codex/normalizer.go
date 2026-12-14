@@ -41,21 +41,22 @@ func (n *Normalizer) ID() string {
 }
 
 // DetectWidth returns terminal width from COLUMNS (minus horizontal padding) or default 120.
+// Known positive widths are never artificially inflated to 20.
 func (n *Normalizer) DetectWidth(_ []byte, env map[string]string, horizPadding int) int {
 	if env != nil {
 		if raw, ok := env["COLUMNS"]; ok && strings.TrimSpace(raw) != "" {
 			if cols, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && cols > 0 {
 				w := cols - 2*horizPadding
-				if w < 20 {
-					return 20
+				if w <= 0 {
+					return -1
 				}
 				return w
 			}
 		}
 	}
 	w := defaultWidth - 2*horizPadding
-	if w < 20 {
-		return 20
+	if w <= 0 {
+		return -1
 	}
 	return w
 }
@@ -158,9 +159,9 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 	var snap statuslineSnapshot
 	if len(bytes.TrimSpace(rawStdin)) > 0 {
 		if err := json.Unmarshal(rawStdin, &snap); err != nil {
-			// Degrade cleanly on malformed/truncated JSON while preserving PWD fallback.
+			// Degrade cleanly on malformed/truncated JSON while preserving raw PWD fallback.
 			if env != nil && strings.TrimSpace(env["PWD"]) != "" {
-				state.Workspace.CWD = strings.TrimSpace(env["PWD"])
+				state.Workspace.CWD = env["PWD"]
 				state.Workspace.ProjectName = projectBaseName(state.Workspace.CWD)
 			}
 			return state, nil
@@ -180,9 +181,9 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		}
 
 		if t.Workspace != nil && strings.TrimSpace(t.Workspace.CWD) != "" {
-			state.Workspace.CWD = strings.TrimSpace(t.Workspace.CWD)
+			state.Workspace.CWD = t.Workspace.CWD
 		} else if env != nil && strings.TrimSpace(env["PWD"]) != "" {
-			state.Workspace.CWD = strings.TrimSpace(env["PWD"])
+			state.Workspace.CWD = env["PWD"]
 		}
 		if state.Workspace.CWD != "" {
 			state.Workspace.ProjectName = projectBaseName(state.Workspace.CWD)
@@ -298,7 +299,7 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 			}
 		}
 	} else if env != nil && strings.TrimSpace(env["PWD"]) != "" {
-		state.Workspace.CWD = strings.TrimSpace(env["PWD"])
+		state.Workspace.CWD = env["PWD"]
 		state.Workspace.ProjectName = projectBaseName(state.Workspace.CWD)
 	}
 
@@ -449,10 +450,10 @@ func clampPct(v float64) float64 {
 }
 
 func projectBaseName(cwd string) string {
-	cleaned := strings.TrimSpace(cwd)
-	if cleaned == "" {
+	if strings.TrimSpace(cwd) == "" {
 		return ""
 	}
+	cleaned := cwd
 	// Handle both POSIX and Windows-style paths safely across platforms.
 	if strings.Contains(cleaned, "\\") && !strings.Contains(cleaned, "/") {
 		cleaned = strings.ReplaceAll(cleaned, "\\", "/")

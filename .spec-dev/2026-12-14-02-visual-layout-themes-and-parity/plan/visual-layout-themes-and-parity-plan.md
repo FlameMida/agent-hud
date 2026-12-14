@@ -353,30 +353,30 @@
   - `cache.SessionSnapshotStore` 实现 `port.SnapshotCWDVerifier`（`VerifyCWDDigest(absCWD, digest string) bool` 恒时比较本地 `0600` 密钥 HMAC-SHA256）；`cloneAndRedactSessionSnapshot` 脱敏 5 路径 + 排序 `State.Custom` 键值；`sessionHashPayload` 含 `CWDDigest`/`CWDWasRedacted`/`TranscriptPathRedacted`/`NoWorkspace`
   - `collector/{git,workspace,custom}` 与 `app.SWRCoordinator`：非空 CWD 原值保真；`custom` 在 `cwd == ""` 时 `RunCacheOnly` 与 `Collect` 均直接返回不执行、不读/写缓存，写入缓存前 `layout.RedactText` 脱敏
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - 四宿主测试（`claude/normalizer_test.go` `TestClaudeDetectWidthAndDisklessUTC`、`agy/normalizer_test.go` `TestAgyDetectWidthAndUTC`、`pi/normalizer_test.go` `TestPiDetectWidthCompositeAndRawCWD`、`codex/normalizer_test.go` `TestCodexDetectWidthAndRawCWD`）：验证四宿主 `DetectWidth` 对 `1/2/8/16` 列不抬升至 `20`（Claude `COLUMNS=4` 返 `-1`、`COLUMNS=104` 返 `100`）；验证冷数字偏移时间戳 `"2026-12-14T20:00:00+08:00"` 走 UTC 解析；验证 `claude.NormalizeDiskless` 不读 `~/.claude/settings.json`；验证 `codex`/`pi` 保留含尾随空格 `"/tmp/repo "` 原值不 `TrimSpace`（含 `codex/normalizer.go:162-163,182-186,300-301,452`）；验证 `pi` 解析 `surface`/`terminal_height`/`has_extension_status`。
   - `i18n/translator_test.go`：`TestMemoryOnlyTranslatorZeroWaitWhileCustomPackBlocks`：构造阻塞在慢速外部语言包读取的并发调用，断言 `MemoryOnlyView()` 立即返回内存词典且零阻塞、零读外部文件。
   - `storage/cache/session_snapshot_test.go`：`TestSessionSnapshotFullRedactionHMACVerifyAnd5sDedupe`（直译 ADDED Requirement 1 Scenario ⑥ 持久化与去重部分）：保存含 `CWD="/tmp/a@example.com/repo"`、`TranscriptPath="/Users/dev@example.com/session.jsonl"`、`State.Custom={"d":"/tmp/a@example.com/repo"}` 的快照，断言落盘字节零明文邮箱、`VerifyCWDDigest` 同目录通过/异目录拒绝；同会话 2 秒后切至 `"/tmp/b@example.com/repo"` 验证 `CWDDigest` 变化触发覆盖（旧目录拒绝、新目录通过），第 4 秒相同内容仍命中 5 秒去重；验证不同 map 遍历顺序下 `State.Custom` 内容哈希稳定。
   - `collector/{workspace,custom}/collector_test.go`：`TestWorkspaceTrailingSpaceAndAbsCWDCacheIsolation`（直译 ADDED Requirement 1 Scenarios ⑧⑨ 采集与共享磁盘缓存部分）：两个仅差尾随空格目录（1 个 vs 2 个规则文件）冷采集与 SWR 命中互不串用；两个启动目录 `/project/A`（1 规则）与 `/project/B`（2 规则）经 `absCWD` 共享磁盘缓存 2 秒 TTL 内互不撞键；`TestCustomCollectorNoWorkspaceIsolationAndCacheRedaction`（直译 MODIFIED Requirement 4 Scenario ⑥ & ADDED Requirement 1 Scenario ⑥）：空 CWD 跳过 `RunCacheOnly` 与执行；敏感目录下 `pwd` 写入磁盘缓存字节零明文邮箱。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/outbound/host/... ./internal/adapter/outbound/i18n ./internal/adapter/outbound/storage/cache ./internal/adapter/outbound/collector/workspace ./internal/adapter/outbound/collector/custom -run "Test.*DetectWidth|TestMemoryOnlyTranslatorZeroWait|TestSessionSnapshotFullRedaction|TestWorkspaceTrailingSpace|TestCustomCollectorNoWorkspace"`
   预期：断言失败（`DetectWidth` 抬升至 `20`、`MemoryOnlyView` 未定义、`SessionSnapshot` 落盘含明文 `TranscriptPath`/`Custom` 且去重丢弃新 `CWDDigest`、`custom` 缓存含明文且空 CWD 仍执行）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 更新四宿主 `normalizer.go`：移除已知正宽 `< 20 -> 20` 抬升（Claude 扣框架 `4` 后 `<= 0` 返 `-1`）；6 处 `time.Parse` 改 `time.ParseInLocation(..., time.UTC)`；移除全部非空 CWD `TrimSpace`；`claude` 实现 `NormalizeDiskless`；`pi` 解析 `surface`/`terminal_height`/`has_extension_status`。
   - 改造 `i18n/translator.go`：外部 `os.ReadFile` 移至锁外并以 `atomic.Pointer` 发布不可变词典快照，实现 `MemoryOnlyView()` 返回无锁纯内存 `layout.Translator`。
   - 更新 `storage/cache/session_snapshot.go`：维护本地 `0600` 密钥文件（不可用时 fail-closed 返回空摘要）、实现 `VerifyCWDDigest`；`cloneAndRedactSessionSnapshot` 脱敏 5 个路径字段与排序 `State.Custom` 键值；`sessionHashPayload` 纳入 `CWDDigest`/`CWDWasRedacted`/`TranscriptPathRedacted`/`NoWorkspace`。
   - 更新 `collector/{git,workspace,custom}/collector.go` 与 `app/swr_coordinator.go`：仅 `TrimSpace(s) == ""` 判空保留非空原值；`custom` 在无工作区时跳过 `RunCacheOnly` 与 `Collect`，有工作区时输出经 `layout.RedactText` 后再写磁盘缓存。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/adapter/outbound/host/... ./internal/adapter/outbound/i18n ./internal/adapter/outbound/storage/cache ./internal/adapter/outbound/collector/... ./internal/app -run "Test.*DetectWidth|TestMemoryOnlyTranslatorZeroWait|TestSessionSnapshotFullRedaction|TestWorkspaceTrailingSpace|TestCustomCollectorNoWorkspace|TestSWR" && go vet ./...`
   预期：全部通过，`go vet` 零告警。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T07): fix host real widths and UTC parsing, lock-free MemoryOnlyTranslator, full snapshot redaction/HMAC, and collector CWD isolation"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：先行红绿 | `TestClaudeDetectWidthAndDisklessUTC`, `TestAgyDetectWidthAndUTC`, `TestPiDetectWidthCompositeAndRawCWD`, `TestCodexDetectWidthAndRawCWD`, `TestMemoryOnlyTranslatorZeroWaitWhileCustomPackBlocks`, `TestSessionSnapshotFullRedactionHMACVerifyAnd5sDedupe`, `TestWorkspaceTrailingSpaceAndAbsCWDCacheIsolation`, `TestCustomCollectorNoWorkspaceIsolationAndCacheRedaction` | 红：8/8 包编译或断言失败（缺 DisklessNormalizer/MemoryOnlyView/SnapshotCWDVerifier、`DetectWidth` 抬升 20、尾随空格被 TrimSpace、custom 空 CWD 命中伪缓存） | 绿：`feat(T07)`（55 passed in 12 packages + `go vet ./...` 零告警；同步为 `AsyncSessionSnapshotStore` 补齐 `VerifyCWDDigest` 委派）
 
 ---
 

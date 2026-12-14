@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 const defaultWidth = 120
@@ -35,6 +36,7 @@ func (n *Normalizer) ID() string {
 
 // DetectWidth computes the available terminal columns for Claude Code.
 // Formula: COLUMNS - 4 - 2*horizPadding (defaults to 120 when COLUMNS is unset).
+// Known positive widths are never artificially inflated to 20; <= 0 returns -1 sentinel.
 func (n *Normalizer) DetectWidth(_ []byte, env map[string]string, horizPadding int) int {
 	cols := 0
 	if env != nil {
@@ -46,14 +48,14 @@ func (n *Normalizer) DetectWidth(_ []byte, env map[string]string, horizPadding i
 	}
 	if cols <= 0 {
 		w := defaultWidth - 2*horizPadding
-		if w < 20 {
-			return 20
+		if w <= 0 {
+			return -1
 		}
 		return w
 	}
 	w := cols - 4 - 2*horizPadding
-	if w < 20 {
-		return 20
+	if w <= 0 {
+		return -1
 	}
 	return w
 }
@@ -172,11 +174,11 @@ func (ft *flexibleTime) UnmarshalJSON(data []byte) error {
 	if s == "" {
 		return nil
 	}
-	if ts, err := time.Parse(time.RFC3339Nano, s); err == nil {
+	if ts, err := time.ParseInLocation(time.RFC3339Nano, s, time.UTC); err == nil {
 		ft.UnixSec = ts.Unix()
 		return nil
 	}
-	if ts, err := time.Parse(time.RFC3339, s); err == nil {
+	if ts, err := time.ParseInLocation(time.RFC3339, s, time.UTC); err == nil {
 		ft.UnixSec = ts.Unix()
 		return nil
 	}
@@ -197,11 +199,22 @@ type rateLimitBucket struct {
 
 // Normalize parses Claude Code stdin payload into CanonicalState.
 func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.CanonicalState, error) {
+	return n.normalize(rawStdin, env, true)
+}
+
+// NormalizeDiskless parses Claude Code stdin payload strictly in memory without reading ~/.claude/settings.json.
+func (n *Normalizer) NormalizeDiskless(rawStdin []byte, env map[string]string) (hud.CanonicalState, error) {
+	return n.normalize(rawStdin, env, false)
+}
+
+var _ port.DisklessNormalizer = (*Normalizer)(nil)
+
+func (n *Normalizer) normalize(rawStdin []byte, env map[string]string, allowDisk bool) (hud.CanonicalState, error) {
 	state := hud.CanonicalState{
 		HostID:      n.ID(),
 		WidthBudget: n.DetectWidth(rawStdin, env, 0),
 	}
-	if env != nil && env["PWD"] != "" {
+	if env != nil && strings.TrimSpace(env["PWD"]) != "" {
 		state.Workspace.CWD = env["PWD"]
 		state.Workspace.ProjectName = baseName(env["PWD"])
 	}
@@ -214,12 +227,13 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		return state, err
 	}
 
-	// Workspace
-	cwd := p.Workspace.CurrentDir
-	if cwd == "" {
+	// Workspace (preserve raw non-empty CWD including legal trailing spaces).
+	cwd := ""
+	if strings.TrimSpace(p.Workspace.CurrentDir) != "" {
+		cwd = p.Workspace.CurrentDir
+	} else if strings.TrimSpace(p.CWD) != "" {
 		cwd = p.CWD
-	}
-	if cwd == "" && env != nil {
+	} else if env != nil && strings.TrimSpace(env["PWD"]) != "" {
 		cwd = env["PWD"]
 	}
 	state.Workspace = hud.WorkspaceInfo{
@@ -261,7 +275,7 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 	}
 
 	var settingsCache *SettingsEffortCache
-	if env != nil {
+	if allowDisk && env != nil {
 		settingsCache = n.effortCache
 	}
 	t1State, t1Tok := ResolveEffortChain(stdinEffort, stdinThinking, thinkingEnabled, "", nil, "", nil)
@@ -468,8 +482,7 @@ func clampPct(v float64) float64 {
 }
 
 func baseName(p string) string {
-	p = strings.TrimSpace(p)
-	if p == "" {
+	if strings.TrimSpace(p) == "" {
 		return ""
 	}
 	b := filepath.Base(p)

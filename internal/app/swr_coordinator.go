@@ -636,15 +636,19 @@ func swrFreshTTLForDomain(domain string) time.Duration {
 func resolveSWRDomainKey(domain string, input hud.CanonicalState) (key string, filePath string) {
 	switch domain {
 	case "git":
-		cwd := strings.TrimSpace(input.Workspace.CWD)
-		if cwd == "" {
+		if strings.TrimSpace(input.Workspace.CWD) == "" {
 			return "", ""
 		}
-		return resolveGitRepoRoot(cwd), ""
+		return resolveGitRepoRoot(input.Workspace.CWD), ""
 	case "workspace":
-		cwd := strings.TrimSpace(input.Workspace.CWD)
-		if cwd == "" {
+		if strings.TrimSpace(input.Workspace.CWD) == "" {
 			return "", ""
+		}
+		cwd := input.Workspace.CWD
+		if !filepath.IsAbs(cwd) {
+			if abs, err := filepath.Abs(cwd); err == nil {
+				return abs, ""
+			}
 		}
 		return filepath.Clean(cwd), ""
 	case "sysmem":
@@ -661,9 +665,14 @@ func resolveSWRDomainKey(domain string, input hud.CanonicalState) (key string, f
 		}
 		return "", ""
 	default:
-		cwd := strings.TrimSpace(input.Workspace.CWD)
-		if cwd == "" {
+		if strings.TrimSpace(input.Workspace.CWD) == "" {
 			return domain, ""
+		}
+		cwd := input.Workspace.CWD
+		if !filepath.IsAbs(cwd) {
+			if abs, err := filepath.Abs(cwd); err == nil {
+				return domain + ":" + abs, ""
+			}
 		}
 		return domain + ":" + filepath.Clean(cwd), ""
 	}

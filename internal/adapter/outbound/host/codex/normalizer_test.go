@@ -232,3 +232,63 @@ func TestCodexBuildQuotaBucketPopulatesResetAtUnixAndGatewayHost(t *testing.T) {
 		t.Fatalf("Context sources = (LimitSource=%q, PctSource=%q), want (host, host)", st.Context.LimitSource, st.Context.PctSource)
 	}
 }
+
+func TestCodexDetectWidthAndRawCWD(t *testing.T) {
+	norm := codex.NewNormalizer()
+
+	for _, tc := range []struct {
+		cols string
+		want int
+	}{
+		{"1", 1}, {"2", 2}, {"8", 8}, {"16", 16},
+	} {
+		if got := norm.DetectWidth(nil, map[string]string{"COLUMNS": tc.cols}, 0); got != tc.want {
+			t.Fatalf("DetectWidth(COLUMNS=%s) = %d, want %d", tc.cols, got, tc.want)
+		}
+	}
+	if got := norm.DetectWidth(nil, nil, 0); got != 120 {
+		t.Fatalf("DetectWidth(default) = %d, want 120", got)
+	}
+
+	// All 4 Codex CWD paths must preserve trailing space without TrimSpace.
+	cases := []struct {
+		name string
+		raw  []byte
+		env  map[string]string
+	}{
+		{
+			name: "thread.workspace.cwd",
+			raw:  []byte(`{"thread":{"workspace":{"cwd":"/tmp/repo "}}}`),
+			env:  nil,
+		},
+		{
+			name: "thread without workspace falls back to PWD",
+			raw:  []byte(`{"thread":{"id":"t1"}}`),
+			env:  map[string]string{"PWD": "/tmp/repo "},
+		},
+		{
+			name: "no thread falls back to PWD",
+			raw:  []byte(`{}`),
+			env:  map[string]string{"PWD": "/tmp/repo "},
+		},
+		{
+			name: "malformed JSON falls back to PWD",
+			raw:  []byte(`{"thread": {`),
+			env:  map[string]string{"PWD": "/tmp/repo "},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := norm.Normalize(tc.raw, tc.env)
+			if err != nil {
+				t.Fatalf("Normalize: %v", err)
+			}
+			if st.Workspace.CWD != "/tmp/repo " {
+				t.Fatalf("Workspace.CWD = %q, want %q", st.Workspace.CWD, "/tmp/repo ")
+			}
+			if st.Workspace.ProjectName != "repo " {
+				t.Fatalf("Workspace.ProjectName = %q, want %q", st.Workspace.ProjectName, "repo ")
+			}
+		})
+	}
+}

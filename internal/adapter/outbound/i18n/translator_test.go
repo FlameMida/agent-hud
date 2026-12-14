@@ -7,7 +7,9 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/rivo/uniseg"
 
@@ -16,6 +18,7 @@ import (
 	"github.com/FlameMida/agent-hud/internal/domain/config"
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
 	"github.com/FlameMida/agent-hud/internal/domain/layout"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 var ansiRE = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
@@ -318,5 +321,77 @@ func TestLazyLocaleLoadingConcurrentRaceSafe(t *testing.T) {
 	}
 	for i := 0; i < len(langs)*4; i++ {
 		<-done
+	}
+}
+
+func TestMemoryOnlyTranslatorZeroWaitWhileCustomPackBlocks(t *testing.T) {
+	customDir := t.TempDir()
+	jaPath := filepath.Join(customDir, "ja.json")
+	if err := os.WriteFile(jaPath, []byte(`{"hud.ctx":"CUSTOM_JA_CTX"}`), 0o600); err != nil {
+		t.Fatalf("write ja.json: %v", err)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var readCalls atomic.Int32
+
+	tr, err := i18n.NewEmbedTranslatorWithReadFile(customDir, func(path string) ([]byte, error) {
+		n := readCalls.Add(1)
+		if n == 1 {
+			close(entered)
+			<-release
+		}
+		return os.ReadFile(path)
+	})
+	if err != nil {
+		t.Fatalf("NewEmbedTranslatorWithReadFile: %v", err)
+	}
+
+	var memCap port.MemoryOnlyTranslator = tr
+
+	// Launch a blocking custom-pack load for "ja".
+	blockedDone := make(chan string, 1)
+	go func() {
+		blockedDone <- tr.Text("ja", "hud.ctx", nil)
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for custom pack read to start blocking")
+	}
+
+	// While custom pack read is actively blocked, MemoryOnlyView MUST return immediately without lock wait or disk IO.
+	memRes := make(chan string, 1)
+	go func() {
+		memTr := memCap.MemoryOnlyView()
+		memRes <- memTr.Text("ja", "hud.ctx", nil) + "|" + memTr.HUD("en", "zh-CN", "hud.ctx", nil)
+	}()
+
+	select {
+	case got := <-memRes:
+		if got != "文脈|上下文" {
+			t.Fatalf("MemoryOnlyView while custom blocked = %q, want %q", got, "文脈|上下文")
+		}
+	case <-time.After(150 * time.Millisecond):
+		close(release)
+		t.Fatal("MemoryOnlyView blocked waiting for external custom pack lock/read")
+	}
+
+	if gotCalls := readCalls.Load(); gotCalls != 1 {
+		close(release)
+		t.Fatalf("MemoryOnlyView triggered external file read: readCalls=%d, want 1", gotCalls)
+	}
+
+	// Unblock external custom pack and confirm it completes and publishes to snapshot.
+	close(release)
+	if got := <-blockedDone; got != "CUSTOM_JA_CTX" {
+		t.Fatalf("blocked Text(ja) = %q, want CUSTOM_JA_CTX", got)
+	}
+	if got := memCap.MemoryOnlyView().Text("ja", "hud.ctx", nil); got != "CUSTOM_JA_CTX" {
+		t.Fatalf("MemoryOnlyView after publish = %q, want CUSTOM_JA_CTX from atomic snapshot", got)
+	}
+	if gotCalls := readCalls.Load(); gotCalls != 1 {
+		t.Fatalf("post-publish MemoryOnlyView triggered disk read: readCalls=%d, want 1", gotCalls)
 	}
 }

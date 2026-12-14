@@ -222,3 +222,127 @@ func TestAsyncSessionSnapshotSingleWriterOrderingAndPhysicalCap20(t *testing.T) 
 		t.Fatalf("physical session snapshot files = %d, want <= 20 immediately after adding 21st+ session", jsonCount)
 	}
 }
+
+func TestSessionSnapshotFullRedactionHMACVerifyAnd5sDedupe(t *testing.T) {
+	cacheDir := t.TempDir()
+	baseTime := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	store := cache.NewSessionSnapshotStoreWithClock(cacheDir, func() time.Time { return baseTime })
+	asyncStore := cache.NewAsyncSessionSnapshotStore(store, func() time.Time { return baseTime })
+
+	var verifier port.SnapshotCWDVerifier = store
+	var asyncVerifier port.SnapshotCWDVerifier = asyncStore
+
+	snapA := port.SessionSnapshot{
+		HostID:    "claude",
+		SessionID: "sess-sec",
+		CWD:       "/tmp/a@example.com/repo",
+		State: hud.CanonicalState{
+			HostID: "claude",
+			Workspace: hud.WorkspaceInfo{
+				CWD:            "/tmp/a@example.com/repo",
+				ProjectDir:     "/tmp/a@example.com/repo",
+				ProjectName:    "a@example.com",
+				TranscriptPath: "/Users/dev@example.com/session.jsonl",
+			},
+			Custom: map[string]string{
+				"d":                   "/tmp/a@example.com/repo",
+				"tag_a@example.com":   "sk-secret987654321",
+				"z_extra":             "safe-val",
+			},
+		},
+	}
+	if err := store.SaveIfChanged(snapA, baseTime); err != nil {
+		t.Fatalf("SaveIfChanged snapA: %v", err)
+	}
+
+	// Read raw persisted snapshot bytes and assert zero plaintext secrets/emails.
+	entries, err := os.ReadDir(filepath.Join(cacheDir, "sessions"))
+	if err != nil {
+		t.Fatalf("ReadDir sessions: %v", err)
+	}
+	checkedJSON := 0
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+			continue
+		}
+		raw, rErr := os.ReadFile(filepath.Join(cacheDir, "sessions", ent.Name()))
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		text := string(raw)
+		for _, secret := range []string{"a@example.com", "dev@example.com", "sk-secret987654321"} {
+			if strings.Contains(text, secret) {
+				t.Fatalf("persisted snapshot leaked plaintext %q:\n%s", secret, text)
+			}
+		}
+		checkedJSON++
+	}
+	if checkedJSON != 1 {
+		t.Fatalf("expected 1 persisted snapshot json file, got %d", checkedJSON)
+	}
+
+	loadedA, ok := store.LoadLatest("claude", "sess-sec")
+	if !ok {
+		t.Fatal("expected LoadLatest to return sess-sec")
+	}
+	if !loadedA.CWDWasRedacted || !loadedA.TranscriptPathRedacted || loadedA.CWDDigest == "" {
+		t.Fatalf("expected redaction flags and CWDDigest set, got %+v", loadedA)
+	}
+	if !verifier.VerifyCWDDigest("/tmp/a@example.com/repo", loadedA.CWDDigest) {
+		t.Fatal("VerifyCWDDigest should accept original directory /tmp/a@example.com/repo")
+	}
+	if !asyncVerifier.VerifyCWDDigest("/tmp/a@example.com/repo", loadedA.CWDDigest) {
+		t.Fatal("AsyncSessionSnapshotStore.VerifyCWDDigest should delegate and accept original directory")
+	}
+	if verifier.VerifyCWDDigest("/tmp/b@example.com/repo", loadedA.CWDDigest) {
+		t.Fatal("VerifyCWDDigest must reject different directory /tmp/b@example.com/repo")
+	}
+	if verifier.VerifyCWDDigest("/tmp/***/repo", loadedA.CWDDigest) {
+		t.Fatal("VerifyCWDDigest must reject redacted display path")
+	}
+
+	// Switch same session within 2s (<5s) to /tmp/b@example.com/repo (same redacted display "/tmp/***/repo", different HMAC CWDDigest!).
+	snapB := snapA
+	snapB.CWD = "/tmp/b@example.com/repo"
+	snapB.State.Workspace.CWD = "/tmp/b@example.com/repo"
+	snapB.State.Workspace.ProjectDir = "/tmp/b@example.com/repo"
+	snapB.State.Workspace.ProjectName = "b@example.com"
+	snapB.State.Custom = map[string]string{
+		"z_extra":           "safe-val",
+		"d":                 "/tmp/b@example.com/repo",
+		"tag_b@example.com": "sk-secret987654321",
+	}
+	tPlus2 := baseTime.Add(2 * time.Second)
+	if err := store.SaveIfChanged(snapB, tPlus2); err != nil {
+		t.Fatalf("SaveIfChanged snapB: %v", err)
+	}
+	loadedB, ok := store.LoadLatest("claude", "sess-sec")
+	if !ok {
+		t.Fatal("expected LoadLatest after switch to B")
+	}
+	if loadedB.CapturedAtUnix != tPlus2.Unix() {
+		t.Fatalf("CWDDigest change within 5s must overwrite disk: got CapturedAtUnix=%d want=%d", loadedB.CapturedAtUnix, tPlus2.Unix())
+	}
+	if verifier.VerifyCWDDigest("/tmp/a@example.com/repo", loadedB.CWDDigest) {
+		t.Fatal("old directory A must fail verification after switch to B")
+	}
+	if !verifier.VerifyCWDDigest("/tmp/b@example.com/repo", loadedB.CWDDigest) {
+		t.Fatal("new directory B must pass verification")
+	}
+
+	// At t+4s (2s after snapB, <5s), saving identical content with different map insertion order MUST hit 5s dedupe.
+	snapBSame := snapB
+	snapBSame.State.Custom = map[string]string{
+		"tag_b@example.com": "sk-secret987654321",
+		"d":                 "/tmp/b@example.com/repo",
+		"z_extra":           "safe-val",
+	}
+	tPlus4 := baseTime.Add(4 * time.Second)
+	if err := store.SaveIfChanged(snapBSame, tPlus4); err != nil {
+		t.Fatalf("SaveIfChanged snapBSame: %v", err)
+	}
+	loadedDedupe, ok := store.LoadLatest("claude", "sess-sec")
+	if !ok || loadedDedupe.CapturedAtUnix != tPlus2.Unix() {
+		t.Fatalf("expected 5s dedupe for identical content with different map order; got CapturedAtUnix=%d want=%d", loadedDedupe.CapturedAtUnix, tPlus2.Unix())
+	}
+}

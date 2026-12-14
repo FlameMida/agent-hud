@@ -36,13 +36,14 @@ type widthProbe struct {
 }
 
 // DetectWidth prefers terminal_width from Pi payload, falling back to COLUMNS or 120.
+// Known positive widths are never artificially inflated to 20.
 func (n *Normalizer) DetectWidth(rawStdin []byte, env map[string]string, horizPadding int) int {
 	if len(rawStdin) > 0 {
 		var probe widthProbe
 		if err := json.Unmarshal(rawStdin, &probe); err == nil && probe.TerminalWidth > 0 {
 			w := probe.TerminalWidth - 2*horizPadding
-			if w < 20 {
-				return 20
+			if w <= 0 {
+				return -1
 			}
 			return w
 		}
@@ -51,29 +52,32 @@ func (n *Normalizer) DetectWidth(rawStdin []byte, env map[string]string, horizPa
 		if raw, ok := env["COLUMNS"]; ok && strings.TrimSpace(raw) != "" {
 			if cols, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && cols > 0 {
 				w := cols - 2*horizPadding
-				if w < 20 {
-					return 20
+				if w <= 0 {
+					return -1
 				}
 				return w
 			}
 		}
 	}
 	w := defaultWidth - 2*horizPadding
-	if w < 20 {
-		return 20
+	if w <= 0 {
+		return -1
 	}
 	return w
 }
 
 type payload struct {
-	SessionID     string `json:"session_id"`
-	SessionName   string `json:"session_name"`
-	CWD           string `json:"cwd"`
-	TerminalWidth int    `json:"terminal_width"`
-	HostVersion   string `json:"host_version"`
-	GitBranch     string `json:"git_branch"`
-	DurationSec   int64  `json:"duration_sec"`
-	Compactions   int    `json:"compactions"`
+	SessionID          string `json:"session_id"`
+	SessionName        string `json:"session_name"`
+	CWD                string `json:"cwd"`
+	TerminalWidth      int    `json:"terminal_width"`
+	TerminalHeight     int    `json:"terminal_height"`
+	Surface            string `json:"surface"`
+	HasExtensionStatus bool   `json:"has_extension_status"`
+	HostVersion        string `json:"host_version"`
+	GitBranch          string `json:"git_branch"`
+	DurationSec        int64  `json:"duration_sec"`
+	Compactions        int    `json:"compactions"`
 
 	Status *struct {
 		State                string `json:"state"`
@@ -218,10 +222,11 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 	now := nowFn()
 
 	state := hud.CanonicalState{
-		HostID:      n.ID(),
-		WidthBudget: n.DetectWidth(rawStdin, env, 0),
+		HostID:       n.ID(),
+		WidthBudget:  n.DetectWidth(rawStdin, env, 0),
+		HeightBudget: parsePositiveEnvInt(env, "LINES"),
 	}
-	if env != nil && env["PWD"] != "" {
+	if env != nil && strings.TrimSpace(env["PWD"]) != "" {
 		state.Workspace.CWD = env["PWD"]
 		state.Workspace.ProjectName = baseName(env["PWD"])
 	}
@@ -234,9 +239,19 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		return state, err
 	}
 
+	// Composite layout surface, height budget (terminal_height > LINES > 0), and extension status.
+	state.Surface = strings.ToLower(strings.TrimSpace(p.Surface))
+	if p.TerminalHeight > 0 {
+		state.HeightBudget = p.TerminalHeight
+	}
+	state.HasExtensionStatus = p.HasExtensionStatus
+
 	// Workspace (TranscriptPath intentionally omitted for Pi; live telemetry comes from payload).
-	cwd := strings.TrimSpace(p.CWD)
-	if cwd == "" && env != nil {
+	// Preserve raw non-empty CWD including legal trailing spaces.
+	cwd := ""
+	if strings.TrimSpace(p.CWD) != "" {
+		cwd = p.CWD
+	} else if env != nil && strings.TrimSpace(env["PWD"]) != "" {
 		cwd = env["PWD"]
 	}
 	state.Workspace = hud.WorkspaceInfo{
@@ -747,7 +762,7 @@ func parseResetValueMeta(raw string, now time.Time) (resetInSec int64, resetAtUn
 	if d, err := time.ParseDuration(s); err == nil && d > 0 {
 		return int64(math.Round(d.Seconds())), 0, "relative"
 	}
-	if ts, err := time.Parse(time.RFC3339, s); err == nil {
+	if ts, err := time.ParseInLocation(time.RFC3339, s, time.UTC); err == nil {
 		var rem int64
 		if d := ts.Sub(now); d > 0 {
 			rem = int64(math.Round(d.Seconds()))
@@ -766,7 +781,7 @@ func parseRetryAfterMeta(raw string, now time.Time) (resetInSec int64, resetAtUn
 		return n, 0, "relative"
 	}
 	for _, layout := range []string{time.RFC1123, time.RFC1123Z, time.RFC850, time.ANSIC} {
-		if ts, err := time.Parse(layout, s); err == nil {
+		if ts, err := time.ParseInLocation(layout, s, time.UTC); err == nil {
 			var rem int64
 			if d := ts.Sub(now); d > 0 {
 				rem = int64(math.Round(d.Seconds()))
@@ -809,8 +824,7 @@ func clampPct(v float64) float64 {
 }
 
 func baseName(p string) string {
-	p = strings.TrimSpace(p)
-	if p == "" {
+	if strings.TrimSpace(p) == "" {
 		return ""
 	}
 	b := filepath.Base(p)
@@ -818,6 +832,21 @@ func baseName(p string) string {
 		return path.Base(strings.ReplaceAll(p, `\`, `/`))
 	}
 	return b
+}
+
+func parsePositiveEnvInt(env map[string]string, key string) int {
+	if env == nil {
+		return 0
+	}
+	raw := strings.TrimSpace(env[key])
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
 }
 
 func shortVimMode(m string) string {

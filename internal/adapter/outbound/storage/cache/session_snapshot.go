@@ -1,6 +1,8 @@
 package cache
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -20,6 +22,8 @@ import (
 
 const (
 	sessionsSubdir          = "sessions"
+	sessionHMACKeyFileName  = ".hmac.key"
+	sessionHMACKeyLen       = 32
 	sessionDedupeWindow     = 5 * time.Second
 	sessionMaxCount         = 20
 	sessionRetentionMaxAge  = 24 * time.Hour
@@ -33,10 +37,14 @@ type storedSessionSnapshot struct {
 }
 
 type sessionHashPayload struct {
-	HostID    string             `json:"hostId"`
-	SessionID string             `json:"sessionId"`
-	CWD       string             `json:"cwd,omitempty"`
-	State     hud.CanonicalState `json:"state"`
+	HostID                 string             `json:"hostId"`
+	SessionID              string             `json:"sessionId"`
+	CWD                    string             `json:"cwd,omitempty"`
+	CWDDigest              string             `json:"cwdDigest,omitempty"`
+	CWDWasRedacted         bool               `json:"cwdWasRedacted,omitempty"`
+	TranscriptPathRedacted bool               `json:"transcriptPathRedacted,omitempty"`
+	NoWorkspace            bool               `json:"noWorkspace,omitempty"`
+	State                  hud.CanonicalState `json:"state"`
 }
 
 // SessionSnapshotStore persists recent render snapshots under <cacheDir>/sessions/
@@ -46,6 +54,8 @@ type SessionSnapshotStore struct {
 	nowFn     func() time.Time
 	pruneMu   sync.Mutex
 	lastPrune time.Time
+	keyMu     sync.Mutex
+	hmacKey   []byte
 }
 
 // NewSessionSnapshotStore creates a SessionSnapshotStore rooted at cacheDir using time.Now.
@@ -90,12 +100,161 @@ func (s *SessionSnapshotStore) snapshotPath(hostID, sessionID string) string {
 	return filepath.Join(s.sessionsDir(), name)
 }
 
+func (s *SessionSnapshotStore) hmacKeyPath() string {
+	return filepath.Join(s.sessionsDir(), sessionHMACKeyFileName)
+}
+
+func (s *SessionSnapshotStore) loadExistingHMACKey() ([]byte, bool) {
+	if s == nil || s.cacheDir == "" {
+		return nil, false
+	}
+	s.keyMu.Lock()
+	defer s.keyMu.Unlock()
+	if len(s.hmacKey) == sessionHMACKeyLen {
+		return s.hmacKey, true
+	}
+	raw, err := os.ReadFile(s.hmacKeyPath())
+	if err != nil || len(raw) != sessionHMACKeyLen {
+		return nil, false
+	}
+	cp := append([]byte(nil), raw...)
+	s.hmacKey = cp
+	return cp, true
+}
+
+func (s *SessionSnapshotStore) loadOrCreateHMACKey() ([]byte, bool) {
+	if s == nil || s.cacheDir == "" {
+		return nil, false
+	}
+	s.keyMu.Lock()
+	defer s.keyMu.Unlock()
+	if len(s.hmacKey) == sessionHMACKeyLen {
+		return s.hmacKey, true
+	}
+	keyPath := s.hmacKeyPath()
+	raw, err := os.ReadFile(keyPath)
+	if err == nil {
+		if len(raw) != sessionHMACKeyLen {
+			return nil, false
+		}
+		cp := append([]byte(nil), raw...)
+		s.hmacKey = cp
+		return cp, true
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, false
+	}
+
+	key := make([]byte, sessionHMACKeyLen)
+	if _, rErr := rand.Read(key); rErr != nil {
+		return nil, false
+	}
+	dir := s.sessionsDir()
+	if mErr := os.MkdirAll(dir, 0o700); mErr != nil {
+		return nil, false
+	}
+
+	tmp, tErr := os.CreateTemp(dir, ".hmac-*.tmp")
+	if tErr != nil {
+		return nil, false
+	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if cErr := tmp.Chmod(0o600); cErr != nil {
+		_ = tmp.Close()
+		return nil, false
+	}
+	if _, wErr := tmp.Write(key); wErr != nil {
+		_ = tmp.Close()
+		return nil, false
+	}
+	if cErr := tmp.Close(); cErr != nil {
+		return nil, false
+	}
+
+	if lErr := os.Link(tmpPath, keyPath); lErr != nil {
+		if errors.Is(lErr, os.ErrExist) {
+			if existing, rErr := os.ReadFile(keyPath); rErr == nil && len(existing) == sessionHMACKeyLen {
+				cp := append([]byte(nil), existing...)
+				s.hmacKey = cp
+				return cp, true
+			}
+			return nil, false
+		}
+		// Fallback for filesystems without hardlink support.
+		f, oErr := os.OpenFile(keyPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if oErr != nil {
+			if errors.Is(oErr, os.ErrExist) {
+				if existing, rErr := os.ReadFile(keyPath); rErr == nil && len(existing) == sessionHMACKeyLen {
+					cp := append([]byte(nil), existing...)
+					s.hmacKey = cp
+					return cp, true
+				}
+			}
+			return nil, false
+		}
+		if _, wErr := f.Write(key); wErr != nil {
+			_ = f.Close()
+			_ = os.Remove(keyPath)
+			return nil, false
+		}
+		if cErr := f.Close(); cErr != nil {
+			_ = os.Remove(keyPath)
+			return nil, false
+		}
+	}
+
+	s.hmacKey = key
+	return key, true
+}
+
+func (s *SessionSnapshotStore) computeCWDDigest(absCWD string) string {
+	if strings.TrimSpace(absCWD) == "" {
+		return ""
+	}
+	key, ok := s.loadOrCreateHMACKey()
+	if !ok {
+		return ""
+	}
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(absCWD))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyCWDDigest performs constant-time HMAC-SHA256 verification of absCWD against digest
+// using the local 0600 key stored under <cacheDir>/sessions/. Fails closed when key is absent.
+func (s *SessionSnapshotStore) VerifyCWDDigest(absCWD, digest string) bool {
+	if s == nil || s.cacheDir == "" || strings.TrimSpace(absCWD) == "" || strings.TrimSpace(digest) == "" {
+		return false
+	}
+	wantMAC, err := hex.DecodeString(strings.TrimSpace(digest))
+	if err != nil || len(wantMAC) != sha256.Size {
+		return false
+	}
+	key, ok := s.loadExistingHMACKey()
+	if !ok {
+		return false
+	}
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(absCWD))
+	return hmac.Equal(mac.Sum(nil), wantMAC)
+}
+
+var (
+	_ port.SessionSnapshotStore = (*SessionSnapshotStore)(nil)
+	_ port.SnapshotCWDVerifier  = (*SessionSnapshotStore)(nil)
+)
+
 func computeSnapshotContentHash(snap port.SessionSnapshot) string {
 	b, _ := json.Marshal(sessionHashPayload{
-		HostID:    snap.HostID,
-		SessionID: snap.SessionID,
-		CWD:       snap.CWD,
-		State:     snap.State,
+		HostID:                 snap.HostID,
+		SessionID:              snap.SessionID,
+		CWD:                    snap.CWD,
+		CWDDigest:              snap.CWDDigest,
+		CWDWasRedacted:         snap.CWDWasRedacted,
+		TranscriptPathRedacted: snap.TranscriptPathRedacted,
+		NoWorkspace:            snap.NoWorkspace,
+		State:                  snap.State,
 	})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
@@ -111,7 +270,7 @@ func (s *SessionSnapshotStore) SaveIfChanged(snap port.SessionSnapshot, now time
 		now = s.now()
 	}
 	nowUTC := now.UTC()
-	snap = cloneAndRedactSessionSnapshot(snap)
+	snap = cloneAndRedactSessionSnapshot(snap, s.computeCWDDigest)
 	if snap.SchemaVersion <= 0 {
 		snap.SchemaVersion = sessionSnapshotSchemaV1
 	}
@@ -372,8 +531,57 @@ func cloneSessionSnapshot(snap port.SessionSnapshot) port.SessionSnapshot {
 	return cp
 }
 
-func cloneAndRedactSessionSnapshot(snap port.SessionSnapshot) port.SessionSnapshot {
+func cloneAndRedactSessionSnapshot(snap port.SessionSnapshot, digestFn func(string) string) port.SessionSnapshot {
 	cp := cloneSessionSnapshot(snap)
+
+	origCWD := snap.CWD
+	if strings.TrimSpace(origCWD) == "" && strings.TrimSpace(snap.State.Workspace.CWD) != "" {
+		origCWD = snap.State.Workspace.CWD
+	}
+
+	if cp.NoWorkspace {
+		cp.CWD = ""
+		cp.CWDDigest = ""
+		cp.CWDWasRedacted = false
+		cp.State.Workspace.CWD = ""
+		cp.State.Workspace.ProjectDir = ""
+		cp.State.Workspace.ProjectName = ""
+	} else {
+		redCWD, sensCWD := layout.RedactPathSensitive(cp.CWD)
+		redWsCWD, sensWsCWD := layout.RedactPathSensitive(cp.State.Workspace.CWD)
+		redProjDir, _ := layout.RedactPathSensitive(cp.State.Workspace.ProjectDir)
+		redProjName, _ := layout.RedactPathSensitive(cp.State.Workspace.ProjectName)
+
+		cp.CWD = redCWD
+		cp.State.Workspace.CWD = redWsCWD
+		cp.State.Workspace.ProjectDir = redProjDir
+		cp.State.Workspace.ProjectName = redProjName
+		cp.CWDWasRedacted = snap.CWDWasRedacted || sensCWD || sensWsCWD
+
+		if !snap.CWDWasRedacted && strings.TrimSpace(origCWD) != "" && digestFn != nil {
+			cp.CWDDigest = digestFn(origCWD)
+		}
+	}
+
+	redTP, sensTP := layout.RedactPathSensitive(cp.State.Workspace.TranscriptPath)
+	cp.State.Workspace.TranscriptPath = redTP
+	cp.TranscriptPathRedacted = snap.TranscriptPathRedacted || sensTP
+
+	if len(cp.State.Custom) > 0 {
+		keys := make([]string, 0, len(cp.State.Custom))
+		for k := range cp.State.Custom {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		redCustom := make(map[string]string, len(cp.State.Custom))
+		for _, k := range keys {
+			rk := layout.RedactText(k)
+			rv := layout.RedactText(cp.State.Custom[k])
+			redCustom[rk] = rv
+		}
+		cp.State.Custom = redCustom
+	}
+
 	for i := range cp.State.Tools {
 		cp.State.Tools[i].Name = layout.RedactSensitive(cp.State.Tools[i].Name)
 		cp.State.Tools[i].Target = layout.RedactSensitive(cp.State.Tools[i].Target)

@@ -3,6 +3,7 @@ package custom
 import (
 	"context"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/FlameMida/agent-hud/internal/domain/config"
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
@@ -48,9 +50,23 @@ func NewRunner(cache port.CacheStore) *Runner {
 	return &Runner{cache: cache}
 }
 
+func resolveCustomAbsCWD(cwd string) (string, bool) {
+	if strings.TrimSpace(cwd) == "" {
+		return "", false
+	}
+	if !filepath.IsAbs(cwd) {
+		if abs, err := filepath.Abs(cwd); err == nil {
+			return abs, true
+		}
+		return filepath.Clean(cwd), true
+	}
+	return filepath.Clean(cwd), true
+}
+
 // Run executes only globally configured customSegments present in activeSet.
 func (r *Runner) Run(ctx context.Context, cwd string, specs map[string]config.CustomSegmentSpec, activeSet map[string]struct{}) map[string]string {
-	if len(specs) == 0 || len(activeSet) == 0 {
+	absCWD, ok := resolveCustomAbsCWD(cwd)
+	if !ok || len(specs) == 0 || len(activeSet) == 0 {
 		return nil
 	}
 	activeSpecs := make(map[string]config.CustomSegmentSpec)
@@ -63,7 +79,7 @@ func (r *Runner) Run(ctx context.Context, cwd string, specs map[string]config.Cu
 		return nil
 	}
 	state := hud.CanonicalState{
-		Workspace: hud.WorkspaceInfo{CWD: cwd},
+		Workspace: hud.WorkspaceInfo{CWD: absCWD},
 	}
 	col := NewCollector(r.cache, activeSpecs)
 	_ = col.Collect(ctx, &state)
@@ -81,7 +97,8 @@ func (r *Runner) RunCacheOnly(
 	activeSet map[string]struct{},
 	store port.CacheStore,
 ) (results map[string]string, missed []string) {
-	if len(specs) == 0 || len(activeSet) == 0 {
+	absCWD, ok := resolveCustomAbsCWD(cwd)
+	if !ok || len(specs) == 0 || len(activeSet) == 0 {
 		return nil, nil
 	}
 	readStore := store
@@ -104,11 +121,11 @@ func (r *Runner) RunCacheOnly(
 		if ttlMs <= 0 {
 			ttlMs = defaultCacheTTLMs
 		}
-		cacheKey := id + "|" + cwd + "|" + spec.Command
+		cacheKey := id + "|" + absCWD + "|" + spec.Command
 		if readStore != nil {
 			if raw, modTime, hit := readStore.Read(cacheBucketCustom, cacheKey); hit &&
 				time.Since(modTime) < time.Duration(ttlMs)*time.Millisecond {
-				if val := firstLine(string(raw)); val != "" {
+				if val := layout.RedactText(firstLine(string(raw))); val != "" {
 					if results == nil {
 						results = make(map[string]string)
 					}
@@ -141,6 +158,10 @@ func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) erro
 	if state == nil || len(c.specs) == 0 {
 		return nil
 	}
+	absCWD, ok := resolveCustomAbsCWD(state.Workspace.CWD)
+	if !ok {
+		return nil
+	}
 	if state.Custom == nil {
 		state.Custom = make(map[string]string, len(c.specs))
 	}
@@ -160,11 +181,11 @@ func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) erro
 		if ttlMs <= 0 {
 			ttlMs = defaultCacheTTLMs
 		}
-		cacheKey := id + "|" + state.Workspace.CWD + "|" + spec.Command
+		cacheKey := id + "|" + absCWD + "|" + spec.Command
 		if c.cache != nil {
 			if raw, modTime, hit := c.cache.Read(cacheBucketCustom, cacheKey); hit &&
 				time.Since(modTime) < time.Duration(ttlMs)*time.Millisecond {
-				if val := firstLine(string(raw)); val != "" {
+				if val := layout.RedactText(firstLine(string(raw))); val != "" {
 					state.Custom[id] = val
 				}
 				continue
@@ -179,12 +200,12 @@ func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) erro
 			timeoutMs = maxTimeoutMs
 		}
 		tctx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
-		out, err := runShellCommand(tctx, state.Workspace.CWD, spec.Command)
+		out, err := runShellCommand(tctx, absCWD, spec.Command)
 		cancel()
 		if err != nil {
 			continue
 		}
-		val := firstLine(string(out))
+		val := layout.RedactText(firstLine(string(out)))
 		if val == "" {
 			continue
 		}
