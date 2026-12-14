@@ -8,9 +8,10 @@ import (
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
 )
 
-// ErrForeignStatusLine indicates an existing third-party statusLine configuration
-// that requires explicit --replace authorization before overwriting.
-var ErrForeignStatusLine = errors.New("existing third-party statusLine detected; re-run with --replace to back up and replace")
+// ErrForeignStatusLine indicates a statusLine configuration that agent-hud does not manage (a
+// third-party command, a host preset, an explicit off) and that requires explicit --replace
+// authorization before it is backed up and overwritten.
+var ErrForeignStatusLine = errors.New("existing statusLine that agent-hud does not manage; re-run with --replace to back it up and replace it")
 
 // ErrConfigConflict indicates the target configuration file changed on disk since it was loaded.
 var ErrConfigConflict = errors.New("configuration file changed on disk since load")

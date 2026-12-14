@@ -216,30 +216,46 @@ func newFastRenderRunner(env map[string]string, singleHost string) *Runner {
 	})
 }
 
-// extractHostFlag returns the host named by the first host flag in args, or "claude" when there is
-// none. It must accept every spelling the flag package accepts inside runRender (`-host x`,
-// `--host x`, `-host=x`, `--host=x`, any ASCII case): a spelling it misses builds a normalizer map
-// without that host, so runRender then discards the host's stdin and renders a generic line.
-// Scanning stops at `--`, after which the flag package treats every argument as positional.
-func extractHostFlag(args []string) string {
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--" {
-			break
-		}
-		name, value, hasValue := strings.Cut(arg, "=")
-		if name != "--host" && name != "-host" {
-			continue
-		}
-		if !hasValue {
-			if i+1 >= len(args) {
-				break
-			}
-			value = args[i+1]
-		}
-		return strings.ToLower(strings.TrimSpace(value))
+// renderFlags is the flag set runRender parses. extractHostFlag parses the
+// same definition, so the fast runner's pre-parse cannot drift from the real
+// one: both stop at the first non-flag argument, at `--`, and at the first
+// unknown flag, exactly as flag.Parse does, and both let the last parsed
+// occurrence win.
+type renderFlags struct {
+	fs     *flag.FlagSet
+	host   *string
+	width  *int
+	config *string
+	locale *string
+	format *string
+}
+
+func newRenderFlags() *renderFlags {
+	fs := flag.NewFlagSet("render", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	return &renderFlags{
+		fs:     fs,
+		host:   fs.String("host", "claude", hostFlagUsage("host identifier")),
+		width:  fs.Int("width", 0, "override terminal width"),
+		config: fs.String("config", "", "override config path"),
+		locale: fs.String("locale", "", "override locale"),
+		format: fs.String("format", "", "output format (ansi|uitree)"),
 	}
-	return "claude"
+}
+
+// extractHostFlag resolves the render command's --host the way runRender will,
+// so that the fast runner preloads the same single normalizer the command will
+// look up. It returns "" for a value that names no registered host so the
+// caller falls back to the full normalizer set instead of guessing wrong. No
+// --host at all means the flag default, "claude".
+func extractHostFlag(args []string) string {
+	rf := newRenderFlags()
+	_ = rf.fs.Parse(args)
+	host := strings.ToLower(strings.TrimSpace(*rf.host))
+	if _, ok := hostNormalizers[host]; ok {
+		return host
+	}
+	return ""
 }
 
 // Run executes the CLI command with default dependencies constructed from env.
@@ -307,24 +323,18 @@ func (r *Runner) runRender(ctx context.Context, args []string, stdin io.Reader, 
 	renderCtx, cancel := context.WithTimeout(ctx, renderTotalTimeout)
 	defer cancel()
 
-	fs := flag.NewFlagSet("render", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	host := fs.String("host", "claude", hostFlagUsage("host identifier"))
-	width := fs.Int("width", 0, "override terminal width")
-	cfgPath := fs.String("config", "", "override config path")
-	locale := fs.String("locale", "", "override locale")
-	format := fs.String("format", "", "output format (ansi|uitree)")
-	_ = fs.Parse(args)
+	rf := newRenderFlags()
+	_ = rf.fs.Parse(args)
 
 	rawStdin := readStdinBounded(renderCtx, stdin, stdinFirstByteTimeout, stdinTotalTimeout, maxStdinBytes)
 	cwd := ""
 	effEnv := env
-	if *locale != "" {
+	if *rf.locale != "" {
 		effEnv = make(map[string]string, len(env)+1)
 		for k, v := range env {
 			effEnv[k] = v
 		}
-		effEnv["AGENT_HUD_LOCALE"] = *locale
+		effEnv["AGENT_HUD_LOCALE"] = *rf.locale
 	}
 	if effEnv != nil {
 		cwd = effEnv["PWD"]
@@ -334,13 +344,13 @@ func (r *Runner) runRender(ctx context.Context, args []string, stdin io.Reader, 
 		return 0
 	}
 	out, err := r.deps.Render.Render(renderCtx, port.RenderRequest{
-		HostID:        *host,
+		HostID:        *rf.host,
 		RawStdin:      rawStdin,
 		Env:           effEnv,
-		WidthOverride: *width,
-		ConfigPath:    *cfgPath,
+		WidthOverride: *rf.width,
+		ConfigPath:    *rf.config,
 		CWD:           cwd,
-		Format:        *format,
+		Format:        *rf.format,
 	})
 	if err == nil && len(out) > 0 && stdout != nil {
 		_, _ = stdout.Write(out)
@@ -828,7 +838,7 @@ func (r *Runner) runWire(ctx context.Context, args []string, stdout, stderr io.W
 	fs := flag.NewFlagSet("wire", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	host := fs.String("host", "", hostFlagUsage("host identifier"))
-	replace := fs.Bool("replace", false, "back up and replace existing third-party statusLine")
+	replace := fs.Bool("replace", false, "back up and replace an existing statusLine agent-hud does not manage")
 	pkgDir := fs.String("package-dir", "", "local package path or source for pi wiring")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -898,9 +908,14 @@ func (r *Runner) runUnwire(ctx context.Context, args []string, stdout, stderr io
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 2
 	}
-	if res.RestoredBackup {
+	switch {
+	case res.RestoredBackup && res.RestoredCommand != "":
 		_, _ = fmt.Fprintf(stdout, "unwired %s and restored previous statusLine: %s\n", res.Host, res.RestoredCommand)
-	} else {
+	case res.RestoredBackup:
+		// The previous status line was a setting, not a command (a preset, an explicit null,
+		// `type = "disabled"`), so there is no command to name; say which file got it back.
+		_, _ = fmt.Fprintf(stdout, "unwired %s and restored the previous statusLine setting in %s\n", res.Host, res.SettingsPath)
+	default:
 		_, _ = fmt.Fprintf(stdout, "unwired %s (%s)\n", res.Host, res.SettingsPath)
 	}
 	// agent-hud was removed, but a backup that could not be restored must not vanish silently:
