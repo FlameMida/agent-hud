@@ -215,28 +215,28 @@
     - 兼容既有 `Save` / `SaveObserved` / `LoadFresh` / `ListAll`（统一读写 `quota-snapshot-v2-<scope>.json`，首次读缺失时以旧 `quota-snapshot-<scope>.json` 作 `legacy_v1` 种子）
   - 四宿主 Normalizer 产出 `QuotaBucket.{ResetAtUnix, ResetSource}`、`CanonicalState.GatewayHost`（由白名单 `*_BASE_URL` / provider host 解析出纯规范主机名，零路径/凭据）、`Context.{LimitSource, PctSource}`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `internal/adapter/outbound/storage/cache/quota_snapshot_v2_test.go` 直接映射 Scenario：
     - `TestQuotaV2BridgePermutationsDiskReload100PercentConvergent`：经真实磁盘序列化/反序列化分别跑 `{1000:90%, 1090:60%, 1180:20%}`（6 排列）、`{1000:90%, 1090:60%, 1180:20%, 1270:10%}`（24 排列）、`1000(auth:25%)+1100..1400(passive:35%)`（120 排列）、`{18149:90%, 18151:20%}`（2 排列）→ 每次落盘重读均 100% 收敛（`90%` / `90%` / `25%` / `90%`）。
     - `TestQuotaV2BridgeExpirySixStepTTLAnd65OverflowAndLegacyV1`：场景 B 桥接过期区分（`T=801` 分别 `90%` 与 `20%`）；场景 C 6 时刻 TTL 推进依次返回 `90/80/70/60/50/20%`；场景 D 17 条权威保护稳态 `25%`、混合绝对/相对投影 `25%`、65 条同簇 `90%@500` vs `1..64%@501..564` 锁定 `90%`；过期被动观测记入 `ExpiredPassiveHashes` 后重放不再复活；旧 `quota-snapshot-<scope>.json` 作为 `legacy_v1` 迁移且不破坏 `ListAll` `provider-anthropic`/`claude` 去重与原 `ObservedAtUnix`。
   - `internal/adapter/outbound/host/codex/normalizer_test.go` 新增 `TestCodexBuildQuotaBucketPopulatesResetAtUnixAndGatewayHost`：断言 Codex `rate_limits.*.resets_at` 正确填充 `ResetAtUnix` 与 `ResetSource="absolute"`，`OPENAI_BASE_URL` 提取脱敏 `GatewayHost` 且 `Context.LimitSource="host"` / `PctSource="host"`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/outbound/storage/cache ./internal/adapter/outbound/host/codex -run "TestQuotaV2|TestCodexBuildQuotaBucketPopulatesResetAtUnix"`
   预期：编译/断言失败（`SaveArbitrated` 与 v2 文件格式尚未实现，Codex `buildQuotaBucket` 未赋值 `ResetAtUnix`）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 改造 `internal/adapter/outbound/storage/cache/quota_snapshot.go` 实现 `quota-snapshot-v2-<scope>.json`（SchemaVersion=2），在作用域文件锁内执行读取（或迁入 v1 `legacy_v1`）→ 过滤过期并提前记录过期被动观测指纹至 `ExpiredPassiveHashes`（cap 16 / 30m）→ 集合并 → `hud.BoundQuotaObservations` → 仅当状态真实变化时 `writeAtomic0600` → `hud.ProjectQuotaBucket` 返回当前投影与排序（`hud.QuotaBucketOrder`）。
   - 修复 `internal/adapter/outbound/host/codex/normalizer.go` `buildQuotaBucket` 填充 `ResetAtUnix` + `ResetSource`；在 `codex`/`claude`/`agy`/`pi` normalizer 补齐 `ResetSource`、`GatewayHost`（解析纯 `host` 剥离路径与凭据）及 `Context.{LimitSource, PctSource}`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/adapter/outbound/storage/cache ./internal/adapter/outbound/host/... -run "TestQuotaV2|TestCodexBuildQuotaBucket|TestQuota" && go vet ./...`
   预期：全部通过，零竞态。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T04): implement lossless v2 quota snapshot store and host normalizer reset/gateway metadata"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：TestQuotaV2BridgePermutationsDiskReload100PercentConvergent / TestQuotaV2BridgeExpirySixStepTTLAnd65OverflowAndLegacyV1 / TestCodexBuildQuotaBucketPopulatesResetAtUnixAndGatewayHost | 红：SaveArbitrated 未定义且 Codex ResetAtUnix=0 | 绿：T04 提交（17 passed across 5 packages，go vet 零告警）
 
 ---
 

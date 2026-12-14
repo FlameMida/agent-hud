@@ -299,8 +299,13 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 
 	// Detect custom third-party ANTHROPIC_BASE_URL gateway -> mark billingMode="api" to isolate official subscription snapshots.
 	if env != nil {
-		if baseURL := strings.TrimSpace(env["ANTHROPIC_BASE_URL"]); baseURL != "" && !isOfficialAnthropicBaseURL(baseURL) {
-			state.BillingMode = "api"
+		if baseURL := strings.TrimSpace(env["ANTHROPIC_BASE_URL"]); baseURL != "" {
+			if gw := extractGatewayHost(baseURL); gw != "" {
+				state.GatewayHost = gw
+			}
+			if !isOfficialAnthropicBaseURL(baseURL) {
+				state.BillingMode = "api"
+			}
 		}
 	}
 
@@ -314,26 +319,36 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 	}
 	var usedPct float64
 	var hasPct bool
+	pctSource := ""
 	if cw.UsedPercentage != nil {
 		usedPct = clampPct(*cw.UsedPercentage)
 		hasPct = true
+		pctSource = "host"
 	} else if cw.RemainingPercentage != nil {
 		usedPct = clampPct(100 - *cw.RemainingPercentage)
 		hasPct = true
+		pctSource = "host"
 	} else if cw.ContextWindowSize > 0 && usedTokens > 0 {
 		usedPct = clampPct(float64(usedTokens) * 100 / float64(cw.ContextWindowSize))
 		hasPct = true
+		pctSource = "derived"
 	}
 	if usedTokens == 0 && hasPct && cw.ContextWindowSize > 0 {
 		usedTokens = int64(math.Round(usedPct / 100.0 * float64(cw.ContextWindowSize)))
 	}
+	limitSource := ""
+	if cw.ContextWindowSize > 0 {
+		limitSource = "host"
+	}
 	state.Context = hud.MetricRatio{
-		Used:     usedTokens,
-		Limit:    cw.ContextWindowSize,
-		HasLimit: cw.ContextWindowSize > 0,
-		UsedPct:  usedPct,
-		HasPct:   hasPct,
-		Unit:     "tokens",
+		Used:        usedTokens,
+		Limit:       cw.ContextWindowSize,
+		HasLimit:    cw.ContextWindowSize > 0,
+		UsedPct:     usedPct,
+		HasPct:      hasPct,
+		Unit:        "tokens",
+		LimitSource: limitSource,
+		PctSource:   pctSource,
 	}
 
 	// Tokens & Cache
@@ -380,12 +395,17 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 			pct := clampPct(*b.UsedPercentage)
 			resetAtUnix := b.ResetsAt.UnixSec
 			resetSec := b.ResetInSec
-			if resetSec <= 0 && resetAtUnix > 0 {
-				if d := resetAtUnix - now.Unix(); d > 0 {
-					resetSec = d
+			resetSource := ""
+			if resetAtUnix > 0 {
+				resetSource = "absolute"
+				if resetSec <= 0 {
+					if d := resetAtUnix - now.Unix(); d > 0 {
+						resetSec = d
+					}
 				}
-			} else if resetAtUnix == 0 && resetSec > 0 {
-				resetAtUnix = now.Unix() + resetSec
+			} else if resetSec > 0 {
+				// Timeless passive relative input: NEVER bake now.Unix()+resetSec into ResetAtUnix.
+				resetSource = "relative"
 			}
 			state.Quotas = append(state.Quotas, hud.QuotaBucket{
 				ID:    normalizeQuotaID(k),
@@ -396,6 +416,7 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 				},
 				ResetInSec:  resetSec,
 				ResetAtUnix: resetAtUnix,
+				ResetSource: resetSource,
 			})
 		}
 	}
@@ -500,12 +521,20 @@ func isOfficialAnthropicBaseURL(raw string) bool {
 	if s == "" {
 		return true
 	}
+	return strings.EqualFold(extractGatewayHost(s), "api.anthropic.com")
+}
+
+func extractGatewayHost(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
 	if !strings.Contains(s, "://") {
 		s = "https://" + s
 	}
 	u, err := url.Parse(s)
 	if err != nil {
-		return false
+		return ""
 	}
-	return strings.EqualFold(strings.TrimSpace(u.Hostname()), "api.anthropic.com")
+	return strings.ToLower(strings.TrimSpace(u.Hostname()))
 }

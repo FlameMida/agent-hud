@@ -183,3 +183,52 @@ func TestCodexMissingOptionalFieldsAndMalformedJSON(t *testing.T) {
 		t.Fatalf("negative used_tokens must not mark HasPct=true: %+v", negTok.Context)
 	}
 }
+
+func TestCodexBuildQuotaBucketPopulatesResetAtUnixAndGatewayHost(t *testing.T) {
+	now := time.Unix(1770000000, 0).UTC()
+	norm := codex.NewNormalizerWithClock(func() time.Time { return now })
+
+	raw := []byte(`{
+		"account": {
+			"rate_limits": [
+				{
+					"limit_id": "codex",
+					"primary_limit": { "used_percent": 33.5, "window_minutes": 300, "resets_at": 1770003600 }
+				}
+			]
+		},
+		"thread": {
+			"id": "thr-1",
+			"usage": {
+				"context": {
+					"context_window_size": 400000,
+					"used_tokens": 100000,
+					"used_percentage": 25.0
+				}
+			}
+		}
+	}`)
+	env := map[string]string{
+		"OPENAI_BASE_URL": "https://user:secret@relay.example.com:8443/v1/chat?api_key=sk-123",
+	}
+
+	st, err := norm.Normalize(raw, env)
+	if err != nil {
+		t.Fatalf("Normalize: %v", err)
+	}
+	if len(st.Quotas) != 1 {
+		t.Fatalf("expected 1 quota bucket, got %d", len(st.Quotas))
+	}
+	if st.Quotas[0].ResetAtUnix != 1770003600 {
+		t.Fatalf("ResetAtUnix = %d, want 1770003600", st.Quotas[0].ResetAtUnix)
+	}
+	if st.Quotas[0].ResetSource != "absolute" {
+		t.Fatalf("ResetSource = %q, want absolute", st.Quotas[0].ResetSource)
+	}
+	if st.GatewayHost != "relay.example.com" {
+		t.Fatalf("GatewayHost = %q, want relay.example.com (stripped creds/path)", st.GatewayHost)
+	}
+	if st.Context.LimitSource != "host" || st.Context.PctSource != "host" {
+		t.Fatalf("Context sources = (LimitSource=%q, PctSource=%q), want (host, host)", st.Context.LimitSource, st.Context.PctSource)
+	}
+}

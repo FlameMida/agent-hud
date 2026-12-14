@@ -3,6 +3,7 @@ package pi
 import (
 	"encoding/json"
 	"math"
+	"net/url"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -138,6 +139,7 @@ type payload struct {
 	RateLimitStatus       int               `json:"rate_limit_status"`
 	RateLimitHeaders      map[string]string `json:"rate_limit_headers"`
 	RateLimitObservedAtMs int64             `json:"rate_limit_observed_at_ms"`
+	GatewayHost           string            `json:"gateway_host"`
 }
 
 // Normalize translates Pi JSON payload and allowlisted rate-limit headers into CanonicalState.
@@ -213,6 +215,14 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		}
 	}
 
+	if env != nil {
+		if gw := extractGatewayHost(p.GatewayHost, env["ANTHROPIC_BASE_URL"], env["OPENAI_BASE_URL"], env["GEMINI_BASE_URL"], env["OPENROUTER_BASE_URL"]); gw != "" {
+			state.GatewayHost = gw
+		}
+	} else if gw := extractGatewayHost(p.GatewayHost); gw != "" {
+		state.GatewayHost = gw
+	}
+
 	// Context window (tolerate null tokens/percent right after compaction).
 	if p.Context != nil {
 		var used int64
@@ -222,23 +232,32 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		limit := p.Context.MaxTokens
 		var usedPct float64
 		var hasPct bool
+		pctSource := ""
 		if p.Context.UsedPercentage != nil {
 			usedPct = clampPct(*p.Context.UsedPercentage)
 			hasPct = true
+			pctSource = "host"
 		} else if limit > 0 && used > 0 {
 			usedPct = clampPct(float64(used) * 100.0 / float64(limit))
 			hasPct = true
+			pctSource = "derived"
 		}
 		if used == 0 && hasPct && limit > 0 {
 			used = int64(math.Round(usedPct / 100.0 * float64(limit)))
 		}
+		limitSource := ""
+		if limit > 0 {
+			limitSource = "host"
+		}
 		state.Context = hud.MetricRatio{
-			Used:     used,
-			Limit:    limit,
-			HasLimit: limit > 0,
-			UsedPct:  usedPct,
-			HasPct:   hasPct,
-			Unit:     "tokens",
+			Used:        used,
+			Limit:       limit,
+			HasLimit:    limit > 0,
+			UsedPct:     usedPct,
+			HasPct:      hasPct,
+			Unit:        "tokens",
+			LimitSource: limitSource,
+			PctSource:   pctSource,
 		}
 	}
 
@@ -363,13 +382,15 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 	// rate_limit_observed_at_ms when provided so UI redraws never renew TTL or drift ResetAtUnix.
 	if len(p.RateLimitHeaders) > 0 || p.RateLimitStatus == 429 {
 		obsTime := now
+		hasTrustedObs := false
 		if p.RateLimitObservedAtMs > 0 {
 			obsTime = time.UnixMilli(p.RateLimitObservedAtMs).UTC()
 			state.QuotaObservedAtUnix = obsTime.Unix()
+			hasTrustedObs = true
 		}
 		quotas := parseRateLimitHeaders(p.RateLimitHeaders, p.RateLimitStatus, obsTime)
 		for i := range quotas {
-			if quotas[i].ResetAtUnix == 0 && quotas[i].ResetInSec > 0 {
+			if quotas[i].ResetAtUnix == 0 && quotas[i].ResetInSec > 0 && hasTrustedObs {
 				quotas[i].ResetAtUnix = obsTime.UTC().Unix() + quotas[i].ResetInSec
 			}
 		}
@@ -434,12 +455,14 @@ func parseRateLimitHeaders(rawHeaders map[string]string, status int, now time.Ti
 	}
 
 	// Supplement / 429 fallback: retry-after.
-	retrySec := parseRetryAfter(h["retry-after"], now)
-	if retrySec > 0 {
+	retrySec, retryAbs, retrySrc := parseRetryAfterMeta(h["retry-after"], now)
+	if retrySec > 0 || retryAbs > 0 {
 		if len(quotas) > 0 {
 			for i := range quotas {
-				if quotas[i].ResetInSec <= 0 {
+				if quotas[i].ResetInSec <= 0 && quotas[i].ResetAtUnix <= 0 {
 					quotas[i].ResetInSec = retrySec
+					quotas[i].ResetAtUnix = retryAbs
+					quotas[i].ResetSource = retrySrc
 				}
 			}
 		} else if status == 429 {
@@ -450,7 +473,9 @@ func parseRateLimitHeaders(rawHeaders map[string]string, status int, now time.Ti
 					UsedPct: 100,
 					HasPct:  true,
 				},
-				ResetInSec: retrySec,
+				ResetInSec:  retrySec,
+				ResetAtUnix: retryAbs,
+				ResetSource: retrySrc,
 			})
 		}
 	}
@@ -473,6 +498,7 @@ func parseAnthropicUnifiedBucket(h map[string]string, id, utilKey, resetKey stri
 	if v > 1 {
 		v = 1
 	}
+	resetSec, resetAbs, resetSrc := parseResetValueMeta(h[resetKey], now)
 	return hud.QuotaBucket{
 		ID:    id,
 		Label: id,
@@ -480,7 +506,9 @@ func parseAnthropicUnifiedBucket(h map[string]string, id, utilKey, resetKey stri
 			UsedPct: clampPct(v * 100.0),
 			HasPct:  true,
 		},
-		ResetInSec: parseResetValue(h[resetKey], now),
+		ResetInSec:  resetSec,
+		ResetAtUnix: resetAbs,
+		ResetSource: resetSrc,
 	}, true
 }
 
@@ -493,9 +521,9 @@ func parseCodexBucket(h map[string]string, id, pctKey, resetAfterKey, resetAtKey
 	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
 		return hud.QuotaBucket{}, false
 	}
-	resetSec := parseResetValue(h[resetAfterKey], now)
-	if resetSec <= 0 {
-		resetSec = parseResetValue(h[resetAtKey], now)
+	resetSec, resetAbs, resetSrc := parseResetValueMeta(h[resetAtKey], now)
+	if resetAbs == 0 && resetSec <= 0 {
+		resetSec, resetAbs, resetSrc = parseResetValueMeta(h[resetAfterKey], now)
 	}
 	return hud.QuotaBucket{
 		ID:    id,
@@ -504,7 +532,9 @@ func parseCodexBucket(h map[string]string, id, pctKey, resetAfterKey, resetAtKey
 			UsedPct: clampPct(v),
 			HasPct:  true,
 		},
-		ResetInSec: resetSec,
+		ResetInSec:  resetSec,
+		ResetAtUnix: resetAbs,
+		ResetSource: resetSrc,
 	}, true
 }
 
@@ -524,7 +554,7 @@ func parseRemainingLimitBucket(h map[string]string, id string, limitKeys, remKey
 		used = 0
 	}
 	pct := clampPct((used / limit) * 100.0)
-	resetSec := parseResetValue(firstHeader(h, resetKeys), now)
+	resetSec, resetAbs, resetSrc := parseResetValueMeta(firstHeader(h, resetKeys), now)
 	return hud.QuotaBucket{
 		ID:    id,
 		Label: id,
@@ -532,7 +562,9 @@ func parseRemainingLimitBucket(h map[string]string, id string, limitKeys, remKey
 			UsedPct: pct,
 			HasPct:  true,
 		},
-		ResetInSec: resetSec,
+		ResetInSec:  resetSec,
+		ResetAtUnix: resetAbs,
+		ResetSource: resetSrc,
 	}, true
 }
 
@@ -545,60 +577,82 @@ func firstHeader(h map[string]string, keys []string) string {
 	return ""
 }
 
-// parseResetValue parses duration strings ("1m30s"), numeric seconds ("600"),
-// Unix epoch timestamps (> 1e9), or RFC3339 timestamps into positive seconds remaining.
-func parseResetValue(raw string, now time.Time) int64 {
+// parseResetValueMeta parses duration strings ("1m30s"), numeric seconds ("600"),
+// Unix epoch timestamps (> 1e9), or RFC3339 timestamps into (resetInSec, resetAtUnix, resetSource).
+func parseResetValueMeta(raw string, now time.Time) (resetInSec int64, resetAtUnix int64, resetSource string) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return 0
+		return 0, 0, ""
 	}
 	if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 		if f <= 0 {
-			return 0
+			return 0, 0, ""
 		}
 		if f > 1_000_000_000 {
-			// Unix epoch seconds (or milliseconds if > 1e12).
 			sec := int64(f)
 			if f > 1_000_000_000_000 {
 				sec = int64(f / 1000)
 			}
-			d := time.Unix(sec, 0).Sub(now)
-			if d > 0 {
-				return int64(math.Round(d.Seconds()))
+			var rem int64
+			if d := time.Unix(sec, 0).Sub(now); d > 0 {
+				rem = int64(math.Round(d.Seconds()))
 			}
-			return 0
+			return rem, sec, "absolute"
 		}
-		return int64(math.Round(f))
+		return int64(math.Round(f)), 0, "relative"
 	}
 	if d, err := time.ParseDuration(s); err == nil && d > 0 {
-		return int64(math.Round(d.Seconds()))
+		return int64(math.Round(d.Seconds())), 0, "relative"
 	}
 	if ts, err := time.Parse(time.RFC3339, s); err == nil {
+		var rem int64
 		if d := ts.Sub(now); d > 0 {
-			return int64(math.Round(d.Seconds()))
+			rem = int64(math.Round(d.Seconds()))
 		}
-		return 0
+		return rem, ts.Unix(), "absolute"
 	}
-	return 0
+	return 0, 0, ""
 }
 
-func parseRetryAfter(raw string, now time.Time) int64 {
+func parseRetryAfterMeta(raw string, now time.Time) (resetInSec int64, resetAtUnix int64, resetSource string) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return 0
+		return 0, 0, ""
 	}
 	if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
-		return n
+		return n, 0, "relative"
 	}
 	for _, layout := range []string{time.RFC1123, time.RFC1123Z, time.RFC850, time.ANSIC} {
 		if ts, err := time.Parse(layout, s); err == nil {
+			var rem int64
 			if d := ts.Sub(now); d > 0 {
-				return int64(math.Round(d.Seconds()))
+				rem = int64(math.Round(d.Seconds()))
 			}
-			return 0
+			return rem, ts.Unix(), "absolute"
 		}
 	}
-	return 0
+	return 0, 0, ""
+}
+
+func extractGatewayHost(rawURLs ...string) string {
+	for _, raw := range rawURLs {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if !strings.Contains(s, "://") {
+			s = "https://" + s
+		}
+		u, err := url.Parse(s)
+		if err != nil {
+			continue
+		}
+		host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+		if host != "" {
+			return host
+		}
+	}
+	return ""
 }
 
 func clampPct(v float64) float64 {

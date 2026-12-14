@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"math"
+	"net/url"
 	"path"
 	"path/filepath"
 	"sort"
@@ -180,6 +181,11 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		HostID:      n.ID(),
 		WidthBudget: n.DetectWidth(rawStdin, env, 0),
 	}
+	if env != nil {
+		if gw := extractGatewayHost(env["AGY_BASE_URL"], env["ANTHROPIC_BASE_URL"], env["OPENAI_BASE_URL"], env["GEMINI_BASE_URL"], env["GOOGLE_GEMINI_BASE_URL"]); gw != "" {
+			state.GatewayHost = gw
+		}
+	}
 	if env != nil && env["PWD"] != "" {
 		state.Workspace.CWD = env["PWD"]
 		state.Workspace.ProjectName = baseName(env["PWD"])
@@ -272,6 +278,7 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 	var used, limit int64
 	var usedPct float64
 	var hasPct bool
+	pctSource := ""
 
 	if p.Context != nil {
 		if p.Context.UsedTokens > 0 {
@@ -283,6 +290,7 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		if p.Context.UsedPercentage != nil {
 			usedPct = clampPct(*p.Context.UsedPercentage)
 			hasPct = true
+			pctSource = "host"
 		}
 	}
 	if p.ContextWindow != nil {
@@ -300,30 +308,40 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		if !hasPct && p.ContextWindow.UsedPercentage != nil {
 			usedPct = clampPct(*p.ContextWindow.UsedPercentage)
 			hasPct = true
+			pctSource = "host"
 		}
 	}
 	if !hasPct && p.Context != nil && p.Context.RemainingPercentage != nil {
 		usedPct = clampPct(100.0 - *p.Context.RemainingPercentage)
 		hasPct = true
+		pctSource = "host"
 	}
 	if !hasPct && p.ContextWindow != nil && p.ContextWindow.RemainingPercentage != nil {
 		usedPct = clampPct(100.0 - *p.ContextWindow.RemainingPercentage)
 		hasPct = true
+		pctSource = "host"
 	}
 	if !hasPct && limit > 0 && used > 0 {
 		usedPct = clampPct(float64(used) * 100 / float64(limit))
 		hasPct = true
+		pctSource = "derived"
 	}
 	if used == 0 && hasPct && limit > 0 {
 		used = int64(math.Round(usedPct / 100.0 * float64(limit)))
 	}
+	limitSource := ""
+	if limit > 0 {
+		limitSource = "host"
+	}
 	state.Context = hud.MetricRatio{
-		Used:     used,
-		Limit:    limit,
-		HasLimit: limit > 0,
-		UsedPct:  usedPct,
-		HasPct:   hasPct,
-		Unit:     "tokens",
+		Used:        used,
+		Limit:       limit,
+		HasLimit:    limit > 0,
+		UsedPct:     usedPct,
+		HasPct:      hasPct,
+		Unit:        "tokens",
+		LimitSource: limitSource,
+		PctSource:   pctSource,
 	}
 
 	// Tokens & Cache from context_window
@@ -400,12 +418,17 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 						resetSec = b.ResetInSec
 					}
 					resetAtUnix := parseFlexibleUnix(b.ResetTime)
-					if resetSec <= 0 && resetAtUnix > 0 {
-						if diff := resetAtUnix - now.Unix(); diff > 0 {
-							resetSec = diff
+					resetSource := ""
+					if resetAtUnix > 0 {
+						resetSource = "absolute"
+						if resetSec <= 0 {
+							if diff := resetAtUnix - now.Unix(); diff > 0 {
+								resetSec = diff
+							}
 						}
-					} else if resetAtUnix == 0 && resetSec > 0 {
-						resetAtUnix = now.Unix() + resetSec
+					} else if resetSec > 0 {
+						// Timeless passive relative input: NEVER bake now.Unix()+resetSec into ResetAtUnix.
+						resetSource = "relative"
 					}
 					id := normalizeQuotaID(k)
 					state.Quotas = append(state.Quotas, hud.QuotaBucket{
@@ -418,6 +441,7 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 						},
 						ResetInSec:  resetSec,
 						ResetAtUnix: resetAtUnix,
+						ResetSource: resetSource,
 					})
 				}
 				if enabledCount == 0 {
@@ -708,4 +732,25 @@ func quotaOrder(k string) string {
 	default:
 		return "3_" + k
 	}
+}
+
+func extractGatewayHost(rawURLs ...string) string {
+	for _, raw := range rawURLs {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if !strings.Contains(s, "://") {
+			s = "https://" + s
+		}
+		u, err := url.Parse(s)
+		if err != nil {
+			continue
+		}
+		host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+		if host != "" {
+			return host
+		}
+	}
+	return ""
 }

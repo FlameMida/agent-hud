@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/url"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -148,6 +149,11 @@ type threadInfo struct {
 // Normalize translates Codex StatuslineState JSON into CanonicalState, tolerating partial or malformed JSON.
 func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.CanonicalState, error) {
 	state := hud.CanonicalState{HostID: "codex"}
+	if env != nil {
+		if gw := extractGatewayHost(env["OPENAI_BASE_URL"], env["OPENAI_API_BASE"]); gw != "" {
+			state.GatewayHost = gw
+		}
+	}
 
 	var snap statuslineSnapshot
 	if len(bytes.TrimSpace(rawStdin)) > 0 {
@@ -225,13 +231,16 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 				if c.ContextWindowSize != nil && *c.ContextWindowSize > 0 {
 					state.Context.Limit = *c.ContextWindowSize
 					state.Context.HasLimit = true
+					state.Context.LimitSource = "host"
 				}
 				if c.UsedPercentage != nil && !math.IsNaN(*c.UsedPercentage) && !math.IsInf(*c.UsedPercentage, 0) {
 					state.Context.UsedPct = clampPct(*c.UsedPercentage)
 					state.Context.HasPct = true
+					state.Context.PctSource = "host"
 				} else if state.Context.HasLimit && state.Context.Limit > 0 && c.UsedTokens != nil && *c.UsedTokens >= 0 {
 					state.Context.UsedPct = clampPct(float64(state.Context.Used) * 100.0 / float64(state.Context.Limit))
 					state.Context.HasPct = true
+					state.Context.PctSource = "derived"
 				}
 				if state.Context.Used == 0 && state.Context.HasPct && state.Context.HasLimit && state.Context.Limit > 0 {
 					state.Context.Used = int64(math.Round(state.Context.UsedPct / 100.0 * float64(state.Context.Limit)))
@@ -358,6 +367,8 @@ func buildQuotaBucket(fallbackID, fallbackLabel string, win *rateLimitWindow, no
 		b.ID = fallbackID
 	}
 	if win.ResetsAt != nil && *win.ResetsAt > 0 {
+		b.ResetAtUnix = *win.ResetsAt
+		b.ResetSource = "absolute"
 		rem := *win.ResetsAt - now.Unix()
 		if rem > 0 {
 			b.ResetInSec = rem
@@ -365,6 +376,27 @@ func buildQuotaBucket(fallbackID, fallbackLabel string, win *rateLimitWindow, no
 		}
 	}
 	return b
+}
+
+func extractGatewayHost(rawURLs ...string) string {
+	for _, raw := range rawURLs {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if !strings.Contains(s, "://") {
+			s = "https://" + s
+		}
+		u, err := url.Parse(s)
+		if err != nil {
+			continue
+		}
+		host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+		if host != "" {
+			return host
+		}
+	}
+	return ""
 }
 
 func formatWindowLabel(minutes int64) string {
