@@ -332,6 +332,13 @@ func TestMCPEOFShutdownCompletesWithin500msUnderLedgerLockContention(t *testing.
 	diskSnap := cache.NewSessionSnapshotStore(cacheDir)
 	asyncSnap := cache.NewAsyncSessionSnapshotStore(diskSnap, time.Now)
 	commitQueue := app.NewAsyncCommitQueue(context.Background(), 64)
+	t.Cleanup(func() {
+		drainCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = commitQueue.FlushContext(drainCtx)
+		_ = asyncSnap.Close(drainCtx)
+		_ = ledger.FlushContext(drainCtx)
+	})
 
 	svc := app.NewRenderService(
 		map[string]port.HostNormalizer{"codex": codex.NewNormalizer()},
