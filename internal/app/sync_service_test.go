@@ -1,0 +1,222 @@
+package app_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	pricingadapter "github.com/FlameMida/agent-hud/internal/adapter/outbound/pricing"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/cache"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/jsonc"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
+	syncadapter "github.com/FlameMida/agent-hud/internal/adapter/outbound/sync"
+	"github.com/FlameMida/agent-hud/internal/app"
+	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/port"
+)
+
+type mockAgyFetcher struct {
+	installed  bool
+	authCalls  atomic.Int32
+	usageCalls atomic.Int32
+	onFetch    func(ctx context.Context, expectedScope string, now time.Time) (port.QuotaFetchResult, error)
+}
+
+func (m *mockAgyFetcher) IsInstalled() bool { return m.installed }
+
+func (m *mockAgyFetcher) FetchAgyQuota(ctx context.Context, expectedScope string, now time.Time) (port.QuotaFetchResult, error) {
+	if m.onFetch != nil {
+		return m.onFetch(ctx, expectedScope, now)
+	}
+	m.authCalls.Add(1) // pre-check
+	time.Sleep(25 * time.Millisecond)
+	m.usageCalls.Add(1)
+	m.authCalls.Add(1) // post-check
+	return port.QuotaFetchResult{
+		ScopeKey:       "agy-aabbccddeeff",
+		ScopeLabel:     "agy-***",
+		ObservedAtUnix: now.UTC().Unix(),
+		Buckets: []hud.QuotaBucket{
+			{ID: "gemini-5h", Label: "gemini-5h", Ratio: hud.MetricRatio{UsedPct: 25, HasPct: true}, Authoritative: true, ResetAtUnix: now.Unix() + 3600, ResetSource: "absolute"},
+		},
+	}, nil
+}
+
+func TestSyncAgyMixedConcurrentBothLockOrdersInvokeExactly2Auth1Usage(t *testing.T) {
+	for _, knownFirst := range []bool{true, false} {
+		name := "unknown_first"
+		if knownFirst {
+			name = "known_first"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			cfgDir := filepath.Join(root, "cfg")
+			cacheDir := filepath.Join(root, "cache")
+			now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+			cfgStore := jsonc.NewStore(cfgDir)
+			catStore := pricingadapter.NewCatalogStore(cacheDir)
+			stateStore := syncadapter.NewStateStore(cacheDir)
+			quotaStore := cache.NewQuotaSnapshotStore(cacheDir, 5*time.Minute)
+			fetcher := &mockAgyFetcher{installed: true}
+
+			svc := app.NewSyncService(cfgStore, catStore, nil, stateStore, quotaStore, fetcher, func() time.Time { return now })
+
+			// Launch first leader explicitly to pin scheduling order (known vs unknown first),
+			// then immediately launch 9 concurrent mixed requests + a post-unlock follow-up of the opposite kind!
+			started := make(chan struct{})
+			fetcher.onFetch = func(ctx context.Context, expectedScope string, ts time.Time) (port.QuotaFetchResult, error) {
+				fetcher.authCalls.Add(1)
+				select {
+				case <-started:
+				default:
+					close(started)
+				}
+				time.Sleep(40 * time.Millisecond)
+				fetcher.usageCalls.Add(1)
+				fetcher.authCalls.Add(1)
+				return port.QuotaFetchResult{
+					ScopeKey:       "agy-aabbccddeeff",
+					ScopeLabel:     "agy-***",
+					ObservedAtUnix: ts.UTC().Unix(),
+					Buckets: []hud.QuotaBucket{
+						{ID: "gemini-5h", Label: "gemini-5h", Ratio: hud.MetricRatio{UsedPct: 25, HasPct: true}, Authoritative: true, ResetAtUnix: ts.Unix() + 3600, ResetSource: "absolute"},
+					},
+				}, nil
+			}
+
+			firstReq := port.SyncRequest{Target: "quota", HostID: "agy"}
+			if knownFirst {
+				firstReq.Scope = "agy-aabbccddeeff"
+				firstReq.Background = true
+			}
+
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, _, _ = svc.Sync(context.Background(), firstReq)
+			}()
+			<-started
+
+			for i := 0; i < 9; i++ {
+				wg.Add(1)
+				isKnown := i%2 == 0
+				go func(known bool) {
+					defer wg.Done()
+					req := port.SyncRequest{Target: "quota", HostID: "agy"}
+					if known {
+						req.Scope = "agy-aabbccddeeff"
+						req.Background = true
+					}
+					_, _, _ = svc.Sync(context.Background(), req)
+				}(isKnown)
+			}
+			wg.Wait()
+
+			// Follow-up request of the opposite scope form 5s later (still within 90s cooldown) MUST hit cooldown before auth!
+			followUp := port.SyncRequest{Target: "quota", HostID: "agy"}
+			if !knownFirst {
+				followUp.Scope = "agy-aabbccddeeff"
+				followUp.Background = true
+			}
+			svcLater := app.NewSyncService(cfgStore, catStore, nil, stateStore, quotaStore, fetcher, func() time.Time { return now.Add(5 * time.Second) })
+			repLater, codeLater, _ := svcLater.Sync(context.Background(), followUp)
+			if codeLater != 0 || repLater.Quota.Status != "cached" {
+				t.Fatalf("follow-up inside cooldown: code=%d rep=%+v, want cached exit 0", codeLater, repLater)
+			}
+
+			if gotAuth, gotUsage := fetcher.authCalls.Load(), fetcher.usageCalls.Load(); gotAuth != 2 || gotUsage != 1 {
+				t.Fatalf("expected exactly 2 auth + 1 usage, got auth=%d usage=%d", gotAuth, gotUsage)
+			}
+
+			// Verify SweepOrphans preserves quota-agy.flock!
+			flockPath := filepath.Join(cacheDir, "sync-state", "quota-agy.flock")
+			_ = os.Chtimes(flockPath, now.Add(-2*time.Hour), now.Add(-2*time.Hour))
+			_ = paths.SweepOrphans(paths.SweepDirs{CacheDir: cacheDir}, now)
+			if _, err := os.Stat(flockPath); err != nil {
+				t.Fatalf("SweepOrphans deleted quota-agy.flock: %v", err)
+			}
+		})
+	}
+}
+
+func TestSyncAgyAuthFailuresBackoffAndExplicitConfigDeletedFailClosed(t *testing.T) {
+	t.Run("auth failure classifications update lock-guarded exponential backoff 60->120->300->600s", func(t *testing.T) {
+		reasons := []string{"not_signed_in", "auth_check_timeout", "identity_unverified", "scope_mismatch", "account_switched"}
+		wantBackoffs := []int64{60, 120, 300, 600, 600}
+
+		root := t.TempDir()
+		cfgDir := filepath.Join(root, "cfg")
+		cacheDir := filepath.Join(root, "cache")
+		cfgStore := jsonc.NewStore(cfgDir)
+		catStore := pricingadapter.NewCatalogStore(cacheDir)
+		stateStore := syncadapter.NewStateStore(cacheDir)
+		quotaStore := cache.NewQuotaSnapshotStore(cacheDir, 5*time.Minute)
+
+		curTime := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		for idx, reason := range reasons {
+			r := reason
+			fetcher := &mockAgyFetcher{
+				installed: true,
+				onFetch: func(ctx context.Context, expectedScope string, ts time.Time) (port.QuotaFetchResult, error) {
+					return port.QuotaFetchResult{Reason: r}, errors.New(r)
+				},
+			}
+			svc := app.NewSyncService(cfgStore, catStore, nil, stateStore, quotaStore, fetcher, func() time.Time { return curTime })
+			rep, code, _ := svc.Sync(context.Background(), port.SyncRequest{Target: "quota", Scope: "agy-111122223333", Force: true})
+			if code != 1 || rep.OK || rep.Quota.Status != "failed" || rep.Quota.Reason != r {
+				t.Fatalf("reason %s: got code=%d rep=%+v", r, code, rep)
+			}
+			st, ok := stateStore.LoadState("quota-agy-111122223333")
+			if !ok {
+				t.Fatalf("missing saved backoff sync state for %s", r)
+			}
+			gotBackoff := st.NextAllowedUnix - curTime.Unix()
+			if gotBackoff != wantBackoffs[idx] {
+				t.Fatalf("attempt %d (%s): backoff=%ds, want %ds", idx+1, r, gotBackoff, wantBackoffs[idx])
+			}
+			curTime = curTime.Add(time.Duration(wantBackoffs[idx]+1) * time.Second)
+		}
+	})
+
+	t.Run("explicit --config changed to offline or deleted fails closed with 0 external calls", func(t *testing.T) {
+		root := t.TempDir()
+		cfgDir := filepath.Join(root, "cfg")
+		cacheDir := filepath.Join(root, "cache")
+		explicitCfg := filepath.Join(root, "explicit.jsonc")
+		if err := os.WriteFile(explicitCfg, []byte(`{"behavior":{"offline":true}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		cfgStore := jsonc.NewStore(cfgDir)
+		catStore := pricingadapter.NewCatalogStore(cacheDir)
+		stateStore := syncadapter.NewStateStore(cacheDir)
+		quotaStore := cache.NewQuotaSnapshotStore(cacheDir, 5*time.Minute)
+		fetcher := &mockAgyFetcher{installed: true}
+		now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		svc := app.NewSyncService(cfgStore, catStore, nil, stateStore, quotaStore, fetcher, func() time.Time { return now })
+
+		// 1. Explicit config set offline:true -> Fail-Closed (0 external calls).
+		rep1, code1, _ := svc.Sync(context.Background(), port.SyncRequest{
+			Target: "quota", ConfigPath: explicitCfg, IsCLIExplicitConfig: true, Force: true,
+		})
+		if code1 != 0 || !rep1.Offline || fetcher.authCalls.Load() != 0 || fetcher.usageCalls.Load() != 0 {
+			t.Fatalf("offline explicit config did not fail closed: code=%d rep=%+v calls=(%d,%d)", code1, rep1, fetcher.authCalls.Load(), fetcher.usageCalls.Load())
+		}
+
+		// 2. Explicit config deleted (os.ErrNotExist) -> Fail-Closed (0 external calls).
+		_ = os.Remove(explicitCfg)
+		rep2, code2, _ := svc.Sync(context.Background(), port.SyncRequest{
+			Target: "quota", ConfigPath: explicitCfg, IsCLIExplicitConfig: true, Force: true,
+		})
+		if code2 != 0 || !rep2.Offline || fetcher.authCalls.Load() != 0 || fetcher.usageCalls.Load() != 0 {
+			t.Fatalf("deleted explicit config did not fail closed: code=%d rep=%+v calls=(%d,%d)", code2, rep2, fetcher.authCalls.Load(), fetcher.usageCalls.Load())
+		}
+	})
+}

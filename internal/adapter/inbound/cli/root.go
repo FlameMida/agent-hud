@@ -34,10 +34,12 @@ import (
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/codex"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/pi"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/i18n"
+	pricingadapter "github.com/FlameMida/agent-hud/internal/adapter/outbound/pricing"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/cache"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/jsonc"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/settings"
+	syncadapter "github.com/FlameMida/agent-hud/internal/adapter/outbound/sync"
 	"github.com/FlameMida/agent-hud/internal/app"
 	"github.com/FlameMida/agent-hud/internal/domain/layout"
 	"github.com/FlameMida/agent-hud/internal/port"
@@ -64,6 +66,7 @@ type Deps struct {
 	Repair      port.RepairUseCase
 	Wire        port.WireUseCase
 	Inspect     port.InspectUseCase
+	Sync        port.SyncUseCase
 	Translator  port.Translator
 	ConfigStore port.ConfigStore
 	Ledger      port.LedgerStore
@@ -250,6 +253,15 @@ func NewDefaultRunner(env map[string]string) *Runner {
 	inspectSvc := app.NewInspectService(p.sessionSnap, p.collectors, p.ledger, p.quotaSnap)
 	inspectSvc.SetHookEventStore(p.hookStore)
 
+	pricingCatalogStore := pricingadapter.NewCatalogStore(cacheDir)
+	pricingFetcher := pricingadapter.NewFetcher()
+	syncStateStore := syncadapter.NewStateStore(cacheDir)
+	agyFetcher := syncadapter.NewAgyQuotaFetcher(
+		syncadapter.WithCacheDir(cacheDir),
+		syncadapter.WithEnv(env),
+	)
+	syncSvc := app.NewSyncService(p.cfgStore, pricingCatalogStore, pricingFetcher, syncStateStore, p.quotaSnap, agyFetcher, time.Now)
+
 	return NewRunner(Deps{
 		Render:      p.renderSvc,
 		Preview:     previewSvc,
@@ -258,6 +270,7 @@ func NewDefaultRunner(env map[string]string) *Runner {
 		Repair:      repairSvc,
 		Wire:        wireSvc,
 		Inspect:     inspectSvc,
+		Sync:        syncSvc,
 		Translator:  p.tr,
 		ConfigStore: p.cfgStore,
 		Ledger:      p.ledger,
@@ -310,6 +323,8 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 			return newFastRenderRunner(env, "", true).Run(ctx, args, stdin, stdout, stderr, env)
 		case "mcp":
 			return newFastRenderRunner(env, "codex", true).Run(ctx, args, stdin, stdout, stderr, env)
+		case "sync":
+			return NewDefaultRunner(env).Run(ctx, args, stdin, stdout, stderr, env)
 		}
 	}
 	return NewDefaultRunner(env).Run(ctx, args, stdin, stdout, stderr, env)
@@ -318,7 +333,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 // Run executes the parsed command against the configured use cases.
 func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
 	if len(args) == 0 {
-		_, _ = fmt.Fprintln(stderr, "usage: agent-hud <render|hook|preview|setup|config|inspect|-p|wire|unwire|doctor|daemon|mcp> [flags]")
+		_, _ = fmt.Fprintln(stderr, "usage: agent-hud <render|hook|preview|setup|config|inspect|-p|sync|wire|unwire|doctor|daemon|mcp> [flags]")
 		return 2
 	}
 
@@ -338,6 +353,8 @@ func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		return r.runConfig(ctx, args[1:], stdin, stdout, stderr, env)
 	case "inspect", "-p":
 		return r.runInspect(ctx, args[1:], stdin, stdout, stderr, env)
+	case "sync":
+		return r.runSync(ctx, args[1:], stdout, stderr, env)
 	case "doctor":
 		return r.runDoctor(ctx, args[1:], stdout, stderr, env)
 	case "wire":

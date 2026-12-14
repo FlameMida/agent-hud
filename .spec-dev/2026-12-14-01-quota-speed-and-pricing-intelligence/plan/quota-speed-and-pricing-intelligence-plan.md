@@ -320,7 +320,7 @@
   - `app.NewSyncService(...) *SyncService`（实现 `port.SyncUseCase`）
   - CLI `agent-hud sync [--target all|quota|pricing] [--scope <key>] [--config <path>] [--cwd <dir>] [--host <id>] [--force] [--background] [--json]`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `internal/adapter/outbound/pricing/fetcher_test.go`：
     - `TestPricingFetcherMergesSourcesEnforces16MiBPlusOneAndAllowlistedRedirects`：覆盖单源成功+另一源失败、缺失字段/显式 `0`/非法负值校验、`>= 10` 模型门禁、`16 MiB + 1` 解压流超限拒绝并保留旧缓存、重定向至非白名单域名/超 3 跳被拒。
   - `internal/app/sync_service_test.go` 直接映射 Scenario：
@@ -329,25 +329,25 @@
   - `internal/adapter/inbound/cli/sync_cli_test.go`：
     - `TestSyncCLIDecisionTableExitCodesAndRedactedJSON`：验证 `cli.Run` 与 `Runner.Run` 双入口：`--target pricing --scope agy-1234567890ab` 与 `--background --force` 返回退码 `2` 且 `--json` 输出 `{"ok":false,"errorCode":"invalid_args","error":"..."}`；`AGENT_HUD_OFFLINE=1 sync --force --json` 退 `0` 且 `offline:true`；`--target all` 缺 `agy` 时 `quota.status="skipped", reason="agy_not_installed"`；显式 `--target quota` 失败退 `1`；JSON 输出零明文邮箱/原始 stderr/完整哈希/未脱敏 `agy-<12hex>`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/outbound/pricing ./internal/adapter/outbound/sync ./internal/app ./internal/adapter/inbound/cli -run "TestPricingFetcher|TestSyncAgy|TestSyncCLIDecisionTable"`
   预期：编译/断言失败（pricing/sync 适配器、`SyncService` 与 `sync` 子命令尚未实现）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 实现 `adapter/outbound/pricing/{catalog_store.go,fetcher.go}`（`io.LimitReader(body, 16<<20+1)` 精确检测超限、完整 JSON 校验、`CheckRedirect` 仅放行白名单 HTTPS 域名且 `<= 3` 跳）。
   - 实现 `adapter/outbound/sync/{state_store.go,agy_fetcher.go,bg_trigger.go,proc_unix.go,proc_windows.go}`：
     - `agy_fetcher.go`：执行前创建 `<cacheDir>/sync-state/.stub-*` 放无操作 `open`/`xdg-open` 桩与 `BROWSER=false`、`AGY_CLI_DISABLE_AUTO_UPDATE=true`，前后 5s `agy login --status` 提取邮箱规范化 SHA-256 前 12 位核验，stdout 上限 `256 KiB` / stderr 上限 `16 KiB`（永不回显），总预算 `45s`；
     - `proc_unix.go`（`Setsid: true` + 独立 goroutine 异步 `go cmd.Wait()` 回收子进程防僵尸）与 `proc_windows.go`（`CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`）。
   - 实现 `internal/app/sync_service.go` 严格按决策表优先级（参数校验 → 离线/配置异常 Fail-Closed → 目标筛选 → 分项开关 → 工具检查 → `*.flock` 单飞 → 锁内重读原配置源策略复核 → 锁内认证前冷却检查 `quota-<scope>.json` / `quota-agy-last.json` → 外部同步 → 更新 `quota-agy-last.json` 与 `quota-<scope>.json`）；在 `cli/sync.go` 与 `cli/root.go` 完成双入口注册。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/adapter/outbound/pricing ./internal/adapter/outbound/sync ./internal/app ./internal/adapter/inbound/cli -run "TestPricingFetcher|TestSyncAgy|TestSyncCLIDecisionTable" && go vet ./...`
   预期：全部通过，零竞态。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T06): add pricing catalog fetcher, flock-guarded agy sync adapter, SyncService, and agent-hud sync CLI"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：TestPricingFetcherMergesSourcesEnforces16MiBPlusOneAndAllowlistedRedirects / TestAgyQuotaFetcherPrePostAuthAndRedaction / TestSyncAgyMixedConcurrentBothLockOrdersInvokeExactly2Auth1Usage / TestSyncAgyAuthFailuresBackoffAndExplicitConfigDeletedFailClosed / TestSyncCLIDecisionTableExitCodesAndRedactedJSON | 红：pricing/sync 适配器与 SyncService/CLI 尚未实现（初版 OpenRouter 别名曾放大模型数，已改按 canonical 模型计数修复） | 绿：T06 提交（17 passed across 5 packages，Windows CGO_ENABLED=0 交叉编译、AST 边界与 go vet 全通过）
 
 ---
 
