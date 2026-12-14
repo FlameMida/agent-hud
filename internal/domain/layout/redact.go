@@ -51,3 +51,26 @@ func RedactSensitive(s string) string {
 	}
 	return TruncateVisible(s, redactMaxCols, "…")
 }
+
+// RedactPathSensitive strips control/escape sequences and masks sensitive credentials, tokens,
+// query secrets, email addresses, and internal agy-<12hex> account identifiers in file paths.
+// Unlike RedactSensitive/RedactText, it NEVER caps visible width at 48 columns and NEVER collapses
+// or trims legal consecutive or trailing spaces inside directory names.
+func RedactPathSensitive(raw string) (display string, sensitive bool) {
+	if raw == "" {
+		return "", false
+	}
+	sanitized := SanitizeText(raw)
+	if sanitized == "" {
+		return "", false
+	}
+	redacted := sanitized
+	redacted = reBearerAuth.ReplaceAllString(redacted, "***")
+	redacted = reJWTToken.ReplaceAllString(redacted, "***")
+	redacted = reAPIKeys.ReplaceAllString(redacted, "***")
+	redacted = reQueryKey.ReplaceAllString(redacted, "${1}***")
+	redacted = reFlagSecret.ReplaceAllString(redacted, "${1}***")
+	redacted = reEmail.ReplaceAllString(redacted, "***")
+	redacted = reAgyScope.ReplaceAllString(redacted, "agy-***")
+	return redacted, redacted != sanitized
+}

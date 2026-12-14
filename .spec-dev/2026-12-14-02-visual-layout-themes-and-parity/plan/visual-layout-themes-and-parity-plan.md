@@ -164,29 +164,29 @@
   - `layout.TruncateVisible(s string, maxCols int, ellipsis string) string`（`ellW >= maxCols` 时优先留可纳首字素如 `"Alpha" -> "A"`，不可纳如 `"中"`/2 列 Emoji 且 `ellW <= maxCols` 返 `ellipsis`）
   - `layout.FormatNoticeLine(rawNotice string, ascii bool, maxCols int) string`（清洗原始 `Notice`，为空返 `""`，否则拼 `"⚠ "`/`"! "` 前缀并在 `maxCols > 0` 时调用 `TruncateVisible`）
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `internal/domain/layout/path_test.go`：
     - `TestFormatSmartPathFourStylesCrossPlatformGuardsAndPrivacy`（直译 ADDED Requirement 1 Scenario 1 纯领域部分）：验证 `HomeDir="/Users/maverick"`（及 `""`/`"/"`/`"D:\\"`/`"\\\\server\\share\\"`/`"/Users/a@example.com"` 边界）下：① `/Users/maverick/workspace/项目中心/.worktrees/MDM`（49 列）`fish(24)->"~/w/项/.w/MDM"`（13 列）、`tail(2,24)->".worktrees/MDM"`（14 列）、`basename->"MDM"`、`full(40, 40/16/10/6)` 依次产出 L0(35)→L1(13)→`~/…/MDM`→`…/MDM` 且 `sensitive==false`；② `/Users/maverick2/repo/MDM` 及全部根 `HomeDir` 绝不误替 `~`；③ 58 列长目录 `maxLength=16 -> "very-long-servi…"`（16 列，`sensitive==false`）；④ `D:\work\apps\MDM`、`\\server\share\apps\MDM`、`D:rel\repo` 锚点与非绝对守卫；⑤ `/tmp/a  b/#x?y/100%done` 保留连续双空格且 `sensitive==false`；⑥ `/tmp/dev@example.com/repo` `sensitive==true` 且邮箱掩码；⑦ `HomeDir="/Users/a@example.com"` 下 `/Users/a@example.com/repo` 在 `full(24)`/`fish(24)` 均得 `"~/repo"`，而 `/Users/b@example.com/repo` 分别得 `"/Users/***/repo"` 与 `"/U/***/repo"`（绝不误得 `~/repo`，两者 `sensitive==true`）。
   - `internal/domain/layout/width_test.go` & `redact_test.go`：
     - `TestTruncateVisibleOneColumnDeterministicAndSanitizeSeparator`：验证 `TruncateVisible` 于 `1` 列 `"A"->"A"`、`"Alpha"->"A"`、`"中"->"…"`（ASCII `"."`）、2 列组合 Emoji `->"…"`（零空串）；验证 `SanitizeSeparator("\uFE0F|") == "|"` 使 `MeasureVisibleWidth("⚠" + sep + "1s") == 4`；验证 `FormatNoticeLine("Config error...", false, 8)` 宽 `<= 8`、`maxCols=1` 宽 `<= 1`、纯 ANSI 空白返 `""`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/domain/layout -run "TestFormatSmartPathFourStyles|TestTruncateVisibleOneColumn"`
   预期：编译/断言失败（`FormatSmartPath`、`RedactPathSensitive`、`SanitizeSeparator`、`FormatNoticeLine` 尚未定义；`TruncateVisible("中", 1, "…")` 返回空串）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 在 `redact.go` 新增 `RedactPathSensitive(raw string) (string, bool)`（保留既有 `RedactText`/`RedactSensitive` 不变）。
   - 在 `sanitize.go` 新增 `SanitizeSeparator(rawSep string) string`；在 `width.go` 更新 `TruncateVisible` 1 列回退 `ellipsis` 逻辑；在 `ir.go` 新增 `FormatNoticeLine`。
   - 新建 `path.go` 实现 `FormatSmartPath`（跨平台类型与锚点识别 → 原始组件非根 `$HOME -> ~` 归属 → `RedactPathSensitive` 判定与脱敏 → 4 风格与逐级左至右停止 L0–L4 压缩，隐藏目录保 `.` + 次字素簇，零导入 `os`/`net/url`）。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/domain/layout ./internal -run "TestFormatSmartPathFourStyles|TestTruncateVisibleOneColumn|TestRedactSensitive|TestASTArchitectureBoundaries" && go vet ./...`
   预期：全部通过，`TestASTArchitectureBoundaries` 零违规，`go vet` 零告警。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T03): add RedactPathSensitive, cross-platform FormatSmartPath, SanitizeSeparator, FormatNoticeLine, and unified 1-col TruncateVisible"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：先行红绿 | `TestFormatSmartPathFourStylesCrossPlatformGuardsAndPrivacy`, `TestTruncateVisibleOneColumnDeterministicAndSanitizeSeparator` | 红：`RedactPathSensitive`/`FormatSmartPath`/`SanitizeSeparator`/`FormatNoticeLine` 尚未定义 | 绿：`feat(T03)`（20 tests in layout/internal + `TestASTArchitectureBoundaries` + `go vet` 全通过）
 
 ---
 

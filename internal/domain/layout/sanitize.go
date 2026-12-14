@@ -2,6 +2,7 @@ package layout
 
 import (
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -121,4 +122,32 @@ func isBiDiControl(r rune) bool {
 	return (r >= 0x202a && r <= 0x202e) || // LRE, RLE, PDF, LRO, RLO
 		(r >= 0x2066 && r <= 0x2069) || // LRI, RLI, FSI, PDI
 		r == 0x200e || r == 0x200f || r == 0x061c
+}
+
+// SanitizeSeparator sanitizes a separator string and strips any leading zero-width combining,
+// variation selector (VS1..VS16 / Supplement), ZWJ/ZWNJ, or emoji skin-tone modifier runes
+// that could attach to the preceding segment's final character and inflate visible column width.
+func SanitizeSeparator(rawSep string) string {
+	s := SanitizeText(rawSep)
+	for len(s) > 0 {
+		r, size := utf8.DecodeRuneInString(s)
+		if !isLeadingAttachableModifier(r) {
+			break
+		}
+		s = s[size:]
+	}
+	return s
+}
+
+func isLeadingAttachableModifier(r rune) bool {
+	if (r >= 0xfe00 && r <= 0xfe0f) || (r >= 0xe0100 && r <= 0xe01ef) {
+		return true
+	}
+	if r == 0x200d || r == 0x200c {
+		return true
+	}
+	if r >= 0x1f3fb && r <= 0x1f3ff {
+		return true
+	}
+	return unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Me, r) || unicode.Is(unicode.Cf, r)
 }

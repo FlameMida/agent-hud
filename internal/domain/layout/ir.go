@@ -1,5 +1,7 @@
 package layout
 
+import "strings"
+
 // ColorRole identifies a semantic color slot in LayoutIR without terminal escape codes.
 type ColorRole string
 
@@ -62,4 +64,28 @@ type LayoutIR struct {
 	Notice      string
 	Separator   string
 	HostVersion string
+}
+
+// FormatNoticeLine sanitizes rawNotice, prepends the warning prefix ("⚠ " or "! " in ASCII mode),
+// and clips to maxCols (when maxCols > 0) using the shared TruncateVisible rules.
+// Returns "" if rawNotice is empty/whitespace after sanitization or maxCols < 0.
+func FormatNoticeLine(rawNotice string, ascii bool, maxCols int) string {
+	if maxCols < 0 {
+		return ""
+	}
+	cleaned := strings.TrimSpace(SanitizeText(rawNotice))
+	if cleaned == "" {
+		return ""
+	}
+	prefix := "⚠ "
+	ell := "…"
+	if ascii {
+		prefix = "! "
+		ell = "."
+	}
+	line := prefix + cleaned
+	if maxCols > 0 {
+		return TruncateVisible(line, maxCols, ell)
+	}
+	return line
 }
