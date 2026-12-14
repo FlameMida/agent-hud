@@ -239,7 +239,7 @@ func (cs *CursorState) applyClaudeAssistantUsageAndSpeed(rec *rawTranscriptLine,
 			cs.CacheReadTokens += vec.CacheRead
 			cs.CacheWriteTokens += vec.CacheWrite5m + vec.CacheWrite1h
 			prompt := vec.UncachedInput + vec.CacheRead + vec.CacheWrite5m + vec.CacheWrite1h
-			if prompt > 0 {
+			if prompt > 0 && !rec.IsSidechain && !strings.EqualFold(turnModel, "<synthetic>") {
 				cs.LatestContextUsed = prompt
 			}
 			if turnTot := vec.UncachedInput + vec.Output; turnTot > 0 {
@@ -366,7 +366,7 @@ func (cs *CursorState) applyClaudeAssistantUsageAndSpeed(rec *rawTranscriptLine,
 				CacheWrite1h:  maxInt64(entry.LastVector.CacheWrite1h, vec.CacheWrite1h),
 			}
 		}
-		if prompt > 0 {
+		if prompt > 0 && !rec.IsSidechain && !strings.EqualFold(turnModel, "<synthetic>") {
 			cs.LatestContextUsed = prompt
 		}
 		if turnTot := entry.LastVector.UncachedInput + entry.LastVector.Output; turnTot > 0 {

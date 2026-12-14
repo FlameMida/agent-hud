@@ -231,6 +231,24 @@ func TestCodexBuildQuotaBucketPopulatesResetAtUnixAndGatewayHost(t *testing.T) {
 	if st.Context.LimitSource != "host" || st.Context.PctSource != "host" {
 		t.Fatalf("Context sources = (LimitSource=%q, PctSource=%q), want (host, host)", st.Context.LimitSource, st.Context.PctSource)
 	}
+
+	// Limit-only context (neither used_tokens nor used_percentage) -> UsedUnknown=true, HasPct=false.
+	stUnknown, err := norm.Normalize([]byte(`{"thread":{"usage":{"context":{"context_window_size":200000}}}}`), nil)
+	if err != nil {
+		t.Fatalf("Normalize limit-only: %v", err)
+	}
+	if !stUnknown.Context.UsedUnknown || stUnknown.Context.HasPct || stUnknown.Context.Limit != 200000 {
+		t.Fatalf("Codex limit-only context mismatch: %+v", stUnknown.Context)
+	}
+
+	// Explicit used_tokens=0 -> known zero (UsedUnknown=false, HasPct=true, UsedPct=0).
+	stZero, err := norm.Normalize([]byte(`{"thread":{"usage":{"context":{"context_window_size":200000,"used_tokens":0}}}}`), nil)
+	if err != nil {
+		t.Fatalf("Normalize explicit zero: %v", err)
+	}
+	if stZero.Context.UsedUnknown || !stZero.Context.HasPct || stZero.Context.UsedPct != 0 || stZero.Context.Used != 0 {
+		t.Fatalf("Codex explicit zero context mismatch: %+v", stZero.Context)
+	}
 }
 
 func TestCodexDetectWidthAndRawCWD(t *testing.T) {

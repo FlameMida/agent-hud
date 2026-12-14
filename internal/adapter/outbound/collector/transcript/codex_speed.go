@@ -116,6 +116,11 @@ func (cs *CursorState) applyCodexLine(rec *rawTranscriptLine, tsMs int64, lineOr
 		}
 		return true
 
+	case "compacted":
+		cs.Compactions++
+		cs.LatestContextUsed = 0
+		return true
+
 	case "turn_context", "token_usage_record", "response_item", "event_msg":
 		if rec.Payload == nil {
 			return true
@@ -218,6 +223,9 @@ func (cs *CursorState) applyCodexTokenCount(st *codexRolloutState, p *codexPaylo
 	if p.Info == nil {
 		return
 	}
+	if p.Info.ModelContextWindow > 0 {
+		cs.LatestContextLimit = p.Info.ModelContextWindow
+	}
 	var promptForTier int64
 	if p.Info.LastTokenUsage != nil {
 		_, promptForTier = codexUsageToVector(p.Info.LastTokenUsage)
@@ -231,9 +239,6 @@ func (cs *CursorState) applyCodexTokenCount(st *codexRolloutState, p *codexPaylo
 		st.AppliedTotal = maxTokenVector(st.AppliedTotal, tVec)
 		if promptForTier == 0 {
 			promptForTier = tPrompt
-			if tPrompt > 0 && cs.LatestContextUsed == 0 {
-				cs.LatestContextUsed = tPrompt
-			}
 		}
 		cs.applyCodexUsageDelta(st, st.CurrentModel, delta, promptForTier)
 	}
@@ -306,6 +311,9 @@ func (cs *CursorState) applyCodexRolloutEventV3(st *codexRolloutState, lineType 
 			}
 		case "token_count":
 			cs.applyCodexTokenCount(st, p)
+		case "context_compacted":
+			cs.Compactions++
+			cs.LatestContextUsed = 0
 		case "item_completed":
 			if p.Item != nil {
 				itemType := strings.ToLower(strings.TrimSpace(p.Item.Type))

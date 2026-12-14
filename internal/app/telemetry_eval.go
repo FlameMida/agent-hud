@@ -68,7 +68,7 @@ func EvaluateTelemetryReadOnly(
 			if costCand.ResolvedHasPct {
 				state.Context.UsedPct = costCand.ResolvedContextPct
 				state.Context.HasPct = true
-				if state.Context.PctSource != "host" {
+				if costCand.ResolvedPctDerived || state.Context.PctSource != "host" {
 					state.Context.PctSource = "derived"
 				}
 			}

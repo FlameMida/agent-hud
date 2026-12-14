@@ -223,6 +223,9 @@ func renderContext(rc renderCtx) (SegmentNode, bool) {
 	}
 	node := formatMetricEx(rc.state.Context, spec, rc.degrade.compactBars, rc.degrade.stripDetails, rc.ascii)
 	role := thresholdColor(effectiveRatioPct(rc.state.Context), rc.thresholds.Context)
+	if rc.state.Context.UsedUnknown && !rc.state.Context.HasPct {
+		role = RoleMuted
+	}
 
 	spans := []Span{{
 		Kind: SpanText,
@@ -1047,6 +1050,9 @@ func renderCustomSegment(name string, rc renderCtx) (SegmentNode, bool) {
 func effectiveRatioPct(r hud.MetricRatio) float64 {
 	if r.HasPct {
 		return r.UsedPct
+	}
+	if r.UsedUnknown {
+		return 0
 	}
 	if r.HasLimit && r.Limit > 0 {
 		return float64(r.Used) * 100.0 / float64(r.Limit)

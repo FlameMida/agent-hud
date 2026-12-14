@@ -115,14 +115,14 @@ type payload struct {
 		AddedDirs  []string `json:"added_dirs"`
 	} `json:"workspace"`
 	Context *struct {
-		UsedTokens          int64    `json:"used_tokens"`
+		UsedTokens          *int64   `json:"used_tokens"`
 		MaxTokens           int64    `json:"max_tokens"`
 		UsedPercentage      *float64 `json:"used_percentage"`
 		RemainingPercentage *float64 `json:"remaining_percentage"`
 	} `json:"context"`
 	ContextWindow *struct {
 		ContextWindowSize   int64    `json:"context_window_size"`
-		UsedTokens          int64    `json:"used_tokens"`
+		UsedTokens          *int64   `json:"used_tokens"`
 		TotalInputTokens    int64    `json:"total_input_tokens"`
 		TotalOutputTokens   int64    `json:"total_output_tokens"`
 		UsedPercentage      *float64 `json:"used_percentage"`
@@ -278,13 +278,15 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 
 	// Field-level merge across context and context_window (non-zero wins; used_percentage > remaining_percentage).
 	var used, limit int64
+	var hasUsed bool
 	var usedPct float64
 	var hasPct bool
 	pctSource := ""
 
 	if p.Context != nil {
-		if p.Context.UsedTokens > 0 {
-			used = p.Context.UsedTokens
+		if p.Context.UsedTokens != nil && *p.Context.UsedTokens >= 0 {
+			used = *p.Context.UsedTokens
+			hasUsed = true
 		}
 		if p.Context.MaxTokens > 0 {
 			limit = p.Context.MaxTokens
@@ -296,12 +298,14 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		}
 	}
 	if p.ContextWindow != nil {
-		if used == 0 {
-			if p.ContextWindow.UsedTokens > 0 {
-				used = p.ContextWindow.UsedTokens
+		if !hasUsed {
+			if p.ContextWindow.UsedTokens != nil && *p.ContextWindow.UsedTokens >= 0 {
+				used = *p.ContextWindow.UsedTokens
+				hasUsed = true
 			} else if p.ContextWindow.CurrentUsage != nil {
 				cu := p.ContextWindow.CurrentUsage
 				used = cu.InputTokens + cu.CacheCreationInputTokens + cu.CacheReadInputTokens
+				hasUsed = true
 			}
 		}
 		if limit == 0 && p.ContextWindow.ContextWindowSize > 0 {
@@ -323,14 +327,15 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		hasPct = true
 		pctSource = "host"
 	}
-	if !hasPct && limit > 0 && used > 0 {
+	if !hasPct && limit > 0 && hasUsed {
 		usedPct = clampPct(float64(used) * 100 / float64(limit))
 		hasPct = true
 		pctSource = "derived"
 	}
-	if used == 0 && hasPct && limit > 0 {
-		used = int64(math.Round(usedPct / 100.0 * float64(limit)))
-	}
+	// Do NOT fabricate Used from usedPct * limit on Agy: Agy's used_percentage tracks its
+	// internal compaction threshold (~512k) rather than raw context_window_size (1M).
+	// Leaving UsedUnknown=true allows transcript.Collector to backfill real prompt tokens.
+	usedUnknown := !hasUsed && (hasPct || limit > 0)
 	limitSource := ""
 	if limit > 0 {
 		limitSource = "host"
@@ -341,6 +346,7 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		HasLimit:    limit > 0,
 		UsedPct:     usedPct,
 		HasPct:      hasPct,
+		UsedUnknown: usedUnknown,
 		Unit:        "tokens",
 		LimitSource: limitSource,
 		PctSource:   pctSource,

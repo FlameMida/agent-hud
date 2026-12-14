@@ -190,8 +190,18 @@ func TestPiNormalizerSessionStateAndGracefulDegradation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Normalize null context failed: %v", err)
 	}
-	if stNull.Context.HasLimit != true || stNull.Context.Limit != 200000 || stNull.Context.Used != 0 {
+	if stNull.Context.HasLimit != true || stNull.Context.Limit != 200000 || stNull.Context.Used != 0 || !stNull.Context.UsedUnknown || stNull.Context.HasPct {
 		t.Fatalf("unexpected null context state: %+v", stNull.Context)
+	}
+
+	// Explicit 0 tokens / 0% MUST NOT be marked UsedUnknown.
+	zeroCtx := []byte(`{"model":{"id":"gpt-5"},"context":{"used_tokens":0,"max_tokens":200000,"used_percentage":0}}`)
+	stZero, err := norm.Normalize(zeroCtx, nil)
+	if err != nil {
+		t.Fatalf("Normalize zero context failed: %v", err)
+	}
+	if stZero.Context.UsedUnknown || !stZero.Context.HasPct || stZero.Context.UsedPct != 0 || stZero.Context.Used != 0 {
+		t.Fatalf("unexpected explicit zero context state: %+v", stZero.Context)
 	}
 }
 

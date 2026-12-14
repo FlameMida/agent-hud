@@ -15,6 +15,7 @@ import (
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/i18n"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/jsonc"
 	"github.com/FlameMida/agent-hud/internal/app"
+	"github.com/FlameMida/agent-hud/internal/domain/hud"
 	"github.com/FlameMida/agent-hud/internal/domain/layout"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
@@ -335,5 +336,45 @@ func TestWizardInheritsGlobalLayoutAndTinyViewport16x10WithModal(t *testing.T) {
 	for _, sz := range [][2]int{{120, 36}, {90, 24}, {16, 10}} {
 		m.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
 		assertViewportInvariants(t, "Wizard-ForeignModal", m, sz[0], sz[1], "[↑/↓]")
+	}
+}
+
+func TestFormatInspectPlainUnknownContext(t *testing.T) {
+	tr, err := i18n.NewEmbedTranslator("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	repUnknown := port.InspectReport{
+		HostID:    "pi",
+		SessionID: "s1",
+		State: hud.CanonicalState{
+			Context: hud.MetricRatio{
+				Limit:       200_000,
+				HasLimit:    true,
+				UsedUnknown: true,
+			},
+		},
+	}
+	outUnknown := tui.FormatInspectPlain(repUnknown, tr, "en")
+	if !strings.Contains(outUnknown, "Context: ? (?/200000)") {
+		t.Fatalf("expected unknown context line, got:\n%s", outUnknown)
+	}
+
+	repPctOnly := port.InspectReport{
+		HostID:    "agy",
+		SessionID: "s2",
+		State: hud.CanonicalState{
+			Context: hud.MetricRatio{
+				Limit:       1_048_576,
+				HasLimit:    true,
+				UsedPct:     45,
+				HasPct:      true,
+				UsedUnknown: true,
+			},
+		},
+	}
+	outPctOnly := tui.FormatInspectPlain(repPctOnly, tr, "en")
+	if !strings.Contains(outPctOnly, "Context: 45% (?/1048576)") {
+		t.Fatalf("expected pct-only unknown context line, got:\n%s", outPctOnly)
 	}
 }

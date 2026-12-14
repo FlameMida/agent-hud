@@ -226,8 +226,10 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 
 		if t.Usage != nil {
 			if c := t.Usage.Context; c != nil {
+				hasUsed := false
 				if c.UsedTokens != nil && *c.UsedTokens >= 0 {
 					state.Context.Used = *c.UsedTokens
+					hasUsed = true
 				}
 				if c.ContextWindowSize != nil && *c.ContextWindowSize > 0 {
 					state.Context.Limit = *c.ContextWindowSize
@@ -238,13 +240,17 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 					state.Context.UsedPct = clampPct(*c.UsedPercentage)
 					state.Context.HasPct = true
 					state.Context.PctSource = "host"
-				} else if state.Context.HasLimit && state.Context.Limit > 0 && c.UsedTokens != nil && *c.UsedTokens >= 0 {
+				} else if state.Context.HasLimit && state.Context.Limit > 0 && hasUsed {
 					state.Context.UsedPct = clampPct(float64(state.Context.Used) * 100.0 / float64(state.Context.Limit))
 					state.Context.HasPct = true
 					state.Context.PctSource = "derived"
 				}
-				if state.Context.Used == 0 && state.Context.HasPct && state.Context.HasLimit && state.Context.Limit > 0 {
+				if !hasUsed && state.Context.HasPct && state.Context.HasLimit && state.Context.Limit > 0 {
 					state.Context.Used = int64(math.Round(state.Context.UsedPct / 100.0 * float64(state.Context.Limit)))
+					hasUsed = true
+				}
+				if !hasUsed && !state.Context.HasPct && state.Context.HasLimit && state.Context.Limit > 0 {
+					state.Context.UsedUnknown = true
 				}
 			}
 

@@ -326,10 +326,12 @@ func (n *Normalizer) normalize(rawStdin []byte, env map[string]string, allowDisk
 	// Context window
 	cw := p.ContextWindow
 	var usedTokens int64
+	var hasUsed bool
 	if cw.CurrentUsage != nil {
 		usedTokens = cw.CurrentUsage.InputTokens +
 			cw.CurrentUsage.CacheCreationInputTokens +
 			cw.CurrentUsage.CacheReadInputTokens
+		hasUsed = true
 	}
 	var usedPct float64
 	var hasPct bool
@@ -342,14 +344,16 @@ func (n *Normalizer) normalize(rawStdin []byte, env map[string]string, allowDisk
 		usedPct = clampPct(100 - *cw.RemainingPercentage)
 		hasPct = true
 		pctSource = "host"
-	} else if cw.ContextWindowSize > 0 && usedTokens > 0 {
+	} else if cw.ContextWindowSize > 0 && hasUsed {
 		usedPct = clampPct(float64(usedTokens) * 100 / float64(cw.ContextWindowSize))
 		hasPct = true
 		pctSource = "derived"
 	}
-	if usedTokens == 0 && hasPct && cw.ContextWindowSize > 0 {
+	if !hasUsed && hasPct && cw.ContextWindowSize > 0 {
 		usedTokens = int64(math.Round(usedPct / 100.0 * float64(cw.ContextWindowSize)))
+		hasUsed = true
 	}
+	usedUnknown := !hasUsed && !hasPct && cw.ContextWindowSize > 0
 	limitSource := ""
 	if cw.ContextWindowSize > 0 {
 		limitSource = "host"
@@ -360,6 +364,7 @@ func (n *Normalizer) normalize(rawStdin []byte, env map[string]string, allowDisk
 		HasLimit:    cw.ContextWindowSize > 0,
 		UsedPct:     usedPct,
 		HasPct:      hasPct,
+		UsedUnknown: usedUnknown,
 		Unit:        "tokens",
 		LimitSource: limitSource,
 		PctSource:   pctSource,

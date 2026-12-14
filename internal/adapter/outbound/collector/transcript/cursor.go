@@ -68,11 +68,12 @@ type CursorState struct {
 	TodosDone         int                            `json:"todosDone"`
 	TodosTotal        int                            `json:"todosTotal"`
 	TodoItems         []hud.TaskItem                 `json:"todoItems,omitempty"`
-	LatestModel       string                         `json:"latestModel,omitempty"`
-	LatestEffortModel string                         `json:"latestEffortModel,omitempty"`
-	LatestEffort      string                         `json:"latestEffort,omitempty"`
-	LatestContextUsed int64                          `json:"latestContextUsed,omitempty"`
-	SawBYOM           bool                           `json:"sawByom,omitempty"`
+	LatestModel        string                         `json:"latestModel,omitempty"`
+	LatestEffortModel  string                         `json:"latestEffortModel,omitempty"`
+	LatestEffort       string                         `json:"latestEffort,omitempty"`
+	LatestContextUsed  int64                          `json:"latestContextUsed,omitempty"`
+	LatestContextLimit int64                          `json:"latestContextLimit,omitempty"`
+	SawBYOM            bool                           `json:"sawByom,omitempty"`
 	ModelUsage        map[string]hud.ModelTokenUsage `json:"modelUsage,omitempty"`
 	ClaudeCostState   *ClaudeCostState               `json:"claudeCostState,omitempty"`
 	SpeedSamples      []hud.SpeedSample              `json:"speedSamples,omitempty"`
@@ -207,6 +208,7 @@ type rawTranscriptLine struct {
 	APIBlockIndex                  *int            `json:"apiBlockIndex"`
 	ThinkingDurationMs             int64           `json:"thinkingDurationMs"`
 	IsAPIErrorMessage              bool            `json:"isApiErrorMessage"`
+	IsSidechain                    bool            `json:"isSidechain"`
 	TotalCostUSD                   float64         `json:"totalCostUSD"`
 	TotalAPIDurationWithoutRetries int64           `json:"totalAPIDurationWithoutRetries"`
 	HasUnknownModelCost            bool            `json:"hasUnknownModelCost"`
@@ -245,8 +247,9 @@ type codexTokenUsage struct {
 }
 
 type codexTokenCountInfo struct {
-	TotalTokenUsage *codexTokenUsage `json:"total_token_usage"`
-	LastTokenUsage  *codexTokenUsage `json:"last_token_usage"`
+	TotalTokenUsage    *codexTokenUsage `json:"total_token_usage"`
+	LastTokenUsage     *codexTokenUsage `json:"last_token_usage"`
+	ModelContextWindow int64            `json:"model_context_window"`
 }
 
 type codexCompletedItem struct {
@@ -361,6 +364,7 @@ func (cs *CursorState) applyLineWithContext(line []byte, expectedSessionID strin
 	// Compactions.
 	if strings.EqualFold(rec.Type, "compact") || strings.EqualFold(rec.Subtype, "compact_boundary") {
 		cs.Compactions++
+		cs.LatestContextUsed = 0
 	}
 
 	// Claude api-request & cost-state lines.
@@ -373,7 +377,12 @@ func (cs *CursorState) applyLineWithContext(line []byte, expectedSessionID strin
 		return
 	}
 
-	// Agy top-level PLANNER_RESPONSE line.
+	// Agy top-level CHECKPOINT (context compaction) and PLANNER_RESPONSE lines.
+	if strings.EqualFold(rec.Type, "CHECKPOINT") {
+		cs.Compactions++
+		cs.LatestContextUsed = 0
+		return
+	}
 	if strings.EqualFold(rec.Type, "PLANNER_RESPONSE") {
 		cs.applyAgyPlannerResponse(&rec, tsMs)
 		return
@@ -384,16 +393,17 @@ func (cs *CursorState) applyLineWithContext(line []byte, expectedSessionID strin
 		return
 	}
 
-	// Model tracking & Claude Tier 2 per-model effort tracking.
+	// Model tracking & Claude Tier 2 per-model effort tracking (ignore sidechain/synthetic subagent lines).
 	turnModel := strings.TrimSpace(rec.Model)
 	if rec.Message != nil && strings.TrimSpace(rec.Message.Model) != "" {
 		turnModel = strings.TrimSpace(rec.Message.Model)
 	}
-	if turnModel != "" {
+	isSyntheticModel := strings.EqualFold(turnModel, "<synthetic>")
+	if turnModel != "" && !rec.IsSidechain && !isSyntheticModel {
 		cs.LatestModel = turnModel
 	}
 	isAssistant := strings.EqualFold(rec.Type, "assistant") || (rec.Message != nil && strings.EqualFold(rec.Message.Role, "assistant"))
-	if isAssistant {
+	if isAssistant && !rec.IsSidechain && !isSyntheticModel {
 		if turnModel != "" && !strings.EqualFold(turnModel, cs.LatestEffortModel) {
 			// Model switched -> clear stale effort from previous model!
 			cs.LatestEffortModel = turnModel
@@ -441,7 +451,7 @@ func (cs *CursorState) applyLineWithContext(line []byte, expectedSessionID strin
 			cs.CacheReadTokens += vec.CacheRead
 			cs.CacheWriteTokens += vec.CacheWrite5m + vec.CacheWrite1h
 			prompt := vec.UncachedInput + vec.CacheRead + vec.CacheWrite5m + vec.CacheWrite1h
-			if prompt > 0 {
+			if prompt > 0 && !rec.IsSidechain && !isSyntheticModel {
 				cs.LatestContextUsed = prompt
 			}
 			if turnTot := vec.UncachedInput + vec.Output; turnTot > 0 {
@@ -793,11 +803,19 @@ func (cs *CursorState) applyToState(state *hud.CanonicalState, sub agySubagentSu
 		state.Quotas = nil
 	}
 
-	// Context window backfill when Used or Limit is missing.
-	if state.Context.Used == 0 && cs.LatestContextUsed > 0 {
+	// Context window backfill when Used is unknown/missing or Limit is missing.
+	usedBackfilled := false
+	if (state.Context.UsedUnknown || (state.Context.Used == 0 && !state.Context.HasPct)) && cs.LatestContextUsed > 0 {
 		state.Context.Used = cs.LatestContextUsed
+		state.Context.UsedUnknown = false
+		usedBackfilled = true
 	}
-	if state.Context.Limit == 0 && state.Context.Used > 0 {
+	if state.Context.Limit == 0 && cs.LatestContextLimit > 0 {
+		state.Context.Limit = cs.LatestContextLimit
+		state.Context.HasLimit = true
+		state.Context.LimitSource = "host"
+	}
+	if state.Context.Limit == 0 && state.Context.Used > 0 && !state.Context.UsedUnknown {
 		modelForLimit := strings.TrimSpace(state.Model.ID)
 		if modelForLimit == "" {
 			modelForLimit = cs.LatestModel
@@ -805,15 +823,17 @@ func (cs *CursorState) applyToState(state *hud.CanonicalState, sub agySubagentSu
 		if lim := hud.DefaultContextWindow(modelForLimit); lim > 0 {
 			state.Context.Limit = lim
 			state.Context.HasLimit = true
+			state.Context.LimitSource = "builtin"
 		}
 	}
-	if state.Context.Limit > 0 && state.Context.Used > 0 && !state.Context.HasPct {
+	if state.Context.Limit > 0 && state.Context.Used > 0 && !state.Context.UsedUnknown && (!state.Context.HasPct || usedBackfilled) {
 		pct := float64(state.Context.Used) * 100.0 / float64(state.Context.Limit)
 		if pct > 100 {
 			pct = 100
 		}
 		state.Context.UsedPct = math.Round(pct*10) / 10
 		state.Context.HasPct = true
+		state.Context.PctSource = "derived"
 	}
 
 	// Claude Tier 2 effort backfill matching current model only (overrides Tier 3/4/5 fallback, never overrides Tier 1 stdin).

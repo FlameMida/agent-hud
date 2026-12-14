@@ -397,8 +397,8 @@ func (m *InspectModel) renderSections(cardW int) string {
 			tText(tr, loc, "inspect.label.session", "Session"), nonEmptyOr(layout.RedactText(rep.SessionID), "-"),
 			tText(tr, loc, "inspect.label.model", "Model"), model,
 		))
-		rows = append(rows, fmt.Sprintf("%s: %.0f%% (%d / %d)  |  %s: %s",
-			tText(tr, loc, "inspect.label.context", "Context"), st.Context.UsedPct, st.Context.Used, st.Context.Limit,
+		rows = append(rows, fmt.Sprintf("%s: %s  |  %s: %s",
+			tText(tr, loc, "inspect.label.context", "Context"), formatInspectContext(st.Context, true),
 			tText(tr, loc, "inspect.label.status", "Status"), nonEmptyOr(layout.RedactText(st.Status.State), "-"),
 		))
 		if st.Tokens != nil {
@@ -600,8 +600,8 @@ func FormatInspectPlain(report port.InspectReport, tr port.Translator, locale st
 	if st.Model.DisplayName != "" || st.Model.ID != "" {
 		fmt.Fprintf(&b, "Model: %s\n", layout.RedactText(nonEmptyOr(st.Model.DisplayName, st.Model.ID)))
 	}
-	if st.Context.HasPct || st.Context.HasLimit {
-		fmt.Fprintf(&b, "Context: %.0f%% (%d/%d)\n", st.Context.UsedPct, st.Context.Used, st.Context.Limit)
+	if st.Context.HasPct || st.Context.HasLimit || st.Context.UsedUnknown {
+		fmt.Fprintf(&b, "Context: %s\n", formatInspectContext(st.Context, false))
 	}
 	if st.Speed != nil {
 		fmt.Fprintf(&b, "Speed: %s\n", formatSpeedSummary(st.Speed))
@@ -765,4 +765,24 @@ func maskInspectQuotaScope(scopeKey string) string {
 		return "agy (account)"
 	}
 	return layout.RedactText(scopeKey)
+}
+
+func formatInspectContext(ctx hud.MetricRatio, spaced bool) string {
+	sep := "/"
+	if spaced {
+		sep = " / "
+	}
+	if ctx.UsedUnknown {
+		if ctx.HasPct {
+			if ctx.HasLimit && ctx.Limit > 0 {
+				return fmt.Sprintf("%.0f%% (?%s%d)", ctx.UsedPct, sep, ctx.Limit)
+			}
+			return fmt.Sprintf("%.0f%%", ctx.UsedPct)
+		}
+		if ctx.HasLimit && ctx.Limit > 0 {
+			return fmt.Sprintf("? (?%s%d)", sep, ctx.Limit)
+		}
+		return "?"
+	}
+	return fmt.Sprintf("%.0f%% (%d%s%d)", ctx.UsedPct, ctx.Used, sep, ctx.Limit)
 }

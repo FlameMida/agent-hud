@@ -37,6 +37,7 @@ type CostEvalCandidate struct {
 	ContextLimitSource   string
 	ResolvedContextPct   float64
 	ResolvedHasPct       bool
+	ResolvedPctDerived   bool
 	HasUnknownModel      bool
 	ShouldCommit         bool
 	RejectedByAncestry   bool
@@ -121,13 +122,17 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 	if lim, src := pricing.ResolveContextWindow(modelID, overrideWin, hostLimit, catalogPtr); lim > 0 {
 		cand.ContextLimit = lim
 		cand.ContextLimitSource = src
-		if state.Context.PctSource != "host" && state.Context.Used > 0 {
+		limitChanged := state.Context.Limit > 0 && state.Context.Limit != lim
+		shouldRecalcPct := !state.Context.UsedUnknown && state.Context.Used > 0 &&
+			(state.Context.PctSource != "host" || src == "override" || limitChanged)
+		if shouldRecalcPct {
 			pct := float64(state.Context.Used) * 100.0 / float64(lim)
 			if pct > 100 {
 				pct = 100
 			}
 			cand.ResolvedContextPct = math.Round(pct*10) / 10
 			cand.ResolvedHasPct = true
+			cand.ResolvedPctDerived = true
 		} else if state.Context.HasPct {
 			cand.ResolvedContextPct = state.Context.UsedPct
 			cand.ResolvedHasPct = true

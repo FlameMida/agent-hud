@@ -100,3 +100,37 @@ func TestClaudeDetectWidthAndDisklessUTC(t *testing.T) {
 		t.Fatalf("NormalizeDiskless should still resolve env effort, got %q", stEnvEffort.Model.Effort)
 	}
 }
+
+func TestClaudeNormalizePostCompactUnknownVsExplicitZeroContext(t *testing.T) {
+	norm := claude.NewNormalizer()
+
+	// Post-/compact unknown: current_usage=null, used_percentage=null, context_window_size=200000 -> UsedUnknown=true, HasPct=false.
+	stUnknown, err := norm.Normalize([]byte(`{
+		"context_window": {
+			"context_window_size": 200000,
+			"current_usage": null,
+			"used_percentage": null
+		}
+	}`), nil)
+	if err != nil {
+		t.Fatalf("Normalize unknown failed: %v", err)
+	}
+	if !stUnknown.Context.UsedUnknown || stUnknown.Context.HasPct || stUnknown.Context.Used != 0 || stUnknown.Context.Limit != 200000 {
+		t.Fatalf("Claude unknown context mismatch: %+v", stUnknown.Context)
+	}
+
+	// Explicit 0%: current_usage=null, used_percentage=0 -> UsedUnknown=false, Used=0, HasPct=true, UsedPct=0.
+	stZero, err := norm.Normalize([]byte(`{
+		"context_window": {
+			"context_window_size": 200000,
+			"current_usage": null,
+			"used_percentage": 0
+		}
+	}`), nil)
+	if err != nil {
+		t.Fatalf("Normalize explicit zero failed: %v", err)
+	}
+	if stZero.Context.UsedUnknown || !stZero.Context.HasPct || stZero.Context.UsedPct != 0 || stZero.Context.Used != 0 || stZero.Context.PctSource != "host" {
+		t.Fatalf("Claude explicit 0%% context mismatch: %+v", stZero.Context)
+	}
+}

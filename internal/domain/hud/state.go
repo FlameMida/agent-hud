@@ -30,10 +30,11 @@ type MetricRatio struct {
 	HasLimit    bool    `json:"hasLimit,omitempty"`
 	UsedPct     float64 `json:"usedPct,omitempty"` // 0..100
 	HasPct      bool    `json:"hasPct,omitempty"`
+	UsedUnknown bool    `json:"usedUnknown,omitempty"` // true when host omitted/nulled used tokens (e.g. post-compaction or Agy pct-only stdin)
 	LeftText    string  `json:"leftText,omitempty"`
 	Unit        string  `json:"unit,omitempty"`
-	LimitSource string  `json:"-"` // "override" | "host" | "model_tag" | "catalog" | "builtin" | ""
-	PctSource   string  `json:"-"` // "host" | "derived" | ""
+	LimitSource string  `json:"limitSource,omitempty"` // "override" | "host" | "model_tag" | "catalog" | "builtin" | ""
+	PctSource   string  `json:"pctSource,omitempty"`   // "host" | "derived" | ""
 }
 
 // WorkspaceInfo holds normalized workspace/session file paths.

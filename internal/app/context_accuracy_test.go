@@ -1,0 +1,375 @@
+package app_test
+
+import (
+	"context"
+	"encoding/json"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/collector/transcript"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/emitter/ansi"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/agy"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/claude"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/codex"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/pi"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/i18n"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/pricing"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/cache"
+	"github.com/FlameMida/agent-hud/internal/app"
+	"github.com/FlameMida/agent-hud/internal/domain/config"
+	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	domainpricing "github.com/FlameMida/agent-hud/internal/domain/pricing"
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
+	"github.com/FlameMida/agent-hud/internal/port"
+)
+
+func TestAgyLiveRealTranscriptOverridesHostCompactionPctAndFallbackShowsPctOnly(t *testing.T) {
+	tmp := t.TempDir()
+	cacheDir := filepath.Join(tmp, "cache")
+	now := time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	// Minimal layout with ONLY model + context (verifying conditional supplement triggers for Agy pct-only stdin).
+	prof, _ := config.PresetProfile("zen")
+	prof.Layout.Rows = []config.RowSpec{{Left: []string{"model", "context"}}}
+
+	txPath := filepath.Join(tmp, "agy-live.jsonl")
+	txLine := `{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-14T14:00:00Z","model":"gemini-4-neon-xhigh","input_tokens":5762,"cache_read_tokens":244521,"output_tokens":908}` + "\n"
+	if err := os.WriteFile(txPath, []byte(txLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fc := cache.NewFileCache(cacheDir)
+	trCol := transcript.NewCollector(fc, transcript.WithNowFn(nowFn))
+	snapStore := cache.NewSessionSnapshotStoreWithClock(cacheDir, nowFn)
+	ledger := cache.NewCostLedger(cacheDir)
+	costState := cache.NewCostStateStore(cacheDir)
+	catStore := pricing.NewCatalogStore(cacheDir)
+	costResolver := app.NewCostResolver(catStore, costState, ledger)
+	tr, _ := i18n.NewEmbedTranslator("")
+
+	svc := app.NewRenderService(
+		map[string]port.HostNormalizer{"agy": agy.NewNormalizer()},
+		staticConfigStore{profile: prof},
+		[]port.Collector{trCol},
+		ledger,
+		nil,
+		layout.NewBuilder(tr),
+		ansi.NewEmitter(),
+		tr,
+	)
+	svc.SetSessionSnapshotStore(snapStore)
+	svc.SetCostResolver(costResolver)
+	svc.SetNowFn(nowFn)
+
+	// Scenario A: Agy stdin sends context_window_size=1048576 + used_percentage=45.0 (compaction threshold pct)
+	// WITHOUT used_tokens/current_usage, while transcript has real 250283 prompt tokens (~23.9% of 1048576).
+	agyWithTx, _ := json.Marshal(map[string]any{
+		"conversation_id": "agy-real-1",
+		"transcript_path": txPath,
+		"model":           map[string]any{"display_name": "Gemini 4 Neon (XHigh)"},
+		"context_window": map[string]any{
+			"context_window_size": 1_048_576,
+			"used_percentage":     45.0,
+		},
+	})
+	outA, err := svc.Render(context.Background(), port.RenderRequest{
+		HostID:        "agy",
+		RawStdin:      agyWithTx,
+		WidthOverride: 140,
+		CWD:           tmp,
+	})
+	if err != nil {
+		t.Fatalf("Render Scenario A failed: %v", err)
+	}
+	plainA := stripTestANSI(string(outA))
+	if !strings.Contains(plainA, "24% (250.3k/1M)") {
+		t.Fatalf("Agy with transcript MUST show real 24%% (250.3k/1M), got:\n%s", plainA)
+	}
+	if strings.Contains(plainA, "45%") || strings.Contains(plainA, "471") || strings.Contains(plainA, "472") {
+		t.Fatalf("Agy with transcript leaked bogus 45%%/472k: %s", plainA)
+	}
+	snap, ok := snapStore.LoadLatest("agy", "agy-real-1")
+	if !ok {
+		t.Fatal("missing saved Agy snapshot")
+	}
+	if snap.State.Context.Used != 250_283 || snap.State.Context.Limit != 1_048_576 || snap.State.Context.UsedUnknown ||
+		math.Abs(snap.State.Context.UsedPct-23.9) > 1e-6 || snap.State.Context.LimitSource != "host" || snap.State.Context.PctSource != "derived" {
+		t.Fatalf("saved Agy snapshot context mismatch: %+v", snap.State.Context)
+	}
+
+	// Inspect parity on persisted snapshot MUST preserve real 250283/1048576 and provenance.
+	inspectSvc := app.NewInspectService(snapStore, []port.Collector{trCol}, ledger, nil)
+	inspectSvc.SetReadOnlyCacheStore(cache.NewReadOnlyCacheStore(fc))
+	inspectSvc.SetConfigStore(staticConfigStore{profile: prof})
+	inspectSvc.SetCostResolver(costResolver)
+	inspectSvc.SetNowFn(nowFn)
+	rep, err := inspectSvc.Inspect(context.Background(), port.InspectRequest{HostID: "agy", SessionID: "agy-real-1", CWD: tmp})
+	if err != nil {
+		t.Fatalf("Inspect failed: %v", err)
+	}
+	if rep.State.Context.Used != 250_283 || rep.State.Context.Limit != 1_048_576 || math.Abs(rep.State.Context.UsedPct-23.9) > 1e-6 {
+		t.Fatalf("Inspect context parity mismatch: %+v", rep.State.Context)
+	}
+
+	// Scenario B: Agy WITHOUT transcript (turn 0 / missing file) -> MUST show host 45% ONLY (no 0/1M and no 471.9k/1M).
+	agyNoTx, _ := json.Marshal(map[string]any{
+		"conversation_id": "agy-turn0",
+		"model":           map[string]any{"display_name": "Gemini 4 Neon (XHigh)"},
+		"context_window": map[string]any{
+			"context_window_size": 1_048_576,
+			"used_percentage":     45.0,
+		},
+	})
+	outB, err := svc.Render(context.Background(), port.RenderRequest{
+		HostID:        "agy",
+		RawStdin:      agyNoTx,
+		WidthOverride: 140,
+		CWD:           tmp,
+	})
+	if err != nil {
+		t.Fatalf("Render Scenario B failed: %v", err)
+	}
+	plainB := stripTestANSI(string(outB))
+	if !strings.Contains(plainB, "45%") {
+		t.Fatalf("Agy without transcript should fall back to 45%%, got:\n%s", plainB)
+	}
+	if strings.Contains(plainB, "/1M") || strings.Contains(plainB, "471") || strings.Contains(plainB, "472") {
+		t.Fatalf("Agy without transcript MUST NOT fabricate fraction (/1M or 472k), got:\n%s", plainB)
+	}
+}
+
+func TestContextWindowOverrideRecalculatesHostPercentage(t *testing.T) {
+	tmp := t.TempDir()
+	cacheDir := filepath.Join(tmp, "cache")
+	now := time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC)
+
+	prof, _ := config.PresetProfile("zen")
+	prof.Layout.Rows = []config.RowSpec{{Left: []string{"model", "context"}}}
+	oneM := int64(1_000_000)
+	prof.Pricing.Overrides = map[string]config.PricingOverrideSpec{
+		"claude-sonnet-4-6": {ContextWindow: &oneM},
+	}
+
+	ledger := cache.NewCostLedger(cacheDir)
+	costState := cache.NewCostStateStore(cacheDir)
+	catStore := pricing.NewCatalogStore(cacheDir)
+	costResolver := app.NewCostResolver(catStore, costState, ledger)
+	tr, _ := i18n.NewEmbedTranslator("")
+
+	svc := app.NewRenderService(
+		map[string]port.HostNormalizer{"claude": claude.NewNormalizer()},
+		staticConfigStore{profile: prof},
+		nil,
+		ledger,
+		nil,
+		layout.NewBuilder(tr),
+		ansi.NewEmitter(),
+		tr,
+	)
+	svc.SetCostResolver(costResolver)
+	svc.SetNowFn(func() time.Time { return now })
+
+	// Host reports 100k / 200k = 50% (PctSource="host"); override changes window to 1M -> MUST recalculate to 10%!
+	raw := []byte(`{
+		"model": {"id": "claude-sonnet-4-6", "display_name": "Sonnet 4.6"},
+		"context_window": {
+			"context_window_size": 200000,
+			"used_percentage": 50.0,
+			"current_usage": {"input_tokens": 20000, "cache_read_input_tokens": 80000}
+		}
+	}`)
+	out, err := svc.Render(context.Background(), port.RenderRequest{
+		HostID:        "claude",
+		RawStdin:      raw,
+		WidthOverride: 140,
+		CWD:           tmp,
+	})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	plain := stripTestANSI(string(out))
+	if !strings.Contains(plain, "10% (100k/1M)") {
+		t.Fatalf("contextWindow override failed to recalculate host percentage: want 10%% (100k/1M), got:\n%s", plain)
+	}
+	if strings.Contains(plain, "50%") {
+		t.Fatalf("stale host 50%% leaked despite 1M override:\n%s", plain)
+	}
+}
+
+func TestTranscriptBuiltinLimitDoesNotBlockCatalogOrModelTag(t *testing.T) {
+	tmp := t.TempDir()
+	cacheDir := filepath.Join(tmp, "cache")
+	now := time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	prof, _ := config.PresetProfile("zen")
+	prof.Layout.Rows = []config.RowSpec{{Left: []string{"model", "context"}}}
+
+	catStore := pricing.NewCatalogStore(cacheDir)
+	cat := domainpricing.BuiltinCatalog()
+	cat.UpdatedAtUnix = now.Unix()
+	cat.Source = "merged"
+	gp := cat.Models["gpt-5.4"]
+	gp.ContextWindow = 1_000_000
+	cat.Models["gpt-5.4"] = gp
+	if err := catStore.Save(cat); err != nil {
+		t.Fatal(err)
+	}
+
+	txPath := filepath.Join(tmp, "agy-gpt.jsonl")
+	_ = os.WriteFile(txPath, []byte(`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-14T14:00:00Z","model":"gpt-5.4","input_tokens":100000,"output_tokens":500}`+"\n"), 0o600)
+
+	fc := cache.NewFileCache(cacheDir)
+	trCol := transcript.NewCollector(fc, transcript.WithNowFn(nowFn))
+	ledger := cache.NewCostLedger(cacheDir)
+	costState := cache.NewCostStateStore(cacheDir)
+	costResolver := app.NewCostResolver(catStore, costState, ledger)
+	tr, _ := i18n.NewEmbedTranslator("")
+
+	svc := app.NewRenderService(
+		map[string]port.HostNormalizer{"agy": agy.NewNormalizer()},
+		staticConfigStore{profile: prof},
+		[]port.Collector{trCol},
+		ledger,
+		nil,
+		layout.NewBuilder(tr),
+		ansi.NewEmitter(),
+		tr,
+	)
+	svc.SetCostResolver(costResolver)
+	svc.SetNowFn(nowFn)
+
+	// Stdin omits context limit -> transcript fills builtin 400k (LimitSource="builtin"),
+	// CostResolver MUST let catalog (1M) win over builtin -> 10% (100k/1M) instead of 25% (100k/400k)!
+	raw, _ := json.Marshal(map[string]any{
+		"conversation_id": "cat-win-1",
+		"transcript_path": txPath,
+		"model":           map[string]any{"id": "gpt-5.4", "display_name": "GPT-5.4"},
+	})
+	out, err := svc.Render(context.Background(), port.RenderRequest{
+		HostID:        "agy",
+		RawStdin:      raw,
+		WidthOverride: 140,
+		CWD:           tmp,
+	})
+	if err != nil {
+		t.Fatalf("Render failed: %v", err)
+	}
+	plain := stripTestANSI(string(out))
+	if !strings.Contains(plain, "10% (100k/1M)") {
+		t.Fatalf("transcript builtin fallback blocked catalog 1M limit! got:\n%s", plain)
+	}
+}
+
+func TestMinimalLayoutBackfillsContextForCodexAndClaudeAndPiUnknownRendersQuestionMark(t *testing.T) {
+	tmp := t.TempDir()
+	cacheDir := filepath.Join(tmp, "cache")
+	codexHome := filepath.Join(tmp, "codex-home")
+	sessDir := filepath.Join(codexHome, "sessions", "2026", "12", "14")
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rollout := filepath.Join(sessDir, "rollout-2026-12-14-thr-min.jsonl")
+	rolloutData := "" +
+		`{"ordinal":1,"type":"session_meta","timestamp":"2026-12-14T10:00:00Z","payload":{"id":"thr-min"}}` + "\n" +
+		`{"ordinal":2,"type":"turn_context","timestamp":"2026-12-14T10:00:01Z","payload":{"turn_id":"t1","model":"gpt-5.4"}}` + "\n" +
+		`{"ordinal":3,"type":"event_msg","timestamp":"2026-12-14T10:00:02Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":64600,"output_tokens":500},"last_token_usage":{"input_tokens":64600,"output_tokens":500},"model_context_window":258400}}}` + "\n"
+	if err := os.WriteFile(rollout, []byte(rolloutData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	claudeTx := filepath.Join(tmp, "claude-min.jsonl")
+	if err := os.WriteFile(claudeTx, []byte(`{"type":"assistant","timestamp":"2026-12-14T10:00:00Z","message":{"id":"m1","role":"assistant","model":"claude-sonnet-4-6","usage":{"input_tokens":80000,"output_tokens":200}}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	prof, _ := config.PresetProfile("zen")
+	prof.Layout.Rows = []config.RowSpec{{Left: []string{"model", "context"}}}
+
+	fc := cache.NewFileCache(cacheDir)
+	trCol := transcript.NewCollector(fc, transcript.WithEnv(map[string]string{"CODEX_HOME": codexHome}))
+	tr, _ := i18n.NewEmbedTranslator("")
+
+	svc := app.NewRenderService(
+		map[string]port.HostNormalizer{
+			"codex":  codex.NewNormalizer(),
+			"claude": claude.NewNormalizer(),
+			"pi":     pi.NewNormalizer(),
+		},
+		staticConfigStore{profile: prof},
+		[]port.Collector{trCol},
+		nil,
+		nil,
+		layout.NewBuilder(tr),
+		ansi.NewEmitter(),
+		tr,
+	)
+
+	// 1. Codex minimal layout missing usage.context -> backfills 64.6k / 258.4k = 25% from rollout.
+	codexRaw := []byte(`{"thread":{"id":"thr-min","model":{"id":"gpt-5.4","display_name":"GPT-5.4"}}}`)
+	outCodex, err := svc.Render(context.Background(), port.RenderRequest{
+		HostID:        "codex",
+		RawStdin:      codexRaw,
+		Env:           map[string]string{"CODEX_HOME": codexHome},
+		WidthOverride: 140,
+		CWD:           tmp,
+	})
+	if err != nil {
+		t.Fatalf("Codex minimal render failed: %v", err)
+	}
+	if plain := stripTestANSI(string(outCodex)); !strings.Contains(plain, "25% (64.6k/258.4k)") {
+		t.Fatalf("Codex minimal layout failed to backfill rollout context (want 25%% (64.6k/258.4k)), got:\n%s", plain)
+	}
+
+	// 2. Claude minimal layout with context_window_size=200000 and null current_usage/used_percentage -> backfills 80k/200k = 40%.
+	claudeRaw, _ := json.Marshal(map[string]any{
+		"session_id":      "c-min",
+		"transcript_path": claudeTx,
+		"model":           map[string]any{"id": "claude-sonnet-4-6", "display_name": "Sonnet 4.6"},
+		"context_window":  map[string]any{"context_window_size": 200_000, "current_usage": nil, "used_percentage": nil},
+	})
+	outClaude, err := svc.Render(context.Background(), port.RenderRequest{
+		HostID:        "claude",
+		RawStdin:      claudeRaw,
+		WidthOverride: 140,
+		CWD:           tmp,
+	})
+	if err != nil {
+		t.Fatalf("Claude minimal render failed: %v", err)
+	}
+	if plain := stripTestANSI(string(outClaude)); !strings.Contains(plain, "40% (80k/200k)") {
+		t.Fatalf("Claude minimal layout failed to backfill transcript context (want 40%% (80k/200k)), got:\n%s", plain)
+	}
+
+	// 3. Pi post-compaction null context -> renders ? (?/200k), NOT 0% (0/200k).
+	piRaw := []byte(`{"model":{"id":"gpt-5","display_name":"GPT-5"},"context":{"used_tokens":null,"max_tokens":200000,"used_percentage":null}}`)
+	outPi, err := svc.Render(context.Background(), port.RenderRequest{
+		HostID:        "pi",
+		RawStdin:      piRaw,
+		WidthOverride: 140,
+		CWD:           tmp,
+	})
+	if err != nil {
+		t.Fatalf("Pi post-compaction render failed: %v", err)
+	}
+	plainPi := stripTestANSI(string(outPi))
+	if !strings.Contains(plainPi, "? (?/200k)") {
+		t.Fatalf("Pi post-compaction null context MUST render ? (?/200k), got:\n%s", plainPi)
+	}
+	if strings.Contains(plainPi, "0% (0/200k)") {
+		t.Fatalf("Pi post-compaction null context wrongly rendered 0%% (0/200k):\n%s", plainPi)
+	}
+
+	// Keep hud import used for sanity check on LimitSource serialization round-trip.
+	var ratio hud.MetricRatio
+	b, _ := json.Marshal(hud.MetricRatio{Limit: 400_000, LimitSource: "builtin", PctSource: "derived", UsedUnknown: true})
+	_ = json.Unmarshal(b, &ratio)
+	if ratio.LimitSource != "builtin" || ratio.PctSource != "derived" || !ratio.UsedUnknown {
+		t.Fatalf("MetricRatio JSON round-trip lost provenance: %+v", ratio)
+	}
+}

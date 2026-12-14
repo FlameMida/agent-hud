@@ -308,8 +308,10 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 	// Context window (tolerate null tokens/percent right after compaction).
 	if p.Context != nil {
 		var used int64
-		if p.Context.UsedTokens != nil && *p.Context.UsedTokens > 0 {
+		var hasUsed bool
+		if p.Context.UsedTokens != nil && *p.Context.UsedTokens >= 0 {
 			used = *p.Context.UsedTokens
+			hasUsed = true
 		}
 		limit := p.Context.MaxTokens
 		var usedPct float64
@@ -319,14 +321,16 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 			usedPct = clampPct(*p.Context.UsedPercentage)
 			hasPct = true
 			pctSource = "host"
-		} else if limit > 0 && used > 0 {
+		} else if limit > 0 && hasUsed {
 			usedPct = clampPct(float64(used) * 100.0 / float64(limit))
 			hasPct = true
 			pctSource = "derived"
 		}
-		if used == 0 && hasPct && limit > 0 {
+		if !hasUsed && hasPct && limit > 0 {
 			used = int64(math.Round(usedPct / 100.0 * float64(limit)))
+			hasUsed = true
 		}
+		usedUnknown := !hasUsed && !hasPct && limit > 0
 		limitSource := ""
 		if limit > 0 {
 			limitSource = "host"
@@ -337,6 +341,7 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 			HasLimit:    limit > 0,
 			UsedPct:     usedPct,
 			HasPct:      hasPct,
+			UsedUnknown: usedUnknown,
 			Unit:        "tokens",
 			LimitSource: limitSource,
 			PctSource:   pctSource,

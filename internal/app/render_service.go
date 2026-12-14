@@ -1542,9 +1542,9 @@ func shouldConditionallyRunTranscript(
 		if !strings.EqualFold(strings.TrimSpace(state.BillingMode), "api") && (wantQuota || len(state.Quotas) > 0) {
 			return true
 		}
-		if _, wantCtx := activeSet["context"]; wantCtx && (state.Context.Used == 0 || state.Context.Limit == 0) {
-			return true
-		}
+	}
+	if _, wantCtx := activeSet["context"]; wantCtx && (state.Context.UsedUnknown || (state.Context.Used == 0 && !state.Context.HasPct) || state.Context.Limit == 0) {
+		return true
 	}
 	if _, wantCost := activeSet["cost"]; wantCost && needsTranscriptForCost(hostID, state, effProfile, costResolver) {
 		return true
@@ -1560,7 +1560,7 @@ func shouldConditionallyRunTranscript(
 }
 
 func applyContextWindowFallback(state *hud.CanonicalState) {
-	if state == nil || state.Context.Used <= 0 {
+	if state == nil || state.Context.Used <= 0 || state.Context.UsedUnknown {
 		return
 	}
 	if state.Context.Limit == 0 {
@@ -1651,13 +1651,20 @@ func mergeCollectorResult(dst, src *hud.CanonicalState) {
 	if src.SourceGen > dst.SourceGen {
 		dst.SourceGen = src.SourceGen
 	}
-	if dst.Context.Used == 0 && src.Context.Used > 0 {
+	if (dst.Context.UsedUnknown || (dst.Context.Used == 0 && !dst.Context.HasPct)) && !src.Context.UsedUnknown && src.Context.Used > 0 {
+		wasUnknown := dst.Context.UsedUnknown
 		dst.Context.Used = src.Context.Used
+		dst.Context.UsedUnknown = false
+		if wasUnknown && src.Context.HasPct && src.Context.PctSource == "derived" {
+			dst.Context.UsedPct = src.Context.UsedPct
+			dst.Context.HasPct = true
+			dst.Context.PctSource = "derived"
+		}
 	}
-	if dst.Context.Limit == 0 && src.Context.Limit > 0 {
+	if src.Context.Limit > 0 && (dst.Context.Limit == 0 || (dst.Context.LimitSource == "builtin" && src.Context.LimitSource == "host")) {
 		dst.Context.Limit = src.Context.Limit
 		dst.Context.HasLimit = src.Context.HasLimit
-		if dst.Context.LimitSource == "" && src.Context.LimitSource != "" {
+		if src.Context.LimitSource != "" {
 			dst.Context.LimitSource = src.Context.LimitSource
 		}
 	}

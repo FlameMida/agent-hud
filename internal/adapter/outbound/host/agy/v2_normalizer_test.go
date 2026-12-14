@@ -151,3 +151,47 @@ func TestAgyNormalizeBillingModeStage1Signals(t *testing.T) {
 		t.Fatalf("zero signals BillingMode=%q, want empty", stUnknown.BillingMode)
 	}
 }
+
+func TestAgyNormalizeDoesNotFabricateUsedFromPercentage(t *testing.T) {
+	n := agy.NewNormalizer()
+
+	// Real Agy stdin: context_window_size=1048576 + used_percentage=45.0 WITHOUT used_tokens/current_usage.
+	// MUST NOT fabricate Used=471859 from 45% * 1048576! Must set Used=0, UsedUnknown=true so transcript can backfill.
+	stPctOnly, err := n.Normalize([]byte(`{
+		"model": {"display_name": "Gemini 4 Neon (XHigh)"},
+		"context_window": {
+			"context_window_size": 1048576,
+			"used_percentage": 45.0
+		}
+	}`), nil)
+	if err != nil {
+		t.Fatalf("Normalize pct-only failed: %v", err)
+	}
+	if stPctOnly.Context.Used != 0 || !stPctOnly.Context.UsedUnknown {
+		t.Fatalf("Agy pct-only MUST NOT fabricate Used: got Used=%d UsedUnknown=%v", stPctOnly.Context.Used, stPctOnly.Context.UsedUnknown)
+	}
+	if stPctOnly.Context.Limit != 1_048_576 || !stPctOnly.Context.HasLimit || stPctOnly.Context.LimitSource != "host" {
+		t.Fatalf("Agy pct-only limit mismatch: %+v", stPctOnly.Context)
+	}
+	if !stPctOnly.Context.HasPct || stPctOnly.Context.UsedPct != 45.0 || stPctOnly.Context.PctSource != "host" {
+		t.Fatalf("Agy pct-only pct mismatch: %+v", stPctOnly.Context)
+	}
+
+	// Explicit used_tokens=0 -> known zero (UsedUnknown=false, UsedPct=0, HasPct=true).
+	stZero, err := n.Normalize([]byte(`{"context":{"used_tokens":0,"max_tokens":1048576}}`), nil)
+	if err != nil {
+		t.Fatalf("Normalize explicit zero failed: %v", err)
+	}
+	if stZero.Context.Used != 0 || stZero.Context.UsedUnknown || !stZero.Context.HasPct || stZero.Context.UsedPct != 0 {
+		t.Fatalf("Agy explicit zero mismatch: %+v", stZero.Context)
+	}
+
+	// Only max_tokens (no used_tokens, no percentage) -> UsedUnknown=true, HasPct=false.
+	stLimitOnly, err := n.Normalize([]byte(`{"context":{"max_tokens":1048576}}`), nil)
+	if err != nil {
+		t.Fatalf("Normalize limit-only failed: %v", err)
+	}
+	if !stLimitOnly.Context.UsedUnknown || stLimitOnly.Context.HasPct || stLimitOnly.Context.Limit != 1_048_576 {
+		t.Fatalf("Agy limit-only mismatch: %+v", stLimitOnly.Context)
+	}
+}
