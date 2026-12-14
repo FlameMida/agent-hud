@@ -206,3 +206,115 @@ func TestSweepOrphansClearsStaleTempAndDeadLocksAcrossAllManagedDirs(t *testing.
 		t.Errorf("SweepOrphans on empty/relative dirs removed files: %+v", relReport)
 	}
 }
+
+func TestTryAcquireFileLockSingleFlightAndRelease(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "sync-state", "quota-agy.flock")
+
+	unlock1, acq1, err := TryAcquireFileLock(lockPath)
+	if err != nil || !acq1 || unlock1 == nil {
+		t.Fatalf("first TryAcquireFileLock failed: acquired=%v err=%v", acq1, err)
+	}
+
+	// Second non-blocking attempt while held must immediately return acquired=false, err=nil.
+	unlock2, acq2, err := TryAcquireFileLock(lockPath)
+	if err != nil || acq2 || unlock2 != nil {
+		if unlock2 != nil {
+			unlock2()
+		}
+		unlock1()
+		t.Fatalf("second TryAcquireFileLock while held should fail non-blocking: acquired=%v err=%v", acq2, err)
+	}
+
+	unlock1()
+
+	// After release, re-acquiring must succeed.
+	unlock3, acq3, err := TryAcquireFileLock(lockPath)
+	if err != nil || !acq3 || unlock3 == nil {
+		t.Fatalf("TryAcquireFileLock after release failed: acquired=%v err=%v", acq3, err)
+	}
+	unlock3()
+}
+
+func TestSweepOrphansExcludesFlockAndCleansSyncStateCostStateAndStubs(t *testing.T) {
+	root := t.TempDir()
+	cacheDir := filepath.Join(root, "cache")
+	syncDir := filepath.Join(cacheDir, "sync-state")
+	costDir := filepath.Join(cacheDir, "cost-state")
+	outsideDir := filepath.Join(root, "outside")
+	for _, d := range []string{syncDir, costDir, outsideDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	now := time.Now()
+	stale2h := now.Add(-2 * time.Hour)
+	deadPID := spawnAndWaitDeadPID(t)
+
+	writeFileAt := func(path, content string, ts time.Time) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Stale temp files in sync-state & cost-state
+	staleSyncTmp := filepath.Join(syncDir, ".tmp-1")
+	staleCostTmp := filepath.Join(costDir, ".tmp-2")
+	writeFileAt(staleSyncTmp, "x", stale2h)
+	writeFileAt(staleCostTmp, "y", stale2h)
+
+	// Stale .stub-* directory in sync-state
+	staleStubDir := filepath.Join(syncDir, ".stub-abc")
+	if err := os.MkdirAll(staleStubDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFileAt(filepath.Join(staleStubDir, "open"), "#!/bin/sh\nexit 0\n", stale2h)
+	if err := os.Chtimes(staleStubDir, stale2h, stale2h); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dead .lock in cost-state
+	deadLock := filepath.Join(costDir, "claude-abc.json.lock")
+	writeFileAt(deadLock, fmt.Sprintf("%d-999\n", deadPID), stale2h)
+
+	// Old *.flock files (2 hours old!) MUST NEVER be deleted!
+	agyFlock := filepath.Join(syncDir, "quota-agy.flock")
+	pricingFlock := filepath.Join(syncDir, "pricing.flock")
+	writeFileAt(agyFlock, "", stale2h)
+	writeFileAt(pricingFlock, "", stale2h)
+
+	// Symlink named .stub-escape pointing outside MUST NOT be followed/deleted.
+	outsideStub := filepath.Join(outsideDir, "precious-dir")
+	if err := os.MkdirAll(outsideStub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFileAt(filepath.Join(outsideStub, "keep.txt"), "keep", stale2h)
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(outsideStub, filepath.Join(syncDir, ".stub-escape")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rep := SweepOrphans(SweepDirs{CacheDir: cacheDir}, now)
+	if rep.RemovedTemp < 3 {
+		t.Fatalf("expected >= 3 removed temps (.tmp-1, .tmp-2, .stub-abc/), got %+v", rep)
+	}
+	if rep.RemovedLocks != 1 {
+		t.Fatalf("expected 1 removed dead lock, got %+v", rep)
+	}
+
+	for _, gone := range []string{staleSyncTmp, staleCostTmp, staleStubDir, deadLock} {
+		if _, err := os.Lstat(gone); !os.IsNotExist(err) {
+			t.Errorf("expected %s to be cleaned, lstat err=%v", gone, err)
+		}
+	}
+	for _, kept := range []string{agyFlock, pricingFlock, filepath.Join(outsideStub, "keep.txt")} {
+		if _, err := os.Lstat(kept); err != nil {
+			t.Errorf("expected %s to be preserved, lstat err=%v", kept, err)
+		}
+	}
+}

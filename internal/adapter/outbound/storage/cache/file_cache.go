@@ -13,10 +13,11 @@ import (
 )
 
 const (
-	pruneInterval = 24 * time.Hour
-	defaultMaxAge = 7 * 24 * time.Hour
-	pruneMarker   = ".last-prune"
-	bucketsSubdir = "buckets"
+	pruneInterval    = 24 * time.Hour
+	defaultMaxAge    = 7 * 24 * time.Hour
+	transcriptMaxAge = 14 * 24 * time.Hour
+	pruneMarker      = ".last-prune"
+	bucketsSubdir    = "buckets"
 )
 
 // FileCache implements port.CacheStore with 0700 directories, 0600 atomic files,
@@ -72,7 +73,7 @@ func (c *FileCache) PruneOlderThan(maxAge time.Duration) error {
 		return nil
 	}
 	defer func() { _ = root.Close() }()
-	cutoff := time.Now().Add(-maxAge)
+	now := time.Now()
 	return filepath.WalkDir(bucketsRoot, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -84,10 +85,17 @@ func (c *FileCache) PruneOlderThan(maxAge time.Duration) error {
 		if sErr != nil {
 			return nil
 		}
-		if info.ModTime().Before(cutoff) {
-			if rel, rErr := filepath.Rel(bucketsRoot, path); rErr == nil {
-				_ = root.Remove(rel)
-			}
+		rel, rErr := filepath.Rel(bucketsRoot, path)
+		if rErr != nil {
+			return nil
+		}
+		effMaxAge := maxAge
+		slashRel := filepath.ToSlash(rel)
+		if topBucket, _, _ := strings.Cut(slashRel, "/"); topBucket == "transcript" && effMaxAge < transcriptMaxAge {
+			effMaxAge = transcriptMaxAge
+		}
+		if info.ModTime().Before(now.Add(-effMaxAge)) {
+			_ = root.Remove(rel)
 		}
 		return nil
 	})

@@ -169,7 +169,7 @@
   - `cache.NewReadOnlyCacheStore(base port.CacheStore) *cache.ReadOnlyCacheStore`（实现 `port.ReadOnlyCacheStore`）
   - `cache.FileCache.PruneOlderThan(maxAge time.Duration)`（`buckets/transcript/` 保留期至少 `14 * 24 * time.Hour`，其他桶维持 `defaultMaxAge`）
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `internal/adapter/outbound/storage/paths/sweeper_test.go` 新增：
     - `TestTryAcquireFileLockSingleFlightAndRelease`：第一次获取 `quota-agy.flock` 成功；持锁期间同路径二次调用立即非阻塞返回 `acquired=false, err=nil`；调用 `unlock()` 后再次获取返回 `acquired=true`。
     - `TestSweepOrphansExcludesFlockAndCleansSyncStateCostStateAndStubs`：在 `cacheDir/sync-state/`、`cacheDir/cost-state/` 创建超龄 `.tmp-1`、超龄 `.stub-abc/` 临时目录、死 `.lock`、以及回拨 2 小时的 `quota-agy.flock` 与 `pricing.flock` → `SweepOrphans` 仅删除 `.tmp-1`、`.stub-abc/` 与死 `.lock`，`*.flock` 完好保留，软链不跟随。
@@ -177,23 +177,23 @@
     - `TestStagingCacheStoreIsolatesWritesAndSkipsLastPruneUntilCommit`：向 `StagingCacheStore` 写入多条游标并读回可见，但底层 `cacheDir` 字节级零新增文件且无 `.last-prune`；丢弃不调 `Commit` 磁盘仍零变化；调用 `Commit` 后全部原子落盘。
     - `TestReadOnlyCacheStoreRejectsAllWritesAndFileCacheRetainsTranscript14Days`：`ReadOnlyCacheStore.WriteAtomic` / `PruneOlderThan` 均返回 `nil` 且磁盘零写、零 `.last-prune`；`FileCache` 中 10 天前的 `buckets/transcript/` 条目在 `maybePrune` 后保留，10 天前的 `buckets/git/` 条目被清理，15 天前的 `buckets/transcript/` 条目被清理。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/outbound/storage/paths ./internal/adapter/outbound/storage/cache -run "TestTryAcquireFileLock|TestSweepOrphansExcludesFlock|TestStagingCacheStore|TestReadOnlyCacheStore"`
   预期：编译/断言失败（`TryAcquireFileLock`、`StagingCacheStore`、`ReadOnlyCacheStore` 尚未实现，且 `FileCache` 将 10 天前 transcript 游标误删）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 实现 `paths/flock_unix.go`（`//go:build unix`，`syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)`）与 `paths/flock_windows.go`（`//go:build windows`，`golang.org/x/sys/windows` 或 `syscall.NewLazyDLL("kernel32.dll")` `LockFileEx` + `UnlockFileEx` 纯 `CGO_ENABLED=0`）。
   - 更新 `paths/sweeper.go` 扫描 `sync-state/`、`cost-state/` 与超龄 `.stub-*` 目录（`os.RemoveAll` 仅限确认非软链的 `.stub-*` 子目录），严格跳过 `strings.HasSuffix(name, ".flock")`。
   - 实现 `cache/staging_cache.go`（并发安全 `sync.RWMutex`，拷贝读写切片防别名）；更新 `cache/file_cache.go` 对 `buckets/transcript/` 执行 `14 * 24 * time.Hour` 保留策略。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/adapter/outbound/storage/paths ./internal/adapter/outbound/storage/cache -run "TestTryAcquireFileLock|TestSweepOrphansExcludesFlock|TestStagingCacheStore|TestReadOnlyCacheStore" && go vet ./...`
   预期：全部通过，零竞态。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T03): add kernel flock singleflight, sweeper isolation, staging/read-only cache, and 14d transcript retention"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：TestTryAcquireFileLockSingleFlightAndRelease / TestSweepOrphansExcludesFlockAndCleansSyncStateCostStateAndStubs / TestStagingCacheStoreIsolatesWritesAndSkipsLastPruneUntilCommit / TestReadOnlyCacheStoreRejectsAllWritesAndFileCacheRetainsTranscript14Days | 红：TryAcquireFileLock、StagingCacheStore、ReadOnlyCacheStore 均未定义 | 绿：T03 提交（5 passed，Windows CGO_ENABLED=0 交叉编译与 go vet 全通过）
 
 ---
 

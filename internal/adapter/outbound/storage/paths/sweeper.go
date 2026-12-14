@@ -40,6 +40,8 @@ func SweepOrphans(dirs SweepDirs, now time.Time) SweepReport {
 		sweepSingleDir(cacheRoot, now, &rep)
 		sweepSingleDir(filepath.Join(cacheRoot, "sessions"), now, &rep)
 		sweepSingleDir(filepath.Join(cacheRoot, "hooks"), now, &rep)
+		sweepSingleDir(filepath.Join(cacheRoot, "sync-state"), now, &rep)
+		sweepSingleDir(filepath.Join(cacheRoot, "cost-state"), now, &rep)
 		bucketsDir := filepath.Join(cacheRoot, "buckets")
 		if isRealDir(bucketsDir) {
 			sweepSingleDir(bucketsDir, now, &rep)
@@ -125,6 +127,19 @@ func sweepSingleDir(dir string, now time.Time, rep *SweepReport) {
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
 			rep.Skipped++
+			continue
+		}
+		// Never touch kernel flock files (*.flock).
+		if strings.HasSuffix(name, ".flock") {
+			continue
+		}
+		// Clean aged non-symlink .stub-* temporary directories created for Agy CLI safety stubs.
+		if fi.IsDir() {
+			if strings.HasPrefix(name, ".stub-") && now.Sub(fi.ModTime()) > orphanTempMaxAge {
+				if os.RemoveAll(fullPath) == nil {
+					rep.RemovedTemp++
+				}
+			}
 			continue
 		}
 		if !fi.Mode().IsRegular() {
