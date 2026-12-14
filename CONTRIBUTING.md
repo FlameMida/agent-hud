@@ -42,7 +42,7 @@ locally saves a round trip.
 ```sh
 # Go: formatting, vet, race tests, static build
 gofmt -l . && go vet ./...
-CGO_ENABLED=0 go test -race -shuffle=on -count=1 ./...
+CGO_ENABLED=1 go test -race -shuffle=on -count=1 ./...   # -race needs cgo (same as ci.yml)
 CGO_ENABLED=0 go test -shuffle=on -count=1 ./...          # static build, as released
 
 # Pi TypeScript adapter (Node 24, as in CI; the alias test uses module.registerHooks)

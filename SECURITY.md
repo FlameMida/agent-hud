@@ -17,7 +17,7 @@ your shell session, workspace, and host configuration. The following are in scop
 | Statusline render (`render`, `daemon`, `mcp`) | stdin JSON / IPC payloads written by the host CLI | ANSI/OSC escape injection into the terminal, path traversal via workspace fields, crashes that break the host's statusline |
 | Transcript collector | JSONL session files written by Claude Code / Codex / Pi | Parsing a crafted transcript leaks unrelated file contents or executes code |
 | Host wiring (`wire`, `setup`, `unwire`) | The host's own settings file (`~/.claude/settings.json`, `~/.codex/config.toml`, `~/.pi/agent/settings.json`, Antigravity plugin manifest) | Corrupting or widening permissions on a user config file, disabling a third-party `statusLine` without backup, following a symlink outside the user's home |
-| Binary installer (`scripts/install.sh`, `scripts/ensure-binary.*`, `adapters/pi/binary.ts`) | GitHub release artifacts and `AGENT_HUD_MIRRORS` endpoints | Executing a binary whose SHA-256 does not match the signed `checksums.txt`, or a mirror that can bypass verification |
+| Binary installer (`scripts/install.sh`, `scripts/ensure-binary.*`, `adapters/pi/binary.ts`) | GitHub release artifacts and `AGENT_HUD_MIRRORS` endpoints | Executing a binary whose SHA-256 does not match the digest embedded in the installer (from the release's `checksums.txt`) or the one the user passed explicitly, or a mirror that can bypass verification |
 | Custom segments / user config | Global `~/.config/agent-hud/*` and per-project `.agent-hud.jsonc` | A project-level config in a cloned repository defining an executable `customSegments` command (this is blocked by design — see below), or a config value reaching the shell unquoted |
 | MCP server (`agent-hud mcp`) | Tool-call requests from the host | Reading files outside the configured workspace |
 
@@ -59,11 +59,18 @@ review:
 
 - **Fail-closed binary verification.** Every downloaded `agent-hud` binary must
   match the SHA-256 published in the release's `checksums.txt`; the installer
-  aborts on mismatch. Mirrors are **opt-in** (`AGENT_HUD_MIRRORS`) and never
-  bypass verification.
+  aborts on mismatch. The release is **not signed** — the digest is embedded
+  into the installer by the release workflow (`bump-version.py --embed-checksums`)
+  and the installer compares against that embedded table, or against a digest
+  the user passes explicitly. Mirrors are **opt-in** (`AGENT_HUD_MIRRORS`) and
+  never bypass verification.
 - **Render is escape-free.** All text that originates from the host or the
-  transcript is passed through `layout.SanitizeText` before emission; hyperlink
-  targets are restricted to `file:` and `https:` schemes.
+  transcript is passed through `layout.SanitizeText` before emission. Hyperlink
+  targets are restricted per output format: the ANSI emitter (`ansi.SanitizeURL`,
+  used by every subprocess host) allows only `file:` and `https:`; the UiTree
+  emitter for Codex (`sanitizeCodexLinkHref`) allows only absolute `http:` and
+  `https:` with a non-empty host and no userinfo, and downgrades `file:` to
+  plain text. A change to either allowlist is a security-relevant change.
 - **Wiring never overwrites without a backup.** Replacing a foreign
   `statusLine` / `status_line_provider` requires `--replace`, writes a backup
   first, and restores it on failure. Edited TOML is validated in memory before

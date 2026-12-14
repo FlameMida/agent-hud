@@ -229,7 +229,8 @@ agent-hud unwire --host <claude|agy|pi|codex>
 
 ```sh
 # 1. レース検出付き全テスト（AST ヘキサゴナル境界チェックを含む）
-CGO_ENABLED=0 go test -race ./...
+CGO_ENABLED=1 go test -race -shuffle=on -count=1 ./...   # -race needs cgo (same as ci.yml)
+CGO_ENABLED=0 go test -shuffle=on -count=1 ./...          # static build, as released
 
 # 2. 静的解析
 CGO_ENABLED=0 go vet ./...

@@ -229,7 +229,8 @@ Requires **Go 1.27+**. All tests, architecture boundary checks, and cross-platfo
 
 ```sh
 # 1. Run the full test suite with race detector (includes AST hexagonal boundary guard)
-CGO_ENABLED=0 go test -race ./...
+CGO_ENABLED=1 go test -race -shuffle=on -count=1 ./...   # -race needs cgo (same as ci.yml)
+CGO_ENABLED=0 go test -shuffle=on -count=1 ./...          # static build, as released
 
 # 2. Run static analysis
 CGO_ENABLED=0 go vet ./...

@@ -229,7 +229,8 @@ agent-hud unwire --host <claude|agy|pi|codex>
 
 ```sh
 # 1. 執行完整競態測試（含 AST 六邊形架構邊界守門測試）
-CGO_ENABLED=0 go test -race ./...
+CGO_ENABLED=1 go test -race -shuffle=on -count=1 ./...   # -race needs cgo (same as ci.yml)
+CGO_ENABLED=0 go test -shuffle=on -count=1 ./...          # static build, as released
 
 # 2. 執行靜態分析
 CGO_ENABLED=0 go vet ./...

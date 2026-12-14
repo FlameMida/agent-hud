@@ -6,6 +6,44 @@ This project adheres to [Semantic Versioning](https://semver.org/) and [Conventi
 
 ## [Unreleased]
 
+### English
+
+#### Fixed
+
+- **CLI hot path**: `main.go` now routes through `cli.Run`, so `render` / `daemon` / `mcp` build only the render dependency graph on every statusline refresh instead of the full preview/config/doctor/wire/inspect/TUI graph. `extractHostFlag` and `runRender` now parse the same flag set: `render <positional> --host X` and `--host=X --unknown --host Y` resolve the host exactly as `flag.Parse` does instead of preloading the wrong normalizer and blanking the statusline.
+- **Codex `config.toml` editor**: inline-table edits splice only the edited key's bytes (sibling separators, spacing and key order are preserved); a replaced owned key keeps its indentation and trailing comment, including when the value's closing bracket shares its line with the last element (`"mcp"]  # note`); multi-line strings/arrays/inline tables are scanned with a real TOML lexer state so `x = 1` inside a string is never mistaken for an assignment; shapes the editor cannot splice safely are refused with an error naming the blocking form instead of corrupting the file; mixed LF/CRLF documents keep each line's own terminator.
+- **Codex `unwire`**: refuses (exit `2`, file untouched, backup kept) when agent-hud's `tui.status_line_provider` or `[mcp_servers.agent-hud]` would survive the edit because the key sits inside a multi-line construct — previously it deleted the MCP server and exited `0` while the provider still pointed at it. When the previous provider cannot be restored because `tui` was redefined as a non-table, agent-hud's keys are still removed, the backup is kept, and the CLI now prints a `warning:` on stderr naming the backup path instead of a bare `unwired codex`.
+- **Install scripts**: download mirrors are opt-in. `ensure-binary.sh/.ps1` no longer ship third-party proxies as a default route; set `AGENT_HUD_MIRRORS="https://mirror.example"` to enable fallbacks. SHA-256 verification stays mandatory on every path.
+- `TestSessionSnapshotDedupeCap20AndPrune24h` used a hard-coded date that had already passed and failed on `main`; it now derives its base time from the clock.
+- Docs: `CONTRIBUTING.md` and the five READMEs ran the race detector with `CGO_ENABLED=0`, which fails on Linux (`-race requires cgo`); the command now matches `ci.yml` (`CGO_ENABLED=1`). `SECURITY.md` no longer describes `checksums.txt` as signed (the release has no signing step; the installer compares against the digest embedded by the release workflow) and lists the hyperlink scheme allowlist per output format (ANSI: `file:`/`https:`; Codex UiTree: absolute `http`/`https` only).
+
+#### Added
+
+- `SECURITY.md` and `CONTRIBUTING.md`.
+- Mutation-verified tests for the ANSI emitter (SGR reset pairing, grapheme-aware truncation, OSC-8 URL smuggling), the transcript collector (malformed lines, partial trailing line, validated-cursor resume, context cancellation) and the Pi extension's host-alias contract; a strict TOML 1.0 fuzz oracle for the Codex editor (`pelletier/go-toml/v2`, test scope only) with a comment-preservation oracle.
+- CI: all third-party actions pinned to full commit SHAs; `golangci-lint`, `govulncheck` and `benchstat` pinned to fixed versions; `release.yml` runs the same lint and vulnerability gates as CI before tagging.
+
+---
+
+### 简体中文
+
+#### 修复
+
+- **CLI 热路径**：`main.go` 改为经由 `cli.Run` 分发，`render` / `daemon` / `mcp` 每次状态栏刷新只构建渲染依赖图，不再构建完整的 preview/config/doctor/wire/inspect/TUI 图。`extractHostFlag` 与 `runRender` 共用同一份 flag 定义：`render <位置参数> --host X`、`--host=X --unknown --host Y` 现在按 `flag.Parse` 的语义解析宿主，不会再预载错误的 normalizer 导致状态栏空白。
+- **Codex `config.toml` 编辑器**：行内表只拼接被编辑键的字节（兄弟键的分隔符、空格与顺序全部保留）；被替换的自有键保留缩进与行尾注释，包括闭括号与末元素同行的写法（`"mcp"]  # note`）；多行字符串/数组/行内表用真正的 TOML 词法状态扫描，字符串内的 `x = 1` 不会再被当成赋值；无法安全拼接的形态会明确拒绝并指出阻塞形态，而不是损坏文件；混合 LF/CRLF 的文档逐行保留各自的换行符。
+- **Codex `unwire`**：当 agent-hud 的 `tui.status_line_provider` 或 `[mcp_servers.agent-hud]` 因位于多行结构内而无法删除时，现在会拒绝（退出码 `2`、文件不变、备份保留）——此前它会删掉 MCP 服务并返回 `0`，而 provider 仍指向它。当 `tui` 被改成非表形态导致旧 provider 无法放回时，agent-hud 的键仍会移除、备份保留，CLI 会在 stderr 打印带备份路径的 `warning:`，而不是只显示 `unwired codex`。
+- **安装脚本**：下载镜像改为显式开启。`ensure-binary.sh/.ps1` 不再默认把下载导向第三方代理；设置 `AGENT_HUD_MIRRORS="https://mirror.example"` 才启用回退。所有路径仍强制校验 SHA-256。
+- `TestSessionSnapshotDedupeCap20AndPrune24h` 使用了已过期的硬编码日期，在 `main` 上已经失败；现在从时钟取基准时间。
+- 文档：`CONTRIBUTING.md` 与五份 README 的竞态检测命令写成了 `CGO_ENABLED=0`，在 Linux 上会直接失败（`-race requires cgo`）；现在与 `ci.yml` 一致（`CGO_ENABLED=1`）。`SECURITY.md` 不再把 `checksums.txt` 描述为已签名（发布流程没有签名步骤；安装器比对的是发布工作流嵌入的摘要），并按输出格式分别列出超链接协议白名单（ANSI：`file:`/`https:`；Codex UiTree：仅绝对 `http`/`https`）。
+
+#### 新增
+
+- `SECURITY.md` 与 `CONTRIBUTING.md`。
+- ANSI 发射器（SGR 重置配对、字素簇感知截断、OSC-8 URL 走私）、transcript 收集器（畸形行、末尾半行、校验游标后续读、上下文取消）与 Pi 扩展宿主别名契约的变异验证测试；Codex 编辑器的严格 TOML 1.0 fuzz 校验器（`pelletier/go-toml/v2`，仅测试作用域）与注释保留校验器。
+- CI：所有第三方 Action 固定到完整 commit SHA；`golangci-lint`、`govulncheck`、`benchstat` 固定版本；`release.yml` 在打 tag 前跑与 CI 相同的 lint 与漏洞扫描门禁。
+
+---
+
 ## [v1.0.0] - 2026-12-08
 
 ### English
