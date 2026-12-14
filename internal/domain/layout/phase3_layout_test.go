@@ -586,3 +586,46 @@ func TestApplyVerticalBudgetSevenBoundariesAndDurationDenoise(t *testing.T) {
 		}
 	}
 }
+
+func TestWholeLineGuardSingleRightSegmentAndCrossSpanGrapheme(t *testing.T) {
+	b := layout.NewBuilder(multiLocaleStubTranslator{})
+
+	// 1. Single right-only segment on tiny contentWidth=3 must truncate rather than drop the whole row.
+	profRight, _ := config.PresetProfile("full")
+	profRight.Layout.PaddingLeft = intP(0)
+	profRight.Layout.PaddingRight = intP(0)
+	profRight.Layout.Rows = []config.RowSpec{{Right: []string{"model"}}}
+	irRight := b.Build(hud.CanonicalState{
+		HostID: "claude",
+		Model:  hud.ModelInfo{DisplayName: "Opus 4.6 Extra Long"},
+	}, profRight, 3)
+	if len(irRight.Rows) != 1 || len(irRight.Rows[0].Right) != 1 {
+		t.Fatalf("single right-only segment should be truncated, not dropped: rows=%+v", irRight.Rows)
+	}
+	if w := layout.MeasureVisibleWidth(renderIRRowPlain(irRight.Rows[0], irRight.Separator, irRight.AlignMode)); w > 3 || w == 0 {
+		t.Fatalf("single right-only segment width = %d, want 1..3 (row=%+v)", w, irRight.Rows[0])
+	}
+
+	// 2. Cross-span grapheme expansion ("⚠" width 1 + "\uFE0F" width 0 -> joined width 2) on contentWidth=1
+	//    must NOT bypass truncateSegmentToBudget early return.
+	profCross, _ := config.PresetProfile("full")
+	profCross.Layout.PaddingLeft = intP(0)
+	profCross.Layout.PaddingRight = intP(0)
+	profCross.Layout.Rows = []config.RowSpec{{Left: []string{"context"}}}
+	profCross.Metrics.Default.ValueFormat = "none"
+	profCross.Metrics.Default.BarStyle = "bar"
+	profCross.Metrics.Default.BarWidth = 2
+	profCross.Metrics.Default.NarrowBarWidth = 2
+	profCross.Metrics.Default.BarFilled = "⚠"
+	profCross.Metrics.Default.BarEmpty = "\uFE0F"
+	irCross := b.Build(hud.CanonicalState{
+		HostID:  "claude",
+		Context: hud.MetricRatio{UsedPct: 50, HasPct: true},
+	}, profCross, 1)
+	for i, r := range irCross.Rows {
+		plain := renderIRRowPlain(r, irCross.Separator, irCross.AlignMode)
+		if w := layout.MeasureVisibleWidth(plain); w > 1 {
+			t.Fatalf("cross-span grapheme row %d exceeded contentWidth=1: width=%d plain=%q spans=%+v", i, w, plain, r.Left)
+		}
+	}
+}

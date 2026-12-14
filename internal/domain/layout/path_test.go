@@ -163,3 +163,53 @@ func TestFormatSmartPathFourStylesCrossPlatformGuardsAndPrivacy(t *testing.T) {
 		}
 	})
 }
+
+func TestFormatSmartPathTailEqualAndLessThanDepthL1Abbreviation(t *testing.T) {
+	home := "/Users/maverick"
+
+	// 1. len(segs) == depth (2 == 2): L0 "workspace/MDM" (13 > 10) -> L1 "w/MDM" (5 <= 10), NO spurious ~/ anchor.
+	gotEq, sensEq := layout.FormatSmartPath(
+		"/Users/maverick/workspace/MDM",
+		home,
+		config.PathSpec{Style: "tail", Depth: intP(2), MaxLength: intP(10)},
+		10,
+		false,
+	)
+	if sensEq || gotEq != "w/MDM" {
+		t.Errorf("tail len==depth L1: got (%q, %v), want (w/MDM, false)", gotEq, sensEq)
+	}
+
+	// 2. len(segs) < depth (3 < 4): L0 "~/workspace/apps/MDM" (20 > 14) -> L1 stops at first <= 14: "~/w/apps/MDM" (12 <= 14).
+	gotLess, sensLess := layout.FormatSmartPath(
+		"/Users/maverick/workspace/apps/MDM",
+		home,
+		config.PathSpec{Style: "tail", Depth: intP(4), MaxLength: intP(14)},
+		14,
+		false,
+	)
+	if sensLess || gotLess != "~/w/apps/MDM" {
+		t.Errorf("tail len<depth L1: got (%q, %v), want (~/w/apps/MDM, false)", gotLess, sensLess)
+	}
+
+	// 3. len(segs) == depth still over limit after L1 -> L3/L4 without re-introducing ~/ anchor.
+	gotEqL3, _ := layout.FormatSmartPath(
+		"/Users/maverick/workspace/very-long-leaf",
+		home,
+		config.PathSpec{Style: "tail", Depth: intP(2), MaxLength: intP(16)},
+		16,
+		false,
+	)
+	if gotEqL3 != "w/very-long-leaf" {
+		t.Errorf("tail len==depth L1 exact fit: got %q, want w/very-long-leaf", gotEqL3)
+	}
+	gotEqL4, _ := layout.FormatSmartPath(
+		"/Users/maverick/workspace/very-long-leaf",
+		home,
+		config.PathSpec{Style: "tail", Depth: intP(2), MaxLength: intP(15)},
+		15,
+		false,
+	)
+	if gotEqL4 != "very-long-leaf" {
+		t.Errorf("tail len==depth L4 without anchor: got %q, want very-long-leaf", gotEqL4)
+	}
+}

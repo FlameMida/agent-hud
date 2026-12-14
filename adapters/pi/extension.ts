@@ -395,6 +395,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
         hasExtensionStatus: extStatus.hasVisible,
       });
 
+      let supersededByLayoutGen = false;
       try {
         const res = await c.render({
           sessionId: state.sessionId,
@@ -408,6 +409,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
           return;
         }
         if (reqLayoutGen !== layoutGeneration) {
+          supersededByLayoutGen = true;
           dirty = true;
           return;
         }
@@ -436,7 +438,9 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
         }
       } finally {
         if (reqGen === sessionGeneration) {
-          initialRenderPending = false;
+          if (!supersededByLayoutGen || !isTuiActive || surface === "off") {
+            initialRenderPending = false;
+          }
           inFlight = false;
           if (dirty && isTuiActive && surface !== "off") {
             dirty = false;

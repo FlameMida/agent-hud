@@ -662,8 +662,8 @@ func TestInspectServiceRelativeAbsIdentityHMACAndNoWorkspaceLocale(t *testing.T)
 	if err != nil {
 		t.Fatalf("Render dot in projA: %v", err)
 	}
-	if !strings.Contains(stripPhase3ANSI(string(outA)), "1") {
-		t.Fatalf("projA dot render missing 1 rule count: %s", stripPhase3ANSI(string(outA)))
+	if !strings.Contains(stripPhase3ANSI(string(outA)), "rules:1") {
+		t.Fatalf("projA dot render missing rules:1 count: %s", stripPhase3ANSI(string(outA)))
 	}
 	// Check persisted snapshot saved absolute projA!
 	snapDotA, ok := sessionSnap.LoadLatest("claude", "sess-dot-a")
@@ -696,8 +696,9 @@ func TestInspectServiceRelativeAbsIdentityHMACAndNoWorkspaceLocale(t *testing.T)
 	if err != nil {
 		t.Fatalf("Render dot in projB: %v", err)
 	}
-	if !strings.Contains(stripPhase3ANSI(string(outB)), "2") {
-		t.Fatalf("projB dot render should see 2 rules (not projA cached 1): %s", stripPhase3ANSI(string(outB)))
+	plainB := stripPhase3ANSI(string(outB))
+	if !strings.Contains(plainB, "rules:2") || strings.Contains(plainB, "rules:1") {
+		t.Fatalf("projB dot render should see rules:2 (not projA cached rules:1): %s", plainB)
 	}
 
 	// Inspecting projA's "." snapshot from projB must NOT read projB's locale="ja"!
@@ -845,6 +846,7 @@ func TestDoctorServiceSevenSmokeStatesAndFrozenRootUiTreeProtocol(t *testing.T) 
 		{"badge_empty_children", `{"type":"badge","children":[]}`},
 		{"icon_invalid_name", `{"type":"icon","props":{"name":"invalid"}}`},
 		{"row_gap_exceeds_js_safe_int", `{"type":"row","props":{"gap":9007199254740992},"children":[]}`},
+		{"row_gap_huge_exponent_dos_guard", `{"type":"row","props":{"gap":1e10000000},"children":[]}`},
 		{"list_with_null_child", `{"type":"list","children":[null]}`},
 		{"link_file_scheme", `{"type":"link","props":{"href":"file:///tmp/x"},"children":[]}`},
 	}

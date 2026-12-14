@@ -662,4 +662,58 @@ test("Phase 3: height sync capping, SGR visibleWidth guard, blank SGR setStatus,
     assert.equal(seenPayloads.at(-1)?.has_extension_status, true, "visible setStatus must report has_extension_status=true");
     await host.emit("session_shutdown", { reason: "quit" });
   }
+
+  // 5. Initial render superseded mid-flight by layoutGeneration bump must NOT flash modelLabel fallback before retry lands.
+  {
+    let reqCount = 0;
+    let resolveFirst!: (val: any) => void;
+    let resolveSecond!: (val: any) => void;
+    const host = makeMockPiHost("tui");
+    const client = {
+      async render() {
+        reqCount++;
+        if (reqCount === 1) {
+          return await new Promise((r) => {
+            resolveFirst = r;
+          });
+        }
+        return await new Promise((r) => {
+          resolveSecond = r;
+        });
+      },
+      disconnect() {},
+      isConnected: () => true,
+      getStatus: () => ({ connected: true, socketPath: "/tmp/s", version: "2.0.0", pid: 1, binaryMissing: false }),
+    };
+
+    const ext = createAgentHudExtension({
+      truncateToWidth: testTruncateToWidth,
+      visibleWidth,
+      clientFactory: () => client,
+      resolveBinary: () => "/bin/agent-hud",
+    });
+    ext(host.pi);
+    await host.emit("session_start", { reason: "startup" });
+    await new Promise((r) => setTimeout(r, 15));
+    const footer = host.getFooter().instance;
+    // Trigger width change while first IPC render is in flight (bumps layoutGeneration).
+    assert.deepEqual(footer.render(100), [], "initial pending render returns [] before first settle");
+    assert.deepEqual(footer.render(90), [], "layoutGeneration bump while first render in flight keeps []");
+
+    // Resolve stale first response -> must be discarded AND keep initialRenderPending=true (no modelLabel flash).
+    resolveFirst({ ok: true, width: 100, elapsedMs: 1, lines: ["STALE_100"] });
+    await new Promise((r) => setTimeout(r, 5));
+    assert.deepEqual(
+      footer.render(90),
+      [],
+      "superseded initial render must NOT flash modelLabel fallback before rescheduled render lands",
+    );
+
+    // Wait for rescheduled render to start and resolve it.
+    await new Promise((r) => setTimeout(r, 40));
+    resolveSecond({ ok: true, width: 90, elapsedMs: 1, lines: ["FRESH_90"] });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(footer.render(90), ["FRESH_90"]);
+    await host.emit("session_shutdown", { reason: "quit" });
+  }
 });

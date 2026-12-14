@@ -194,7 +194,7 @@ func compressPath(anchor string, kind pathKind, segs []string, style string, dep
 		return TruncateVisible(leaf, limit, ell)
 
 	case "tail":
-		if len(segs) > depth {
+		if len(segs) >= depth {
 			tailSegs := append([]string(nil), segs[len(segs)-depth:]...)
 			cand := strings.Join(tailSegs, "/")
 			if MeasureVisibleWidth(cand) <= limit {
@@ -218,16 +218,18 @@ func compressPath(anchor string, kind pathKind, segs []string, style string, dep
 			// L4: leaf truncated
 			return TruncateVisible(leaf, limit, ell)
 		}
-		// Fewer or equal segments than depth: render with no anchor when exact depth, or full when < depth.
-		tailSegs := append([]string(nil), segs...)
-		var cand string
-		if len(segs) == depth {
-			cand = strings.Join(tailSegs, "/")
-		} else {
-			cand = joinPath(anchor, kind, tailSegs)
-		}
+		// Fewer segments than depth: preserve anchor and follow L0 -> L1 -> L2 -> L3 -> L4.
+		cur := append([]string(nil), segs...)
+		cand := joinPath(anchor, kind, cur)
 		if MeasureVisibleWidth(cand) <= limit {
 			return cand
+		}
+		for i := 0; i < len(cur)-1; i++ {
+			cur[i] = abbreviateSegment(cur[i])
+			cand = joinPath(anchor, kind, cur)
+			if MeasureVisibleWidth(cand) <= limit {
+				return cand
+			}
 		}
 		return compressFallbackL2L3L4(anchor, kind, segs, leaf, limit, ell)
 

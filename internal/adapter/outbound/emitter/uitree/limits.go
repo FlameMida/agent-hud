@@ -595,17 +595,84 @@ func applyWidthAwareEllipsis(root *element, ellipsis string, effWidth int) {
 
 		// Preceding segments already consume >= effWidth - ellW; drop the trailing segment + separator and retry.
 		if !dropLastLeafOrRow(targetRow) {
-			// Only one leaf left; hard-fit it to effWidth.
+			// Only one surviving element/segment left (possibly a multi-run roleSegment/roleBar whose
+			// preceding runs already exceed effWidth - ellW): flatten into a single text node and
+			// hard-fit strictly to effWidth so the row width invariant holds unconditionally.
+			flatText := collectPlainText(targetRow)
+			var fitted string
 			if effWidth >= ellW {
-				prefix := truncateGraphemesByWidth(*lastLeaf, effWidth-ellW)
-				*lastLeaf = prefix + ellipsis
+				prefix := truncateGraphemesByWidth(flatText, effWidth-ellW)
+				fitted = prefix + ellipsis
 			} else {
-				*lastLeaf = layout.TruncateVisible(*lastLeaf, effWidth, ellipsis)
+				fitted = layout.TruncateVisible(flatText, effWidth, ellipsis)
 			}
+			tp := firstTextProps(targetRow)
+			targetRow.Children = []uiChild{{elem: &element{
+				Type:      "text",
+				Role:      roleGeneric,
+				TextProps: tp,
+				Children:  []uiChild{{text: fitted}},
+			}}}
 			return
 		}
 		stripOrphanSeparators(targetRow)
 	}
+}
+
+func collectPlainText(el *element) string {
+	if el == nil {
+		return ""
+	}
+	var sb strings.Builder
+	var walk func(e *element)
+	walk = func(e *element) {
+		if e == nil {
+			return
+		}
+		gap := 0
+		if e.Type == "row" && e.RowProps != nil && e.RowProps.Gap > 0 {
+			gap = e.RowProps.Gap
+		}
+		emitted := 0
+		for _, ch := range e.Children {
+			if ch.elem != nil {
+				if emitted > 0 && gap > 0 {
+					sb.WriteString(strings.Repeat(" ", gap))
+				}
+				walk(ch.elem)
+				emitted++
+			} else if ch.text != "" {
+				if emitted > 0 && gap > 0 {
+					sb.WriteString(strings.Repeat(" ", gap))
+				}
+				sb.WriteString(ch.text)
+				emitted++
+			}
+		}
+	}
+	walk(el)
+	return sb.String()
+}
+
+func firstTextProps(el *element) *textProps {
+	if el == nil {
+		return nil
+	}
+	if el.Type == "text" {
+		if el.TextProps == nil {
+			return nil
+		}
+		cp := *el.TextProps
+		return &cp
+	}
+	for _, ch := range el.Children {
+		if ch.elem != nil {
+			if p := firstTextProps(ch.elem); p != nil {
+				return p
+			}
+		}
+	}
+	return nil
 }
 
 func findLastSurvivingRow(root *element) *element {

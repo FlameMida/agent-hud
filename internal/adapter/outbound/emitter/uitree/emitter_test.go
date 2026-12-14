@@ -623,3 +623,54 @@ func isValidCodexColor(c string) bool {
 	}
 	return false
 }
+
+func TestUiTreeSingleSurvivingMultiSpanSegmentEllipsisFitsEffWidth(t *testing.T) {
+	e := uitree.NewEmitter()
+	theme := config.DefaultTheme()
+
+	// Construct 90 rows where EVERY row is a legal 8-col single multi-span roleSegment
+	// ("12345678" width 8 + "\u200B" width 0 = 8 cols).
+	// When >256 nodes triggers pruning, the last surviving row has otherW=8, availForLeaf=0 < ellW=1:
+	// dropLastLeafOrRow refuses to enter roleSegment, so fallback must flatten and fit <= 8 cols!
+	rows := make([]layout.RowNode, 90)
+	for i := range rows {
+		rows[i] = layout.RowNode{
+			Left: []layout.SegmentNode{{
+				ID: fmt.Sprintf("ctx%d", i),
+				Spans: []layout.Span{
+					{Kind: layout.SpanText, Text: "12345678", Role: layout.RoleModel},
+					{Kind: layout.SpanText, Text: "\u200B", Role: layout.RoleNumber},
+				},
+			}},
+		}
+	}
+	ir := layout.LayoutIR{
+		HostVersion:  "0.174.0",
+		HostWidth:    8,
+		ContentWidth: 8,
+		Separator:    " │ ",
+		Rows:         rows,
+	}
+	raw, err := e.Emit(ir, theme, 8)
+	if err != nil {
+		t.Fatalf("Emit: %v", err)
+	}
+	stats, err := uitree.MeasureTree(raw)
+	if err != nil {
+		t.Fatalf("MeasureTree: %v", err)
+	}
+	if stats.JSONBytes > uitree.MaxJSONBytes || stats.NonNullNodes > uitree.MaxNodes ||
+		stats.MaxDepth > uitree.MaxDepth || stats.LeafUTF8Bytes > uitree.MaxLeafUTF8Bytes {
+		t.Fatalf("hard limits exceeded: %+v", stats)
+	}
+	var tree any
+	if err := json.Unmarshal(raw, &tree); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if maxW := logicalUiTreeMaxRowWidth(tree); maxW > 8 {
+		t.Fatalf("single surviving multi-span segment with ellipsis exceeded effWidth 8: maxRowWidth=%d json=%s", maxW, string(raw))
+	}
+	if !strings.Contains(string(raw), `"1234567…"`) {
+		t.Fatalf("expected flattened 8-col ellipsis \"1234567…\" on last surviving row, got: %s", string(raw))
+	}
+}

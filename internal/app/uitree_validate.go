@@ -6,6 +6,7 @@ import (
 	"io"
 	"math/big"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -220,7 +221,27 @@ func isNonNegJSSafeInt(v any) bool {
 	if !ok {
 		return false
 	}
-	r, ok := new(big.Rat).SetString(num.String())
+	raw := num.String()
+	// Pre-check huge exponents before big.Rat allocation to prevent CPU/memory DoS
+	// on inputs such as 1e10000000 while still allowing zero significands like 0e100.
+	if idx := strings.IndexAny(raw, "eE"); idx >= 0 {
+		mantissa := raw[:idx]
+		expStr := raw[idx+1:]
+		nonZeroMantissa := false
+		for i := 0; i < len(mantissa); i++ {
+			if mantissa[i] >= '1' && mantissa[i] <= '9' {
+				nonZeroMantissa = true
+				break
+			}
+		}
+		if nonZeroMantissa {
+			expVal, err := strconv.Atoi(expStr)
+			if err != nil || expVal < -30 || expVal > 30 {
+				return false
+			}
+		}
+	}
+	r, ok := new(big.Rat).SetString(raw)
 	if !ok || !r.IsInt() {
 		return false
 	}

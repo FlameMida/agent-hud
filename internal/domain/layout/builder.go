@@ -503,10 +503,14 @@ func enforceWholeLineWidthGuard(left, right []SegmentNode, contentWidth int, sep
 		segW := segmentVisibleWidth(*target)
 		newBudget := segW - excess
 		if newBudget <= 0 {
-			if len(right) > 0 {
+			if len(right) > 1 || (len(right) == 1 && len(left) > 0) {
 				right = right[:len(right)-1]
 			} else if len(left) > 1 {
 				left = left[:len(left)-1]
+			} else if len(right) == 1 {
+				// Last surviving right-only segment at tiny contentWidth: hard truncate plain text to contentWidth.
+				right[0] = truncateSegmentToBudget(right[0], contentWidth, ellipsis)
+				return left, right
 			} else {
 				// Last surviving segment at tiny contentWidth: hard truncate plain text to contentWidth.
 				left[0] = truncateSegmentToBudget(left[0], contentWidth, ellipsis)
@@ -523,7 +527,7 @@ func truncateSegmentToBudget(seg SegmentNode, maxCols int, ellipsis string) Segm
 	if maxCols <= 0 {
 		return SegmentNode{ID: seg.ID}
 	}
-	if segmentVisibleWidth(seg) <= maxCols {
+	if segmentVisibleWidth(seg) <= maxCols && MeasureVisibleWidth(rowPlainText([]SegmentNode{seg}, nil, "", "flow", 0)) <= maxCols {
 		return seg
 	}
 	if len(seg.Spans) == 1 {
