@@ -32,18 +32,21 @@ import (
 // bound only stops a decoder that keeps rejecting a document we no longer know how to change.
 const maxPasses = 64
 
-// maxRepairWork bounds the work of the repair, in bytes read. The engine is charged for what it
-// reads beyond what earlier passes already saw: it always stops at the FIRST offending leaf, so
-// after a repair it reads on from about where it stopped, and the engine passes over a document
-// cost one read of it whatever the number of bad leaves. A walk is charged two bytes per byte, a
-// plain decode three (it reads on after an error and is the slowest read). Copying bytes for a
-// splice is not charged: it is a copy, not a read.
+// maxRepairWork bounds the work of the repair, in bytes read. Every pass is charged what it really
+// reads. The engine always stops at the FIRST offending leaf and has no resume position: after a
+// repair it decodes the document again from byte 0, so each engine pass is charged what it read
+// before it stopped (up to the whole document), and the engine passes over a document with N bad
+// leaves cost N partial reads, not one. A walk is charged two bytes per byte, a plain decode three
+// (it reads on after an error and is the slowest read). Copying bytes for a splice is not charged:
+// it is a copy, not a read.
 //
-// The bound is what a document may cost at most: maxPasses repairs, each followed by a plain
-// decode, over a document of up to 4 MiB (the status line's cap on a host's payload), plus the
-// walks and decodes of a document that cannot be repaired. A host's payload, a few kilobytes,
-// never comes near it; only a document of many megabytes with dozens of bad leaves does, and such
-// a document is then reported with the decoder's error instead of being read a hundred times.
+// The bound is what a document may cost at most: at most maxPasses engine passes, each reading up
+// to the whole document, and one plain decode. Over a document of up to 4 MiB (the status line's
+// cap on a host's payload) that is 64 x 4 MiB + 3 x 4 MiB, about 268 MiB, well inside this bound,
+// so the budget never cuts a payload that passes the stdin cap on the engine path: only the pass
+// bound stops it. It is the walk path that can reach the budget, with a document of a few megabytes
+// whose repair needs dozens of walk passes (each a walk, a plain decode and two engine stops), and
+// such a document is then reported with the decoder's error instead of being read on.
 //
 // It is a variable for the tests alone, which lower it to see the bound act; nothing else writes it.
 var maxRepairWork int64 = 1 << 30
@@ -191,9 +194,8 @@ type repairer struct {
 	// enough; nil stands for a plain decode into fresh.
 	decide   func(cur []byte) error
 	edits    int
+	passes   int // engine passes of the engine loop: one per bad leaf, plus the clean pass (see correct)
 	work     int64
-	read     int64   // how far, in raw's coordinates, the engine has read so far
-	shift    int64   // len(cur) - len(raw): how cur's coordinates moved after the splices
 	rejected []int64 // leaves a walk tried in vain, by end offset
 	unsolved error
 }
@@ -208,18 +210,21 @@ func newRepairer(t reflect.Type) *repairer {
 func (r *repairer) correct(raw []byte) []byte {
 	cur := raw
 	// The engine drives: it stops at the first leaf it cannot represent and says exactly where
-	// that leaf is, so one pass costs one partial decode and a splice.
+	// that leaf is, so one pass costs one partial decode and a splice. It has no resume position:
+	// the next pass decodes from byte 0 again, so every pass is charged what it read on its own,
+	// and N bad leaves cost N reads of the document up to the Nth leaf (see maxRepairWork). The
+	// pass after the last splice finds the document clean and reads all of it; at the pass bound
+	// the loop stops before that pass.
 	for r.edits < maxPasses && r.work < maxRepairWork {
 		serr, _ := engineError(cur, r.empty())
-		// What the engine read of this pass beyond what earlier passes had already seen. A position
-		// in cur is a position in raw moved by the splices made so far (shift is len(cur)-len(raw)),
-		// so the passes together are charged exactly one read of raw, whatever they changed.
+		r.passes++
+		// What this pass read: everything up to the offending leaf, or the whole document when it
+		// decodes or the engine stops on something that is not a numeric leaf.
 		at := int64(len(cur))
 		if serr != nil {
 			at = serr.ByteOffset
 		}
-		r.work += max(at-r.shift-r.read, 0)
-		r.read = at - r.shift
+		r.work += at
 		problem, ok := engineProblem(cur, serr)
 		if !ok {
 			// The engine stopped on something that is not a numeric leaf, or decodes the document:
@@ -230,7 +235,6 @@ func (r *repairer) correct(raw []byte) []byte {
 		if !ok {
 			break
 		}
-		r.shift += int64(len(fixed)) - int64(len(cur))
 		cur, r.edits = fixed, r.edits+1
 	}
 
@@ -277,7 +281,7 @@ func (r *repairer) empty() any {
 // engineError decodes cur into a fresh value the way the plain decoder does, but with the engine
 // reporting: the decode stops at the first problem. It returns that problem with its position,
 // or a nil serr when the document decodes or the problem is not a semantic one. What the engine
-// read is charged; unlike the engine loop, the walk has no earlier read to count from.
+// read is charged in full, exactly as the engine loop charges its own passes.
 func (r *repairer) engineError(cur []byte) (*jsonv2.SemanticError, error) {
 	serr, err := engineError(cur, r.empty())
 	if serr != nil {

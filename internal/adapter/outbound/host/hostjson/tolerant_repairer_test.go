@@ -701,8 +701,10 @@ func TestSettleUsesTheDecidingDecodeOnce(t *testing.T) {
 }
 
 // TestRepairWorkIsChargedPerRead pins the repairer's accounting in its own units, with the
-// numbers derived rather than measured: an engine pass is charged what it reads beyond what
-// earlier passes saw, a walk two bytes per byte of the document, a plain decode three.
+// numbers derived rather than measured: every engine pass is charged what it read before it
+// stopped (it decodes from byte 0 again after every splice, so the pass that finds a document
+// clean is charged the whole document), a walk two bytes per byte of the document, a plain decode
+// three.
 func TestRepairWorkIsChargedPerRead(t *testing.T) {
 	type padded struct {
 		F string           `json:"f"`
@@ -727,42 +729,43 @@ func TestRepairWorkIsChargedPerRead(t *testing.T) {
 		M map[int64]int64 `json:"m"`
 	}
 	for _, tc := range []struct {
-		name string
-		typ  reflect.Type
-		raw  string
-		work int64
-		why  string
+		name   string
+		typ    reflect.Type
+		raw    string
+		work   int64
+		passes int // engine passes of the engine loop (see repairer.passes); the walk's engine calls are not counted
+		why    string
 	}{
 		{
-			name: "engine: one leaf", typ: reflect.TypeFor[plain](), raw: `{"k":{"a":1.5}}`, work: 63,
-			why: "the whole document once (15) and one plain decode of the result (3 x 16)",
+			name: "engine: one leaf", typ: reflect.TypeFor[plain](), raw: `{"k":{"a":1.5}}`, work: 74, passes: 2,
+			why: "one pass up to the leaf (10), one pass over the repaired document that finds it clean (16) and one plain decode of the result (3 x 16)",
 		},
 		{
-			name: "engine: two leaves", typ: reflect.TypeFor[plain](), raw: `{"k":{"a":1.5,"b":2.5}}`, work: 98,
-			why: "the whole document once (23) and one plain decode of the result (3 x 25)",
+			name: "engine: two leaves", typ: reflect.TypeFor[plain](), raw: `{"k":{"a":1.5,"b":2.5}}`, work: 129, passes: 3,
+			why: "up to the first leaf (10), from the start up to the second (19), from the start over the repaired document (25) and one plain decode of the result (3 x 25)",
 		},
 		{
-			name: "engine: a whole number kept", typ: reflect.TypeFor[plain](), raw: `{"k":{"a":50000.0}}`, work: 70,
-			why: "the document once (19) and one plain decode of the shorter result (3 x 17)",
+			name: "engine: a whole number kept", typ: reflect.TypeFor[plain](), raw: `{"k":{"a":50000.0}}`, work: 78, passes: 2,
+			why: "up to the leaf (10), the shorter repaired document once (17) and one plain decode of it (3 x 17)",
 		},
 		{
-			name: "engine: a quoted number written with an escape", typ: reflect.TypeFor[quoted](), raw: `{"q":"1\u002e5"}`, work: 46,
-			why: "spliced by the engine, not walked for: the document once (16) and one plain decode of the shorter result (3 x 10)",
+			name: "engine: a quoted number written with an escape", typ: reflect.TypeFor[quoted](), raw: `{"q":"1\u002e5"}`, work: 45, passes: 2,
+			why: "spliced by the engine, not walked for: up to the leaf (5), the shorter repaired document once (10) and one plain decode of it (3 x 10)",
 		},
 		{
-			name: "walk: one leaf behind a method", typ: reflect.TypeFor[member](), raw: `{"c":{"x":1.5,"y":2}}`, work: 181,
+			name: "walk: one leaf behind a method", typ: reflect.TypeFor[member](), raw: `{"c":{"x":1.5,"y":2}}`, work: 181, passes: 1,
 			why: "the engine up to the member (5), a plain decode (3 x 21), the engine again (5), the walk (2 x 21) and the plain decode of the result (3 x 22)",
 		},
 		{
-			name: "walk: a look-alike refused, then the offender", typ: reflect.TypeFor[dotted](), raw: `{"c":{"a.b":1.5,"a":{"b":1.5}}}`, work: 367,
+			name: "walk: a look-alike refused, then the offender", typ: reflect.TypeFor[dotted](), raw: `{"c":{"a.b":1.5,"a":{"b":1.5}}}`, work: 367, passes: 1,
 			why: "as above through the walk (165), then for the look-alike its plain decode (96) and the two engine stops that refuse it (10), then the offender's plain decode (96)",
 		},
 		{
-			name: "walk: the same field repeated inside a member", typ: reflect.TypeFor[repeated](), raw: `{"c":{"x":1.5,"x":1.5}}`, work: 335,
+			name: "walk: the same field repeated inside a member", typ: reflect.TypeFor[repeated](), raw: `{"c":{"x":1.5,"x":1.5}}`, work: 335, passes: 1,
 			why: "the first change leaves the same error in the member: two engine stops tell that it moved (10) on top of two walk passes",
 		},
 		{
-			name: "a map key: refused before any walk", typ: reflect.TypeFor[keyed](), raw: `{"m":{"7.5":7.5}}`, work: 63,
+			name: "a map key: refused before any walk", typ: reflect.TypeFor[keyed](), raw: `{"m":{"7.5":7.5}}`, work: 63, passes: 1,
 			why: "the engine up to the key (6), a plain decode (3 x 17), and the engine again (6): no walk, although the value spells the literal",
 		},
 	} {
@@ -772,22 +775,26 @@ func TestRepairWorkIsChargedPerRead(t *testing.T) {
 			if r.work != tc.work {
 				t.Errorf("work = %d, want %d: %s", r.work, tc.work, tc.why)
 			}
+			if r.passes != tc.passes {
+				t.Errorf("%d engine passes, want %d (the engine loop runs once up to what it cannot splice, then once more per leaf it splices)", r.passes, tc.passes)
+			}
 		})
 	}
-	// With padding in front the engine is charged for it once, whatever the number of bad leaves
-	// (see TestRepairWorkDoesNotFollowThePasses for the bound): 100 bytes of it add 100 to the
-	// first three cases.
+	// With padding in front every engine pass reads it: 100 bytes of it add 100 per pass, so 200
+	// to the first case (two passes) and 300 to the second (three passes). The passes read 117 and
+	// 123, and 117, 126 and 132, before the plain decode of the result.
 	pad := strings.Repeat("x", 100)
 	for _, tc := range []struct {
-		raw  string
-		work int64
+		raw    string
+		work   int64
+		passes int
 	}{
-		{`{"f":"` + pad + `","k":{"a":1.5}}`, 491},
-		{`{"f":"` + pad + `","k":{"a":1.5,"b":2.5}}`, 526},
+		{`{"f":"` + pad + `","k":{"a":1.5}}`, 609, 2},
+		{`{"f":"` + pad + `","k":{"a":1.5,"b":2.5}}`, 771, 3},
 	} {
 		r := newRepairer(reflect.TypeFor[padded]())
-		if cur := r.correct([]byte(tc.raw)); r.unsolved != nil || r.work != tc.work {
-			t.Errorf("correct(%d bytes) = %s with work %d, want work %d", len(tc.raw), cur, r.work, tc.work)
+		if cur := r.correct([]byte(tc.raw)); r.unsolved != nil || r.work != tc.work || r.passes != tc.passes {
+			t.Errorf("correct(%d bytes) = %s with work %d in %d passes, want work %d in %d passes", len(tc.raw), cur, r.work, r.passes, tc.work, tc.passes)
 		}
 	}
 }

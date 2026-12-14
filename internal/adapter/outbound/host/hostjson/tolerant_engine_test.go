@@ -291,12 +291,20 @@ func TestUnmarshalBehindForwardingUnmarshalerKeepsErrors(t *testing.T) {
 }
 
 // TestRepairWorkDoesNotFollowThePasses pins the cost of the repair in the repairer's own units,
-// not on the clock: a document is repaired for about one engine read plus one plain decode,
-// however many bad leaves it holds and wherever they lie. The first version of the repair read
-// the whole document for every bad leaf, and a payload of 2 MB with 31 bad leaves took 0.4 s.
+// not on the clock: the engine has no resume position, so every bad leaf costs one more engine
+// pass that reads the document from byte 0 up to that leaf again, and the charged work follows
+// that. Two things are pinned so that the counter cannot be fooled on its own: the number of
+// engine passes, counted where the engine is called, is one per bad leaf (plus the one that
+// finds the document clean, when the pass bound leaves room for it), and the work is at least
+// half a document per pass (no shape here has its bad leaves all in the first half) and at most
+// one whole document per leaf plus four for the road: the clean pass and the plain decode (three
+// per byte). The first version of the repair read the whole document for every bad leaf and
+// charged one read for all the passes together, which let a 2 MB payload with 64 bad leaves
+// decode 64 times on a budget meant for one.
 func TestRepairWorkDoesNotFollowThePasses(t *testing.T) {
 	// A document of pad bytes with bad leaves spread evenly over it, and the same with every bad
-	// leaf at the very end: the engine must then read the padding once, not once per leaf.
+	// leaf at the very end: in the first the k-th pass reads about k/bad of the document, in the
+	// second every pass reads nearly all of it. Both cost one pass per leaf.
 	type doc struct {
 		F string           `json:"f"`
 		K map[string]int64 `json:"k"`
@@ -347,12 +355,66 @@ func TestRepairWorkDoesNotFollowThePasses(t *testing.T) {
 				t.Errorf("%s, %d bad leaves: repaired %d, unsolved %v", shape.name, tc.bad, r.edits, r.unsolved)
 				continue
 			}
-			// One engine read of the document (about len) and one plain decode (3 x len); a
-			// little more for the padding the splices move. Nothing per pass.
-			if limit := 5 * int64(len(raw)); r.work > limit {
-				t.Errorf("%s, %d bad leaves, %d bytes: work %d, want at most %d", shape.name, tc.bad, len(raw), r.work, limit)
+			// One engine pass per bad leaf, and one more over the repaired document that finds it
+			// clean; at the pass bound the loop stops before that last pass.
+			wantPasses := min(tc.bad+1, maxPasses)
+			if r.passes != wantPasses {
+				t.Errorf("%s, %d bad leaves: %d engine passes, want %d", shape.name, tc.bad, r.passes, wantPasses)
+			}
+			// The work must follow those passes: a pass that reads less than half the document on
+			// average would mean the leaves lie in the first half while they are spread over all of
+			// it, which no shape here does. Evenly spread the passes read (bad+1)/2 documents plus
+			// the last one; all at the end, bad + 1 of them; the plain decode adds three either way.
+			n := int64(len(raw))
+			if floor := int64(r.passes) * n / 2; r.work < floor {
+				t.Errorf("%s, %d bad leaves, %d bytes: work %d in %d passes, want at least %d", shape.name, tc.bad, n, r.work, r.passes, floor)
+			}
+			// And no more than what the passes account for: one whole document per pass at the most
+			// (bad of them), the clean pass (one) and the plain decode (3 x len): (bad + 4) x len.
+			if limit := (int64(tc.bad) + 4) * n; r.work > limit {
+				t.Errorf("%s, %d bad leaves, %d bytes: work %d, want at most %d", shape.name, tc.bad, n, r.work, limit)
 			}
 		}
+	}
+}
+
+// BenchmarkRepairTailPrefix shows the cost of the engine path as it is charged and as it is
+// timed: one document of about 2 MiB with the bad leaves at its very end, so every engine pass
+// reads the whole prefix, with 1, 16 and 64 bad leaves. work/len is the repairer's own reading of
+// the cost, passes the number of engine passes; both must grow with the leaves, since the engine
+// decodes from byte 0 again after every repair (the alternative, charging one read for all the
+// passes, is the bug this benchmark makes visible).
+func BenchmarkRepairTailPrefix(b *testing.B) {
+	type doc struct {
+		F string           `json:"f"`
+		K map[string]int64 `json:"k"`
+	}
+	for _, bad := range []int{1, 16, 64} {
+		var sb strings.Builder
+		sb.WriteString(`{"f":"`)
+		sb.WriteString(strings.Repeat("x", 2<<20))
+		sb.WriteString(`","k":{`)
+		for i := 0; i < bad; i++ {
+			if i > 0 {
+				sb.WriteString(",")
+			}
+			fmt.Fprintf(&sb, `"k%04d":%d.5`, i, i)
+		}
+		sb.WriteString(`}}`)
+		raw := []byte(sb.String())
+		b.Run(fmt.Sprintf("bad=%d", bad), func(b *testing.B) {
+			var r *repairer
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				r = newRepairer(reflect.TypeFor[doc]())
+				r.correct(raw)
+				if r.unsolved != nil || r.edits != bad {
+					b.Fatalf("repaired %d of %d, unsolved %v", r.edits, bad, r.unsolved)
+				}
+			}
+			b.ReportMetric(float64(r.work)/float64(len(raw)), "work/len")
+			b.ReportMetric(float64(r.passes), "passes")
+		})
 	}
 }
 
