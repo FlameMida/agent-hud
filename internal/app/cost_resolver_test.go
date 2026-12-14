@@ -46,7 +46,7 @@ func TestCostResolverAntiRetroactiveDecoupledWindowAndPiAncestryRules(t *testing
 
 		resolver := app.NewCostResolver(catStore, csStore, ledger)
 		prof, _ := config.PresetProfile("full")
-		prof.Cost.Source = "calculate"
+		prof.Cost.Source = "catalog"
 		now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
 
 		// Request 1: 1M input ($2.00) + 100k output ($1.00) = $3.00 locked at old catalog rate!
@@ -172,7 +172,7 @@ func TestCostResolverAntiRetroactiveDecoupledWindowAndPiAncestryRules(t *testing
 		}
 		resolver := app.NewCostResolver(catStore, csStore, ledger)
 		prof, _ := config.PresetProfile("full")
-		prof.Cost.Source = "calculate"
+		prof.Cost.Source = "catalog"
 		now := time.Date(2026, 12, 14, 11, 0, 0, 0, time.UTC)
 
 		// Initial commit at depth 2 (leaf-2, hash-2): $1.00
@@ -336,7 +336,7 @@ func TestCostResolverAntiRetroactiveDecoupledWindowAndPiAncestryRules(t *testing
 		}
 		resolver := app.NewCostResolver(catStore, csStore, ledger)
 		prof, _ := config.PresetProfile("full")
-		prof.Cost.Source = "calculate"
+		prof.Cost.Source = "catalog"
 
 		day1 := time.Date(2026, 12, 13, 23, 55, 0, 0, time.UTC)
 		day2 := time.Date(2026, 12, 14, 0, 5, 0, 0, time.UTC)
@@ -345,7 +345,7 @@ func TestCostResolverAntiRetroactiveDecoupledWindowAndPiAncestryRules(t *testing
 		c1Entry := port.LedgerOutboxEntry{
 			CommitID:      "c1",
 			PrevCommitID:  "",
-			SessionID:     "sess-outbox",
+			SessionID:     "claude:sess-outbox",
 			UTCDay:        "2026-12-13",
 			TotalNano:     1_250_000_000,
 			TrustTier:     3,
@@ -366,7 +366,7 @@ func TestCostResolverAntiRetroactiveDecoupledWindowAndPiAncestryRules(t *testing
 		}
 		if _, _, _, err := ledger.ApplyOutboxBatch([]port.LedgerOutboxCommit{{
 			CommitID:  "c1",
-			SessionID: "sess-outbox",
+			SessionID: "claude:sess-outbox",
 			UTCDay:    "2026-12-13",
 			TotalNano: 1_250_000_000,
 			TrustTier: 3,

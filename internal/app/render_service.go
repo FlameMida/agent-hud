@@ -375,6 +375,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 
 	// 5. Select ONLY active collectors + conditional transcript backfill (including layout-independent Agy !SawBYOM gate).
 	var activeCollectors []port.Collector
+	var baseCollectors []port.Collector
 	hasDynamicCustom := false
 	if !req.ReadOnly {
 		for _, col := range s.collectors {
@@ -383,7 +384,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 			}
 			isTr := strings.EqualFold(col.Name(), "transcript")
 			if hasSegmentOverlap(col.RequiredBy(), activeSet) ||
-				(isTr && shouldConditionallyRunTranscript(hostID, state, effProfile, activeSet, widthBudget)) {
+				(isTr && shouldConditionallyRunTranscript(hostID, state, effProfile, activeSet, widthBudget, s.costResolver)) {
 				runCol := col
 				if staging != nil {
 					if scoped, ok := col.(port.CacheScopedCollector); ok {
@@ -391,6 +392,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 					}
 				}
 				activeCollectors = append(activeCollectors, runCol)
+				baseCollectors = append(baseCollectors, col)
 			}
 		}
 		hasDynamicCustom = s.customRunner != nil && len(effProfile.CustomSegments) > 0 && hasAnyCustomActive(effProfile.CustomSegments, activeSet)
@@ -440,7 +442,8 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 
 		for i, col := range activeCollectors {
 			local := cloneStateForCollector(state)
-			go func(idx int, c port.Collector, st hud.CanonicalState) {
+			bgCol := baseCollectors[i]
+			go func(idx int, c, bgC port.Collector, st hud.CanonicalState) {
 				ok := true
 				timedOut := false
 				var deferBg func()
@@ -455,6 +458,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 						ReadOnly:            req.ReadOnly,
 						DeferBackground:     deferCommit,
 						BypassStaleOnChange: strings.EqualFold(c.Name(), "transcript"),
+						BgCollector:         bgC,
 					}
 					if swrState, bgFn, hit := s.swr.CollectWithOptions(colCtx, c, st, swrOpts); hit {
 						st = swrState
@@ -469,7 +473,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 					timedOut = true
 					ok = false
 				}
-			}(i, col, local)
+			}(i, col, bgCol, local)
 		}
 		if customCh != nil {
 			cwdSnap := state.Workspace.CWD
@@ -932,13 +936,18 @@ func (s *RenderService) applyQuotaAccessMatrix(
 	nowUTC := now.UTC()
 	nowUnix := nowUTC.Unix()
 
-	// Enforce consistent ObservedAtUnix TTL and dynamic ResetInSec recalculation on in-memory quotas.
+	// Capture raw quota observations BEFORE mutating state.Quotas[*].ResetInSec for display countdowns,
+	// so anchored relative/absolute observations never suffer countdown drift or fingerprint churn.
+	var preCountdownObs []hud.QuotaObservation
 	if len(state.Quotas) > 0 {
 		if state.QuotaObservedAtUnix > 0 {
 			age := nowUTC.Sub(time.Unix(state.QuotaObservedAtUnix, 0).UTC())
 			if age > ttl {
 				state.Quotas = nil
 			}
+		}
+		if len(state.Quotas) > 0 {
+			preCountdownObs = quotaBucketsToObservations(state.Quotas, state.QuotaObservedAtUnix, nowUnix)
 		}
 		for i := range state.Quotas {
 			if state.Quotas[i].ResetAtUnix > 0 {
@@ -973,7 +982,7 @@ func (s *RenderService) applyQuotaAccessMatrix(
 
 	// Preferred v2 lossless set-union arbitration path when QuotaSnapshotStore implements ArbitratedQuotaSnapshotStore.
 	if arbStore, ok := s.quotaSnap.(port.ArbitratedQuotaSnapshotStore); ok {
-		incomingObs := quotaBucketsToObservations(state.Quotas, state.QuotaObservedAtUnix, nowUnix)
+		incomingObs := preCountdownObs
 
 		// Load existing v2 bucket state and merge incoming observations in memory so EVERY non-isolated
 		// render frame immediately adopts the arbitrated winning buckets.
@@ -1084,20 +1093,25 @@ func quotaBucketsToObservations(buckets []hud.QuotaBucket, observedAtUnix, nowUn
 		if resetSrc == "relative" && observedAtUnix > 0 && b.ResetInSec > 0 && effResetAt == 0 {
 			effResetAt = observedAtUnix + b.ResetInSec
 		}
-		obs := hud.QuotaObservation{
+		obs := hud.NormalizeQuotaObservation(hud.QuotaObservation{
 			BucketID:         id,
 			Label:            b.Label,
 			SourceKind:       srcKind,
 			ObservedAtUnix:   observedAtUnix,
 			SavedAtUnix:      nowUnix,
 			ResetSource:      resetSrc,
+			ResetAtUnix:      b.ResetAtUnix,
 			EffectiveResetAt: effResetAt,
 			UsedPct:          b.Ratio.UsedPct,
 			HasPct:           b.Ratio.HasPct,
+			Used:             b.Ratio.Used,
+			Limit:            b.Ratio.Limit,
+			HasLimit:         b.Ratio.HasLimit,
 			LeftText:         b.Ratio.LeftText,
+			Unit:             b.Ratio.Unit,
 			ResetInSec:       b.ResetInSec,
-		}
-		obs.ContentHash = hud.QuotaObservationContentHash(obs)
+			ResetText:        b.ResetText,
+		})
 		out = append(out, obs)
 	}
 	return out
@@ -1164,9 +1178,9 @@ func saveQuotaWithObserved(store port.QuotaSnapshotStore, scopeKey string, quota
 	_ = store.Save(scopeKey, quotas, now)
 }
 
-func needsTranscriptForCost(state hud.CanonicalState, effProfile config.Profile) bool {
+func needsTranscriptForCost(hostID string, state hud.CanonicalState, effProfile config.Profile, costResolver *CostResolver) bool {
 	costMode := strings.ToLower(strings.TrimSpace(effProfile.Cost.Source))
-	if costMode == "calculate" {
+	if costMode == "catalog" {
 		return true
 	}
 	if state.Cost == nil || !state.Cost.HasSession {
@@ -1180,7 +1194,33 @@ func needsTranscriptForCost(state hud.CanonicalState, effProfile config.Profile)
 			return true
 		}
 	}
+	// Third-party gateway host requires per-model breakdown.
+	if gw := strings.ToLower(strings.TrimSpace(state.GatewayHost)); gw != "" && !isOfficialGatewayHost(gw) {
+		return true
+	}
+	// Model ID with explicit gateway prefix (e.g. openrouter/..., bedrock/...) requires per-model breakdown.
+	modelID := strings.ToLower(strings.TrimSpace(state.Model.ID))
+	if strings.Contains(modelID, "/") {
+		return true
+	}
+	// Non-known official Claude model requires transcript breakdown on Claude host.
+	if hostID == "claude" && modelID != "" && !strings.HasPrefix(modelID, "claude-") {
+		return true
+	}
+	// Persisted CostState with unknown model requires transcript breakdown to retry pricing.
+	if costResolver != nil && costResolver.HasUnknownModel(hostID, state.Workspace.SessionID) {
+		return true
+	}
 	return false
+}
+
+func isOfficialGatewayHost(host string) bool {
+	switch strings.ToLower(strings.TrimSpace(host)) {
+	case "", "api.anthropic.com", "api.openai.com", "generativelanguage.googleapis.com":
+		return true
+	default:
+		return false
+	}
 }
 
 func shouldConditionallyRunTranscript(
@@ -1189,6 +1229,7 @@ func shouldConditionallyRunTranscript(
 	effProfile config.Profile,
 	activeSet map[string]struct{},
 	widthBudget int,
+	costResolver *CostResolver,
 ) bool {
 	hasSource := strings.TrimSpace(state.Workspace.TranscriptPath) != "" ||
 		(hostID == "agy" && strings.TrimSpace(state.Workspace.SessionID) != "") ||
@@ -1207,7 +1248,7 @@ func shouldConditionallyRunTranscript(
 			return true
 		}
 	}
-	if _, wantCost := activeSet["cost"]; wantCost && needsTranscriptForCost(state, effProfile) {
+	if _, wantCost := activeSet["cost"]; wantCost && needsTranscriptForCost(hostID, state, effProfile, costResolver) {
 		return true
 	}
 	if hostID == "claude" && !effProfile.IsNarrow(widthBudget) {

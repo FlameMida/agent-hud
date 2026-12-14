@@ -641,15 +641,20 @@
   3. `internal/domain/layout/redact.go` 拆分无截断的 `RedactText`（供 `RedactExternalDTO` 与 `tui/inspect.go` 保持长路径/长命令完整同时彻底脱敏）并将 `reAgyScope` 放宽至捕获内嵌 `agy-<12hex>`。
 - **任务外发现**：工作区已有未跟踪目录 `.spec-dev/2026-12-13-02-stability-self-heal-and-host-fidelity/acceptance/`，实施期间保持原样不纳入提交。
 - **Requirement 对账**：
-  - 全自动跨窗口配额无损集合并仲裁与版本隔离存储 → T01 (`3ee7299`)、T04 (`d9fcf16`)、T10 (`7dada45`)、T12（`quota_arbitrate_test.go`, `quota_snapshot_v2_test.go`, `phase2_permutation_invariants_test.go`）
+  - 全自动跨窗口配额无损集合并仲裁与版本隔离存储 → T01 (`3ee7299`)、T04 (`d9fcf16`)、T10 (`7dada45`)、T12 (`5614f71`)（`quota_arbitrate_test.go`, `quota_snapshot_v2_test.go`, `quota_v2_review_fixes_test.go`, `phase2_permutation_invariants_test.go`）
   - 同缓存域内核锁先锁查冷再验 Agy 后台单飞同步与确定性 `agent-hud sync` CLI → T03 (`3041802`)、T06 (`d5ee3e0`)、T10 (`7dada45`)、T11 (`1faffa2`)（`flock_test.go`, `agy_fetcher_test.go`, `sync_service_test.go`, `sync_cli_test.go`）
   - 四端高实时性统一速度遥测与共享只读评估 → T01 (`3ee7299`)、T07 (`6aabd49`)、T08 (`c7022a7`)、T09 (`ce1e8d0`)、T11 (`1faffa2`)（`speed_test.go`, `phase2_transcript_test.go`, `hook_invocation_match_test.go`, `phase2_telemetry_branch.test.ts`, `phase2_normalizer_test.go`, `builder_test.go`, `inspect_phase2_test.go`）
-  - 三层实时模型定价、独立窗口覆写与增量/全量区分 `SourceGen` + 链式 Outbox 防历史回算 → T01 (`3ee7299`)、T05 (`4795474`)、T06 (`d5ee3e0`)、T07 (`6aabd49`)、T08 (`c7022a7`)、T09 (`ce1e8d0`)（`lookup_test.go`, `fetcher_test.go`, `cost_state_test.go`, `phase2_transcript_test.go`, `cost_resolver_test.go`）
-  - 版本隔离、纯磁盘全局单调 `ConfigSeq` 与定点整数跨会话收敛账本 v2 → T05 (`4795474`)、T11 (`1faffa2`)（`ledger_v2_test.go`, `ledger_concurrency_test.go`, `review_fixes_test.go`）
+  - 三层实时模型定价、独立窗口覆写与增量/全量区分 `SourceGen` + 链式 Outbox 防历史回算 → T01 (`3ee7299`)、T05 (`4795474`)、T06 (`d5ee3e0`)、T07 (`6aabd49`)、T08 (`c7022a7`)、T09 (`ce1e8d0`)（`lookup_test.go`, `fetcher_test.go`, `cost_state_test.go`, `phase2_transcript_test.go`, `cost_resolver_test.go`, `phase2_review_fixes_test.go`）
+  - 版本隔离、纯磁盘全局单调 `ConfigSeq` 与定点整数跨会话收敛账本 v2 → T05 (`4795474`)、T11 (`1faffa2`)（`ledger_v2_test.go`, `ledger_v2_review_fixes_test.go`, `ledger_concurrency_test.go`, `review_fixes_test.go`）
   - MODIFIED 并发隔离、延迟提交与非阻塞退出 → T03 (`3041802`)、T10 (`7dada45`)、T11 (`1faffa2`)（`staging_cache_test.go`, `phase2_render_integration_test.go`, `phase2_winning_gate_test.go`, `deadline_isolation_test.go`, `server_test.go`）
   - MODIFIED 可见模块前置裁剪与增量缓存复用 → T07 (`6aabd49`)、T10 (`7dada45`)（`phase2_render_integration_test.go`, `v2_review_concurrency_test.go`, `v2_transcript_test.go`）
-  - MODIFIED 跨端配额快照共享与日费用账本并发安全 → T04 (`d9fcf16`)、T05 (`4795474`)、T10 (`7dada45`)、T12（`codex_quota_and_ledger_test.go`, `v2_render_activity_quota_test.go`, `phase2_permutation_invariants_test.go`）
+  - MODIFIED 跨端配额快照共享与日费用账本并发安全 → T04 (`d9fcf16`)、T05 (`4795474`)、T10 (`7dada45`)、T12 (`5614f71`)（`codex_quota_and_ledger_test.go`, `v2_render_activity_quota_test.go`, `phase2_permutation_invariants_test.go`）
   - MODIFIED 整份稀疏配置校验、最小化差量与 SHA-256 乐观锁无损回写 → T02 (`f2c2f85`)（`phase2_config_test.go`）
-  - MODIFIED 渲染会话快照持久化与溢出详情检查弹窗 → T11 (`1faffa2`)、T12（`inspect_phase2_test.go`, `inspect_test.go`, `sync_cli_test.go`）
-  - MODIFIED 统一 CLI 渲染、预览、绑定与诊断 → T06 (`d5ee3e0`)、T11 (`1faffa2`)、T12（`sync_cli_test.go`, `translator_test.go`, `arch_test.go`）
+  - MODIFIED 渲染会话快照持久化与溢出详情检查弹窗 → T11 (`1faffa2`)、T12 (`5614f71`)（`inspect_phase2_test.go`, `inspect_test.go`, `sync_cli_test.go`）
+  - MODIFIED 统一 CLI 渲染、预览、绑定与诊断 → T06 (`d5ee3e0`)、T11 (`1faffa2`)、T12 (`5614f71`)（`sync_cli_test.go`, `translator_test.go`, `arch_test.go`）
+- **独立复核与收尾修复（Section 4 Review）**：
+  - 派发 2 名独立只读评审子代理分别审阅 T01–T07（核心域/存储/采集/同步）与 T08–T12（应用编排/并发退出/Pi 扩展/安全/五语），共发现并确认 9 个高严重度、9 个中严重度与 3 个低严重度问题；全部先写失败回归测试复现确认红灯，再做最小修复并验证转绿：
+    - **高严重度（H1–H9）**：(H1) 修正 `cost.source == "catalog"` 常量名对齐（原误写 `"calculate"`）；(H2) 首条/空前置 Outbox 亦强制校验 `PrevCommitID` 因果连续性；(H3) 零增量/未授权降值与跨日配置变更批次（H1→H2）推进 `LastAppliedCommitID` 时置 `changed=true` 且按 `ConfigLineage` 判断是否过时，避免死锁与跨日错归因；(H4) `CostLedger.FlushWithContext` 引入 `flushMu` + 单调序号 `pendingCommitEntry`，消除并发刷盘截断后继写入与虚假 Ack；(H5) 锚定配额归一化清除易变 `ResetInSec`、显式/权威源变更去重与渲染倒计时前捕获 `preCountdownObs`；(H6) `VerifyAgyCompleteNonBYOM` 在单句柄下校验完整头尾/inode 锚点与末尾换行，避免同长度文件替换漏检；(H7) `SWRCoordinator` 持久化 `resolvedFilePath` 并支持 `BgCollector` 写入真实 `FileCache`，修复 Codex MCP rollout 穿透落盘、熔断器门禁与前台超时重复计错；(H8) `CostResolver` 账本键统一加 `host:sid` 命名空间，防止跨宿主冲突与 v1→v2 重复记账；(H9) `adapters/pi/{client,state,extension}.ts` 按 `sessionId` 隔离 `sessionRevisions`、同步后重基 `branchProof`、切会话发送 `hello` 并在 `session_tree` 递增 `sessionGeneration`。
+    - **中/低严重度（M1–M9 + L1–L3）**：`CostState.PricingPolicyHash` 与 `ConfigFileHash` 解耦（编辑 `contextWindow`/`preset`/注释不再误触发历史重算）；补齐 `needsTranscriptForCost` 网关/模型前缀/未知模型条件；`InspectService` 只读恢复 `BoundChannelHost`/环境变量网关并保持脱敏与 Render 100% 一致；`LoadArbitratedState` 无鲜活条目时仍保留 `ExpiredPassiveHashes` 抑制过期被动回灌；`applyCommitToLedgerV2WithContext` 先裁剪 14 天过期日并补齐归档上限裁剪；transcript 扫描未完成时返回失败错误码；`SyncService` 先应用 `WithHostOverride`；`rawTranscriptLine.Ordinal` 改用 `*int64` 保留 0 基序号；`cli/sync.go` 改用无截断 `RedactText`、`jsonc.Store.ConfigDomainDigest` 修正空 CWD/`explicit:` 规范路径、`agy_fetcher.go` 统一配额 ID 归一化。
+  - 复核修复验证：62 passed in 9 packages（`-race`）+ 18 migrated legacy tests passed in 2 packages（`-race`）+ 19/19 Pi Node tests passed + `go vet ./...` 零告警。
 - **交付方式**：（收尾询问门确定）

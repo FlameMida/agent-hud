@@ -224,7 +224,7 @@ export class DaemonClient {
   private daemonVersion = "";
   private daemonPid = 0;
   private daemonCapabilities: string[] = [];
-  private lastSessionRevision: SessionRevisionInfo | null = null;
+  private sessionRevisions = new Map<string, SessionRevisionInfo>();
   private closed = false;
 
   constructor(opts: DaemonClientOptions = {}) {
@@ -283,14 +283,45 @@ export class DaemonClient {
   /** Eagerly connects to or spawns the companion daemon in the background without blocking startup. */
   prewarm(sessionId: string): void {
     if (this.closed || !this.binaryPath) return;
-    if (this.isConnected()) return;
+    if (this.isConnected() && this.socket) {
+      if (sessionId && !this.sessionRevisions.has(sessionId)) {
+        void this.sendHello(this.socket, sessionId).catch(() => {
+          /* tolerate background session sync hello failure */
+        });
+      }
+      return;
+    }
     void this.ensureConnected(sessionId).catch(() => {
       /* tolerate background prewarm failure */
     });
   }
 
-  getLastSessionRevision(): SessionRevisionInfo | null {
-    return this.lastSessionRevision ? { ...this.lastSessionRevision } : null;
+  recordSessionRevision(
+    sessionId: string,
+    stateRevision: number,
+    sourceGen: number,
+    leafEntryId: string,
+  ): void {
+    const sid = (sessionId ?? "").trim();
+    if (!sid || (stateRevision <= 0 && !leafEntryId)) return;
+    const prev = this.sessionRevisions.get(sid);
+    if (prev && stateRevision < prev.sessionStateRevision) return;
+    this.sessionRevisions.set(sid, {
+      sessionStateRevision: stateRevision,
+      sessionSourceGen: sourceGen,
+      sessionLeafEntryId: leafEntryId,
+    });
+    if (this.sessionRevisions.size > 32) {
+      const oldest = this.sessionRevisions.keys().next().value;
+      if (oldest) this.sessionRevisions.delete(oldest);
+    }
+  }
+
+  getLastSessionRevision(sessionId?: string): SessionRevisionInfo | null {
+    const sid = (sessionId ?? "").trim();
+    if (!sid) return null;
+    const info = this.sessionRevisions.get(sid);
+    return info ? { ...info } : null;
   }
 
   async render(req: RenderRequestArgs): Promise<RenderResult | null> {
@@ -319,11 +350,7 @@ export class DaemonClient {
         const gen = typeof resp.sessionSourceGen === "number" ? resp.sessionSourceGen : 0;
         const leaf = typeof resp.sessionLeafEntryId === "string" ? resp.sessionLeafEntryId : "";
         if (rev > 0 || leaf !== "") {
-          this.lastSessionRevision = {
-            sessionStateRevision: rev,
-            sessionSourceGen: gen,
-            sessionLeafEntryId: leaf,
-          };
+          this.recordSessionRevision(req.sessionId, rev, gen, leaf);
         }
         return {
           ok: true,
@@ -529,11 +556,7 @@ export class DaemonClient {
         const gen = typeof resp.sessionSourceGen === "number" ? resp.sessionSourceGen : 0;
         const leaf = typeof resp.sessionLeafEntryId === "string" ? resp.sessionLeafEntryId : "";
         if (rev > 0 || leaf !== "") {
-          this.lastSessionRevision = {
-            sessionStateRevision: rev,
-            sessionSourceGen: gen,
-            sessionLeafEntryId: leaf,
-          };
+          this.recordSessionRevision(sessionId, rev, gen, leaf);
         }
         return { version, pid, capabilities };
       }

@@ -213,7 +213,8 @@ func (s *SyncService) syncPricing(ctx context.Context, req port.SyncRequest, pro
 	}
 
 	nowUnix := now.Unix()
-	refreshHours := prof.PricingRefreshHoursValue()
+	effProf := prof.WithHostOverride(req.HostID)
+	refreshHours := effProf.PricingRefreshHoursValue()
 
 	// Check backoff / freshness inside lock.
 	var prevState port.SyncState
@@ -346,7 +347,8 @@ func (s *SyncService) syncAgyQuota(ctx context.Context, req port.SyncRequest, sc
 	}
 
 	nowUnix := now.Unix()
-	cooldownSec := int64(prof.AgySyncCooldownSecValue())
+	effProf := prof.WithHostOverride(req.HostID)
+	cooldownSec := int64(effProf.AgySyncCooldownSecValue())
 
 	// Pre-auth cooldown/backoff check inside lock BEFORE invoking `agy login --status`!
 	// Known scope checks quota-<scope>.json; unknown scope checks quota-agy-last.json.

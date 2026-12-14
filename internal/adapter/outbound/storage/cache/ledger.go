@@ -21,18 +21,25 @@ const (
 	overflowSessionKey   = "_overflow"
 )
 
+type pendingCommitEntry struct {
+	seq    uint64
+	commit port.LedgerOutboxCommit
+}
+
 // CostLedger maintains cross-session daily and weekly spend totals in version-isolated
 // daily-cost-v2.json using fixed-point int64 nanoUSD arithmetic, pure-disk ConfigSeq
 // lineage verification, causal FIFO outbox batches, per-session sparse archived watermarks,
 // and lock-free memVersion/flushedVersion disk flushes.
 type CostLedger struct {
-	cacheDir        string
-	writeThrottle   time.Duration
-	mu              sync.Mutex
-	inMemoryHotPath bool
-	policyVerifier  port.PricingPolicyVerifier
+	cacheDir           string
+	writeThrottle      time.Duration
+	mu                 sync.Mutex
+	flushMu            sync.Mutex // serializes disk flush Phase 2 without holding l.mu on hot paths
+	inMemoryHotPath    bool
+	policyVerifier     port.PricingPolicyVerifier
 	mem                *ledgerV2Payload
-	pendingCommits     []port.LedgerOutboxCommit
+	pendingCommits     []pendingCommitEntry
+	nextPendingSeq     uint64
 	persistedCommitIDs map[string]struct{}
 	memVersion         uint64
 	flushedVersion     uint64
@@ -135,6 +142,7 @@ func (l *CostLedger) RecordSessionCost(commit port.LedgerOutboxCommit, now time.
 			l.mu.Unlock()
 			return 0, 0, lErr
 		}
+		l.recordPersistedFromPayloadLocked(loaded)
 		l.mem = loaded
 	} else if !inMem {
 		// Short-process mode refreshes from disk before applying if no unpersisted changes or merges pending.
@@ -143,15 +151,15 @@ func (l *CostLedger) RecordSessionCost(commit port.LedgerOutboxCommit, now time.
 			l.mu.Unlock()
 			return 0, 0, lErr
 		}
-		for _, pc := range l.pendingCommits {
-			applyCommitToLedgerV2(disk, pc, now, verifier)
-		}
+		l.recordPersistedFromPayloadLocked(disk)
+		replayPendingEntries(disk, l.pendingCommits, now, verifier)
 		l.mem = disk
 	}
 
 	outcome := applyCommitToLedgerV2(l.mem, commit, now, verifier)
 	if outcome.changed || outcome.isCriticalRevision {
-		l.pendingCommits = append(l.pendingCommits, commit)
+		l.nextPendingSeq++
+		l.pendingCommits = append(l.pendingCommits, pendingCommitEntry{seq: l.nextPendingSeq, commit: commit})
 		l.memVersion++
 		l.dirty = l.memVersion > l.flushedVersion
 	}
@@ -208,21 +216,20 @@ func (l *CostLedger) ApplyOutboxBatch(commits []port.LedgerOutboxCommit, now tim
 			return nil, 0, 0, lErr
 		}
 		l.recordPersistedFromPayloadLocked(disk)
-		for _, pc := range l.pendingCommits {
-			applyCommitToLedgerV2(disk, pc, now, verifier)
-		}
+		replayPendingEntries(disk, l.pendingCommits, now, verifier)
 		l.mem = disk
 	}
 
+	laterCurrent := computeHasLaterCurrentConfig(commits, verifier)
 	var appliedIDs []string
 	var persistedPrefix []string
 	prefixPersisted := true
 	anyCritical := false
-	for _, c := range commits {
+	for i, c := range commits {
 		if c.UTCDay == "" {
 			c.UTCDay = now.UTC().Format("2006-01-02")
 		}
-		out := applyCommitToLedgerV2(l.mem, c, now, verifier)
+		out := applyCommitToLedgerV2WithContext(l.mem, c, now, verifier, laterCurrent[i])
 		if !out.acked {
 			break
 		}
@@ -237,7 +244,8 @@ func (l *CostLedger) ApplyOutboxBatch(commits []port.LedgerOutboxCommit, now tim
 			}
 		}
 		if out.changed || out.isCriticalRevision {
-			l.pendingCommits = append(l.pendingCommits, c)
+			l.nextPendingSeq++
+			l.pendingCommits = append(l.pendingCommits, pendingCommitEntry{seq: l.nextPendingSeq, commit: c})
 			l.memVersion++
 			l.dirty = l.memVersion > l.flushedVersion
 		}
@@ -298,19 +306,18 @@ func (l *CostLedger) PreviewOutboxBatch(commits []port.LedgerOutboxCommit, now t
 		if err != nil {
 			base = cloneLedgerV2(l.mem)
 		} else {
-			for _, pc := range l.pendingCommits {
-				applyCommitToLedgerV2(disk, pc, now, verifier)
-			}
+			replayPendingEntries(disk, l.pendingCommits, now, verifier)
 			base = disk
 		}
 	}
 	l.mu.Unlock()
 
-	for _, c := range commits {
+	laterCurrent := computeHasLaterCurrentConfig(commits, verifier)
+	for i, c := range commits {
 		if c.UTCDay == "" {
 			c.UTCDay = now.UTC().Format("2006-01-02")
 		}
-		out := applyCommitToLedgerV2(base, c, now, verifier)
+		out := applyCommitToLedgerV2WithContext(base, c, now, verifier, laterCurrent[i])
 		if !out.acked {
 			break
 		}
@@ -383,9 +390,7 @@ func (l *CostLedger) PreviewSessionCost(commit port.LedgerOutboxCommit, now time
 		if err != nil {
 			base = cloneLedgerV2(l.mem)
 		} else {
-			for _, pc := range l.pendingCommits {
-				applyCommitToLedgerV2(disk, pc, now, verifier)
-			}
+			replayPendingEntries(disk, l.pendingCommits, now, verifier)
 			base = disk
 		}
 	}
@@ -449,6 +454,14 @@ func (l *CostLedger) flushReturningSummary(ctx context.Context, now time.Time, l
 		return 0, 0, ctx.Err()
 	}
 
+	// Serialize overlapping disk flushes without ever blocking l.mu hot paths.
+	l.flushMu.Lock()
+	defer l.flushMu.Unlock()
+
+	if ctx != nil && ctx.Err() != nil {
+		return 0, 0, ctx.Err()
+	}
+
 	// Phase 1: Snapshot under l.mu, then RELEASE l.mu before any disk/lock IO!
 	l.mu.Lock()
 	if !l.dirty || l.memVersion <= l.flushedVersion {
@@ -460,9 +473,12 @@ func (l *CostLedger) flushReturningSummary(ctx context.Context, now time.Time, l
 		return NanoToUSD(tNano), NanoToUSD(wNano), nil
 	}
 	snapVer := l.memVersion
-	snapPending := make([]port.LedgerOutboxCommit, len(l.pendingCommits))
+	snapPending := make([]pendingCommitEntry, len(l.pendingCommits))
 	copy(snapPending, l.pendingCommits)
-	snapPendingLen := len(snapPending)
+	var snapMaxSeq uint64
+	if len(snapPending) > 0 {
+		snapMaxSeq = snapPending[len(snapPending)-1].seq
+	}
 	verifier := l.policyVerifier
 	hook := l.testBeforeDiskWriteHook
 	l.mu.Unlock()
@@ -483,9 +499,7 @@ func (l *CostLedger) flushReturningSummary(ctx context.Context, now time.Time, l
 	if err != nil {
 		return 0, 0, err
 	}
-	for _, c := range snapPending {
-		applyCommitToLedgerV2(disk, c, now, verifier)
-	}
+	replayPendingEntries(disk, snapPending, now, verifier)
 	pruneOldDaysV2(disk, now.UTC(), ledgerRetainDays)
 	capArchivedWatermarksV2(disk)
 	disk.LastWriteUnix = now.UTC().Unix()
@@ -501,30 +515,28 @@ func (l *CostLedger) flushReturningSummary(ctx context.Context, now time.Time, l
 
 	// Phase 3: Re-acquire l.mu and merge disk into current memory without overwriting concurrent V2!
 	l.mu.Lock()
+	// Record ONLY commit IDs truly persisted into disk payload (never blind snapPending IDs).
 	l.recordPersistedFromPayloadLocked(disk)
-	for _, c := range snapPending {
-		if c.CommitID != "" {
-			if l.persistedCommitIDs == nil {
-				l.persistedCommitIDs = make(map[string]struct{})
-			}
-			l.persistedCommitIDs[c.CommitID] = struct{}{}
-		}
-	}
 	if snapVer > l.flushedVersion {
 		l.flushedVersion = snapVer
 	}
-	if len(l.pendingCommits) >= snapPendingLen {
-		remaining := make([]port.LedgerOutboxCommit, len(l.pendingCommits)-snapPendingLen)
-		copy(remaining, l.pendingCommits[snapPendingLen:])
-		l.pendingCommits = remaining
-	} else {
-		l.pendingCommits = nil
+	// Remove strictly entries with seq <= snapMaxSeq so concurrent appends during Phase 2 are preserved losslessly.
+	if len(l.pendingCommits) > 0 && snapMaxSeq > 0 {
+		cut := 0
+		for cut < len(l.pendingCommits) && l.pendingCommits[cut].seq <= snapMaxSeq {
+			cut++
+		}
+		if cut >= len(l.pendingCommits) {
+			l.pendingCommits = nil
+		} else if cut > 0 {
+			remaining := make([]pendingCommitEntry, len(l.pendingCommits)-cut)
+			copy(remaining, l.pendingCommits[cut:])
+			l.pendingCommits = remaining
+		}
 	}
 
 	merged := cloneLedgerV2(disk)
-	for _, c := range l.pendingCommits {
-		applyCommitToLedgerV2(merged, c, now, l.policyVerifier)
-	}
+	replayPendingEntries(merged, l.pendingCommits, now, l.policyVerifier)
 	l.mem = merged
 	l.dirty = l.memVersion > l.flushedVersion
 	if l.dirty {
@@ -533,6 +545,45 @@ func (l *CostLedger) flushReturningSummary(ctx context.Context, now time.Time, l
 	l.mu.Unlock()
 
 	return NanoToUSD(todayNano), NanoToUSD(weekNano), nil
+}
+
+func computeHasLaterCurrentConfig(commits []port.LedgerOutboxCommit, verifier port.PricingPolicyVerifier) []bool {
+	res := make([]bool, len(commits))
+	if verifier == nil || len(commits) < 2 {
+		return res
+	}
+	hasLater := make(map[string]bool)
+	for i := len(commits) - 1; i >= 0; i-- {
+		c := commits[i]
+		sid := c.SessionID
+		if hasLater[sid] {
+			res[i] = true
+		}
+		if c.ConfigFileHash != "" {
+			domainKey := c.ConfigDomainKey
+			if domainKey == "" {
+				domainKey = "default"
+			}
+			if liveHash, valid := verifier.VerifyCurrentFileHash(domainKey); valid && liveHash == c.ConfigFileHash {
+				hasLater[sid] = true
+			}
+		}
+	}
+	return res
+}
+
+func replayPendingEntries(p *ledgerV2Payload, entries []pendingCommitEntry, now time.Time, verifier port.PricingPolicyVerifier) {
+	if len(entries) == 0 {
+		return
+	}
+	commits := make([]port.LedgerOutboxCommit, len(entries))
+	for i, e := range entries {
+		commits[i] = e.commit
+	}
+	laterCurrent := computeHasLaterCurrentConfig(commits, verifier)
+	for i, c := range commits {
+		applyCommitToLedgerV2WithContext(p, c, now, verifier, laterCurrent[i])
+	}
 }
 
 // FlushContext satisfies port.Flusher.
@@ -591,9 +642,7 @@ func (l *CostLedger) Summarize(now time.Time) (todayUSD, weekUSD float64, sessio
 		if err != nil {
 			data = cloneLedgerV2(l.mem)
 		} else {
-			for _, pc := range l.pendingCommits {
-				applyCommitToLedgerV2(disk, pc, now, l.policyVerifier)
-			}
+			replayPendingEntries(disk, l.pendingCommits, now, l.policyVerifier)
 			data = disk
 		}
 	}

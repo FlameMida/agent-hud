@@ -298,3 +298,121 @@ test("Pi extension forwards session_tree/turn_start and syncs daemon session rev
 
   await emit("session_shutdown", {});
 });
+
+test("H9: DaemonClient isolates session revision per sessionId, rebases branchProof on sync, and session_tree drops stale in-flight render", async () => {
+  const { DaemonClient } = await import("../client.ts");
+  const client = new DaemonClient({ binaryPath: "/nonexistent/agent-hud" });
+  (client as any).recordSessionRevision("sess-A", 10, 2, "leaf-A");
+  assert.equal(client.getLastSessionRevision("sess-A")?.sessionStateRevision, 10);
+  assert.equal(client.getLastSessionRevision("sess-B"), null, "session B must not inherit session A revision");
+
+  // syncDaemonSessionRevision must immediately rebase cached branchProof when baseline advances.
+  const branch2 = makeLinearBranch(2, "rb");
+  const ctx: any = {
+    cwd: "/repo",
+    sessionManager: {
+      getSessionId: () => "sess-rebase",
+      getBranch: () => branch2,
+    },
+  };
+  const st = new PiSessionState(() => 10_000);
+  st.resetForSession(ctx, {});
+  assert.equal((st.toPayload(120) as any).branch_proof?.baseStateRevision, 0);
+  st.syncDaemonSessionRevision(4, 1, "rb-1", ctx);
+  const rebased = (st.toPayload(120) as any).branch_proof;
+  assert.equal(rebased?.baseStateRevision, 4);
+  assert.equal(rebased?.baseLeafEntryId, "rb-1");
+  assert.equal(rebased?.baseLeafFoundAtDepth, 1);
+
+  // session_tree must increment sessionGeneration so an in-flight pre-switch response is dropped!
+  const handlers = new Map<string, Array<(ev: any, ctx: any) => any>>();
+  let resolveFirst!: (val: any) => void;
+  let calls = 0;
+  let renderedLines: string[] = [];
+  const mockClient = {
+    async render(req: any) {
+      calls++;
+      if (calls === 1) {
+        return new Promise((r) => {
+          resolveFirst = r;
+        });
+      }
+      return {
+        ok: true,
+        width: req.width,
+        elapsedMs: 1,
+        lines: ["NEW-BRANCH"],
+        nextActivityExpiryUnixMs: 0,
+        sessionStateRevision: 2,
+        sessionSourceGen: 1,
+        sessionLeafEntryId: "tr-3",
+      };
+    },
+    disconnect() {},
+    resume() {},
+    isConnected: () => true,
+    getStatus: () => ({ connected: true, socketPath: "/tmp/s", version: "2.0.0", pid: 1, binaryMissing: false }),
+  };
+  let curBranch = makeLinearBranch(2, "tr");
+  let footerRender: ((w: number) => string[]) | null = null;
+  const extCtx: any = {
+    mode: "tui",
+    cwd: "/repo",
+    model: { provider: "anthropic", id: "claude-sonnet-4-5", name: "Sonnet 4.5" },
+    sessionManager: {
+      getSessionId: () => "sess-tree-gen",
+      getBranch: () => curBranch,
+      getHeader: () => ({ timestamp: new Date().toISOString() }),
+    },
+    ui: {
+      setWidget() {},
+      setFooter(factory: any) {
+        if (factory) {
+          const inst = factory({ requestRender() {} }, {}, { getGitBranch: () => null });
+          footerRender = (w: number) => inst.render(w);
+        }
+      },
+      notify() {},
+    },
+  };
+  const pi: any = {
+    on(ev: string, fn: any) {
+      const list = handlers.get(ev) ?? [];
+      list.push(fn);
+      handlers.set(ev, list);
+    },
+    registerCommand() {},
+    getMcpServers: () => [],
+    getThinkingLevel: () => "high",
+  };
+  const emit = async (ev: string, payload: any = {}) => {
+    for (const fn of handlers.get(ev) ?? []) {
+      await fn({ type: ev, ...payload }, extCtx);
+    }
+  };
+  createAgentHudExtension({
+    clientFactory: () => mockClient,
+    resolveBinary: () => "/usr/local/bin/agent-hud",
+  })(pi);
+  await emit("session_start", { reason: "startup" });
+  assert.equal(calls, 1);
+
+  // Switch branch while call #1 is still in flight!
+  curBranch = makeLinearBranch(3, "tr");
+  await emit("session_tree", {});
+  // Resolve stale call #1 from old branch -> MUST be dropped!
+  resolveFirst({
+    ok: true,
+    width: 120,
+    elapsedMs: 1,
+    lines: ["STALE-OLD-BRANCH"],
+    nextActivityExpiryUnixMs: 0,
+    sessionStateRevision: 99,
+    sessionSourceGen: 1,
+    sessionLeafEntryId: "tr-2",
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  renderedLines = footerRender ? footerRender(120) : [];
+  assert.ok(!renderedLines.includes("STALE-OLD-BRANCH"), `stale pre-tree render leaked: ${JSON.stringify(renderedLines)}`);
+  await emit("session_shutdown", {});
+});

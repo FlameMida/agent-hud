@@ -26,26 +26,29 @@ const (
 // SWRCollectOptions controls per-request SWR caching, deferred background refreshes, and file-change penetration.
 type SWRCollectOptions struct {
 	ReadOnly            bool
-	DeferBackground     bool // When true (PrepareRender), never spawns bgCtx refresh; returns deferred callback instead.
-	BypassStaleOnChange bool // When true and fileChanged && remaining ctx >= 25ms, penetrates to singleflight foreground probe.
+	DeferBackground     bool           // When true (PrepareRender), never spawns bgCtx refresh; returns deferred callback instead.
+	BypassStaleOnChange bool           // When true and fileChanged && remaining ctx >= 25ms, penetrates to singleflight foreground probe.
+	BgCollector         port.Collector // Optional real-cache collector used for deferred/background refreshes (never request-scoped staging).
 }
 
 type swrActiveProbe struct {
-	doneCh chan struct{}
-	state  hud.CanonicalState
-	status port.CollectStatus
-	ok     bool
+	doneCh          chan struct{}
+	state           hud.CanonicalState
+	status          port.CollectStatus
+	ok              bool
+	failureRecorded bool
 }
 
 type swrEntry struct {
-	domain        string
-	key           string
-	hasData       bool
-	state         hud.CanonicalState
-	updatedAt     time.Time
-	lastAccess    time.Time
-	fileMtimeNano int64
-	fileSize      int64
+	domain           string
+	key              string
+	hasData          bool
+	state            hud.CanonicalState
+	updatedAt        time.Time
+	lastAccess       time.Time
+	resolvedFilePath string
+	fileMtimeNano    int64
+	fileSize         int64
 
 	nextProbeVersion uint64
 	storedVersion    uint64
@@ -121,10 +124,26 @@ func (c *SWRCoordinator) CollectWithOptions(
 
 	freshTTL := swrFreshTTLForDomain(domain)
 
+	bgCol := opts.BgCollector
+	if bgCol == nil {
+		bgCol = col
+	}
+
 	for attempt := 0; attempt < 2; attempt++ {
+		effFilePath := filePath
+		if effFilePath == "" {
+			c.mu.Lock()
+			if dm := c.domains[domain]; dm != nil {
+				if existing := dm[key]; existing != nil && existing.resolvedFilePath != "" {
+					effFilePath = existing.resolvedFilePath
+				}
+			}
+			c.mu.Unlock()
+		}
+
 		var curMtime, curSize int64
-		if filePath != "" {
-			if fi, err := os.Stat(filePath); err == nil && !fi.IsDir() {
+		if effFilePath != "" {
+			if fi, err := os.Stat(effFilePath); err == nil && !fi.IsDir() {
 				curMtime = fi.ModTime().UnixNano()
 				curSize = fi.Size()
 			}
@@ -139,8 +158,15 @@ func (c *SWRCoordinator) CollectWithOptions(
 		}
 		ent := c.getOrCreateEntryLocked(domain, key, now)
 		ent.lastAccess = now
+		if effFilePath == "" && ent.resolvedFilePath != "" {
+			effFilePath = ent.resolvedFilePath
+			if fi, err := os.Stat(effFilePath); err == nil && !fi.IsDir() {
+				curMtime = fi.ModTime().UnixNano()
+				curSize = fi.Size()
+			}
+		}
 
-		fileChanged := filePath != "" && ent.hasData && (ent.fileMtimeNano != curMtime || ent.fileSize != curSize)
+		fileChanged := effFilePath != "" && ent.hasData && (ent.fileMtimeNano != curMtime || ent.fileSize != curSize)
 		age := now.Sub(ent.updatedAt)
 
 		// 1. Fresh hit (does not touch circuit breaker counters).
@@ -150,19 +176,21 @@ func (c *SWRCoordinator) CollectWithOptions(
 			return out, nil, true
 		}
 
-		// 2. Stale hit (<= maxStale): either penetrate foreground singleflight if fileChanged && budget >= 25ms,
+		// 2. Stale hit (<= maxStale): either penetrate foreground singleflight if fileChanged && budget >= 25ms && circuit closed,
 		//    or return stale immediately with immediate/deferred singleflight background refresh.
 		if ent.hasData && age >= 0 && age <= swrMaxStaleAge {
-			penetrate := opts.BypassStaleOnChange && fileChanged && !opts.ReadOnly && hasRemainingBudget(ctx, swrMinPenetrateBudget)
+			circuitClosed := ent.openUntil.IsZero() || !now.Before(ent.openUntil)
+			penetrate := opts.BypassStaleOnChange && fileChanged && !opts.ReadOnly && circuitClosed && hasRemainingBudget(ctx, swrMinPenetrateBudget)
 			if !penetrate {
 				out := cloneCanonicalState(ent.state)
 				if !opts.ReadOnly && ent.activeProbe == nil {
 					if opts.DeferBackground {
 						// Do NOT mutate breaker or spawn bgCtx goroutine inside PrepareRender; defer until Commit().
 						probeInput := cloneCanonicalState(input)
+						watchedPath := effFilePath
 						c.mu.Unlock()
 						deferFn := func() {
-							c.triggerDeferredBackgroundRefresh(col, domain, key, probeInput, filePath)
+							c.triggerDeferredBackgroundRefresh(bgCol, domain, key, probeInput, watchedPath)
 						}
 						return out, deferFn, true
 					}
@@ -173,8 +201,9 @@ func (c *SWRCoordinator) CollectWithOptions(
 						ent.activeProbe = probe
 						c.trackBgStartLocked()
 						probeInput := cloneCanonicalState(input)
+						watchedPath := effFilePath
 						c.mu.Unlock()
-						go c.runBackgroundRefresh(col, ent, probe, probeInput, ver, filePath)
+						go c.runBackgroundRefresh(bgCol, ent, probe, probeInput, ver, watchedPath)
 						return out, nil, true
 					}
 				}
@@ -196,8 +225,14 @@ func (c *SWRCoordinator) CollectWithOptions(
 			select {
 			case <-probe.doneCh:
 				// Check whether the file advanced again while we were waiting; if >=25ms remains, catch up once.
-				if attempt == 0 && filePath != "" && opts.BypassStaleOnChange && hasRemainingBudget(ctx, swrMinPenetrateBudget) {
-					if fi, err := os.Stat(filePath); err == nil && !fi.IsDir() {
+				c.mu.Lock()
+				checkPath := effFilePath
+				if checkPath == "" {
+					checkPath = ent.resolvedFilePath
+				}
+				c.mu.Unlock()
+				if attempt == 0 && checkPath != "" && opts.BypassStaleOnChange && hasRemainingBudget(ctx, swrMinPenetrateBudget) {
+					if fi, err := os.Stat(checkPath); err == nil && !fi.IsDir() {
 						c.mu.Lock()
 						lagging := !ent.hasData || ent.fileMtimeNano != fi.ModTime().UnixNano() || ent.fileSize != fi.Size()
 						c.mu.Unlock()
@@ -231,6 +266,7 @@ func (c *SWRCoordinator) CollectWithOptions(
 		ent.activeProbe = probe
 		c.trackBgStartLocked()
 		probeInput := cloneCanonicalState(input)
+		watchedPath := effFilePath
 		c.mu.Unlock()
 
 		// Derive probe context canceled if either caller ctx or coordinator bgCtx cancels.
@@ -257,7 +293,7 @@ func (c *SWRCoordinator) CollectWithOptions(
 
 			c.mu.Lock()
 			if !c.closed {
-				c.finishProbeLocked(ent, ver, st, status, ok, filePath, c.nowFn())
+				c.finishProbeWithGuardLocked(ent, probe, ver, st, status, ok, watchedPath, c.nowFn())
 			} else {
 				ent.halfOpenInFlight = false
 			}
@@ -284,7 +320,10 @@ func (c *SWRCoordinator) CollectWithOptions(
 			// Do NOT clear ent.activeProbe early: the slot remains held until the goroutine truly exits.
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				c.mu.Lock()
-				c.recordFailureLocked(ent, c.nowFn())
+				if !probe.failureRecorded {
+					probe.failureRecorded = true
+					c.recordFailureLocked(ent, c.nowFn())
+				}
 				c.mu.Unlock()
 			}
 			return hud.CanonicalState{}, nil, false
@@ -345,7 +384,7 @@ func (c *SWRCoordinator) runBackgroundRefresh(
 
 	c.mu.Lock()
 	if !c.closed {
-		c.finishProbeLocked(ent, ver, st, status, ok, filePath, c.nowFn())
+		c.finishProbeWithGuardLocked(ent, probe, ver, st, status, ok, filePath, c.nowFn())
 	} else {
 		ent.halfOpenInFlight = false
 	}
@@ -408,6 +447,28 @@ func (c *SWRCoordinator) canStartProbeLocked(ent *swrEntry, now time.Time) bool 
 	return true
 }
 
+func (c *SWRCoordinator) finishProbeWithGuardLocked(
+	ent *swrEntry,
+	probe *swrActiveProbe,
+	ver uint64,
+	st hud.CanonicalState,
+	status port.CollectStatus,
+	ok bool,
+	filePath string,
+	now time.Time,
+) {
+	if !ok || status == port.CollectStatusFailedOrTimeout {
+		if probe == nil || !probe.failureRecorded {
+			if probe != nil {
+				probe.failureRecorded = true
+			}
+			c.recordFailureLocked(ent, now)
+		}
+		return
+	}
+	c.finishProbeLocked(ent, ver, st, status, ok, filePath, now)
+}
+
 func (c *SWRCoordinator) finishProbeLocked(
 	ent *swrEntry,
 	ver uint64,
@@ -446,8 +507,13 @@ func (c *SWRCoordinator) finishProbeLocked(
 		ent.hasData = true
 		ent.updatedAt = now
 		ent.lastAccess = now
-		if filePath != "" {
-			if fi, err := os.Stat(filePath); err == nil && !fi.IsDir() {
+		resolved := filePath
+		if tp := strings.TrimSpace(st.Workspace.TranscriptPath); tp != "" {
+			resolved = filepath.Clean(tp)
+		}
+		if resolved != "" {
+			ent.resolvedFilePath = resolved
+			if fi, err := os.Stat(resolved); err == nil && !fi.IsDir() {
 				ent.fileMtimeNano = fi.ModTime().UnixNano()
 				ent.fileSize = fi.Size()
 			}

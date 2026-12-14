@@ -295,6 +295,7 @@ type CostState struct {
 	BoundChannelHost     string                         `json:"boundChannelHost,omitempty"`
 	ConfigDomainKey      string                         `json:"configDomainKey,omitempty"`
 	ConfigFileHash       string                         `json:"configFileHash,omitempty"`
+	PricingPolicyHash    string                         `json:"pricingPolicyHash,omitempty"`
 	ConfigSeq            uint64                         `json:"configSeq,omitempty"`
 	LockedUsage          map[string]hud.ModelTokenUsage `json:"lockedUsage,omitempty"`
 	AccumulatedNano      int64                          `json:"accumulatedNano"`

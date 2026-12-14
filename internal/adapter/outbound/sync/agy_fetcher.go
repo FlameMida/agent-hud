@@ -370,9 +370,9 @@ func parseAgyUsageJSON(raw []byte, now time.Time) ([]hud.QuotaBucket, error) {
 		if b.Disabled {
 			continue
 		}
-		id := strings.TrimSpace(b.ID)
+		id := normalizeAgyQuotaID(strings.TrimSpace(b.ID))
 		if id == "" {
-			id = strings.TrimSpace(b.Label)
+			id = normalizeAgyQuotaID(strings.TrimSpace(b.Label))
 		}
 		if id == "" {
 			continue
@@ -460,6 +460,22 @@ func parseAgyFlexibleUnix(raw json.RawMessage) int64 {
 		}
 	}
 	return 0
+}
+
+func normalizeAgyQuotaID(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "_", "-")
+	switch s {
+	case "five-hour", "5hour", "5-hour":
+		return "5h"
+	case "seven-day", "7day", "7-day", "weekly":
+		return "7d"
+	default:
+		return s
+	}
 }
 
 func clampAgyPct(v float64) float64 {

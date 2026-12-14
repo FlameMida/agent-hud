@@ -279,10 +279,12 @@ export class PiSessionState {
     this.sessionStartMs = this.nowFn();
   }
 
-  /** Synchronizes the daemon-committed monotonic session revision & leaf anchor. */
-  syncDaemonSessionRevision(stateRevision: number, sourceGen: number, leafEntryId: string): void {
+  /** Synchronizes the daemon-committed monotonic session revision & leaf anchor, rebasing cached branchProof. */
+  syncDaemonSessionRevision(stateRevision: number, sourceGen: number, leafEntryId: string, ctx?: any): void {
+    let changed = false;
     if (typeof stateRevision === "number" && stateRevision > this.baseStateRevision) {
       this.baseStateRevision = stateRevision;
+      changed = true;
       if (typeof sourceGen === "number" && sourceGen > 0) {
         this.baseSourceGen = sourceGen;
       }
@@ -297,8 +299,20 @@ export class PiSessionState {
       leafEntryId.trim() !== ""
     ) {
       this.baseLeafEntryId = leafEntryId.trim();
+      changed = true;
       if (typeof sourceGen === "number" && sourceGen > 0) {
         this.baseSourceGen = sourceGen;
+      }
+    }
+    if (changed) {
+      if (ctx) {
+        this.refreshUsageFromBranch(ctx);
+      } else if (this.branchProof) {
+        this.branchProof = {
+          ...this.branchProof,
+          baseStateRevision: this.baseStateRevision,
+          baseLeafEntryId: this.baseLeafEntryId,
+        };
       }
     }
   }

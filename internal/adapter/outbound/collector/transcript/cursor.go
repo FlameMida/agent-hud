@@ -210,7 +210,7 @@ type rawTranscriptLine struct {
 	TotalCostUSD                   float64         `json:"totalCostUSD"`
 	TotalAPIDurationWithoutRetries int64           `json:"totalAPIDurationWithoutRetries"`
 	HasUnknownModelCost            bool            `json:"hasUnknownModelCost"`
-	Ordinal                        int64           `json:"ordinal"`
+	Ordinal                        *int64          `json:"ordinal"`
 	StepIndex                      *int            `json:"step_index"`
 	Timestamp                      jsontext.Value  `json:"timestamp"`
 	CreatedAt                      jsontext.Value  `json:"created_at"`
@@ -335,9 +335,9 @@ func (cs *CursorState) applyLineWithContext(line []byte, expectedSessionID strin
 		return
 	}
 
-	lineOrd := rec.Ordinal
-	if lineOrd <= 0 {
-		lineOrd = cs.LineOrdinal
+	lineOrd := cs.LineOrdinal
+	if rec.Ordinal != nil {
+		lineOrd = *rec.Ordinal
 	}
 
 	// Track millisecond and second timestamps.

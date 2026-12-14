@@ -302,8 +302,33 @@ func resolveCommitConfigPolicy(p *ledgerV2Payload, c port.LedgerOutboxCommit, ve
 	return effSeq, true, false
 }
 
+// isHistoricalOutboxSuperseded reports whether a stale-config Outbox commit in a multi-commit
+// causal batch has already been superseded on the ledger by a newer applied config generation.
+// When false (e.g., Day 1 pending commit under hash H1 while ledger lineage is still at H1 and
+// Day 2's H2 commit follows immediately in the same batch), the historical commit must still
+// attribute its positive delta to its own UTCDay before the newer H2 commit applies.
+func isHistoricalOutboxSuperseded(p *ledgerV2Payload, sessConfigSeq uint64, c port.LedgerOutboxCommit) bool {
+	if c.ConfigSeq > 0 && sessConfigSeq > c.ConfigSeq {
+		return true
+	}
+	domainKey := c.ConfigDomainKey
+	if domainKey == "" {
+		domainKey = "default"
+	}
+	if lineage, ok := p.ConfigLineage[domainKey]; ok &&
+		lineage.CurrentFileHash != "" && c.ConfigFileHash != "" &&
+		lineage.CurrentFileHash != c.ConfigFileHash {
+		return true
+	}
+	return false
+}
+
 // applyCommitToLedgerV2 applies a single LedgerOutboxCommit onto p using exact fixed-point int64 nanoUSD arithmetic.
 func applyCommitToLedgerV2(p *ledgerV2Payload, c port.LedgerOutboxCommit, now time.Time, verifier port.PricingPolicyVerifier) applyOutcome {
+	return applyCommitToLedgerV2WithContext(p, c, now, verifier, false)
+}
+
+func applyCommitToLedgerV2WithContext(p *ledgerV2Payload, c port.LedgerOutboxCommit, now time.Time, verifier port.PricingPolicyVerifier, hasLaterCurrentConfig bool) applyOutcome {
 	ensureLedgerV2Maps(p)
 	if c.SessionID == "" {
 		c.SessionID = "_anonymous"
@@ -318,27 +343,48 @@ func applyCommitToLedgerV2(p *ledgerV2Payload, c port.LedgerOutboxCommit, now ti
 		dayKey = nowUTC.Format("2006-01-02")
 	}
 
+	// Prune expired (>14d) days BEFORE applying active or archived mutations so retained-day
+	// accounting and UnappliedCreditNano behave identically regardless of session order.
+	pruneOldDaysV2(p, nowUTC, ledgerRetainDays)
+
 	// Check if session is already archived.
 	if arch, isArchived := p.ArchivedSessionWatermarks[c.SessionID]; isArchived && arch != nil {
-		return applyCommitToArchivedSession(p, arch, c, dayKey, nowUnix, verifier)
+		return applyCommitToArchivedSession(p, arch, c, dayKey, nowUnix, verifier, hasLaterCurrentConfig)
 	}
 
 	sess, existed := p.Sessions[c.SessionID]
+	lastApplied := ""
 	if existed && sess != nil {
 		// Idempotent CommitID prefix check.
 		if c.CommitID != "" && containsCommitID(sess.AppliedCommitIDs, c.CommitID) {
 			return applyOutcome{acked: true}
 		}
-		// Causal predecessor check when PrevCommitID is specified.
-		if c.PrevCommitID != "" && sess.LastAppliedCommitID != "" && c.PrevCommitID != sess.LastAppliedCommitID {
-			return applyOutcome{acked: false}
-		}
+		lastApplied = sess.LastAppliedCommitID
+	}
+	// Strict causal predecessor check even when session does not yet exist or LastAppliedCommitID is empty.
+	if c.PrevCommitID != "" && c.PrevCommitID != lastApplied {
+		return applyOutcome{acked: false}
 	}
 
 	effSeq, isCurrentDisk, staleRejected := resolveCommitConfigPolicy(p, c, verifier)
 	if staleRejected {
-		// Stale process P1 with obsolete ConfigFileHash is rejected without corrupting newer state.
-		return applyOutcome{acked: c.CommitID != ""}
+		if !hasLaterCurrentConfig {
+			// Standalone stale process P1 with obsolete ConfigFileHash is rejected without corrupting newer state.
+			return applyOutcome{acked: c.CommitID != ""}
+		}
+		if existed && sess != nil && isHistoricalOutboxSuperseded(p, sess.ConfigSeq, c) {
+			var skipOut applyOutcome
+			skipOut.acked = true
+			if c.CommitID != "" {
+				sess.AppliedCommitIDs = appendAppliedCommitID(sess.AppliedCommitIDs, c.CommitID)
+				sess.LastAppliedCommitID = c.CommitID
+				sess.UpdatedAtUnix = nowUnix
+				skipOut.changed = true
+			}
+			return skipOut
+		}
+		isCurrentDisk = false
+		effSeq = c.ConfigSeq
 	}
 
 	// BoundChannelHost anti-ping-pong check.
@@ -380,10 +426,12 @@ func applyCommitToLedgerV2(p *ledgerV2Payload, c port.LedgerOutboxCommit, now ti
 		(isCurrentDisk && effSeq > sess.ConfigSeq)
 
 	if newTotal < prevTotal && !downwardAuthorized {
-		// Ordinary non-authorized lower reading: keep existing watermark without regressing.
+		// Ordinary non-authorized lower reading: keep existing watermark without regressing,
+		// and persist causal LastAppliedCommitID so subsequent Outbox commits never deadlock.
 		if c.CommitID != "" {
 			sess.AppliedCommitIDs = appendAppliedCommitID(sess.AppliedCommitIDs, c.CommitID)
 			sess.LastAppliedCommitID = c.CommitID
+			outcome.changed = true
 		}
 		sess.UpdatedAtUnix = nowUnix
 		return outcome
@@ -428,18 +476,22 @@ func applyCommitToLedgerV2(p *ledgerV2Payload, c port.LedgerOutboxCommit, now ti
 	if c.SourceGen > sess.SourceGen {
 		sess.SourceGen = c.SourceGen
 		outcome.isCriticalRevision = true
+		outcome.changed = true
 	}
 	if isCurrentDisk && effSeq > sess.ConfigSeq {
 		sess.ConfigSeq = effSeq
 		sess.ConfigDomainKey = c.ConfigDomainKey
 		sess.TrustTier = c.TrustTier
 		outcome.isCriticalRevision = true
+		outcome.changed = true
 	} else if c.TrustTier > sess.TrustTier {
 		sess.TrustTier = c.TrustTier
+		outcome.changed = true
 	}
 	if c.CommitID != "" {
 		sess.AppliedCommitIDs = appendAppliedCommitID(sess.AppliedCommitIDs, c.CommitID)
 		sess.LastAppliedCommitID = c.CommitID
+		outcome.changed = true
 	}
 	sess.UpdatedAtUnix = nowUnix
 
@@ -552,17 +604,32 @@ func deductDayBucketV2(days map[string]map[string]int64, day, sid string, overfl
 	}
 }
 
-func applyCommitToArchivedSession(p *ledgerV2Payload, arch *archivedWatermarkV2, c port.LedgerOutboxCommit, dayKey string, nowUnix int64, verifier port.PricingPolicyVerifier) applyOutcome {
+func applyCommitToArchivedSession(p *ledgerV2Payload, arch *archivedWatermarkV2, c port.LedgerOutboxCommit, dayKey string, nowUnix int64, verifier port.PricingPolicyVerifier, hasLaterCurrentConfig bool) applyOutcome {
 	if c.CommitID != "" && containsCommitID(arch.AppliedCommitIDs, c.CommitID) {
 		return applyOutcome{acked: true}
 	}
-	if c.PrevCommitID != "" && arch.LastAppliedCommitID != "" && c.PrevCommitID != arch.LastAppliedCommitID {
+	if c.PrevCommitID != "" && c.PrevCommitID != arch.LastAppliedCommitID {
 		return applyOutcome{acked: false}
 	}
 
 	effSeq, isCurrentDisk, staleRejected := resolveCommitConfigPolicy(p, c, verifier)
 	if staleRejected {
-		return applyOutcome{acked: c.CommitID != ""}
+		if !hasLaterCurrentConfig {
+			return applyOutcome{acked: c.CommitID != ""}
+		}
+		if isHistoricalOutboxSuperseded(p, arch.ConfigSeq, c) {
+			var skipOut applyOutcome
+			skipOut.acked = true
+			if c.CommitID != "" {
+				arch.AppliedCommitIDs = appendAppliedCommitID(arch.AppliedCommitIDs, c.CommitID)
+				arch.LastAppliedCommitID = c.CommitID
+				arch.UpdatedAtUnix = nowUnix
+				skipOut.changed = true
+			}
+			return skipOut
+		}
+		isCurrentDisk = false
+		effSeq = c.ConfigSeq
 	}
 	if arch.BoundChannelHost != "" && c.BoundChannelHost != "" &&
 		!strings.EqualFold(arch.BoundChannelHost, c.BoundChannelHost) {
@@ -581,7 +648,10 @@ func applyCommitToArchivedSession(p *ledgerV2Payload, arch *archivedWatermarkV2,
 			if c.CommitID != "" {
 				arch.AppliedCommitIDs = appendAppliedCommitID(arch.AppliedCommitIDs, c.CommitID)
 				arch.LastAppliedCommitID = c.CommitID
+				outcome.changed = true
 			}
+			arch.UpdatedAtUnix = nowUnix
+			capArchivedWatermarksV2(p)
 			return outcome
 		}
 		remaining := -delta
@@ -646,23 +716,28 @@ func applyCommitToArchivedSession(p *ledgerV2Payload, arch *archivedWatermarkV2,
 	if c.SourceGen > arch.SourceGen {
 		arch.SourceGen = c.SourceGen
 		outcome.isCriticalRevision = true
+		outcome.changed = true
 	}
 	if isCurrentDisk && effSeq > arch.ConfigSeq {
 		arch.ConfigSeq = effSeq
 		arch.ConfigDomainKey = c.ConfigDomainKey
 		arch.TrustTier = c.TrustTier
 		outcome.isCriticalRevision = true
+		outcome.changed = true
 	} else if c.TrustTier > arch.TrustTier {
 		arch.TrustTier = c.TrustTier
+		outcome.changed = true
 	}
 	if c.CommitID != "" {
 		arch.AppliedCommitIDs = appendAppliedCommitID(arch.AppliedCommitIDs, c.CommitID)
 		arch.LastAppliedCommitID = c.CommitID
+		outcome.changed = true
 	}
 	if c.ForceFlush {
 		outcome.isCriticalRevision = true
 	}
 	arch.UpdatedAtUnix = nowUnix
+	capArchivedWatermarksV2(p)
 	return outcome
 }
 

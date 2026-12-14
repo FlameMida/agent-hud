@@ -248,13 +248,19 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 	cand.SessionSourceGen = sourceGen
 	cand.SessionLeafEntryID = leafID
 
-	// 5. Compute effective pricing policy digest (from user overrides + channel multipliers + optional file hash).
+	// 5. Compute effective pricing policy digest (STRICTLY 5 price fields + channelMultipliers + cost.source,
+	//    NEVER contextWindow/preset/locale/comments) decoupled from disk ConfigFileHash used by Ledger verifier.
+	pricingPolicyHash := hashPricingPolicy(prof.Pricing, prof.Cost.Source)
 	if configFileHash == "" {
-		configFileHash = hashPricingPolicy(prof.Pricing)
+		configFileHash = pricingPolicyHash
 	}
 	boundChannel := strings.ToLower(strings.TrimSpace(state.GatewayHost))
+	prevPolicyHash := disk.PricingPolicyHash
+	if prevPolicyHash == "" {
+		prevPolicyHash = disk.ConfigFileHash
+	}
 	policyChanged := hasDisk &&
-		((disk.ConfigFileHash != "" && configFileHash != "" && disk.ConfigFileHash != configFileHash) ||
+		((prevPolicyHash != "" && prevPolicyHash != pricingPolicyHash) ||
 			(disk.BoundChannelHost != boundChannel && len(prof.Pricing.ChannelMultipliers) > 0))
 
 	// 6. Gather current 10-dimensional per-model usage.
@@ -273,7 +279,7 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 	)
 	cand.HasUnknownModel = hasUnknown
 
-	// 7. Resolve cost.source tri-state ("auto" | "host" | "calculate").
+	// 7. Resolve cost.source tri-state ("auto" | "host" | "catalog").
 	hostHasCost := state.Cost != nil && state.Cost.HasSession &&
 		!math.IsNaN(state.Cost.SessionUSD) && !math.IsInf(state.Cost.SessionUSD, 0) && state.Cost.SessionUSD >= 0
 	hostNano := int64(0)
@@ -295,7 +301,7 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 		} else if calcFound {
 			useCalc = true
 		}
-	case "calculate":
+	case "catalog":
 		if calcFound {
 			useCalc = true
 		} else if hostHasCost {
@@ -335,6 +341,7 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 
 	// 8. Build next CostState and causal FIFO Outbox entries (in-memory only; zero disk writes here).
 	if sessionID != "" {
+		ledgerSID := ledgerSessionKey(hostID, sessionID)
 		nextState := port.CostState{
 			SchemaVersion:        costStateSchemaVersion,
 			HostID:               hostID,
@@ -347,6 +354,7 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 			BoundChannelHost:     boundChannel,
 			ConfigDomainKey:      configDomainKey,
 			ConfigFileHash:       configFileHash,
+			PricingPolicyHash:    pricingPolicyHash,
 			ConfigSeq:            disk.ConfigSeq,
 			LockedUsage:          cloneModelUsageMap(curUsage),
 			AccumulatedNano:      cand.SessionNano,
@@ -367,12 +375,12 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 
 		if needsNewCommit {
 			prevID := nextState.LastOutboxCommitID
-			commitID := buildOutboxCommitID(hostID, sessionID, utcDay, sourceGen, stateRev, cand.SessionNano, configFileHash, prevID)
+			commitID := buildOutboxCommitID(hostID, sessionID, utcDay, sourceGen, stateRev, cand.SessionNano, pricingPolicyHash, prevID)
 			forceFlush := isFullRebuild || policyChanged || (hasDisk && cand.SessionNano < disk.AccumulatedNano)
 			entry := port.LedgerOutboxEntry{
 				CommitID:         commitID,
 				PrevCommitID:     prevID,
-				SessionID:        sessionID,
+				SessionID:        ledgerSID,
 				UTCDay:           utcDay,
 				TotalNano:        cand.SessionNano,
 				TrustTier:        cand.TrustTier,
@@ -391,10 +399,14 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 		if len(nextState.PendingLedgerCommits) > 0 {
 			commits := make([]port.LedgerOutboxCommit, 0, len(nextState.PendingLedgerCommits))
 			for _, e := range nextState.PendingLedgerCommits {
+				cSID := e.SessionID
+				if cSID == "" {
+					cSID = ledgerSID
+				}
 				commits = append(commits, port.LedgerOutboxCommit{
 					CommitID:         e.CommitID,
 					PrevCommitID:     e.PrevCommitID,
-					SessionID:        e.SessionID,
+					SessionID:        cSID,
 					UTCDay:           e.UTCDay,
 					TotalNano:        e.TotalNano,
 					TrustTier:        e.TrustTier,
@@ -459,7 +471,7 @@ func (r *CostResolver) CommitCandidate(cand CostEvalCandidate, now time.Time) (t
 			return tUSD, wUSD, nil
 		}
 		if cand.HasSession && cand.SessionID != "" {
-			return r.ledger.RecordAndSummarize(cand.SessionID, cand.SessionUSD, nowUTC)
+			return r.ledger.RecordAndSummarize(ledgerSessionKey(cand.HostID, cand.SessionID), cand.SessionUSD, nowUTC)
 		}
 		t, w, _ := r.ledger.Summarize(nowUTC)
 		return t, w, nil
@@ -679,8 +691,45 @@ func configOverridesToDomain(in map[string]config.PricingOverrideSpec) map[strin
 	return out
 }
 
-func hashPricingPolicy(spec config.PricingSpec) string {
+// BoundChannelHost returns the persisted gateway channel host for (hostID, sessionID) read-only.
+func (r *CostResolver) BoundChannelHost(hostID, sessionID string) string {
+	if r == nil || r.costState == nil || strings.TrimSpace(sessionID) == "" {
+		return ""
+	}
+	if cs, ok := r.costState.Load(strings.ToLower(strings.TrimSpace(hostID)), strings.TrimSpace(sessionID)); ok {
+		return strings.TrimSpace(cs.BoundChannelHost)
+	}
+	return ""
+}
+
+// HasUnknownModel reports whether persisted CostState recorded an unknown model for (hostID, sessionID).
+func (r *CostResolver) HasUnknownModel(hostID, sessionID string) bool {
+	if r == nil || r.costState == nil || strings.TrimSpace(sessionID) == "" {
+		return false
+	}
+	if cs, ok := r.costState.Load(strings.ToLower(strings.TrimSpace(hostID)), strings.TrimSpace(sessionID)); ok {
+		return cs.HasUnknownModel
+	}
+	return false
+}
+
+func ledgerSessionKey(hostID, sessionID string) string {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		sid = "_anonymous"
+	}
+	h := strings.ToLower(strings.TrimSpace(hostID))
+	if h == "" || strings.HasPrefix(sid, h+":") {
+		return sid
+	}
+	return h + ":" + sid
+}
+
+func hashPricingPolicy(spec config.PricingSpec, costSource string) string {
 	var b strings.Builder
+	b.WriteString("src:")
+	b.WriteString(strings.ToLower(strings.TrimSpace(costSource)))
+	b.WriteByte(';')
 	if len(spec.Overrides) > 0 {
 		keys := make([]string, 0, len(spec.Overrides))
 		for k := range spec.Overrides {

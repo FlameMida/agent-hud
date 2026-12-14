@@ -538,12 +538,7 @@ func (c *Collector) CollectWithStatus(ctx context.Context, state *hud.CanonicalS
 	}
 
 	if !settled {
-		if disk, hit := c.LoadCachedCursor(path); hit && disk.SchemaVersion == cursorSchemaVersion {
-			committed = disk
-			settled = true
-		} else {
-			return port.CollectStatusFailedOrTimeout, ErrScanAborted
-		}
+		return port.CollectStatusFailedOrTimeout, ErrScanAborted
 	}
 
 	if ctx != nil && ctx.Err() != nil {
@@ -596,9 +591,10 @@ func (c *Collector) LoadAgySteps(path string) []hud.AgyStepObservation {
 	return out
 }
 
-// VerifyAgyCompleteNonBYOM checks whether the live Agy transcript for state exists, covers all
-// complete '\n' lines currently on disk, and contains zero BYOM models. If new complete lines
-// were appended after an earlier scan, it performs a bounded rescan to capture late BYOM lines.
+// VerifyAgyCompleteNonBYOM checks whether the live Agy transcript for state exists, matches
+// full head/tail/inode anchors, covers all complete '\n' lines currently on disk, and contains
+// zero BYOM models. If new complete lines or in-place rewrites occurred, it performs a bounded
+// rescan and re-verifies anchors + live complete-line coverage on the same file handle.
 func (c *Collector) VerifyAgyCompleteNonBYOM(ctx context.Context, state *hud.CanonicalState) (verifiedNonBYOM bool, sawBYOM bool) {
 	if state == nil {
 		return false, false
@@ -608,24 +604,55 @@ func (c *Collector) VerifyAgyCompleteNonBYOM(ctx context.Context, state *hud.Can
 		return false, false
 	}
 	cur, hasCur := c.LoadCachedCursor(path)
-	if hasCur && cur.SawBYOM {
-		return false, true
+	if hasCur && cur.SchemaVersion == cursorSchemaVersion && !cur.SawBYOM {
+		if f, err := os.Open(path); err == nil {
+			fi, sErr := f.Stat()
+			if sErr == nil && !fi.IsDir() {
+				if isCursorContinuousWithFile(cur, f, fi.Size(), fileInode(fi)) {
+					if lastComplete, lErr := findLastCompleteLineOffset(f, fi.Size()); lErr == nil && lastComplete == cur.Offset {
+						_ = f.Close()
+						return true, false
+					}
+				}
+			}
+			_ = f.Close()
+		}
 	}
-	if hasCur && cur.SchemaVersion == cursorSchemaVersion && c.IsCandidateCoveringLiveCompleteLines(path, cur.Offset) {
-		return !cur.SawBYOM, cur.SawBYOM
-	}
-	// Live file has unscanned complete lines or no v3 cursor yet -> rescan within ctx budget.
+	// Live file has unscanned complete lines, anchor/inode mismatch, or no v3 cursor -> rescan within ctx budget.
 	if ctx != nil && ctx.Err() != nil {
+		if hasCur && cur.SawBYOM {
+			return false, true
+		}
 		return false, false
 	}
 	cand, err := c.ScanToCandidate(ctx, path, "agy", state.Workspace.SessionID)
 	if err != nil {
+		if hasCur && cur.SawBYOM {
+			return false, true
+		}
 		return false, false
 	}
 	if cand.Cursor.SawBYOM {
 		return false, true
 	}
-	if !cand.TranscriptComplete || !c.IsCandidateCoveringLiveCompleteLines(path, cand.ProbeOffset) {
+	if !cand.TranscriptComplete {
+		return false, false
+	}
+	// Re-verify candidate head/tail/inode anchors and live complete-line coverage on a single open handle.
+	f, err := os.Open(path)
+	if err != nil {
+		return false, false
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil || fi.IsDir() {
+		return false, false
+	}
+	if !isCursorContinuousWithFile(cand.Cursor, f, fi.Size(), fileInode(fi)) {
+		return false, false
+	}
+	lastComplete, err := findLastCompleteLineOffset(f, fi.Size())
+	if err != nil || lastComplete != cand.ProbeOffset {
 		return false, false
 	}
 	return true, false

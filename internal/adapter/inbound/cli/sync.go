@@ -28,19 +28,19 @@ func writeSyncJSONError(stdout io.Writer, code, msg string) {
 	payload := map[string]any{
 		"ok":        false,
 		"errorCode": code,
-		"error":     layout.RedactSensitive(msg),
+		"error":     layout.RedactText(msg),
 	}
 	enc, _ := json.Marshal(payload)
 	_, _ = fmt.Fprintln(stdout, string(enc))
 }
 
 func redactSyncReport(rep port.SyncReport) port.SyncReport {
-	rep.Pricing.Source = layout.RedactSensitive(rep.Pricing.Source)
-	rep.Pricing.Reason = layout.RedactSensitive(rep.Pricing.Reason)
-	rep.Pricing.Error = layout.RedactSensitive(rep.Pricing.Error)
-	rep.Quota.ScopeLabel = layout.RedactSensitive(rep.Quota.ScopeLabel)
-	rep.Quota.Reason = layout.RedactSensitive(rep.Quota.Reason)
-	rep.Quota.Error = layout.RedactSensitive(rep.Quota.Error)
+	rep.Pricing.Source = layout.RedactText(rep.Pricing.Source)
+	rep.Pricing.Reason = layout.RedactText(rep.Pricing.Reason)
+	rep.Pricing.Error = layout.RedactText(rep.Pricing.Error)
+	rep.Quota.ScopeLabel = layout.RedactText(rep.Quota.ScopeLabel)
+	rep.Quota.Reason = layout.RedactText(rep.Quota.Reason)
+	rep.Quota.Error = layout.RedactText(rep.Quota.Error)
 	return rep
 }
 
@@ -113,7 +113,7 @@ func (r *Runner) runSync(ctx context.Context, args []string, stdout, stderr io.W
 		if *asJSON {
 			writeSyncJSONError(stdout, "invalid_args", msg)
 		} else if stderr != nil {
-			_, _ = fmt.Fprintln(stderr, layout.RedactSensitive(msg))
+			_, _ = fmt.Fprintln(stderr, layout.RedactText(msg))
 		}
 		return 2
 	}

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"time"
@@ -142,7 +143,7 @@ func (s *InspectService) Inspect(ctx context.Context, req port.InspectRequest) (
 				mergeHookActivity(&state, &hs)
 			}
 		}
-		s.evaluateTelemetry(&state, roCols, now)
+		s.evaluateTelemetry(&state, roCols, req.Env, now)
 		age := now.Unix() - snap.CapturedAtUnix
 		if age < 0 {
 			age = 0
@@ -167,7 +168,7 @@ func (s *InspectService) Inspect(ctx context.Context, req port.InspectRequest) (
 		}
 		roCols := s.readOnlyCollectors()
 		s.supplementState(ctx, &state, roCols)
-		s.evaluateTelemetry(&state, roCols, now)
+		s.evaluateTelemetry(&state, roCols, req.Env, now)
 		report.FallbackEmpty = true
 		report.HostID = state.HostID
 		report.CWD = cwd
@@ -211,9 +212,21 @@ func (s *InspectService) readOnlyCollectors() []port.Collector {
 	return out
 }
 
-func (s *InspectService) evaluateTelemetry(state *hud.CanonicalState, cols []port.Collector, now time.Time) {
+func (s *InspectService) evaluateTelemetry(state *hud.CanonicalState, cols []port.Collector, env map[string]string, now time.Time) {
 	if state == nil {
 		return
+	}
+	// Restore non-persisted GatewayHost read-only from persisted CostState.BoundChannelHost or allowlisted env URLs
+	// so channelMultipliers pricing matches Render 100% (cleared immediately afterward by RedactExternalDTO).
+	if strings.TrimSpace(state.GatewayHost) == "" {
+		if s.costResolver != nil {
+			if bh := s.costResolver.BoundChannelHost(state.HostID, state.Workspace.SessionID); bh != "" {
+				state.GatewayHost = bh
+			}
+		}
+		if strings.TrimSpace(state.GatewayHost) == "" && len(env) > 0 {
+			state.GatewayHost = extractInspectGatewayHost(env)
+		}
 	}
 	prof, _ := config.PresetProfile("full")
 	var cfgDomainKey, cfgFileHash string
@@ -249,6 +262,19 @@ func (s *InspectService) evaluateTelemetry(state *hud.CanonicalState, cols []por
 		ConfigDomainKey: cfgDomainKey,
 		ConfigFileHash:  cfgFileHash,
 	}, now)
+}
+
+func extractInspectGatewayHost(env map[string]string) string {
+	for _, key := range []string{"ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "AGY_BASE_URL", "GEMINI_BASE_URL", "GOOGLE_GEMINI_BASE_URL"} {
+		raw := strings.TrimSpace(env[key])
+		if raw == "" {
+			continue
+		}
+		if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
+			return strings.ToLower(strings.TrimSpace(u.Hostname()))
+		}
+	}
+	return ""
 }
 
 func (s *InspectService) supplementState(ctx context.Context, state *hud.CanonicalState, active []port.Collector) {

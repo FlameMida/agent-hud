@@ -17,7 +17,7 @@ export interface ExtensionClientLike {
   resume?(): void;
   reconnect?(): void;
   prewarm?(sessionId: string): void;
-  getLastSessionRevision?(): {
+  getLastSessionRevision?(sessionId?: string): {
     sessionStateRevision: number;
     sessionSourceGen: number;
     sessionLeafEntryId: string;
@@ -105,6 +105,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
     let client: ExtensionClientLike | null = null;
     let activeTui: any = null;
     let activeFooterData: any = null;
+    let latestCtx: any = null;
 
     let cachedLines: string[] = [];
     let lastWidth =
@@ -206,12 +207,13 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
 
       const reqGen = sessionGeneration;
       const reqWidth = lastWidth > 0 ? lastWidth : 120;
-      const helloRev = c.getLastSessionRevision?.();
+      const helloRev = c.getLastSessionRevision?.(state.sessionId);
       if (helloRev) {
         state.syncDaemonSessionRevision(
           helloRev.sessionStateRevision,
           helloRev.sessionSourceGen,
           helloRev.sessionLeafEntryId,
+          latestCtx,
         );
       }
       const gitBranch = activeFooterData?.getGitBranch?.() ?? null;
@@ -237,6 +239,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
               res.sessionStateRevision,
               res.sessionSourceGen ?? 0,
               res.sessionLeafEntryId ?? "",
+              latestCtx,
             );
           }
           cachedLines = res.lines;
@@ -441,6 +444,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
         return;
       }
       isTuiActive = true;
+      latestCtx = ctx;
       state.resetForSession(ctx, pi);
       mountSurface(ctx);
     });
@@ -463,6 +467,10 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
 
     pi.on("session_tree", (_event: any, ctx: any) => {
       if (!isTuiActive) return;
+      sessionGeneration++;
+      inFlight = false;
+      clearTimer();
+      latestCtx = ctx;
       state.hydrateFromContext(ctx, pi);
       scheduleRender(NORMAL_DEBOUNCE_MS);
     });

@@ -201,6 +201,7 @@ func (s *QuotaSnapshotStore) SaveArbitrated(scopeKey string, obs []hud.QuotaObse
 		// 2. Filter existing observations; record expired passive observations before dropping.
 		freshExisting := make([]hud.QuotaObservation, 0, len(bState.Observations))
 		existingPassiveFPs := make(map[string]struct{})
+		existingObservedKeys := make(map[string]struct{})
 		for _, o := range bState.Observations {
 			n := hud.NormalizeQuotaObservation(o)
 			if !hud.IsQuotaObservationFresh(n, nowUnix, ttlSec, tolSec) {
@@ -216,6 +217,8 @@ func (s *QuotaSnapshotStore) SaveArbitrated(scopeKey string, obs []hud.QuotaObse
 			freshExisting = append(freshExisting, n)
 			if isTimelessPassive(n) {
 				existingPassiveFPs[hud.QuotaObservationPassiveFingerprint(n)] = struct{}{}
+			} else if n.ObservedAtUnix > 0 {
+				existingObservedKeys[observedContentDedupKey(n)] = struct{}{}
 			}
 		}
 		capExpiredPassiveHashes(bState.ExpiredPassiveHashes, hud.QuotaExpiredPassiveCap)
@@ -223,6 +226,7 @@ func (s *QuotaSnapshotStore) SaveArbitrated(scopeKey string, obs []hud.QuotaObse
 		// 3. Filter incoming observations:
 		//    - Reject passive echoes present in ExpiredPassiveHashes (anti-resurrection).
 		//    - Skip passive echoes identical to an already-fresh passive observation (no TTL renewal).
+		//    - Deduplicate unchanged Explicit/Authoritative redraws with identical ObservedAtUnix (prevent 64-slot pollution & disk churn).
 		combined := make([]hud.QuotaObservation, 0, len(freshExisting)+len(incomingByBucket[id]))
 		combined = append(combined, freshExisting...)
 		for _, in := range incomingByBucket[id] {
@@ -238,6 +242,12 @@ func (s *QuotaSnapshotStore) SaveArbitrated(scopeKey string, obs []hud.QuotaObse
 					continue
 				}
 				existingPassiveFPs[fp] = struct{}{}
+			} else if in.ObservedAtUnix > 0 {
+				dk := observedContentDedupKey(in)
+				if _, dupObs := existingObservedKeys[dk]; dupObs {
+					continue
+				}
+				existingObservedKeys[dk] = struct{}{}
 			}
 			combined = append(combined, in)
 		}
@@ -288,10 +298,8 @@ func (s *QuotaSnapshotStore) LoadArbitratedState(scopeKey string, now time.Time)
 	}
 
 	out := make(map[string]hud.QuotaBucketState, len(snap.Buckets))
-	anyFresh := false
 	for id, bState := range snap.Buckets {
 		tolSec := hud.QuotaClusterToleranceSec(id)
-		bounded := hud.BoundQuotaObservations(bState.Observations, nowUnix, ttlSec, tolSec)
 		var expCopy map[string]int64
 		if len(bState.ExpiredPassiveHashes) > 0 {
 			expCopy = make(map[string]int64, len(bState.ExpiredPassiveHashes))
@@ -301,9 +309,18 @@ func (s *QuotaSnapshotStore) LoadArbitratedState(scopeKey string, now time.Time)
 				}
 			}
 		}
-		if len(bounded) > 0 {
-			anyFresh = true
+		// Fold any timeless passive observations that just crossed TTL into read-only expCopy
+		// so in-memory projection blocks expired passive echoes even before disk persistence.
+		for _, o := range bState.Observations {
+			n := hud.NormalizeQuotaObservation(o)
+			if isTimelessPassive(n) && !hud.IsQuotaObservationFresh(n, nowUnix, ttlSec, tolSec) {
+				if expCopy == nil {
+					expCopy = make(map[string]int64)
+				}
+				expCopy[hud.QuotaObservationPassiveFingerprint(n)] = nowUnix
+			}
 		}
+		bounded := hud.BoundQuotaObservations(bState.Observations, nowUnix, ttlSec, tolSec)
 		if len(bounded) > 0 || len(expCopy) > 0 {
 			out[id] = hud.QuotaBucketState{
 				BucketID:             id,
@@ -312,10 +329,17 @@ func (s *QuotaSnapshotStore) LoadArbitratedState(scopeKey string, now time.Time)
 			}
 		}
 	}
-	if !anyFresh {
+	if len(out) == 0 {
 		return nil, false
 	}
 	return out, true
+}
+
+func observedContentDedupKey(obs hud.QuotaObservation) string {
+	return fmt.Sprintf("%s|%s|%d|%s|%d|%.4f|%t|%d|%d|%t|%s",
+		obs.BucketID, obs.SourceKind, obs.ObservedAtUnix,
+		obs.ResetSource, obs.EffectiveResetAt,
+		obs.UsedPct, obs.HasPct, obs.Used, obs.Limit, obs.HasLimit, strings.TrimSpace(obs.LeftText))
 }
 
 // LoadFresh returns projected fresh quota buckets for scopeKey at now.

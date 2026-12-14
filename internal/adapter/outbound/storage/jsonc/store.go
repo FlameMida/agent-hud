@@ -228,6 +228,9 @@ func (s *Store) LoadEffective(cwd string, overridePath string) (config.Profile, 
 func (s *Store) ConfigDomainDigest(cwd string, overridePath string) (domainKey string, fileHash string, valid bool) {
 	if overridePath != "" {
 		clean := filepath.Clean(overridePath)
+		if abs, err := filepath.Abs(clean); err == nil {
+			clean = abs
+		}
 		snap := readFingerprint(clean)
 		if snap.err != nil {
 			return "explicit:" + clean, "", false
@@ -238,15 +241,18 @@ func (s *Store) ConfigDomainDigest(cwd string, overridePath string) (domainKey s
 	if s.configDir != "" {
 		globalPath, _ = s.globalPaths()
 	}
+	key := "global"
 	wsPath := ""
 	if strings.TrimSpace(cwd) != "" {
-		wsPath = filepath.Join(filepath.Clean(cwd), ".agent-hud.jsonc")
+		cleanCWD := filepath.Clean(cwd)
+		key = "ws:" + cleanCWD
+		wsPath = filepath.Join(cleanCWD, ".agent-hud.jsonc")
 	}
 	gSnap := readFingerprint(globalPath)
 	wSnap := readFingerprint(wsPath)
 	if (gSnap.err != nil && !errors.Is(gSnap.err, os.ErrNotExist)) ||
 		(wSnap.err != nil && !errors.Is(wSnap.err, os.ErrNotExist)) {
-		return "ws:" + filepath.Clean(cwd), "", false
+		return key, "", false
 	}
 	h := sha256.New()
 	h.Write([]byte("g:"))
@@ -256,10 +262,6 @@ func (s *Store) ConfigDomainDigest(cwd string, overridePath string) (domainKey s
 	h.Write([]byte("\nw:"))
 	if wSnap.fp.exists {
 		h.Write(wSnap.raw)
-	}
-	key := "global"
-	if strings.TrimSpace(cwd) != "" {
-		key = "ws:" + filepath.Clean(cwd)
 	}
 	return key, hex.EncodeToString(h.Sum(nil)), true
 }

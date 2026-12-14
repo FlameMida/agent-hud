@@ -156,8 +156,14 @@ func NormalizeQuotaObservation(obs QuotaObservation) QuotaObservation {
 			obs.EffectiveResetAt = 0
 		}
 	case "relative":
-		if obs.ObservedAtUnix > 0 && obs.ResetInSec > 0 {
+		if obs.ResetAtUnix > 0 {
+			// Already anchored from a trusted ObservedAtUnix (e.g. Pi normalizer); never recompute from ticked ResetInSec.
+			obs.EffectiveResetAt = obs.ResetAtUnix
+		} else if obs.EffectiveResetAt > 0 {
+			obs.ResetAtUnix = obs.EffectiveResetAt
+		} else if obs.ObservedAtUnix > 0 && obs.ResetInSec > 0 {
 			obs.EffectiveResetAt = obs.ObservedAtUnix + obs.ResetInSec
+			obs.ResetAtUnix = obs.EffectiveResetAt
 		} else {
 			// Timeless passive relative: never bake now into EffectiveResetAt or ResetAtUnix.
 			obs.EffectiveResetAt = 0
@@ -174,6 +180,7 @@ func NormalizeQuotaObservation(obs QuotaObservation) QuotaObservation {
 			obs.ResetSource = "relative"
 			if obs.ObservedAtUnix > 0 {
 				obs.EffectiveResetAt = obs.ObservedAtUnix + obs.ResetInSec
+				obs.ResetAtUnix = obs.EffectiveResetAt
 			} else {
 				obs.EffectiveResetAt = 0
 				obs.ResetAtUnix = 0
@@ -181,6 +188,12 @@ func NormalizeQuotaObservation(obs QuotaObservation) QuotaObservation {
 		} else {
 			obs.EffectiveResetAt = 0
 		}
+	}
+
+	// Anchored observations derive countdown dynamically from EffectiveResetAt; clear transient ResetInSec
+	// so ticking display countdowns never mutate ContentHash, PassiveFingerprint, or dedup tuples.
+	if obs.EffectiveResetAt > 0 {
+		obs.ResetInSec = 0
 	}
 
 	obs.ContentHash = QuotaObservationContentHash(obs)
@@ -196,25 +209,33 @@ func QuotaObservationContentHash(obs QuotaObservation) string {
 		raw = fmt.Sprintf("rel|%s|%s|%s|%d",
 			obs.BucketID, formatPctKey(obs.UsedPct), strings.TrimSpace(obs.LeftText), round60(obs.ResetInSec))
 	} else {
+		resetSec := obs.ResetInSec
+		if obs.EffectiveResetAt > 0 {
+			resetSec = 0
+		}
 		raw = fmt.Sprintf("obs|%s|%s|%d|%d|%s|%d|%s|%t|%d|%d|%t|%s|%d",
 			obs.BucketID, obs.SourceKind, obs.ObservedAtUnix, obs.SavedAtUnix,
 			obs.ResetSource, obs.EffectiveResetAt, formatPctKey(obs.UsedPct), obs.HasPct,
-			obs.Used, obs.Limit, obs.HasLimit, strings.TrimSpace(obs.LeftText), obs.ResetInSec)
+			obs.Used, obs.Limit, obs.HasLimit, strings.TrimSpace(obs.LeftText), resetSec)
 	}
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:16])
 }
 
 // QuotaObservationPassiveFingerprint computes the content-only fingerprint used to recognize
-// replayed expired passive observations regardless of their newer SavedAtUnix.
+// replayed expired passive observations regardless of their newer SavedAtUnix or ticking ResetInSec.
 func QuotaObservationPassiveFingerprint(obs QuotaObservation) string {
 	obs = NormalizeQuotaObservation(obs)
 	if obs.ResetSource == "relative" && obs.ObservedAtUnix == 0 {
 		return obs.ContentHash
 	}
+	resetPart := int64(0)
+	if obs.EffectiveResetAt == 0 {
+		resetPart = round60(obs.ResetInSec)
+	}
 	raw := fmt.Sprintf("pf|%s|%s|%d|%s|%s|%d",
 		obs.BucketID, obs.ResetSource, obs.EffectiveResetAt,
-		formatPctKey(obs.UsedPct), strings.TrimSpace(obs.LeftText), round60(obs.ResetInSec))
+		formatPctKey(obs.UsedPct), strings.TrimSpace(obs.LeftText), resetPart)
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:16])
 }
