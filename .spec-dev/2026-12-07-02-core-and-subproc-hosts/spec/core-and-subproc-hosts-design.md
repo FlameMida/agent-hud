@@ -243,8 +243,58 @@ agent-hud/
 - **WHEN** 未带 `--replace` 执行 `agent-hud wire --host claude`
 - **THEN** 命令拒绝覆盖并以退出码 `3` 报告冲突；追加 `--replace` 执行后原配置被备份且 `statusLine.command` 更新为稳定数据目录下的 `agent-hud` 原生二进制，权限保持 `0600`；随后执行 `agent-hud unwire --host claude` 时，`statusLine.command` 精确恢复为 `/usr/local/bin/other-hud`
 
+#### Scenario: 非 agent-hud 托管的 preset、null 与 type = "disabled" 配置在 wire/unwire 全流程受保护
+
+- **GIVEN** 宿主设置文件（如 `~/.qwen/settings.json`、`~/.grok/config.toml`、`~/.claude/settings.json`）已写入一条不含命令的状态栏配置——宿主内置预设（`{"type": "preset", …}`）、字面量 `null`（显式关闭）、TOML 表 `type = "disabled"`，或只含用户自己键（如 Kimi 的 `items`）的 `[status_line]` 表——且其中任何一处都没有 `agent-hud` 的命令
+- **WHEN** 先执行 `agent-hud doctor --host <该宿主>`，再不带 `--replace` 执行 `agent-hud wire --host <该宿主>` 并在该值仍在文件中时执行 `agent-hud unwire --host <该宿主>`，然后带 `--replace` 重新 `wire` 并再次 `unwire`
+- **THEN** `doctor` 报告 `wired=false`、`foreignOwner=true`、`command` 为空；命令型宿主的状态说明描述该值（如 `type "preset"`、`null`、`type = "disabled"`）而不是「not wired」，Claude/Agy 的状态说明为「foreign statusLine configured」；不带 `--replace` 的 `wire` 以退出码 `3` 拒绝，设置文件逐字节不变且不产生任何备份文件；该值仍在时 `unwire` 同样以退出码 `3` 拒绝且文件逐字节不变；`wire --replace` 退出 `0`、返回 `replaced=true` 并生成备份；其后的 `unwire` 退出 `0` 并恢复原值（命令型宿主的设置文件逐字节相同；Claude/Agy 经 `encoding/json` 重新序列化，`statusLine` 的值相同；字面量 `null` 仍是 `null`，而不是被删掉的键），输出为「unwired <宿主> and restored the previous statusLine setting in <设置文件路径>」——以设置文件路径结尾，不以空的「: 」结尾
+
+#### Scenario: 命令仅提及 agent-hud 时视为第三方状态栏
+
+- **GIVEN** 宿主设置文件的状态栏命令在命令位置之外含有「agent-hud」：回显或参数（`echo agent-hud`、`my-status --label agent-hud`）、位于名字以 `agent-hud` 开头或恰为 `agent-hud` 的目录下的程序（`/opt/agent-hud-plugins/starship-statusline`、`/opt/agent-hud/bin/starship-statusline`）、以及嵌在更长名字里的拼写（`agent-hudify`、`agent-hud-statusline.js`）；命令替换（`echo $(agent-hud render --host claude)`）与别名定义（`alias agent-hud='my-status'`）由同一判定给出同样的「第三方」结论
+- **WHEN** 不带 `--replace` 执行 `agent-hud wire --host <该宿主>`，随后带 `--replace` 执行并再执行 `agent-hud unwire --host <该宿主>`；另对程序名为 `agent` 或 `agent-host` 的可执行文件执行 `agent-hud doctor`
+- **THEN** `doctor` 把该命令报告为 `foreignOwner=true`（命令原样报出）且 `wired=false`；不带 `--replace` 的 `wire` 与该值仍在时的 `unwire` 都以退出码 `3` 拒绝且文件逐字节不变；`--replace` 把该命令备份，随后的 `unwire` 恢复它（原地编辑的宿主逐字节相同，经 `encoding/json` 重新序列化的 Claude 按解码后的 `statusLine.command` 相同）；单独名为 `agent` 的程序不使 `grok` 被检测为已安装，名为 `agent-host` 的程序不使 `cursor` 被检测为已安装（二者仍可凭各自的设置文件或设置目录被检测到）
+
 #### Scenario: 无 npm 装包环境下通过 SHA-256 校验引导或源码构建兜底
 
 - **GIVEN** 通过 `agy plugin install` 或手动 `git clone` 安装仓库（未执行 `npm install`）
 - **WHEN** 执行 `scripts/ensure-binary.sh`
 - **THEN** 脚本将对应版本 GitHub Release 的当前平台二进制落盘至稳定数据目录并通过内置 SHA-256 强校验（校验失败立即删除临时文件并报错中止）；若离线且本机装有 `go`，则回退本地 `go build` 产出可用二进制
+
+### Requirement: 状态栏备份按设置文件隔离与跨目录不可移植
+
+`wire --replace` 写下的备份 SHALL 按「宿主 + 设置文件」而不是仅按宿主命名：文件名为 `<host>-statusline-<12 位十六进制>.json`，该十六进制是规范化设置文件路径（父目录软链已解析、基名保持拼写、仅 Windows 折叠大小写）的 SHA-256 前 12 位，记录内以 `settingsPath` 字段携带同一键值而非路径本身。备份 SHALL 只被用来恢复它所来源的那一份设置文件；早于该键值、按宿主命名的旧记录（`<host>-statusline.json`）SHALL 仅在当前文件仍带有 agent-hud 自己写入的条目时才被采纳，且采纳后旧记录随恢复一并移除。本约定 SHALL 对 Claude/Agy、Kimi/Qwen/Cursor/Grok/Copilot 与 Codex 的 `CODEX_HOME` 一体适用。
+
+#### Scenario: 同一宿主的两个配置目录各留一份备份并各自恢复
+
+- **GIVEN** 同一 `HOME` 下同一宿主的两个配置目录（如 `QWEN_HOME=A` 与 `QWEN_HOME=B`、`CLAUDE_CONFIG_DIR=A/B`、`KIMI_CODE_HOME`、`GROK_HOME` 等）各持有一条互不相同的第三方状态栏，agent-hud 的数据目录（`backups/`）只有一个；Codex 则取两个 `CODEX_HOME` 下各不相同的 `tui.status_line_provider`
+- **WHEN** 先后对 A、B 执行 `agent-hud wire --host <该宿主> --replace`，再对文件型宿主分别以两种顺序（先 A 后 B、先 B 后 A）、对 Codex 以先 A 后 B 的顺序执行 `agent-hud unwire --host <该宿主>`
+- **THEN** 两次 `wire --replace` 产出两个不同的备份文件，各自的名字等于 `BackupFileName(<宿主>, <其设置文件路径>)`；`Inspect` 对每个目录只报告自己的备份（`backupExists=true`）；每个目录的 `unwire` 都退出 `0`、返回 `restoredBackup=true` 且 `skippedBackupReason` 为空，`restoredCommand` 是自己原来的那条（Codex 为 `<server>/<tool>`），设置文件恢复为自己的原文（原地编辑的宿主逐字节相同；经 `encoding/json` 重新序列化的 Claude/Agy 按解码后的值相同；Codex 的 `config.toml` 恢复自己的 `status_line_provider` 行且不含另一目录的提供者），且两个备份文件在各自恢复后被消费、`Inspect` 不再报告备份
+
+#### Scenario: 在从未 wire 过的目录执行 unwire 是空操作
+
+- **GIVEN** 目录 B 已 `wire --replace` 留有备份，而目录 A 的设置文件已被改写为不含 agent-hud 条目的内容；磁盘上只存在一份无法指明所属设置文件的旧记录（按宿主命名、无 `settingsPath`），或只有 B 的按文件命名的记录
+- **WHEN** 在 A 执行 `agent-hud unwire --host <该宿主>`
+- **THEN** `unwire` 退出 `0` 并返回 `restoredBackup=false`、`skippedBackupReason` 为空，输出为不带恢复说明的「unwired <宿主> (<设置文件路径>)」；A 的设置文件逐字节不变，没有任何状态栏被移植进去；B 的记录（含按宿主命名的旧记录）既不被删除也不被改写、不被移到 `.corrupt`；`Inspect` 对 A 报告 `backupExists=false`
+
+#### Scenario: 旧记录仅在当前文件仍带 agent-hud 条目时被采纳
+
+- **GIVEN** 一份由早期版本写下的按宿主命名的备份记录（无 `settingsPath` 字段）；目录 A 的设置文件仍恰好是 `wire` 写出的 agent-hud 条目；对 Codex 另有一个 `CODEX_HOME` 目录 B，其 `config.toml` 带有 `[mcp_servers.agent-hud]` 但 `tui.status_line_provider` 是内置值 `default`（agent-hud 并未 `wire` 过它）
+- **WHEN** 对 Codex 先在 B、再在 A 执行 `agent-hud unwire --host codex`；对 Claude/Agy 与五个命令型宿主，在其 A（即默认设置目录）执行 `agent-hud unwire --host <该宿主>`
+- **THEN** 在 B，记录不被恢复也不被消费：`unwire` 返回 `restoredBackup=false`，B 的文件不含 A 的状态栏，旧记录原样保留；在 A，记录被采纳：`unwire` 返回 `restoredBackup=true`、`restoredCommand` 是记录里的那条，旧记录随恢复移除（命令型宿主把备份文档逐字节回放，Claude/Agy 恢复 `statusLine` 值，Codex 恢复 `status_line_provider`）；采纳所凭的见证按宿主为：Codex 是当前 `config.toml` 仍带 agent-hud 自己的提供者条目，Claude/Agy 是当前 `statusLine` 解码后与 `claudeStatusLine(<host>, <当前命令>)` 逐值相等，五个命令型宿主是当前文件仍等于 `wire` 写出的文档（记录的 `wiredB64`，或以当前渲染器重渲染的结果）
+
+### Requirement: 配置保存的「仅删除」语义校验与混合修改
+
+Config Studio 的 `SaveDraft` SHALL 按「本次保存是否只有删除」逐操作判定，而不以被移除指针数与操作数相比较：仅由 `remove` 操作组成的保存 SHALL 对真正移除的指针——设置本身与随之清空且不含注释的父对象，顶层叶子亦不例外——运行「文档含义不变」校验（除这些指针外，文档对其余每个设置的含义与保存前一致，且结果仍可读回）；混合了修改的保存 SHALL 正常写入编辑结果，不得因被清空的父对象被误判为纯删除而遭到拒绝。`config unset` 只含删除，SHALL 对其真正移除的指针运行同一校验。被清空且保留注释的父对象 SHALL 留在文档中。
+
+#### Scenario: 修改一项设置并移除使父对象清空的另一项时保存成功且保留编辑
+
+- **GIVEN** `config.jsonc` 含带行内注释的顶层 `"locale": "en", // lang`，以及只含 `"horizontalPadding": 2` 一个成员的 `"layout"` 对象；Studio 草稿把 `locale` 改为 `"ja"` 并把 `layout.horizontalPadding` 从 `2` 减到 `0`（同一形状另见：一改两删一清空、两改一删两清空、`hostOverrides.<host>` 内一改一清空）
+- **WHEN** 以加载时的 `expectedSHA256`、`force=false` 保存该草稿
+- **THEN** 保存成功，文件的根对象只剩一行 `"locale": "ja", // lang`——`locale` 的编辑写入、被清空且不含注释的 `layout` 对象随 `horizontalPadding` 一起移除；返回的摘要是新文件的 SHA-256；`config.undo.jsonc` 逐字节等于保存前的文件；保存后的文件可被 `LoadEffective` 重新加载，读出 `locale="ja"` 且 `horizontalPadding` 为预设默认值
+
+#### Scenario: 仅删除的保存对真正移除的指针运行含义校验
+
+- **GIVEN** 两份只做删除的草稿：一份移除 `"layout": { // keep … }` 里的 `horizontalPadding`（对象因保留注释而不被清空），另一份移除顶层叶子 `"hudLocale"`
+- **WHEN** 分别保存这两份草稿
+- **THEN** 两份保存都通过「文档含义不变」校验并成功落盘；前者保留 `"layout": { // keep }` 为空对象，后者移除 `"hudLocale"` 而不动 `"locale"` 及其注释；两份结果对其余每个设置的含义都与保存前一致，且都可被重新加载

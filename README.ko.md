@@ -151,7 +151,7 @@ git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
 agent-hud wire --host qwen
 ```
 
-> `wire --host qwen`은 `~/.qwen/settings.json`(또는 `$QWEN_HOME/settings.json`)에 `ui.statusLine`을 설정하고 `respectUserColors: true`를 추가해 HUD의 ANSI 색상이 흐려지지 않도록 합니다.
+> `wire --host qwen`은 `~/.qwen/settings.json`(또는 `$QWEN_HOME/settings.json`)에 `ui.statusLine`을 설정하고 `respectUserColors: true`를 추가해 HUD의 ANSI 색상이 흐려지지 않도록 합니다. 이는 클래식 Qwen Code CLI(0.x)가 읽는 키입니다. 차세대 CLI(`@qwen-code/cli` 1.0)는 대신 최상위 `statusLine`을 읽습니다. 이미 최상위 `statusLine`이 있는 설정 파일은 그 위치에서 관리되며, 둘 다 있는 파일은 추측하지 않고 설명과 함께 거부됩니다.
 
 ### 7. Cursor CLI (`cursor`)
 

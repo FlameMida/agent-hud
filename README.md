@@ -151,7 +151,7 @@ git clone https://github.com/FlameMida/agent-hud.git && cd agent-hud
 agent-hud wire --host qwen
 ```
 
-> `wire --host qwen` sets `ui.statusLine` in `~/.qwen/settings.json` (or `$QWEN_HOME/settings.json`) with `respectUserColors: true` so the HUD's ANSI colors are never dimmed.
+> `wire --host qwen` sets `ui.statusLine` in `~/.qwen/settings.json` (or `$QWEN_HOME/settings.json`) with `respectUserColors: true` so the HUD's ANSI colors are never dimmed — the key the classic Qwen Code CLI (0.x) reads. The next-generation CLI (`@qwen-code/cli` 1.0) reads the top-level `statusLine` instead: a settings file that already holds one is managed there, and a file that holds both is refused with an explanation rather than guessed at.
 
 ### 7. Cursor CLI (`cursor`)
 
