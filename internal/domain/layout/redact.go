@@ -14,6 +14,7 @@ var (
 	reQueryKey   = regexp.MustCompile(`(?i)([?&](?:api[_-]?key|apikey|token|access[_-]?token|secret|password|passwd|auth|key|signature|sig)=)([^&\s'"#]+)`)
 	reFlagSecret = regexp.MustCompile(`(?i)((?:--?(?:api[-_]?key|token|secret|password)|\b(?:api_key|auth_token|access_token|secret_key|password))[=\s]+)([^\s'"&#]+)`)
 	reEmail      = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	reAgyScope   = regexp.MustCompile(`(?i)\bagy-[0-9a-f]{12}\b`)
 	reMultiSpace = regexp.MustCompile(`\s+`)
 )
 
@@ -37,6 +38,7 @@ func RedactSensitive(s string) string {
 	s = reQueryKey.ReplaceAllString(s, "${1}***")
 	s = reFlagSecret.ReplaceAllString(s, "${1}***")
 	s = reEmail.ReplaceAllString(s, "***")
+	s = reAgyScope.ReplaceAllString(s, "agy-***")
 	s = strings.TrimSpace(reMultiSpace.ReplaceAllString(s, " "))
 	if s == "" {
 		return ""

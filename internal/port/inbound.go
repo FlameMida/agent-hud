@@ -19,6 +19,10 @@ var ErrConfigConflict = errors.New("configuration file changed on disk since loa
 // validation and was transparently recovered using the sibling config.undo.jsonc backup.
 var ErrConfigRecoveredFromUndo = errors.New("global configuration invalid; recovered from undo backup")
 
+// ErrWorkspaceConfigInvalid indicates the workspace .agent-hud.jsonc failed syntax or semantic
+// validation; callers retain the global display profile while forcing fail-closed offline policy.
+var ErrWorkspaceConfigInvalid = errors.New("workspace configuration invalid; keeping global display profile with fail-closed offline policy")
+
 // EditableConfig represents a single-scope sparse configuration document with its content digest.
 type EditableConfig struct {
 	Scope     string         `json:"scope"`
@@ -30,15 +34,17 @@ type EditableConfig struct {
 
 // RenderRequest carries host-provided input for a single HUD render pass.
 type RenderRequest struct {
-	HostID        string
-	RawStdin      []byte
-	Env           map[string]string
-	WidthOverride int
-	ConfigPath    string
-	CWD           string
-	Format        string // "", "ansi", or "uitree" (empty auto-selects "uitree" for codex, "ansi" otherwise)
-	SkipSnapshot  bool   // When true (e.g. doctor smoke render), skips persisting SessionSnapshot
-	ReadOnly      bool   // When true (e.g. doctor), disables all disk writes, custom segment execs, and background refreshes
+	HostID              string
+	RawStdin            []byte
+	Env                 map[string]string
+	WidthOverride       int
+	ConfigPath          string
+	IsCLIExplicitConfig bool // When true, ConfigPath originated from CLI --config (never elevated from IPC)
+	CWD                 string
+	Format              string // "", "ansi", or "uitree" (empty auto-selects "uitree" for codex, "ansi" otherwise)
+	SkipSnapshot        bool   // When true (e.g. doctor smoke render), skips persisting SessionSnapshot
+	ReadOnly            bool   // When true (e.g. doctor), disables all disk writes, custom segment execs, and background refreshes
+	Offline             bool   // When true, enforces fail-closed offline policy for this render pass
 }
 
 // RenderUseCase renders a normalized HUD statusline for a host.
@@ -243,4 +249,52 @@ type InspectReport struct {
 type InspectUseCase interface {
 	Inspect(ctx context.Context, req InspectRequest) (InspectReport, error)
 	ListSessions(ctx context.Context) ([]SessionSummary, error)
+}
+
+// SyncRequest configures a one-shot background/CLI sync for pricing catalog and/or Agy quota.
+type SyncRequest struct {
+	Target              string // "all" | "quota" | "pricing"
+	Scope               string
+	ConfigPath          string
+	IsCLIExplicitConfig bool
+	CWD                 string
+	HostID              string
+	Env                 map[string]string
+	Force               bool
+	Background          bool
+	Offline             bool
+}
+
+// SyncPricingReport describes the outcome of the pricing catalog sync target.
+type SyncPricingReport struct {
+	Status        string `json:"status"`
+	Source        string `json:"source"`
+	Models        int    `json:"models"`
+	UpdatedAtUnix int64  `json:"updatedAtUnix"`
+	Reason        string `json:"reason,omitempty"`
+	Error         string `json:"error,omitempty"`
+}
+
+// SyncQuotaReport describes the outcome of the Agy quota sync target.
+type SyncQuotaReport struct {
+	Status         string `json:"status"`
+	Host           string `json:"host"`
+	ScopeLabel     string `json:"scopeLabel"`
+	Buckets        int    `json:"buckets"`
+	ObservedAtUnix int64  `json:"observedAtUnix"`
+	Reason         string `json:"reason,omitempty"`
+	Error          string `json:"error,omitempty"`
+}
+
+// SyncReport is the fixed redacted JSON contract emitted by agent-hud sync.
+type SyncReport struct {
+	OK      bool              `json:"ok"`
+	Offline bool              `json:"offline"`
+	Pricing SyncPricingReport `json:"pricing"`
+	Quota   SyncQuotaReport   `json:"quota"`
+}
+
+// SyncUseCase executes deterministic, flock-guarded pricing and Agy quota synchronization.
+type SyncUseCase interface {
+	Sync(ctx context.Context, req SyncRequest) (SyncReport, int, error)
 }

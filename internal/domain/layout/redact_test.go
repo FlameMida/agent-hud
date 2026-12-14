@@ -71,3 +71,14 @@ func TestRedactSensitiveMasksSecretsEmailsAndCapsLength(t *testing.T) {
 		})
 	}
 }
+
+func TestRedactSensitiveMasksAgyScopeToken(t *testing.T) {
+	in := "scope agy-0123456789ab failed sync"
+	got := layout.RedactSensitive(in)
+	if strings.Contains(got, "0123456789ab") {
+		t.Fatalf("RedactSensitive(%q) leaked agy 12-hex token in %q", in, got)
+	}
+	if !strings.Contains(got, "agy-***") {
+		t.Fatalf("RedactSensitive(%q) = %q, expected agy-***", in, got)
+	}
+}

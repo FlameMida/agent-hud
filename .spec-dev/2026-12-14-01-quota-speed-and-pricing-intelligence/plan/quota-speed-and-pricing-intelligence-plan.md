@@ -67,7 +67,7 @@
   - `layout.RedactSensitive(s string) string`（新增掩码 `agy-[0-9a-f]{12}` 为 `agy-***`）
   - `port.ErrWorkspaceConfigInvalid`、`port.RenderRequest.{Offline, IsCLIExplicitConfig}`、`port.PricingCatalogStore`、`port.CostState`、`port.LedgerOutboxEntry`、`port.CostStateStore`、`port.PricingPolicyVerifier`、`port.SyncState`、`port.SyncStateStore`、`port.QuotaUsageFetcher`、`port.BackgroundSyncTrigger`、`port.AsyncCommitQueue`、`port.SyncRequest`、`port.SyncReport`、`port.SyncUseCase`、`port.StagingCacheStore`、`port.ReadOnlyCacheStore`、`port.ArbitratedQuotaSnapshotStore`、`port.LedgerOutboxCommit`、`port.VersionedLedgerStore`、`port.InvocationMatchHookStore`、`port.HookEvent.{InvocationNum, InitialNumSteps, StepIdx}`（均 `*int`）、`port.HookSessionState.{MatchedHighWatermark, MatchedOutOfOrder, MatchedOutTokens, MatchedGenMs, MatchedCount}`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `internal/domain/hud/phase2_domain_test.go`：
     - `TestProjectQuotaBucketLossless64PermutationsAnd65Overflow`：验证 `{1000:90%, 1090:60%, 1180:20%}`（6 排列）、`{1000:90%, 1090:60%, 1180:20%, 1270:10%}`（24 排列）、`1000(auth:25%)+1100..1400(passive:35%)`（120 排列）、`{18149:90%, 18151:20%}` 均确定性收敛；6 条 6 时刻 TTL 推进依次返回 `90/80/70/60/50/20%`；混合绝对与可信相对同簇 `25%`；无时间被动相对不烘焙 `now`；65 条超限锁定当前获胜观测 `90%`。
     - `TestComputeSpeedSummaryThreeTierMathAndGuards`：验证 `500ms` 有效分母下限、`> 15m` 拒收、`+5000ms` 未来时间戳拒收、`NaN`/`Inf`/`output <= 0` 拒收、3 级优先级（流式真水位推进 vs 显式 `estimated` 字符估算 → 非流式 `InFlight <= 300s` 近 3 响应加权 → 空闲末次实测）与同源分子分母会话均速。
@@ -75,24 +75,24 @@
     - `TestLookupPriceFourTierAndDecoupledContextWindow`：验证仅设 `overrides["gpt-5.4"].contextWindow = 400000` + `channelMultipliers["relay"] = 0.5` 时窗口为 `400000`（`source="override"`）且费用继续乘 `0.5`（不升 `TrustTier=4`）；设单字段 `input=0` 仅覆写输入价且未设字段继承下层、不叠加倍率、`TrustTier=4`；网关前缀剥离仅作用于定价/窗口查找；窗口优先级 `override > host > model_tag([1m]) > catalog > builtin > unknown` 全分支成立。
   - `internal/domain/layout/redact_test.go`：补充 `TestRedactSensitiveMasksAgyScopeToken`，断言含 `agy-0123456789ab` 文本被掩码且不含原 12 位十六进制后缀。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/domain/hud ./internal/domain/pricing ./internal/domain/layout -run "TestProjectQuotaBucket|TestComputeSpeedSummary|TestLookupPriceFourTier|TestRedactSensitiveMasksAgy"`
   预期：编译/断言失败（`domain/pricing`、`hud.ProjectQuotaBucket`、`hud.ComputeSpeedSummary` 尚未实现，且 `RedactSensitive` 未掩码 `agy-0123456789ab`）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 按「产出」签名实现 `internal/domain/hud/{state.go,speed.go,quota_arbitrate.go,pricing_types.go}` 与 `internal/domain/pricing/{catalog.go,lookup.go,builtin.go}`（严禁导入任何 IO/`net`/`os`/`io/fs`，`builtin.go` 仅含纯 Go 结构体字面量）。
   - 在 `internal/domain/layout/redact.go` 增加 `reAgyScope = regexp.MustCompile("(?i)\\bagy-[0-9a-f]{12}\\b")` 替换为 `agy-***`。
   - 在 `internal/port/{inbound.go,outbound.go}` 新增全部非破坏扩展端口与类型，保持既有接口方法签名零变更。
   - 在 `internal/arch_test.go` 明确检查 `net/url` 禁止规则（`domain` 已禁 `net` 前缀，增补显式验证测试覆盖 `domain/pricing`）。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/domain/... ./internal -run "TestProjectQuotaBucket|TestComputeSpeedSummary|TestLookupPriceFourTier|TestRedactSensitive|TestASTArchitectureBoundaries" && go vet ./...`
   预期：全部通过，零架构违规，`go vet` 零告警。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T01): add phase2 domain contracts, pure pricing engine, agy redaction, and segregated ports"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：TestProjectQuotaBucketLossless64PermutationsAnd65Overflow / TestComputeSpeedSummaryThreeTierMathAndGuards / TestLookupPriceFourTierAndDecoupledContextWindow / TestRedactSensitiveMasksAgyScopeToken | 红：hud 仲裁/速度与 pricing 包未定义且 RedactSensitive 未掩码 agy-0123456789ab | 绿：T01 提交（28 passed，TestASTArchitectureBoundaries & go vet 零告警）
 
 ---
 

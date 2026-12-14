@@ -25,13 +25,15 @@ type ModelInfo struct {
 
 // MetricRatio represents a ratio or capacity metric (context, quota, cache, memory).
 type MetricRatio struct {
-	Used     int64   `json:"used,omitempty"`
-	Limit    int64   `json:"limit,omitempty"`
-	HasLimit bool    `json:"hasLimit,omitempty"`
-	UsedPct  float64 `json:"usedPct,omitempty"` // 0..100
-	HasPct   bool    `json:"hasPct,omitempty"`
-	LeftText string  `json:"leftText,omitempty"`
-	Unit     string  `json:"unit,omitempty"`
+	Used        int64   `json:"used,omitempty"`
+	Limit       int64   `json:"limit,omitempty"`
+	HasLimit    bool    `json:"hasLimit,omitempty"`
+	UsedPct     float64 `json:"usedPct,omitempty"` // 0..100
+	HasPct      bool    `json:"hasPct,omitempty"`
+	LeftText    string  `json:"leftText,omitempty"`
+	Unit        string  `json:"unit,omitempty"`
+	LimitSource string  `json:"-"` // "override" | "host" | "model_tag" | "catalog" | "builtin" | ""
+	PctSource   string  `json:"-"` // "host" | "derived" | ""
 }
 
 // WorkspaceInfo holds normalized workspace/session file paths.
@@ -46,12 +48,14 @@ type WorkspaceInfo struct {
 
 // QuotaBucket represents a single rate-limit or quota window.
 type QuotaBucket struct {
-	ID          string      `json:"id,omitempty"`
-	Label       string      `json:"label,omitempty"`
-	Ratio       MetricRatio `json:"ratio"`
-	ResetInSec  int64       `json:"resetInSec,omitempty"`
-	ResetAtUnix int64       `json:"resetAtUnix,omitempty"`
-	ResetText   string      `json:"resetText,omitempty"`
+	ID            string      `json:"id,omitempty"`
+	Label         string      `json:"label,omitempty"`
+	Ratio         MetricRatio `json:"ratio"`
+	ResetInSec    int64       `json:"resetInSec,omitempty"`
+	ResetAtUnix   int64       `json:"resetAtUnix,omitempty"`
+	ResetText     string      `json:"resetText,omitempty"`
+	Authoritative bool        `json:"-"`
+	ResetSource   string      `json:"resetSource,omitempty"` // "absolute" | "relative" | ""
 }
 
 // GitInfo holds read-only repository status and diff stats.
@@ -94,6 +98,8 @@ type CostInfo struct {
 	HasToday   bool    `json:"hasToday,omitempty"`
 	WeekUSD    float64 `json:"weekUsd,omitempty"`
 	HasWeek    bool    `json:"hasWeek,omitempty"`
+	Source     string  `json:"source,omitempty"`
+	TrustTier  int     `json:"-"`
 }
 
 // ToolChip represents an active or recently completed tool, MCP, or subagent execution chip.
@@ -175,27 +181,31 @@ type SessionMeta struct {
 
 // CanonicalState is the host-agnostic session snapshot aggregate.
 type CanonicalState struct {
-	HostID              string            `json:"hostId,omitempty"`
-	WidthBudget         int               `json:"widthBudget,omitempty"`
-	BillingMode         string            `json:"billingMode,omitempty"` // "" | "subscription" | "api"
-	NowUnixMs           int64             `json:"-"`                     // render-time clock anchor (ms), never persisted
-	QuotaObservedAtUnix int64             `json:"quotaObservedAtUnix,omitempty"`
-	Status              AgentStatus       `json:"status"`
-	Model               ModelInfo         `json:"model"`
-	Context             MetricRatio       `json:"context"`
-	Workspace           WorkspaceInfo     `json:"workspace"`
-	Quotas              []QuotaBucket     `json:"quotas,omitempty"`
-	Git                 *GitInfo          `json:"git,omitempty"`
-	Tokens              *TokenStats       `json:"tokens,omitempty"`
-	Cost                *CostInfo         `json:"cost,omitempty"`
-	DurationSec         int64             `json:"durationSec,omitempty"`
-	Tools               []ToolChip        `json:"tools,omitempty"`
-	Activity            *ActivitySummary  `json:"activity,omitempty"`
-	Agents              *AgentCounts      `json:"agents,omitempty"`
-	Tasks               *TaskCounts       `json:"tasks,omitempty"`
-	MCP                 *MCPInfo          `json:"mcp,omitempty"`
-	Env                 *EnvInfo          `json:"env,omitempty"`
-	Memory              *MetricRatio      `json:"memory,omitempty"`
-	Session             *SessionMeta      `json:"session,omitempty"`
-	Custom              map[string]string `json:"custom,omitempty"`
+	HostID              string                     `json:"hostId,omitempty"`
+	WidthBudget         int                        `json:"widthBudget,omitempty"`
+	BillingMode         string                     `json:"billingMode,omitempty"` // "" | "subscription" | "api"
+	NowUnixMs           int64                      `json:"-"`                     // render-time clock anchor (ms), never persisted
+	QuotaObservedAtUnix int64                      `json:"quotaObservedAtUnix,omitempty"`
+	GatewayHost         string                     `json:"-"` // internal normalized gateway hostname for pricing/channel lookup
+	TranscriptComplete  bool                       `json:"-"` // internal proof that scan covered all complete lines on disk
+	Status              AgentStatus                `json:"status"`
+	Model               ModelInfo                  `json:"model"`
+	Context             MetricRatio                `json:"context"`
+	Workspace           WorkspaceInfo              `json:"workspace"`
+	Quotas              []QuotaBucket              `json:"quotas,omitempty"`
+	Git                 *GitInfo                   `json:"git,omitempty"`
+	Tokens              *TokenStats                `json:"tokens,omitempty"`
+	Speed               *SpeedInfo                 `json:"speed,omitempty"`
+	ModelUsage          map[string]ModelTokenUsage `json:"modelUsage,omitempty"`
+	Cost                *CostInfo                  `json:"cost,omitempty"`
+	DurationSec         int64                      `json:"durationSec,omitempty"`
+	Tools               []ToolChip                 `json:"tools,omitempty"`
+	Activity            *ActivitySummary           `json:"activity,omitempty"`
+	Agents              *AgentCounts               `json:"agents,omitempty"`
+	Tasks               *TaskCounts                `json:"tasks,omitempty"`
+	MCP                 *MCPInfo                   `json:"mcp,omitempty"`
+	Env                 *EnvInfo                   `json:"env,omitempty"`
+	Memory              *MetricRatio               `json:"memory,omitempty"`
+	Session             *SessionMeta               `json:"session,omitempty"`
+	Custom              map[string]string          `json:"custom,omitempty"`
 }

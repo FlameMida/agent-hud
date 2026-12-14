@@ -63,6 +63,7 @@ func TestASTArchitectureBoundaries(t *testing.T) {
 				"os/exec",
 				"net",
 				"net/http",
+				"net/url",
 				"os",
 				"io/fs",
 				"syscall",

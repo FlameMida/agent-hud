@@ -7,6 +7,7 @@ import (
 	"github.com/FlameMida/agent-hud/internal/domain/config"
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
 	"github.com/FlameMida/agent-hud/internal/domain/layout"
+	"github.com/FlameMida/agent-hud/internal/domain/pricing"
 )
 
 // Translator is the outbound localization port shared cleanly with the layout domain.
@@ -172,6 +173,9 @@ type HookEvent struct {
 	CWD             string `json:"cwd,omitempty"`
 	TranscriptPath  string `json:"transcriptPath,omitempty"`
 	ModelName       string `json:"modelName,omitempty"`
+	InvocationNum   *int   `json:"invocationNum,omitempty"`
+	InitialNumSteps *int   `json:"initialNumSteps,omitempty"`
+	StepIdx         *int   `json:"stepIdx,omitempty"`
 }
 
 // HookCompletedRecord records one completed tool/MCP/agent event for watermark deduplication.
@@ -206,9 +210,25 @@ type HookSessionState struct {
 	PendingConfirm   bool                  `json:"pendingConfirm,omitempty"`
 	PendingConfirmAt int64                 `json:"pendingConfirmAtUnixMs,omitempty"`
 	ToolsCompleted   int                   `json:"toolsCompleted,omitempty"`
-	MCPCompleted     int                   `json:"mcpCompleted,omitempty"`
-	MCPErrors        int                   `json:"mcpErrors,omitempty"`
-	AgentsCompleted  int                   `json:"agentsCompleted,omitempty"`
+	MCPCompleted         int                    `json:"mcpCompleted,omitempty"`
+	MCPErrors            int                    `json:"mcpErrors,omitempty"`
+	AgentsCompleted      int                    `json:"agentsCompleted,omitempty"`
+	Invocations          []HookInvocationWindow `json:"invocations,omitempty"`
+	MatchedHighWatermark int                    `json:"matchedHighWatermark"`
+	HasMatchedWatermark  bool                   `json:"hasMatchedWatermark,omitempty"`
+	MatchedOutOfOrder    []int                  `json:"matchedOutOfOrder,omitempty"`
+	MatchedOutTokens     int64                  `json:"matchedOutTokens,omitempty"`
+	MatchedGenMs         int64                  `json:"matchedGenMs,omitempty"`
+	MatchedCount         int                    `json:"matchedCount,omitempty"`
+}
+
+// HookInvocationWindow tracks an Agy PreInvocation/PostInvocation time & step window.
+type HookInvocationWindow struct {
+	InvocationNum   int   `json:"invocationNum"`
+	InitialNumSteps int   `json:"initialNumSteps"`
+	StartedAtMs     int64 `json:"startedAtMs,omitempty"`
+	EndedAtMs       int64 `json:"endedAtMs,omitempty"`
+	HasError        bool  `json:"hasError,omitempty"`
 }
 
 // HookEventStore persists and reads per-session lightweight hook sidecar files.
@@ -223,4 +243,197 @@ type HostSettingsStore interface {
 	WireWithOptions(host string, binaryPath string, opts WireOptions) (WireResult, error)
 	Unwire(host string) (UnwireResult, error)
 	Inspect(host string) (HostWireStatus, error)
+}
+
+// PricingCatalogStore persists and loads the local compact pricing catalog.
+type PricingCatalogStore interface {
+	Load() (pricing.Catalog, bool)
+	Save(cat pricing.Catalog) error
+	IsStale(now time.Time, refreshHours int) bool
+}
+
+// PricingCatalogFetcher fetches the merged public pricing catalog over HTTPS.
+type PricingCatalogFetcher interface {
+	Fetch(ctx context.Context) (pricing.Catalog, error)
+}
+
+// LedgerOutboxEntry is a persisted causal FIFO outbox commit record inside CostState.
+type LedgerOutboxEntry struct {
+	CommitID         string `json:"commitId"`
+	PrevCommitID     string `json:"prevCommitId,omitempty"`
+	SessionID        string `json:"sessionId"`
+	UTCDay           string `json:"utcDay"`
+	TotalNano        int64  `json:"totalNano"`
+	TrustTier        int    `json:"trustTier"`
+	SourceGen        uint64 `json:"sourceGen"`
+	ConfigDomainKey  string `json:"configDomainKey,omitempty"`
+	ConfigFileHash   string `json:"configFileHash,omitempty"`
+	ConfigSeq        uint64 `json:"configSeq,omitempty"`
+	BoundChannelHost string `json:"boundChannelHost,omitempty"`
+	CreatedAtUnix    int64  `json:"createdAtUnix"`
+	ForceFlush       bool   `json:"forceFlush,omitempty"`
+}
+
+// CostState persists per-session 10-dimensional pricing watermarks, source generation,
+// Pi branch ancestry revision, bound gateway channel, and causal ledger outbox.
+type CostState struct {
+	SchemaVersion        int                            `json:"schemaVersion"`
+	HostID               string                         `json:"hostId"`
+	SessionID            string                         `json:"sessionId"`
+	SourceGen            uint64                         `json:"sourceGen"`
+	StateRevision        uint64                         `json:"stateRevision,omitempty"`
+	LastLeafEntryID      string                         `json:"lastLeafEntryId,omitempty"`
+	LastBranchDepth      int                            `json:"lastBranchDepth,omitempty"`
+	LastBranchPathHash   string                         `json:"lastBranchPathHash,omitempty"`
+	BoundChannelHost     string                         `json:"boundChannelHost,omitempty"`
+	ConfigDomainKey      string                         `json:"configDomainKey,omitempty"`
+	ConfigFileHash       string                         `json:"configFileHash,omitempty"`
+	ConfigSeq            uint64                         `json:"configSeq,omitempty"`
+	LockedUsage          map[string]hud.ModelTokenUsage `json:"lockedUsage,omitempty"`
+	AccumulatedNano      int64                          `json:"accumulatedNano"`
+	HasUnknownModel      bool                           `json:"hasUnknownModel,omitempty"`
+	LastPricingSource    string                         `json:"lastPricingSource,omitempty"`
+	LastTrustTier        int                            `json:"lastTrustTier,omitempty"`
+	LastOutboxCommitID   string                         `json:"lastOutboxCommitId,omitempty"`
+	PendingLedgerCommits []LedgerOutboxEntry            `json:"pendingLedgerCommits,omitempty"`
+	UpdatedAtUnix        int64                          `json:"updatedAtUnix"`
+}
+
+// CostStateStore persists and maintains per-session CostState files with outbox protection.
+type CostStateStore interface {
+	Load(hostID, sessionID string) (CostState, bool)
+	Save(state CostState, now time.Time) error
+	AppendOutbox(hostID, sessionID string, entry LedgerOutboxEntry, now time.Time) error
+	AckOutbox(hostID, sessionID string, ackedCommitIDs []string, now time.Time) error
+	Prune(now time.Time) error
+}
+
+// PricingPolicyVerifier re-verifies the current on-disk configuration digest under the ledger lock.
+type PricingPolicyVerifier interface {
+	VerifyCurrentFileHash(configDomainKey string) (fileHash string, valid bool)
+}
+
+// SyncState tracks per-target/per-scope sync cooldown, backoff, and last status metadata.
+type SyncState struct {
+	SchemaVersion    int    `json:"schemaVersion"`
+	Target           string `json:"target"`
+	ScopeKey         string `json:"scopeKey,omitempty"`
+	LastSuccessUnix  int64  `json:"lastSuccessUnix,omitempty"`
+	LastAttemptUnix  int64  `json:"lastAttemptUnix,omitempty"`
+	NextAllowedUnix  int64  `json:"nextAllowedUnix,omitempty"`
+	FailureCount     int    `json:"failureCount,omitempty"`
+	LastStatus       string `json:"lastStatus,omitempty"`
+	LastReason       string `json:"lastReason,omitempty"`
+	LastError        string `json:"lastError,omitempty"`
+	LastModels       int    `json:"lastModels,omitempty"`
+	LastBuckets      int    `json:"lastBuckets,omitempty"`
+	LastSource       string `json:"lastSource,omitempty"`
+	LastObservedUnix int64  `json:"lastObservedUnix,omitempty"`
+}
+
+// SyncStateStore manages kernel-flock singleflight locks and sync cooldown/backoff state files.
+type SyncStateStore interface {
+	TryLock(lockName string) (unlock func(), acquired bool, err error)
+	LoadState(stateKey string) (SyncState, bool)
+	SaveState(stateKey string, state SyncState) error
+}
+
+// QuotaFetchResult carries the redacted result of an authoritative Agy quota fetch.
+type QuotaFetchResult struct {
+	ScopeKey       string
+	ScopeLabel     string
+	Buckets        []hud.QuotaBucket
+	ObservedAtUnix int64
+	Reason         string
+}
+
+// QuotaUsageFetcher queries the host CLI for authoritative subscription quota usage.
+type QuotaUsageFetcher interface {
+	IsInstalled() bool
+	FetchAgyQuota(ctx context.Context, expectedScope string, now time.Time) (QuotaFetchResult, error)
+}
+
+// BackgroundSyncRequest describes a non-blocking detached sync invocation.
+type BackgroundSyncRequest struct {
+	Target              string // "quota" | "pricing" (never "all")
+	Scope               string // opaque token like "agy-<12hex>" or ""
+	ConfigPath          string
+	IsCLIExplicitConfig bool
+	CWD                 string
+	HostID              string
+}
+
+// BackgroundSyncTrigger spawns a detached one-shot agent-hud sync process without blocking render.
+type BackgroundSyncTrigger interface {
+	Trigger(req BackgroundSyncRequest) error
+}
+
+// AsyncCommitQueue serializes non-blocking post-render persistence work under service lifecycle ctx.
+type AsyncCommitQueue interface {
+	Enqueue(key string, fn func(ctx context.Context)) bool
+	FlushContext(ctx context.Context) error
+}
+
+// StagingCacheStore isolates read-through writes in memory until explicitly committed.
+type StagingCacheStore interface {
+	CacheStore
+	Commit(ctx context.Context) error
+	StagedCount() int
+}
+
+// ReadOnlyCacheStore wraps a CacheStore with strict zero-disk-write guarantees.
+type ReadOnlyCacheStore interface {
+	CacheStore
+	IsReadOnly() bool
+}
+
+// ArbitratedQuotaSnapshotStore is an optional non-breaking extension of QuotaSnapshotStore
+// providing lossless set-union arbitration and v2 state inspection.
+type ArbitratedQuotaSnapshotStore interface {
+	QuotaSnapshotStore
+	SaveArbitrated(scopeKey string, obs []hud.QuotaObservation, now time.Time) ([]hud.QuotaBucket, error)
+	LoadArbitratedState(scopeKey string, now time.Time) (map[string]hud.QuotaBucketState, bool)
+}
+
+// LedgerOutboxCommit is a single causal fixed-point nanoUSD ledger mutation.
+type LedgerOutboxCommit struct {
+	CommitID         string
+	PrevCommitID     string
+	SessionID        string
+	UTCDay           string
+	TotalNano        int64
+	TrustTier        int
+	SourceGen        uint64
+	ConfigDomainKey  string
+	ConfigFileHash   string
+	ConfigSeq        uint64
+	BoundChannelHost string
+	ForceFlush       bool
+}
+
+// VersionedLedgerStore is an optional non-breaking extension of LedgerStore supporting
+// fixed-point nanoUSD reversible v2 accounting, causal outbox batches, and lock-free flushes.
+type VersionedLedgerStore interface {
+	LedgerStore
+	SetPolicyVerifier(v PricingPolicyVerifier)
+	ApplyOutboxBatch(commits []LedgerOutboxCommit, now time.Time) (ackedIDs []string, todayUSD, weekUSD float64, err error)
+	RecordSessionCost(commit LedgerOutboxCommit, now time.Time) (todayUSD, weekUSD float64, err error)
+	PreviewSessionCost(commit LedgerOutboxCommit, now time.Time) (todayUSD, weekUSD float64)
+	FlushWithContext(ctx context.Context, now time.Time) error
+}
+
+// InvocationMatchCandidate represents a single unambiguously matched Agy invocation speed sample.
+type InvocationMatchCandidate struct {
+	InvocationNum  int
+	OutputTokens   int64
+	EffectiveGenMs int64
+	SpanMs         int64
+	CompletedAtMs  int64
+}
+
+// InvocationMatchHookStore is an optional non-breaking extension of HookEventStore providing
+// lock-guarded ordered Agy invocation matching with permanent-gap sealing.
+type InvocationMatchHookStore interface {
+	HookEventStore
+	CommitMatchedInvocations(hostID, sessionID string, candidates []InvocationMatchCandidate, latestObservedInvNum int, now time.Time) (HookSessionState, error)
 }
