@@ -3,13 +3,17 @@ package jsonc_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/FlameMida/agent-hud/internal/adapter/inbound/cli"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/jsonc"
+	"github.com/FlameMida/agent-hud/internal/domain/config"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 func TestConfigSetPreservesCommentsAndSupportsUndo(t *testing.T) {
@@ -194,4 +198,134 @@ func TestRejectWorkspaceCustomSegmentCommands(t *testing.T) {
 	if string(after) != wsJSONC {
 		t.Errorf("rejected --project write mutated .agent-hud.jsonc")
 	}
+}
+
+func TestLoadEffectiveWorkspaceInvalidExplicitMissingAndSameSecondMutation(t *testing.T) {
+	t.Run("corrupt workspace returns global profile with ErrWorkspaceConfigInvalid", func(t *testing.T) {
+		cfgDir := t.TempDir()
+		wsDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(cfgDir, "config.jsonc"), []byte(`{"preset":"compact","theme":{"icons":"ascii"}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsDir, ".agent-hud.jsonc"), []byte(`{ broken jsonc`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		store := jsonc.NewStore(cfgDir)
+		prof, _, err := store.LoadEffective(wsDir, "")
+		if !errors.Is(err, port.ErrWorkspaceConfigInvalid) {
+			t.Fatalf("expected errors.Is(err, ErrWorkspaceConfigInvalid), got %v", err)
+		}
+		if prof.Preset != "compact" || prof.Theme.Icons != "ascii" {
+			t.Fatalf("expected global display profile preserved, got preset=%q icons=%q", prof.Preset, prof.Theme.Icons)
+		}
+	})
+
+	t.Run("explicit overridePath missing returns os.ErrNotExist", func(t *testing.T) {
+		cfgDir := t.TempDir()
+		missingPath := filepath.Join(t.TempDir(), "does-not-exist.jsonc")
+		store := jsonc.NewStore(cfgDir)
+		_, _, err := store.LoadEffective("", missingPath)
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected errors.Is(err, os.ErrNotExist) for missing explicit overridePath, got %v", err)
+		}
+	})
+
+	t.Run("same-second equal-length content edit busts cache immediately", func(t *testing.T) {
+		cfgDir := t.TempDir()
+		cfgPath := filepath.Join(cfgDir, "config.jsonc")
+		fixedTime := time.Unix(1797200000, 0)
+
+		contentFalse := `{"behavior":{"offline":false}}`
+		contentTrue := `{"behavior":{"offline": true}}` // exact same length!
+		if len(contentFalse) != len(contentTrue) {
+			t.Fatalf("test setup error: lengths differ %d vs %d", len(contentFalse), len(contentTrue))
+		}
+		if err := os.WriteFile(cfgPath, []byte(contentFalse), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(cfgPath, fixedTime, fixedTime)
+
+		store := jsonc.NewStore(cfgDir)
+		p1, _, err := store.LoadEffective("", "")
+		if err != nil || p1.OfflineEnabled() {
+			t.Fatalf("first load: offline=%v err=%v", p1.OfflineEnabled(), err)
+		}
+
+		// Overwrite with same byte length and identical mtime.
+		if err := os.WriteFile(cfgPath, []byte(contentTrue), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(cfgPath, fixedTime, fixedTime)
+
+		p2, _, err := store.LoadEffective("", "")
+		if err != nil || !p2.OfflineEnabled() {
+			t.Fatalf("same-second equal-length mutation served stale cache: offline=%v err=%v", p2.OfflineEnabled(), err)
+		}
+	})
+
+	t.Run("TUI SaveDraft changing only preset preserves pricing, quota, offline, and JSONC comments", func(t *testing.T) {
+		cfgDir := t.TempDir()
+		cfgPath := filepath.Join(cfgDir, "config.jsonc")
+		initial := `// top comment preserved
+{
+  "preset": "full",
+  "behavior": {
+    "offline": true // keep offline comment
+  },
+  "pricing": {
+    "overrides": {
+      "openai/gpt-5.4": {
+        "input": 0,
+        "contextWindow": 400000
+      }
+    }
+  },
+  "quota": {
+    "agyAutoSync": false,
+    "agySyncCooldownSec": 75
+  }
+}
+`
+		if err := os.WriteFile(cfgPath, []byte(initial), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		store := jsonc.NewStore(cfgDir)
+		ed, err := store.LoadEditable(false, "")
+		if err != nil {
+			t.Fatalf("LoadEditable: %v", err)
+		}
+		draft := config.CloneProfile(ed.Profile)
+		draft.Preset = "minimal"
+		if _, err := store.SaveDraft(false, "", ed.Profile, draft, ed.RawSHA256, false); err != nil {
+			t.Fatalf("SaveDraft: %v", err)
+		}
+
+		afterBytes, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		after := string(afterBytes)
+		if !strings.Contains(after, "// top comment preserved") || !strings.Contains(after, "// keep offline comment") {
+			t.Fatalf("SaveDraft lost JSONC comments:\n%s", after)
+		}
+
+		reloaded, _, err := store.LoadEffective("", "")
+		if err != nil {
+			t.Fatalf("LoadEffective after SaveDraft: %v", err)
+		}
+		if reloaded.Preset != "minimal" {
+			t.Fatalf("Preset = %q, want minimal", reloaded.Preset)
+		}
+		if !reloaded.OfflineEnabled() {
+			t.Fatalf("SaveDraft dropped behavior.offline")
+		}
+		if reloaded.AgyAutoSyncEnabled() || reloaded.AgySyncCooldownSecValue() != 75 {
+			t.Fatalf("SaveDraft dropped quota config: autoSync=%v cooldown=%d", reloaded.AgyAutoSyncEnabled(), reloaded.AgySyncCooldownSecValue())
+		}
+		ov, ok := reloaded.Pricing.Overrides["openai/gpt-5.4"]
+		if !ok || ov.Input == nil || *ov.Input != 0 || ov.ContextWindow == nil || *ov.ContextWindow != 400_000 {
+			t.Fatalf("SaveDraft dropped pricing override: %+v (ok=%v)", ov, ok)
+		}
+	})
 }

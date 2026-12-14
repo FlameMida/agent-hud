@@ -85,7 +85,8 @@
         "currency": { "type": "string", "enum": ["$", "¥", "both"], "default": "$" },
         "fxRateCNY": { "type": "number", "exclusiveMinimum": 0, "default": 7.2 },
         "showDaily": { "type": "boolean", "default": true },
-        "showWeekly": { "type": "boolean", "default": false }
+        "showWeekly": { "type": "boolean", "default": false },
+        "source": { "type": "string", "enum": ["auto", "catalog", "host"], "default": "auto" }
       }
     },
     "behavior": {
@@ -97,7 +98,47 @@
           "minimum": 0,
           "maximum": 60,
           "default": 5
+        },
+        "offline": {
+          "type": "boolean",
+          "default": false,
+          "description": "Disable all background catalog and quota sync network activity (fail-closed; workspace cannot relax global true)."
         }
+      }
+    },
+    "pricing": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "autoRefresh": { "type": "boolean", "default": true },
+        "refreshHours": { "type": "integer", "minimum": 1, "maximum": 168, "default": 24 },
+        "overrides": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "input": { "type": "number", "minimum": 0, "maximum": 10000 },
+              "output": { "type": "number", "minimum": 0, "maximum": 10000 },
+              "cacheRead": { "type": "number", "minimum": 0, "maximum": 10000 },
+              "cacheWrite5m": { "type": "number", "minimum": 0, "maximum": 10000 },
+              "cacheWrite1h": { "type": "number", "minimum": 0, "maximum": 10000 },
+              "contextWindow": { "type": "integer", "minimum": 1024, "maximum": 100000000 }
+            }
+          }
+        },
+        "channelMultipliers": {
+          "type": "object",
+          "additionalProperties": { "type": "number", "minimum": 0, "maximum": 100 }
+        }
+      }
+    },
+    "quota": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "agyAutoSync": { "type": "boolean", "default": true },
+        "agySyncCooldownSec": { "type": "integer", "minimum": 60, "maximum": 120, "default": 90 }
       }
     },
     "customSegments": {

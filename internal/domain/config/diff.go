@@ -101,9 +101,56 @@ func diffProfileAt(prefix string, base, draft Profile, inHostOverride bool, out 
 	diffFloat(prefix+"/cost/fxRateCNY", base.Cost.FXRateCNY, draft.Cost.FXRateCNY, out)
 	diffBoolPtr(prefix+"/cost/showDaily", base.Cost.ShowDaily, draft.Cost.ShowDaily, out)
 	diffBoolPtr(prefix+"/cost/showWeekly", base.Cost.ShowWeekly, draft.Cost.ShowWeekly, out)
+	diffString(prefix+"/cost/source", base.Cost.Source, draft.Cost.Source, out)
 
 	// Behavior
 	diffOptInt(prefix+"/behavior/activityRetentionSec", base.Behavior.ActivityRetentionSec, draft.Behavior.ActivityRetentionSec, out)
+	diffBoolPtr(prefix+"/behavior/offline", base.Behavior.Offline, draft.Behavior.Offline, out)
+
+	// Pricing
+	diffBoolPtr(prefix+"/pricing/autoRefresh", base.Pricing.AutoRefresh, draft.Pricing.AutoRefresh, out)
+	diffOptInt(prefix+"/pricing/refreshHours", base.Pricing.RefreshHours, draft.Pricing.RefreshHours, out)
+	ovKeys := sortedUnionKeys(base.Pricing.Overrides, draft.Pricing.Overrides)
+	for _, model := range ovKeys {
+		bOv, bOK := base.Pricing.Overrides[model]
+		dOv, dOK := draft.Pricing.Overrides[model]
+		dEmpty := !dOK || isEmptyPricingOverride(dOv)
+		ptr := prefix + "/pricing/overrides/" + escapePointerToken(model)
+		if dEmpty {
+			if bOK {
+				*out = append(*out, PatchOp{Remove: true, Pointer: ptr})
+			}
+			continue
+		}
+		if !bOK {
+			bOv = PricingOverrideSpec{}
+		}
+		diffOptFloat64(ptr+"/input", bOv.Input, dOv.Input, out)
+		diffOptFloat64(ptr+"/output", bOv.Output, dOv.Output, out)
+		diffOptFloat64(ptr+"/cacheRead", bOv.CacheRead, dOv.CacheRead, out)
+		diffOptFloat64(ptr+"/cacheWrite5m", bOv.CacheWrite5m, dOv.CacheWrite5m, out)
+		diffOptFloat64(ptr+"/cacheWrite1h", bOv.CacheWrite1h, dOv.CacheWrite1h, out)
+		diffOptInt64(ptr+"/contextWindow", bOv.ContextWindow, dOv.ContextWindow, out)
+	}
+	cmKeys := sortedUnionKeys(base.Pricing.ChannelMultipliers, draft.Pricing.ChannelMultipliers)
+	for _, ch := range cmKeys {
+		bVal, bOK := base.Pricing.ChannelMultipliers[ch]
+		dVal, dOK := draft.Pricing.ChannelMultipliers[ch]
+		ptr := prefix + "/pricing/channelMultipliers/" + escapePointerToken(ch)
+		if !dOK {
+			if bOK {
+				*out = append(*out, PatchOp{Remove: true, Pointer: ptr})
+			}
+			continue
+		}
+		if !bOK || bVal != dVal {
+			*out = append(*out, PatchOp{Pointer: ptr, Value: dVal})
+		}
+	}
+
+	// Quota
+	diffBoolPtr(prefix+"/quota/agyAutoSync", base.Quota.AgyAutoSync, draft.Quota.AgyAutoSync, out)
+	diffOptInt(prefix+"/quota/agySyncCooldownSec", base.Quota.AgySyncCooldownSec, draft.Quota.AgySyncCooldownSec, out)
 
 	// CustomSegments
 	csKeys := sortedUnionKeys(base.CustomSegments, draft.CustomSegments)
@@ -214,6 +261,28 @@ func diffOptInt(ptr string, base, draft *int, out *[]PatchOp) {
 	*out = append(*out, PatchOp{Pointer: ptr, Value: *draft})
 }
 
+func diffOptInt64(ptr string, base, draft *int64, out *[]PatchOp) {
+	if (base == nil && draft == nil) || (base != nil && draft != nil && *base == *draft) {
+		return
+	}
+	if draft == nil {
+		*out = append(*out, PatchOp{Remove: true, Pointer: ptr})
+		return
+	}
+	*out = append(*out, PatchOp{Pointer: ptr, Value: *draft})
+}
+
+func diffOptFloat64(ptr string, base, draft *float64, out *[]PatchOp) {
+	if (base == nil && draft == nil) || (base != nil && draft != nil && *base == *draft) {
+		return
+	}
+	if draft == nil {
+		*out = append(*out, PatchOp{Remove: true, Pointer: ptr})
+		return
+	}
+	*out = append(*out, PatchOp{Pointer: ptr, Value: *draft})
+}
+
 func rowsEqual(a, b []RowSpec) bool {
 	if len(a) != len(b) {
 		return false
@@ -258,6 +327,11 @@ func isEmptyCustomSegment(c CustomSegmentSpec) bool {
 	return c.Command == "" && c.TimeoutMs == 0 && c.CacheTTLMs == 0 && c.Label == ""
 }
 
+func isEmptyPricingOverride(o PricingOverrideSpec) bool {
+	return o.Input == nil && o.Output == nil && o.CacheRead == nil &&
+		o.CacheWrite5m == nil && o.CacheWrite1h == nil && o.ContextWindow == nil
+}
+
 func isEmptyProfile(p Profile) bool {
 	if p.Schema != "" || p.Preset != "" || p.Locale != "" || p.HUDLocale != "" {
 		return false
@@ -277,10 +351,21 @@ func isEmptyProfile(p Profile) bool {
 	if p.Theme != (ThemeSpec{}) || p.Thresholds != (ThresholdsSpec{}) {
 		return false
 	}
-	if p.Cost.Currency != "" || p.Cost.FXRateCNY != 0 || p.Cost.ShowDaily != nil || p.Cost.ShowWeekly != nil {
+	if p.Cost.Currency != "" || p.Cost.FXRateCNY != 0 || p.Cost.ShowDaily != nil || p.Cost.ShowWeekly != nil || p.Cost.Source != "" {
 		return false
 	}
-	if p.Behavior.ActivityRetentionSec != nil {
+	if p.Behavior.ActivityRetentionSec != nil || p.Behavior.Offline != nil {
+		return false
+	}
+	if p.Pricing.AutoRefresh != nil || p.Pricing.RefreshHours != nil || len(p.Pricing.ChannelMultipliers) > 0 {
+		return false
+	}
+	for _, ov := range p.Pricing.Overrides {
+		if !isEmptyPricingOverride(ov) {
+			return false
+		}
+	}
+	if p.Quota.AgyAutoSync != nil || p.Quota.AgySyncCooldownSec != nil {
 		return false
 	}
 	for _, seg := range p.CustomSegments {

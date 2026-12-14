@@ -93,21 +93,53 @@ type ThresholdsSpec struct {
 	Memory  ThresholdPair `json:"memory,omitempty"`
 }
 
-// CostSpec configures currency and daily/weekly ledger display.
+// CostSpec configures currency, pricing source mode, and daily/weekly ledger display.
 type CostSpec struct {
 	Currency   string  `json:"currency,omitempty"` // "$" | "¥" | "both"
 	FXRateCNY  float64 `json:"fxRateCNY,omitempty"`
 	ShowDaily  *bool   `json:"showDaily,omitempty"`
 	ShowWeekly *bool   `json:"showWeekly,omitempty"`
+	Source     string  `json:"source,omitempty"` // "" | "auto" | "catalog" | "host"
 }
 
-// BehaviorSpec configures runtime HUD behavior such as transient activity retention.
+// BehaviorSpec configures runtime HUD behavior such as transient activity retention and offline mode.
 type BehaviorSpec struct {
-	ActivityRetentionSec *int `json:"activityRetentionSec,omitempty"`
+	ActivityRetentionSec *int  `json:"activityRetentionSec,omitempty"`
+	Offline              *bool `json:"offline,omitempty"`
 }
 
-// DefaultActivityRetentionSec is the default post-completion transient activity retention window in seconds.
-const DefaultActivityRetentionSec = 5
+// PricingOverrideSpec configures per-model price overrides (USD/1M) and an independent context window override.
+type PricingOverrideSpec struct {
+	Input         *float64 `json:"input,omitempty"`
+	Output        *float64 `json:"output,omitempty"`
+	CacheRead     *float64 `json:"cacheRead,omitempty"`
+	CacheWrite5m  *float64 `json:"cacheWrite5m,omitempty"`
+	CacheWrite1h  *float64 `json:"cacheWrite1h,omitempty"`
+	ContextWindow *int64   `json:"contextWindow,omitempty"`
+}
+
+// PricingSpec configures background pricing catalog refresh, model overrides, and channel multipliers.
+type PricingSpec struct {
+	AutoRefresh        *bool                          `json:"autoRefresh,omitempty"`
+	RefreshHours       *int                           `json:"refreshHours,omitempty"`
+	Overrides          map[string]PricingOverrideSpec `json:"overrides,omitempty"`
+	ChannelMultipliers map[string]float64             `json:"channelMultipliers,omitempty"`
+}
+
+// QuotaSpec configures subscription quota background sync policy and cooldown.
+type QuotaSpec struct {
+	AgyAutoSync        *bool `json:"agyAutoSync,omitempty"`
+	AgySyncCooldownSec *int  `json:"agySyncCooldownSec,omitempty"`
+}
+
+const (
+	// DefaultActivityRetentionSec is the default post-completion transient activity retention window in seconds.
+	DefaultActivityRetentionSec = 5
+	// DefaultPricingRefreshHours is the default background pricing catalog refresh interval in hours.
+	DefaultPricingRefreshHours = 24
+	// DefaultAgySyncCooldownSec is the default minimum cooldown between Agy quota sync calls in seconds.
+	DefaultAgySyncCooldownSec = 90
+)
 
 // CustomSegmentSpec defines a user-global custom command segment.
 type CustomSegmentSpec struct {
@@ -129,6 +161,8 @@ type Profile struct {
 	Thresholds     ThresholdsSpec               `json:"thresholds,omitempty"`
 	Cost           CostSpec                     `json:"cost,omitempty"`
 	Behavior       BehaviorSpec                 `json:"behavior,omitempty"`
+	Pricing        PricingSpec                  `json:"pricing,omitempty"`
+	Quota          QuotaSpec                    `json:"quota,omitempty"`
 	CustomSegments map[string]CustomSegmentSpec `json:"customSegments,omitempty"`
 	HostOverrides  map[string]*Profile          `json:"hostOverrides,omitempty"`
 }
@@ -313,6 +347,51 @@ func (p Profile) ActivityRetentionSecValue() int {
 	return *p.Behavior.ActivityRetentionSec
 }
 
+// OfflineEnabled reports whether offline mode is enabled in this profile (default false).
+func (p Profile) OfflineEnabled() bool {
+	return p.Behavior.Offline != nil && *p.Behavior.Offline
+}
+
+// CostSourceValue returns the effective cost source preference ("auto" when unset).
+func (p Profile) CostSourceValue() string {
+	if strings.TrimSpace(p.Cost.Source) == "" {
+		return "auto"
+	}
+	return strings.TrimSpace(p.Cost.Source)
+}
+
+// PricingAutoRefreshEnabled reports whether background pricing catalog refresh is allowed (default true).
+func (p Profile) PricingAutoRefreshEnabled() bool {
+	if p.Pricing.AutoRefresh == nil {
+		return true
+	}
+	return *p.Pricing.AutoRefresh
+}
+
+// PricingRefreshHoursValue returns the effective pricing catalog refresh interval in hours (default 24).
+func (p Profile) PricingRefreshHoursValue() int {
+	if p.Pricing.RefreshHours == nil || *p.Pricing.RefreshHours <= 0 {
+		return DefaultPricingRefreshHours
+	}
+	return *p.Pricing.RefreshHours
+}
+
+// AgyAutoSyncEnabled reports whether background Agy subscription quota sync is allowed (default true).
+func (p Profile) AgyAutoSyncEnabled() bool {
+	if p.Quota.AgyAutoSync == nil {
+		return true
+	}
+	return *p.Quota.AgyAutoSync
+}
+
+// AgySyncCooldownSecValue returns the effective Agy sync cooldown in seconds (default 90).
+func (p Profile) AgySyncCooldownSecValue() int {
+	if p.Quota.AgySyncCooldownSec == nil || *p.Quota.AgySyncCooldownSec <= 0 {
+		return DefaultAgySyncCooldownSec
+	}
+	return *p.Quota.AgySyncCooldownSec
+}
+
 // EffectiveRows computes the active 2D row layout for the given host and terminal width.
 func (p Profile) EffectiveRows(hostID string, widthBudget int) []RowSpec {
 	eff := p.WithHostOverride(hostID)
@@ -428,11 +507,22 @@ func (p Profile) WithHostOverride(hostID string) Profile {
 		v := *over.Cost.ShowWeekly
 		out.Cost.ShowWeekly = &v
 	}
+	if over.Cost.Source != "" {
+		out.Cost.Source = over.Cost.Source
+	}
 	// Behavior
 	if over.Behavior.ActivityRetentionSec != nil {
 		v := *over.Behavior.ActivityRetentionSec
 		out.Behavior.ActivityRetentionSec = &v
 	}
+	if over.Behavior.Offline != nil {
+		v := *over.Behavior.Offline
+		out.Behavior.Offline = &v
+	}
+	// Pricing
+	mergePricingSpec(&out.Pricing, over.Pricing)
+	// Quota
+	mergeQuotaSpec(&out.Quota, over.Quota)
 	// Global host-specific CustomSegments (workspace customSegments are already stripped during load).
 	if len(over.CustomSegments) > 0 {
 		if out.CustomSegments == nil {

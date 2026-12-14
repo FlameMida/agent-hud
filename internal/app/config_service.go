@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -36,12 +37,19 @@ func (s *ConfigService) Get(cwd, dotPath string) (string, error) {
 		return string(raw), nil
 	}
 
+	parts, err := config.ParseConfigPath(dotPath)
+	if err != nil {
+		return "", err
+	}
+
 	var tree any
-	if err := json.Unmarshal(raw, &tree); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&tree); err != nil {
 		return "", err
 	}
 	cur := tree
-	for _, seg := range strings.Split(dotPath, ".") {
+	for _, seg := range parts {
 		m, ok := cur.(map[string]any)
 		if !ok {
 			return "", fmt.Errorf("config key %q not found", dotPath)
@@ -54,6 +62,9 @@ func (s *ConfigService) Get(cwd, dotPath string) (string, error) {
 	}
 	if str, ok := cur.(string); ok {
 		return str, nil
+	}
+	if num, ok := cur.(json.Number); ok {
+		return num.String(), nil
 	}
 	out, err := json.MarshalIndent(cur, "", "  ")
 	if err != nil {

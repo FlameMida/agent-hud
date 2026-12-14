@@ -41,9 +41,15 @@ type LoadStats struct {
 }
 
 type fileFingerprint struct {
-	exists  bool
-	modNano int64
-	size    int64
+	exists bool
+	size   int64
+	sha256 [32]byte
+}
+
+type readFileSnap struct {
+	fp   fileFingerprint
+	raw  []byte
+	err  error
 }
 
 type effectiveCacheKey struct {
@@ -96,18 +102,24 @@ func (s *Store) invalidateCache() {
 	clear(s.cache)
 }
 
-func statFingerprint(path string) fileFingerprint {
+func readFingerprint(path string) readFileSnap {
 	if strings.TrimSpace(path) == "" {
-		return fileFingerprint{}
+		return readFileSnap{}
 	}
-	fi, err := os.Stat(path)
+	raw, err := os.ReadFile(path)
 	if err != nil {
-		return fileFingerprint{}
+		if errors.Is(err, os.ErrNotExist) {
+			return readFileSnap{err: err}
+		}
+		return readFileSnap{err: err}
 	}
-	return fileFingerprint{
-		exists:  true,
-		modNano: fi.ModTime().UnixNano(),
-		size:    fi.Size(),
+	return readFileSnap{
+		fp: fileFingerprint{
+			exists: true,
+			size:   int64(len(raw)),
+			sha256: sha256.Sum256(raw),
+		},
+		raw: raw,
 	}
 }
 
@@ -144,10 +156,11 @@ func (s *Store) targetPaths(targetProject bool, cwd string) (cfgPath, undoPath s
 }
 
 // LoadEffective reads global config (or overridePath) and merges workspace .agent-hud.jsonc safely.
-// Results are cached in memory keyed by the three-file fingerprint (global, undo, workspace).
-// Only when the global config.jsonc fails syntax or semantic validation and a valid sibling
-// config.undo.jsonc exists does LoadEffective recover from undo and return an error wrapping
-// port.ErrConfigRecoveredFromUndo.
+// Results are cached in memory keyed by the three-file content SHA-256 fingerprint (global, undo, workspace)
+// to prevent same-second equal-length stale cache hits.
+// - Explicit overridePath != "" missing returns an error wrapping os.ErrNotExist (fail-closed).
+// - Corrupt workspace .agent-hud.jsonc returns (globalEffective, warnings, ErrWorkspaceConfigInvalid).
+// - Corrupt global config.jsonc with valid sibling undo recovers and wraps ErrConfigRecoveredFromUndo.
 func (s *Store) LoadEffective(cwd string, overridePath string) (config.Profile, []config.SecurityWarning, error) {
 	globalPath := overridePath
 	undoPath := ""
@@ -161,55 +174,112 @@ func (s *Store) LoadEffective(cwd string, overridePath string) (config.Profile, 
 		}
 	}
 
+	gSnap := readFingerprint(globalPath)
+	uSnap := readFingerprint(undoPath)
+	wSnap := readFingerprint(wsPath)
+
+	cacheable := (gSnap.err == nil || errors.Is(gSnap.err, os.ErrNotExist)) &&
+		(uSnap.err == nil || errors.Is(uSnap.err, os.ErrNotExist)) &&
+		(wSnap.err == nil || errors.Is(wSnap.err, os.ErrNotExist))
+
 	key := effectiveCacheKey{
 		globalPath: globalPath,
 		undoPath:   undoPath,
 		wsPath:     wsPath,
-		globalFP:   statFingerprint(globalPath),
-		undoFP:     statFingerprint(undoPath),
-		wsFP:       statFingerprint(wsPath),
+		globalFP:   gSnap.fp,
+		undoFP:     uSnap.fp,
+		wsFP:       wSnap.fp,
 	}
 
-	s.mu.Lock()
-	if entry, ok := s.cache[key]; ok {
-		s.cacheHits++
+	if cacheable {
+		s.mu.Lock()
+		if entry, ok := s.cache[key]; ok {
+			s.cacheHits++
+			s.mu.Unlock()
+			return config.CloneProfile(entry.profile), cloneWarnings(entry.warnings), entry.err
+		}
 		s.mu.Unlock()
-		return config.CloneProfile(entry.profile), cloneWarnings(entry.warnings), entry.err
 	}
-	s.mu.Unlock()
 
-	prof, warnings, loadErr := s.loadEffectiveUncached(globalPath, undoPath, wsPath, overridePath != "")
+	prof, warnings, loadErr := s.loadEffectiveFromSnaps(globalPath, gSnap, undoPath, uSnap, wsPath, wSnap, overridePath != "")
 
 	s.mu.Lock()
 	s.parseCount++
-	if s.cache == nil {
-		s.cache = make(map[effectiveCacheKey]effectiveCacheEntry)
-	}
-	if len(s.cache) >= maxEffectiveCacheEntries {
-		clear(s.cache)
-	}
-	s.cache[key] = effectiveCacheEntry{
-		profile:  config.CloneProfile(prof),
-		warnings: cloneWarnings(warnings),
-		err:      loadErr,
+	if cacheable {
+		if s.cache == nil {
+			s.cache = make(map[effectiveCacheKey]effectiveCacheEntry)
+		}
+		if len(s.cache) >= maxEffectiveCacheEntries {
+			clear(s.cache)
+		}
+		s.cache[key] = effectiveCacheEntry{
+			profile:  config.CloneProfile(prof),
+			warnings: cloneWarnings(warnings),
+			err:      loadErr,
+		}
 	}
 	s.mu.Unlock()
 
 	return prof, warnings, loadErr
 }
 
-func (s *Store) loadEffectiveUncached(globalPath, undoPath, wsPath string, isOverride bool) (config.Profile, []config.SecurityWarning, error) {
+// ConfigDomainDigest computes a pure-disk SHA-256 digest identifying the active configuration
+// domain and raw file contents (immune to same-second mtime collisions).
+func (s *Store) ConfigDomainDigest(cwd string, overridePath string) (domainKey string, fileHash string, valid bool) {
+	if overridePath != "" {
+		clean := filepath.Clean(overridePath)
+		snap := readFingerprint(clean)
+		if snap.err != nil {
+			return "explicit:" + clean, "", false
+		}
+		return "explicit:" + clean, hex.EncodeToString(snap.fp.sha256[:]), true
+	}
+	globalPath := ""
+	if s.configDir != "" {
+		globalPath, _ = s.globalPaths()
+	}
+	wsPath := ""
+	if strings.TrimSpace(cwd) != "" {
+		wsPath = filepath.Join(filepath.Clean(cwd), ".agent-hud.jsonc")
+	}
+	gSnap := readFingerprint(globalPath)
+	wSnap := readFingerprint(wsPath)
+	if (gSnap.err != nil && !errors.Is(gSnap.err, os.ErrNotExist)) ||
+		(wSnap.err != nil && !errors.Is(wSnap.err, os.ErrNotExist)) {
+		return "ws:" + filepath.Clean(cwd), "", false
+	}
+	h := sha256.New()
+	h.Write([]byte("g:"))
+	if gSnap.fp.exists {
+		h.Write(gSnap.raw)
+	}
+	h.Write([]byte("\nw:"))
+	if wSnap.fp.exists {
+		h.Write(wSnap.raw)
+	}
+	key := "global"
+	if strings.TrimSpace(cwd) != "" {
+		key = "ws:" + filepath.Clean(cwd)
+	}
+	return key, hex.EncodeToString(h.Sum(nil)), true
+}
+
+func (s *Store) loadEffectiveFromSnaps(globalPath string, gSnap readFileSnap, undoPath string, uSnap readFileSnap, wsPath string, wSnap readFileSnap, isOverride bool) (config.Profile, []config.SecurityWarning, error) {
 	base, _ := config.PresetProfile("full")
 	effective := base
 	var recoveryErr error
 
 	if globalPath != "" {
-		raw, err := os.ReadFile(globalPath)
-		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				origErr := fmt.Errorf("read config %s: %w", globalPath, err)
+		if gSnap.err != nil {
+			if errors.Is(gSnap.err, os.ErrNotExist) {
+				if isOverride {
+					// Explicit --config <path> missing MUST fail closed with os.ErrNotExist.
+					return base, nil, fmt.Errorf("read explicit config %s: %w", globalPath, gSnap.err)
+				}
+			} else {
+				origErr := fmt.Errorf("read config %s: %w", globalPath, gSnap.err)
 				if !isOverride {
-					if recProf, ok := tryLoadValidUndo(base, undoPath); ok {
+					if recProf, ok := tryLoadValidUndoSnap(base, undoPath, uSnap); ok {
 						effective = recProf
 						recoveryErr = fmt.Errorf("%w: %v", port.ErrConfigRecoveredFromUndo, origErr)
 					} else {
@@ -220,14 +290,14 @@ func (s *Store) loadEffectiveUncached(globalPath, undoPath, wsPath string, isOve
 				}
 			}
 		} else {
-			parsed, _, pErr := parseProfileJSONC(raw)
+			parsed, _, pErr := parseProfileJSONC(gSnap.raw)
 			if pErr == nil {
 				pErr = config.ValidateProfile(parsed, false)
 			}
 			if pErr != nil {
 				origErr := fmt.Errorf("parse config %s: %w", globalPath, pErr)
 				if !isOverride {
-					if recProf, ok := tryLoadValidUndo(base, undoPath); ok {
+					if recProf, ok := tryLoadValidUndoSnap(base, undoPath, uSnap); ok {
 						effective = recProf
 						recoveryErr = fmt.Errorf("%w: %v", port.ErrConfigRecoveredFromUndo, origErr)
 					} else {
@@ -237,7 +307,7 @@ func (s *Store) loadEffectiveUncached(globalPath, undoPath, wsPath string, isOve
 					return base, nil, origErr
 				}
 			} else {
-				effective = applyGlobalProfile(base, parsed)
+				effective = config.ApplyGlobalProfile(base, parsed)
 			}
 		}
 	}
@@ -246,17 +316,16 @@ func (s *Store) loadEffectiveUncached(globalPath, undoPath, wsPath string, isOve
 		return effective, nil, recoveryErr
 	}
 
-	wsRaw, err := os.ReadFile(wsPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+	if wSnap.err != nil {
+		if errors.Is(wSnap.err, os.ErrNotExist) {
 			return effective, nil, recoveryErr
 		}
-		return effective, nil, fmt.Errorf("read workspace config %s: %w", wsPath, err)
+		return effective, nil, fmt.Errorf("%w: read workspace config %s: %v", port.ErrWorkspaceConfigInvalid, wsPath, wSnap.err)
 	}
 
-	wsProfile, hasCustomKey, pErr := parseProfileJSONC(wsRaw)
+	wsProfile, hasCustomKey, pErr := parseProfileJSONC(wSnap.raw)
 	if pErr != nil {
-		return effective, nil, fmt.Errorf("parse workspace config %s: %w", wsPath, pErr)
+		return effective, nil, fmt.Errorf("%w: parse workspace config %s: %v", port.ErrWorkspaceConfigInvalid, wsPath, pErr)
 	}
 	// Strip forbidden workspace customSegments first to preserve SecurityWarnings, then validate safe overlay.
 	wsSafe, _ := config.MergeWorkspaceOverlay(config.Profile{}, wsProfile, hasCustomKey)
@@ -265,57 +334,26 @@ func (s *Store) loadEffectiveUncached(globalPath, undoPath, wsPath string, isOve
 		warnings[i].SourcePath = wsPath
 	}
 	if vErr := config.ValidateProfile(wsSafe, true); vErr != nil {
-		return effective, warnings, fmt.Errorf("validate workspace config %s: %w", wsPath, vErr)
+		return effective, warnings, fmt.Errorf("%w: validate workspace config %s: %v", port.ErrWorkspaceConfigInvalid, wsPath, vErr)
 	}
 	if vErr := config.ValidateProfile(merged, false); vErr != nil {
-		return effective, warnings, fmt.Errorf("validate merged config %s: %w", wsPath, vErr)
+		return effective, warnings, fmt.Errorf("%w: validate merged config %s: %v", port.ErrWorkspaceConfigInvalid, wsPath, vErr)
 	}
 	return merged, warnings, recoveryErr
 }
 
-func tryLoadValidUndo(base config.Profile, undoPath string) (config.Profile, bool) {
-	if strings.TrimSpace(undoPath) == "" {
+func tryLoadValidUndoSnap(base config.Profile, undoPath string, uSnap readFileSnap) (config.Profile, bool) {
+	if strings.TrimSpace(undoPath) == "" || uSnap.err != nil {
 		return config.Profile{}, false
 	}
-	raw, err := os.ReadFile(undoPath)
-	if err != nil {
-		return config.Profile{}, false
-	}
-	parsed, _, pErr := parseProfileJSONC(raw)
+	parsed, _, pErr := parseProfileJSONC(uSnap.raw)
 	if pErr != nil {
 		return config.Profile{}, false
 	}
 	if vErr := config.ValidateProfile(parsed, false); vErr != nil {
 		return config.Profile{}, false
 	}
-	return applyGlobalProfile(base, parsed), true
-}
-
-func applyGlobalProfile(base, loaded config.Profile) config.Profile {
-	// Reuse MergeWorkspaceOverlay for non-custom fields, then copy global CustomSegments explicitly.
-	merged, _ := config.MergeWorkspaceOverlay(base, loaded, false)
-	if len(loaded.CustomSegments) > 0 {
-		merged.CustomSegments = make(map[string]config.CustomSegmentSpec, len(loaded.CustomSegments))
-		for k, v := range loaded.CustomSegments {
-			merged.CustomSegments[k] = v
-		}
-	}
-	if len(loaded.HostOverrides) > 0 {
-		for h, ov := range loaded.HostOverrides {
-			if ov != nil && len(ov.CustomSegments) > 0 {
-				if merged.HostOverrides == nil {
-					merged.HostOverrides = make(map[string]*config.Profile)
-				}
-				if merged.HostOverrides[h] == nil {
-					cp := *ov
-					merged.HostOverrides[h] = &cp
-				} else {
-					merged.HostOverrides[h].CustomSegments = ov.CustomSegments
-				}
-			}
-		}
-	}
-	return merged
+	return config.ApplyGlobalProfile(base, parsed), true
 }
 
 func parseProfileJSONC(raw []byte) (config.Profile, bool, error) {

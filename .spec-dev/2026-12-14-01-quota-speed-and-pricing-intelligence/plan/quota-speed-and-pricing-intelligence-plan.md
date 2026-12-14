@@ -118,7 +118,7 @@
   - `config.ParseConfigPath(raw string) ([]string, error)`（同时支持点路径与 RFC 6901 `/...` 转义）
   - `jsonc.Store.LoadEffective(cwd, overridePath string)`：工作区损坏时返回 `(globalEffective, warnings, port.ErrWorkspaceConfigInvalid)`；显式 `overridePath != ""` 且 `os.ErrNotExist` 时返回包装 `os.ErrNotExist` 错误（不再静默返回默认配置）；缓存键纳入文件完整内容摘要防同秒等长穿透。
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `internal/domain/config/phase2_config_test.go` 编写 Scenario 测试 `TestWorkspaceCorruptKeepsGlobalDisplayButForcesOfflineAndMonotonicTightening`：
     1. 全局允许联网 + 工作区原 `offline=true` 损坏 → 保留全局显示配置且 `EffectiveNetworkPolicy.Offline == true`；
     2. 全局 `offline=true` 或 `pricing.autoRefresh=false` 或 `quota.agyAutoSync=false`，工作区根层及 `hostOverrides.claude` 试图设为 `false`/`true` 放宽 → 一律忽略并产出带完整路径（如 `hostOverrides.claude.behavior.offline`）的 `SecurityWarning`；
@@ -131,23 +131,23 @@
     4. 模拟既有 TUI 调用 `SaveDraft` 仅修改 `preset` 时，保留已有 `pricing.overrides`、`quota.agyAutoSync`、`behavior.offline` 与 JSONC 注释。
   - `internal/app/config_service_test.go` 新增 `TestConfigServiceGetExactIntAndRFC6901Path`：设置 `contextWindow=100000000` 并通过 `/pricing/overrides/openai~1gpt-5.4/contextWindow` 与点路径查询，断言返回精确 `"100000000"`（非科学计数法 `1e+08`）。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/domain/config ./internal/adapter/outbound/storage/jsonc ./internal/app -run "TestWorkspaceCorruptKeepsGlobalDisplay|TestLoadEffectiveWorkspaceInvalid|TestConfigServiceGetExactInt"`
   预期：编译/断言失败（新字段、策略函数与同秒摘要键尚未实现，`ConfigService.Get` 将大整数序列化为科学计数法）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 在 `internal/domain/config/{profile.go,merge.go,validate.go,diff.go,network_policy.go,path_parser.go}` 完成全配置管道与单调收紧策略；同步更新 `schemas/config.schema.json`。
   - 在 `internal/adapter/outbound/storage/jsonc/store.go`：① 缓存指纹改用读取后内容 SHA-256（小配置文件 <64 KiB 读取即摘要，消除同秒等长穿透）；② 工作区解析/校验失败返回 `(globalEffective, warnings, fmt.Errorf("%w: %v", port.ErrWorkspaceConfigInvalid, err))`；③ `overridePath != ""` 缺失时显式返回 `os.ErrNotExist` 包装错误；④ `Set`/`Unset` 接入 `config.ParseConfigPath`。
   - 在 `internal/app/config_service.go` 使用 `config.ParseConfigPath` + `json.NewDecoder` `UseNumber()` 保持大整数精确输出。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/domain/config ./internal/adapter/outbound/storage/jsonc ./internal/app -run "TestWorkspaceCorruptKeepsGlobalDisplay|TestLoadEffectiveWorkspaceInvalid|TestConfigServiceGetExactInt" && go vet ./...`
   预期：全部通过，`go vet` 零告警。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T02): add fail-closed network policy, full pricing/quota config pipeline, and lossless jsonc store"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：TestWorkspaceCorruptKeepsGlobalDisplayButForcesOfflineAndMonotonicTightening / TestLoadEffectiveWorkspaceInvalidExplicitMissingAndSameSecondMutation / TestConfigServiceGetExactIntAndRFC6901Path | 红：配置新字段与策略未实现，ConfigService.Set 拒绝 RFC 6901 路径 | 绿：T02 提交（16 passed，含已有 jsonc 缓存与 undo 恢复回归，go vet 零告警）
 
 ---
 
