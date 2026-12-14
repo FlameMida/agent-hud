@@ -46,7 +46,7 @@ type agyCompleteNonBYOMVerifier interface {
 }
 
 type configDomainDigester interface {
-	ConfigDomainDigest(cwd, overridePath string) (domainKey, fileHash string)
+	ConfigDomainDigest(cwd, overridePath string) (domainKey, fileHash string, valid bool)
 }
 
 // RenderService orchestrates host normalization, lazy collector scheduling, layout building, and emission.
@@ -623,7 +623,9 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 
 	var cfgDomainKey, cfgFileHash string
 	if digester, ok := s.cfgStore.(configDomainDigester); ok {
-		cfgDomainKey, cfgFileHash = digester.ConfigDomainDigest(cwd, req.ConfigPath)
+		if dk, fh, valid := digester.ConfigDomainDigest(cwd, req.ConfigPath); valid {
+			cfgDomainKey, cfgFileHash = dk, fh
+		}
 	}
 
 	var evalRes TelemetryEvalResult

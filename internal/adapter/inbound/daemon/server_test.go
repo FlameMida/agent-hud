@@ -301,7 +301,7 @@ func TestDaemonZeroConnIdleAndLastConnDisconnectFlush(t *testing.T) {
 		t.Fatalf("daemon died while conn2 was open: %+v", pong)
 	}
 
-	// Close conn2: daemon MUST exit cleanly after idle timeout, remove socket, and flush 2.75 to daily-cost.json.
+	// Close conn2: daemon MUST exit cleanly after idle timeout, remove socket, and flush 2.75 to daily-cost-v2.json.
 	_ = conn2.Close()
 	select {
 	case err := <-doneB:
@@ -317,12 +317,16 @@ func TestDaemonZeroConnIdleAndLastConnDisconnectFlush(t *testing.T) {
 		}
 	}
 
-	raw, err := os.ReadFile(filepath.Join(cacheB, "daily-cost.json"))
+	raw, err := os.ReadFile(filepath.Join(cacheB, "daily-cost-v2.json"))
 	if err != nil {
-		t.Fatalf("daily-cost.json missing after daemon exit: %v", err)
+		t.Fatalf("daily-cost-v2.json missing after daemon exit: %v", err)
 	}
-	if !strings.Contains(string(raw), "2.75") {
-		t.Fatalf("daily-cost.json did not flush throttled 2.75 spend: %s", string(raw))
+	if !strings.Contains(string(raw), "2750000000") {
+		t.Fatalf("daily-cost-v2.json did not flush throttled 2.75 USD (2750000000 nanoUSD) spend: %s", string(raw))
+	}
+	freshLedger := cache.NewCostLedger(cacheB)
+	if todayUSD, _, _ := freshLedger.Summarize(time.Now()); todayUSD < 2.749 || todayUSD > 2.751 {
+		t.Fatalf("reloaded daily-cost-v2.json todayUSD=%.6f, want 2.75", todayUSD)
 	}
 }
 

@@ -568,9 +568,19 @@ func (c *Collector) CollectWithStatus(ctx context.Context, state *hud.CanonicalS
 	return port.CollectStatusOK, nil
 }
 
-// LoadAgySteps returns cached main-agent PLANNER_RESPONSE step observations for path.
+// LoadAgySteps returns main-agent PLANNER_RESPONSE step observations for path.
+// When backed by ReadOnlyCacheStore and the live file has unscanned complete lines, it performs
+// a zero-write read-only scan so InspectService stays 100% consistent with RenderService.
 func (c *Collector) LoadAgySteps(path string) []hud.AgyStepObservation {
 	cur, ok := c.LoadCachedCursor(path)
+	if ro, isRO := c.cache.(port.ReadOnlyCacheStore); isRO && ro.IsReadOnly() {
+		if !ok || cur.SchemaVersion != cursorSchemaVersion || !c.IsCandidateCoveringLiveCompleteLines(path, cur.Offset) {
+			if cand, err := c.ScanToCandidate(context.Background(), path, "agy", ""); err == nil {
+				cur = cand.Cursor
+				ok = true
+			}
+		}
+	}
 	if !ok || len(cur.AgyStepResponses) == 0 {
 		return nil
 	}

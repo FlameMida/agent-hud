@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/FlameMida/agent-hud/internal/app"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
@@ -21,8 +22,7 @@ const (
 	DefaultRenderTimeout = 220 * time.Millisecond
 	defaultMaxInFlight   = 2
 	maxCachedFrames      = 64
-	shutdownBudget       = 450 * time.Millisecond
-	flusherStepBudget    = 150 * time.Millisecond
+	shutdownBudget       = app.DefaultShutdownBudget
 	maxFrameBytes        = 4 << 20 // 4 MiB per NDJSON request line
 )
 
@@ -37,6 +37,8 @@ type Options struct {
 	Version       string
 	Render        port.RenderUseCase
 	Ledger        port.LedgerStore
+	SWRFlusher    port.Flusher
+	QueueFlushers []port.Flusher
 	Flushers      []port.Flusher
 	BaseEnv       map[string]string
 	RenderTimeout time.Duration
@@ -194,37 +196,31 @@ func (s *Server) HandleJSONRPC(ctx context.Context, raw []byte) []byte {
 func (s *Server) shutdown() {
 	s.closing.Store(true)
 
-	ctx, cancel := context.WithTimeout(context.Background(), shutdownBudget)
-	defer cancel()
-
-	// 1. Drain registered Flushers (e.g., SWRCoordinator, AsyncSessionSnapshotStore) within bounded steps.
-	for _, f := range s.opts.Flushers {
-		if f == nil || ctx.Err() != nil {
-			continue
-		}
-		stepCtx, stepCancel := context.WithTimeout(ctx, flusherStepBudget)
-		_ = f.FlushContext(stepCtx)
-		stepCancel()
+	var queues app.MultiFlusher
+	if len(s.opts.QueueFlushers) > 0 {
+		queues = append(queues, s.opts.QueueFlushers...)
+	}
+	if len(s.opts.Flushers) > 0 {
+		queues = append(queues, s.opts.Flushers...)
+	}
+	var drainQueues port.Flusher
+	if len(queues) > 0 {
+		drainQueues = queues
 	}
 
-	// 2. Flush CostLedger within remaining budget (capped at 150ms lock wait).
-	if s.opts.Ledger != nil && ctx.Err() == nil {
-		ledgerCtx, ledgerCancel := context.WithTimeout(ctx, flusherStepBudget)
-		defer ledgerCancel()
-		if cl, ok := s.opts.Ledger.(contextLedgerFlusher); ok {
-			_ = cl.FlushWithContext(ledgerCtx, s.nowFn())
-		} else {
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				_ = s.opts.Ledger.Flush(s.nowFn())
-			}()
-			select {
-			case <-done:
-			case <-ledgerCtx.Done():
+	var flushLedger port.Flusher
+	if s.opts.Ledger != nil {
+		ledger := s.opts.Ledger
+		nowFn := s.nowFn
+		flushLedger = app.FlusherFunc(func(ctx context.Context) error {
+			if cl, ok := ledger.(contextLedgerFlusher); ok {
+				return cl.FlushWithContext(ctx, nowFn())
 			}
-		}
+			return ledger.Flush(nowFn())
+		})
 	}
+
+	app.RunShutdownCoordinator(shutdownBudget, s.opts.SWRFlusher, drainQueues, flushLedger, time.Now)
 }
 
 func (s *Server) handleLine(ctx context.Context, raw []byte) (rpcResponse, bool) {
@@ -434,6 +430,7 @@ func (s *Server) renderSafe(ctx context.Context, stateJSON []byte) (resultText s
 	}
 
 	reqSeq := s.seq.Add(1)
+	absDeadline := s.nowFn().Add(s.opts.RenderTimeout)
 	renderCtx, cancel := context.WithTimeout(ctx, s.opts.RenderTimeout)
 
 	type workerResult struct {
@@ -492,21 +489,37 @@ func (s *Server) renderSafe(ctx context.Context, stateJSON []byte) (resultText s
 
 	select {
 	case res := <-resCh:
-		cancel()
 		if !res.validFrame {
+			cancel()
 			return s.degradeFrame(threadKey, req)
 		}
-		// Commit side effects ONLY in the winning branch and ONLY if not shutting down.
-		if !s.closing.Load() {
-			s.storeCachedFrame(threadKey, cachedFrame{
+		// Strict per-thread atomic winning gate checked BEFORE cancel() is invoked:
+		// ctx.Err() == nil && !closing && now.Before(absDeadline) && reqSeq > frames[threadKey].seq.
+		s.frameMu.Lock()
+		now := s.nowFn()
+		prev, hasPrev := s.frames[threadKey]
+		won := ctx.Err() == nil &&
+			renderCtx.Err() == nil &&
+			!s.closing.Load() &&
+			now.Before(absDeadline) &&
+			(!hasPrev || reqSeq > prev.seq)
+		if won {
+			s.storeCachedFrameLocked(threadKey, cachedFrame{
 				text:                 res.text,
 				seq:                  reqSeq,
 				frameExpiresAtUnixMs: res.expiryMs,
-				updatedAt:            s.nowFn(),
+				updatedAt:            now,
 			})
-			if res.commitFn != nil {
-				res.commitFn()
-			}
+		}
+		s.frameMu.Unlock()
+		cancel()
+
+		if !won {
+			return s.degradeFrame(threadKey, req)
+		}
+		// Winning branch: non-blocking Commit() (enqueues onto AsyncCommitQueue when configured).
+		if res.commitFn != nil {
+			res.commitFn()
 		}
 		return res.text
 
@@ -521,9 +534,7 @@ func (s *Server) renderSafe(ctx context.Context, stateJSON []byte) (resultText s
 	}
 }
 
-func (s *Server) storeCachedFrame(threadKey string, frame cachedFrame) {
-	s.frameMu.Lock()
-	defer s.frameMu.Unlock()
+func (s *Server) storeCachedFrameLocked(threadKey string, frame cachedFrame) {
 	if prev, ok := s.frames[threadKey]; ok && frame.seq <= prev.seq {
 		return
 	}

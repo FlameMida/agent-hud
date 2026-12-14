@@ -264,6 +264,27 @@ func (s *Store) ConfigDomainDigest(cwd string, overridePath string) (domainKey s
 	return key, hex.EncodeToString(h.Sum(nil)), true
 }
 
+// VerifyCurrentFileHash implements port.PricingPolicyVerifier by re-reading the pure-disk
+// configuration digest for configDomainKey without trusting process-local caches or mtime.
+func (s *Store) VerifyCurrentFileHash(configDomainKey string) (fileHash string, valid bool) {
+	if s == nil {
+		return "", false
+	}
+	switch {
+	case strings.HasPrefix(configDomainKey, "explicit:"):
+		_, h, v := s.ConfigDomainDigest("", strings.TrimPrefix(configDomainKey, "explicit:"))
+		return h, v
+	case strings.HasPrefix(configDomainKey, "ws:"):
+		_, h, v := s.ConfigDomainDigest(strings.TrimPrefix(configDomainKey, "ws:"), "")
+		return h, v
+	default:
+		_, h, v := s.ConfigDomainDigest("", "")
+		return h, v
+	}
+}
+
+var _ port.PricingPolicyVerifier = (*Store)(nil)
+
 func (s *Store) loadEffectiveFromSnaps(globalPath string, gSnap readFileSnap, undoPath string, uSnap readFileSnap, wsPath string, wSnap readFileSnap, isOverride bool) (config.Profile, []config.SecurityWarning, error) {
 	base, _ := config.PresetProfile("full")
 	effective := base

@@ -49,6 +49,9 @@ func NewAsyncCommitQueue(parentCtx context.Context, capacity int) *AsyncCommitQu
 func (q *AsyncCommitQueue) worker() {
 	defer close(q.doneCh)
 	for job := range q.ch {
+		if q.svcCtx.Err() != nil {
+			return
+		}
 		if job.fn == nil {
 			continue
 		}

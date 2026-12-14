@@ -14,14 +14,13 @@ var (
 	reQueryKey   = regexp.MustCompile(`(?i)([?&](?:api[_-]?key|apikey|token|access[_-]?token|secret|password|passwd|auth|key|signature|sig)=)([^&\s'"#]+)`)
 	reFlagSecret = regexp.MustCompile(`(?i)((?:--?(?:api[-_]?key|token|secret|password)|\b(?:api_key|auth_token|access_token|secret_key|password))[=\s]+)([^\s'"&#]+)`)
 	reEmail      = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
-	reAgyScope   = regexp.MustCompile(`(?i)\bagy-[0-9a-f]{12}\b`)
+	reAgyScope   = regexp.MustCompile(`(?i)agy-[0-9a-f]{12}`)
 	reMultiSpace = regexp.MustCompile(`\s+`)
 )
 
-// RedactSensitive strips control/escape sequences, masks credentials, tokens, URL query secrets,
-// and email addresses, and caps visible width to 48 terminal columns.
-// Intentionally separate from SanitizeText (which only strips control/escape codes).
-func RedactSensitive(s string) string {
+// RedactText strips control/escape sequences and masks credentials, tokens, URL query secrets,
+// email addresses, and internal agy-<12hex> account scopes WITHOUT truncating visible width.
+func RedactText(s string) string {
 	if s == "" {
 		return ""
 	}
@@ -39,7 +38,14 @@ func RedactSensitive(s string) string {
 	s = reFlagSecret.ReplaceAllString(s, "${1}***")
 	s = reEmail.ReplaceAllString(s, "***")
 	s = reAgyScope.ReplaceAllString(s, "agy-***")
-	s = strings.TrimSpace(reMultiSpace.ReplaceAllString(s, " "))
+	return strings.TrimSpace(reMultiSpace.ReplaceAllString(s, " "))
+}
+
+// RedactSensitive strips control/escape sequences, masks credentials, tokens, URL query secrets,
+// and email addresses, and caps visible width to 48 terminal columns.
+// Intentionally separate from SanitizeText (which only strips control/escape codes).
+func RedactSensitive(s string) string {
+	s = RedactText(s)
 	if s == "" {
 		return ""
 	}

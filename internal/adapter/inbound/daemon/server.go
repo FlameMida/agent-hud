@@ -17,8 +17,13 @@ import (
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
+	"github.com/FlameMida/agent-hud/internal/app"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
+
+type contextLedgerFlusher interface {
+	FlushWithContext(ctx context.Context, now time.Time) error
+}
 
 const (
 	defaultIdleTimeout       = 15 * time.Second
@@ -38,6 +43,9 @@ type ServerConfig struct {
 	Render              port.RenderUseCase
 	Ledger              port.LedgerStore
 	CostState           port.CostStateStore
+	SWRFlusher          port.Flusher
+	QueueFlushers       []port.Flusher
+	NowFn               func() time.Time
 	Env                 map[string]string
 	MaxConcurrentRender int
 }
@@ -217,10 +225,26 @@ func (s *Server) Run(ctx context.Context) error {
 	case <-time.After(defaultShutdownDrainWait):
 	}
 
-	// Flush any buffered 30s-throttled ledger updates before exit.
-	if s.cfg.Ledger != nil {
-		_ = s.cfg.Ledger.Flush(time.Now())
+	// Unified 450ms bounded shutdown: SWR (<=50ms) -> queues/snapshots (<=150ms) -> reserved >=150ms CostLedger flush.
+	var drainQueues port.Flusher
+	if len(s.cfg.QueueFlushers) > 0 {
+		drainQueues = app.MultiFlusher(s.cfg.QueueFlushers)
 	}
+	nowFn := s.cfg.NowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	var flushLedger port.Flusher
+	if s.cfg.Ledger != nil {
+		ledger := s.cfg.Ledger
+		flushLedger = app.FlusherFunc(func(fctx context.Context) error {
+			if cl, ok := ledger.(contextLedgerFlusher); ok {
+				return cl.FlushWithContext(fctx, nowFn())
+			}
+			return ledger.Flush(nowFn())
+		})
+	}
+	app.RunShutdownCoordinator(app.DefaultShutdownBudget, s.cfg.SWRFlusher, drainQueues, flushLedger, time.Now)
 	cleanupSock()
 	return nil
 }

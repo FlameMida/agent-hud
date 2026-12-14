@@ -380,9 +380,9 @@ func (m *InspectModel) renderSections(cardW int) string {
 
 	// 1. Summary & Model (skip empty session cards in FallbackEmpty mode when filter == 0)
 	if (!rep.FallbackEmpty && m.filter == 0) || m.filter == 1 {
-		model := st.Model.DisplayName
+		model := layout.RedactText(st.Model.DisplayName)
 		if model == "" {
-			model = st.Model.ID
+			model = layout.RedactText(st.Model.ID)
 		}
 		if model == "" {
 			model = "-"
@@ -390,17 +390,22 @@ func (m *InspectModel) renderSections(cardW int) string {
 		var rows []string
 		rows = append(rows, m.styles.Accent.Render(tText(tr, loc, "inspect.sec.summary", "Session Summary & Model")))
 		rows = append(rows, fmt.Sprintf("%s: %s  |  %s: %s  |  %s: %s",
-			tText(tr, loc, "inspect.label.host", "Host"), nonEmptyOr(rep.HostID, "-"),
-			tText(tr, loc, "inspect.label.session", "Session"), nonEmptyOr(rep.SessionID, "-"),
+			tText(tr, loc, "inspect.label.host", "Host"), nonEmptyOr(layout.RedactText(rep.HostID), "-"),
+			tText(tr, loc, "inspect.label.session", "Session"), nonEmptyOr(layout.RedactText(rep.SessionID), "-"),
 			tText(tr, loc, "inspect.label.model", "Model"), model,
 		))
 		rows = append(rows, fmt.Sprintf("%s: %.0f%% (%d / %d)  |  %s: %s",
 			tText(tr, loc, "inspect.label.context", "Context"), st.Context.UsedPct, st.Context.Used, st.Context.Limit,
-			tText(tr, loc, "inspect.label.status", "Status"), nonEmptyOr(st.Status.State, "-"),
+			tText(tr, loc, "inspect.label.status", "Status"), nonEmptyOr(layout.RedactText(st.Status.State), "-"),
 		))
 		if st.Tokens != nil {
 			rows = append(rows, fmt.Sprintf("%s: total=%d  in=%d  out=%d  speed=%.1f tok/s",
 				tText(tr, loc, "inspect.label.tokens", "Tokens"), st.Tokens.Total, st.Tokens.Input, st.Tokens.Output, st.Tokens.SpeedTokSec,
+			))
+		}
+		if st.Speed != nil {
+			rows = append(rows, fmt.Sprintf("%s: %s",
+				tText(tr, loc, "inspect.label.speed", "Speed"), formatSpeedSummary(st.Speed),
 			))
 		}
 		cards = append(cards, m.styles.RowCard.Width(boxW).Render(strings.Join(rows, "\n")))
@@ -487,7 +492,7 @@ func (m *InspectModel) renderSections(cardW int) string {
 
 		var qRows []string
 		qRows = append(qRows, m.styles.Accent.Render(tText(tr, loc, "inspect.sec.quota", "Quota Snapshots & Spend Ledger")))
-		qRows = append(qRows, m.styles.Muted.Render("  "+tText(tr, loc, "inspect.quota.note", "Native host push + 5m local snapshot.")))
+		qRows = append(qRows, m.styles.Muted.Render("  "+tText(tr, loc, "inspect.quota.note", "Render hot path uses zero synchronous network; background async catalog/quota refresh is on by default (disable via behavior.offline or AGENT_HUD_OFFLINE).")))
 		ledgerLine := fmt.Sprintf("  %s: %s $%.2f  |  %s $%.2f  (%d %s)",
 			tText(tr, loc, "inspect.label.ledger", "Ledger"),
 			tText(tr, loc, "inspect.label.today", "Today"), rep.Ledger.TodayUSD,
@@ -495,9 +500,10 @@ func (m *InspectModel) renderSections(cardW int) string {
 			rep.Ledger.SessionCount, tText(tr, loc, "inspect.label.sessions_unit", "sessions"),
 		)
 		if st.Cost != nil && st.Cost.HasSession {
-			ledgerLine = fmt.Sprintf("  %s: %s $%.2f  |  %s $%.2f  |  %s $%.2f  (%d %s)",
+			costDisplay := formatSessionCostDisplay(st.Cost)
+			ledgerLine = fmt.Sprintf("  %s: %s %s  |  %s $%.2f  |  %s $%.2f  (%d %s)",
 				tText(tr, loc, "inspect.label.ledger", "Ledger"),
-				tText(tr, loc, "inspect.label.session_cost", "Session"), st.Cost.SessionUSD,
+				tText(tr, loc, "inspect.label.session_cost", "Session"), costDisplay,
 				tText(tr, loc, "inspect.label.today", "Today"), rep.Ledger.TodayUSD,
 				tText(tr, loc, "inspect.label.week", "7-Day"), rep.Ledger.WeekUSD,
 				rep.Ledger.SessionCount, tText(tr, loc, "inspect.label.sessions_unit", "sessions"),
@@ -531,10 +537,10 @@ func (m *InspectModel) renderSections(cardW int) string {
 
 		var eRows []string
 		eRows = append(eRows, m.styles.Accent.Render(tText(tr, loc, "inspect.sec.env", "Workspace Environment, Git & Memory")))
-		eRows = append(eRows, fmt.Sprintf("  %s: %s", tText(tr, loc, "inspect.label.cwd", "CWD"), nonEmptyOr(rep.CWD, st.Workspace.CWD)))
+		eRows = append(eRows, fmt.Sprintf("  %s: %s", tText(tr, loc, "inspect.label.cwd", "CWD"), layout.RedactText(nonEmptyOr(rep.CWD, st.Workspace.CWD))))
 		if st.Git != nil {
 			eRows = append(eRows, fmt.Sprintf("  Git: %s  (staged:%d mod:%d ahead:%d +%d/-%d)",
-				st.Git.Branch, st.Git.Staged, st.Git.Modified, st.Git.Ahead, st.Git.AddedLines, st.Git.DelLines))
+				layout.RedactText(st.Git.Branch), st.Git.Staged, st.Git.Modified, st.Git.Ahead, st.Git.AddedLines, st.Git.DelLines))
 		}
 		if st.Env != nil {
 			eRows = append(eRows, fmt.Sprintf("  %s: sandbox=%v (known=%v)  rules=%d  hooks=%d",
@@ -581,18 +587,21 @@ func FormatInspectPlain(report port.InspectReport, tr port.Translator, locale st
 		b.WriteString("Status: " + tText(tr, locale, "inspect.empty.title", "No Rendered Session Snapshot Yet") + "\n")
 		b.WriteString(tText(tr, locale, "inspect.empty.desc", "Showing live local workspace probe and cached cost/quota snapshots.") + "\n")
 	} else {
-		fmt.Fprintf(&b, "Session: %s:%s (age %ds)\n", report.HostID, report.SessionID, report.AgeSec)
+		fmt.Fprintf(&b, "Session: %s:%s (age %ds)\n", layout.RedactText(report.HostID), layout.RedactText(report.SessionID), report.AgeSec)
 	}
 	if report.CWD != "" {
-		fmt.Fprintf(&b, "CWD: %s\n", report.CWD)
+		fmt.Fprintf(&b, "CWD: %s\n", layout.RedactText(report.CWD))
 	}
 
 	st := report.State
 	if st.Model.DisplayName != "" || st.Model.ID != "" {
-		fmt.Fprintf(&b, "Model: %s\n", nonEmptyOr(st.Model.DisplayName, st.Model.ID))
+		fmt.Fprintf(&b, "Model: %s\n", layout.RedactText(nonEmptyOr(st.Model.DisplayName, st.Model.ID)))
 	}
 	if st.Context.HasPct || st.Context.HasLimit {
 		fmt.Fprintf(&b, "Context: %.0f%% (%d/%d)\n", st.Context.UsedPct, st.Context.Used, st.Context.Limit)
+	}
+	if st.Speed != nil {
+		fmt.Fprintf(&b, "Speed: %s\n", formatSpeedSummary(st.Speed))
 	}
 	if len(st.Tools) > 0 {
 		b.WriteString("\n" + tText(tr, locale, "inspect.sec.tools", "Tools") + ":\n")
@@ -601,7 +610,7 @@ func FormatInspectPlain(report port.InspectReport, tr port.Translator, locale st
 			if tc.Running {
 				state = "running"
 			}
-			fmt.Fprintf(&b, "  - [%s] %s %s\n", state, layout.RedactSensitive(tc.Name), layout.RedactSensitive(tc.Target))
+			fmt.Fprintf(&b, "  - [%s] %s %s\n", state, layout.RedactText(tc.Name), layout.RedactText(tc.Target))
 		}
 	}
 	if st.Tasks != nil && (st.Tasks.Total > 0 || len(st.Tasks.Items) > 0) {
@@ -611,7 +620,7 @@ func FormatInspectPlain(report port.InspectReport, tr port.Translator, locale st
 			if it.Done {
 				mark = "[x]"
 			}
-			fmt.Fprintf(&b, "  %s %s\n", mark, layout.RedactSensitive(it.Text))
+			fmt.Fprintf(&b, "  %s %s\n", mark, layout.RedactText(it.Text))
 		}
 	}
 	if st.Agents != nil && (st.Agents.Total > 0 || len(st.Agents.Items) > 0) {
@@ -621,13 +630,14 @@ func FormatInspectPlain(report port.InspectReport, tr port.Translator, locale st
 			if ag.Running {
 				state = "running"
 			}
-			fmt.Fprintf(&b, "  - %s (%s)\n", layout.RedactSensitive(ag.Role), state)
+			fmt.Fprintf(&b, "  - %s (%s)\n", layout.RedactText(ag.Role), state)
 		}
 	}
 
 	b.WriteString("\n" + tText(tr, locale, "inspect.sec.quota", "Quota Snapshots & Spend Ledger") + ":\n")
+	b.WriteString("  " + tText(tr, locale, "inspect.quota.note", "Render hot path uses zero synchronous network; background async catalog/quota refresh is on by default (disable via behavior.offline or AGENT_HUD_OFFLINE).") + "\n")
 	if st.Cost != nil && st.Cost.HasSession {
-		fmt.Fprintf(&b, "  Ledger: session=$%.2f today=$%.2f week=$%.2f sessions=%d\n", st.Cost.SessionUSD, report.Ledger.TodayUSD, report.Ledger.WeekUSD, report.Ledger.SessionCount)
+		fmt.Fprintf(&b, "  Ledger: session=%s today=$%.2f week=$%.2f sessions=%d\n", formatSessionCostDisplay(st.Cost), report.Ledger.TodayUSD, report.Ledger.WeekUSD, report.Ledger.SessionCount)
 	} else {
 		fmt.Fprintf(&b, "  Ledger: today=$%.2f week=$%.2f sessions=%d\n", report.Ledger.TodayUSD, report.Ledger.WeekUSD, report.Ledger.SessionCount)
 	}
@@ -647,13 +657,13 @@ func FormatInspectPlain(report port.InspectReport, tr port.Translator, locale st
 		for _, q := range st.Quotas {
 			parts = append(parts, formatQuotaPlain(q))
 		}
-		fmt.Fprintf(&b, "  Quota %s: %s\n", nonEmptyOr(report.HostID, "session"), strings.Join(parts, ", "))
+		fmt.Fprintf(&b, "  Quota %s: %s\n", layout.RedactText(nonEmptyOr(report.HostID, "session")), strings.Join(parts, ", "))
 	}
 
 	if st.Git != nil || st.Env != nil || st.Memory != nil {
 		b.WriteString("\n" + tText(tr, locale, "inspect.sec.env", "Workspace Environment, Git & Memory") + ":\n")
 		if st.Git != nil {
-			fmt.Fprintf(&b, "  Git: %s (staged=%d mod=%d ahead=%d)\n", st.Git.Branch, st.Git.Staged, st.Git.Modified, st.Git.Ahead)
+			fmt.Fprintf(&b, "  Git: %s (staged=%d mod=%d ahead=%d)\n", layout.RedactText(st.Git.Branch), st.Git.Staged, st.Git.Modified, st.Git.Ahead)
 		}
 		if st.Env != nil {
 			fmt.Fprintf(&b, "  Env: sandbox=%v rules=%d hooks=%d\n", st.Env.SandboxOn, st.Env.RuleFiles, st.Env.HookCount)
@@ -703,9 +713,53 @@ func nonEmptyOr(a, fallback string) string {
 	return fallback
 }
 
+func formatSpeedSummary(sp *hud.SpeedInfo) string {
+	if sp == nil {
+		return "-"
+	}
+	prefix := ""
+	if sp.CurrentProvenance == hud.SpeedProvenanceEstimated {
+		prefix = "~"
+	}
+	prov := string(sp.CurrentProvenance)
+	if prov == "" {
+		prov = string(hud.SpeedProvenanceUnavailable)
+	}
+	ttftProv := string(sp.TTFTProvenance)
+	if ttftProv == "" {
+		ttftProv = string(hud.SpeedProvenanceUnavailable)
+	}
+	var parts []string
+	if sp.CurrentTokSec > 0 {
+		parts = append(parts, fmt.Sprintf("%s%.1f tok/s (%s)", prefix, sp.CurrentTokSec, prov))
+	} else {
+		parts = append(parts, fmt.Sprintf("0.0 tok/s (%s)", prov))
+	}
+	if sp.SessionAvgTokSec > 0 {
+		parts = append(parts, fmt.Sprintf("avg=%.1f tok/s", sp.SessionAvgTokSec))
+	}
+	parts = append(parts, fmt.Sprintf("ttft=%dms (%s)", sp.TTFTMs, ttftProv))
+	return strings.Join(parts, " | ")
+}
+
+func formatSessionCostDisplay(c *hud.CostInfo) string {
+	if c == nil {
+		return "$0.00"
+	}
+	prefix := "$"
+	if c.Estimated {
+		prefix = "~$"
+	}
+	out := fmt.Sprintf("%s%.2f", prefix, c.SessionUSD)
+	if src := strings.TrimSpace(c.Source); src != "" {
+		out += fmt.Sprintf(" [%s]", layout.RedactText(src))
+	}
+	return out
+}
+
 func maskInspectQuotaScope(scopeKey string) string {
 	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(scopeKey)), "agy-") {
 		return "agy (account)"
 	}
-	return scopeKey
+	return layout.RedactText(scopeKey)
 }

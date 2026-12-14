@@ -17,6 +17,7 @@ import (
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/emitter/uitree"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/codex"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/i18n"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/pricing"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/cache"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/jsonc"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
@@ -325,8 +326,12 @@ func TestMCPEOFShutdownCompletesWithin500msUnderLedgerLockContention(t *testing.
 
 	ledger := cache.NewCostLedger(cacheDir)
 	ledger.SetInMemoryHotPath(true)
+	costState := cache.NewCostStateStore(cacheDir)
+	catStore := pricing.NewCatalogStore(cacheDir)
+	costResolver := app.NewCostResolver(catStore, costState, ledger)
 	diskSnap := cache.NewSessionSnapshotStore(cacheDir)
 	asyncSnap := cache.NewAsyncSessionSnapshotStore(diskSnap, time.Now)
+	commitQueue := app.NewAsyncCommitQueue(context.Background(), 64)
 
 	svc := app.NewRenderService(
 		map[string]port.HostNormalizer{"codex": codex.NewNormalizer()},
@@ -340,9 +345,11 @@ func TestMCPEOFShutdownCompletesWithin500msUnderLedgerLockContention(t *testing.
 	)
 	svc.SetNamedEmitter("uitree", uitree.NewEmitter())
 	svc.SetSessionSnapshotStore(asyncSnap)
+	svc.SetCostResolver(costResolver)
+	svc.SetCommitQueue(commitQueue)
 
-	// Hold external daily-cost.json.lock for the entire test to simulate severe lock contention.
-	lockPath := filepath.Join(cacheDir, "daily-cost.json.lock")
+	// Hold external daily-cost-v2.json.lock for the entire test to simulate severe lock contention.
+	lockPath := filepath.Join(cacheDir, "daily-cost-v2.json.lock")
 	unlock, err := paths.AcquireFileLock(lockPath, 10*time.Second, time.Second)
 	if err != nil {
 		t.Fatalf("acquire external ledger lock: %v", err)
@@ -350,11 +357,11 @@ func TestMCPEOFShutdownCompletesWithin500msUnderLedgerLockContention(t *testing.
 	defer unlock()
 
 	srv := mcp.NewServer(mcp.Options{
-		Version:  "2.0.0",
-		Render:   svc,
-		Ledger:   ledger,
-		Flushers: []port.Flusher{asyncSnap},
-		BaseEnv:  map[string]string{"HOME": tmp, "PWD": tmp},
+		Version:       "2.0.0",
+		Render:        svc,
+		Ledger:        ledger,
+		QueueFlushers: []port.Flusher{commitQueue, asyncSnap},
+		BaseEnv:       map[string]string{"HOME": tmp, "PWD": tmp},
 	})
 
 	var reqs strings.Builder
@@ -380,5 +387,10 @@ func TestMCPEOFShutdownCompletesWithin500msUnderLedgerLockContention(t *testing.
 	// Accepted async session snapshot MUST be flushed to disk on EOF.
 	if _, ok := diskSnap.LoadLatest("codex", "thr-eof"); !ok {
 		t.Fatalf("expected accepted session snapshot for thr-eof to be flushed on EOF")
+	}
+	// Outbox MUST be persisted in CostState on disk while daily-cost-v2.json.lock remained contended.
+	st, ok := costState.Load("codex", "thr-eof")
+	if !ok || len(st.PendingLedgerCommits) == 0 {
+		t.Fatalf("expected CostState Outbox persisted under daily-cost-v2 lock contention, got ok=%v pending=%d", ok, len(st.PendingLedgerCommits))
 	}
 }

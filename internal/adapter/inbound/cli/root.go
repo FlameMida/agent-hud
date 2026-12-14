@@ -59,22 +59,25 @@ var Version = "1.0.0"
 
 // Deps holds explicitly injected use cases for the CLI inbound adapter.
 type Deps struct {
-	Render      port.RenderUseCase
-	Preview     port.PreviewUseCase
-	Config      port.ConfigUseCase
-	Doctor      port.DoctorUseCase
-	Repair      port.RepairUseCase
-	Wire        port.WireUseCase
-	Inspect     port.InspectUseCase
-	Sync        port.SyncUseCase
-	Translator  port.Translator
-	ConfigStore port.ConfigStore
-	Ledger      port.LedgerStore
-	Flushers    []port.Flusher
-	IsTTY       func(in io.Reader, out io.Writer) bool
-	RunStudio   func(ctx context.Context, deps tui.Deps, opts tui.StudioOptions, in io.Reader, out io.Writer) (bool, error)
-	RunWizard   func(ctx context.Context, deps tui.Deps, opts tui.WizardOptions, in io.Reader, out io.Writer) (tui.WizardResult, error)
-	RunInspect  func(ctx context.Context, deps tui.Deps, opts tui.InspectOptions, in io.Reader, out io.Writer) error
+	Render        port.RenderUseCase
+	Preview       port.PreviewUseCase
+	Config        port.ConfigUseCase
+	Doctor        port.DoctorUseCase
+	Repair        port.RepairUseCase
+	Wire          port.WireUseCase
+	Inspect       port.InspectUseCase
+	Sync          port.SyncUseCase
+	Translator    port.Translator
+	ConfigStore   port.ConfigStore
+	Ledger        port.LedgerStore
+	CostState     port.CostStateStore
+	SWRFlusher    port.Flusher
+	QueueFlushers []port.Flusher
+	Flushers      []port.Flusher
+	IsTTY         func(in io.Reader, out io.Writer) bool
+	RunStudio     func(ctx context.Context, deps tui.Deps, opts tui.StudioOptions, in io.Reader, out io.Writer) (bool, error)
+	RunWizard     func(ctx context.Context, deps tui.Deps, opts tui.WizardOptions, in io.Reader, out io.Writer) (tui.WizardResult, error)
+	RunInspect    func(ctx context.Context, deps tui.Deps, opts tui.InspectOptions, in io.Reader, out io.Writer) error
 }
 
 // Runner dispatches agent-hud CLI subcommands.
@@ -88,23 +91,29 @@ func NewRunner(deps Deps) *Runner {
 }
 
 type renderPipeline struct {
-	cfgStore    *jsonc.Store
-	ledger      *cache.CostLedger
-	quotaSnap   *cache.QuotaSnapshotStore
-	sessionSnap port.SessionSnapshotStore
-	hookStore   *cache.HookEventStore
-	collectors  []port.Collector
-	renderSvc   *app.RenderService
-	builder     *layout.Builder
-	emitter     port.TargetEmitter
-	uiEmitter   port.TargetEmitter
-	tr          port.Translator
-	flushers    []port.Flusher
+	cfgStore       *jsonc.Store
+	fileCache      *cache.FileCache
+	ledger         *cache.CostLedger
+	costState      *cache.CostStateStore
+	pricingCatalog *pricingadapter.CatalogStore
+	costResolver   *app.CostResolver
+	quotaSnap      *cache.QuotaSnapshotStore
+	sessionSnap    port.SessionSnapshotStore
+	hookStore      *cache.HookEventStore
+	collectors     []port.Collector
+	renderSvc      *app.RenderService
+	builder        *layout.Builder
+	emitter        port.TargetEmitter
+	uiEmitter      port.TargetEmitter
+	tr             port.Translator
+	swrFlusher     port.Flusher
+	queueFlushers  []port.Flusher
+	flushers       []port.Flusher
 }
 
 // buildRenderPipeline is the unified render assembly shared by NewDefaultRunner and newFastRenderRunner.
 // When longLived is true (daemon/mcp), it performs startup orphan sweeping and mounts SWRCoordinator,
-// AsyncSessionSnapshotStore, and non-blocking in-memory CostLedger hot-path updates.
+// AsyncCommitQueue, AsyncSessionSnapshotStore, and non-blocking in-memory CostLedger hot-path updates.
 func buildRenderPipeline(env map[string]string, singleHost string, longLived bool) *renderPipeline {
 	hosts := make(map[string]port.HostNormalizer, 4)
 	switch strings.ToLower(strings.TrimSpace(singleHost)) {
@@ -141,10 +150,17 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 	cfgStore := jsonc.NewStore(cfgDir)
 	fileCache := cache.NewFileCache(cacheDir)
 	ledger := cache.NewCostLedger(cacheDir)
+	ledger.SetPolicyVerifier(cfgStore)
+	costState := cache.NewCostStateStore(cacheDir)
+	pricingCatalog := pricingadapter.NewCatalogStore(cacheDir)
+	costResolver := app.NewCostResolver(pricingCatalog, costState, ledger)
 	quotaSnap := cache.NewQuotaSnapshotStore(cacheDir, quotaSnapshotTTL)
 	hookStore := cache.NewHookEventStore(cacheDir)
 	diskSessionSnap := cache.NewSessionSnapshotStore(cacheDir)
+	syncTrigger := syncadapter.NewBackgroundTrigger(paths.StableBinaryPath(env), env)
 	var sessionSnap port.SessionSnapshotStore = diskSessionSnap
+	var swrFlusher port.Flusher
+	var queueFlushers []port.Flusher
 	var flushers []port.Flusher
 	builder := layout.NewBuilder(tr)
 
@@ -155,12 +171,19 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 		sysmem.NewCollector(fileCache),
 	}
 
+	stagingFactory := func() port.StagingCacheStore {
+		return cache.NewStagingCacheStore(fileCache)
+	}
+
 	if longLived {
 		ledger.SetInMemoryHotPath(true)
 		asyncSnap := cache.NewAsyncSessionSnapshotStore(diskSessionSnap, time.Now)
 		sessionSnap = asyncSnap
 		swr := app.NewSWRCoordinator(collectors, time.Now)
-		flushers = append(flushers, swr, asyncSnap)
+		commitQueue := app.NewAsyncCommitQueue(context.Background(), 64)
+		swrFlusher = swr
+		// Drain commitQueue BEFORE asyncSnap so commitQueue's saveSnap() is flushed by asyncSnap.
+		queueFlushers = []port.Flusher{commitQueue, asyncSnap}
 
 		renderSvc := app.NewRenderService(hosts, cfgStore, collectors, ledger, quotaSnap, builder, emitter, tr)
 		renderSvc.SetCustomSegmentRunner(custom.NewRunner(fileCache))
@@ -168,20 +191,30 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 		renderSvc.SetSessionSnapshotStore(sessionSnap)
 		renderSvc.SetHookEventStore(hookStore)
 		renderSvc.SetSWRCoordinator(swr)
+		renderSvc.SetCostResolver(costResolver)
+		renderSvc.SetSyncTrigger(syncTrigger)
+		renderSvc.SetCommitQueue(commitQueue)
+		renderSvc.SetStagingFactory(stagingFactory)
 
 		return &renderPipeline{
-			cfgStore:    cfgStore,
-			ledger:      ledger,
-			quotaSnap:   quotaSnap,
-			sessionSnap: sessionSnap,
-			hookStore:   hookStore,
-			collectors:  collectors,
-			renderSvc:   renderSvc,
-			builder:     builder,
-			emitter:     emitter,
-			uiEmitter:   uiEmitter,
-			tr:          tr,
-			flushers:    flushers,
+			cfgStore:       cfgStore,
+			fileCache:      fileCache,
+			ledger:         ledger,
+			costState:      costState,
+			pricingCatalog: pricingCatalog,
+			costResolver:   costResolver,
+			quotaSnap:      quotaSnap,
+			sessionSnap:    sessionSnap,
+			hookStore:      hookStore,
+			collectors:     collectors,
+			renderSvc:      renderSvc,
+			builder:        builder,
+			emitter:        emitter,
+			uiEmitter:      uiEmitter,
+			tr:             tr,
+			swrFlusher:     swrFlusher,
+			queueFlushers:  queueFlushers,
+			flushers:       flushers,
 		}
 	}
 
@@ -190,20 +223,29 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 	renderSvc.SetNamedEmitter("uitree", uiEmitter)
 	renderSvc.SetSessionSnapshotStore(sessionSnap)
 	renderSvc.SetHookEventStore(hookStore)
+	renderSvc.SetCostResolver(costResolver)
+	renderSvc.SetSyncTrigger(syncTrigger)
+	renderSvc.SetStagingFactory(stagingFactory)
 
 	return &renderPipeline{
-		cfgStore:    cfgStore,
-		ledger:      ledger,
-		quotaSnap:   quotaSnap,
-		sessionSnap: sessionSnap,
-		hookStore:   hookStore,
-		collectors:  collectors,
-		renderSvc:   renderSvc,
-		builder:     builder,
-		emitter:     emitter,
-		uiEmitter:   uiEmitter,
-		tr:          tr,
-		flushers:    flushers,
+		cfgStore:       cfgStore,
+		fileCache:      fileCache,
+		ledger:         ledger,
+		costState:      costState,
+		pricingCatalog: pricingCatalog,
+		costResolver:   costResolver,
+		quotaSnap:      quotaSnap,
+		sessionSnap:    sessionSnap,
+		hookStore:      hookStore,
+		collectors:     collectors,
+		renderSvc:      renderSvc,
+		builder:        builder,
+		emitter:        emitter,
+		uiEmitter:      uiEmitter,
+		tr:             tr,
+		swrFlusher:     swrFlusher,
+		queueFlushers:  queueFlushers,
+		flushers:       flushers,
 	}
 }
 
@@ -250,35 +292,50 @@ func NewDefaultRunner(env map[string]string) *Runner {
 		},
 	)
 	wireSvc := app.NewWireService(settingsStore, binPath)
-	inspectSvc := app.NewInspectService(p.sessionSnap, p.collectors, p.ledger, p.quotaSnap)
-	inspectSvc.SetHookEventStore(p.hookStore)
 
-	pricingCatalogStore := pricingadapter.NewCatalogStore(cacheDir)
+	roCache := cache.NewReadOnlyCacheStore(p.fileCache)
+	roCollectors := make([]port.Collector, 0, len(p.collectors))
+	for _, col := range p.collectors {
+		if sc, ok := col.(port.CacheScopedCollector); ok {
+			roCollectors = append(roCollectors, sc.WithCacheStore(roCache))
+		} else {
+			roCollectors = append(roCollectors, col)
+		}
+	}
+	inspectSvc := app.NewInspectService(p.sessionSnap, roCollectors, p.ledger, p.quotaSnap)
+	inspectSvc.SetReadOnlyCacheStore(roCache)
+	inspectSvc.SetHookEventStore(p.hookStore)
+	inspectSvc.SetConfigStore(p.cfgStore)
+	inspectSvc.SetCostResolver(p.costResolver)
+
 	pricingFetcher := pricingadapter.NewFetcher()
 	syncStateStore := syncadapter.NewStateStore(cacheDir)
 	agyFetcher := syncadapter.NewAgyQuotaFetcher(
 		syncadapter.WithCacheDir(cacheDir),
 		syncadapter.WithEnv(env),
 	)
-	syncSvc := app.NewSyncService(p.cfgStore, pricingCatalogStore, pricingFetcher, syncStateStore, p.quotaSnap, agyFetcher, time.Now)
+	syncSvc := app.NewSyncService(p.cfgStore, p.pricingCatalog, pricingFetcher, syncStateStore, p.quotaSnap, agyFetcher, time.Now)
 
 	return NewRunner(Deps{
-		Render:      p.renderSvc,
-		Preview:     previewSvc,
-		Config:      configSvc,
-		Doctor:      doctorSvc,
-		Repair:      repairSvc,
-		Wire:        wireSvc,
-		Inspect:     inspectSvc,
-		Sync:        syncSvc,
-		Translator:  p.tr,
-		ConfigStore: p.cfgStore,
-		Ledger:      p.ledger,
-		Flushers:    p.flushers,
-		IsTTY:       isInteractiveTTY,
-		RunStudio:   tui.RunStudio,
-		RunWizard:   tui.RunWizard,
-		RunInspect:  tui.RunInspect,
+		Render:        p.renderSvc,
+		Preview:       previewSvc,
+		Config:        configSvc,
+		Doctor:        doctorSvc,
+		Repair:        repairSvc,
+		Wire:          wireSvc,
+		Inspect:       inspectSvc,
+		Sync:          syncSvc,
+		Translator:    p.tr,
+		ConfigStore:   p.cfgStore,
+		Ledger:        p.ledger,
+		CostState:     p.costState,
+		SWRFlusher:    p.swrFlusher,
+		QueueFlushers: p.queueFlushers,
+		Flushers:      p.flushers,
+		IsTTY:         isInteractiveTTY,
+		RunStudio:     tui.RunStudio,
+		RunWizard:     tui.RunWizard,
+		RunInspect:    tui.RunInspect,
 	})
 }
 
@@ -287,11 +344,14 @@ func NewDefaultRunner(env map[string]string) *Runner {
 func newFastRenderRunner(env map[string]string, singleHost string, longLived bool) *Runner {
 	p := buildRenderPipeline(env, singleHost, longLived)
 	return NewRunner(Deps{
-		Render:      p.renderSvc,
-		Translator:  p.tr,
-		ConfigStore: p.cfgStore,
-		Ledger:      p.ledger,
-		Flushers:    p.flushers,
+		Render:        p.renderSvc,
+		Translator:    p.tr,
+		ConfigStore:   p.cfgStore,
+		Ledger:        p.ledger,
+		CostState:     p.costState,
+		SWRFlusher:    p.swrFlusher,
+		QueueFlushers: p.queueFlushers,
+		Flushers:      p.flushers,
 	})
 }
 
@@ -407,14 +467,16 @@ func (r *Runner) runRender(ctx context.Context, args []string, stdin io.Reader, 
 	if r.deps.Render == nil {
 		return 0
 	}
+	explicitCfg := strings.TrimSpace(*cfgPath)
 	out, err := r.deps.Render.Render(renderCtx, port.RenderRequest{
-		HostID:        *host,
-		RawStdin:      rawStdin,
-		Env:           effEnv,
-		WidthOverride: *width,
-		ConfigPath:    *cfgPath,
-		CWD:           cwd,
-		Format:        *format,
+		HostID:              *host,
+		RawStdin:            rawStdin,
+		Env:                 effEnv,
+		WidthOverride:       *width,
+		ConfigPath:          explicitCfg,
+		IsCLIExplicitConfig: explicitCfg != "",
+		CWD:                 cwd,
+		Format:              *format,
 	})
 	if err == nil && len(out) > 0 && stdout != nil {
 		_, _ = stdout.Write(out)
@@ -1071,35 +1133,28 @@ func (r *Runner) runDaemon(ctx context.Context, args []string, stderr io.Writer,
 	stopPeriodicFlush := startLedgerPeriodicFlush(sigCtx, r.deps.Ledger, 30*time.Second)
 	defer stopPeriodicFlush()
 
+	queueFlushers := append([]port.Flusher(nil), r.deps.QueueFlushers...)
+	if len(r.deps.Flushers) > 0 {
+		queueFlushers = append(queueFlushers, r.deps.Flushers...)
+	}
+
 	srv := daemon.NewServer(daemon.ServerConfig{
-		SocketPath:  resolvedSock,
-		CacheDir:    paths.CacheDir(env),
-		IdleTimeout: idleDur,
-		Version:     Version,
-		Render:      r.deps.Render,
-		Ledger:      r.deps.Ledger,
-		Env:         env,
+		SocketPath:    resolvedSock,
+		CacheDir:      paths.CacheDir(env),
+		IdleTimeout:   idleDur,
+		Version:       Version,
+		Render:        r.deps.Render,
+		Ledger:        r.deps.Ledger,
+		CostState:     r.deps.CostState,
+		SWRFlusher:    r.deps.SWRFlusher,
+		QueueFlushers: queueFlushers,
+		Env:           env,
 	})
 	if err := srv.Run(sigCtx); err != nil {
-		r.flushAll()
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
-	r.flushAll()
 	return 0
-}
-
-func (r *Runner) flushAll() {
-	if len(r.deps.Flushers) == 0 {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-	for _, f := range r.deps.Flushers {
-		if f != nil {
-			_ = f.FlushContext(ctx)
-		}
-	}
 }
 
 func (r *Runner) runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
@@ -1120,11 +1175,13 @@ func (r *Runner) runMCP(ctx context.Context, args []string, stdin io.Reader, std
 	defer stopPeriodicFlush()
 
 	srv := mcp.NewServer(mcp.Options{
-		Version:  Version,
-		Render:   r.deps.Render,
-		Ledger:   r.deps.Ledger,
-		Flushers: r.deps.Flushers,
-		BaseEnv:  env,
+		Version:       Version,
+		Render:        r.deps.Render,
+		Ledger:        r.deps.Ledger,
+		SWRFlusher:    r.deps.SWRFlusher,
+		QueueFlushers: r.deps.QueueFlushers,
+		Flushers:      r.deps.Flushers,
+		BaseEnv:       env,
 	})
 	if err := srv.Serve(sigCtx, stdin, stdout); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())

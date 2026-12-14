@@ -504,14 +504,27 @@ func (r *CostResolver) fillLedgerPreview(cand *CostEvalCandidate, nowUTC time.Ti
 	if r == nil || r.ledger == nil {
 		return
 	}
-	if vLedger, ok := r.ledger.(port.VersionedLedgerStore); ok && len(cand.PendingOutboxToApply) > 0 {
-		last := cand.PendingOutboxToApply[len(cand.PendingOutboxToApply)-1]
-		t, w := vLedger.PreviewSessionCost(last, nowUTC)
-		cand.TodayUSD = t
-		cand.HasToday = true
-		cand.WeekUSD = w
-		cand.HasWeek = true
-		return
+	type outboxBatchPreviewer interface {
+		PreviewOutboxBatch(commits []port.LedgerOutboxCommit, now time.Time) (float64, float64)
+	}
+	if len(cand.PendingOutboxToApply) > 0 {
+		if bp, ok := r.ledger.(outboxBatchPreviewer); ok {
+			t, w := bp.PreviewOutboxBatch(cand.PendingOutboxToApply, nowUTC)
+			cand.TodayUSD = t
+			cand.HasToday = true
+			cand.WeekUSD = w
+			cand.HasWeek = true
+			return
+		}
+		if vLedger, ok := r.ledger.(port.VersionedLedgerStore); ok {
+			last := cand.PendingOutboxToApply[len(cand.PendingOutboxToApply)-1]
+			t, w := vLedger.PreviewSessionCost(last, nowUTC)
+			cand.TodayUSD = t
+			cand.HasToday = true
+			cand.WeekUSD = w
+			cand.HasWeek = true
+			return
+		}
 	}
 	r.fillLedgerSummaryOnly(cand, nowUTC)
 }

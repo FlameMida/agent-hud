@@ -558,7 +558,7 @@
   - `app.RedactExternalDTO`（覆盖 `ListSessions`、`InspectReport`、`ModelUsage` 展示副本及错误字符串，保留内部计费原始键）
   - `cli.buildRenderPipeline`（长驻/短进程双分支注入 `PricingCatalogStore`、`CostStateStore`、`CostResolver`、`BackgroundSyncTrigger`、`AsyncCommitQueue`、`StagingCacheStore` 工厂）与 `cli.NewDefaultRunner`（`InspectService` 注入 `ReadOnlyCacheStore` 补采采集器、`SyncService` 注入）
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `internal/adapter/inbound/mcp/phase2_winning_gate_test.go` 直接映射 MODIFIED 1 Scenario：
     - `TestMCPWinningGateRejectsExactDeadlineAndDualFullLockStillExitsUnder500ms`：
       - 场景 ①：仅 `daily-cost-v2` 持外部锁（`cost-state` 可写）vs 两者同时持续持锁至超 EOF 预算 → 获胜响应均 `<= 250ms`，单锁时 Outbox 落盘重启后无损重放，双满锁 EOF 仍在 `<= 500ms` 内干净退出；
@@ -569,24 +569,24 @@
       - 断言速度（含 `ttftMs`/`ttftProvenance`）与费用/来源与 `Render` 100% 一致；
       - 断言 `--plain` 与 TUI 均经 `Translator.T(loc, "inspect.quota.note")` 渲染配额说明（注入自定义 translator 校验无硬编码旧文案），且 JSON/`--plain`/TUI 全部输出不含明文邮箱、凭据、原始 `AccountEmailHash` 或未脱敏 `agy-0123456789ab`，同时内部计费模型键未因脱敏发生碰撞。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/inbound/mcp ./internal/app ./internal/adapter/inbound/tui -run "TestMCPWinningGate|TestInspectZeroDiskWrites"`
   预期：编译/断言失败（`mcp/server.go` 未在 `cancel()` 前检查 `now.Before(absDeadline)` 且未预留 150ms 账本配额，`InspectService` 补采会写游标缓存且未掩码 `agy-<12hex>`）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 实现 `internal/app/shutdown_coordinator.go` 并在 `mcp/server.go` 与 `daemon/server.go` 共用。
   - 改造 `internal/adapter/inbound/mcp/server.go` 在 `cancel()` 前原子锁内复核 `ctx.Err() == nil && !s.closing.Load() && s.nowFn().Before(absDeadline)` 与 `reqSeq > frames[threadKey].seq`，通过后仅非阻塞更新缓存帧并调用 `prep.Commit()`（仅入队 `AsyncCommitQueue`）。
   - 实现 `internal/app/inspect_redact.go` 并更新 `internal/app/inspect_service.go`、`internal/adapter/inbound/tui/inspect.go`（含 `FormatInspectPlain`）：注入 `ReadOnlyCacheStore`、复用 `app.EvaluateTelemetryReadOnly`、输出 `SpeedInfo`/`CostInfo` 来源与 `inspect.quota.note`、全字段 `RedactExternalDTO`。
   - 在 `internal/adapter/inbound/cli/root.go` 完成 `buildRenderPipeline`（长驻与短进程双分支）和 `NewDefaultRunner` 全依赖注入（`render` 传 `--config` 时置 `IsCLIExplicitConfig = true`）。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/adapter/inbound/mcp ./internal/adapter/inbound/daemon ./internal/app ./internal/adapter/inbound/tui ./internal/adapter/inbound/cli -run "TestMCPWinningGate|TestMCPHardDeadline|TestMCPEOFShutdown|TestDaemonZeroConnIdle|TestInspectZeroDiskWrites|TestInspect" && go vet ./...`
   预期：全部通过（含已迁移的 `mcp/deadline_isolation_test.go` 与 `daemon/server_test.go`），零竞态。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T11): enforce strict MCP deadline gate, unified 450ms shutdown, read-only redacted inspect, and CLI wiring"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：`TestMCPWinningGateRejectsExactDeadlineAndDualFullLockStillExitsUnder500ms` / `TestInspectZeroDiskWritesParityWithRenderAndZeroSensitiveLeakage` | 红：缺少 `app.RunShutdownCoordinator`、`mcp.Options.QueueFlushers`、`jsonc.Store.VerifyCurrentFileHash`、`InspectService` 只读缓存/配置/定价注入与全字段脱敏及 `CostLedger` 内存模式过早 Ack Outbox | 绿：`feat(T11)`（25 passed in 6 packages + 44 passed in 4 touched packages under `-race` + `go vet ./...`）
 
 ---
 
