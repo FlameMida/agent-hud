@@ -607,35 +607,49 @@
 - 消费：T01–T11 全部产出接口
 - 产出：五语词典/README 完整同步、跨宿主/多账号随机排列并发不变量测试、全 8 处回归与架构门禁绿灯
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - 在 `internal/adapter/outbound/i18n/translator_test.go` 新增 `TestFiveLanguagePhase2KeysAlignedAndQuotaNoteUpdated`：断言 5 份 `locales/*.json` 键集合 100% 相等，且 `inspect.quota.note` 不再宣称旧版“zero network polling”/“零网络轮询”而准确描述热路径零同步网络 + 可关后台同步。
   - 在 `internal/adapter/inbound/cli/sync_cli_test.go` 新增 `TestInspectPlainDefaultLocaleShowsUpdatedQuotaNote`：经 `NewDefaultRunner` 运行 `agent-hud inspect --plain`，断言输出修订后的 `inspect.quota.note` 且不含旧版零网络口径。
   - 在 `internal/app/phase2_permutation_invariants_test.go` 新增 `TestCrossHostQuotaSharingAndAgyAccountIsolationRandomPermutationsRace`：覆盖 Claude↔Pi `provider-anthropic`、Codex↔Pi `provider-openai`（含 `ResetAtUnix`）、`openai-codex` 独立与 Agy 账号 A/B（配已验证非 BYOM transcript）隔离，启用随机多窗口排列与高可信向下校正并发落盘，断言全排列收敛与零回归。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/outbound/i18n ./internal/adapter/inbound/cli ./internal/app -run "TestFiveLanguagePhase2|TestInspectPlainDefaultLocaleShowsUpdatedQuotaNote|TestCrossHostQuotaSharingAndAgyAccountIsolation"`
   预期：`TestFiveLanguagePhase2KeysAlignedAndQuotaNoteUpdated` 与 `TestInspectPlainDefaultLocaleShowsUpdatedQuotaNote` 断言失败（5 份 `locales/*.json` 仍保留旧 `inspect.quota.note` 文案且缺少新增词条）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 同步更新 5 份 `internal/adapter/outbound/i18n/locales/{en,zh-CN,zh-TW,ja,ko}.json`（更新 `inspect.quota.note` 及速度/计费/同步词条，保持五语键集合 100% 一致）。
   - 同步更新 5 份 `README.md`、`README.zh-CN.md`、`README.zh-TW.md`、`README.ja.md`、`README.ko.md`（修订“零网络”表述并补充 `agent-hud sync` 与离线开关说明）。
   - 检查并确认全 8 处既有回归测试文件（`mcp/deadline_isolation_test.go`、`app/v2_review_concurrency_test.go`、`daemon/server_test.go`、`cache/ledger_concurrency_test.go`、`app/codex_quota_and_ledger_test.go`、`cache/review_fixes_test.go`、`collector/transcript/v2_transcript_test.go`、`app/v2_render_activity_quota_test.go`）均完整校验真实 v2/v3/Outbox/非 BYOM 状态且零弱化。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/adapter/outbound/i18n ./internal/adapter/inbound/cli ./internal/app ./internal/adapter/inbound/mcp ./internal/adapter/inbound/daemon ./internal/adapter/outbound/storage/cache ./internal/adapter/outbound/collector/transcript ./internal -run "TestFiveLanguage|TestInspectPlainDefaultLocaleShowsUpdatedQuotaNote|TestCrossHostQuotaSharingAndAgyAccountIsolation|TestASTArchitectureBoundaries|TestMCPHardDeadline|TestMCPEOFShutdown|TestReview|TestDaemonZeroConnIdle|TestCostLedger|TestCodexFullSnapshot|TestFileCachePrune|TestTranscriptCursorV1AutoRebuilds|TestQuotaFourHostMatrix" && go vet ./...`
   预期：全部通过，零架构违规，五语键 100% 对齐，随机排列与竞态全绿。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T12): sync five-language locales/READMEs and verify cross-host permutation invariants"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：`TestFiveLanguagePhase2KeysAlignedAndQuotaNoteUpdated` / `TestInspectPlainDefaultLocaleShowsUpdatedQuotaNote` / `TestCrossHostQuotaSharingAndAgyAccountIsolationRandomPermutationsRace` | 红：五语词典仍保留旧版零网络文案且缺少 8 个 Phase 2 词条；`inspect --plain` 输出旧文案 | 绿：`feat(T12)`（30 passed in 8 packages under `-race` + `go vet ./...`）
 
 ---
 
 ## 执行记录
 
 - **工作区与分支**：复用已有隔离工作区 `/Users/maverick/workspace/agent-hud/.worktrees/feature/hud-v2-overhaul`，分支 `feature/hud-v2-overhaul`（起点提交 `382a517`），工具链 Go `1.27.5` / Node `v26.8.2` 就绪。
-- **偏差**：（待记录）
+- **偏差**：
+  1. `internal/adapter/outbound/storage/jsonc/store.go` 补充 `VerifyCurrentFileHash`（实现 `port.PricingPolicyVerifier`），`internal/app/render_service.go` 修正 `configDomainDigester` 三返回值签名以闭合纯磁盘 `ConfigSeq` 锁内重验。
+  2. `internal/adapter/outbound/storage/cache/ledger.go` 的 `ApplyOutboxBatch` 细化为仅确认已持久化到 `daily-cost-v2.json` 的 `persistedCommitIDs` 前缀，避免长驻内存热路径或账本锁争用时过早 Ack 导致 Outbox 丢失，并增加 `PreviewOutboxBatch`。
+  3. `internal/domain/layout/redact.go` 拆分无截断的 `RedactText`（供 `RedactExternalDTO` 与 `tui/inspect.go` 保持长路径/长命令完整同时彻底脱敏）并将 `reAgyScope` 放宽至捕获内嵌 `agy-<12hex>`。
 - **任务外发现**：工作区已有未跟踪目录 `.spec-dev/2026-12-13-02-stability-self-heal-and-host-fidelity/acceptance/`，实施期间保持原样不纳入提交。
-- **Requirement 对账**：（全部任务完成后填写）
+- **Requirement 对账**：
+  - 全自动跨窗口配额无损集合并仲裁与版本隔离存储 → T01 (`3ee7299`)、T04 (`d9fcf16`)、T10 (`7dada45`)、T12（`quota_arbitrate_test.go`, `quota_snapshot_v2_test.go`, `phase2_permutation_invariants_test.go`）
+  - 同缓存域内核锁先锁查冷再验 Agy 后台单飞同步与确定性 `agent-hud sync` CLI → T03 (`3041802`)、T06 (`d5ee3e0`)、T10 (`7dada45`)、T11 (`1faffa2`)（`flock_test.go`, `agy_fetcher_test.go`, `sync_service_test.go`, `sync_cli_test.go`）
+  - 四端高实时性统一速度遥测与共享只读评估 → T01 (`3ee7299`)、T07 (`6aabd49`)、T08 (`c7022a7`)、T09 (`ce1e8d0`)、T11 (`1faffa2`)（`speed_test.go`, `phase2_transcript_test.go`, `hook_invocation_match_test.go`, `phase2_telemetry_branch.test.ts`, `phase2_normalizer_test.go`, `builder_test.go`, `inspect_phase2_test.go`）
+  - 三层实时模型定价、独立窗口覆写与增量/全量区分 `SourceGen` + 链式 Outbox 防历史回算 → T01 (`3ee7299`)、T05 (`4795474`)、T06 (`d5ee3e0`)、T07 (`6aabd49`)、T08 (`c7022a7`)、T09 (`ce1e8d0`)（`lookup_test.go`, `fetcher_test.go`, `cost_state_test.go`, `phase2_transcript_test.go`, `cost_resolver_test.go`）
+  - 版本隔离、纯磁盘全局单调 `ConfigSeq` 与定点整数跨会话收敛账本 v2 → T05 (`4795474`)、T11 (`1faffa2`)（`ledger_v2_test.go`, `ledger_concurrency_test.go`, `review_fixes_test.go`）
+  - MODIFIED 并发隔离、延迟提交与非阻塞退出 → T03 (`3041802`)、T10 (`7dada45`)、T11 (`1faffa2`)（`staging_cache_test.go`, `phase2_render_integration_test.go`, `phase2_winning_gate_test.go`, `deadline_isolation_test.go`, `server_test.go`）
+  - MODIFIED 可见模块前置裁剪与增量缓存复用 → T07 (`6aabd49`)、T10 (`7dada45`)（`phase2_render_integration_test.go`, `v2_review_concurrency_test.go`, `v2_transcript_test.go`）
+  - MODIFIED 跨端配额快照共享与日费用账本并发安全 → T04 (`d9fcf16`)、T05 (`4795474`)、T10 (`7dada45`)、T12（`codex_quota_and_ledger_test.go`, `v2_render_activity_quota_test.go`, `phase2_permutation_invariants_test.go`）
+  - MODIFIED 整份稀疏配置校验、最小化差量与 SHA-256 乐观锁无损回写 → T02 (`f2c2f85`)（`phase2_config_test.go`）
+  - MODIFIED 渲染会话快照持久化与溢出详情检查弹窗 → T11 (`1faffa2`)、T12（`inspect_phase2_test.go`, `inspect_test.go`, `sync_cli_test.go`）
+  - MODIFIED 统一 CLI 渲染、预览、绑定与诊断 → T06 (`d5ee3e0`)、T11 (`1faffa2`)、T12（`sync_cli_test.go`, `translator_test.go`, `arch_test.go`）
 - **交付方式**：（收尾询问门确定）

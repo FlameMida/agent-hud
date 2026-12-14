@@ -101,6 +101,8 @@
   "tui.field.fx_rate": "美元兑人民币汇率",
   "tui.field.show_daily": "显示今日累计费用",
   "tui.field.show_weekly": "显示本周累计费用",
+  "tui.field.offline": "离线模式",
+  "tui.field.cost_source": "费用来源",
   "tui.field.host_target": "目标宿主覆写层",
   "tui.field.host_override_preset": "宿主覆写预设",
   "tui.field.host_override_icons": "宿主覆写图标风格",
@@ -228,7 +230,7 @@
   "inspect.polling.on": "1s 自动刷新：开",
   "inspect.polling.off": "1s 自动刷新：已暂停",
   "inspect.age": "快照年龄",
-  "inspect.quota.note": "额度来自 4 宿主原生事件下推 + 5 分钟跨端本地快照（零云端轮询）。",
+  "inspect.quota.note": "渲染热路径严格零同步网络；后台异步目录/配额刷新默认开启（可通过 behavior.offline 或 AGENT_HUD_OFFLINE 一键离线关闭）。",
   "inspect.quota.stale": "已过期",
   "inspect.filter.0": "[0] 全部",
   "inspect.filter.1": "[1] 摘要",
@@ -254,6 +256,8 @@
   "inspect.label.context": "上下文",
   "inspect.label.status": "状态",
   "inspect.label.tokens": "令牌",
+  "inspect.label.speed": "速度",
+  "inspect.label.cost_source": "计费来源",
   "inspect.label.progress": "进度",
   "inspect.label.running": "运行中",
   "inspect.label.total": "总计",
@@ -266,5 +270,9 @@
   "inspect.label.cwd": "工作目录",
   "inspect.label.env": "环境",
   "inspect.label.memory": "内存",
-  "inspect.label.reset": "重置"
+  "inspect.label.reset": "重置",
+  "sync.status.updated": "已更新",
+  "sync.status.skipped": "已跳过",
+  "sync.status.offline": "离线模式（已禁用后台同步）",
+  "sync.status.failed": "同步失败"
 }

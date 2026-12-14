@@ -122,3 +122,26 @@ func TestSyncCLIDecisionTableExitCodesAndRedactedJSON(t *testing.T) {
 		}
 	})
 }
+
+func TestInspectPlainDefaultLocaleShowsUpdatedQuotaNote(t *testing.T) {
+	env := map[string]string{
+		"XDG_CONFIG_HOME": t.TempDir(),
+		"XDG_CACHE_HOME":  t.TempDir(),
+		"XDG_DATA_HOME":   t.TempDir(),
+		"PWD":             t.TempDir(),
+		"LANG":            "en_US.UTF-8",
+	}
+	runner := cli.NewDefaultRunner(env)
+	var stdout, stderr bytes.Buffer
+	code := runner.Run(context.Background(), []string{"inspect", "--plain"}, strings.NewReader(""), &stdout, &stderr, env)
+	if code != 0 {
+		t.Fatalf("inspect --plain exit=%d, want 0 (stderr=%q)", code, stderr.String())
+	}
+	out := stdout.String()
+	if strings.Contains(strings.ToLower(out), "zero network polling") {
+		t.Fatalf("inspect --plain still renders outdated zero-network wording:\n%s", out)
+	}
+	if !strings.Contains(out, "behavior.offline") || !strings.Contains(out, "AGENT_HUD_OFFLINE") {
+		t.Fatalf("inspect --plain missing updated inspect.quota.note referencing behavior.offline & AGENT_HUD_OFFLINE:\n%s", out)
+	}
+}

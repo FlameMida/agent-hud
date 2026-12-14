@@ -224,6 +224,69 @@ func TestFiveLanguageTUICatalogKeyParityAndNonEmpty(t *testing.T) {
 	}
 }
 
+func TestFiveLanguagePhase2KeysAlignedAndQuotaNoteUpdated(t *testing.T) {
+	langs := []string{"en", "zh-CN", "zh-TW", "ja", "ko"}
+	phase2Keys := []string{
+		"inspect.quota.note",
+		"inspect.label.speed",
+		"inspect.label.cost_source",
+		"sync.status.updated",
+		"sync.status.skipped",
+		"sync.status.offline",
+		"sync.status.failed",
+		"tui.field.offline",
+		"tui.field.cost_source",
+	}
+	forbiddenOldCopy := map[string][]string{
+		"en":    {"zero network polling"},
+		"zh-CN": {"零云端轮询", "零网络轮询"},
+		"zh-TW": {"零雲端輪詢", "零網路輪詢"},
+		"ja":    {"外部通信なし"},
+		"ko":    {"네트워크 폴링 없음"},
+	}
+
+	catalogs := make(map[string]map[string]string, len(langs))
+	for _, lang := range langs {
+		raw, err := os.ReadFile(filepath.Join("locales", lang+".json"))
+		if err != nil {
+			t.Fatalf("read locales/%s.json: %v", lang, err)
+		}
+		var m map[string]string
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("parse locales/%s.json: %v", lang, err)
+		}
+		catalogs[lang] = m
+
+		for _, key := range phase2Keys {
+			if strings.TrimSpace(m[key]) == "" {
+				t.Errorf("locale %s missing or empty Phase 2 key %q", lang, key)
+			}
+		}
+
+		note := m["inspect.quota.note"]
+		for _, old := range forbiddenOldCopy[lang] {
+			if strings.Contains(strings.ToLower(note), strings.ToLower(old)) {
+				t.Errorf("locale %s inspect.quota.note still contains outdated zero-network wording %q: %q", lang, old, note)
+			}
+		}
+		if !strings.Contains(note, "behavior.offline") || !strings.Contains(note, "AGENT_HUD_OFFLINE") {
+			t.Errorf("locale %s inspect.quota.note must document behavior.offline and AGENT_HUD_OFFLINE toggle: %q", lang, note)
+		}
+	}
+
+	// Exact 100% key parity across all 5 locale files.
+	for _, lang := range langs[1:] {
+		if len(catalogs[lang]) != len(catalogs["en"]) {
+			t.Errorf("locale %s key count %d != en key count %d", lang, len(catalogs[lang]), len(catalogs["en"]))
+		}
+		for k := range catalogs["en"] {
+			if _, ok := catalogs[lang][k]; !ok {
+				t.Errorf("locale %s missing key %q present in en.json", lang, k)
+			}
+		}
+	}
+}
+
 func TestLazyLocaleLoadingConcurrentRaceSafe(t *testing.T) {
 	customDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(customDir, "fr.json"), []byte(`{"hud.ctx":"contexte"}`), 0o600); err != nil {

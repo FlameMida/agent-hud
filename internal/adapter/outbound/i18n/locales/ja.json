@@ -101,6 +101,8 @@
   "tui.field.fx_rate": "USD -> CNY レート",
   "tui.field.show_daily": "本日の累計を表示",
   "tui.field.show_weekly": "今週の累計を表示",
+  "tui.field.offline": "オフラインモード",
+  "tui.field.cost_source": "コストソース",
   "tui.field.host_target": "対象ホスト層",
   "tui.field.host_override_preset": "ホスト別プリセット上書き",
   "tui.field.host_override_icons": "ホスト別アイコン上書き",
@@ -228,7 +230,7 @@
   "inspect.polling.on": "1秒自動更新: ON",
   "inspect.polling.off": "1秒自動更新: 一時停止",
   "inspect.age": "スナップショット経過",
-  "inspect.quota.note": "クォータは各ホストからのネイティブ通知 + 5 分間のローカルスナップショットを使用します（外部通信なし）。",
+  "inspect.quota.note": "描画ホットパスは同期ネットワーク通信ゼロ。バックグラウンド非同期カタログ・クォータ更新は既定で有効です（behavior.offline または AGENT_HUD_OFFLINE で無効化可能）。",
   "inspect.quota.stale": "期限切れ",
   "inspect.filter.0": "[0] すべて",
   "inspect.filter.1": "[1] 概要",
@@ -254,6 +256,8 @@
   "inspect.label.context": "コンテキスト",
   "inspect.label.status": "状態",
   "inspect.label.tokens": "トークン",
+  "inspect.label.speed": "速度",
+  "inspect.label.cost_source": "料金ソース",
   "inspect.label.progress": "進捗",
   "inspect.label.running": "実行中",
   "inspect.label.total": "合計",
@@ -266,5 +270,9 @@
   "inspect.label.cwd": "作業ディレクトリ",
   "inspect.label.env": "環境",
   "inspect.label.memory": "メモリ",
-  "inspect.label.reset": "リセット"
+  "inspect.label.reset": "リセット",
+  "sync.status.updated": "更新済み",
+  "sync.status.skipped": "スキップ",
+  "sync.status.offline": "オフライン（同期無効）",
+  "sync.status.failed": "同期失敗"
 }

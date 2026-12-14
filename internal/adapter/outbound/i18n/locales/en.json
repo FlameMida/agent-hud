@@ -101,6 +101,8 @@
   "tui.field.fx_rate": "USD -> CNY Rate",
   "tui.field.show_daily": "Show Daily Spend",
   "tui.field.show_weekly": "Show Weekly Spend",
+  "tui.field.offline": "Offline Mode",
+  "tui.field.cost_source": "Cost Source",
   "tui.field.host_target": "Active Host Layer",
   "tui.field.host_override_preset": "Host Preset Override",
   "tui.field.host_override_icons": "Host Icon Override",
@@ -228,7 +230,7 @@
   "inspect.polling.on": "Auto-Refresh 1s: ON",
   "inspect.polling.off": "Auto-Refresh 1s: PAUSED",
   "inspect.age": "Snapshot Age",
-  "inspect.quota.note": "Quota uses native host push + 5m cross-host local snapshot (zero network polling).",
+  "inspect.quota.note": "Render hot path uses zero synchronous network; background async catalog/quota refresh is enabled by default (disable via behavior.offline or AGENT_HUD_OFFLINE).",
   "inspect.quota.stale": "STALE",
   "inspect.filter.0": "[0] All",
   "inspect.filter.1": "[1] Summary",
@@ -254,6 +256,8 @@
   "inspect.label.context": "Context",
   "inspect.label.status": "Status",
   "inspect.label.tokens": "Tokens",
+  "inspect.label.speed": "Speed",
+  "inspect.label.cost_source": "Cost Source",
   "inspect.label.progress": "Progress",
   "inspect.label.running": "Running",
   "inspect.label.total": "Total",
@@ -266,5 +270,9 @@
   "inspect.label.cwd": "CWD",
   "inspect.label.env": "Env",
   "inspect.label.memory": "Memory",
-  "inspect.label.reset": "reset"
+  "inspect.label.reset": "reset",
+  "sync.status.updated": "Updated",
+  "sync.status.skipped": "Skipped",
+  "sync.status.offline": "Offline (sync disabled)",
+  "sync.status.failed": "Sync failed"
 }

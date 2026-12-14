@@ -101,6 +101,8 @@
   "tui.field.fx_rate": "美元兌人民幣匯率",
   "tui.field.show_daily": "顯示今日累計費用",
   "tui.field.show_weekly": "顯示本週累計費用",
+  "tui.field.offline": "離線模式",
+  "tui.field.cost_source": "費用來源",
   "tui.field.host_target": "目標宿主覆寫層",
   "tui.field.host_override_preset": "宿主覆寫預設",
   "tui.field.host_override_icons": "宿主覆寫圖示風格",
@@ -228,7 +230,7 @@
   "inspect.polling.on": "1s 自動重新整理：開",
   "inspect.polling.off": "1s 自動重新整理：已暫停",
   "inspect.age": "快照年齡",
-  "inspect.quota.note": "額度來自 4 宿主原生事件下推 + 5 分鐘跨端本地快照（零雲端輪詢）。",
+  "inspect.quota.note": "算繪熱路徑嚴格零同步網路；背景非同步目錄／配額重新整理預設開啟（可透過 behavior.offline 或 AGENT_HUD_OFFLINE 一鍵離線關閉）。",
   "inspect.quota.stale": "已過期",
   "inspect.filter.0": "[0] 全部",
   "inspect.filter.1": "[1] 摘要",
@@ -254,6 +256,8 @@
   "inspect.label.context": "上下文",
   "inspect.label.status": "狀態",
   "inspect.label.tokens": "權杖",
+  "inspect.label.speed": "速度",
+  "inspect.label.cost_source": "計費來源",
   "inspect.label.progress": "進度",
   "inspect.label.running": "執行中",
   "inspect.label.total": "總計",
@@ -266,5 +270,9 @@
   "inspect.label.cwd": "工作目錄",
   "inspect.label.env": "環境",
   "inspect.label.memory": "記憶體",
-  "inspect.label.reset": "重設"
+  "inspect.label.reset": "重設",
+  "sync.status.updated": "已更新",
+  "sync.status.skipped": "已跳過",
+  "sync.status.offline": "離線模式（已停用背景同步）",
+  "sync.status.failed": "同步失敗"
 }

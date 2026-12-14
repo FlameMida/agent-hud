@@ -6,7 +6,7 @@
   <img src="./assets/readme/zh-CN/hero.svg" width="100%" alt="agent-hud — 一套引擎统一驱动 Claude Code、Antigravity CLI、Pi 与 Codex CLI 的模块化终端状态栏与 TUI 配置器。">
 </p>
 
-**`agent-hud`** 为你常用的终端 AI 编程助手提供一套统一、极速、高度可定制的模块化 HUD 状态栏——基于**单文件零外部依赖静态 Go 二进制**（约 `7.4 MB`，`CGO_ENABLED=0`，覆盖 6 大平台），**全程零网络请求**、**零额外刷新 Token 消耗**。
+**`agent-hud`** 为你常用的终端 AI 编程助手提供一套统一、极速、高度可定制的模块化 HUD 状态栏——基于**单文件零外部依赖静态 Go 二进制**（约 `7.4 MB`，`CGO_ENABLED=0`，覆盖 6 大平台），**渲染热路径零同步网络**（后台异步价格目录/配额刷新默认开启，可通过 `behavior.offline` 或 `AGENT_HUD_OFFLINE` 一键离线关闭）、**零额外刷新 Token 消耗**。
 
 无需再为 **Claude Code**、**Antigravity CLI (`agy`)**、**Pi** 与 **Codex CLI** 分别维护四套互不兼容的状态栏脚本：通过交互式全屏 TUI（`agent-hud config`）或保留注释的 JSONC（`~/.config/agent-hud/config.jsonc`）配置一次，即可在全部宿主端获得一致的分层版面、正交进度条、跨端配额/费用共享与五语界面体验。
 
@@ -171,7 +171,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 | **全套交互式 TUI 工具链** | `agent-hud setup`（5 步 Huh v2 引导向导）、`agent-hud config`（Bubble Tea v2 全屏配置工作室，含 Wide 120 + Narrow 80 + 4 宿主 + UiTree 实时预览与 `[a]` 负载动画）、`agent-hud -p`（单键退出的会话详情检查弹窗，支持 1s 自动轮询与 `--json`/`--plain` 导出）。 |
 | **无损 JSONC 与供应链安全** | 基于 `hujson` CST 保留注释无损回写，具备独占文件锁 + SHA-256 乐观锁并发冲突检测、每次写入前自动保存 `.undo.jsonc` 一键回滚、配套 IDE 自动补全 Schema（`schemas/config.schema.json`），并严格禁止项目级 `.agent-hud.jsonc` 声明或覆盖可执行 `customSegments` 命令。 |
 | **五语内置与东亚宽字符对齐** | 编译期内嵌 `en`、`zh-CN`、`zh-TW`、`ja`、`ko` 完整词条，覆盖 HUD 与全部 TUI 界面；支持界面语言 `locale` 与状态栏短标签 `hudLocale` 解耦；支持 `~/.config/agent-hud/locales/*.json` 外部词条扩展，并采用 `rivo/uniseg` 精确计算中日韩及 Emoji 终端列宽。 |
-| **零依赖静态高性能** | 纯静态 Go 1.27（`CGO_ENABLED=0`，6 平台约 7.1–7.9 MB），热点路径直接基于 `encoding/json/v2` + `jsontext` 流式解码与强类型 `UiTree` 编码，搭配字节偏移增量 JSONL 游标与只读无锁 Git 探针，零运行时依赖、零网络外联。 |
+| **零依赖静态高性能** | 纯静态 Go 1.27（`CGO_ENABLED=0`，6 平台约 7.1–7.9 MB），热点路径直接基于 `encoding/json/v2` + `jsontext` 流式解码与强类型 `UiTree` 编码，搭配字节偏移增量 JSONL 游标与只读无锁 Git 探针；渲染热路径零同步网络等待，后台异步同步可通过 `behavior.offline` / `AGENT_HUD_OFFLINE` 一键关闭。 |
 
 ### 内置预设布局对照
 
@@ -186,6 +186,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 | `agent-hud setup` | 5 步交互式引导向导（实时预览 + 安全宿主绑定） |
 | `agent-hud config [--project] [--wizard]` | 全屏 Config Studio（也支持 `get`/`set`/`unset`/`undo`/`reset`/`schema` 命令行管理） |
 | `agent-hud inspect` / `agent-hud -p` | 查看未截断的完整会话详情弹窗（支持 `--sessions`、`--json`、`--plain`） |
+| `agent-hud sync [--target all\|pricing\|quota] [--force] [--json]` | 手动或后台同步本地价格目录与 Agy 配额快照（配置 `behavior.offline` 或 `AGENT_HUD_OFFLINE=1` 时一键跳过） |
 | `agent-hud preview [--host <h>] [--width <n>]` | 离线预览任意宿主、列宽、预设、语言或 `--format uitree` |
 | `agent-hud wire / unwire --host <h>` | 事务式宿主绑定与解绑（自动备份与还原） |
 | `agent-hud doctor [--host all] [--json]` | 诊断全部宿主安装情况、绑定状态、二进制路径与配置合法性 |
@@ -241,7 +242,7 @@ CGO_ENABLED=0 go test -cpu=1 -run=^$ -bench=. -benchmem -count=5 \
 **代码架构约定**：
 - 严格遵循单向六边形依赖（`cmd -> adapter -> app -> port -> domain`）：`domain`、`port`、`app` 禁止反向依赖 `adapter` 或 `charm.land/*`（由 `TestASTArchitectureBoundaries` 自动守卫）。
 - `internal/` 下禁止包级 `init()`，所有依赖通过构造函数显式注入。
-- `render` 热路径保持零网络请求与强容错（畸形输入或探针超时必须优雅降级并以退出码 `0` 返回）。
+- `render` 热路径保持零同步网络等待与强容错（畸形输入或探针超时必须优雅降级并以退出码 `0` 返回）；价格目录与配额同步仅在脱离后台进程异步执行并严格遵循 `behavior.offline` / `AGENT_HUD_OFFLINE`。
 - 贡献新语言包：在 `internal/adapter/outbound/i18n/locales/` 新增 JSON 词条（本地也可先在 `~/.config/agent-hud/locales/<tag>.json` 实时测试）。
 
 ---

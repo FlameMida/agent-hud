@@ -6,7 +6,7 @@
   <img src="./assets/readme/ja/hero.svg" width="100%" alt="agent-hud — Claude Code・Antigravity CLI・Pi・Codex CLI を一つの設定で統合するモジュール式 HUD と TUI スタジオ。">
 </p>
 
-**`agent-hud`** は、複数のターミナル向け AI コーディングエージェントに共通の高速・モジュール式 HUD ステータスラインを提供する **単一ゼロ依存・静的 Go バイナリ**（約 `7.4 MB`、`CGO_ENABLED=0`、6 プラットフォーム対応）です。**ネットワーク通信ゼロ**・**追加 LLM トークン消費ゼロ** で動作します。
+**`agent-hud`** は、複数のターミナル向け AI コーディングエージェントに共通の高速・モジュール式 HUD ステータスラインを提供する **単一ゼロ依存・静的 Go バイナリ**（約 `7.4 MB`、`CGO_ENABLED=0`、6 プラットフォーム対応）です。**描画ホットパスは同期ネットワーク通信ゼロ**（バックグラウンド非同期の価格カタログ／クォータ更新は既定で有効、`behavior.offline` または `AGENT_HUD_OFFLINE` でワンタッチ無効化）・**追加 LLM トークン消費ゼロ** で動作します。
 
 **Claude Code**・**Antigravity CLI (`agy`)**・**Pi**・**Codex CLI** ごとに別々のスクリプトを管理する必要はもうありません。対話型 TUI（`agent-hud config`）またはコメントを保持する JSONC（`~/.config/agent-hud/config.jsonc`）で一度設定するだけで、統一レイアウト・直交メトリクスバー・ホスト横断のクォータ／コスト共有・5 言語 UI をすべての環境で利用できます。
 
@@ -171,7 +171,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 | **対話型 TUI ツール群** | `agent-hud setup`（5 ステップ Huh v2 ウィザード）、`agent-hud config`（Bubble Tea v2 Config Studio：Wide 120＋Narrow 80＋4 ホスト＋UiTree ライブプレビュー＆`[a]` 負荷アニメーション）、`agent-hud -p`（ワンキー終了のセッションインスペクタ、1 秒自動更新・`--json`/`--plain` 出力対応）。 |
 | **無損失 JSONC ＆ セキュリティ** | `hujson` CST によるコメント保持編集、排他ロック＋SHA-256 楽観ロック、書き込み前の `.undo.jsonc` 自動退避、JSON Schema（`schemas/config.schema.json`）対応。プロジェクト単位の `.agent-hud.jsonc` からは実行コマンドを伴う `customSegments` を厳格にブロックします。 |
 | **5 言語 i18n ＆ CJK 幅計算** | `en`・`zh-CN`・`zh-TW`・`ja`・`ko` の全カタログをバイナリ内蔵。UI 言語（`locale`）と HUD 短縮ラベル（`hudLocale`）を独立設定可能で、`~/.config/agent-hud/locales/*.json` による外部上書きと `rivo/uniseg` の正確な東アジア文字幅計算に対応。 |
-| **ゼロ依存・高パフォーマンス** | 純静的 Go 1.27（`CGO_ENABLED=0`、6 プラットフォーム約 7.1–7.9 MB）。`encoding/json/v2`＋`jsontext` ストリーミングによる高速 JSONL／`UiTree` 処理、バイトオフセット増分カーソル、ロックレス読み取り専用 Git プローブを備え、外部ランタイムも通信も不要です。 |
+| **ゼロ依存・高パフォーマンス** | 純静的 Go 1.27（`CGO_ENABLED=0`、6 プラットフォーム約 7.1–7.9 MB）。`encoding/json/v2`＋`jsontext` ストリーミングによる高速 JSONL／`UiTree` 処理、バイトオフセット増分カーソル、ロックレス読み取り専用 Git プローブを備え、描画ホットパスは同期通信ゼロ・`behavior.offline`／`AGENT_HUD_OFFLINE` で完全オフライン切替可能です。 |
 
 ### 組み込みプリセット比較
 
@@ -186,6 +186,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 | `agent-hud setup` | ライブプレビュー付き 5 ステップ対話型セットアップウィザード |
 | `agent-hud config [--project] [--wizard]` | 全画面 Config Studio（`get`/`set`/`unset`/`undo`/`reset`/`schema` による非対話操作にも対応） |
 | `agent-hud inspect` / `agent-hud -p` | 省略なしのセッション詳細ポップアップ（`--sessions`・`--json`・`--plain`） |
+| `agent-hud sync [--target all\|pricing\|quota] [--force] [--json]` | 価格カタログと Agy クォータの非同期／手動同期（`behavior.offline` または `AGENT_HUD_OFFLINE=1` で即座にスキップ） |
 | `agent-hud preview [--host <h>] [--width <n>]` | 任意のホスト・幅・プリセット・言語・`--format uitree` のオフラインプレビュー |
 | `agent-hud wire / unwire --host <h>` | 自動バックアップ・復元付きの安全なホスト統合／解除 |
 | `agent-hud doctor [--host all] [--json]` | 導入済みホスト・ワイヤリング状態・バイナリ・設定の診断 |
@@ -241,7 +242,7 @@ CGO_ENABLED=0 go test -cpu=1 -run=^$ -bench=. -benchmem -count=5 \
 **アーキテクチャ規約**：
 - 単方向のヘキサゴナル依存（`cmd -> adapter -> app -> port -> domain`）を厳守し、`domain` / `port` / `app` から `adapter` や `charm.land/*` をインポートしないでください（`TestASTArchitectureBoundaries` で自動検証）。
 - `internal/` 内でのパッケージレベル `init()` は禁止し、コンストラクタ経由で明示的に依存注入します。
-- `render` ホットパスはネットワーク通信を行わず、異常入力やタイムアウト時にも必ず終了コード `0` でフォールバックしてください。
+- `render` ホットパスは同期ネットワーク待機を行わず、異常入力やタイムアウト時にも必ず終了コード `0` でフォールバックしてください。カタログ／クォータ更新は分離されたバックグラウンド同期のみで行い、`behavior.offline`／`AGENT_HUD_OFFLINE` を厳守します。
 - 新言語の追加：`internal/adapter/outbound/i18n/locales/` にカタログを追加できます（ローカルでは `~/.config/agent-hud/locales/<tag>.json` で事前検証可能）。
 
 ---

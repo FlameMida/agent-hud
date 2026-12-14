@@ -101,6 +101,8 @@
   "tui.field.fx_rate": "USD -> CNY 환율",
   "tui.field.show_daily": "오늘 누적 비용 표시",
   "tui.field.show_weekly": "이번 주 누적 비용 표시",
+  "tui.field.offline": "오프라인 모드",
+  "tui.field.cost_source": "비용 출처",
   "tui.field.host_target": "대상 호스트 레이어",
   "tui.field.host_override_preset": "호스트 프리셋 재정의",
   "tui.field.host_override_icons": "호스트 아이콘 재정의",
@@ -228,7 +230,7 @@
   "inspect.polling.on": "1초 자동 새로고침: ON",
   "inspect.polling.off": "1초 자동 새로고침: 일시정지",
   "inspect.age": "스냅샷 경과",
-  "inspect.quota.note": "할당량은 호스트 네이티브 푸시 + 5분 로컬 스냅샷을 사용합니다 (네트워크 폴링 없음).",
+  "inspect.quota.note": "렌더 핫패스는 동기 네트워크 호출이 0회이며, 백그라운드 비동기 카탈로그/할당량 새로고침이 기본 활성화됩니다 (behavior.offline 또는 AGENT_HUD_OFFLINE으로 오프라인 전환 가능).",
   "inspect.quota.stale": "만료됨",
   "inspect.filter.0": "[0] 전체",
   "inspect.filter.1": "[1] 요약",
@@ -254,6 +256,8 @@
   "inspect.label.context": "컨텍스트",
   "inspect.label.status": "상태",
   "inspect.label.tokens": "토큰",
+  "inspect.label.speed": "속도",
+  "inspect.label.cost_source": "비용 출처",
   "inspect.label.progress": "진행률",
   "inspect.label.running": "실행 중",
   "inspect.label.total": "전체",
@@ -266,5 +270,9 @@
   "inspect.label.cwd": "작업 디렉터리",
   "inspect.label.env": "환경",
   "inspect.label.memory": "메모리",
-  "inspect.label.reset": "재설정"
+  "inspect.label.reset": "재설정",
+  "sync.status.updated": "업데이트됨",
+  "sync.status.skipped": "건너뜀",
+  "sync.status.offline": "오프라인 (동기화 비활성화)",
+  "sync.status.failed": "동기화 실패"
 }

@@ -6,7 +6,7 @@
   <img src="./assets/readme/en/hero.svg" width="100%" alt="agent-hud — One modular statusline engine and TUI studio for Claude Code, Antigravity CLI, Pi, and Codex CLI.">
 </p>
 
-**`agent-hud`** gives every terminal AI coding agent you use the same fast, modular, customizable HUD statusline—powered by a **single zero-dependency static Go binary** (`~7.4 MB`, `CGO_ENABLED=0`, 6 platforms) with **zero network calls** and **zero extra LLM tokens**.
+**`agent-hud`** gives every terminal AI coding agent you use the same fast, modular, customizable HUD statusline—powered by a **single zero-dependency static Go binary** (`~7.4 MB`, `CGO_ENABLED=0`, 6 platforms) with **zero synchronous network calls on the render hot path**, **toggleable background async pricing/quota sync** (`behavior.offline` / `AGENT_HUD_OFFLINE`), and **zero extra LLM tokens**.
 
 Instead of maintaining separate statusline scripts for **Claude Code**, **Antigravity CLI (`agy`)**, **Pi**, and **Codex CLI**, configure once via the interactive TUI (`agent-hud config`) or comment-preserving JSONC (`~/.config/agent-hud/config.jsonc`) and enjoy consistent layout, orthogonal metric bars, cross-host quota/cost sharing, and 5 built-in languages everywhere.
 
@@ -171,7 +171,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 | **Interactive TUI Suite** | `agent-hud setup` (5-step Huh v2 wizard), `agent-hud config` (Bubble Tea v2 Config Studio with Wide 120 + Narrow 80 + 4-host + UiTree live preview and `[a]` load animation), and `agent-hud -p` (single-key-quit Session Inspector with 1s auto-polling and `--json`/`--plain` output). |
 | **Lossless JSONC & Security** | Comment-preserving CST editing via `hujson`, exclusive lock + SHA-256 optimistic concurrency check, automatic `.undo.jsonc` rollback before every write, IDE-ready JSON Schema (`schemas/config.schema.json`), and strict blocking of executable `customSegments` inside project-level `.agent-hud.jsonc`. |
 | **5-Language i18n & CJK Width** | Embedded `en`, `zh-CN`, `zh-TW`, `ja`, `ko` catalogs across HUD, Studio, Wizard, and Inspector; decoupled `locale` vs `hudLocale`; custom overrides via `~/.config/agent-hud/locales/*.json`; accurate Unicode East Asian grapheme width via `rivo/uniseg`. |
-| **Zero-Dependency Performance** | Pure static Go 1.27 (`CGO_ENABLED=0`, ~7.1–7.9 MB across 6 platforms), `encoding/json/v2` + `jsontext` streaming transcript & `UiTree` hot paths, incremental byte-offset JSONL cursors, read-only lockless Git probes, and zero external runtime or network dependencies. |
+| **Zero-Dependency Performance** | Pure static Go 1.27 (`CGO_ENABLED=0`, ~7.1–7.9 MB across 6 platforms), `encoding/json/v2` + `jsontext` streaming transcript & `UiTree` hot paths, incremental byte-offset JSONL cursors, read-only lockless Git probes, zero synchronous network waits on render, and one-toggle offline mode (`behavior.offline` / `AGENT_HUD_OFFLINE`). |
 
 ### Built-in Presets
 
@@ -186,6 +186,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 | `agent-hud setup` | 5-step guided setup wizard with live preview and safe host wiring |
 | `agent-hud config [--project] [--wizard]` | Full-screen Config Studio (`get`/`set`/`unset`/`undo`/`reset`/`schema` for scripting) |
 | `agent-hud inspect` / `agent-hud -p` | Full unclipped session inspector popup (`--sessions`, `--json`, `--plain`) |
+| `agent-hud sync [--target all\|pricing\|quota] [--force] [--json]` | Refresh local pricing catalog & Agy quota snapshot (skipped cleanly when `behavior.offline` or `AGENT_HUD_OFFLINE=1` is set) |
 | `agent-hud preview [--host <h>] [--width <n>]` | Offline preview for any host, width, preset, locale, or `--format uitree` |
 | `agent-hud wire / unwire --host <h>` | Transactional host integration with automatic backup and restore |
 | `agent-hud doctor [--host all] [--json]` | Diagnose installed hosts, wiring state, binary paths, and config validity |
@@ -241,7 +242,7 @@ CGO_ENABLED=0 go test -cpu=1 -run=^$ -bench=. -benchmem -count=5 \
 **Architecture Guidelines**:
 - Maintain strict unidirectional hexagonal dependencies (`cmd -> adapter -> app -> port -> domain`); `domain`, `port`, and `app` must never import `adapter` or `charm.land/*` (enforced by `TestASTArchitectureBoundaries`).
 - Avoid package-level `init()` functions in `internal/`; wire dependencies explicitly via constructors.
-- Keep `render` strictly network-free and resilient (exit `0` with graceful fallback on malformed stdin or timeouts).
+- Keep `render` strictly free of synchronous network waits and resilient (exit `0` with graceful fallback on malformed stdin or timeouts); any pricing/quota sync runs asynchronously in detached background processes and honors `behavior.offline` / `AGENT_HUD_OFFLINE`.
 - Adding a language? Add a new catalog under `internal/adapter/outbound/i18n/locales/` (or test locally in `~/.config/agent-hud/locales/<tag>.json`).
 
 ---
