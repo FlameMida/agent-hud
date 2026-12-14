@@ -256,32 +256,32 @@
   - `ansi.SanitizeURL(raw string) string`（支持 POSIX `file:///tmp/a%20%20b/%23x%3Fy/100%25done`、Windows `file:///D:/work/repo`、UNC `file://server/share/apps/MDM`；盘符相对 `D:rel\repo` 与含控制字符返回 `""`）
   - `ansi.Emitter.Emit(ir layout.LayoutIR, theme config.ThemeSpec, widthBudget int) ([]byte, error)`（保持 `port.TargetEmitter` 签名）
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `internal/adapter/outbound/emitter/ansi/emitter_test.go`：
     - `TestANSISanitizeURLCrossPlatformPercentEncodingAndPrivacyGuard`（直译 ADDED Requirement 1 Scenario 1 ANSI 侧）：验证 POSIX 双空格/`#`/`?`/`%`、Windows `D:\work\apps\MDM`、UNC `\\server\share\apps\MDM` 编码正确；`D:rel\repo`、控制符及 `sensitive==true` 邮箱路径绝不输出 OSC-8。
     - `TestANSISixThemesCustomGlyphsAndCapsuleExact1To4ColBoundaries`（直译 ADDED Requirement 2 Scenarios 1 & 2 ANSI 侧）：验证 6 套主题输出 R5 TrueColor SGR、默认 `█░` + ` │ `、`blocks`/`squares`/`ascii` 兼容；验证 `capsule` 主题下 `"A"`/`"中"`/`"Alpha"`/2 列组合 Emoji 于 `rem=1/2/3/4/100` 在彩色 ANSI、`NO_COLOR=1`、`TERM=dumb` 下的精确输出、`\x1b[0m` 闭合与零空串。
     - `TestANSIRealBuilderMarginsSingleLineAndFiveLanguages80Col`（直译 MODIFIED Requirement 3 Scenarios 1 & 2 真实 `Builder -> ANSI` 集成）：验证 `100` 列默认 `2/2`（顶空行 1、左缩进 2、行宽 `<= 98`、行末无未着色尾随空格）与非对称 `6/1`（左缩进 6、行宽 `<= 99`）、`21/22/23/24` 列收缩、极窄 `1..16` 列与 `45` 列零拆行零超宽、`HostWidth=-1` 输出空字节流、80 列五语 4×100% + 实测/估算 `speed`（含 76 列 `cache=1%` 边界）零拆行、手工 `IR(ContentWidth=0, widthBudget=8)` 与常规 `Notice` 统一裁剪至 `<= 8` 列、跨段 `⚠` + `"\uFE0F|"` + `1s` 于 `4` 列整行复测 `<= 4`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/outbound/emitter/ansi -run "TestANSISanitizeURL|TestANSISixThemes|TestANSIRealBuilder"`
   预期：断言失败（旧 `ansi.Emitter` 存在超宽拆行、无 `PaddingLeft`/`PaddingTop` 输出、无 `capsule` 渲染、`1` 列截断返回 `"…"` 与 `Builder` 分歧、未支持 Windows/UNC `file://` 百分号编码）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 更新 `ansi/sanitizer.go`：`SanitizeURL` 基于 `net/url` 实现 POSIX/Windows/UNC `file://` 百分号编码并拒控制字符/非绝对路径。
   - 重构 `ansi/emitter.go`：前置 `ir.HostWidth < 0 || widthBudget < 0` 空帧守卫；按 `PaddingTop`/`RowGap` 输出空行；按 `PaddingLeft` 缩进且不输出未着色右填充；支持 `between`（行级 `RowNode.MinGap`）与 `flow`（`SanitizeSeparator`）；实现 `capsule` 精确 `1..4` 列规则与 `NO_COLOR`/`TERM=dumb` `[text]` 降级；委托统一 `layout.TruncateVisible` 与 `layout.FormatNoticeLine`（有效宽回退 `ir.ContentWidth > 0 ? ir.ContentWidth : widthBudget`）；废除拆行分支并加整行纯文本 `MeasureVisibleWidth <= HostWidth` 终极护栏。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/adapter/outbound/emitter/ansi && go vet ./...`
   预期：全部通过，`go vet` 零告警。
 
-- [ ] **步骤 5：还原自查**
+- [x] **步骤 5：还原自查**
   - 运行 `go run ./cmd/agent-hud preview --width 140` 与 `--width 80`（此时 `PreviewService` 已直连新 `Builder -> ansi.Emitter`，深路径样例与 `--theme` 切换将在 T08/T12 补齐），分别检查宽屏 `140` 列与窄屏 `80` 列 ANSI 效果；
   - 用浏览器打开定稿原型 `.spec-dev/2026-12-14-02-visual-layout-themes-and-parity/spec/assets/final-hud-v2-r5.html` 的 Claude/Agy 宽屏 `140` & 窄屏 `80` 屏，逐项核对：顶部 1 行留白、左右 2 格缩进、三行右锚点对齐（Row1 `duration·cost`、Row2 `speed`、Row3 `env·session`）、全高 `█░` 与 ` │ `、TrueColor 色值与 `NO_COLOR=1` 降级，以及 8 项已登记差量外无意外偏离。
 
-- [ ] **步骤 6：提交**
+- [x] **步骤 6：提交**
   `git commit -m "feat(T05): rewrite ANSI emitter with real margins, single-line guard, capsule 1..4 col rules, and cross-platform OSC-8"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：先行红绿 | `TestANSISanitizeURLCrossPlatformPercentEncodingAndPrivacyGuard`, `TestANSISixThemesCustomGlyphsAndCapsuleExact1To4ColBoundaries`, `TestANSIRealBuilderMarginsSingleLineAndFiveLanguages80Col` | 红：旧 ANSI 发射器缺真外边距/顶空行/胶囊/NO_COLOR/跨平台 file:// 百分号编码且超宽拆行 | 绿：`feat(T05)`（3 test suites in `emitter/ansi` + `go vet` + 140/80 列 CLI 预览还原自查全通过）
 
 ---
 
@@ -621,4 +621,5 @@
 - **工作区与分支**：复用隔离工作区 `/Users/maverick/workspace/agent-hud/.worktrees/feature/hud-v2-overhaul`，分支 `feature/hud-v2-overhaul`（起点提交 `565c33a`），保留既有未跟踪的 `#1`/`#2` `acceptance/` 目录不动。
 - **收尾预先决定**：做完再问。
 - **偏差与任务外发现**：（执行过程中持续补充）
-- **界面还原自查记录**：（执行过程中持续补充）
+- **界面还原自查记录**：
+  - T05：运行 `go run ./cmd/agent-hud preview --width 140` 与 `--width 80` 核对宽/窄屏 ANSI 输出，对照 `final-hud-v2-r5.html` 源码确认：顶留白 1 行、左缩进 2 格、行末零未着色空格、三行右锚点对齐（Row1 `14m │ $0.48`、Row2 `68 tok/s`、Row3 `沙箱/会话`）、全高 `█░` + ` │ ` 与 R5 TrueColor SGR 一致（注：`NO_COLOR` 环境变量贯通与深路径样例按计划在 T08 补齐，当前 `ir.NoColor` 已由单测验证；未启动浏览器，以源码与原始 CLI 输出字节逐项核对）。
