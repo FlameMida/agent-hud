@@ -368,7 +368,7 @@
   - `transcript.Collector.WithCache(store port.CacheStore) *Collector`（支持为单次 `PrepareRender`/`Inspect` 注入 `StagingCacheStore`/`ReadOnlyCacheStore` 且复用 `subCache`/`rolloutPaths`）
   - `transcript.Collector.CommitCandidate(path string, cand ScanCandidate) (CursorState, bool, error)`（执行锁内五重校验与 `SourceGen` 单调提交）
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `internal/adapter/outbound/collector/transcript/phase2_transcript_test.go` 直接映射 Scenario：
     - `TestTranscriptV3BoundedScanRejectsMidScanShrinkAndStaleIncrementalCandidates`：
       - ① `1000B→2000B` 正常增量保持 `SourceGen=1`；
@@ -381,24 +381,24 @@
       - Codex：`session_meta.id == tid`、`ordinal` 过滤复制历史、`token_count` 与 `token_usage_record(thread_token_usage)` 双序等价且扣除 `cached_input_tokens`、并行 2 工具 10s + 重叠 `Reasoning`/`AgentMessage` 按 `duration(Union(gen)\Union(tool))` 计算；
       - 全部样例验证“一次全量扫描”与“逐行增量扫描”的 `ModelUsage` 与 `SpeedInfo` 100% 等价。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/outbound/collector/transcript -run "TestTranscriptV3"`
   预期：编译/断言失败（Cursor v3 定界扫描、五重校验、Claude 别名桥接与 Codex 集合差尚未实现）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 实现 `anchor.go`（`computeHeadAnchors`, `computeTailWindowAnchor`, `verifyFiveWayIncremental`, `verifyFullRebuild`），以 `io.LimitReader(f, scanEnd-startOffset)` 严格定界读取并在遭遇提前 EOF 或锚点偏离时废弃混合结果。
   - 实现 `claude_speed.go`（首个有效内容块、共享非空 ID 别名桥接、迟到块 `(deltaOut, deltaDenomMs)` 修正、`cost-state` 解析、10 维双桶累计）与 `codex_speed.go`（`session_meta.id` 校验、`ordinal`/`LineOrdinal`、`thread_token_usage` + `response_id` 权威核销、区间合并与集合差、扣缓存输入）。
   - 更新 `agy.go` 与 `cursor.go` / `collector.go`：解析 `PLANNER_RESPONSE.step_index`、10 维 `ModelUsage`、检测核验时刻磁盘最末完整 `\n` 行结束偏移置 `TranscriptComplete`，添加 `WithCache` 视图方法。
   - 添加脱敏回归 fixture 文件至 `testdata/`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/adapter/outbound/collector/transcript -run "TestTranscriptV3|TestTranscriptCursorV1AutoRebuilds|TestAgyTranscript|TestClaudeTranscript|TestCodexRollout" && go vet ./...`
   预期：全部通过（含已迁移至 `SchemaVersion=3` 的 `v2_transcript_test.go`），零竞态。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T07): upgrade transcript cursor to v3 with bounded-scan anchors, SourceGen, 10-dim tokens, and Claude/Codex/Agy speed"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：TestTranscriptV3BoundedScanRejectsMidScanShrinkAndStaleIncrementalCandidates / TestTranscriptV3ClaudeAliasBridgingAndCodexUnionDiffAndFullEqualsIncremental | 红：Cursor v3 定界扫描（ScanToCandidate/CommitCandidate/WithMidScanHook/LoadCachedCursor）与五重锚点校验尚未实现 | 绿：T07 提交（14 passed in transcript with -race，含 v2_transcript_test 迁移至 SchemaVersion=3 及 22k 旧日志兼容，go vet 零告警）
 
 ---
 

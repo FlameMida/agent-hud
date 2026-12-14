@@ -289,14 +289,14 @@ func TestTranscriptCursorV1AutoRebuildsAndRedactsSensitiveTargets(t *testing.T) 
 		}
 	}
 
-	// Verify persisted cursor on disk has SchemaVersion=2 and contains NO raw secret/email.
+	// Verify persisted cursor on disk has SchemaVersion=3 and contains NO raw secret/email.
 	cachedRaw, _, ok := fc.Read("transcript", txPath)
 	if !ok {
-		t.Fatalf("expected v2 cursor persisted to cache")
+		t.Fatalf("expected v3 cursor persisted to cache")
 	}
 	cachedStr := string(cachedRaw)
-	if !strings.Contains(cachedStr, `"schemaVersion":2`) {
-		t.Errorf("persisted cursor missing schemaVersion:2: %s", cachedStr)
+	if !strings.Contains(cachedStr, `"schemaVersion":3`) {
+		t.Errorf("persisted cursor missing schemaVersion:3: %s", cachedStr)
 	}
 	for _, secret := range []string{"sk-secret123456", "dev@example.com"} {
 		if strings.Contains(cachedStr, secret) {

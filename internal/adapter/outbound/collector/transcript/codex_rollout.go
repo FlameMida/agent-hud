@@ -46,9 +46,9 @@ func (c *Collector) resolveCodexRolloutPath(threadID string) string {
 	}
 
 	cacheKey := sessionsDir + "\x00" + tid
-	c.rolloutMu.Lock()
-	cachedPath := c.rolloutPaths[cacheKey]
-	c.rolloutMu.Unlock()
+	c.shared.rolloutMu.Lock()
+	cachedPath := c.shared.rolloutPaths[cacheKey]
+	c.shared.rolloutMu.Unlock()
 	if cachedPath != "" && isRegularFileNoEscape(cachedPath, sessionsDir) {
 		return cachedPath
 	}
@@ -94,15 +94,15 @@ func (c *Collector) resolveCodexRolloutPath(threadID string) string {
 	})
 
 	if bestPath != "" {
-		c.rolloutMu.Lock()
-		if c.rolloutPaths == nil {
-			c.rolloutPaths = make(map[string]string)
+		c.shared.rolloutMu.Lock()
+		if c.shared.rolloutPaths == nil {
+			c.shared.rolloutPaths = make(map[string]string)
 		}
-		if len(c.rolloutPaths) >= 64 {
-			clear(c.rolloutPaths)
+		if len(c.shared.rolloutPaths) >= 64 {
+			clear(c.shared.rolloutPaths)
 		}
-		c.rolloutPaths[cacheKey] = bestPath
-		c.rolloutMu.Unlock()
+		c.shared.rolloutPaths[cacheKey] = bestPath
+		c.shared.rolloutMu.Unlock()
 	}
 	return bestPath
 }

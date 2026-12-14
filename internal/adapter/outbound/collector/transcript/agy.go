@@ -192,22 +192,22 @@ func (c *Collector) scanAgySubagents(transcriptPath string, now time.Time) agySu
 		modNano := fi.ModTime().UnixNano()
 		size := fi.Size()
 
-		c.subMu.Lock()
-		cached, hit := c.subCache[full]
-		c.subMu.Unlock()
+		c.shared.subMu.Lock()
+		cached, hit := c.shared.subCache[full]
+		c.shared.subMu.Unlock()
 
 		if !hit || cached.modNano != modNano || cached.size != size {
 			parsed := parseAgySubagentFile(full, modNano, size)
-			c.subParses.Add(1)
-			c.subMu.Lock()
-			if c.subCache == nil {
-				c.subCache = make(map[string]agySubagentCacheEntry)
+			c.shared.subParses.Add(1)
+			c.shared.subMu.Lock()
+			if c.shared.subCache == nil {
+				c.shared.subCache = make(map[string]agySubagentCacheEntry)
 			}
-			if len(c.subCache) >= 128 {
-				clear(c.subCache)
+			if len(c.shared.subCache) >= 128 {
+				clear(c.shared.subCache)
 			}
-			c.subCache[full] = parsed
-			c.subMu.Unlock()
+			c.shared.subCache[full] = parsed
+			c.shared.subMu.Unlock()
 			cached = parsed
 		}
 

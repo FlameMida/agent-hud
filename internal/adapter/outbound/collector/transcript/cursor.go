@@ -2,13 +2,9 @@ package transcript
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
-	"io"
 	"math"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -19,119 +15,219 @@ import (
 )
 
 const (
-	cursorSchemaVersion = 2
+	cursorSchemaVersion = 3
 	prefixHashSize      = 4096
 	maxInspectDetail    = 32
 	maxRecentCompleted  = 32
 	maxSeenCompletedIDs = 256
+	maxAgyStepResponses = 256
 )
 
-// CursorState stores SchemaVersion=2 incremental scan state for a single transcript/rollout file.
+// AgyStepResponse records a parsed Agy main-agent PLANNER_RESPONSE entry for hook step-range matching.
+type AgyStepResponse struct {
+	StepIndex    int    `json:"stepIndex"`
+	HasStepIndex bool   `json:"hasStepIndex,omitempty"`
+	Model        string `json:"model,omitempty"`
+	OutputTokens int64  `json:"outputTokens"`
+	TimestampMs  int64  `json:"timestampMs,omitempty"`
+}
+
+// CursorState stores SchemaVersion=3 incremental scan state for a single transcript/rollout file.
 type CursorState struct {
-	SchemaVersion     int                     `json:"schemaVersion"`
-	Inode             uint64                  `json:"inode"`
-	Offset            int64                   `json:"offset"`
-	PrefixSHA256      string                  `json:"prefixSha256"`
-	InputTokens       int64                   `json:"inputTokens"`
-	OutputTokens      int64                   `json:"outputTokens"`
-	CacheReadTokens   int64                   `json:"cacheReadTokens"`
-	CacheWriteTokens  int64                   `json:"cacheWriteTokens"`
-	TurnDelta         int64                   `json:"turnDelta"`
-	LastSpeedTokSec   float64                 `json:"lastSpeedTokSec"`
-	FirstTimestamp    int64                   `json:"firstTimestamp"`
-	LastTimestamp     int64                   `json:"lastTimestamp"`
-	LastTimestampMs   int64                   `json:"lastTimestampMs"`
-	Compactions       int                     `json:"compactions"`
-	ToolsCompleted    int                     `json:"toolsCompleted,omitempty"`
-	MCPCompleted      int                     `json:"mcpCompleted,omitempty"`
-	MCPErrors         int                     `json:"mcpErrors,omitempty"`
-	AgentsCompleted   int                     `json:"agentsCompleted,omitempty"`
-	ActiveTools       map[string]hud.ToolChip `json:"activeTools,omitempty"`
-	RecentCompleted   []hud.ToolChip          `json:"recentCompleted,omitempty"`
-	SeenCompletedIDs  []string                `json:"seenCompletedIds,omitempty"`
-	AgentRunning      int                     `json:"agentRunning"`
-	AgentTotal        int                     `json:"agentTotal"`
-	AgentRoles        []string                `json:"agentRoles,omitempty"`
-	AgentItems        []hud.AgentItem         `json:"agentItems,omitempty"`
-	AgentIDIndex      map[string]int          `json:"agentIdIndex,omitempty"`
-	TodosDone         int                     `json:"todosDone"`
-	TodosTotal        int                     `json:"todosTotal"`
-	TodoItems         []hud.TaskItem          `json:"todoItems,omitempty"`
-	LatestModel       string                  `json:"latestModel,omitempty"`
-	LatestEffortModel string                  `json:"latestEffortModel,omitempty"`
-	LatestEffort      string                  `json:"latestEffort,omitempty"`
-	LatestContextUsed int64                   `json:"latestContextUsed,omitempty"`
-	SawBYOM           bool                    `json:"sawByom,omitempty"`
+	SchemaVersion     int                            `json:"schemaVersion"`
+	SourceGen         uint64                         `json:"sourceGen"`
+	Inode             uint64                         `json:"inode"`
+	Offset            int64                          `json:"offset"`
+	PrefixSHA256      string                         `json:"prefixSha256,omitempty"`
+	FirstLineSHA256   string                         `json:"firstLineSha256"`
+	Prefix4KSHA256    string                         `json:"prefix4kSha256"`
+	TailWindowSHA256  string                         `json:"tailWindowSha256"`
+	LineOrdinal       int64                          `json:"lineOrdinal,omitempty"`
+	InputTokens       int64                          `json:"inputTokens"`
+	OutputTokens      int64                          `json:"outputTokens"`
+	CacheReadTokens   int64                          `json:"cacheReadTokens"`
+	CacheWriteTokens  int64                          `json:"cacheWriteTokens"`
+	TurnDelta         int64                          `json:"turnDelta"`
+	LastSpeedTokSec   float64                        `json:"lastSpeedTokSec"`
+	FirstTimestamp    int64                          `json:"firstTimestamp"`
+	LastTimestamp     int64                          `json:"lastTimestamp"`
+	LastTimestampMs   int64                          `json:"lastTimestampMs"`
+	Compactions       int                            `json:"compactions"`
+	ToolsCompleted    int                            `json:"toolsCompleted,omitempty"`
+	MCPCompleted      int                            `json:"mcpCompleted,omitempty"`
+	MCPErrors         int                            `json:"mcpErrors,omitempty"`
+	AgentsCompleted   int                            `json:"agentsCompleted,omitempty"`
+	ActiveTools       map[string]hud.ToolChip        `json:"activeTools,omitempty"`
+	RecentCompleted   []hud.ToolChip                 `json:"recentCompleted,omitempty"`
+	SeenCompletedIDs  []string                       `json:"seenCompletedIds,omitempty"`
+	AgentRunning      int                            `json:"agentRunning"`
+	AgentTotal        int                            `json:"agentTotal"`
+	AgentRoles        []string                       `json:"agentRoles,omitempty"`
+	AgentItems        []hud.AgentItem                `json:"agentItems,omitempty"`
+	AgentIDIndex      map[string]int                 `json:"agentIdIndex,omitempty"`
+	TodosDone         int                            `json:"todosDone"`
+	TodosTotal        int                            `json:"todosTotal"`
+	TodoItems         []hud.TaskItem                 `json:"todoItems,omitempty"`
+	LatestModel       string                         `json:"latestModel,omitempty"`
+	LatestEffortModel string                         `json:"latestEffortModel,omitempty"`
+	LatestEffort      string                         `json:"latestEffort,omitempty"`
+	LatestContextUsed int64                          `json:"latestContextUsed,omitempty"`
+	SawBYOM           bool                           `json:"sawByom,omitempty"`
+	ModelUsage        map[string]hud.ModelTokenUsage `json:"modelUsage,omitempty"`
+	ClaudeCostState   *ClaudeCostState               `json:"claudeCostState,omitempty"`
+	SpeedSamples      []hud.SpeedSample              `json:"speedSamples,omitempty"`
+	InFlightStartMs   int64                          `json:"inFlightStartMs,omitempty"`
+	AgyStepResponses  []AgyStepResponse              `json:"agyStepResponses,omitempty"`
+	ClaudeTrack       *claudeTrackState              `json:"claudeTrack,omitempty"`
+	Codex             *codexRolloutState             `json:"codex,omitempty"`
 }
 
-func newEmptyCursor(inode uint64, prefixSHA string) CursorState {
+func newEmptyCursor(inode uint64, head HeadAnchor, tailSHA string) CursorState {
 	return CursorState{
-		SchemaVersion: cursorSchemaVersion,
-		Inode:         inode,
-		PrefixSHA256:  prefixSHA,
-		ActiveTools:   make(map[string]hud.ToolChip),
-		AgentIDIndex:  make(map[string]int),
+		SchemaVersion:    cursorSchemaVersion,
+		SourceGen:        1,
+		Inode:            inode,
+		PrefixSHA256:     head.Prefix4KSHA256,
+		FirstLineSHA256:  head.FirstLineSHA256,
+		Prefix4KSHA256:   head.Prefix4KSHA256,
+		TailWindowSHA256: tailSHA,
+		ActiveTools:      make(map[string]hud.ToolChip),
+		AgentIDIndex:     make(map[string]int),
+		ModelUsage:       make(map[string]hud.ModelTokenUsage),
 	}
 }
 
-func computePrefixSHA256(f *os.File, fileSize int64) (string, error) {
-	n := int64(prefixHashSize)
-	if fileSize < n {
-		n = fileSize
+func (cs CursorState) clone() CursorState {
+	out := cs
+	if cs.ActiveTools != nil {
+		out.ActiveTools = make(map[string]hud.ToolChip, len(cs.ActiveTools))
+		for k, v := range cs.ActiveTools {
+			out.ActiveTools[k] = v
+		}
 	}
-	if n <= 0 {
-		sum := sha256.Sum256(nil)
-		return hex.EncodeToString(sum[:]), nil
+	if cs.RecentCompleted != nil {
+		out.RecentCompleted = append([]hud.ToolChip(nil), cs.RecentCompleted...)
 	}
-	buf := make([]byte, n)
-	readN, err := f.ReadAt(buf, 0)
-	if err != nil && err != io.EOF {
-		return "", err
+	if cs.SeenCompletedIDs != nil {
+		out.SeenCompletedIDs = append([]string(nil), cs.SeenCompletedIDs...)
 	}
-	sum := sha256.Sum256(buf[:readN])
-	return hex.EncodeToString(sum[:]), nil
-}
-
-func canResumeCursor(cur CursorState, f *os.File, fileSize int64, inode uint64, prefixSHA string) bool {
-	// Legacy v1 cursors (SchemaVersion != 2) always trigger a clean v2 full rescan.
-	if cur.SchemaVersion != cursorSchemaVersion {
-		return false
+	if cs.AgentRoles != nil {
+		out.AgentRoles = append([]string(nil), cs.AgentRoles...)
 	}
-	if cur.Offset <= 0 || cur.Offset > fileSize {
-		return false
+	if cs.AgentItems != nil {
+		out.AgentItems = append([]hud.AgentItem(nil), cs.AgentItems...)
 	}
-	if inode != 0 && cur.Inode != 0 && cur.Inode != inode {
-		return false
+	if cs.AgentIDIndex != nil {
+		out.AgentIDIndex = make(map[string]int, len(cs.AgentIDIndex))
+		for k, v := range cs.AgentIDIndex {
+			out.AgentIDIndex[k] = v
+		}
 	}
-	if cur.PrefixSHA256 == "" || cur.PrefixSHA256 != prefixSHA {
-		return false
+	if cs.TodoItems != nil {
+		out.TodoItems = append([]hud.TaskItem(nil), cs.TodoItems...)
 	}
-	var prev [1]byte
-	if _, err := f.ReadAt(prev[:], cur.Offset-1); err != nil || prev[0] != '\n' {
-		return false
+	if cs.ModelUsage != nil {
+		out.ModelUsage = make(map[string]hud.ModelTokenUsage, len(cs.ModelUsage))
+		for k, v := range cs.ModelUsage {
+			out.ModelUsage[k] = v
+		}
 	}
-	return true
+	if cs.ClaudeCostState != nil {
+		cp := *cs.ClaudeCostState
+		out.ClaudeCostState = &cp
+	}
+	if cs.SpeedSamples != nil {
+		out.SpeedSamples = append([]hud.SpeedSample(nil), cs.SpeedSamples...)
+	}
+	if cs.AgyStepResponses != nil {
+		out.AgyStepResponses = append([]AgyStepResponse(nil), cs.AgyStepResponses...)
+	}
+	if cs.ClaudeTrack != nil {
+		ct := &claudeTrackState{
+			PendingAPIReqMs: cs.ClaudeTrack.PendingAPIReqMs,
+		}
+		if cs.ClaudeTrack.APIRequests != nil {
+			ct.APIRequests = make(map[string]int64, len(cs.ClaudeTrack.APIRequests))
+			for k, v := range cs.ClaudeTrack.APIRequests {
+				ct.APIRequests[k] = v
+			}
+		}
+		if cs.ClaudeTrack.APIRequestOrder != nil {
+			ct.APIRequestOrder = append([]string(nil), cs.ClaudeTrack.APIRequestOrder...)
+		}
+		if cs.ClaudeTrack.Messages != nil {
+			ct.Messages = make(map[string]*claudeTrackedMsg, len(cs.ClaudeTrack.Messages))
+			for k, v := range cs.ClaudeTrack.Messages {
+				if v != nil {
+					cp := *v
+					ct.Messages[k] = &cp
+				}
+			}
+		}
+		if cs.ClaudeTrack.MessageOrder != nil {
+			ct.MessageOrder = append([]string(nil), cs.ClaudeTrack.MessageOrder...)
+		}
+		if cs.ClaudeTrack.Aliases != nil {
+			ct.Aliases = make(map[string]string, len(cs.ClaudeTrack.Aliases))
+			for k, v := range cs.ClaudeTrack.Aliases {
+				ct.Aliases[k] = v
+			}
+		}
+		out.ClaudeTrack = ct
+	}
+	if cs.Codex != nil {
+		cx := *cs.Codex
+		if cs.Codex.SeenResponseIDs != nil {
+			cx.SeenResponseIDs = append([]string(nil), cs.Codex.SeenResponseIDs...)
+		}
+		if cs.Codex.TurnGenIntervals != nil {
+			cx.TurnGenIntervals = append([]timeInterval(nil), cs.Codex.TurnGenIntervals...)
+		}
+		if cs.Codex.TurnToolIntervals != nil {
+			cx.TurnToolIntervals = append([]timeInterval(nil), cs.Codex.TurnToolIntervals...)
+		}
+		if cs.Codex.TurnOpenTools != nil {
+			cx.TurnOpenTools = make(map[string]int64, len(cs.Codex.TurnOpenTools))
+			for k, v := range cs.Codex.TurnOpenTools {
+				cx.TurnOpenTools[k] = v
+			}
+		}
+		out.Codex = &cx
+	}
+	return out
 }
 
 type rawTranscriptLine struct {
-	Type            string          `json:"type"`
-	Subtype         string          `json:"subtype"`
-	Timestamp       jsontext.Value  `json:"timestamp"`
-	CreatedAt       jsontext.Value  `json:"created_at"`
-	Model           string          `json:"model"`
-	Effort          string          `json:"effort"`
-	PerTurnEffort   string          `json:"perTurnEffort"`
-	PerTurnEffortSn string          `json:"per_turn_effort"`
-	DurationMs      float64         `json:"duration_ms"`
-	ElapsedMs       float64         `json:"elapsed_ms"`
-	InputTokens     int64           `json:"input_tokens"`
-	OutputTokens    int64           `json:"output_tokens"`
-	CacheReadToks   int64           `json:"cache_read_tokens"`
-	CacheWriteToks  int64           `json:"cache_write_tokens"`
-	ToolCalls       []agyToolCall   `json:"tool_calls"`
-	Usage           *usageBlock     `json:"usage"`
-	Payload         *codexPayload   `json:"payload"`
-	Message         *transcriptMsg  `json:"message"`
+	Type                           string          `json:"type"`
+	Subtype                        string          `json:"subtype"`
+	ID                             string          `json:"id"`
+	UUID                           string          `json:"uuid"`
+	RequestRef                     string          `json:"requestRef"`
+	RequestID                      string          `json:"requestId"`
+	APIBlockIndex                  *int            `json:"apiBlockIndex"`
+	ThinkingDurationMs             int64           `json:"thinkingDurationMs"`
+	IsAPIErrorMessage              bool            `json:"isApiErrorMessage"`
+	TotalCostUSD                   float64         `json:"totalCostUSD"`
+	TotalAPIDurationWithoutRetries int64           `json:"totalAPIDurationWithoutRetries"`
+	HasUnknownModelCost            bool            `json:"hasUnknownModelCost"`
+	Ordinal                        int64           `json:"ordinal"`
+	StepIndex                      *int            `json:"step_index"`
+	Timestamp                      jsontext.Value  `json:"timestamp"`
+	CreatedAt                      jsontext.Value  `json:"created_at"`
+	Model                          string          `json:"model"`
+	Effort                         string          `json:"effort"`
+	PerTurnEffort                  string          `json:"perTurnEffort"`
+	PerTurnEffortSn                string          `json:"per_turn_effort"`
+	DurationMs                     float64         `json:"duration_ms"`
+	ElapsedMs                      float64         `json:"elapsed_ms"`
+	InputTokens                    int64           `json:"input_tokens"`
+	OutputTokens                   int64           `json:"output_tokens"`
+	CacheReadToks                  int64           `json:"cache_read_tokens"`
+	CacheWriteToks                 int64           `json:"cache_write_tokens"`
+	ToolCalls                      []agyToolCall   `json:"tool_calls"`
+	Usage                          *usageBlock     `json:"usage"`
+	Payload                        *codexPayload   `json:"payload"`
+	Message                        *transcriptMsg  `json:"message"`
 }
 
 type agyToolCall struct {
@@ -139,19 +235,52 @@ type agyToolCall struct {
 	Args jsontext.Value `json:"args"`
 }
 
+type codexTokenUsage struct {
+	InputTokens           int64 `json:"input_tokens"`
+	CachedInputTokens     int64 `json:"cached_input_tokens"`
+	CacheWriteInputTokens int64 `json:"cache_write_input_tokens"`
+	OutputTokens          int64 `json:"output_tokens"`
+	ReasoningOutputTokens int64 `json:"reasoning_output_tokens"`
+	TotalTokens           int64 `json:"total_tokens"`
+}
+
+type codexTokenCountInfo struct {
+	TotalTokenUsage *codexTokenUsage `json:"total_token_usage"`
+	LastTokenUsage  *codexTokenUsage `json:"last_token_usage"`
+}
+
+type codexCompletedItem struct {
+	Type        string         `json:"type"`
+	StartedAt   jsontext.Value `json:"started_at"`
+	CompletedAt jsontext.Value `json:"completed_at"`
+}
+
 type codexPayload struct {
-	Type      string         `json:"type"`
-	Name      string         `json:"name"`
-	CallID    string         `json:"call_id"`
-	Arguments jsontext.Value `json:"arguments"`
-	Input     jsontext.Value `json:"input"`
-	Output    jsontext.Value `json:"output"`
-	IsError   bool           `json:"is_error"`
+	Type                        string               `json:"type"`
+	ID                          string               `json:"id"`
+	ModelProvider               string               `json:"model_provider"`
+	SubagentHistoryStartOrdinal int64                `json:"subagent_history_start_ordinal"`
+	TurnID                      string               `json:"turn_id"`
+	Model                       string               `json:"model"`
+	ResponseID                  string               `json:"response_id"`
+	Usage                       *codexTokenUsage     `json:"usage"`
+	TurnTokenUsage              *codexTokenUsage     `json:"turn_token_usage"`
+	ThreadTokenUsage            *codexTokenUsage     `json:"thread_token_usage"`
+	Info                        *codexTokenCountInfo `json:"info"`
+	Item                        *codexCompletedItem  `json:"item"`
+	Name                        string               `json:"name"`
+	CallID                      string               `json:"call_id"`
+	Arguments                   jsontext.Value       `json:"arguments"`
+	Input                       jsontext.Value       `json:"input"`
+	Output                      jsontext.Value       `json:"output"`
+	IsError                     bool                 `json:"is_error"`
 }
 
 type transcriptMsg struct {
+	ID              string         `json:"id"`
 	Role            string         `json:"role"`
 	Model           string         `json:"model"`
+	StopReason      string         `json:"stop_reason"`
 	Effort          string         `json:"effort"`
 	PerTurnEffort   string         `json:"perTurnEffort"`
 	PerTurnEffortSn string         `json:"per_turn_effort"`
@@ -159,11 +288,17 @@ type transcriptMsg struct {
 	Content         jsontext.Value `json:"content"`
 }
 
+type cacheCreationBreakdown struct {
+	Ephemeral5mInputTokens int64 `json:"ephemeral_5m_input_tokens"`
+	Ephemeral1hInputTokens int64 `json:"ephemeral_1h_input_tokens"`
+}
+
 type usageBlock struct {
-	InputTokens              int64 `json:"input_tokens"`
-	OutputTokens             int64 `json:"output_tokens"`
-	CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
-	CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+	InputTokens              int64                   `json:"input_tokens"`
+	OutputTokens             int64                   `json:"output_tokens"`
+	CacheReadInputTokens     int64                   `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int64                   `json:"cache_creation_input_tokens"`
+	CacheCreation            *cacheCreationBreakdown `json:"cache_creation"`
 }
 
 type contentBlock struct {
@@ -173,13 +308,21 @@ type contentBlock struct {
 	ToolUseID string         `json:"tool_use_id"`
 	IsError   bool           `json:"is_error"`
 	Input     jsontext.Value `json:"input"`
+	Text      string         `json:"text"`
+	Thinking  string         `json:"thinking"`
+	Signature string         `json:"signature"`
 }
 
 func (cs *CursorState) applyLine(line []byte) {
+	cs.applyLineWithContext(line, "")
+}
+
+func (cs *CursorState) applyLineWithContext(line []byte, expectedSessionID string) {
 	trimmed := bytes.TrimSpace(line)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return
 	}
+	cs.LineOrdinal++
 	if cs.ActiveTools == nil {
 		cs.ActiveTools = make(map[string]hud.ToolChip)
 	}
@@ -190,6 +333,11 @@ func (cs *CursorState) applyLine(line []byte) {
 	var rec rawTranscriptLine
 	if err := json.Unmarshal(trimmed, &rec); err != nil {
 		return
+	}
+
+	lineOrd := rec.Ordinal
+	if lineOrd <= 0 {
+		lineOrd = cs.LineOrdinal
 	}
 
 	// Track millisecond and second timestamps.
@@ -215,15 +363,24 @@ func (cs *CursorState) applyLine(line []byte) {
 		cs.Compactions++
 	}
 
+	// Claude api-request & cost-state lines.
+	if strings.EqualFold(rec.Type, "api-request") || strings.EqualFold(rec.Type, "api_request") {
+		cs.applyClaudeAPIRequest(&rec, tsMs)
+		return
+	}
+	if strings.EqualFold(rec.Type, "cost-state") || strings.EqualFold(rec.Type, "cost_state") {
+		cs.applyClaudeCostState(&rec, tsMs)
+		return
+	}
+
 	// Agy top-level PLANNER_RESPONSE line.
 	if strings.EqualFold(rec.Type, "PLANNER_RESPONSE") {
 		cs.applyAgyPlannerResponse(&rec, tsMs)
 		return
 	}
 
-	// Codex persisted rollout lines (response_item / event_msg).
-	if (rec.Type == "response_item" || rec.Type == "event_msg") && rec.Payload != nil {
-		cs.applyCodexRolloutEvent(rec.Type, rec.Payload, tsMs)
+	// Codex persisted rollout lines (session_meta, turn_context, token_usage_record, response_item, event_msg).
+	if cs.applyCodexLine(&rec, tsMs, lineOrd, expectedSessionID) {
 		return
 	}
 
@@ -263,117 +420,129 @@ func (cs *CursorState) applyLine(line []byte) {
 		}
 	}
 
-	// Token usage.
-	u := rec.Usage
-	if u == nil && rec.Message != nil {
-		u = rec.Message.Usage
+	var blocks []contentBlock
+	if rec.Message != nil {
+		blocks = parseContentBlocks(rec.Message.Content)
 	}
-	if u != nil {
-		cs.InputTokens += u.InputTokens
-		cs.OutputTokens += u.OutputTokens
-		cs.CacheReadTokens += u.CacheReadInputTokens
-		cs.CacheWriteTokens += u.CacheCreationInputTokens
-		ctxUsed := u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens
-		if ctxUsed > 0 {
-			cs.LatestContextUsed = ctxUsed
+
+	// Claude assistant usage, alias bridging, 10-dim dual-bucket ModelUsage, and speed/TTFT.
+	if isAssistant {
+		cs.applyClaudeAssistantUsageAndSpeed(&rec, blocks, turnModel, tsMs)
+	} else {
+		// Non-assistant line with top-level/message usage (legacy fallback).
+		u := rec.Usage
+		if u == nil && rec.Message != nil {
+			u = rec.Message.Usage
 		}
-		turnTot := u.InputTokens + u.OutputTokens
-		if turnTot > 0 {
-			cs.TurnDelta = turnTot
-		}
-		durMs := rec.DurationMs
-		if durMs <= 0 {
-			durMs = rec.ElapsedMs
-		}
-		if u.OutputTokens > 0 && durMs > 0 {
-			cs.LastSpeedTokSec = float64(u.OutputTokens) / (durMs / 1000.0)
+		if u != nil {
+			vec := claudeUsageToVector(u)
+			cs.InputTokens += vec.UncachedInput
+			cs.OutputTokens += vec.Output
+			cs.CacheReadTokens += vec.CacheRead
+			cs.CacheWriteTokens += vec.CacheWrite5m + vec.CacheWrite1h
+			prompt := vec.UncachedInput + vec.CacheRead + vec.CacheWrite5m + vec.CacheWrite1h
+			if prompt > 0 {
+				cs.LatestContextUsed = prompt
+			}
+			if turnTot := vec.UncachedInput + vec.Output; turnTot > 0 {
+				cs.TurnDelta = turnTot
+			}
+			model := turnModel
+			if model == "" {
+				model = cs.LatestModel
+			}
+			cs.addModelUsageVector(model, prompt > longContextThresholdTokens, vec)
+			durMs := rec.DurationMs
+			if durMs <= 0 {
+				durMs = rec.ElapsedMs
+			}
+			if vec.Output > 0 && durMs > 0 {
+				cs.LastSpeedTokSec = float64(vec.Output) / (durMs / 1000.0)
+			}
 		}
 	}
 
 	// Tool uses, tool results, subagents, todos, and MCP errors inside message.content[].
-	if rec.Message != nil && len(rec.Message.Content) > 0 && rec.Message.Content[0] == '[' {
-		var blocks []contentBlock
-		if err := json.Unmarshal(rec.Message.Content, &blocks); err == nil {
-			for _, blk := range blocks {
-				switch blk.Type {
-				case "tool_use":
-					id := strings.TrimSpace(blk.ID)
-					if id == "" {
-						id = blk.Name
+	if len(blocks) > 0 {
+		for _, blk := range blocks {
+			switch blk.Type {
+			case "tool_use":
+				id := strings.TrimSpace(blk.ID)
+				if id == "" {
+					id = blk.Name
+				}
+				dispName, isMCP, cat := classifyTranscriptTool(blk.Name, blk.Input)
+				target := extractToolTarget(blk.Name, blk.Input)
+				cs.ActiveTools[id] = hud.ToolChip{
+					ID:              id,
+					Name:            dispName,
+					Target:          target,
+					Running:         true,
+					StartedAtUnixMs: tsMs,
+					IsMCP:           isMCP,
+					Category:        cat,
+				}
+				if cat == "agent" {
+					cs.AgentTotal++
+					cs.AgentRunning++
+					role := layout.RedactSensitive(extractField(blk.Input, "role", "subagent_type", "description"))
+					if role != "" {
+						cs.AgentRoles = appendUniqueLimited(cs.AgentRoles, role, 3)
 					}
-					dispName, isMCP, cat := classifyTranscriptTool(blk.Name, blk.Input)
-					target := extractToolTarget(blk.Name, blk.Input)
-					cs.ActiveTools[id] = hud.ToolChip{
-						ID:              id,
-						Name:            dispName,
-						Target:          target,
-						Running:         true,
-						StartedAtUnixMs: tsMs,
-						IsMCP:           isMCP,
-						Category:        cat,
-					}
-					if cat == "agent" {
-						cs.AgentTotal++
-						cs.AgentRunning++
-						role := layout.RedactSensitive(extractField(blk.Input, "role", "subagent_type", "description"))
-						if role != "" {
-							cs.AgentRoles = appendUniqueLimited(cs.AgentRoles, role, 3)
+					if len(cs.AgentItems) < maxInspectDetail {
+						itemRole := role
+						if itemRole == "" {
+							itemRole = dispName
 						}
-						if len(cs.AgentItems) < maxInspectDetail {
-							itemRole := role
-							if itemRole == "" {
-								itemRole = dispName
-							}
-							cs.AgentIDIndex[id] = len(cs.AgentItems)
-							cs.AgentItems = append(cs.AgentItems, hud.AgentItem{
-								Role:    itemRole,
-								Running: true,
-							})
-						}
+						cs.AgentIDIndex[id] = len(cs.AgentItems)
+						cs.AgentItems = append(cs.AgentItems, hud.AgentItem{
+							Role:    itemRole,
+							Running: true,
+						})
 					}
-					if strings.EqualFold(blk.Name, "TodoWrite") {
-						done, total, items := extractTodoDetails(blk.Input)
-						if total > 0 {
-							cs.TodosDone = done
-							cs.TodosTotal = total
-							cs.TodoItems = items
-						}
+				}
+				if strings.EqualFold(blk.Name, "TodoWrite") {
+					done, total, items := extractTodoDetails(blk.Input)
+					if total > 0 {
+						cs.TodosDone = done
+						cs.TodosTotal = total
+						cs.TodoItems = items
 					}
+				}
 
-				case "tool_result":
-					if active, ok := cs.ActiveTools[blk.ToolUseID]; ok {
-						delete(cs.ActiveTools, blk.ToolUseID)
-						durMs := int64(0)
-						if tsMs > 0 && active.StartedAtUnixMs > 0 && tsMs >= active.StartedAtUnixMs {
-							durMs = tsMs - active.StartedAtUnixMs
-						}
-						doneChip := hud.ToolChip{
-							ID:                blk.ToolUseID,
-							Name:              active.Name,
-							Target:            active.Target,
-							Running:           false,
-							DurationMs:        durMs,
-							StartedAtUnixMs:   active.StartedAtUnixMs,
-							CompletedAtUnixMs: tsMs,
-							HasError:          blk.IsError,
-							IsMCP:             active.IsMCP,
-							Category:          active.Category,
-						}
-						cs.recordCompletedChip(doneChip)
-						if active.Category == "agent" {
-							if cs.AgentRunning > 0 {
-								cs.AgentRunning--
-							}
-							if idx, ok := cs.AgentIDIndex[blk.ToolUseID]; ok {
-								if idx >= 0 && idx < len(cs.AgentItems) {
-									cs.AgentItems[idx].Running = false
-								}
-								delete(cs.AgentIDIndex, blk.ToolUseID)
-							}
-						}
-					} else if blk.IsError && strings.HasPrefix(strings.ToLower(blk.Name), "mcp__") {
-						cs.MCPErrors++
+			case "tool_result":
+				if active, ok := cs.ActiveTools[blk.ToolUseID]; ok {
+					delete(cs.ActiveTools, blk.ToolUseID)
+					durMs := int64(0)
+					if tsMs > 0 && active.StartedAtUnixMs > 0 && tsMs >= active.StartedAtUnixMs {
+						durMs = tsMs - active.StartedAtUnixMs
 					}
+					doneChip := hud.ToolChip{
+						ID:                blk.ToolUseID,
+						Name:              active.Name,
+						Target:            active.Target,
+						Running:           false,
+						DurationMs:        durMs,
+						StartedAtUnixMs:   active.StartedAtUnixMs,
+						CompletedAtUnixMs: tsMs,
+						HasError:          blk.IsError,
+						IsMCP:             active.IsMCP,
+						Category:          active.Category,
+					}
+					cs.recordCompletedChip(doneChip)
+					if active.Category == "agent" {
+						if cs.AgentRunning > 0 {
+							cs.AgentRunning--
+						}
+						if idx, ok := cs.AgentIDIndex[blk.ToolUseID]; ok {
+							if idx >= 0 && idx < len(cs.AgentItems) {
+								cs.AgentItems[idx].Running = false
+							}
+							delete(cs.AgentIDIndex, blk.ToolUseID)
+						}
+					}
+				} else if blk.IsError && strings.HasPrefix(strings.ToLower(blk.Name), "mcp__") {
+					cs.MCPErrors++
 				}
 			}
 		}
@@ -381,22 +550,53 @@ func (cs *CursorState) applyLine(line []byte) {
 }
 
 func (cs *CursorState) applyAgyPlannerResponse(rec *rawTranscriptLine, tsMs int64) {
-	if model := strings.TrimSpace(rec.Model); model != "" {
+	model := strings.TrimSpace(rec.Model)
+	if model != "" {
 		cs.LatestModel = model
 		if strings.Contains(strings.ToLower(model), "byom") {
 			cs.SawBYOM = true
 		}
+	} else {
+		model = cs.LatestModel
 	}
-	cs.InputTokens += rec.InputTokens
-	cs.OutputTokens += rec.OutputTokens
-	cs.CacheReadTokens += rec.CacheReadToks
-	cs.CacheWriteTokens += rec.CacheWriteToks
-	ctxUsed := rec.InputTokens + rec.CacheReadToks + rec.CacheWriteToks
+	inTok := maxInt64(0, rec.InputTokens)
+	outTok := maxInt64(0, rec.OutputTokens)
+	cacheRead := maxInt64(0, rec.CacheReadToks)
+	cacheWrite := maxInt64(0, rec.CacheWriteToks)
+
+	cs.InputTokens += inTok
+	cs.OutputTokens += outTok
+	cs.CacheReadTokens += cacheRead
+	cs.CacheWriteTokens += cacheWrite
+	ctxUsed := inTok + cacheRead + cacheWrite
 	if ctxUsed > 0 {
 		cs.LatestContextUsed = ctxUsed
 	}
-	if turnTot := rec.InputTokens + rec.OutputTokens; turnTot > 0 {
+	if turnTot := inTok + outTok; turnTot > 0 {
 		cs.TurnDelta = turnTot
+	}
+
+	// Accumulate 10-dim dual-bucket ModelUsage (frozen at parse time).
+	cs.addModelUsageVector(model, ctxUsed > longContextThresholdTokens, hud.TokenPricingVector{
+		UncachedInput: inTok,
+		Output:        outTok,
+		CacheRead:     cacheRead,
+		CacheWrite5m:  cacheWrite,
+	})
+
+	// Record PLANNER_RESPONSE step_index metadata for Agy Hook invocation-range matching.
+	stepResp := AgyStepResponse{
+		Model:        model,
+		OutputTokens: outTok,
+		TimestampMs:  tsMs,
+	}
+	if rec.StepIndex != nil {
+		stepResp.StepIndex = *rec.StepIndex
+		stepResp.HasStepIndex = true
+	}
+	cs.AgyStepResponses = append(cs.AgyStepResponses, stepResp)
+	if len(cs.AgyStepResponses) > maxAgyStepResponses {
+		cs.AgyStepResponses = append([]AgyStepResponse(nil), cs.AgyStepResponses[len(cs.AgyStepResponses)-maxAgyStepResponses:]...)
 	}
 
 	// Non-hook fallback activity counts from PLANNER_RESPONSE.tool_calls[].
@@ -510,11 +710,47 @@ func appendBoundedString(list []string, val string, max int) []string {
 }
 
 func (cs *CursorState) applyToState(state *hud.CanonicalState, sub agySubagentSummary, now time.Time) {
+	// Reject mismatched Codex rollout thread files without polluting state.
+	if cs.Codex != nil && cs.Codex.SessionMismatch {
+		return
+	}
+
 	totalIn := cs.InputTokens + sub.inTokens
 	totalOut := cs.OutputTokens + sub.outTokens
 	totalAll := totalIn + totalOut
 
-	if totalAll > 0 || cs.CacheReadTokens > 0 || cs.LastSpeedTokSec > 0 {
+	// Compute unified SpeedInfo from recorded samples & in-flight state.
+	var speedInfo *hud.SpeedInfo
+	if len(cs.SpeedSamples) > 0 || cs.InFlightStartMs > 0 {
+		speedInfo = hud.ComputeSpeedSummary(cs.SpeedSamples, nil, cs.InFlightStartMs, now.UnixMilli())
+	}
+	if speedInfo != nil {
+		state.Speed = speedInfo
+	}
+
+	// Populate 10-dim dual-bucket ModelUsage.
+	if len(cs.ModelUsage) > 0 {
+		mu := make(map[string]hud.ModelTokenUsage, len(cs.ModelUsage))
+		for k, v := range cs.ModelUsage {
+			mu[k] = v
+		}
+		state.ModelUsage = mu
+	}
+
+	// Backfill Claude cost-state if present and host didn't already report higher-trust cost.
+	if cs.ClaudeCostState != nil && cs.ClaudeCostState.Present && !cs.ClaudeCostState.HasUnknownModelCost && cs.ClaudeCostState.TotalCostUSD > 0 {
+		if state.Cost == nil || !state.Cost.HasSession {
+			if state.Cost == nil {
+				state.Cost = &hud.CostInfo{}
+			}
+			state.Cost.SessionUSD = cs.ClaudeCostState.TotalCostUSD
+			state.Cost.HasSession = true
+			state.Cost.Source = "host"
+			state.Cost.TrustTier = 3
+		}
+	}
+
+	if totalAll > 0 || cs.CacheReadTokens > 0 || cs.LastSpeedTokSec > 0 || (speedInfo != nil && speedInfo.CurrentTokSec > 0) {
 		if state.Tokens == nil {
 			state.Tokens = &hud.TokenStats{}
 		}
@@ -526,7 +762,9 @@ func (cs *CursorState) applyToState(state *hud.CanonicalState, sub agySubagentSu
 		if cs.TurnDelta > 0 {
 			state.Tokens.TurnDelta = cs.TurnDelta
 		}
-		if cs.LastSpeedTokSec > 0 {
+		if speedInfo != nil && speedInfo.CurrentTokSec > 0 {
+			state.Tokens.SpeedTokSec = speedInfo.CurrentTokSec
+		} else if cs.LastSpeedTokSec > 0 {
 			state.Tokens.SpeedTokSec = cs.LastSpeedTokSec
 		}
 		if cs.CacheReadTokens > 0 {
