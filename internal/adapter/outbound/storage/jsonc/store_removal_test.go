@@ -1,6 +1,7 @@
 package jsonc
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -402,5 +403,135 @@ func TestStoreSaveDraftTakesAnEmptiedObjectWithTheSetting(t *testing.T) {
 	profile, _, err := store.LoadEffective(t.TempDir(), "")
 	if err != nil || len(profile.Layout.Rows) != 1 {
 		t.Fatalf("LoadEffective after the swap: %+v err=%v", profile.Layout, err)
+	}
+}
+
+// TestStoreSaveDraftEditsAndRemovesInOneSave: a Config Studio save often changes one setting and
+// clears the last one of a group at the same time. The save must write the file, and the check of
+// what the document means must stay with the removals. It used to be decided by comparing a count
+// of pointers (the removed settings plus the objects that went with them) with a count of
+// operations, which are the same number exactly when the draft changes as many settings as the
+// removals empty objects: the check then ran on a document that holds the edit and refused the save
+// with "removing ... would change what the document means". One change plus one emptied object is
+// the common shape in the Studio (change any field, then take the padding down to 0). The other
+// rows are the shapes in which the two counts collide as well, and the rows at the end are pure
+// removals that prune nothing; their count never collided, so the check was skipped for them.
+func TestStoreSaveDraftEditsAndRemovesInOneSave(t *testing.T) {
+	for _, eol := range []struct{ name, crlf string }{{"LF", ""}, {"CRLF", "\r"}} {
+		for _, tc := range []struct {
+			name string
+			in   string
+			mut  func(p *config.Profile)
+			want string
+		}{
+			// One change, one removal, one object gone: the finding.
+			{"one change and one emptied object",
+				"{\n  \"locale\": \"en\", // lang\n  \"layout\": {\n    \"horizontalPadding\": 2\n  }\n}\n",
+				func(p *config.Profile) { p.Locale = "ja"; p.Layout.HorizontalPadding = 0 },
+				"{\n  \"locale\": \"ja\", // lang\n}\n"},
+			// One change, two removals, one object gone: 3 pointers against 3 operations.
+			{"one change, two removals and one emptied object",
+				"{\n  \"locale\": \"en\",\n  \"hudLocale\": \"ja\",\n  \"layout\": {\n    \"horizontalPadding\": 2\n  }\n}\n",
+				func(p *config.Profile) { p.Locale = "ja"; p.HUDLocale = ""; p.Layout.HorizontalPadding = 0 },
+				"{\n  \"locale\": \"ja\"\n}\n"},
+			// Two changes, one removal, two objects gone: 3 pointers against 3 operations.
+			{"two changes, one removal and two emptied objects",
+				"{\n  \"locale\": \"en\",\n  \"hudLocale\": \"ja\",\n  \"thresholds\": {\n    \"context\": {\n      \"warn\": 70\n    }\n  }\n}\n",
+				func(p *config.Profile) { p.Locale = "ja"; p.HUDLocale = "en"; p.Thresholds.Context.Warn = 0 },
+				"{\n  \"locale\": \"ja\",\n  \"hudLocale\": \"en\"\n}\n"},
+			// The same inside a host override, where the pointers are one level deeper.
+			{"one change and one emptied object in a host override",
+				"{\n  \"locale\": \"en\",\n  \"hostOverrides\": {\n    \"kimi\": {\n      \"preset\": \"full\",\n      \"layout\": {\n        \"horizontalPadding\": 2\n      }\n    }\n  }\n}\n",
+				func(p *config.Profile) {
+					override := config.CloneProfile(*p.HostOverrides["kimi"])
+					override.Preset = "minimal"
+					override.Layout.HorizontalPadding = 0
+					p.HostOverrides["kimi"] = &override
+				},
+				"{\n  \"locale\": \"en\",\n  \"hostOverrides\": {\n    \"kimi\": {\n      \"preset\": \"minimal\"\n    }\n  }\n}\n"},
+			// A removal of a setting whose object keeps a comment prunes nothing: the check runs,
+			// and the document means what it meant minus the setting.
+			{"a pure removal whose object keeps a comment",
+				"{\n  \"locale\": \"en\",\n  \"layout\": { // keep\n    \"horizontalPadding\": 2\n  }\n}\n",
+				func(p *config.Profile) { p.Layout.HorizontalPadding = 0 },
+				"{\n  \"locale\": \"en\",\n  \"layout\": { // keep\n  }\n}\n"},
+			// A top-level setting has no object to prune. The comma behind the comment on locale's
+			// line stays where it was, behind the removed setting, as in every other removal.
+			{"a pure removal of a top-level setting",
+				"{\n  \"locale\": \"en\", // lang\n  \"hudLocale\": \"ja\"\n}\n",
+				func(p *config.Profile) { p.HUDLocale = "" },
+				"{\n  \"locale\": \"en\", // lang\n}\n"},
+		} {
+			in, want := tc.in, tc.want
+			if eol.crlf != "" {
+				in, want = withCRLF(in), withCRLF(want)
+			}
+			label := tc.name + " (" + eol.name + ")"
+			store, cfgPath := newCommentStore(t, in)
+			editable, err := store.LoadEditable(false, "")
+			if err != nil {
+				t.Fatalf("%s: LoadEditable: %v", label, err)
+			}
+			draft := config.CloneProfile(editable.Profile)
+			tc.mut(&draft)
+			sha, err := store.SaveDraft(false, "", editable.Profile, draft, editable.RawSHA256, false)
+			if err != nil {
+				t.Fatalf("%s: SaveDraft: %v", label, err)
+			}
+			assertConfigEq(t, label, cfgPath, want)
+			if sha != sha256Hex([]byte(readConfig(t, cfgPath))) {
+				t.Errorf("%s: SaveDraft returned the digest of some other document", label)
+			}
+			// The undo backup holds the previous file, byte for byte.
+			assertConfigEq(t, label+": the undo backup", filepath.Join(filepath.Dir(cfgPath), "config.undo.jsonc"), in)
+			// What the file says now is what the draft asked for. An unset setting falls back to the
+			// preset's default, so only the changed settings are read back; the host override is
+			// taken as it is on disk, through the override path.
+			if _, _, err := store.LoadEffective(t.TempDir(), ""); err != nil {
+				t.Errorf("%s: the document left behind does not load: %v", label, err)
+			}
+		}
+	}
+}
+
+// TestStoreSaveDraftMixedSaveReadsBackTheChangedSettings: the values of the saves above, read
+// back through the store: the edited setting is the draft's, the cleared one is the preset's
+// default again, and a host override keeps the values the draft left in it.
+func TestStoreSaveDraftMixedSaveReadsBackTheChangedSettings(t *testing.T) {
+	store, cfgPath := newCommentStore(t, "{\n  \"locale\": \"en\", // lang\n  \"layout\": {\n    \"horizontalPadding\": 2\n  }\n}\n")
+	editable, err := store.LoadEditable(false, "")
+	if err != nil {
+		t.Fatalf("LoadEditable: %v", err)
+	}
+	draft := config.CloneProfile(editable.Profile)
+	draft.Locale = "ja"
+	draft.Layout.HorizontalPadding = 0
+	if _, err := store.SaveDraft(false, "", editable.Profile, draft, editable.RawSHA256, false); err != nil {
+		t.Fatalf("SaveDraft: %v", err)
+	}
+	assertConfigEq(t, "the saved file", cfgPath, "{\n  \"locale\": \"ja\", // lang\n}\n")
+	profile, _, err := store.LoadEffective(t.TempDir(), "")
+	if err != nil || profile.Locale != "ja" || profile.Layout.HorizontalPadding != 0 {
+		t.Fatalf("LoadEffective after the save: locale=%q padding=%d err=%v, want ja and 0", profile.Locale, profile.Layout.HorizontalPadding, err)
+	}
+
+	store, cfgPath = newCommentStore(t, "{\n  \"locale\": \"en\",\n  \"hostOverrides\": {\n    \"kimi\": {\n      \"preset\": \"full\",\n      \"layout\": {\n        \"horizontalPadding\": 2\n      }\n    }\n  }\n}\n")
+	editable, err = store.LoadEditable(false, "")
+	if err != nil {
+		t.Fatalf("LoadEditable (host override): %v", err)
+	}
+	draft = config.CloneProfile(editable.Profile)
+	override := config.CloneProfile(*draft.HostOverrides["kimi"])
+	override.Preset = "minimal"
+	override.Layout.HorizontalPadding = 0
+	draft.HostOverrides["kimi"] = &override
+	if _, err := store.SaveDraft(false, "", editable.Profile, draft, editable.RawSHA256, false); err != nil {
+		t.Fatalf("SaveDraft (host override): %v", err)
+	}
+	assertConfigEq(t, "the saved file (host override)", cfgPath,
+		"{\n  \"locale\": \"en\",\n  \"hostOverrides\": {\n    \"kimi\": {\n      \"preset\": \"minimal\"\n    }\n  }\n}\n")
+	profile, _, err = store.LoadEffective(t.TempDir(), "")
+	if err != nil || profile.HostOverrides["kimi"] == nil || profile.HostOverrides["kimi"].Preset != "minimal" || profile.HostOverrides["kimi"].Layout.HorizontalPadding != 0 {
+		t.Fatalf("LoadEffective after the save (host override): %+v err=%v, want kimi preset minimal and padding 0", profile.HostOverrides, err)
 	}
 }

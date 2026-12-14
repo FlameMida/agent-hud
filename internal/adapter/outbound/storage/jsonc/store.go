@@ -466,7 +466,19 @@ func (s *Store) SaveDraft(targetProject bool, cwd string, base, draft config.Pro
 			// Compute minimal diff against actual disk profile so force=true converges cleanly
 			// while preserving 100% of existing comments, blank lines, and shorthand arrays.
 			ops := config.DiffProfile(diskProfile, draft)
+			// removed lists what the removal check has to account for: every setting a remove
+			// operation names and the objects that went with their last setting. onlyRemoved
+			// comes from the operations alone. The length of removed is the wrong signal for
+			// it: it counts pruned objects, which are not operations, and says nothing about
+			// the settings the draft changes. The two lengths agree exactly when the draft
+			// changes as many settings as the removals empty objects, and a Studio session
+			// that changes one field and decrements the padding to 0 is just that shape; the
+			// check then compared the document with the edit applied against the document
+			// without it and refused a save that changed nothing it should not. In the other
+			// direction, a removal that prunes nothing (a top-level setting, or an object that
+			// keeps a comment) made the lengths differ and skipped the check altogether.
 			removed := make([]string, 0, len(ops))
+			onlyRemoved := true
 			for _, op := range ops {
 				if op.Remove {
 					// The same comment rules as an unset: what the setting leaves behind stays, and
@@ -479,6 +491,7 @@ func (s *Store) SaveDraft(targetProject bool, cwd string, base, draft config.Pro
 					removed = append(removed, pruned...)
 					continue
 				}
+				onlyRemoved = false
 				if sErr := setPointerLossless(&doc, op.Pointer, op.Value); sErr != nil {
 					return "", fmt.Errorf("apply %s: %w", op.Pointer, sErr)
 				}
@@ -486,7 +499,7 @@ func (s *Store) SaveDraft(targetProject bool, cwd string, base, draft config.Pro
 			outBytes = doc.Pack()
 			// Nothing is written that does not read back. A draft that only removes settings must
 			// leave every other setting meaning what it meant on disk.
-			if len(removed) == len(ops) {
+			if onlyRemoved {
 				if mErr := removalPreservesMeaning(diskBytes, outBytes, removed); mErr != nil {
 					return "", mErr
 				}
