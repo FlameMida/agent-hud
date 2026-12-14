@@ -29,7 +29,24 @@ func (s *ConfigService) Get(cwd, dotPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	raw, err := json.MarshalIndent(prof, "", "  ")
+	// Populate effective Theme and Layout defaults strictly on a display copy for serialization
+	// so explicit-override markers and underlying sparse profiles are never polluted.
+	display := config.CloneProfile(prof)
+	display.Theme = display.EffectiveTheme()
+	padL := display.EffectivePaddingLeft()
+	padR := display.EffectivePaddingRight()
+	padT := display.EffectivePaddingTop()
+	rowGap := display.EffectiveRowGap()
+	minGap := display.EffectiveMinGap()
+	display.Layout.PaddingLeft = &padL
+	display.Layout.PaddingRight = &padR
+	display.Layout.PaddingTop = &padT
+	display.Layout.RowGap = &rowGap
+	display.Layout.AlignMode = display.EffectiveAlignMode()
+	display.Layout.MinGap = &minGap
+	display.Layout.Path = display.EffectivePathSpec()
+
+	raw, err := json.MarshalIndent(display, "", "  ")
 	if err != nil {
 		return "", err
 	}

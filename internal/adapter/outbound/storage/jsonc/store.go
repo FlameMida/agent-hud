@@ -7,9 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -350,8 +353,8 @@ func (s *Store) loadEffectiveFromSnaps(globalPath string, gSnap readFileSnap, un
 	if pErr != nil {
 		return effective, nil, fmt.Errorf("%w: parse workspace config %s: %v", port.ErrWorkspaceConfigInvalid, wsPath, pErr)
 	}
-	// Strip forbidden workspace customSegments first to preserve SecurityWarnings, then validate safe overlay.
-	wsSafe, _ := config.MergeWorkspaceOverlay(config.Profile{}, wsProfile, hasCustomKey)
+	// Strip forbidden workspace customSegments first to preserve SecurityWarnings, then directly validate the raw safe overlay.
+	wsSafe := stripWorkspaceCustomSegments(wsProfile)
 	merged, warnings := config.MergeWorkspaceOverlay(effective, wsProfile, hasCustomKey)
 	for i := range warnings {
 		warnings[i].SourcePath = wsPath
@@ -363,6 +366,17 @@ func (s *Store) loadEffectiveFromSnaps(globalPath string, gSnap readFileSnap, un
 		return effective, warnings, fmt.Errorf("%w: validate merged config %s: %v", port.ErrWorkspaceConfigInvalid, wsPath, vErr)
 	}
 	return merged, warnings, recoveryErr
+}
+
+func stripWorkspaceCustomSegments(ws config.Profile) config.Profile {
+	cp := config.CloneProfile(ws)
+	cp.CustomSegments = nil
+	for _, ov := range cp.HostOverrides {
+		if ov != nil {
+			ov.CustomSegments = nil
+		}
+	}
+	return cp
 }
 
 func tryLoadValidUndoSnap(base config.Profile, undoPath string, uSnap readFileSnap) (config.Profile, bool) {
@@ -388,12 +402,233 @@ func parseProfileJSONC(raw []byte) (config.Profile, bool, error) {
 
 	std := v.Clone()
 	std.Standardize()
+	if err := validateAndNormalizeProfileAST(&std, false, ""); err != nil {
+		return config.Profile{}, hasCustom, err
+	}
 
 	var p config.Profile
 	if err := json.Unmarshal(std.Pack(), &p); err != nil {
 		return config.Profile{}, hasCustom, err
 	}
 	return p, hasCustom, nil
+}
+
+func validateAndNormalizeProfileAST(val *hujson.Value, inHostOverride bool, prefix string) error {
+	obj, ok := val.Value.(*hujson.Object)
+	if !ok {
+		if prefix == "" {
+			return fmt.Errorf("config root must be a JSON object")
+		}
+		return fmt.Errorf("%s must be a JSON object", strings.TrimSuffix(prefix, "."))
+	}
+	for i := range obj.Members {
+		nameLit, ok := obj.Members[i].Name.Value.(hujson.Literal)
+		if !ok {
+			continue
+		}
+		key := nameLit.String()
+		mv := &obj.Members[i].Value
+		switch key {
+		case "hostOverrides":
+			if inHostOverride {
+				return fmt.Errorf("nested hostOverrides is not allowed at %shostOverrides", prefix)
+			}
+			hoObj, ok := mv.Value.(*hujson.Object)
+			if !ok {
+				return fmt.Errorf("%shostOverrides must be a JSON object", prefix)
+			}
+			for j := range hoObj.Members {
+				hLit, ok := hoObj.Members[j].Name.Value.(hujson.Literal)
+				if !ok {
+					continue
+				}
+				hostKey := hLit.String()
+				if strings.TrimSpace(hostKey) == "" {
+					return fmt.Errorf("hostOverrides host key cannot be empty")
+				}
+				if err := validateAndNormalizeProfileAST(&hoObj.Members[j].Value, true, "hostOverrides."+hostKey+"."); err != nil {
+					return err
+				}
+			}
+		case "layout":
+			if err := validateLayoutAST(mv, prefix+"layout."); err != nil {
+				return err
+			}
+		case "theme":
+			if err := validateThemeAST(mv, prefix+"theme."); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateLayoutAST(val *hujson.Value, prefix string) error {
+	obj, ok := val.Value.(*hujson.Object)
+	if !ok {
+		return fmt.Errorf("%s must be a JSON object", strings.TrimSuffix(prefix, "."))
+	}
+	for i := range obj.Members {
+		nameLit, ok := obj.Members[i].Name.Value.(hujson.Literal)
+		if !ok {
+			continue
+		}
+		key := nameLit.String()
+		mv := &obj.Members[i].Value
+		switch key {
+		case "narrow":
+			if _, ok := mv.Value.(*hujson.Object); !ok {
+				return fmt.Errorf("%snarrow must be a JSON object", prefix)
+			}
+		case "path":
+			if err := validatePathAST(mv, prefix+"path."); err != nil {
+				return err
+			}
+		case "paddingLeft", "paddingRight", "paddingTop", "rowGap", "minGap":
+			if err := normalizeExactIntLiteral(mv, prefix+key); err != nil {
+				return err
+			}
+		case "alignMode":
+			if err := validateNonEmptyJSONString(mv, prefix+key); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validatePathAST(val *hujson.Value, prefix string) error {
+	obj, ok := val.Value.(*hujson.Object)
+	if !ok {
+		return fmt.Errorf("%s must be a JSON object", strings.TrimSuffix(prefix, "."))
+	}
+	for i := range obj.Members {
+		nameLit, ok := obj.Members[i].Name.Value.(hujson.Literal)
+		if !ok {
+			continue
+		}
+		key := nameLit.String()
+		mv := &obj.Members[i].Value
+		switch key {
+		case "style":
+			if err := validateNonEmptyJSONString(mv, prefix+key); err != nil {
+				return err
+			}
+		case "depth", "maxLength":
+			if err := normalizeExactIntLiteral(mv, prefix+key); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateThemeAST(val *hujson.Value, prefix string) error {
+	obj, ok := val.Value.(*hujson.Object)
+	if !ok {
+		return fmt.Errorf("%s must be a JSON object", strings.TrimSuffix(prefix, "."))
+	}
+	for i := range obj.Members {
+		nameLit, ok := obj.Members[i].Name.Value.(hujson.Literal)
+		if !ok {
+			continue
+		}
+		key := nameLit.String()
+		mv := &obj.Members[i].Value
+		switch key {
+		case "name":
+			if err := validateNonEmptyJSONString(mv, prefix+key); err != nil {
+				return err
+			}
+		case "colors":
+			cObj, ok := mv.Value.(*hujson.Object)
+			if !ok {
+				return fmt.Errorf("%scolors must be a JSON object", prefix)
+			}
+			for j := range cObj.Members {
+				cLit, ok := cObj.Members[j].Name.Value.(hujson.Literal)
+				if !ok {
+					continue
+				}
+				if err := validateJSONString(&cObj.Members[j].Value, prefix+"colors."+cLit.String()); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func validateJSONString(val *hujson.Value, field string) error {
+	lit, ok := val.Value.(hujson.Literal)
+	if !ok || len(lit) == 0 || lit[0] != '"' {
+		return fmt.Errorf("%s must be a JSON string", field)
+	}
+	return nil
+}
+
+func validateNonEmptyJSONString(val *hujson.Value, field string) error {
+	if err := validateJSONString(val, field); err != nil {
+		return err
+	}
+	lit := val.Value.(hujson.Literal)
+	if lit.String() == "" {
+		return fmt.Errorf("%s cannot be empty", field)
+	}
+	return nil
+}
+
+// normalizeExactIntLiteral verifies val is an exact mathematical JSON integer (rejecting null,
+// non-numbers, non-integral decimals like 1.5, and out-of-range integers) and normalizes schema-valid
+// integral literals like 1.0 or 1e0 into plain decimal integer tokens on the standardized decode copy.
+func normalizeExactIntLiteral(val *hujson.Value, field string) error {
+	lit, ok := val.Value.(hujson.Literal)
+	if !ok || len(lit) == 0 {
+		return fmt.Errorf("%s must be a JSON integer", field)
+	}
+	raw := string(lit)
+	if raw == "null" || raw == "true" || raw == "false" || raw[0] == '"' {
+		return fmt.Errorf("%s must be a JSON integer", field)
+	}
+	// Guard big.Rat against pathological exponents before arbitrary-precision parsing.
+	if idx := strings.IndexAny(raw, "eE"); idx >= 0 {
+		mantissa := raw[:idx]
+		exp, err := strconv.ParseInt(raw[idx+1:], 10, 64)
+		if err != nil {
+			return fmt.Errorf("%s has invalid numeric exponent", field)
+		}
+		if exp > 30 || exp < -30 {
+			allZero := true
+			for _, ch := range mantissa {
+				if ch >= '1' && ch <= '9' {
+					allZero = false
+					break
+				}
+			}
+			if allZero {
+				val.Value = hujson.Literal("0")
+				return nil
+			}
+			return fmt.Errorf("%s must be an exact in-range integer", field)
+		}
+	}
+	r, ok := new(big.Rat).SetString(raw)
+	if !ok {
+		return fmt.Errorf("%s must be a valid JSON integer", field)
+	}
+	if !r.IsInt() {
+		return fmt.Errorf("%s must be an integer (got %s)", field, raw)
+	}
+	num := r.Num()
+	if !num.IsInt64() {
+		return fmt.Errorf("%s integer out of range", field)
+	}
+	n := num.Int64()
+	if n < math.MinInt || n > math.MaxInt {
+		return fmt.Errorf("%s integer out of range", field)
+	}
+	val.Value = hujson.Literal(strconv.FormatInt(n, 10))
+	return nil
 }
 
 // Set validates all assignments up front, backs up the prior file for Undo, and updates JSONC in-place

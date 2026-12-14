@@ -35,3 +35,43 @@ func TestConfigServiceGetExactIntAndRFC6901Path(t *testing.T) {
 		t.Fatalf("Get dot path contextWindow = %q, want exact integer \"100000000\"", gotDot)
 	}
 }
+
+func TestConfigServiceGetDefaultThemeAndLayoutWithoutPollutingExplicitMask(t *testing.T) {
+	cfgDir := t.TempDir()
+	store := jsonc.NewStore(cfgDir)
+	svc := app.NewConfigService(store)
+
+	modelColor, err := svc.Get("", "theme.colors.model")
+	if err != nil {
+		t.Fatalf("Get(theme.colors.model) on empty config failed: %v", err)
+	}
+	if modelColor != "#7aa2f7" {
+		t.Fatalf("Get(theme.colors.model) = %q, want #7aa2f7", modelColor)
+	}
+
+	padLeft, err := svc.Get("", "layout.paddingLeft")
+	if err != nil {
+		t.Fatalf("Get(layout.paddingLeft) on empty config failed: %v", err)
+	}
+	if padLeft != "2" {
+		t.Fatalf("Get(layout.paddingLeft) = %q, want \"2\"", padLeft)
+	}
+
+	pathStyle, err := svc.Get("", "layout.path.style")
+	if err != nil {
+		t.Fatalf("Get(layout.path.style) failed: %v", err)
+	}
+	if pathStyle != "fish" {
+		t.Fatalf("Get(layout.path.style) = %q, want \"fish\"", pathStyle)
+	}
+
+	// Verify underlying LoadEffective profile is NOT polluted with explicit override flags.
+	prof, _, err := store.LoadEffective("", "")
+	if err != nil {
+		t.Fatalf("LoadEffective: %v", err)
+	}
+	effTheme := prof.EffectiveTheme()
+	if effTheme.ExplicitName || effTheme.ExplicitColors.Any() {
+		t.Fatalf("ConfigService.Get polluted LoadEffective explicit mask: ExplicitName=%v mask=%+v", effTheme.ExplicitName, effTheme.ExplicitColors)
+	}
+}

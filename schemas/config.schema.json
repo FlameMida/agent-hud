@@ -7,19 +7,78 @@
   "additionalProperties": false,
   "properties": {
     "$schema": { "type": "string" },
+    "preset": { "$ref": "#/$defs/preset" },
+    "locale": { "type": "string", "default": "en" },
+    "hudLocale": { "type": "string", "default": "inherit" },
+    "layout": { "$ref": "#/$defs/layoutSpec" },
+    "metrics": { "$ref": "#/$defs/metricsConfig" },
+    "theme": { "$ref": "#/$defs/themeSpec" },
+    "thresholds": { "$ref": "#/$defs/thresholdsSpec" },
+    "cost": { "$ref": "#/$defs/costSpec" },
+    "behavior": { "$ref": "#/$defs/behaviorSpec" },
+    "pricing": { "$ref": "#/$defs/pricingSpec" },
+    "quota": { "$ref": "#/$defs/quotaSpec" },
+    "customSegments": { "$ref": "#/$defs/customSegmentsSpec" },
+    "hostOverrides": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/hostOverrideProfile" }
+    }
+  },
+  "$defs": {
     "preset": {
       "type": "string",
       "enum": ["full", "compact", "minimal", "zen"],
       "default": "full"
     },
-    "locale": { "type": "string", "default": "en" },
-    "hudLocale": { "type": "string", "default": "inherit" },
-    "layout": {
+    "hostOverrideProfile": {
+      "type": "object",
+      "description": "Single-level per-host configuration override (nested hostOverrides is forbidden).",
+      "additionalProperties": false,
+      "properties": {
+        "preset": { "$ref": "#/$defs/preset" },
+        "locale": { "type": "string", "default": "en" },
+        "hudLocale": { "type": "string", "default": "inherit" },
+        "layout": { "$ref": "#/$defs/layoutSpec" },
+        "metrics": { "$ref": "#/$defs/metricsConfig" },
+        "theme": { "$ref": "#/$defs/themeSpec" },
+        "thresholds": { "$ref": "#/$defs/thresholdsSpec" },
+        "cost": { "$ref": "#/$defs/costSpec" },
+        "behavior": { "$ref": "#/$defs/behaviorSpec" },
+        "pricing": { "$ref": "#/$defs/pricingSpec" },
+        "quota": { "$ref": "#/$defs/quotaSpec" },
+        "customSegments": { "$ref": "#/$defs/customSegmentsSpec" }
+      }
+    },
+    "pathSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "style": {
+          "type": "string",
+          "enum": ["basename", "tail", "fish", "full"],
+          "default": "fish"
+        },
+        "depth": { "type": "integer", "minimum": 1, "maximum": 10, "default": 2 },
+        "maxLength": { "type": "integer", "minimum": 8, "maximum": 120, "default": 24 }
+      }
+    },
+    "layoutSpec": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "rows": { "$ref": "#/$defs/rows" },
         "horizontalPadding": { "type": "integer", "minimum": 0, "maximum": 20 },
+        "paddingLeft": { "type": "integer", "minimum": 0, "maximum": 20, "default": 2 },
+        "paddingRight": { "type": "integer", "minimum": 0, "maximum": 20, "default": 2 },
+        "paddingTop": { "type": "integer", "minimum": 0, "maximum": 4, "default": 1 },
+        "rowGap": { "type": "integer", "minimum": 0, "maximum": 2, "default": 0 },
+        "alignMode": {
+          "type": "string",
+          "enum": ["between", "flow"],
+          "default": "between"
+        },
+        "minGap": { "type": "integer", "minimum": 1, "maximum": 16, "default": 4 },
+        "path": { "$ref": "#/$defs/pathSpec" },
         "narrow": {
           "type": "object",
           "additionalProperties": false,
@@ -34,7 +93,7 @@
         }
       }
     },
-    "metrics": {
+    "metricsConfig": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -45,10 +104,15 @@
         }
       }
     },
-    "theme": {
+    "themeSpec": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "name": {
+          "type": "string",
+          "enum": ["default", "tokyo-night", "catppuccin-mocha", "nord", "minimal-mono", "capsule"],
+          "default": "default"
+        },
         "icons": { "type": "string", "enum": ["nerd", "unicode", "ascii"], "default": "unicode" },
         "separator": { "type": "string" },
         "colors": {
@@ -69,7 +133,7 @@
         }
       }
     },
-    "thresholds": {
+    "thresholdsSpec": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -78,7 +142,7 @@
         "memory": { "$ref": "#/$defs/thresholdPair" }
       }
     },
-    "cost": {
+    "costSpec": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -89,7 +153,7 @@
         "source": { "type": "string", "enum": ["auto", "catalog", "host"], "default": "auto" }
       }
     },
-    "behavior": {
+    "behaviorSpec": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -106,7 +170,7 @@
         }
       }
     },
-    "pricing": {
+    "pricingSpec": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -133,7 +197,7 @@
         }
       }
     },
-    "quota": {
+    "quotaSpec": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -141,7 +205,7 @@
         "agySyncCooldownSec": { "type": "integer", "minimum": 60, "maximum": 120, "default": 90 }
       }
     },
-    "customSegments": {
+    "customSegmentsSpec": {
       "type": "object",
       "description": "User-global custom command segments. Ignored and blocked in workspace .agent-hud.jsonc.",
       "additionalProperties": {
@@ -155,12 +219,6 @@
         }
       }
     },
-    "hostOverrides": {
-      "type": "object",
-      "additionalProperties": { "$ref": "#" }
-    }
-  },
-  "$defs": {
     "rows": {
       "type": "array",
       "items": {

@@ -119,30 +119,30 @@
   - `schemas/config.schema.json`（含全部 `#3` 字段约束与非递归 `$defs/hostOverrideProfile`）
   - `app.ConfigService.Get(cwd, dotPath string) (string, error)`（在展示副本上补齐有效 `Theme` 与 `Layout` 默认值，绝不回流至合并/显式标记推断）
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `internal/adapter/outbound/storage/jsonc/store_test.go`：
     - `TestStoreASTRejectsContainerAndLeafNullsEmptyNestedAndNormalizesIntegralFloats`：验证合法等价整数 `paddingLeft: 1.0`、`minGap: 1e0` 解码为精确 `1` 且原 CST 注释无损；拒绝 `path.depth: 0`、`path.depth: 1.5`、`path.depth: null`、`layout.path: null`、`hostOverrides: null`、`hostOverrides.pi: null`、`alignMode: ""`、`hostOverrides.pi.hostOverrides: {}`、`hostOverrides.pi.hostOverrides: null`；验证剥离工作区 `customSegments` 后直接校验原始安全覆盖层；同时校验 `schemas/config.schema.json` 非递归 `$defs/hostOverrideProfile` 与运行时判定 100% 一致。
     - `TestStoreHujsonPatchPackSevenCommentOwnershipCases`：对锁定 `hujson` 七组样例删除 `/theme/name` 后执行真实 `Patch -> Pack` 字节断言：① `"name":"nord" /* c */}`（保留）、② `"name":"nord" /* c */\n}`（保留）、③ `"name":"nord" /* c */,`（删除）、④ `"name":"nord", /* c */ "colors":{}`（保留）、⑤ `"name":"nord", // c\n`（删除）、⑥ `"name":"nord", /* c */\n\n"colors":{}`（删除）、⑦ `"name":"nord" /* c */\n\n}`（删除），并覆盖删除 `hostOverrides.codex` 最后一个字段移除空宿主块同时 100% 保留文件头、兄弟字段与空行分隔父块 `//` 注释。
   - `internal/app/config_service_test.go`：
     - `TestConfigServiceGetDefaultThemeAndLayoutWithoutPollutingExplicitMask`：空全局配置下 `config get theme.colors.model` 与 `config get layout.paddingLeft` 返回有效默认值（退出码 `0`）且底层 `LoadEffective` 的 `ExplicitName==false && !ExplicitColors.Any()` 未被污染。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/outbound/storage/jsonc ./internal/app -run "TestStoreASTRejects|TestStoreHujsonPatchPackSeven|TestConfigServiceGetDefaultThemeAndLayout"`
   预期：断言失败（`layout.path: null`/`hostOverrides.pi: null`/`hostOverrides.pi.hostOverrides: {}` 未被 AST 拒绝、`paddingLeft: 1.0` 直接解码 `*int` 报错、空配置 `config get theme.colors.model` 返回空字符串）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 在 `internal/adapter/outbound/storage/jsonc/store.go` 增加 `hujson.Value` 原始 AST 校验函数：检查容器对象类型（`layout`/`layout.narrow`/`layout.path`/`theme`/`theme.colors`/`hostOverrides`/`hostOverrides.<host>` 及其内嵌容器）、新增叶子 `null`/错类型/空枚举、禁止 `hostOverrides.<host>` 内任意 `"hostOverrides"` 键；对新增整数字段在标准化解码副本上验证精确数学整数（拒绝 `1.5` 与溢出）并将 `1.0`/`1e0` 规范化为十进制整数 token（保持原 CST 不动）；工作区剥离 `customSegments` 后直验原始安全覆盖层。
   - 更新 `schemas/config.schema.json`：定义全部新字段范围/枚举及非递归 `$defs/hostOverrideProfile`。
   - 更新 `internal/app/config_service.go` `Get`：在展示副本上补齐有效 `Theme`（`Name`/`Icons`/`Separator`/`Colors`）与 `Layout`（`PaddingLeft`/`PaddingRight`/`PaddingTop`/`RowGap`/`AlignMode`/`MinGap`/`Path`）默认值，仅用于该次 `Get` 序列化查询。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/adapter/outbound/storage/jsonc ./internal/app -run "TestStoreASTRejects|TestStoreHujsonPatchPackSeven|TestConfigServiceGetDefaultThemeAndLayout" && go vet ./...`
   预期：全部通过，`go vet` 零告警。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T02): enforce JSONC AST strict validation, integral normalization, non-recursive schema, and ConfigService.Get defaults"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：先行红绿 | `TestStoreASTRejectsContainerAndLeafNullsEmptyNestedAndNormalizesIntegralFloats`, `TestStoreHujsonPatchPackSevenCommentOwnershipCases`, `TestConfigServiceGetDefaultThemeAndLayoutWithoutPollutingExplicitMask` | 红：容器/叶子 `null` 与空嵌套未拒、`1.0`/`1e0` 解码失败、工作区原始覆盖层未直验、schema 仍用 `$ref: "#"`、`ConfigService.Get` 缺默认主题/布局 | 绿：`feat(T02)`（48 tests in jsonc/app + `go vet` 全通过）
 
 ---
 
