@@ -71,13 +71,14 @@ func TestNormalizeClaudeAndAgyOppositeQuotaAndWidth(t *testing.T) {
 			if !strings.Contains(out, "75%") {
 				t.Fatalf("expected output to contain normalized 75%% quota, got %q", out)
 			}
-			if !strings.Contains(out, "\x1b[93m") {
-				t.Fatalf("expected warning yellow SGR \\x1b[93m for >=60%% quota, got %q", out)
+			// Default R5 TrueColor warning color is #e0af68 -> 224;175;104.
+			if !strings.Contains(out, "38;2;224;175;104") {
+				t.Fatalf("expected R5 TrueColor warning SGR 38;2;224;175;104 (#e0af68) for >=60%% quota, got %q", out)
 			}
 
 			lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
-			if len(lines) == 0 || strings.TrimSpace(stripANSI(lines[0])) == "" {
-				t.Fatalf("expected at least one non-empty rendered line, got %q", out)
+			if len(lines) < 2 || lines[0] != "" || strings.TrimSpace(stripANSI(lines[1])) == "" {
+				t.Fatalf("expected default paddingTop=1 leading blank line followed by non-empty rendered line, got %q", out)
 			}
 			for i, line := range lines {
 				visible := stripANSI(line)

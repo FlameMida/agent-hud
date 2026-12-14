@@ -592,27 +592,27 @@
   - CLI `agent-hud preview --theme <default|tokyo-night|catppuccin-mocha|nord|minimal-mono|capsule>`（非法主题退出码 `2`）
   - CLI `agent-hud inspect`（`--plain`/非 TTY/TUI 统一消费 `report.EffectiveLocale`）
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `internal/adapter/inbound/cli/preview_cli_test.go`（直译 MODIFIED Requirement 8 Scenario CLI `preview --theme`）：`TestPreviewCLIThemeFlagValidAndInvalidExit2` 验证 `preview --theme tokyo-night --width 120` 与 `preview --theme tokyo-night --host codex --format uitree` 均退出 `0` 并输出 `tokyo-night` 对应调色板；`preview --theme invalid` 退出 `2`。
   - `internal/adapter/inbound/cli/doctor_cli_test.go`（直译 MODIFIED Requirement 8 Scenario CLI `doctor`）：`TestDoctorCLIValidEmptyLayoutPassesSmoke` 在隔离临时目录写入合法配置 `layout.rows=[["duration"]]`，运行 `doctor --host all --json` 断言 `SmokeRenderOK==true && report.OK==true`。
   - `internal/adapter/inbound/cli/inspect_cli_test.go`（直译 MODIFIED Requirement 4 Scenario ⑤ `inspect` CLI 三入口语言隔离）：`TestInspectCLILocaleIsolationPlainNonTTYAndTUI` 在全局 `locale="en"`、当前目录 `.agent-hud.jsonc` 设 `locale="ja"`、`PWD="."`、目标快照 `NoWorkspace=true` 下，分别经 `inspect --plain`、非 TTY 与交互式 TUI 入口运行，断言实际配置读取参数为 `""` 且界面语言保持 `en`（非 `ja`）。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/inbound/cli -run "TestPreviewCLIThemeFlagValidAndInvalidExit2|TestDoctorCLIValidEmptyLayoutPassesSmoke|TestInspectCLILocaleIsolationPlainNonTTYAndTUI"`
   预期：断言失败（`preview` 无 `--theme` 标志、`inspect` 仍调用 `resolveConfiguredLocale(cwd, env)` 读出 `ja`）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 在 `internal/adapter/inbound/cli/root.go` 为 `preview` 子命令新增 `--theme` 标志（校验 6 套合法主题，非法返回退出码 `2`，透传至 `port.PreviewRequest.Theme`），并在 `inspect` 的 `--plain`/非 TTY/交互式 TUI 三分支改为优先消费 `report.EffectiveLocale`（仅在 `report.EffectiveLocale == ""` 时回退全局无工作区 `resolveConfiguredLocale("", env)`）。
   - 同步迁移 `cli/render_cli_test.go`（`#e0af68` 与顶空行）、`cli/preview_cli_test.go`（`paddingTop=1` 与 `full(80)` 单行）与 `cli/doctor_cli_test.go:54`（`compact` 含顶空行为 3 行）。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/adapter/inbound/cli ./internal/adapter/outbound/i18n ./internal . -run "TestPreviewCLI|TestRenderCLI|TestDoctorCLI|TestInspectCLI|TestFiveLocale|TestRequiredKeys|TestASTArchitectureBoundaries|TestRootPiEmbedPackageOnlyDeclaresEmbeddedAssets" && go vet ./...`
   预期：全部通过，五语键集合 100% 相等，两项架构门禁测试零放宽全绿，`go vet` 零告警。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T12): add CLI preview --theme and inspect EffectiveLocale, migrate CLI tests, and verify arch gates"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：先行红绿 | `TestPreviewCLIThemeFlagValidAndInvalidExit2`, `TestDoctorCLIValidEmptyLayoutPassesSmoke`, `TestInspectCLILocaleIsolationPlainNonTTYAndTUI` | 红：`preview` 无 `--theme` 标志、`inspect` 三入口调用 `LoadEffective` 传入非空 `cwd="."` 读出工作区 `ja` | 绿：`feat(T12)`（`cli` 57/57 + `i18n` + `TestASTArchitectureBoundaries` + `TestRootPiEmbedPackageOnlyDeclaresEmbeddedAssets` + `app` inspect 4/4 + `tui` inspect 1/1 `-race` 全绿，`go vet ./...` 零告警；同步在 `cli/root.go` 注入 `inspectSvc.SetTranslator(p.tr)`、`app/inspect_service.go` 无 `cfgStore` 时留空 `EffectiveLocale` 交由回退全局解析、`tui/inspect.go` 刷新时同步 `rep.EffectiveLocale`）
 
 ---
 
@@ -620,7 +620,10 @@
 
 - **工作区与分支**：复用隔离工作区 `/Users/maverick/workspace/agent-hud/.worktrees/feature/hud-v2-overhaul`，分支 `feature/hud-v2-overhaul`（起点提交 `565c33a`），保留既有未跟踪的 `#1`/`#2` `acceptance/` 目录不动。
 - **收尾预先决定**：做完再问。
-- **偏差与任务外发现**：（执行过程中持续补充）
+- **偏差与任务外发现**：
+  - T10：`adapters/pi/index.ts` 同步透传宿主 `visibleWidth` 给 `createPiHudExtension` 以在运行期接入 `safeTruncate` 最终宽度复核护栏。
+  - T11：引导向导实际 CLI 入口为 `agent-hud setup` / `agent-hud config --wizard`（非 `init`），还原自查按实际命令 `agent-hud config --wizard` 执行；`StudioModel` 新增 `PreviewState()` 只读访问器供单测校验 `CompactTab`/`Format` 同步。
+  - T12：`cli/root.go` 同步将 `p.tr` 注入 `inspectSvc.SetTranslator(p.tr)`；`app/inspect_service.go` 在 `s.cfgStore == nil` 时保持 `EffectiveLocale == ""` 以便未注入 `ConfigStore` 的既有调用方安全回退全局无工作区解析；`tui/inspect.go` 在 `applyReport` 同步消费非空 `rep.EffectiveLocale`。
 - **界面还原自查记录**：
   - T05：运行 `go run ./cmd/agent-hud preview --width 140` 与 `--width 80` 核对宽/窄屏 ANSI 输出，对照 `final-hud-v2-r5.html` 源码确认：顶留白 1 行、左缩进 2 格、行末零未着色空格、三行右锚点对齐（Row1 `14m │ $0.48`、Row2 `68 tok/s`、Row3 `沙箱/会话`）、全高 `█░` + ` │ ` 与 R5 TrueColor SGR 一致（注：`NO_COLOR` 环境变量贯通与深路径样例按计划在 T08 补齐，当前 `ir.NoColor` 已由单测验证；未启动浏览器，以源码与原始 CLI 输出字节逐项核对）。
   - T06：运行 `go run ./cmd/agent-hud preview --host codex --format uitree --width 120` 与 `--width 80` 核对合法 JSON `UiTree`：根 `col(gap:0)`、左右 `justify:"between"`、`gap:4`、段内 `row(gap:0)` 保空格与双色条、段间 `row(gap:1)` 显式元素无裸字符串、默认 `status-*` 语义色、无 `file://` 与伪造空白节点。

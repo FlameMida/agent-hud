@@ -106,6 +106,9 @@ func NewInspectModel(deps Deps, opts InspectOptions) *InspectModel {
 
 func (m *InspectModel) applyReport(rep port.InspectReport) {
 	m.report = rep
+	if loc := strings.TrimSpace(rep.EffectiveLocale); loc != "" {
+		m.locale = loc
+	}
 	for i, s := range rep.Sessions {
 		if s.HostID == rep.HostID && s.SessionID == rep.SessionID {
 			m.sessionIdx = i

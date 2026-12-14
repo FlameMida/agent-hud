@@ -362,7 +362,10 @@ func (s *InspectService) evaluateTelemetry(
 		}
 	}
 	effProfile := config.ResolveForHost(prof, state.HostID)
-	effLocale := s.resolveLocaleTag(effProfile.Locale, env)
+	effLocale := ""
+	if s.cfgStore != nil {
+		effLocale = s.resolveLocaleTag(effProfile.Locale, env)
+	}
 
 	var agySteps []hud.AgyStepObservation
 	if !transcriptRedacted && strings.EqualFold(strings.TrimSpace(state.HostID), "agy") && strings.TrimSpace(state.Workspace.TranscriptPath) != "" {

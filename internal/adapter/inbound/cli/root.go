@@ -41,6 +41,7 @@ import (
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/settings"
 	syncadapter "github.com/FlameMida/agent-hud/internal/adapter/outbound/sync"
 	"github.com/FlameMida/agent-hud/internal/app"
+	"github.com/FlameMida/agent-hud/internal/domain/config"
 	"github.com/FlameMida/agent-hud/internal/domain/layout"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
@@ -306,6 +307,7 @@ func NewDefaultRunner(env map[string]string) *Runner {
 	inspectSvc.SetReadOnlyCacheStore(roCache)
 	inspectSvc.SetHookEventStore(p.hookStore)
 	inspectSvc.SetConfigStore(p.cfgStore)
+	inspectSvc.SetTranslator(p.tr)
 	inspectSvc.SetCostResolver(p.costResolver)
 
 	pricingFetcher := pricingadapter.NewFetcher()
@@ -490,6 +492,7 @@ func (r *Runner) runPreview(ctx context.Context, args []string, stdout, stderr i
 	host := fs.String("host", "claude", "host identifier (claude|agy|pi|codex)")
 	width := fs.Int("width", 120, "preview width in columns")
 	preset := fs.String("preset", "", "override preset name (full|compact|minimal|zen)")
+	theme := fs.String("theme", "", "override theme name (default|tokyo-night|catppuccin-mocha|nord|minimal-mono|capsule)")
 	locale := fs.String("locale", "", "override locale")
 	hudLocale := fs.String("hud-locale", "", "override HUD short-label locale")
 	icons := fs.String("icons", "", "override icon set (nerd|unicode|ascii)")
@@ -500,6 +503,13 @@ func (r *Runner) runPreview(ctx context.Context, args []string, stdout, stderr i
 	if fs.NArg() > 0 {
 		_, _ = fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
 		return 2
+	}
+	themeVal := strings.ToLower(strings.TrimSpace(*theme))
+	if themeVal != "" {
+		if _, ok := config.ThemePreset(themeVal); !ok {
+			_, _ = fmt.Fprintf(stderr, "invalid --theme %q (expected one of: %s)\n", *theme, strings.Join(config.ThemeNames(), ", "))
+			return 2
+		}
 	}
 	if r.deps.Preview == nil {
 		_, _ = fmt.Fprintln(stderr, "preview service unavailable")
@@ -514,6 +524,7 @@ func (r *Runner) runPreview(ctx context.Context, args []string, stdout, stderr i
 		HostID:    *host,
 		Width:     *width,
 		Preset:    *preset,
+		Theme:     themeVal,
 		Locale:    *locale,
 		HUDLocale: *hudLocale,
 		Icons:     *icons,
@@ -838,9 +849,25 @@ func (r *Runner) runInspect(ctx context.Context, args []string, stdin io.Reader,
 			_, _ = fmt.Fprintln(stderr, err.Error())
 			return 1
 		}
-		loc := r.resolveConfiguredLocale(cwd, env)
+		loc := strings.TrimSpace(rep.EffectiveLocale)
+		if loc == "" {
+			loc = r.resolveConfiguredLocale("", env)
+		}
 		_, _ = fmt.Fprint(stdout, tui.FormatInspectPlain(rep, r.deps.Translator, loc))
 		return 0
+	}
+
+	loc := ""
+	if rep, err := r.deps.Inspect.Inspect(ctx, port.InspectRequest{
+		HostID:    h,
+		SessionID: strings.TrimSpace(*session),
+		CWD:       cwd,
+		Env:       env,
+	}); err == nil {
+		loc = strings.TrimSpace(rep.EffectiveLocale)
+	}
+	if loc == "" {
+		loc = r.resolveConfiguredLocale("", env)
 	}
 
 	inspFn := r.deps.RunInspect
@@ -851,7 +878,7 @@ func (r *Runner) runInspect(ctx context.Context, args []string, stdin io.Reader,
 		CWD:           cwd,
 		Host:          h,
 		SessionID:     strings.TrimSpace(*session),
-		Locale:        r.resolveConfiguredLocale(cwd, env),
+		Locale:        loc,
 		Env:           env,
 		ReducedMotion: tui.IsReducedMotion(env),
 	}, stdin, stdout); err != nil {
