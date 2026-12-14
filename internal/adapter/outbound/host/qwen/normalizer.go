@@ -51,7 +51,6 @@ type payload struct {
 		CurrentUsageRaw   json.RawMessage `json:"current_usage"`
 		TotalInputTokens  int64           `json:"total_input_tokens"`
 		TotalOutputTokens int64           `json:"total_output_tokens"`
-		TotalTokens       int64           `json:"total_tokens"`
 	} `json:"context_window"`
 	Workspace struct {
 		CurrentDir string `json:"current_dir"`
@@ -184,50 +183,51 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		}
 	}
 
-	// Tokens: metrics.<model>.tokens carries cumulative prompt/completion/cached counts.
-	if p.Metrics != nil && len(p.Metrics.Models) > 0 {
-		best, bestTotal := "", int64(-1)
-		for id, m := range p.Metrics.Models {
-			total := m.Tokens.Total
-			if total <= 0 {
-				total = m.Tokens.Prompt + m.Tokens.Completion
-			}
-			if total > bestTotal {
-				bestTotal = total
-				best = id
-			}
-		}
-		if best != "" {
-			m := p.Metrics.Models[best]
-			in := m.Tokens.Prompt
-			out := m.Tokens.Completion
-			total := m.Tokens.Total
-			if total <= 0 {
-				total = in + out
-			}
-			if in > 0 || out > 0 {
-				ts := &hud.TokenStats{Input: in, Output: out, Total: total, CacheRead: m.Tokens.Cached}
-				denom := in + out
-				if m.Tokens.Cached > 0 && denom > 0 {
-					ts.CacheRatio = &hud.MetricRatio{
-						Used:    m.Tokens.Cached,
-						Limit:   denom,
-						UsedPct: clampPct(float64(m.Tokens.Cached) * 100 / float64(denom)),
-						HasPct:  true,
-					}
-					ts.CacheHot = ts.CacheRatio.UsedPct >= 50
-				}
-				state.Tokens = ts
-			}
+	// Tokens are the SESSION total, in one scope for the whole TokenStats: context_window.total_*
+	// are Qwen's own session counters (its status line sums every model into them), so they win.
+	// metrics.<model>.tokens are per-model cumulative counts and serve as the fallback: every model
+	// is summed, never one picked, so the figure neither depends on Go's randomized map iteration
+	// nor shrinks to the largest model's share when a session switched models. A per-model "total"
+	// is not trusted: it is derived from prompt+completion, and a host that disagrees with its own
+	// parts must not have the disagreement shown. Negatives are clamped before summing (the tolerant
+	// decoder keeps them).
+	var in, out, cached int64
+	if p.Metrics != nil {
+		for _, m := range p.Metrics.Models {
+			in += max(m.Tokens.Prompt, 0)
+			out += max(m.Tokens.Completion, 0)
+			cached += max(m.Tokens.Cached, 0)
 		}
 	}
-	// Classic context_window total counters are an alternative token source when metrics are absent.
-	if state.Tokens == nil && cw != nil && (cw.TotalInputTokens > 0 || cw.TotalOutputTokens > 0) {
-		state.Tokens = &hud.TokenStats{
-			Input:  cw.TotalInputTokens,
-			Output: cw.TotalOutputTokens,
-			Total:  cw.TotalInputTokens + cw.TotalOutputTokens,
+	// The session pair is adopted only when its input counter is present: input is the primary
+	// figure (and the cache ratio's denominator), so an output-only session counter must not erase
+	// the input the model metrics still report.
+	sessionScoped := cw != nil && cw.TotalInputTokens > 0
+	if sessionScoped {
+		in = cw.TotalInputTokens
+		out = max(cw.TotalOutputTokens, 0)
+	}
+	if in > 0 || out > 0 {
+		ts := &hud.TokenStats{Input: in, Output: out, Total: in + out}
+		// Cache is a share of the INPUT tokens over the same population as ts.Input (session input
+		// when the session counters are used, otherwise the summed model input), as on claude and
+		// copilot; a per-model numerator over a session denominator would overstate the hit rate.
+		if cached > 0 && in > 0 {
+			ts.CacheRead = min(cached, in)
+			ts.CacheRatio = &hud.MetricRatio{
+				Used:     ts.CacheRead,
+				Limit:    in,
+				HasLimit: false, // cache hit rate renders as percentage
+				UsedPct:  clampPct(float64(ts.CacheRead) * 100 / float64(in)),
+				HasPct:   true,
+			}
+			ts.CacheHot = ts.CacheRatio.UsedPct >= 50
+		} else if cached > 0 {
+			// Cached tokens without any input to measure them against (output-only session):
+			// report the count, but no ratio can be derived from a zero denominator.
+			ts.CacheRead = cached
 		}
+		state.Tokens = ts
 	}
 
 	// Cost & Duration (next-gen only)

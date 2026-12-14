@@ -371,7 +371,9 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 	// 8. Hosts that hide an empty status row (Grok Build) must never receive zero bytes: when the
 	//    configured layout yields no segments at all (e.g. a [git]-only row outside a repository),
 	//    fall back to a model+context row, which renders from the payload alone and never needs a
-	//    collector, and finally to a single space so the row survives.
+	//    collector, and finally to a single space so the row survives. The fallback deliberately
+	//    bypasses hostOverrides and the narrow layout rules (see emitFallbackLine): those are what
+	//    produced the empty layout, so re-applying them would empty it again.
 	if len(strings.TrimSpace(string(out))) == 0 {
 		if reporter, ok := norm.(port.NonEmptyOutputReporter); ok && reporter.RequiresNonEmptyOutput() {
 			out = s.emitFallbackLine(ir, state, effProfile, widthBudget, targetEmitter)
@@ -387,9 +389,27 @@ var fallbackRow = config.RowSpec{Left: []string{"model", "context"}}
 // emitFallbackLine re-renders state with a single model+context row through the service's own
 // builder (so segment labels stay localized); when that is still empty it returns one space, which
 // keeps the host's status row mounted without painting anything.
+//
+// The caller passes the already-effective (host-overridden) profile, and layout.Builder.Build
+// re-applies hostOverrides[state.HostID] and the narrow rules (narrow.rows substitution,
+// narrow.hideSegments filtering) to whatever profile it is handed. Handing it a copy whose
+// Layout.Rows was merely overwritten therefore lets the user's rows replace the fallback row again
+// and the host receives a blank status row. So the fallback copy keeps everything cosmetic from the
+// effective profile (theme, metrics, locales, thresholds, cost, horizontal padding) but drops the
+// only two inputs that can substitute or filter the row: HostOverrides and Layout.Narrow.
+//
+// By design this also overrides a user's narrow.hideSegments = ["model", "context"]: the host
+// removes the whole status row on empty output, so one visible model+context line is the lesser
+// surprise. Only the copy is changed; the caller's profile and its maps are never mutated.
 func (s *RenderService) emitFallbackLine(ir layout.LayoutIR, state hud.CanonicalState, profile config.Profile, widthBudget int, emitter port.TargetEmitter) []byte {
 	fallback := profile
-	fallback.Layout.Rows = []config.RowSpec{fallbackRow}
+	// Build re-applies the host override unconditionally; it is a no-op only while this stays nil,
+	// so any future per-host override channel on Profile has to be cleared here too.
+	fallback.HostOverrides = nil
+	fallback.Layout = config.LayoutSpec{
+		Rows:              []config.RowSpec{fallbackRow},
+		HorizontalPadding: profile.Layout.HorizontalPadding,
+	}
 	fallbackIR := s.builder.Build(state, fallback, widthBudget)
 	if out, err := emitter.Emit(fallbackIR, fallback.EffectiveTheme(), widthBudget); err == nil && len(strings.TrimSpace(string(out))) > 0 {
 		return out

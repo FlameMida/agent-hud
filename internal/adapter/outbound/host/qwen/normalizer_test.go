@@ -2,12 +2,16 @@ package qwen_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/qwen"
 )
 
-// classicPayload is the 0.x (@qwen-code/qwen-code) status-line schema.
+// classicPayload is the 0.x (@qwen-code/qwen-code) status-line schema. Its token figures are one
+// coherent session: context_window.total_* are the session counters Qwen builds by summing every
+// metrics.models entry, so the per-model prompt/completion counts add up to them (52000 + 29000
+// = 81000 in, 8000 + 1400 = 9400 out) and the cached column adds up to the session cache.
 const classicPayload = `{
   "session_id": "qwen-sess-001",
   "version": "0.29.6",
@@ -27,12 +31,12 @@ const classicPayload = `{
     "models": {
       "qwen3-coder-480b": {
         "api": { "total_requests": 12, "total_errors": 1, "total_latency_ms": 4500 },
-        "tokens": { "prompt": 50000, "completion": 8000, "total": 58000, "cached": 30000, "thoughts": 1200 },
+        "tokens": { "prompt": 52000, "completion": 8000, "total": 60000, "cached": 30000, "thoughts": 1200 },
         "files": { "total_lines_added": 310, "total_lines_removed": 45 }
       },
       "qwen3-max": {
         "api": { "total_requests": 1, "total_errors": 0, "total_latency_ms": 900 },
-        "tokens": { "prompt": 2000, "completion": 300, "total": 2300, "cached": 0, "thoughts": 0 }
+        "tokens": { "prompt": 29000, "completion": 1400, "total": 30400, "cached": 4000, "thoughts": 0 }
       }
     }
   }
@@ -70,12 +74,15 @@ func TestQwenClassicPayload(t *testing.T) {
 	if st.Context.Used != 90440 {
 		t.Fatalf("Context.Used = %d, want 90440", st.Context.Used)
 	}
-	// The model with the most tokens (qwen3-coder-480b) wins.
-	if st.Tokens == nil || st.Tokens.Input != 50000 || st.Tokens.Output != 8000 || st.Tokens.Total != 58000 {
-		t.Fatalf("Tokens = %+v", st.Tokens)
+	// Tokens are the session total, not the largest model: context_window.total_* are Qwen's own
+	// session counters and take precedence over the per-model metrics.
+	if st.Tokens == nil || st.Tokens.Input != 81000 || st.Tokens.Output != 9400 || st.Tokens.Total != 90400 {
+		t.Fatalf("Tokens = %+v, want the session total 81000 in / 9400 out / 90400", st.Tokens)
 	}
-	if st.Tokens.CacheRead != 30000 || st.Tokens.CacheRatio == nil || st.Tokens.CacheRatio.UsedPct != 51.7 || !st.Tokens.CacheHot {
-		t.Fatalf("cache = %+v (want 30000/58000 = 51.7%% hot)", st.Tokens)
+	// Cache is summed over every model (30000 + 4000) and measured against the SAME session input:
+	// 34000/81000 = 42.0%, below the 50% hot threshold.
+	if st.Tokens.CacheRead != 34000 || st.Tokens.CacheRatio == nil || st.Tokens.CacheRatio.UsedPct != 42 || st.Tokens.CacheRatio.Used != 34000 || st.Tokens.CacheRatio.Limit != 81000 || st.Tokens.CacheRatio.HasLimit || st.Tokens.CacheHot {
+		t.Fatalf("cache = %+v (want 34000/81000 = 42.0%% over the session input, not hot)", st.Tokens)
 	}
 	if st.Git == nil || st.Git.Branch != "feat/mainstream-host-adapters" {
 		t.Fatalf("Git = %+v", st.Git)
@@ -171,7 +178,7 @@ func TestQwenRemainingPercentageFallback(t *testing.T) {
 	}
 }
 
-func TestQwenTotalCountersFallbackWithoutMetrics(t *testing.T) {
+func TestQwenTotalCountersWithoutMetrics(t *testing.T) {
 	norm := qwen.NewNormalizer()
 	st, err := norm.Normalize([]byte(`{"context_window":{"total_input_tokens":100,"total_output_tokens":40}}`), nil)
 	if err != nil {
@@ -179,6 +186,221 @@ func TestQwenTotalCountersFallbackWithoutMetrics(t *testing.T) {
 	}
 	if st.Tokens == nil || st.Tokens.Total != 140 || st.Tokens.Input != 100 || st.Tokens.Output != 40 {
 		t.Fatalf("Tokens = %+v, want 100/40/140", st.Tokens)
+	}
+	if st.Tokens.CacheRatio != nil || st.Tokens.CacheRead != 0 {
+		t.Fatalf("session counters carry no cache figure, got %+v", st.Tokens)
+	}
+}
+
+// TestQwenTokensAreSessionScoped pins the token contract for a session that used more than one
+// model. Qwen builds context_window.total_* by summing every metrics.models entry, so those
+// counters are the session total and win; without them every model is summed; a single model is
+// never picked (that made the figure depend on Go's randomized map iteration order and showed
+// only the largest model's share). Cache is summed over the same population as the input it is
+// measured against, and a per-model "total" that disagrees with prompt+completion never leaks.
+func TestQwenTokensAreSessionScoped(t *testing.T) {
+	norm := qwen.NewNormalizer()
+	// modelA/modelB are the reviewer's report: 11k/1k and 7k/4k against session totals 15k/3k.
+	const modelA = `"model-a": {"tokens": {"prompt": 11000, "completion": 1000, "total": 12000, "cached": 0}}`
+	const modelB = `"model-b": {"tokens": {"prompt": 7000, "completion": 4000, "total": 11000, "cached": 0}}`
+
+	type want struct {
+		nilTokens          bool
+		in, out, total     int64
+		cacheRead          int64
+		cacheUsed, cacheIn int64
+		cachePct           float64
+		hasRatio, hot      bool
+	}
+	cases := []struct {
+		name string
+		raw  string
+		want want
+	}{
+		{
+			name: "session totals win over per-model metrics",
+			raw:  `{"context_window":{"total_input_tokens":15000,"total_output_tokens":3000},"metrics":{"models":{` + modelA + `,` + modelB + `}}}`,
+			want: want{in: 15000, out: 3000, total: 18000},
+		},
+		{
+			name: "no session totals sums every model",
+			raw:  `{"metrics":{"models":{` + modelA + `,` + modelB + `}}}`,
+			want: want{in: 18000, out: 5000, total: 23000},
+		},
+		{
+			name: "equal per-model totals are summed, never picked",
+			raw: `{"metrics":{"models":{
+			  "zz-first":  {"tokens": {"prompt": 9000, "completion": 0,    "total": 9000}},
+			  "aa-second": {"tokens": {"prompt": 3000, "completion": 6000, "total": 9000}}
+			}}}`,
+			want: want{in: 12000, out: 6000, total: 18000},
+		},
+		{
+			name: "cache is a share of the session input",
+			raw: `{"context_window":{"total_input_tokens":40000,"total_output_tokens":5000},"metrics":{"models":{
+			  "big":  {"tokens": {"prompt": 30000, "completion": 4000, "total": 34000, "cached": 30000}},
+			  "tiny": {"tokens": {"prompt": 10000, "completion": 1000, "total": 11000, "cached": 0}}
+			}}}`,
+			want: want{in: 40000, out: 5000, total: 45000, cacheRead: 30000, cacheUsed: 30000, cacheIn: 40000, cachePct: 75, hasRatio: true, hot: true},
+		},
+		{
+			name: "cache without session totals is measured against the summed model input",
+			raw: `{"metrics":{"models":{
+			  "big":  {"tokens": {"prompt": 30000, "completion": 4000, "total": 34000, "cached": 30000}},
+			  "tiny": {"tokens": {"prompt": 10000, "completion": 1000, "total": 11000, "cached": 0}}
+			}}}`,
+			want: want{in: 40000, out: 5000, total: 45000, cacheRead: 30000, cacheUsed: 30000, cacheIn: 40000, cachePct: 75, hasRatio: true, hot: true},
+		},
+		{
+			name: "hot cache at exactly the threshold",
+			raw: `{"context_window":{"total_input_tokens":20000,"total_output_tokens":1000},"metrics":{"models":{
+			  "m": {"tokens": {"prompt": 20000, "completion": 1000, "total": 21000, "cached": 10000}}
+			}}}`,
+			want: want{in: 20000, out: 1000, total: 21000, cacheRead: 10000, cacheUsed: 10000, cacheIn: 20000, cachePct: 50, hasRatio: true, hot: true},
+		},
+		{
+			name: "cache above the input is clamped to 100%",
+			raw: `{"context_window":{"total_input_tokens":1000,"total_output_tokens":100},"metrics":{"models":{
+			  "m": {"tokens": {"prompt": 1000, "completion": 100, "total": 1100, "cached": 5000}}
+			}}}`,
+			want: want{in: 1000, out: 100, total: 1100, cacheRead: 1000, cacheUsed: 1000, cacheIn: 1000, cachePct: 100, hasRatio: true, hot: true},
+		},
+		{
+			name: "a bogus per-model total must not leak",
+			raw: `{"metrics":{"models":{
+			  "m": {"tokens": {"prompt": 1000, "completion": 500, "total": 99999, "cached": 0}}
+			}}}`,
+			want: want{in: 1000, out: 500, total: 1500},
+		},
+		{
+			name: "negative per-model counts are clamped before summing",
+			raw: `{"metrics":{"models":{
+			  "bad":  {"tokens": {"prompt": -8000, "completion": -500, "total": -8500, "cached": -9000}},
+			  "good": {"tokens": {"prompt": 6000, "completion": 500, "total": 6500, "cached": 3000}}
+			}}}`,
+			want: want{in: 6000, out: 500, total: 6500, cacheRead: 3000, cacheUsed: 3000, cacheIn: 6000, cachePct: 50, hasRatio: true, hot: true},
+		},
+		{
+			// A negative session input counter is not a usable counter: the session pair is not
+			// adopted and the per-model counts decide (the output counter alone must not win).
+			name: "negative session counters are clamped",
+			raw:  `{"context_window":{"total_input_tokens":-5,"total_output_tokens":40},"metrics":{"models":{"m":{"tokens":{"prompt":900,"completion":70,"cached":0}}}}}`,
+			want: want{in: 900, out: 70, total: 970},
+		},
+		{
+			// Session output without session input: input is the primary figure and the cache
+			// denominator, so the input the models still report must survive.
+			name: "an output-only session counter keeps the model input",
+			raw:  `{"context_window":{"total_input_tokens":0,"total_output_tokens":3000},"metrics":{"models":{"m":{"tokens":{"prompt":11000,"completion":1000,"cached":5500}}}}}`,
+			want: want{in: 11000, out: 1000, total: 12000, cacheRead: 5500, cacheUsed: 5500, cacheIn: 11000, cachePct: 50, hasRatio: true, hot: true},
+		},
+		{
+			// An output-only session that still reports cached tokens keeps the count for inspect,
+			// but there is no input to measure it against, so no ratio (and no cache segment) is
+			// fabricated from an output-only denominator.
+			name: "cached tokens without any input report the count but no ratio",
+			raw:  `{"metrics":{"models":{"m":{"tokens":{"prompt":0,"completion":100,"cached":500}}}}}`,
+			want: want{in: 0, out: 100, total: 100, cacheRead: 500},
+		},
+		{
+			name: "an empty models map falls back to the session totals",
+			raw:  `{"context_window":{"total_input_tokens":100,"total_output_tokens":40},"metrics":{"models":{}}}`,
+			want: want{in: 100, out: 40, total: 140},
+		},
+		{
+			name: "a metrics map with only zero counts falls back to the session totals",
+			raw:  `{"context_window":{"total_input_tokens":100,"total_output_tokens":40},"metrics":{"models":{"m":{"tokens":{"prompt":0,"completion":0,"total":0}}}}}`,
+			want: want{in: 100, out: 40, total: 140},
+		},
+		{
+			name: "no token data at all leaves Tokens nil",
+			raw:  `{"context_window":{"context_window_size":1000000},"metrics":{"models":{"m":{"api":{"total_requests":3}}}}}`,
+			want: want{nilTokens: true},
+		},
+		{
+			name: "zero session counters and zero metrics leave Tokens nil",
+			raw:  `{"context_window":{"total_input_tokens":0,"total_output_tokens":0},"metrics":{"models":{"m":{"tokens":{"prompt":0,"completion":0}}}}}`,
+			want: want{nilTokens: true},
+		},
+		{
+			name: "metrics null with session totals",
+			raw:  `{"context_window":{"total_input_tokens":100,"total_output_tokens":40},"metrics":null}`,
+			want: want{in: 100, out: 40, total: 140},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := norm.Normalize([]byte(tc.raw), nil)
+			if err != nil {
+				t.Fatalf("Normalize: %v", err)
+			}
+			if tc.want.nilTokens {
+				if st.Tokens != nil {
+					t.Fatalf("Tokens = %+v, want nil", st.Tokens)
+				}
+				return
+			}
+			if st.Tokens == nil {
+				t.Fatalf("Tokens = nil, want %d/%d/%d", tc.want.in, tc.want.out, tc.want.total)
+			}
+			if st.Tokens.Input != tc.want.in || st.Tokens.Output != tc.want.out || st.Tokens.Total != tc.want.total {
+				t.Fatalf("Tokens = %+v, want in=%d out=%d total=%d", st.Tokens, tc.want.in, tc.want.out, tc.want.total)
+			}
+			if st.Tokens.CacheRead != tc.want.cacheRead {
+				t.Fatalf("CacheRead = %d, want %d", st.Tokens.CacheRead, tc.want.cacheRead)
+			}
+			if tc.want.hasRatio {
+				r := st.Tokens.CacheRatio
+				if r == nil {
+					t.Fatalf("CacheRatio = nil, want %d/%d = %.1f%%", tc.want.cacheUsed, tc.want.cacheIn, tc.want.cachePct)
+				}
+				if r.Used != tc.want.cacheUsed || r.Limit != tc.want.cacheIn || r.UsedPct != tc.want.cachePct || !r.HasPct || r.HasLimit {
+					t.Fatalf("CacheRatio = %+v, want %d/%d = %.1f%% (HasLimit=false: a hit rate is not a budget)", r, tc.want.cacheUsed, tc.want.cacheIn, tc.want.cachePct)
+				}
+				if st.Tokens.CacheHot != tc.want.hot {
+					t.Fatalf("CacheHot = %v, want %v at %.1f%%", st.Tokens.CacheHot, tc.want.hot, r.UsedPct)
+				}
+			} else if st.Tokens.CacheRatio != nil || st.Tokens.CacheHot {
+				t.Fatalf("CacheRatio = %+v / CacheHot = %v, want none", st.Tokens.CacheRatio, st.Tokens.CacheHot)
+			}
+		})
+	}
+}
+
+// TestQwenTokensDeterministicAcrossMapOrder runs the equal-totals case many times: Go randomizes
+// map iteration per range loop, so any implementation that still "picks" a model produces
+// different (in, out) splits for identical input. A sum is order-independent by construction;
+// this test pins that.
+func TestQwenTokensDeterministicAcrossMapOrder(t *testing.T) {
+	norm := qwen.NewNormalizer()
+	// Two models with equal totals but different prompt/completion splits, plus a third so the
+	// iteration order has more than one degree of freedom.
+	raw := []byte(`{"metrics":{"models":{
+	  "zz-first":   {"tokens": {"prompt": 9000, "completion": 0,    "total": 9000, "cached": 0}},
+	  "aa-second":  {"tokens": {"prompt": 3000, "completion": 6000, "total": 9000, "cached": 4500}},
+	  "mm-third":   {"tokens": {"prompt": 6000, "completion": 3000, "total": 9000, "cached": 0}}
+	}}}`)
+	const runs = 200
+	first := ""
+	for i := 0; i < runs; i++ {
+		st, err := norm.Normalize(raw, nil)
+		if err != nil {
+			t.Fatalf("Normalize (run %d): %v", i, err)
+		}
+		if st.Tokens == nil {
+			t.Fatalf("run %d: Tokens = nil", i)
+		}
+		got := fmt.Sprintf("%d/%d/%d cache=%d", st.Tokens.Input, st.Tokens.Output, st.Tokens.Total, st.Tokens.CacheRead)
+		if first == "" {
+			first = got
+		}
+		if got != first {
+			t.Fatalf("run %d: result depends on map iteration order: got %s, first run gave %s", i, got, first)
+		}
+	}
+	if first != "18000/9000/27000 cache=4500" {
+		t.Fatalf("200 runs agree but on the wrong value: %s, want 18000/9000/27000 cache=4500", first)
 	}
 }
 
