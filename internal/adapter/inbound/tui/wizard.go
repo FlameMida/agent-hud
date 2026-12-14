@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path/filepath"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -251,7 +250,7 @@ func (m *WizardModel) buildHuhFormAtGroup(targetGroup int) {
 		case hc.Wired:
 			status = tText(tr, loc, "wizard.host.wired", "Already wired")
 		case hc.ForeignOwner:
-			status = tText(tr, loc, "wizard.host.foreign", "Third-party statusLine detected")
+			status = tText(tr, loc, "wizard.host.foreign", "Existing statusLine not managed by agent-hud")
 		case hc.Detected:
 			status = tText(tr, loc, "wizard.host.detected", "Detected")
 		}
@@ -348,7 +347,8 @@ func (m *WizardModel) SetLocale(loc string) {
 	m.buildHuhForm()
 }
 
-// ForeignConfirmOpen reports whether the explicit third-party statusLine confirmation modal is visible.
+// ForeignConfirmOpen reports whether the explicit confirmation modal for a statusLine agent-hud does
+// not manage (third-party command, host preset, explicit off) is visible.
 func (m *WizardModel) ForeignConfirmOpen() bool {
 	return m.foreignConfirmOpen
 }
@@ -594,18 +594,27 @@ func (m *WizardModel) finalizeAndSave(allowForeignReplace bool) error {
 	return nil
 }
 
+// backupHintForHosts names, for the confirmation modal, where the backups of the selected hosts
+// go. A backup file is keyed by the host AND the host's settings file (its name ends in a short
+// hash of that path), and the formula lives in the settings package; the wizard only knows the
+// backups directory and each host's settings path from the doctor report, so it shows those two
+// rather than rebuilding a file name that would not be the one written.
 func (m *WizardModel) backupHintForHosts(hosts []string) string {
 	dir := strings.TrimSpace(m.opts.BackupDir)
 	if dir == "" {
 		dir = "~/.local/share/agent-hud/backups"
 	}
+	settingsPath := make(map[string]string, len(m.hostChecks))
+	for _, hc := range m.hostChecks {
+		settingsPath[hc.Host] = hc.SettingsPath
+	}
 	var paths []string
 	for _, h := range hosts {
-		name := strings.ToLower(h) + "-statusline.json"
-		if strings.EqualFold(h, "pi") {
-			name = "pi-wire.json"
+		if sp := settingsPath[h]; sp != "" {
+			paths = append(paths, fmt.Sprintf("%s (%s: %s)", dir, strings.ToLower(h), sp))
+			continue
 		}
-		paths = append(paths, filepath.Join(dir, name))
+		paths = append(paths, dir)
 	}
 	return strings.Join(paths, ", ")
 }
@@ -680,14 +689,14 @@ func (m *WizardModel) View() tea.View {
 			boxW = 36
 		}
 		content := strings.Join([]string{
-			m.styles.ModalTitle.Render("⚠ " + tText(tr, loc, "wizard.foreign_confirm.title", "Confirm Replacing Third-Party Status Line")),
+			m.styles.ModalTitle.Render("⚠ " + tText(tr, loc, "wizard.foreign_confirm.title", "Confirm Replacing an Existing Status Line")),
 			"",
 			fmt.Sprintf("%s: %s", tText(tr, loc, "wizard.foreign_confirm.hosts", "Affected Hosts"), strings.Join(m.pendingForeign, ", ")),
 			fmt.Sprintf("%s: %s", tText(tr, loc, "wizard.foreign_confirm.backup_hint", "Backup Path"), m.backupHintForHosts(m.pendingForeign)),
-			tText(tr, loc, "wizard.foreign_confirm.body", "Selected host(s) already have a third-party statusLine/status_line_provider."),
+			tText(tr, loc, "wizard.foreign_confirm.body", "Selected host(s) already have a statusLine/status_line_provider that agent-hud does not manage."),
 			"",
-			m.styles.Warn.Render(tText(tr, loc, "wizard.foreign_confirm.accept", "[Y] Backup & Replace")),
-			m.styles.ChipActive.Render(tText(tr, loc, "wizard.foreign_confirm.decline", "[N] Keep Untouched")),
+			m.styles.Warn.Render(tText(tr, loc, "wizard.foreign_confirm.accept", "[Y] Backup & Replace the Selected Existing Status Lines")),
+			m.styles.ChipActive.Render(tText(tr, loc, "wizard.foreign_confirm.decline", "[N] Keep the Existing Status Lines Untouched")),
 			m.styles.Chip.Render(tText(tr, loc, "wizard.foreign_confirm.back", "[Esc] Back to Step 5")),
 		}, "\n")
 		modalBox := m.styles.ModalBox.Width(boxW).Render(content)

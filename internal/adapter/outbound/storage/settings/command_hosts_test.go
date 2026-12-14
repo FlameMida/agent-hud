@@ -1154,11 +1154,16 @@ func TestCommandHostUnwireWithoutOwnEntryNeverInjectsStaleBackup(t *testing.T) {
 				writeFile(t, sp, foreignDoc)
 				store := settings.NewJSONSettingsStore(settings.WithEnv(isolatedEnv(home, cfgHome)))
 
-				// 1. wire --replace backs up the third-party document.
-				if _, err := store.WireWithOptions(host, testBin, port.WireOptions{Replace: true}); err != nil {
+				// 1. wire --replace backs up the third-party document, under a name keyed by the
+				//    settings file.
+				res, err := store.WireWithOptions(host, testBin, port.WireOptions{Replace: true})
+				if err != nil {
 					t.Fatalf("wire --replace: %v", err)
 				}
-				bp := filepath.Join(home, "data", "agent-hud", "backups", host+"-statusline.json")
+				bp := res.BackupPath
+				if want := filepath.Join(home, "data", "agent-hud", "backups", settings.BackupFileName(host, sp)); bp != want {
+					t.Fatalf("backup path = %q, want %q", bp, want)
+				}
 				if _, err := os.Stat(bp); err != nil {
 					t.Fatalf("backup not written: %v", err)
 				}
@@ -1288,6 +1293,15 @@ func commandHostForeignDocuments() map[string]struct{ doc, keep string } {
 			keep: `"enableAutoUpdate": true`,
 		},
 	}
+}
+
+// userKeepsStatusLineAfterFallback reports whether, for a document of commandHostForeignDocuments
+// whose backup cannot be restored, the fallback unwire leaves the user's own status-line choice in
+// place. The fallback deletes agent-hud's keys only: a TOML table that held a key of the user's
+// beside the command (kimi's `items`) keeps it, which is an existing status line without a command,
+// and a second unwire must refuse over it instead of deleting the user's setting.
+func userKeepsStatusLineAfterFallback(host string) bool {
+	return host == "kimi"
 }
 
 // unusableCommandHostBackupPayloads lists "previous documents" that keep a backup file well-formed
@@ -1423,8 +1437,27 @@ func TestCommandHostUnwireFallsBackWhenBackupIsUnusable(t *testing.T) {
 					t.Fatalf("set-aside backup differs:\n got: %q\nwant: %q", aside, backupDoc)
 				}
 				st, err := store.Inspect(host)
-				if err != nil || st.Wired || st.ForeignOwner || st.BackupExists {
+				if err != nil || st.Wired || st.BackupExists {
 					t.Fatalf("post-unwire status = %+v err=%v, want unwired without a backup", st, err)
+				}
+				// What is left is the user's own status line, when the document had one next to the
+				// command: kimi's `[status_line]` keeps `items`, which is an existing choice without a
+				// command — reported as such, and a second unwire refuses over it (exit 3) rather than
+				// deleting the user's setting. Otherwise the host is simply not wired.
+				if userKeepsStatusLineAfterFallback(host) {
+					if !st.ForeignOwner {
+						t.Fatalf("post-unwire status = %+v, want the status line the fallback left behind reported as the existing choice", st)
+					}
+					if _, err := store.Unwire(host); !errors.Is(err, port.ErrForeignStatusLine) {
+						t.Fatalf("second unwire over the status line the fallback left behind for %s: err=%v, want ErrForeignStatusLine", host, err)
+					}
+					if got := readFileT(t, sp); strings.Contains(got, "agent-hud") || !strings.Contains(got, fx.keep) {
+						t.Fatalf("the refused second unwire changed %s:\n%s", host, got)
+					}
+					return
+				}
+				if st.ForeignOwner {
+					t.Fatalf("post-unwire status = %+v, want unwired and no foreign owner", st)
 				}
 				// Idempotent: unwiring again is a harmless no-op.
 				if _, err := store.Unwire(host); err != nil {
@@ -1596,6 +1629,9 @@ func TestCommandHostWireSubtableShapes(t *testing.T) {
 		section     string
 		keep        []string
 		afterUnwire string // exact document expected after unwire; empty means "not checked"
+		// existing marks a table that already holds the user's own key: an existing status-line
+		// choice, which wire replaces only with --replace and unwire restores byte for byte.
+		existing bool
 	}
 	cases := []fx{
 		{
@@ -1611,10 +1647,11 @@ func TestCommandHostWireSubtableShapes(t *testing.T) {
 			keep:    []string{"[status_line.extra]", "foo = 1", "# trailing note"},
 		},
 		{
-			name:    "kimi parent header after its subtable",
-			before:  "[status_line.extra]\nfoo = 1\n\n[status_line]\nrefresh_ms = 250\n",
-			section: "status_line",
-			keep:    []string{"[status_line.extra]", "foo = 1", "[status_line]", "refresh_ms = 250"},
+			name:     "kimi parent header after its subtable",
+			before:   "[status_line.extra]\nfoo = 1\n\n[status_line]\nrefresh_ms = 250\n",
+			section:  "status_line",
+			keep:     []string{"[status_line.extra]", "foo = 1", "[status_line]", "refresh_ms = 250"},
+			existing: true,
 		},
 		{
 			name:    "grok subtable then sibling ui header",
@@ -1664,8 +1701,12 @@ func TestCommandHostWireSubtableShapes(t *testing.T) {
 			wantCmd := testBin + " render --host " + host
 			wiredAlready := strings.Contains(tc.before, wantCmd)
 			if !wiredAlready {
-				if _, err := store.WireWithOptions(host, testBin, port.WireOptions{}); err != nil {
+				wres, err := store.WireWithOptions(host, testBin, port.WireOptions{Replace: tc.existing})
+				if err != nil {
 					t.Fatalf("wire: %v", err)
+				}
+				if wres.Replaced != tc.existing || (wres.BackupPath != "") != tc.existing {
+					t.Fatalf("wire result = %+v, want Replaced=%v", wres, tc.existing)
 				}
 			}
 			got := readFileT(t, sp)
@@ -1685,8 +1726,9 @@ func TestCommandHostWireSubtableShapes(t *testing.T) {
 			if err != nil || !st.Wired || st.Command != wantCmd {
 				t.Fatalf("post-wire status = %+v err=%v", st, err)
 			}
-			if _, err := store.Unwire(host); err != nil {
-				t.Fatalf("unwire: %v", err)
+			unres, err := store.Unwire(host)
+			if err != nil || unres.RestoredBackup != tc.existing {
+				t.Fatalf("unwire: err=%v restored=%v, want restored=%v", err, unres.RestoredBackup, tc.existing)
 			}
 			after := readFileT(t, sp)
 			if strings.Contains(after, "agent-hud") {
@@ -2295,4 +2337,96 @@ func TestCommandHostRestoreUsesLastDuplicateStatusLine(t *testing.T) {
 	if n := strings.Count(string(final), "/stale/other-hud"); n != 1 {
 		t.Fatalf("the stale duplicate must be left exactly as it was (found %d):\n%s", n, final)
 	}
+}
+
+// writeExecutableName writes an executable file named name into dir (appending the Windows suffix)
+// and returns the file name as it is spelled on PATH.
+func writeExecutableName(t *testing.T, dir, name string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write %s: %v", name, err)
+	}
+	return name
+}
+
+// TestCommandHostDetectIgnoresGenericAgentAlias pins the detection evidence a command host accepts.
+// A generic word on PATH ("agent", "agent-host") must never mark Grok Build or Cursor CLI as
+// detected: such a name is as likely to be another product's launcher or an alias pointing at one,
+// and a false Detected makes the setup wizard pre-select the host and write it a settings file.
+// Only the host's own program name, its settings file or the settings directory count.
+func TestCommandHostDetectIgnoresGenericAgentAlias(t *testing.T) {
+	cases := []struct {
+		name string
+		// executables lists programs placed into a fresh PATH directory, each an executable file.
+		executables []string
+		// aliasOf, when set, adds a symlink named aliasOf that points at the first executable: the
+		// reviewer's setup, an "agent" that resolves to cursor-agent.
+		aliasOf  string
+		pathOff  bool   // PATH stays empty; the evidence is on disk instead
+		grokDir  bool   // ~/.grok exists but holds no config.toml
+		grokFile bool   // ~/.grok/config.toml exists
+		host     string // the host under inspection
+		want     bool   // expected Detected
+	}{
+		{name: "cursor-agent plus agent symlink to it: grok not detected", executables: []string{"cursor-agent"}, aliasOf: "agent", host: "grok", want: false},
+		{name: "cursor-agent plus agent symlink to it: cursor detected by its own name", executables: []string{"cursor-agent"}, aliasOf: "agent", host: "cursor", want: true},
+		{name: "bare agent only: grok not detected", executables: []string{"agent"}, host: "grok", want: false},
+		{name: "bare agent-host only: cursor not detected", executables: []string{"agent-host"}, host: "cursor", want: false},
+		{name: "agent and agent-host together: grok not detected", executables: []string{"agent", "agent-host"}, host: "grok", want: false},
+		{name: "grok: grok detected", executables: []string{"grok"}, host: "grok", want: true},
+		{name: "empty PATH, ~/.grok directory: grok detected", pathOff: true, grokDir: true, host: "grok", want: true},
+		{name: "empty PATH, ~/.grok/config.toml: grok detected", pathOff: true, grokFile: true, host: "grok", want: true},
+		{name: "empty PATH, empty HOME: grok not detected", pathOff: true, host: "grok", want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			cfgHome := filepath.Join(home, "xdg-config")
+			env := isolatedEnv(home, cfgHome)
+			if !tc.pathOff {
+				binDir := filepath.Join(home, "bin")
+				var written []string
+				for _, exe := range tc.executables {
+					written = append(written, writeExecutableName(t, binDir, exe))
+				}
+				if tc.aliasOf != "" {
+					if err := os.Symlink(written[0], filepath.Join(binDir, tc.aliasOf+pathExt())); err != nil {
+						t.Fatalf("symlink %s: %v", tc.aliasOf, err)
+					}
+				}
+				env["PATH"] = binDir
+			}
+			switch {
+			case tc.grokDir:
+				if err := os.MkdirAll(filepath.Join(home, ".grok"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			case tc.grokFile:
+				writeFile(t, filepath.Join(home, ".grok", "config.toml"), "")
+			}
+
+			st, err := settings.NewJSONSettingsStore(settings.WithEnv(env)).Inspect(tc.host)
+			if err != nil {
+				t.Fatalf("Inspect %s: %v", tc.host, err)
+			}
+			if st.Detected != tc.want {
+				t.Fatalf("%s Detected = %v, want %v (status %+v)", tc.host, st.Detected, tc.want, st)
+			}
+		})
+	}
+}
+
+// pathExt is the executable suffix on PATH for this OS.
+func pathExt() string {
+	if runtime.GOOS == "windows" {
+		return ".exe"
+	}
+	return ""
 }

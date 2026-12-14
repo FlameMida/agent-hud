@@ -123,6 +123,51 @@ func runCLI(t *testing.T, env map[string]string, stdin string, args ...string) (
 	return code, out.String(), errBuf.String()
 }
 
+// backupsDir is the directory under home where agent-hud keeps the settings backups of a wire
+// --replace. The file names carry the host AND a key of the settings file they belong to, so tests
+// look the files up by host prefix instead of rebuilding the name.
+func backupsDir(home string) string {
+	return filepath.Join(home, "data", "agent-hud", "backups")
+}
+
+// hostBackupFiles lists the backup files of host under home (one per settings file), or fails when
+// there is none. Backups of other hosts and files that are not backups are left out.
+func hostBackupFiles(t *testing.T, home, host string) []string {
+	t.Helper()
+	ents, err := os.ReadDir(backupsDir(home))
+	if err != nil {
+		t.Fatalf("backups directory: %v", err)
+	}
+	var found []string
+	for _, e := range ents {
+		if !e.IsDir() && strings.HasPrefix(e.Name(), host+"-statusline") {
+			found = append(found, filepath.Join(backupsDir(home), e.Name()))
+		}
+	}
+	if len(found) == 0 {
+		t.Fatalf("no backup for %s under %s", host, backupsDir(home))
+	}
+	return found
+}
+
+// noBackups reports whether the backups directory holds no file at all.
+func noBackups(t *testing.T, home string) bool {
+	t.Helper()
+	ents, err := os.ReadDir(backupsDir(home))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+		t.Fatalf("backups directory: %v", err)
+	}
+	for _, e := range ents {
+		if !e.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
 // TestCLICommandHostsEndToEnd drives every new command host through the real CLI surface:
 // wire -> doctor -> render -> unwire, plus the foreign-statusLine protection contract (exit 3,
 // byte-identical refusal, --replace backup, byte-exact restore).
@@ -513,8 +558,8 @@ func TestCLICommandHostArrayOfTablesIsRefusedCleanly(t *testing.T) {
 			if got := readCLISettings(t, sp); got != tc.before {
 				t.Fatalf("wire --replace mutated %s settings", tc.host)
 			}
-			if _, err := os.Stat(filepath.Join(home, "data", "backups", tc.host+"-statusline.json")); !os.IsNotExist(err) {
-				t.Fatalf("refused wire --replace must not leave a backup behind (stat err=%v)", err)
+			if !noBackups(t, home) {
+				t.Fatalf("refused wire --replace must not leave a backup behind")
 			}
 
 			// doctor: never "wired"; the third-party element command is reported as the owner.
@@ -590,14 +635,15 @@ func TestCLICommandHostUnwireWithoutOwnEntryIsNoop(t *testing.T) {
 				if err := os.WriteFile(sp, []byte(tc.foreignDoc), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				bp := filepath.Join(home, "data", "agent-hud", "backups", tc.host+"-statusline.json")
 
 				if code, _, errStr := runCLI(t, env, "", "wire", "--host", tc.host, "--replace"); code != 0 {
 					t.Fatalf("wire --replace: code=%d err=%q", code, errStr)
 				}
-				if _, err := os.Stat(bp); err != nil {
-					t.Fatalf("backup not written: %v", err)
+				files := hostBackupFiles(t, home, tc.host)
+				if len(files) != 1 {
+					t.Fatalf("wire --replace must leave exactly one backup for %s, got %v", tc.host, files)
 				}
+				bp := files[0]
 
 				// The settings file loses agent-hud's command behind agent-hud's back.
 				want := withoutStatusLine[tc.host]
@@ -681,10 +727,11 @@ func TestCLIUnwireSurvivesUnusableBackup(t *testing.T) {
 			if tc.host == "kimi" || tc.host == "grok" {
 				payload = `{"ui":{"statusLine":{"type":"com`
 			}
-			backupPath := filepath.Join(home, "data", "agent-hud", "backups", tc.host+"-statusline.json")
-			if _, err := os.Stat(backupPath); err != nil {
-				t.Fatalf("wire --replace did not create the backup: %v", err)
+			files := hostBackupFiles(t, home, tc.host)
+			if len(files) != 1 {
+				t.Fatalf("wire --replace must leave exactly one backup for %s, got %v", tc.host, files)
 			}
+			backupPath := files[0]
 			backupJSON, err := json.Marshal(map[string]any{
 				"backedUpAt":  "2026-01-01T00:00:00Z",
 				"hadPrevious": true,
@@ -712,14 +759,127 @@ func TestCLIUnwireSurvivesUnusableBackup(t *testing.T) {
 			if got := readCLISettings(t, sp); strings.Contains(got, "agent-hud") {
 				t.Fatalf("unwire left agent-hud wired in %s:\n%s", tc.host, got)
 			}
-			// Retrying reports the same clean state: unwired, no foreign owner.
+			// Retrying reports the same clean state: unwired, no foreign owner — unless the fallback
+			// left the user's own status-line choice behind. For kimi it does: the fallback deletes
+			// agent-hud's keys only, so `[status_line]` keeps the `items` the user configured, an
+			// existing status line without a command, which doctor reports as the existing choice and
+			// a second unwire refuses over (exit 3) rather than deleting the user's setting.
 			code, out, _ = runCLI(t, env, "", "doctor", "--host", tc.host, "--json")
 			var rep port.DoctorReport
 			if code != 0 || json.Unmarshal([]byte(out), &rep) != nil {
 				t.Fatalf("doctor after unwire: code=%d out=%s", code, out)
 			}
-			if len(rep.Hosts) != 1 || rep.Hosts[0].Wired || rep.Hosts[0].ForeignOwner {
+			if len(rep.Hosts) != 1 || rep.Hosts[0].Wired {
 				t.Fatalf("doctor after fallback unwire = %+v", rep)
+			}
+			if tc.host == "kimi" {
+				if !rep.Hosts[0].ForeignOwner {
+					t.Fatalf("doctor must report the status line the fallback left behind for kimi: %+v", rep)
+				}
+				if code, _, _ := runCLI(t, env, "", "unwire", "--host", tc.host); code != 3 {
+					t.Fatalf("second unwire over the kimi status line the fallback left behind: code=%d want 3", code)
+				}
+				if got := readCLISettings(t, sp); strings.Contains(got, "agent-hud") || !strings.Contains(got, "items") {
+					t.Fatalf("the refused second unwire changed kimi:\n%s", got)
+				}
+				return
+			}
+			if rep.Hosts[0].ForeignOwner {
+				t.Fatalf("doctor after fallback unwire = %+v, want no foreign owner", rep)
+			}
+		})
+	}
+}
+
+// TestCLICommandHostBareAgentHUDArgumentIsForeign replays review finding P1-C through the real
+// CLI: a third-party status line whose command carries "agent-hud" as a bare argument
+// (my-status --label agent-hud) or as a quoted label (echo "agent-hud" | my-status) used to read
+// as agent-hud's own because the word was delimited by whitespace or a quote. doctor said "wired",
+// `wire` overwrote the line without the exit-3 conflict and without a backup, and `unwire`
+// deleted it (Copilot's settings.json became {}). The line must get the full third-party
+// contract: exit 3 with a byte-identical file for wire and unwire, "foreign" from doctor, a backup
+// from wire --replace, and a byte-exact restore from unwire.
+func TestCLICommandHostBareAgentHUDArgumentIsForeign(t *testing.T) {
+	q := func(s string) string { b, _ := json.Marshal(s); return string(b) }
+	const bare = "my-status --label agent-hud"
+	const quoted = `echo "agent-hud" | my-status`
+	cases := []struct {
+		host   string
+		before string
+		cmd    string
+	}{
+		{"copilot", "{\"statusLine\":{\"type\":\"command\",\"command\":" + q(bare) + "},\"enableAutoUpdate\":true}\n", bare},
+		{"copilot", "// Copilot CLI settings\n{\n  \"statusLine\": { \"type\": \"command\", \"command\": " + q(quoted) + " },\n  \"enableAutoUpdate\": true\n}\n", quoted},
+		{"qwen", "{\n  \"theme\": \"dark\",\n  \"ui\": {\n    \"statusLine\": { \"type\": \"command\", \"command\": " + q(bare) + " },\n    \"showTips\": false\n  }\n}\n", bare},
+		{"qwen", "{\n  \"ui\": { \"statusLine\": { \"type\": \"command\", \"command\": " + q(quoted) + " } }\n}\n", quoted},
+	}
+	for _, tc := range cases {
+		name := tc.host + "/bare-argument"
+		if tc.cmd == quoted {
+			name = tc.host + "/quoted-label"
+		}
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			env := commandHostCLIEnv(t, home)
+			var sp string
+			for _, c := range commandHostCases("/home") {
+				if c.host == tc.host {
+					sp = c.settingsPath(home)
+				}
+			}
+			if sp == "" {
+				t.Fatalf("no settings path registered for %q", tc.host)
+			}
+			if err := os.MkdirAll(filepath.Dir(sp), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(sp, []byte(tc.before), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			// doctor names the third party instead of "wired".
+			code, out, _ := runCLI(t, env, "", "doctor", "--host", tc.host, "--json")
+			var rep port.DoctorReport
+			if code != 0 || json.Unmarshal([]byte(out), &rep) != nil {
+				t.Fatalf("doctor: code=%d out=%s", code, out)
+			}
+			if len(rep.Hosts) != 1 || !rep.Hosts[0].ForeignOwner || rep.Hosts[0].Wired || rep.Hosts[0].Command != tc.cmd {
+				t.Fatalf("doctor = %+v, want ForeignOwner=true, Wired=false, Command=%q", rep.Hosts, tc.cmd)
+			}
+			// The default bind refuses with exit 3 and leaves the file alone, with no backup.
+			if code, _, errStr := runCLI(t, env, "", "wire", "--host", tc.host); code != 3 {
+				t.Fatalf("wire over a bare-argument line: code=%d want 3 (err=%q)", code, errStr)
+			}
+			if got := readCLISettings(t, sp); got != tc.before {
+				t.Fatalf("refused wire mutated %s settings", tc.host)
+			}
+			if !noBackups(t, home) {
+				t.Fatalf("a refused wire left a backup behind")
+			}
+			// So does the unbind.
+			if code, _, errStr := runCLI(t, env, "", "unwire", "--host", tc.host); code != 3 {
+				t.Fatalf("unwire over a bare-argument line: code=%d want 3 (err=%q)", code, errStr)
+			}
+			if got := readCLISettings(t, sp); got != tc.before {
+				t.Fatalf("refused unwire mutated %s settings", tc.host)
+			}
+			// --replace backs the third party's line up and swaps in agent-hud's.
+			if code, _, errStr := runCLI(t, env, "", "wire", "--host", tc.host, "--replace"); code != 0 {
+				t.Fatalf("wire --replace: code=%d err=%q", code, errStr)
+			}
+			if files := hostBackupFiles(t, home, tc.host); len(files) != 1 {
+				t.Fatalf("wire --replace must leave exactly one backup, got %v", files)
+			}
+			if wired := readCLISettings(t, sp); !strings.Contains(wired, "render --host "+tc.host) {
+				t.Fatalf("wire --replace did not install the command:\n%s", wired)
+			}
+			// unwire restores the third party's line byte-for-byte, comments included.
+			code, out, errStr := runCLI(t, env, "", "unwire", "--host", tc.host)
+			if code != 0 || !strings.Contains(out, "restored previous statusLine") {
+				t.Fatalf("unwire restore: code=%d out=%q err=%q", code, out, errStr)
+			}
+			if got := readCLISettings(t, sp); got != tc.before {
+				t.Fatalf("restored %s differs:\n got: %q\nwant: %q", tc.host, got, tc.before)
 			}
 		})
 	}

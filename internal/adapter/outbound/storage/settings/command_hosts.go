@@ -28,7 +28,13 @@ import (
 // `agent-hud render --host <id>` as a short-lived process and read JSON from stdin, differing only in
 // where the command lives and which file format encodes it.
 type commandHost struct {
-	id       string
+	id string
+	// binaries lists the program names that mark the host as detected when one is found on PATH.
+	// Only names that are unambiguously this host's own belong here: a generic word such as "agent"
+	// or "agent-host" is equally likely to be another product's launcher or alias, and a false
+	// Detected makes the setup wizard pre-select the host and write it a settings file. An install
+	// that ships under a different name is still detected once it has run, because detectHost also
+	// accepts the settings file itself or its parent directory.
 	binaries []string
 	// path resolves the settings file (respecting the host's env overrides).
 	path func(s *JSONSettingsStore) (string, error)
@@ -82,7 +88,7 @@ var commandHosts = map[string]commandHost{
 	},
 	"cursor": {
 		id:       "cursor",
-		binaries: []string{"cursor-agent", "agent-host"},
+		binaries: []string{"cursor-agent"},
 		path: func(s *JSONSettingsStore) (string, error) {
 			dir := strings.TrimSpace(s.envVal("CURSOR_CONFIG_DIR"))
 			if dir == "" {
@@ -102,7 +108,7 @@ var commandHosts = map[string]commandHost{
 	},
 	"grok": {
 		id:       "grok",
-		binaries: []string{"grok", "agent"},
+		binaries: []string{"grok"},
 		path: func(s *JSONSettingsStore) (string, error) {
 			if dir := strings.TrimSpace(s.envVal("GROK_HOME")); dir != "" {
 				return filepath.Join(expandTildePath(dir, paths.HomeDir(s.env)), "config.toml"), nil
@@ -144,6 +150,12 @@ type commandHostBackup struct {
 	HadPrevious bool   `json:"hadPrevious"`
 	PreviousB64 string `json:"previousB64,omitempty"`
 	PreviousCmd string `json:"previousCmd,omitempty"`
+	// SettingsPath is the settings file the previous document was taken from, spelled as
+	// backupTargetKey spells it (a short hash, not a path). Records written before this field
+	// existed carry nothing; such a record is ambiguous, because the host may read one of several
+	// settings directories, and is restored only through the witnesses of an untouched file (see
+	// readCommandHostBackup).
+	SettingsPath string `json:"settingsPath,omitempty"`
 	// WiredB64 is the document wire wrote over PreviousB64: the settings file exactly as the wire
 	// left it. Unwire replays the backup while the file still equals this document, so the decision
 	// rests on what the wire that did the write recorded rather than on re-rendering the backup
@@ -157,16 +169,19 @@ type commandHostBackup struct {
 }
 
 // writeCommandHostBackup stores previous, the byte-exact document wire replaces, together with
-// wired, the document wire writes in its place.
-func (s *JSONSettingsStore) writeCommandHostBackup(host string, previous []byte, prevCmd string, wired []byte) (string, error) {
-	bp := s.backupPath(host)
+// wired, the document wire writes in its place. target is the settings file both belong to; the
+// backup is kept in a file named after host AND target, so that two config directories of one host
+// never overwrite each other's backup (see backupPath).
+func (s *JSONSettingsStore) writeCommandHostBackup(host string, target string, previous []byte, prevCmd string, wired []byte) (string, error) {
+	bp := s.backupPath(host, target)
 	encoded, err := json.MarshalIndent(commandHostBackup{
-		Host:        host,
-		BackedUpAt:  time.Now().UTC().Format(time.RFC3339),
-		HadPrevious: true,
-		PreviousB64: base64.StdEncoding.EncodeToString(previous),
-		PreviousCmd: prevCmd,
-		WiredB64:    base64.StdEncoding.EncodeToString(wired),
+		Host:         host,
+		BackedUpAt:   time.Now().UTC().Format(time.RFC3339),
+		HadPrevious:  true,
+		PreviousB64:  base64.StdEncoding.EncodeToString(previous),
+		PreviousCmd:  prevCmd,
+		SettingsPath: backupTargetKey(target),
+		WiredB64:     base64.StdEncoding.EncodeToString(wired),
 	}, "", "  ")
 	if err != nil {
 		return "", err
@@ -175,38 +190,70 @@ func (s *JSONSettingsStore) writeCommandHostBackup(host string, previous []byte,
 	return bp, writeAtomicWithPerm(bp, encoded, 0o600)
 }
 
-// readCommandHostBackup returns the previously backed-up document and, when the backup records
-// it, the document wire wrote over it (nil for a backup that predates that record). ok is false
-// and err nil when there is no backup. A backup that exists but cannot be used is an error that
-// says why, instead of being mistaken for "no backup": unwire then removes agent-hud's entry all
-// the same, but tells the user that nothing was restored and sets the file aside, rather than
-// falling silent over a stale document that will never come back. A WiredB64 that does not decode
-// is treated as absent: the record only widens the cases in which the backup is replayed, so a
-// defect in it must not make the backup unusable.
-func (s *JSONSettingsStore) readCommandHostBackup(host string) (previous []byte, prevCmd string, wired []byte, ok bool, err error) {
-	raw, rErr := os.ReadFile(s.backupPath(host))
+// readCommandHostBackup returns the previously backed-up document of the settings file target and,
+// when the backup records it, the document wire wrote over it (nil for a backup that predates that
+// record). ok is false and err nil when there is no backup. A backup that exists but cannot be used
+// is an error that says why, instead of being mistaken for "no backup": unwire then removes
+// agent-hud's entry all the same, but tells the user that nothing was restored and sets the file
+// aside, rather than falling silent over a stale document that will never come back. A WiredB64
+// that does not decode is treated as absent: the record only widens the cases in which the backup
+// is replayed, so a defect in it must not make the backup unusable.
+//
+// The record is read by (host, target). A record that names ANOTHER target is not ours — the host
+// may read several settings directories, each with its own backup — so it is "no backup" here and
+// is never touched. When no target-keyed record exists, the legacy per-host file of earlier builds
+// is read instead; since it cannot say which settings file it belongs to, it is returned as a
+// legacy record (legacy=true) and the caller restores it only on the witnesses of an untouched
+// file, never by transplanting into a changed document. The path returned is that of the record
+// read, so that the caller removes the file it actually used.
+func (s *JSONSettingsStore) readCommandHostBackup(host, target string) (previous []byte, prevCmd string, wired []byte, ok bool, legacy bool, bp string, err error) {
+	bp = s.backupPath(host, target)
+	raw, rErr := os.ReadFile(bp)
 	if rErr != nil {
-		if errors.Is(rErr, os.ErrNotExist) {
-			return nil, "", nil, false, nil
+		if !errors.Is(rErr, os.ErrNotExist) {
+			return nil, "", nil, false, false, bp, fmt.Errorf("the backup file cannot be read (%w)", rErr)
 		}
-		return nil, "", nil, false, fmt.Errorf("the backup file cannot be read (%w)", rErr)
+		// No record for this target: fall back to the legacy per-host file, if there is one.
+		bp = s.legacyBackupPath(host)
+		raw, rErr = os.ReadFile(bp)
+		if rErr != nil {
+			if errors.Is(rErr, os.ErrNotExist) {
+				return nil, "", nil, false, false, "", nil
+			}
+			return nil, "", nil, false, false, bp, fmt.Errorf("the backup file cannot be read (%w)", rErr)
+		}
+		legacy = true
 	}
 	var b commandHostBackup
 	if uErr := json.Unmarshal(raw, &b); uErr != nil {
-		return nil, "", nil, false, fmt.Errorf("the backup file is not a valid backup record (%v)", uErr)
+		return nil, "", nil, false, false, bp, fmt.Errorf("the backup file is not a valid backup record (%v)", uErr)
 	}
 	if !b.HadPrevious || b.PreviousB64 == "" {
-		return nil, "", nil, false, errors.New("the backup record holds no previous statusLine document")
+		return nil, "", nil, false, false, bp, errors.New("the backup record holds no previous statusLine document")
+	}
+	// A record that names a target must name THIS one. (The keyed file is only ever written with
+	// its own key, so this guards a file copied under another name; a legacy record that happens to
+	// carry a key is held to the same rule.)
+	if b.SettingsPath != "" && b.SettingsPath != backupTargetKey(target) {
+		return nil, "", nil, false, false, "", nil
 	}
 	decoded, dErr := base64.StdEncoding.DecodeString(b.PreviousB64)
 	if dErr != nil {
-		return nil, "", nil, false, fmt.Errorf("the previous statusLine document is not valid base64 (%v)", dErr)
+		return nil, "", nil, false, false, bp, fmt.Errorf("the previous statusLine document is not valid base64 (%v)", dErr)
 	}
 	recorded, wErr := base64.StdEncoding.DecodeString(b.WiredB64)
 	if wErr != nil {
 		recorded = nil
 	}
-	return decoded, b.PreviousCmd, recorded, true, nil
+	return decoded, b.PreviousCmd, recorded, true, legacy, bp, nil
+}
+
+// commandHostBackupExists reports whether a backup of the settings file target exists for host.
+// Only a record for THIS target counts: the legacy per-host file may belong to another config
+// directory of the same host, so it is not reported.
+func (s *JSONSettingsStore) commandHostBackupExists(host, target string) bool {
+	_, err := os.Stat(s.backupPath(host, target))
+	return err == nil
 }
 
 // inspectCommandHost reports wiring state without mutating the host's settings file.
@@ -220,11 +267,9 @@ func (s *JSONSettingsStore) inspectCommandHost(h commandHost) (port.HostWireStat
 		SettingsPath: sp,
 		Detected:     s.detectHost(sp, h.binaries...),
 	}
-	if _, bErr := os.Stat(s.backupPath(h.id)); bErr != nil {
-		// no backup yet
-	} else {
-		st.BackupExists = true
-	}
+	// Only a backup of THIS settings file counts: the legacy per-host file may belong to another
+	// config directory of the same host, so it is not reported.
+	st.BackupExists = s.commandHostBackupExists(h.id, sp)
 
 	raw, err := os.ReadFile(sp)
 	if err != nil {
@@ -235,12 +280,17 @@ func (s *JSONSettingsStore) inspectCommandHost(h commandHost) (port.HostWireStat
 		return st, err
 	}
 
-	cmd, foreign, shape, err := s.readCommandHostCommand(h, raw)
+	cmd, foreign, shape, existing, err := s.readCommandHostCommand(h, raw)
 	if err != nil {
 		return st, fmt.Errorf("parse %s: %w", sp, err)
 	}
 	st.Command = cmd
 	switch {
+	case shape.ambiguous():
+		// Two status-line slots hold a status line (Qwen's two generations) and they do not all
+		// carry agent-hud's command: which one the host reads cannot be told from the file, so
+		// neither "wired" nor "not wired" would be true.
+		st.StatusMessage = errAmbiguousQwenStatusLine(sp, raw).Error()
 	case shape.unmanageable():
 		// The status line is written in a shape agent-hud cannot edit: an array of tables, or an
 		// inline table its line editor cannot reach. Neither is the documented `[section] command`
@@ -264,10 +314,65 @@ func (s *JSONSettingsStore) inspectCommandHost(h commandHost) (port.HostWireStat
 	case cmd != "":
 		st.Wired = true
 		st.StatusMessage = "wired"
+	case existing:
+		// A status line configured without a command (a preset object, an explicit null, a
+		// `type = "disabled"`, a table holding only the user's own keys) is a choice somebody else
+		// made. It is reported like a third-party status line — ForeignOwner, which keeps the
+		// wizard from pre-selecting the host and makes it ask before replacing — with a message
+		// that says what is there.
+		st.ForeignOwner = true
+		st.StatusMessage = fmt.Sprintf("existing statusLine configured (%s)", describeStatusLineValue(h, raw))
 	default:
 		st.StatusMessage = "not wired"
 	}
 	return st, nil
+}
+
+// describeStatusLineValue names, for a status message, the status line a document holds without a
+// command: "null" for the literal, "preset" for an object of another type, "type = \"disabled\"" for
+// a TOML table, or "no command" when it is none of these.
+func describeStatusLineValue(h commandHost, raw []byte) string {
+	value := commandHostStatusLineValue(h, raw)
+	if len(value) == 0 {
+		// A TOML table: name the type it declares, if any.
+		if h.kind == kindTOMLSection {
+			var doc map[string]any
+			if _, err := toml.Decode(string(raw), &doc); err == nil {
+				if table, ok := tomlTableAt(doc, commandHostTOMLSection(h.id)); ok {
+					if t, ok := table["type"].(string); ok && strings.TrimSpace(t) != "" {
+						return fmt.Sprintf("type = %q", strings.TrimSpace(t))
+					}
+				}
+			}
+		}
+		return "no command"
+	}
+	if strings.EqualFold(strings.TrimSpace(string(value)), "null") {
+		return "null"
+	}
+	var s string
+	if json.Unmarshal(value, &s) == nil {
+		return fmt.Sprintf("%q", s)
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(value, &obj) == nil && obj != nil {
+		if t := extractStatusLineString(obj["type"]); t != "" {
+			return fmt.Sprintf("type %q", t)
+		}
+		return "an object"
+	}
+	return strings.TrimSpace(string(value))
+}
+
+func extractStatusLineString(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) != nil {
+		return ""
+	}
+	return strings.TrimSpace(s)
 }
 
 // readCommandHostCommand extracts the status-line command, whether it belongs to a third party and
@@ -279,44 +384,156 @@ func (s *JSONSettingsStore) inspectCommandHost(h commandHost) (port.HostWireStat
 // `[section] command` key to replace, restore or delete. In the array case cmd carries the array
 // element's command (possibly empty); in the inline case the command itself. foreign says whether
 // that command is third-party, so callers can report the owner truthfully.
-func (s *JSONSettingsStore) readCommandHostCommand(h commandHost, raw []byte) (cmd string, foreign bool, shape tomlStatusLineShape, err error) {
+//
+// existing says that the status-line key, table or slot is present and does not carry agent-hud's
+// own command: a third-party command, a user preset, an explicit null, a `type = "disabled"`, or a
+// TOML table holding only sibling keys. It is scoped to the status line itself, never to a parent
+// (`ui = { theme = "dark" }` without a status_line is not an existing status line). What used to
+// be read as "not wired" and overwritten without --replace is thereby told apart from "absent".
+func (s *JSONSettingsStore) readCommandHostCommand(h commandHost, raw []byte) (cmd string, foreign bool, shape tomlStatusLineShape, existing bool, err error) {
 	// A blank (missing or empty) settings file is equivalent to an empty document for every format.
 	if len(strings.TrimSpace(string(raw))) == 0 {
-		return "", false, tomlShapeNone, nil
+		return "", false, tomlShapeNone, false, nil
 	}
 	switch h.kind {
 	case kindTOMLSection:
-		cmd, shape, err = parseTomlLayoutCommand(raw, commandHostTOMLSection(h.id), "command")
+		cmd, shape, existing, err = readTOMLStatusLine(raw, commandHostTOMLSection(h.id))
 		if err != nil {
-			return "", false, tomlShapeNone, err
+			return "", false, tomlShapeNone, false, err
 		}
 	case kindJSONC:
 		strict, stdErr := jsonc.StandardizeToJSON(raw)
 		if stdErr != nil {
-			return "", false, tomlShapeNone, stdErr
+			return "", false, tomlShapeNone, false, stdErr
 		}
 		doc, pErr := parseSettingsObject(strict)
 		if pErr != nil {
-			return "", false, tomlShapeNone, pErr
+			return "", false, tomlShapeNone, false, pErr
 		}
 		cmd = extractStatusLineCommand(doc["statusLine"])
+		existing = len(doc["statusLine"]) > 0
+		shape = tomlShapeTable
 	case kindJSONNested:
 		doc, pErr := parseSettingsObject(raw)
 		if pErr != nil {
-			return "", false, tomlShapeNone, pErr
+			return "", false, tomlShapeNone, false, pErr
 		}
-		cmd = extractStatusLineCommand(nestedStatusLine(doc["ui"]))
+		slot, top, nested := qwenStatusLineSlots(doc)
+		cmd = extractStatusLineCommand(slot.value)
+		existing = slot.present
+		shape = tomlShapeTable
+		if top.present && nested.present {
+			// Both of Qwen's slots hold a status line. When every copy carries agent-hud's own
+			// command unwire cleans them all (the state an earlier build left behind); otherwise
+			// the generation the host runs cannot be told from the file, and the document is
+			// refused rather than guessed at.
+			topCmd, nestedCmd := extractStatusLineCommand(top.value), extractStatusLineCommand(nested.value)
+			if !(isAgentHUDCommand(topCmd) && isAgentHUDCommand(nestedCmd)) {
+				shape = tomlShapeAmbiguous
+			}
+		}
 	default:
 		doc, pErr := parseSettingsObject(raw)
 		if pErr != nil {
-			return "", false, tomlShapeNone, pErr
+			return "", false, tomlShapeNone, false, pErr
 		}
 		cmd = extractStatusLineCommand(doc["statusLine"])
+		existing = len(doc["statusLine"]) > 0
+		shape = tomlShapeTable
 	}
 	cmd = strings.TrimSpace(cmd)
+	foreign = cmd != "" && !isAgentHUDCommand(cmd)
 	// A document that failed to parse MUST surface an error: treating a corrupt file as
 	// "not wired" would let wire/unwire silently rewrite (or skip) a file the host cannot read.
-	return cmd, cmd != "" && !isAgentHUDCommand(cmd), shape, err
+	return cmd, foreign, shape, existing && !isAgentHUDCommand(cmd), err
+}
+
+// readTOMLStatusLine reads the status-line command of a TOML document and reports the shape of its
+// table and whether the table is present at all. Present means the table itself holds at least one
+// key — agent-hud's, a third-party command, or only the user's own (`items`, `type = "disabled"`,
+// `refresh_ms`) — in whatever way it is written: under its header, as a dotted key, or as an inline
+// table. A table that exists only through a SUBTABLE header (`[status_line.extra]`), or not at all,
+// holds nothing of the status line and is not an existing choice: wire finds it and writes to it.
+func readTOMLStatusLine(raw []byte, section []string) (cmd string, shape tomlStatusLineShape, present bool, err error) {
+	cmd, shape, err = parseTomlLayoutCommand(raw, section, "command")
+	if err != nil {
+		return "", tomlShapeNone, false, err
+	}
+	if shape.unmanageable() {
+		return cmd, shape, true, nil
+	}
+	var doc map[string]any
+	if _, dErr := toml.Decode(string(raw), &doc); dErr != nil {
+		return "", tomlShapeNone, false, dErr
+	}
+	table, ok := tomlTableAt(doc, section)
+	if !ok {
+		return cmd, shape, false, nil
+	}
+	// A key of the table itself, whatever its value — a scalar, a string, an array of scalars
+	// (`items = [...]`). Only a SUBTABLE is not a key of the table's own content. (An array of
+	// tables as the section's value is the unmanageable shape, returned above.)
+	for _, v := range table {
+		if _, isTable := v.(map[string]any); !isTable {
+			return cmd, shape, true, nil
+		}
+	}
+	return cmd, shape, false, nil
+}
+
+// qwenSlot is one of the two places a Qwen Code settings.json can keep its status line.
+type qwenSlot struct {
+	value   json.RawMessage // nil when absent
+	present bool            // the key is written, even as null
+}
+
+// qwenStatusLineSlots returns both status-line slots of a decoded Qwen document and the one
+// agent-hud manages: the top-level `statusLine`, which the next-generation CLI
+// (@qwen-code/cli 1.0) reads, when it is present; otherwise `ui.statusLine`, which the classic CLI
+// (0.x) reads and the place a fresh document is written to. A top-level null counts as present: it
+// is an explicit "off" there, not an absent setting. The two generations share the file, so this is
+// the ONE place the choice is made; every reader and editor goes through it.
+func qwenStatusLineSlots(doc map[string]json.RawMessage) (managed qwenSlot, top qwenSlot, nested qwenSlot) {
+	top = qwenSlot{value: doc["statusLine"], present: len(doc["statusLine"]) > 0}
+	nested = qwenSlot{value: nestedStatusLine(doc["ui"]), present: len(nestedStatusLine(doc["ui"])) > 0}
+	if top.present {
+		return top, top, nested
+	}
+	return nested, top, nested
+}
+
+// commandHostStatusLineValue returns the status-line value of a document of host h as it is
+// written (the raw JSON value, or nil for a TOML host or when nothing is configured).
+func commandHostStatusLineValue(h commandHost, raw []byte) json.RawMessage {
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
+	}
+	switch h.kind {
+	case kindJSONNested:
+		doc, err := parseSettingsObject(raw)
+		if err != nil {
+			return nil
+		}
+		slot, _, _ := qwenStatusLineSlots(doc)
+		return slot.value
+	case kindJSONC:
+		strict, err := jsonc.StandardizeToJSON(raw)
+		if err != nil {
+			return nil
+		}
+		doc, err := parseSettingsObject(strict)
+		if err != nil {
+			return nil
+		}
+		return doc["statusLine"]
+	case kindJSONTopLevel:
+		doc, err := parseSettingsObject(raw)
+		if err != nil {
+			return nil
+		}
+		return doc["statusLine"]
+	}
+	return nil
 }
 
 // commandHostTOMLSection returns the TOML section path holding the status-line command.
@@ -444,11 +661,46 @@ const (
 	// would define the table a second time, which TOML rejects. The decoded command is still
 	// reported, but the shape is never claimed or edited.
 	tomlShapeInline
+	// tomlShapeAmbiguous: the document holds a status line in BOTH slots a host may read (Qwen's
+	// top-level `statusLine` for the next-generation CLI and `ui.statusLine` for the classic one)
+	// and they do not all carry agent-hud's own command. Which slot the host honors cannot be told
+	// from the file, so no entry point claims or edits it; see errAmbiguousQwenStatusLine. (The
+	// name is historical: the enum started out describing TOML sections only.)
+	tomlShapeAmbiguous
 )
 
 // unmanageable reports whether shape is one agent-hud refuses to edit.
 func (shape tomlStatusLineShape) unmanageable() bool {
 	return shape == tomlShapeArray || shape == tomlShapeInline
+}
+
+// ambiguous reports whether the document holds status lines in more than one slot of one host and
+// agent-hud cannot tell which one the host reads.
+func (shape tomlStatusLineShape) ambiguous() bool {
+	return shape == tomlShapeAmbiguous
+}
+
+// errAmbiguousQwenStatusLine is the refusal for a Qwen settings.json that holds a status line under
+// BOTH keys: the top-level `statusLine` the next-generation CLI reads and `ui.statusLine` the
+// classic one reads. The two generations share the file, so which one the installed CLI honors
+// cannot be told from the document, and managing either would leave the other in place: the
+// exit-3 protection, the --replace backup and doctor's wired flag would all be void for the slot
+// that is actually read. Like errUnmanageableStatusLine it is an explained refusal that names both
+// keys and what to do, and never an "internal error". The document is left byte-identical.
+func errAmbiguousQwenStatusLine(settingsPath string, raw []byte) error {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return errors.New("cannot manage qwen status line: the settings file is not a JSON object")
+	}
+	_, top, nested := qwenStatusLineSlots(doc)
+	var msg string
+	switch {
+	case top.present && nested.present:
+		msg = fmt.Sprintf("cannot manage qwen status line in %s: both statusLine (read by @qwen-code/cli 1.0) and ui.statusLine (read by classic Qwen Code 0.x) are configured, and agent-hud cannot tell which Qwen generation reads this file; keep the one your Qwen version uses and remove the other, then run wire again", settingsPath)
+	default:
+		msg = fmt.Sprintf("cannot manage qwen status line in %s: statusLine and ui.statusLine are both configured; keep the one your Qwen version uses and remove the other, then run wire again", settingsPath)
+	}
+	return errors.New(msg)
 }
 
 // parseTomlLayoutCommand reads section.key from a TOML document and reports in which shape the
@@ -733,7 +985,7 @@ func (s *JSONSettingsStore) wireCommandHost(h commandHost, binaryPath string, op
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return port.WireResult{}, err
 	}
-	existingCmd, foreign, shape, err := s.readCommandHostCommand(h, existing)
+	existingCmd, _, shape, hasExisting, err := s.readCommandHostCommand(h, existing)
 	if err != nil {
 		return port.WireResult{}, fmt.Errorf("parse %s: %w", sp, err)
 	}
@@ -743,11 +995,17 @@ func (s *JSONSettingsStore) wireCommandHost(h commandHost, binaryPath string, op
 	// work (appending [status_line] next to [[status_line]] or to `ui = { status_line = {...} }` is
 	// a TOML redefinition, and editing inside such a construct would touch a line agent-hud does not
 	// own). So refuse with the accurate explanation instead, and leave the document and the backup
-	// directory untouched.
+	// directory untouched. The same holds for a Qwen document holding both of its status-line
+	// slots: --replace would manage one and leave the other, whichever the host reads.
 	if shape.unmanageable() {
 		return port.WireResult{}, errUnmanageableStatusLine(h, sp, existing, existingCmd)
 	}
-	if foreign && !opts.Replace {
+	if shape.ambiguous() {
+		return port.WireResult{}, errAmbiguousQwenStatusLine(sp, existing)
+	}
+	// An existing status line that is not agent-hud's own command — a third-party command, a user
+	// preset, an explicit null — is replaced only with --replace.
+	if hasExisting && !opts.Replace {
 		return port.WireResult{}, port.ErrForeignStatusLine
 	}
 	// Nothing of the status line is written yet and the table it goes into would have to be
@@ -764,26 +1022,28 @@ func (s *JSONSettingsStore) wireCommandHost(h commandHost, binaryPath string, op
 		return port.WireResult{}, err
 	}
 	// Verify the edited document in memory BEFORE any backup or disk mutation.
-	verifyCmd, verifyForeign, verifyShape, err := s.readCommandHostCommand(h, updated)
+	verifyCmd, verifyForeign, verifyShape, _, err := s.readCommandHostCommand(h, updated)
 	if err != nil {
 		return port.WireResult{}, fmt.Errorf("internal error: edited %s failed validation: %w", sp, err)
 	}
-	if verifyCmd != cmdStr || verifyForeign || verifyShape.unmanageable() {
+	if verifyCmd != cmdStr || verifyForeign || verifyShape.unmanageable() || verifyShape.ambiguous() {
 		return port.WireResult{}, fmt.Errorf("internal error: edited %s did not yield the expected command (%q)", sp, verifyCmd)
 	}
 
-	// Only a foreign command needs a backup; re-wiring agent-hud's own command is a plain idempotent update.
+	// Only an existing status line that is not agent-hud's own needs a backup; re-wiring agent-hud's
+	// own command is a plain idempotent update. The backup is keyed by the settings file, so the
+	// rollback below puts back the record of THIS file and no other.
 	var prevBackup []byte
 	hadPrevBackup := false
 	backupPath := ""
-	if foreign {
-		if prev, pErr := os.ReadFile(s.backupPath(h.id)); pErr == nil {
+	if hasExisting {
+		if prev, pErr := os.ReadFile(s.backupPath(h.id, realTarget)); pErr == nil {
 			prevBackup = prev
 			hadPrevBackup = true
 		}
 		// The backup also records the document written in place of the previous one: unwire
 		// compares the settings file with it to recognize "untouched since the wire".
-		if backupPath, err = s.writeCommandHostBackup(h.id, existing, existingCmd, updated); err != nil {
+		if backupPath, err = s.writeCommandHostBackup(h.id, realTarget, existing, existingCmd, updated); err != nil {
 			return port.WireResult{}, fmt.Errorf("backup previous statusLine: %w", err)
 		}
 	}
@@ -804,7 +1064,7 @@ func (s *JSONSettingsStore) wireCommandHost(h commandHost, binaryPath string, op
 		SettingsPath: sp,
 		Command:      cmdStr,
 		BackupPath:   backupPath,
-		Replaced:     foreign,
+		Replaced:     hasExisting,
 	}, nil
 }
 
@@ -894,12 +1154,21 @@ func renderCommandHostDocument(h commandHost, existing []byte, cmd string) ([]by
 		if err != nil {
 			return nil, err
 		}
-		ui := parseNested(doc, "ui")
-		ui["statusLine"] = mustJSON(map[string]any{
+		entry := mustJSON(map[string]any{
 			"type":              "command",
 			"command":           cmd,
 			"respectUserColors": true,
 		})
+		// Written to the slot the document already uses (qwenStatusLineSlots): the top-level key
+		// when the document has one, `ui.statusLine` otherwise, which is also where a fresh file
+		// gets it.
+		_, top, _ := qwenStatusLineSlots(doc)
+		if top.present {
+			doc["statusLine"] = entry
+			return marshalSettingsDoc(doc)
+		}
+		ui := parseNested(doc, "ui")
+		ui["statusLine"] = entry
 		doc["ui"] = mustJSON(ui)
 		return marshalSettingsDoc(doc)
 
@@ -996,7 +1265,7 @@ func (s *JSONSettingsStore) unwireCommandHost(h commandHost) (port.UnwireResult,
 	// Ownership guard MUST run before touching any backup or deleting keys.
 	// cmd is non-empty only when the current document carries a status-line command that passed the
 	// foreign check, i.e. agent-hud's own (a third-party owner returned early just above).
-	curCmd, foreign, shape, err := s.readCommandHostCommand(h, raw)
+	curCmd, foreign, shape, existing, err := s.readCommandHostCommand(h, raw)
 	if err != nil {
 		return port.UnwireResult{}, fmt.Errorf("parse %s: %w", sp, err)
 	}
@@ -1009,16 +1278,22 @@ func (s *JSONSettingsStore) unwireCommandHost(h commandHost) (port.UnwireResult,
 	// byte-identical — also when the entry holds agent-hud's own command (a silent "unwired" would
 	// be a false success) and also when it holds a third-party command (ErrForeignStatusLine would
 	// promise a --replace that cannot work for this shape). One accurate explanation for every
-	// entry point.
+	// entry point. A Qwen document with status lines in both of its slots is refused the same way,
+	// unless every copy is agent-hud's own, which is cleaned up below.
 	if shape.unmanageable() {
 		return port.UnwireResult{}, errUnmanageableStatusLine(h, sp, raw, curCmd)
 	}
-	if foreign {
+	if shape.ambiguous() {
+		return port.UnwireResult{}, errAmbiguousQwenStatusLine(sp, raw)
+	}
+	// A status line that is present and not agent-hud's own is somebody else's: a third-party
+	// command, a user preset, an explicit null. unwire never touches it.
+	if foreign || (existing && curCmd == "") {
 		return port.UnwireResult{}, port.ErrForeignStatusLine
 	}
 
 	// A --replace backup is only undone while agent-hud's own command is still in the file: that is
-	// the one state in which restoring the third-party status line reverts something agent-hud did.
+	// the one state in which restoring the previous status line reverts something agent-hud did.
 	// Once the file was rewritten, blanked or emptied without our command (cmd == ""), there is
 	// nothing of ours to take out and transplanting the old entry would inject a status line into a
 	// document agent-hud is no longer part of. unwire is then a no-op: the settings file stays
@@ -1032,20 +1307,39 @@ func (s *JSONSettingsStore) unwireCommandHost(h commandHost) (port.UnwireResult,
 	restoredCmd := ""
 	var updated []byte
 	var skipErr error
-	bp := s.backupPath(h.id)
-	if previous, prevCmd, recorded, ok, bErr := s.readCommandHostBackup(h.id); ok || bErr != nil {
-		if bErr != nil {
-			skipErr = bErr
-		} else if backupCmd, vErr := s.restorableCommandHostBackupCommand(h, previous); vErr != nil {
+	// The record is looked up by (host, settings file). A record for another settings file of the
+	// same host reads as "no backup" and is never touched — neither removed nor set aside.
+	previous, prevCmd, recorded, ok, legacy, bp, bErr := s.readCommandHostBackup(h.id, realTarget)
+	if bErr != nil {
+		skipErr = bErr
+	} else if ok && legacy {
+		// A legacy record (written by a build that did not know which settings file it backed up)
+		// cannot be told from another config directory's record. It counts as ours only when the
+		// current file is still what a wire made of the backup; otherwise it is treated exactly
+		// like a record for another target — nothing restored, nothing removed, nothing set aside.
+		if same, _ := s.legacyBackupMatchesCurrent(h, raw, previous, recorded, curCmd); !same {
+			ok, bp = false, ""
+		}
+	}
+	if ok {
+		if backupCmd, vErr := s.restorableCommandHostBackupCommand(h, previous); vErr != nil {
 			skipErr = vErr
 		} else {
-			// Strip our entry from the CURRENT file first. Unlike every other step of the restore this
-			// is about the live settings document, which the plain-removal fallback below edits the
-			// same way, so a failure here stays a hard error rather than degrading to "skip backup".
-			if _, sErr := removeCommandHostEntry(h, raw); sErr != nil {
-				return port.UnwireResult{}, sErr
+			var restoredDoc []byte
+			var rErr error
+			if legacy {
+				// Only replayed, never transplanted (see above).
+				restoredDoc, rErr = previous, nil
+			} else {
+				// Strip our entry from the CURRENT file first. Unlike every other step of the
+				// restore this is about the live settings document, which the plain-removal
+				// fallback below edits the same way, so a failure here stays a hard error rather
+				// than degrading to "skip backup".
+				if _, sErr := removeCommandHostEntry(h, raw); sErr != nil {
+					return port.UnwireResult{}, sErr
+				}
+				restoredDoc, rErr = s.restoreCommandHostBackup(h, raw, previous, recorded, curCmd)
 			}
-			restoredDoc, rErr := s.restoreCommandHostBackup(h, raw, previous, recorded, curCmd)
 			if rErr != nil {
 				skipErr = rErr
 			} else {
@@ -1093,7 +1387,9 @@ func (s *JSONSettingsStore) unwireCommandHost(h commandHost) (port.UnwireResult,
 		return port.UnwireResult{}, err
 	}
 	if restored {
-		_ = os.Remove(bp)
+		// The record that was used goes with the restore; a legacy record for another target was
+		// never read, so it is never the one removed here.
+		_ = os.Remove(bp) // #nosec G703 -- the backup of this settings file that agent-hud has just restored
 	}
 	if skipped != "" {
 		// Only now that agent-hud's entry is really gone is the unusable backup moved out of the way.
@@ -1108,24 +1404,49 @@ func (s *JSONSettingsStore) unwireCommandHost(h commandHost) (port.UnwireResult,
 	}, nil
 }
 
+// legacyBackupMatchesCurrent reports whether the current file is still the document a wire made
+// of the legacy backup's previous document: equal to the recorded wire (when the record has one)
+// or to agent-hud's command rendered over it, compared as unchangedSinceWire does. It is the one
+// witness through which a legacy per-host record — which cannot say which settings file it
+// belongs to — may be restored; it is then replayed as is and never transplanted.
+func (s *JSONSettingsStore) legacyBackupMatchesCurrent(h commandHost, current, previous, recorded []byte, curCmd string) (bool, error) {
+	if len(recorded) > 0 {
+		if same, _ := unchangedSinceWire(h, current, recorded); same {
+			return true, nil
+		}
+	}
+	wired, err := renderCommandHostDocument(h, previous, curCmd)
+	if err != nil {
+		return false, fmt.Errorf("backup does not take agent-hud's command: %w", err)
+	}
+	return unchangedSinceWire(h, current, wired)
+}
+
 // restorableCommandHostBackupCommand checks that previous can serve as this host's backup: it must
-// parse in the host's format and hold a third-party status-line command. An error is always a defect
-// of the backup, never of the current settings file.
+// parse in the host's format and hold a status line that is not agent-hud's own — a third-party
+// command, or a value without a command (a user preset, an explicit null, `type = "disabled"`, a
+// table with only the user's keys), which wire backs up the same way. Only a backup that holds
+// agent-hud's own command, or a status line in a shape the editor cannot reach, is rejected. An
+// error is always a defect of the backup, never of the current settings file.
 func (s *JSONSettingsStore) restorableCommandHostBackupCommand(h commandHost, previous []byte) (string, error) {
-	backupCmd, backupForeign, shape, err := s.readCommandHostCommand(h, previous)
+	backupCmd, backupForeign, shape, backupExisting, err := s.readCommandHostCommand(h, previous)
 	if err != nil {
 		return "", err
 	}
-	if backupCmd == "" || !backupForeign || shape.unmanageable() {
-		return "", errors.New("backup does not contain a third-party statusLine")
+	if shape.unmanageable() || shape.ambiguous() || !backupExisting || (backupCmd != "" && !backupForeign) {
+		// Rejected: a status line in a shape that cannot be edited; one whose slot cannot be told;
+		// no status line at all (wire never backs that up); or agent-hud's OWN command, which a
+		// restore would put back in place of the user's status line.
+		return "", errors.New("backup does not contain a previous statusLine that could be restored")
 	}
 	return backupCmd, nil
 }
 
-// restoreCommandHostBackup returns the document that reinstates the third-party status line stored
-// in previous (the byte-exact backed-up document) on top of current, which still holds agent-hud's
-// entry written with curCmd. recorded is the document the wire noted in the backup as written in
-// place of previous, or nil for a backup that predates that record.
+// restoreCommandHostBackup returns the document that reinstates the previous status line stored in
+// previous (the byte-exact backed-up document: a third-party command, or a value without a command,
+// a preset or a null) on top of current, which still holds agent-hud's entry written with curCmd.
+// recorded is the document the wire noted in the backup as written in place of previous, or nil for
+// a backup that predates that record.
 //
 // The backup is replayed verbatim, so that comments and formatting come back untouched, when the
 // current file is still what wire made of it, whitespace aside. Two documents bear witness to
@@ -1168,10 +1489,12 @@ func (s *JSONSettingsStore) restoreCommandHostBackup(h commandHost, current, pre
 	if err != nil {
 		return nil, err
 	}
-	// The transplant must yield a file the host can parse and that carries the old command.
-	backupCmd, _, _, _ := s.readCommandHostCommand(h, previous)
-	gotCmd, gotForeign, gotShape, err := s.readCommandHostCommand(h, transplanted)
-	if err != nil || gotCmd != backupCmd || !gotForeign || gotShape.unmanageable() {
+	// The transplant must yield a file the host can parse and that carries the previous status
+	// line: the same command as the backup, or — for a backup without a command, a preset or a
+	// null — a status line that is present and without a command, the same way.
+	backupCmd, _, _, backupExisting, _ := s.readCommandHostCommand(h, previous)
+	gotCmd, _, gotShape, gotExisting, err := s.readCommandHostCommand(h, transplanted)
+	if err != nil || gotCmd != backupCmd || gotShape.unmanageable() || gotShape.ambiguous() || gotExisting != backupExisting || isAgentHUDCommand(gotCmd) {
 		return nil, fmt.Errorf("restored settings would not carry the previous statusLine (got %q, err=%v)", gotCmd, err)
 	}
 	return transplanted, nil
@@ -1199,13 +1522,29 @@ func unchangedSinceWire(h commandHost, current, wired []byte) (bool, error) {
 
 // agentHUDCommandsLeft counts the status-line entries of doc that carry agent-hud's own command.
 // A JSON reader honors the last of duplicate names, so readCommandHostCommand reports one command
-// for the document however many entries there are; this looks at every copy.
+// for the document however many entries there are; this looks at every copy — and, for a host with
+// two status-line slots (Qwen), at both of them, so that an entry in the slot the host does not
+// read is still found and "unwired" means none is left in the file.
 func (s *JSONSettingsStore) agentHUDCommandsLeft(h commandHost, doc []byte) (int, error) {
 	if len(strings.TrimSpace(string(doc))) == 0 {
 		return 0, nil
 	}
 	if h.kind != kindJSONC {
-		cmd, _, shape, err := s.readCommandHostCommand(h, doc)
+		if h.kind == kindJSONNested {
+			var parsed map[string]json.RawMessage
+			if err := json.Unmarshal(doc, &parsed); err != nil {
+				return 0, err
+			}
+			_, top, nested := qwenStatusLineSlots(parsed)
+			left := 0
+			for _, slot := range []qwenSlot{top, nested} {
+				if slot.present && isAgentHUDCommand(extractStatusLineCommand(slot.value)) {
+					left++
+				}
+			}
+			return left, nil
+		}
+		cmd, _, shape, _, err := s.readCommandHostCommand(h, doc)
 		if err != nil || shape.unmanageable() {
 			return 0, err
 		}
@@ -1307,8 +1646,19 @@ func removeCommandHostEntry(h commandHost, raw []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
+		// Remove the entry from every slot that carries agent-hud's own command. Normally that is
+		// the one managed slot (qwenStatusLineSlots); a file that an earlier build, which only ever
+		// read `ui.statusLine`, left with agent-hud in both has both cleaned here, which is the
+		// only way such a file becomes unwired. A third-party entry in the other slot is not ours
+		// and stays — unwire refuses such a document before it gets here.
+		_, top, nested := qwenStatusLineSlots(doc)
+		if top.present && isAgentHUDCommand(extractStatusLineCommand(top.value)) {
+			delete(doc, "statusLine")
+		}
 		ui := parseNested(doc, "ui")
-		delete(ui, "statusLine")
+		if nested.present && isAgentHUDCommand(extractStatusLineCommand(nested.value)) {
+			delete(ui, "statusLine")
+		}
 		if len(ui) > 0 {
 			doc["ui"] = mustJSON(ui)
 		} else {
@@ -1417,8 +1767,9 @@ func tomlValuesEqual(a, b any) bool {
 	}
 }
 
-// restoreCommandHostEntry puts the third-party status-line entry from backup back into current,
-// which holds agent-hud's own entry, leaving every other current setting and comment in place.
+// restoreCommandHostEntry puts the previous status-line entry from backup (a third-party command,
+// or a value without a command: a preset, a null, `type = "disabled"`) back into current, which
+// holds agent-hud's own entry, leaving every other current setting and comment in place.
 //
 // For TOML and JSONC the backed-up values go back into the very lines agent-hud's occupy (they
 // are the same lines: wire replaced the values in place). The entry keeps its position in the
@@ -1485,9 +1836,35 @@ func restoreCommandHostEntry(h commandHost, current, backup []byte) ([]byte, err
 		if err != nil {
 			return nil, err
 		}
+		// The backed-up value goes back into the slot it came from (qwenStatusLineSlots decides
+		// for both documents the same way). Only a key the backup HAS is written: an absent key
+		// must not become "statusLine": <empty>, which is not JSON. agent-hud's entry in the other
+		// slot — left by an earlier build that only read `ui.statusLine` — is taken out, so that
+		// the restored file carries agent-hud nowhere.
+		_, oldTop, oldNested := qwenStatusLineSlots(old)
+		_, curTop, curNested := qwenStatusLineSlots(cur)
+		if oldTop.present {
+			cur["statusLine"] = oldTop.value
+			if curNested.present && isAgentHUDCommand(extractStatusLineCommand(curNested.value)) && !oldNested.present {
+				ui := parseNested(cur, "ui")
+				delete(ui, "statusLine")
+				if len(ui) > 0 {
+					cur["ui"] = mustJSON(ui)
+				} else {
+					delete(cur, "ui")
+				}
+			}
+			return marshalSettingsDoc(cur)
+		}
+		if !oldNested.present {
+			return nil, fmt.Errorf("backup lacks statusLine")
+		}
 		ui := parseNested(cur, "ui")
-		ui["statusLine"] = parseNested(old, "ui")["statusLine"]
+		ui["statusLine"] = oldNested.value
 		cur["ui"] = mustJSON(ui)
+		if curTop.present && !oldTop.present && isAgentHUDCommand(extractStatusLineCommand(curTop.value)) {
+			delete(cur, "statusLine")
+		}
 		return marshalSettingsDoc(cur)
 
 	case kindJSONC:

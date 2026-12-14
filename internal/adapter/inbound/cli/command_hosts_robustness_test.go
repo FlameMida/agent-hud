@@ -5,6 +5,62 @@ import (
 	"testing"
 )
 
+// TestCLIGrokFallbackKeepsModelUnderOverridesAndNarrowLayout pins the fix for a blank Grok status
+// row: the model+context fallback row used to be replaced again by the very config that emptied the
+// layout (hostOverrides.<host>.layout.rows, or layout.narrow.rows / narrow.hideSegments below the
+// narrow breakpoint), leaving the host with a bare space. A byte-count or non-empty check passes on
+// " \n", so every case asserts the model name from the payload.
+func TestCLIGrokFallbackKeepsModelUnderOverridesAndNarrowLayout(t *testing.T) {
+	payload := `{"model":{"id":"grok-4","display_name":"Grok 4.20"},"context_window":{"context_window_size":256000,"used_percentage":7}}`
+	cases := []struct {
+		name  string
+		set   []string // `config set` key=value pairs
+		width string
+	}{
+		{
+			name:  "hostOverrides.grok.layout.rows at 80",
+			set:   []string{`hostOverrides.grok.layout.rows=[["git"]]`},
+			width: "80",
+		},
+		{
+			name:  "hostOverrides.grok.layout.rows at 120",
+			set:   []string{`hostOverrides.grok.layout.rows=[["git"]]`},
+			width: "120",
+		},
+		{
+			name:  "layout.narrow.rows at 80",
+			set:   []string{`layout.rows=[["git"]]`, `layout.narrow.rows=[["git"]]`},
+			width: "80",
+		},
+		{
+			name:  "layout.narrow.hideSegments at 80",
+			set:   []string{`layout.rows=[["git"]]`, `layout.narrow.hideSegments=["model","context"]`},
+			width: "80",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			env := commandHostCLIEnv(t, home)
+			if code, out, errStr := runCLI(t, env, "", append([]string{"config", "set"}, tc.set...)...); code != 0 {
+				t.Fatalf("config set %v: code=%d out=%q err=%q", tc.set, code, out, errStr)
+			}
+
+			code, out, errStr := runCLI(t, env, payload, "render", "--host", "grok", "--format", "ansi", "--width", tc.width)
+			if code != 0 {
+				t.Fatalf("grok render: exit %d err=%q", code, errStr)
+			}
+			plain := piAnsiRe.ReplaceAllString(out, "")
+			if !strings.Contains(plain, "Grok 4.20") {
+				t.Fatalf("fallback lost the model name under %v; output = %q", tc.set, plain)
+			}
+			if n := strings.Count(strings.TrimRight(plain, "\n"), "\n") + 1; strings.TrimSpace(plain) == "" || n != 1 {
+				t.Fatalf("fallback must be a single line, got %d: %q", n, plain)
+			}
+		})
+	}
+}
+
 // TestCLICommandHostsOneBadNumberDoesNotBlankHUD guards the hard contract that a single
 // unrepresentable number in a host payload (float where int expected, int64/float64 overflow)
 // degrades to a missing field instead of blanking the whole status line.

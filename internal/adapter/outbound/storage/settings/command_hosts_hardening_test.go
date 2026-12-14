@@ -255,7 +255,22 @@ func TestCommandHostUnwireExplainsABrokenBackupFile(t *testing.T) {
 				if err != nil || st.Wired || st.BackupExists {
 					t.Fatalf("inspect after unwire = %+v err=%v, want unwired without a backup", st, err)
 				}
-				if _, err := store.Unwire(host); err != nil {
+				// A second unwire is a harmless no-op — unless the fallback left the user's own
+				// status-line choice behind. For kimi it does: the fallback deletes agent-hud's keys
+				// only, so `[status_line]` keeps the `items` the user configured next to the command —
+				// an existing status line without a command, protected like a third-party command
+				// (exit 3, nothing touched) rather than deleted on a second pass.
+				_, err = store.Unwire(host)
+				if userKeepsStatusLineAfterFallback(host) {
+					if !errors.Is(err, port.ErrForeignStatusLine) {
+						t.Fatalf("second unwire over the status line the fallback left behind for %s: err=%v, want ErrForeignStatusLine", host, err)
+					}
+					if got := readFileT(t, sp); strings.Contains(got, "agent-hud") || !strings.Contains(got, fx.keep) {
+						t.Fatalf("the refused second unwire changed %s:\n%s", host, got)
+					}
+					return
+				}
+				if err != nil {
 					t.Fatalf("second unwire: %v", err)
 				}
 			})
@@ -678,7 +693,9 @@ func TestCommandHostInlineTableTrailingComma(t *testing.T) {
 		{"grok: type goes in behind the command", "grok", "replace",
 			"[ui]\nstatus_line = { command = \"/old/other-hud\", }\n\n[other]\nx = 1\n",
 			"[ui]\nstatus_line = { command = \"%s\", type = \"command\", }\n\n[other]\nx = 1\n"},
-		{"kimi: the command goes in behind a sibling, no backup", "kimi", "",
+		// A table that holds only the user's own keys is an existing status-line choice (not "absent"):
+		// wire needs --replace, backs the file up, and unwire restores it byte for byte.
+		{"kimi: the command goes in behind a sibling, with a backup", "kimi", "replace",
 			"status_line = { refresh_ms = 250, }\n\n[other]\nx = 1\n",
 			"status_line = { refresh_ms = 250, command = \"%s\", }\n\n[other]\nx = 1\n"},
 	} {
@@ -864,7 +881,7 @@ func TestCommandHostUnwireNeverReplaysABackupHoldingItsOwnCommand(t *testing.T) 
 			if err != nil {
 				t.Fatalf("unwire: %v", err)
 			}
-			if res.RestoredBackup || !strings.Contains(res.SkippedBackupReason, "does not contain a third-party statusLine") {
+			if res.RestoredBackup || !strings.Contains(res.SkippedBackupReason, "does not contain a previous statusLine") {
 				t.Fatalf("a backup holding agent-hud's own command must not be replayed: restored=%v skip=%q", res.RestoredBackup, res.SkippedBackupReason)
 			}
 			got := readFileT(t, sp)

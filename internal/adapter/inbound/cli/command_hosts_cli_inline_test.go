@@ -93,8 +93,8 @@ func TestCLICommandHostInlineTableIsRefusedCleanly(t *testing.T) {
 			if got := readCLISettings(t, sp); got != tc.before {
 				t.Fatalf("wire --replace mutated %s settings", tc.host)
 			}
-			if _, err := os.Stat(filepath.Join(home, "data", "backups", tc.host+"-statusline.json")); !os.IsNotExist(err) {
-				t.Fatalf("refused wire --replace must not leave a backup behind (stat err=%v)", err)
+			if !noBackups(t, home) {
+				t.Fatalf("refused wire --replace must not leave a backup behind")
 			}
 
 			// doctor: never "wired"; the shape is named.

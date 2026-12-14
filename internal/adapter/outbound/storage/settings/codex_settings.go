@@ -32,6 +32,11 @@ type codexProviderBackup struct {
 	Server      string `json:"server,omitempty"`
 	Tool        string `json:"tool,omitempty"`
 	Literal     string `json:"literal,omitempty"`
+	// SettingsPath is the config.toml the provider was taken from, spelled as backupTargetKey
+	// spells it. Records of earlier builds carry nothing; such a record cannot say which CODEX_HOME
+	// it belongs to and is restored only while the file still carries agent-hud's own provider entry
+	// (see unwireCodex).
+	SettingsPath string `json:"settingsPath,omitempty"`
 }
 
 func (s *JSONSettingsStore) codexConfigPath() (string, error) {
@@ -45,8 +50,10 @@ func (s *JSONSettingsStore) codexConfigPath() (string, error) {
 	return filepath.Join(home, ".codex", "config.toml"), nil
 }
 
-func (s *JSONSettingsStore) codexBackupPath() string {
-	return filepath.Join(paths.DataDir(s.env), "backups", "codex-statusline.json")
+// codexBackupPath is the backup file for the config.toml at target: one per CODEX_HOME, so that two
+// config directories never overwrite each other's backup (see backupPath).
+func (s *JSONSettingsStore) codexBackupPath(target string) string {
+	return filepath.Join(paths.DataDir(s.env), "backups", BackupFileName("codex", target))
 }
 
 type codexParsedState struct {
@@ -156,7 +163,9 @@ func (s *JSONSettingsStore) inspectCodex() (port.HostWireStatus, error) {
 		SettingsPath: sp,
 		Detected:     s.detectHost(sp, hostBinaries("codex")...),
 	}
-	if _, bErr := os.Stat(s.codexBackupPath()); bErr == nil {
+	// Only a backup of THIS config.toml counts (see backupPath); the legacy per-host file is not
+	// reported, as it may belong to another CODEX_HOME.
+	if _, bErr := os.Stat(s.codexBackupPath(sp)); bErr == nil {
 		st.BackupExists = true
 	}
 
@@ -258,18 +267,19 @@ func (s *JSONSettingsStore) wireCodex(binaryPath string, opts port.WireOptions) 
 	var prevBackupBytes []byte
 	hadPrevBackup := false
 	if parsed.providerForeign {
-		backupPath = s.codexBackupPath()
+		backupPath = s.codexBackupPath(realTarget)
 		if oldB, rErr := os.ReadFile(backupPath); rErr == nil {
 			prevBackupBytes = oldB
 			hadPrevBackup = true
 		}
 		if err := writeCodexBackup(backupPath, codexProviderBackup{
-			Host:        "codex",
-			BackedUpAt:  time.Now().UTC().Format(time.RFC3339),
-			HadPrevious: true,
-			Server:      parsed.providerServer,
-			Tool:        parsed.providerTool,
-			Literal:     parsed.providerLiteral,
+			Host:         "codex",
+			BackedUpAt:   time.Now().UTC().Format(time.RFC3339),
+			HadPrevious:  true,
+			Server:       parsed.providerServer,
+			Tool:         parsed.providerTool,
+			Literal:      parsed.providerLiteral,
+			SettingsPath: backupTargetKey(realTarget),
 		}); err != nil {
 			return port.WireResult{}, fmt.Errorf("backup codex status_line_provider: %w", err)
 		}
@@ -334,17 +344,35 @@ func (s *JSONSettingsStore) unwireCodex() (port.UnwireResult, error) {
 	var restoreVal string
 	var restoredCmd string
 	restoredBackup := false
-	bp := s.codexBackupPath()
-	if bRaw, bErr := os.ReadFile(bp); bErr == nil {
+	// The record is keyed by the config file (see codexBackupPath); a record of another CODEX_HOME
+	// sits under another name and is never read here. A record of an earlier build, kept under the
+	// per-host name, is still honored when no record for this file exists — but only on the one
+	// witness such a record allows: the file still carries agent-hud's own provider entry, which is
+	// what a wire of THIS file put there. A file that got the entry from another config directory,
+	// wired by that build, would otherwise have that directory's provider restored into it and the
+	// only record consumed (the same witness statusLineStillWiresAgentHUD holds claude/agy to).
+	bp := s.codexBackupPath(realTarget)
+	bRaw, bErr := os.ReadFile(bp)
+	if bErr != nil {
+		legacy := s.legacyBackupPath("codex")
+		if lRaw, lErr := os.ReadFile(legacy); lErr == nil {
+			bRaw, bp = lRaw, legacy
+		}
+	}
+	if bRaw != nil {
 		var b codexProviderBackup
-		if json.Unmarshal(bRaw, &b) == nil && b.HadPrevious {
-			if b.Server != "" || b.Tool != "" {
-				restoreVal = fmt.Sprintf("{ server = %s, tool = %s }", tomlQuote(b.Server), tomlQuote(b.Tool))
-				restoredCmd = b.Server + "/" + b.Tool
-				restoredBackup = true
-			} else if b.Literal != "" {
-				restoreVal = tomlQuote(b.Literal)
-				restoredCmd = b.Literal
+		if json.Unmarshal(bRaw, &b) == nil && b.HadPrevious && (b.SettingsPath == "" || b.SettingsPath == backupTargetKey(realTarget)) {
+			// A record that names no target (an earlier build) may belong to another config
+			// directory; it counts as this file's only while the file still wires agent-hud. A
+			// record that names this target (the check above) needs no witness.
+			if (b.SettingsPath != "" || parsed.providerOurs) && (b.Server != "" || b.Tool != "" || b.Literal != "") {
+				if b.Server != "" || b.Tool != "" {
+					restoreVal = fmt.Sprintf("{ server = %s, tool = %s }", tomlQuote(b.Server), tomlQuote(b.Tool))
+					restoredCmd = b.Server + "/" + b.Tool
+				} else {
+					restoreVal = tomlQuote(b.Literal)
+					restoredCmd = b.Literal
+				}
 				restoredBackup = true
 			}
 		}

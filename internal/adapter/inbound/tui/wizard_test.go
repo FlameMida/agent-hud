@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/emitter/ansi"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/i18n"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/jsonc"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/settings"
 	"github.com/FlameMida/agent-hud/internal/app"
 	"github.com/FlameMida/agent-hud/internal/domain/layout"
 	"github.com/FlameMida/agent-hud/internal/port"
@@ -109,7 +111,7 @@ func TestWizardFiveStepFlowDetectedPreselectAndForeignConfirm(t *testing.T) {
 			t.Fatalf("expected foreign-owner confirmation modal to open when agy is selected")
 		}
 		if !strings.Contains(plainView(m), "statusLine") {
-			t.Fatalf("expected confirmation modal to warn about third-party statusLine")
+			t.Fatalf("expected confirmation modal to warn about the existing statusLine")
 		}
 
 		// Decline branch ('n'): wires ONLY claude (Replace=false), NEVER wires agy!
@@ -179,4 +181,94 @@ func TestWizardFiveStepFlowDetectedPreselectAndForeignConfirm(t *testing.T) {
 			t.Fatalf("expected no config.jsonc written when skipping to studio")
 		}
 	})
+}
+
+// TestWizardCursorOnlyInstallPreselectsOnlyCursor runs the wizard over a REAL DoctorService and a REAL
+// WireService (no stub report) on a machine whose PATH holds only cursor-agent plus an "agent"
+// alias pointing at it, and whose HOME holds no host settings at all. Detection used to accept the
+// bare word "agent" as proof of a Grok Build install, so the wizard pre-selected grok alongside
+// cursor and, once the defaults were accepted, wrote a ~/.grok/config.toml for a host that is not
+// installed. The pre-selection must be exactly [cursor], and submitting may wire only cursor.
+func TestWizardCursorOnlyInstallPreselectsOnlyCursor(t *testing.T) {
+	home := t.TempDir()
+	cfgDir := filepath.Join(home, "cfg")
+	cwd := filepath.Join(home, "ws")
+	if err := os.MkdirAll(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	binDir := filepath.Join(home, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exe, alias := "cursor-agent", "agent"
+	if runtime.GOOS == "windows" {
+		exe, alias = "cursor-agent.exe", "agent.exe"
+	}
+	if err := os.WriteFile(filepath.Join(binDir, exe), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A symlink named "agent" pointing at cursor-agent reproduces the reviewer's setup exactly; the
+	// name alone must not count as evidence of Grok, whatever it points at.
+	if err := os.Symlink(exe, filepath.Join(binDir, alias)); err != nil {
+		t.Skipf("symlinks are not permitted here: %v", err)
+	}
+	env := map[string]string{
+		"HOME": home, "USERPROFILE": home,
+		"XDG_CONFIG_HOME": cfgDir, "XDG_CACHE_HOME": filepath.Join(home, "cache"), "XDG_DATA_HOME": filepath.Join(home, "data"),
+		"PATH": binDir, "PWD": cwd,
+		"CLAUDE_CONFIG_DIR": "", "CODEX_HOME": "", "PI_CODING_AGENT_DIR": "",
+		"KIMI_CODE_HOME": "", "QWEN_HOME": "", "CURSOR_CONFIG_DIR": "", "GROK_HOME": "", "COPILOT_HOME": "",
+	}
+
+	cfgStore := jsonc.NewStore(cfgDir)
+	tr, err := i18n.NewEmbedTranslator("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	builder := layout.NewBuilder(tr)
+	prevSvc := app.NewPreviewService(cfgStore, builder, ansi.NewEmitter(), tr)
+	cfgSvc := app.NewConfigService(cfgStore)
+	settingsStore := settings.NewJSONSettingsStore(settings.WithEnv(env))
+	// The render service is left nil: the doctor skips its smoke-render step without it, and this
+	// test is about host detection, which reads the settings store alone.
+	doctor := app.NewDoctorService("test", cfgStore, nil, settingsStore)
+	wireSvc := app.NewWireService(settingsStore, "/opt/agent-hud")
+
+	// Guard the premise: the real doctor sees exactly cursor, not grok, on this machine.
+	rep, err := doctor.Diagnose(t.Context(), "all", cwd)
+	if err != nil {
+		t.Fatalf("Diagnose: %v", err)
+	}
+	detected := map[string]bool{}
+	for _, hc := range rep.Hosts {
+		detected[hc.Host] = hc.Detected
+	}
+	if !detected["cursor"] {
+		t.Fatalf("premise: cursor-agent is on PATH, so cursor must be detected; report=%+v", rep.Hosts)
+	}
+	if detected["grok"] {
+		t.Fatalf("premise: only cursor-agent and an 'agent' alias are on PATH, so grok must not be detected; report=%+v", rep.Hosts)
+	}
+
+	m := tui.NewWizardModel(tui.Deps{Config: cfgSvc, Preview: prevSvc, Doctor: doctor, Wire: wireSvc, Translator: tr},
+		tui.WizardOptions{CWD: cwd, Env: env})
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+
+	// The default selection is what a user who presses enter through Step 5 accepts.
+	pre := m.SelectedHosts()
+	if len(pre) != 1 || pre[0] != "cursor" {
+		t.Fatalf("expected the wizard to pre-select exactly [cursor], got %v", pre)
+	}
+
+	m.SubmitStep5ForTest()
+	res := m.Result()
+	if len(res.WiredHosts) != 1 || res.WiredHosts[0] != "cursor" {
+		t.Fatalf("expected submitting the defaults to wire exactly [cursor], got %v (saved=%v)", res.WiredHosts, res.Saved)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".grok", "config.toml")); !os.IsNotExist(err) {
+		t.Fatalf("the wizard must not create a Grok config for a machine without Grok (stat err=%v)", err)
+	}
+	if _, err := os.Stat(filepath.Join(cfgDir, "cursor", "cli-config.json")); err != nil {
+		t.Fatalf("expected the cursor settings file to be written for the installed host: %v", err)
+	}
 }

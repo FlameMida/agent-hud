@@ -141,36 +141,53 @@ func TestCommandHostInlineTableKeepsTheRestOfTheLine(t *testing.T) {
 }
 
 // TestCommandHostInlineTableEntryGoesInAndOut: agent-hud's entry goes into an inline table that
-// has none yet and comes out again, behind a sibling and behind a trailing comma, without touching
-// the rest of the line; no third-party command is involved, so no backup is written and unwire
-// edits the file back to what it was, byte for byte. (A table that held nothing but agent-hud's
-// entry when unwire comes — an inline table wire filled, or one written by hand for agent-hud —
-// goes with the entry, line and comment included; see TestCommandHostWireInlineTable.)
+// has none of agent-hud's yet and comes out again, behind a sibling and behind a trailing comma,
+// without touching the rest of the line. A table that already holds the user's own keys is an
+// existing status-line choice, not an absent one: wire needs --replace and backs the file up, and
+// unwire gives the file back byte for byte from that backup. A table with nothing at all is a
+// plain wire without a backup, and unwire edits the file back to what it was. (A table that held
+// nothing but agent-hud's entry when unwire comes — an inline table wire filled, or one written by
+// hand for agent-hud — goes with the entry, line and comment included; see
+// TestCommandHostWireInlineTable.)
 func TestCommandHostInlineTableEntryGoesInAndOut(t *testing.T) {
 	for _, tc := range []struct {
 		name, host, before, wired string
+		// existing marks a table that already holds the user's own keys: an existing choice.
+		existing bool
 	}{
 		{"kimi: behind a sibling, a brace in the comment", "kimi",
 			"status_line = { refresh_ms = 250 } # } note\n\n[other]\nx = 1\n",
-			"status_line = { refresh_ms = 250, command = \"%s\" } # } note\n\n[other]\nx = 1\n"},
+			"status_line = { refresh_ms = 250, command = \"%s\" } # } note\n\n[other]\nx = 1\n", true},
 		{"kimi: behind a trailing comma", "kimi",
 			"status_line = { refresh_ms = 250, } # } note\n\n[other]\nx = 1\n",
-			"status_line = { refresh_ms = 250, command = \"%s\", } # } note\n\n[other]\nx = 1\n"},
+			"status_line = { refresh_ms = 250, command = \"%s\", } # } note\n\n[other]\nx = 1\n", true},
 		{"grok: two keys of agent-hud's own behind a sibling", "grok",
 			"[ui]\nstatus_line = { refresh_ms = 250 } # } note\n\n[other]\nx = 1\n",
-			"[ui]\nstatus_line = { refresh_ms = 250, type = \"command\", command = \"%s\" } # } note\n\n[other]\nx = 1\n"},
+			"[ui]\nstatus_line = { refresh_ms = 250, type = \"command\", command = \"%s\" } # } note\n\n[other]\nx = 1\n", true},
 		{"grok: behind a trailing comma", "grok",
 			"[ui]\nstatus_line = { refresh_ms = 250, } # } note\n\n[other]\nx = 1\n",
-			"[ui]\nstatus_line = { refresh_ms = 250, type = \"command\", command = \"%s\", } # } note\n\n[other]\nx = 1\n"},
+			"[ui]\nstatus_line = { refresh_ms = 250, type = \"command\", command = \"%s\", } # } note\n\n[other]\nx = 1\n", true},
 		{"kimi: the whole table is agent-hud's and goes with the command", "kimi",
 			"# Kimi TUI config\n\n[other]\nx = 1\n",
-			"# Kimi TUI config\n\n[other]\nx = 1\n\n[status_line]\ncommand = \"%s\"\n"},
+			"# Kimi TUI config\n\n[other]\nx = 1\n\n[status_line]\ncommand = \"%s\"\n", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, sp := tomlFidelityEnv(t, tc.host, tc.before)
-			wres, err := store.WireWithOptions(tc.host, testBin, port.WireOptions{})
+			if tc.existing {
+				// An existing choice is not overwritten without --replace.
+				if _, err := store.WireWithOptions(tc.host, testBin, port.WireOptions{}); !errors.Is(err, port.ErrForeignStatusLine) {
+					t.Fatalf("wire over an existing status-line table without --replace: err=%v, want ErrForeignStatusLine", err)
+				}
+				if got := readFileT(t, sp); got != tc.before {
+					t.Fatalf("the refused wire changed the file\nwant:\n%q\ngot:\n%q", tc.before, got)
+				}
+			}
+			wres, err := store.WireWithOptions(tc.host, testBin, port.WireOptions{Replace: tc.existing})
 			if err != nil {
 				t.Fatalf("wire: %v", err)
+			}
+			if wres.Replaced != tc.existing || (wres.BackupPath != "") != tc.existing {
+				t.Fatalf("wire result = %+v, want Replaced=%v with the backup %s", wres, tc.existing, map[bool]string{true: "written", false: "absent"}[tc.existing])
 			}
 			wired := fmt.Sprintf(tc.wired, strings.ReplaceAll(wres.Command, "%", "%%"))
 			if got := readFileT(t, sp); got != wired {
@@ -178,7 +195,7 @@ func TestCommandHostInlineTableEntryGoesInAndOut(t *testing.T) {
 			}
 			requireValidCommandHostDocument(t, tc.host, wired)
 			res, err := store.Unwire(tc.host)
-			if err != nil || res.RestoredBackup || res.SkippedBackupReason != "" {
+			if err != nil || res.RestoredBackup != tc.existing || res.SkippedBackupReason != "" {
 				t.Fatalf("unwire: err=%v restored=%v skip=%q", err, res.RestoredBackup, res.SkippedBackupReason)
 			}
 			if got := readFileT(t, sp); got != tc.before {

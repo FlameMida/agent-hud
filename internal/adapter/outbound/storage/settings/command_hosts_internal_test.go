@@ -14,30 +14,51 @@ import (
 // a status line written as an array of tables decodes fine and even carries a third-party command,
 // so without the explicit shape check it would be classified as restorable and sent down the
 // transplant path instead of being skipped like every other unusable backup.
+//
+// A backup is also restorable when it carries NO command — a user preset, an explicit null, a
+// `type = "disabled"`, a table holding only the user's keys — because wire backs those up the
+// same way and unwire must put them back. What stays rejected is a backup holding agent-hud's OWN
+// command (restoring it would re-wire the host) and one holding no status line at all.
 func TestRestorableBackupRejectsUnsupportedShape(t *testing.T) {
 	s := &JSONSettingsStore{}
 	cases := []struct {
 		host    string
 		payload string
+		wantCmd string
 		wantErr bool
 	}{
-		{"kimi", "[[status_line]]\ncommand = \"/usr/local/bin/other-hud\"\n", true},
-		{"grok", "[[ui.status_line]]\ntype = \"command\"\ncommand = \"/usr/local/bin/other-hud\"\n", true},
+		{"kimi", "[[status_line]]\ncommand = \"/usr/local/bin/other-hud\"\n", "", true},
+		{"grok", "[[ui.status_line]]\ntype = \"command\"\ncommand = \"/usr/local/bin/other-hud\"\n", "", true},
 		// The plain table shapes stay restorable.
-		{"kimi", "[status_line]\ncommand = \"/usr/local/bin/other-hud\"\n", false},
-		{"grok", "[ui.status_line]\ntype = \"command\"\ncommand = \"/usr/local/bin/other-hud\"\n", false},
+		{"kimi", "[status_line]\ncommand = \"/usr/local/bin/other-hud\"\n", "/usr/local/bin/other-hud", false},
+		{"grok", "[ui.status_line]\ntype = \"command\"\ncommand = \"/usr/local/bin/other-hud\"\n", "/usr/local/bin/other-hud", false},
+		// A status line without a command is restorable, and reports no command.
+		{"kimi", "[status_line]\nitems = [\"model\"]\n", "", false},
+		{"grok", "[ui.status_line]\ntype = \"disabled\"\n", "", false},
+		{"qwen", "{\n  \"ui\": { \"statusLine\": {\"type\": \"preset\", \"items\": [\"model\"]} }\n}\n", "", false},
+		{"qwen", "{\n  \"ui\": { \"statusLine\": null }\n}\n", "", false},
+		{"cursor", "{\n  \"statusLine\": { \"type\": \"preset\" }\n}\n", "", false},
+		{"copilot", "{\n  \"statusLine\": null\n}\n", "", false},
+		// Still rejected: agent-hud's own command (restoring it would re-wire the host)…
+		{"kimi", "[status_line]\ncommand = \"/data/agent-hud/bin/agent-hud render --host kimi\"\n", "", true},
+		{"qwen", "{\n  \"ui\": { \"statusLine\": { \"type\": \"command\", \"command\": \"/data/agent-hud/bin/agent-hud render --host qwen\" } }\n}\n", "", true},
+		// …a status line in both of Qwen's slots with a third party in one (which slot is the host's?)…
+		{"qwen", "{\n  \"statusLine\": { \"command\": \"/usr/local/bin/other-hud\" },\n  \"ui\": { \"statusLine\": { \"command\": \"/data/agent-hud/bin/agent-hud render --host qwen\" } }\n}\n", "", true},
+		// …and no status line at all (wire never backs that up).
+		{"kimi", "[ui]\ntheme = \"dark\"\n", "", true},
+		{"qwen", "{\n  \"theme\": \"dark\"\n}\n", "", true},
 	}
 	for _, tc := range cases {
 		h := commandHosts[tc.host]
 		cmd, err := s.restorableCommandHostBackupCommand(h, []byte(tc.payload))
 		if tc.wantErr {
 			if err == nil {
-				t.Errorf("%s: array-of-tables backup must be rejected, got cmd=%q", tc.host, cmd)
+				t.Errorf("%s: backup %q must be rejected, got cmd=%q", tc.host, tc.payload, cmd)
 			}
 			continue
 		}
-		if err != nil || cmd != "/usr/local/bin/other-hud" {
-			t.Errorf("%s: plain backup must be restorable, got cmd=%q err=%v", tc.host, cmd, err)
+		if err != nil || cmd != tc.wantCmd {
+			t.Errorf("%s: backup %q must be restorable, got cmd=%q err=%v", tc.host, tc.payload, cmd, err)
 		}
 	}
 }
@@ -159,7 +180,7 @@ func TestTomlStatusLineShapeClassification(t *testing.T) {
 		{"grok", "[ui]\nstatus_line = [{ command = \"x\" }]\n", tomlShapeArray},
 	} {
 		s := &JSONSettingsStore{}
-		cmd, _, shape, err := s.readCommandHostCommand(commandHosts[tc.host], []byte(tc.raw))
+		cmd, _, shape, _, err := s.readCommandHostCommand(commandHosts[tc.host], []byte(tc.raw))
 		if err != nil || shape != tc.want {
 			t.Errorf("%s %q: shape = %d (cmd %q, err %v), want %d", tc.host, tc.raw, shape, cmd, err, tc.want)
 		}
@@ -182,6 +203,84 @@ func TestTomlStatusLineShapeClassification(t *testing.T) {
 		}
 		if lErr != nil || layoutShape != tc.want {
 			t.Errorf("parseTomlLayoutCommand(%q) = %d (err %v), want %d", tc.raw, layoutShape, lErr, tc.want)
+		}
+	}
+}
+
+// TestAgentHUDCommandsLeftLooksAtBothQwenSlots pins the post-condition behind "unwired means no
+// agent-hud command is left" for the host with two status-line slots: an entry in the slot the
+// host does not read is still found, so the check holds for any document.
+func TestAgentHUDCommandsLeftLooksAtBothQwenSlots(t *testing.T) {
+	s := &JSONSettingsStore{}
+	qwen := commandHosts["qwen"]
+	const ours = "/data/agent-hud/bin/agent-hud render --host qwen"
+	for _, tc := range []struct {
+		name, doc string
+		want      int
+	}{
+		{"nested ours", "{\n  \"ui\": { \"statusLine\": { \"command\": \"" + ours + "\" } }\n}\n", 1},
+		{"top-level ours", "{\n  \"statusLine\": { \"command\": \"" + ours + "\" }\n}\n", 1},
+		{"nested third party", "{\n  \"ui\": { \"statusLine\": { \"command\": \"/x/other-hud\" } }\n}\n", 0},
+		{"top-level third party", "{\n  \"statusLine\": { \"command\": \"/x/other-hud\" }\n}\n", 0},
+		{"ours in both", "{\n  \"statusLine\": { \"command\": \"" + ours + "\" },\n  \"ui\": { \"statusLine\": { \"command\": \"" + ours + "\" } }\n}\n", 2},
+		{"ours top-level, third party nested", "{\n  \"statusLine\": { \"command\": \"" + ours + "\" },\n  \"ui\": { \"statusLine\": { \"command\": \"/x/other-hud\" } }\n}\n", 1},
+		{"top-level null", "{\n  \"statusLine\": null\n}\n", 0},
+		{"nothing", "{\n  \"theme\": \"dark\"\n}\n", 0},
+		{"empty", "", 0},
+	} {
+		left, err := s.agentHUDCommandsLeft(qwen, []byte(tc.doc))
+		if err != nil || left != tc.want {
+			t.Errorf("%s: left = %d err=%v, want %d", tc.name, left, err, tc.want)
+		}
+	}
+}
+
+// TestReadCommandHostCommandDistinguishesAbsentFromExisting pins the predicate behind the
+// non-command protection: "present and not agent-hud's" is an existing choice, scoped to the
+// status line itself (a parent table without a status_line is absent), told apart from "absent"
+// and from agent-hud's own entry.
+func TestReadCommandHostCommandDistinguishesAbsentFromExisting(t *testing.T) {
+	s := &JSONSettingsStore{}
+	const ours = "/data/agent-hud/bin/agent-hud render --host kimi"
+	for _, tc := range []struct {
+		host, doc string
+		wantCmd   string
+		wantOurs  bool // agent-hud's own command present
+		wantExist bool // present and not agent-hud's
+	}{
+		// Absent.
+		{"kimi", "[ui]\ntheme = \"dark\"\n", "", false, false},
+		{"kimi", "[status_line.extra]\nkey = 1\n", "", false, false},
+		{"grok", "[ui.status_line.theme]\ncolor = \"red\"\n", "", false, false},
+		{"grok", "ui = { theme = \"dark\" }\n", "", false, false},
+		{"grok", "ui = {}\n", "", false, false},
+		{"qwen", "{\n  \"theme\": \"dark\"\n}\n", "", false, false},
+		{"qwen", "{\n  \"ui\": { \"showTips\": false }\n}\n", "", false, false},
+		{"cursor", "{\n  \"version\": 1\n}\n", "", false, false},
+		// Present without a command: an existing choice.
+		{"kimi", "[status_line]\nitems = [\"model\"]\n", "", false, true},
+		{"kimi", "status_line = { refresh_ms = 250 }\n", "", false, true},
+		{"grok", "[ui.status_line]\ntype = \"disabled\"\n", "", false, true},
+		{"qwen", "{\n  \"ui\": { \"statusLine\": { \"type\": \"preset\" } }\n}\n", "", false, true},
+		{"qwen", "{\n  \"ui\": { \"statusLine\": null }\n}\n", "", false, true},
+		{"qwen", "{\n  \"statusLine\": null\n}\n", "", false, true},
+		{"cursor", "{\n  \"statusLine\": null\n}\n", "", false, true},
+		{"copilot", "{\n  \"statusLine\": { \"type\": \"preset\" }\n}\n", "", false, true},
+		// Present with a third-party command.
+		{"kimi", "[status_line]\ncommand = \"/x/other-hud\"\n", "/x/other-hud", false, true},
+		// agent-hud's own: present, not an existing choice.
+		{"kimi", "[status_line]\ncommand = \"" + ours + "\"\n", ours, true, false},
+	} {
+		cmd, foreign, shape, existing, err := s.readCommandHostCommand(commandHosts[tc.host], []byte(tc.doc))
+		if err != nil {
+			t.Errorf("%s %q: %v", tc.host, tc.doc, err)
+			continue
+		}
+		if shape.unmanageable() || shape.ambiguous() {
+			t.Errorf("%s %q: shape %d, want a manageable one", tc.host, tc.doc, shape)
+		}
+		if cmd != tc.wantCmd || isAgentHUDCommand(cmd) != tc.wantOurs || foreign != (tc.wantCmd != "" && !tc.wantOurs) || existing != tc.wantExist {
+			t.Errorf("%s %q: cmd=%q foreign=%v existing=%v, want cmd=%q ours=%v existing=%v", tc.host, tc.doc, cmd, foreign, existing, tc.wantCmd, tc.wantOurs, tc.wantExist)
 		}
 	}
 }
@@ -555,7 +654,7 @@ func TestRestoreSweepCarriesThePreviousCommand(t *testing.T) {
 				t.Errorf("%s / %s: %v\n wired:   %q\n current: %q", id, e.name, err, string(wired), current)
 				continue
 			}
-			if cmd, foreign, shape, err := s.readCommandHostCommand(h, got); err != nil || cmd != previous || !foreign || shape.unmanageable() {
+			if cmd, foreign, shape, _, err := s.readCommandHostCommand(h, got); err != nil || cmd != previous || !foreign || shape.unmanageable() {
 				t.Errorf("%s / %s: the restored file does not carry the previous status line: cmd=%q foreign=%v err=%v\n got: %q", id, e.name, cmd, foreign, err, string(got))
 			}
 			if left, err := s.agentHUDCommandsLeft(h, got); err != nil || left != 0 {
