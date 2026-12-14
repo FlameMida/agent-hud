@@ -126,3 +126,63 @@ func TestCLIDoctorAllHostsAndCodexFeatureFlagDiagnostics(t *testing.T) {
 		t.Fatalf("wire --host codex conflict exit = %d, want 3; stderr=%s", code, errBuf.String())
 	}
 }
+
+// TestCLIUnwireCodexWarnsWhenBackupIsKept pins the CLI half of the contract:
+// when the previous provider cannot be put back, unwire still succeeds (exit 0)
+// but must tell the user on stderr that the backup was kept and where. Without
+// that line the user only sees "unwired codex" and never learns the backup exists.
+func TestCLIUnwireCodexWarnsWhenBackupIsKept(t *testing.T) {
+	tmp := t.TempDir()
+	codexHome := filepath.Join(tmp, "codex-home")
+	dataDir := filepath.Join(tmp, "data")
+	if err := os.MkdirAll(codexHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{
+		"HOME":            tmp,
+		"XDG_CONFIG_HOME": filepath.Join(tmp, "cfg"),
+		"XDG_CACHE_HOME":  filepath.Join(tmp, "cache"),
+		"XDG_DATA_HOME":   dataDir,
+		"CODEX_HOME":      codexHome,
+		"PWD":             tmp,
+	}
+	cfgPath := filepath.Join(codexHome, "config.toml")
+	if err := os.WriteFile(cfgPath, []byte("[tui]\nstatus_line_provider = { server = \"other-hud\", tool = \"statusline\" }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := cli.Run(context.Background(), []string{"wire", "--host", "codex", "--replace"}, nil, &out, &errBuf, env); code != 0 {
+		t.Fatalf("wire --replace exit = %d, want 0; stderr=%s", code, errBuf.String())
+	}
+	backupPath := filepath.Join(dataDir, "agent-hud", "backups", "codex-statusline.json")
+	if _, err := os.Stat(backupPath); err != nil {
+		t.Fatalf("wire --replace must leave a backup: %v", err)
+	}
+
+	// The user redefines `tui` as a scalar: the backed-up provider can no longer be
+	// placed, but agent-hud's own keys must still go.
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewritten := "tui = \"x\"\n" + string(raw[strings.Index(string(raw), "[mcp_servers.agent-hud]"):])
+	if err := os.WriteFile(cfgPath, []byte(rewritten), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := cli.Run(context.Background(), []string{"unwire", "--host", "codex"}, nil, &out, &errBuf, env); code != 0 {
+		t.Fatalf("unwire --host codex exit = %d, want 0; stderr=%s", code, errBuf.String())
+	}
+	if !strings.HasPrefix(out.String(), "unwired codex") {
+		t.Fatalf("stdout must report the unwire, got %q", out.String())
+	}
+	if warn := errBuf.String(); !strings.HasPrefix(warn, "warning: ") || !strings.Contains(warn, backupPath) {
+		t.Fatalf("stderr must warn that the backup was kept and name it, got %q", warn)
+	}
+	if _, err := os.Stat(backupPath); err != nil {
+		t.Fatalf("the backup must still exist after a skipped restore: %v", err)
+	}
+}

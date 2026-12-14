@@ -135,7 +135,7 @@
 `HostSettingsStore` SHALL 支持 `host="codex"`，在 `${CODEX_HOME:-~/.codex}/config.toml` 上实现带文件锁、权限/软链保留、第三方所有权校验与 `BurntSushi/toml` 前后校验的保注释原子编辑。
 
 - `Wire("codex", binPath, opts)`：① 校验现有 `tui.status_line_provider` 所有权（`"default"` 或缺失视为无冲突；若为第三方 `{server, tool}` 且 `!opts.Replace` 返回 `ErrForeignStatusLine`）；② 若替换第三方，将原 `status_line_provider` 结构备份至 `${DataDir}/backups/codex-statusline.json`；③ 定点写入/更新 `[mcp_servers.agent-hud]`（兼容引号表头 `[mcp_servers."agent-hud"]`，设置 `command = "<absBinPath>"`, `args = ["mcp"]` 并清理 `enabled = false`）、`[features]` 下 `tui_extensions_statusline = true`（兼容顶层点分键）、`[tui]` 下 `status_line_provider = { server = "agent-hud", tool = "statusline" }`（兼容已有 `[tui.status_line_provider]` 子表、行内表或顶层点分键，更新前清理旧形式避免重复键）；④ 用 `BurntSushi/toml` 二次解析校验生成文本合法且键值精准匹配后原子落盘（保持原文件权限与软链目标）。
-- `Unwire("codex")`：① 先校验当前 `tui.status_line_provider` 所有权（若为第三方 provider 返回 `ErrForeignStatusLine`，绝不覆盖）；② 若存在备份则恢复原 `status_line_provider` 并删备份，否则删除 `status_line_provider` 键/子表；③ 若 `[mcp_servers.agent-hud]` 归属 `agent-hud` 则移除该表；④ 保持 `[features] tui_extensions_statusline` 与所有无关配置、注释、空行不变。
+- `Unwire("codex")`：① 先校验当前 `tui.status_line_provider` 所有权（若为第三方 provider 返回 `ErrForeignStatusLine`，绝不覆盖）；② 若存在备份则恢复原 `status_line_provider` 并删备份，否则删除 `status_line_provider` 键/子表；③ 若 `[mcp_servers.agent-hud]` 归属 `agent-hud` 则移除该表；④ 保持 `[features] tui_extensions_statusline` 与所有无关配置、注释、空行不变。**写盘前以解析结果复核**：若编辑后 `tui.status_line_provider` 仍指向 `agent-hud` 或 `[mcp_servers.agent-hud]` 仍在（该键位于多行结构内，编辑器无法原地删除），返回错误、原文件逐字节不变、备份保留——绝不能删掉 MCP 服务却留下指向它的 provider。若 provider 备份因 `tui` 被用户改为非表形态而无法放回，仍移除 agent-hud 条目、保留备份，并在 `UnwireResult.SkippedBackupReason` 中说明原因与备份路径，CLI 以 `warning:` 输出到 stderr。
 - `Inspect("codex")` 解析 `config.toml`，仅当 `tui.status_line_provider` 指向 `server="agent-hud", tool="statusline"`、`[mcp_servers.agent-hud]`（且 `enabled != false`）或已启用插件 `[plugins."agent-hud@..."]` 存在且 `features.tui_extensions_statusline == true` 时判定 `Wired=true`；若为第三方 provider 则 `ForeignOwner=true`；若缺少特性开关、MCP 被禁用或缺少 provider/server 则在 `StatusMessage` 给出明确诊断提示。
 
 #### Scenario: 一键绑定保留注释、支持第三方冲突保护与备份回滚
@@ -143,6 +143,12 @@
 - **GIVEN** 权限 `0600` 的 `${CODEX_HOME}/config.toml` 包含多处 `#` 注释、空行、`[profiles.work]` 与第三方 `[tui] status_line_provider = { server = "other-hud", tool = "statusline" }`（以及 `"default"` 无冲突用例）
 - **WHEN** 依次执行不带 `--replace` 的 `wire --host codex`、带 `--replace` 的 `wire --host codex`、以及 `unwire --host codex`
 - **THEN** 首次 `wire` 返回 `ErrForeignStatusLine`（CLI 退出码 `3`）且原文件逐字节未改；`--replace` 后注释/空行/`[profiles.work]`/`0600` 均完好保留且 `BurntSushi/toml` 解析结果包含 `[mcp_servers.agent-hud]`、`features.tui_extensions_statusline=true` 与 `tui.status_line_provider={server="agent-hud", tool="statusline"}`；`unwire` 后精准恢复第三方 `other-hud` provider、删除 `[mcp_servers.agent-hud]` 且注释完好；若用户事后改为第三方 provider 再执行 `unwire` 则返回 `3`；`"default"` 不触发冲突
+
+#### Scenario: 解绑无法删净自有键时拒绝，备份无法放回时提示
+
+- **GIVEN** ① 已 `wire --replace`（存在 provider 备份），随后用户把 `tui` 改写为含多数组元素的行内表：`tui = { status_line_provider = { server = "agent-hud", tool = "statusline" }, status_line = [\n  "model",\n] }`，并保留 `[mcp_servers.agent-hud]`；② 同样已 `wire --replace`，随后用户把 `tui` 改为标量 `tui = "x"`
+- **WHEN** 分别执行 `unwire --host codex`
+- **THEN** 用例 ① 返回错误（非 `0`）、`config.toml` 逐字节不变、备份仍在，错误信息点名 `status_line_provider`；用例 ② 返回 `0`，agent-hud 的 provider 与 `[mcp_servers.agent-hud]` 均被移除，`tui = "x"` 原样保留，备份保留且 stderr 以 `warning:` 开头、包含备份路径
 
 #### Scenario: 含多行字符串假表头、引号表头/子表/点分键及损坏 TOML 防护
 

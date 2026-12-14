@@ -128,6 +128,11 @@ type UnwireResult struct {
 	SettingsPath    string `json:"settingsPath"`
 	RestoredBackup  bool   `json:"restoredBackup"`
 	RestoredCommand string `json:"restoredCommand,omitempty"`
+	// SkippedBackupReason says why an existing backup was NOT restored and where
+	// it was kept. It is empty unless a backup existed and could not be put
+	// back; agent-hud's entry was still removed, so this is a warning for the
+	// user, not a failure.
+	SkippedBackupReason string `json:"skippedBackupReason,omitempty"`
 }
 
 // WireOptions configures host-specific wiring options.

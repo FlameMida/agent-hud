@@ -337,9 +337,11 @@ func (s *JSONSettingsStore) unwireCodex() (port.UnwireResult, error) {
 	var restoreVal string
 	var restoredCmd string
 	bp := s.codexBackupPath()
+	hadBackup := false
 	if bRaw, bErr := os.ReadFile(bp); bErr == nil {
 		var b codexProviderBackup
 		if json.Unmarshal(bRaw, &b) == nil && b.HadPrevious {
+			hadBackup = true
 			if b.Server != "" || b.Tool != "" {
 				restoreVal = fmt.Sprintf("{ server = %s, tool = %s }", tomlQuote(b.Server), tomlQuote(b.Tool))
 				restoredCmd = b.Server + "/" + b.Tool
@@ -365,6 +367,7 @@ func (s *JSONSettingsStore) unwireCodex() (port.UnwireResult, error) {
 	if err := writeAtomicWithPerm(realTarget, []byte(updated), perm); err != nil {
 		return port.UnwireResult{}, err
 	}
+	var skipped string
 	if restored {
 		// The previous provider is back in config.toml; the backup has done its job.
 		_ = os.Remove(bp)
@@ -372,13 +375,17 @@ func (s *JSONSettingsStore) unwireCodex() (port.UnwireResult, error) {
 		// The backup could not be applied (see applyCodexUnwireEdits). Keep it so
 		// the user's previous provider is not silently lost, and do not claim it.
 		restoredCmd = ""
+		if hadBackup {
+			skipped = fmt.Sprintf("the previous status_line_provider could not be restored into %s (its table was redefined in a form agent-hud cannot edit); the backup was kept at %s for a manual restore", sp, bp)
+		}
 	}
 
 	return port.UnwireResult{
-		Host:            "codex",
-		SettingsPath:    sp,
-		RestoredBackup:  restored,
-		RestoredCommand: restoredCmd,
+		Host:                "codex",
+		SettingsPath:        sp,
+		RestoredBackup:      restored,
+		RestoredCommand:     restoredCmd,
+		SkippedBackupReason: skipped,
 	}, nil
 }
 
@@ -555,7 +562,13 @@ func (d *tomlLayout) definedAsNonTable(path []string) bool {
 // effort: if the table it would go into has since been redefined in a form the
 // editor refuses to touch, the removal still goes ahead and restored is false,
 // so the caller keeps the backup for the user instead of failing Unwire for
-// good. The only error is one that stops the removal itself.
+// good.
+//
+// The one thing it refuses is a removal it cannot complete: when agent-hud's
+// provider or MCP server would survive the edit (a multi-line construct puts
+// it out of the editor's reach), it returns an error and the caller must leave
+// the file untouched. Deleting the server while the provider still names it
+// would leave Codex pointing at a server that no longer exists.
 func applyCodexUnwireEdits(src, restoreProviderVal string, removeMCP bool) (updated string, restored bool, err error) {
 	doc := parseTomlLayout(src)
 
@@ -577,7 +590,19 @@ func applyCodexUnwireEdits(src, restoreProviderVal string, removeMCP bool) (upda
 		doc.deleteAssignmentsWithPrefix(mcpPath)
 	}
 
-	return doc.render(), restored, nil
+	updated = doc.render()
+	// Verify on the parsed result, not on the editor's own bookkeeping: a key
+	// inside a multi-line construct is invisible to the line-based deleters and
+	// would otherwise be reported as removed while it is still in the file.
+	if st, aErr := analyzeCodexTOML(updated); aErr == nil {
+		if st.providerOurs {
+			return "", false, fmt.Errorf("config.toml still defines tui.status_line_provider for agent-hud after unwire; the key sits in a form agent-hud cannot edit in place")
+		}
+		if removeMCP && st.hasMCPServer {
+			return "", false, fmt.Errorf("config.toml still defines [mcp_servers.%s] after unwire; the table sits in a form agent-hud cannot edit in place", codexMCPServerName)
+		}
+	}
+	return updated, restored, nil
 }
 
 func parseTomlLayout(src string) *tomlLayout {
@@ -617,23 +642,93 @@ func leadingWhitespace(line string) string {
 	return line[:i]
 }
 
-// trailingTomlComment returns the comment at the end of an assignment's last
-// line, including the whitespace before it ("  # note"), or "" when the line
-// has none. It is lexically aware: a '#' inside a basic/literal string, or
-// inside an inline table or array, is not a comment. For the last line of a
-// multi-line value the line starts with the closing bracket(s) of the value,
-// which are skipped the same way. When the line cannot be lexed confidently
-// it returns "" rather than guessing.
-func trailingTomlComment(line string) string {
+// trailingComment returns the comment at the end of assignment a's last line,
+// including the whitespace before it ("  # note"), or "" when there is none.
+// It is lexically aware: a '#' inside a basic/literal string, or inside an
+// inline table or array, is not a comment, and neither is a '#' in a quoted
+// key. The lexer state is carried from the assignment's first line, so a
+// comment after a multi-line value is found wherever its closing bracket sits
+// (`]  # note`, `"mcp"]  # note`, `}  # note`). When the line cannot be lexed
+// confidently it returns "" rather than guessing.
+func (d *tomlLayout) trailingComment(a tomlAssignment) string {
 	// Leading whitespace is not the user's separator: drop it. The whitespace
 	// between the value's closing bracket(s) and the '#' is, and stays.
-	line = strings.TrimLeft(line, " \t")
+	last := strings.TrimLeft(d.lines[a.endLine], " \t")
+	if a.startLine == a.endLine || a.openBracket == 0 {
+		// A single-line value, or a multi-line string: the last line starts with
+		// the closing delimiter(s) and whatever follows the value is the user's.
+		return trailingTomlComment(last)
+	}
+	// A multi-line inline table or array (openBracket is '{' or '['): carry the
+	// lexer state of the lines before the last one, then close exactly the
+	// remaining brackets on it. A multi-line string opened inside the value is
+	// closed by then (otherwise openBracket would be 0, handled above).
+	_, eq, ok := parseAssignmentLHS(d.lines[a.startLine])
+	if !ok {
+		return ""
+	}
+	inBasicML, inLitML, depth := scanTomlLexState(d.lines[a.startLine][eq+1:], false, false, 0)
+	for i := a.startLine + 1; i < a.endLine; i++ {
+		inBasicML, inLitML, depth = scanTomlLexState(d.lines[i], inBasicML, inLitML, depth)
+	}
+	if inBasicML || inLitML {
+		return ""
+	}
+	// The last line closes exactly `depth` brackets and then ends the value:
+	// whatever follows the last closing bracket is the user's separator and
+	// comment. A '#' before that point is inside the value. Strings are skipped
+	// so a ']' or '#' inside them does not count.
 	i := 0
-	// Closing brackets/delimiters of a multi-line value's last line.
+	for depth > 0 && i < len(last) {
+		switch last[i] {
+		case '"', '\'':
+			next := skipTomlString(last, i)
+			if next < 0 {
+				return ""
+			}
+			i = next
+		case ']', '}':
+			depth--
+			i++
+		case '#':
+			return ""
+		default:
+			i++
+		}
+	}
+	if depth != 0 {
+		return ""
+	}
+	// Keep the whitespace between the closing bracket and the '#'.
+	ws := i
+	for i < len(last) && (last[i] == ' ' || last[i] == '\t') {
+		i++
+	}
+	if i >= len(last) || last[i] != '#' {
+		return ""
+	}
+	return last[ws:]
+}
+
+// trailingTomlComment returns the comment at the end of a single-line
+// assignment, or "" when the line has none (see tomlLayout.trailingComment).
+func trailingTomlComment(line string) string {
+	i := 0
+	// Closing brackets/delimiters of a multi-line value's last line. TOML lets
+	// up to two extra quotes belong to the string body, so a run of 3–5 quotes
+	// is one closing delimiter and must be skipped whole; stopping after three
+	// would leave a lone '"' that then reads as a new (unterminated) string.
 	for i < len(line) {
 		switch {
 		case strings.HasPrefix(line[i:], `"""`) || strings.HasPrefix(line[i:], `'''`):
-			i += 3
+			// Skip the whole run of up to five quotes (TOML: the closing
+			// delimiter may be preceded by up to two quotes of the body).
+			q := line[i]
+			run := 0
+			for i < len(line) && line[i] == q && run < 5 {
+				i++
+				run++
+			}
 		case line[i] == '}' || line[i] == ']' || line[i] == ',':
 			i++
 		default:
@@ -992,13 +1087,13 @@ func (d *tomlLayout) setKey(secPath []string, key, valueExpr string) bool {
 		if equalPath(a.fullPath, fullPath) {
 			old := d.lines[a.startLine]
 			lhs := formatKeyRelative(a.section, fullPath)
-			replacement := leadingWhitespace(old) + lhs + " = " + valueExpr + trailingTomlComment(d.lines[a.endLine])
+			replacement := leadingWhitespace(old) + lhs + " = " + valueExpr + d.trailingComment(a)
 			d.spliceLines(a.startLine, a.endLine, replacement)
 			d.rescan()
 			return true
 		}
 	}
-	// The exact key may already live inside a single-line inline table on an
+	// The exact key may also live inside a single-line inline table on an
 	// ancestor assignment; step 2 rewrites it in place then. Otherwise there
 	// may be descendants of the key (`command.0 = []`, `[tui.status_line_provider]`)
 	// that the new value would collide with: drop them, as the key is replaced

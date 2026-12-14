@@ -668,21 +668,29 @@ func FuzzApplyCodexUnwireEditsIsValidAndRemovesOwnedKeys(f *testing.F) {
 		inDoc := validSeedDecoded(t, src)
 		for _, restore := range []string{"", `{ server = "prev", tool = "pt" }`} {
 			for _, removeMCP := range []bool{true, false} {
-				// Unwire never refuses: removing agent-hud's own keys is always
-				// safe, and a restore it cannot place is skipped, not an error.
+				// Unwire refuses in exactly one case: an owned key that the editor
+				// cannot reach would survive the removal (it sits in a multi-line
+				// construct). Then it must return an error and nothing to write.
+				// Everything else is removed, and a restore it cannot place is
+				// skipped, not an error.
 				out, restored, err := applyCodexUnwireEdits(src, restore, removeMCP)
 				if err != nil {
-					t.Fatalf("unwire(restore=%q, removeMCP=%v) must never fail: %v\nsrc:\n%s", restore, removeMCP, err, src)
+					if out != "" {
+						t.Fatalf("unwire(restore=%q, removeMCP=%v) returned an error AND a document to write: %v\nsrc:\n%s\nout:\n%s", restore, removeMCP, err, src, out)
+					}
+					if !ownedKeyInMultilineAssignment(src) {
+						t.Fatalf("unwire(restore=%q, removeMCP=%v) refused a document it should be able to edit: %v\nsrc:\n%s", restore, removeMCP, err, src)
+					}
+					continue
 				}
 				if restored && restore == "" {
 					t.Fatalf("unwire reported a restore with nothing to restore:\nsrc:\n%s\nout:\n%s", src, out)
 				}
 				doc := decodeOut(t, "unwire", src, out)
 
-				// An owned key that lives inside a multi-line inline table is out of
-				// the editor's reach (TOML 1.0 forbids the shape; a real Codex config
-				// can never contain it). The editor must still leave a valid document
-				// with everything else intact, which the checks below still verify.
+				// An owned key that lives inside a multi-line construct may be out
+				// of the editor's reach; in that case unwire refused above and we
+				// never get here. A successful unwire must have removed it.
 				inMultiline := ownedKeyInMultilineAssignment(src)
 
 				if tui, ok := doc["tui"].(map[string]any); ok && !inMultiline {
@@ -1153,5 +1161,48 @@ func TestWireReplacedKeyKeepsIndentAndMultiLineValueComment(t *testing.T) {
 	}
 	if err := strictDecode(out); err != nil {
 		t.Fatalf("output must be strict TOML: %v\n%s", err, out)
+	}
+}
+
+func TestWireKeepsTrailingCommentWhereverTheClosingBracketSits(t *testing.T) {
+	// Review finding: `trailingTomlComment` only saw the last line and gave up
+	// at the first ']' it met, so a comment after a closing bracket that shares
+	// its line with the value's last element was dropped. The lexer state is now
+	// carried from the assignment's first line, so the comment is found for every
+	// legal placement of the closing bracket — and is not invented from a '#'
+	// that is inside the value.
+	for _, tc := range []struct{ name, args, wantArgs string }{
+		{"closing bracket after the last element", "[\n  \"mcp\"]  # keep this note\n", "[\"mcp\"]  # keep this note"},
+		{"closing bracket after the last element, no space", "[\n  \"mcp\"]#keep\n", "[\"mcp\"]#keep"},
+		{"closing bracket alone", "[\n  \"mcp\",\n] # keep\n", "[\"mcp\"] # keep"},
+		{"tab before comment", "[\n  \"mcp\"\t]\t# tabbed\n", "[\"mcp\"]\t# tabbed"},
+		{"closing brackets of a nested inline table", "[\n  { a = 1 }\n]  # keep\n", "[\"mcp\"]  # keep"},
+		{"no comment", "[\n  \"mcp\",\n]\n", "[\"mcp\"]"},
+		{"comment-only line inside the array is not the trailing comment", "[ # inner\n  \"mcp\",\n] # outer\n", "[\"mcp\"] # outer"},
+		// A multi-line string closes on its own line: the comment after the
+		// delimiter is found the same way (regression guard for the lexer-state
+		// path, which must not take over from the delimiter-skipping one).
+		{"multi-line basic string", "\"\"\"\n/old # not a comment\n\"\"\" # trailing\n", "[\"mcp\"] # trailing"},
+		{"multi-line literal string, no space", "'''\n/old\n'''#tight\n", "[\"mcp\"]#tight"},
+		{"multi-line string, four closing quotes then comment", "\"\"\"\n/old # x\n\"\"\"\"  # four\n", "[\"mcp\"]  # four"},
+		{"multi-line string, five closing quotes then comment", "\"\"\"\n/old\n\"\"\"\"\"  # five\n", "[\"mcp\"]  # five"},
+		{"multi-line string containing a fake closing bracket and comment", "\"\"\"\n] # fake close\n\"\"\" # real\n", "[\"mcp\"] # real"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := "[mcp_servers.agent-hud]\nargs = " + tc.args + "\n"
+			out, err := applyCodexWireEdits(src, fuzzBinPath)
+			if err != nil {
+				t.Fatalf("wire refused: %v", err)
+			}
+			if !strings.Contains(out, "args = "+tc.wantArgs+"\n") {
+				t.Fatalf("trailing comment must be kept:\n got: %q\nwant line: %q", out, "args = "+tc.wantArgs)
+			}
+			if strings.Contains(out, "# inner") {
+				t.Fatalf("a comment inside the replaced value goes with the value:\n%s", out)
+			}
+			if err := strictDecode(out); err != nil {
+				t.Fatalf("output must be strict TOML: %v\n%s", err, out)
+			}
+		})
 	}
 }

@@ -203,6 +203,10 @@ func TestCodexUnwireStillRemovesOwnedKeysWhenBackupRestoreIsImpossible(t *testin
 			if res.RestoredBackup {
 				t.Fatalf("backup must not be reported as restored: %+v", res)
 			}
+			// The user must be told that the backup was kept and where, not just see "unwired".
+			if !strings.Contains(res.SkippedBackupReason, wireRes.BackupPath) {
+				t.Fatalf("SkippedBackupReason must name the kept backup %q, got %q", wireRes.BackupPath, res.SkippedBackupReason)
+			}
 			after, _ := os.ReadFile(cfgPath)
 			var parsed map[string]any
 			if _, err := toml.Decode(string(after), &parsed); err != nil {
@@ -227,6 +231,75 @@ func TestCodexUnwireStillRemovesOwnedKeysWhenBackupRestoreIsImpossible(t *testin
 			}
 		})
 	}
+}
+
+// TestCodexUnwireRefusesWhenOwnedKeyIsOutOfReach pins the reviewer's P1: a
+// multi-line array elsewhere in the same inline table makes the `tui = {…}`
+// assignment span lines, so the line-based deleters skip it and
+// tui.status_line_provider — which names agent-hud — survives the edit. The
+// old behavior removed [mcp_servers.agent-hud] anyway and exited 0, leaving
+// Codex pointing at a server that no longer exists. Unwire must now refuse,
+// leave the file byte-identical and keep the backup.
+func TestCodexUnwireRefusesWhenOwnedKeyIsOutOfReach(t *testing.T) {
+	for _, tc := range []struct{ name, tuiTable string }{
+		{"multi-line array sibling", "tui = { status_line_provider = { server = \"agent-hud\", tool = \"statusline\" }, status_line = [\n  \"model\",\n] }\n"},
+		{"multi-line array before the provider", "tui = { status_line = [\n  \"model\",\n], status_line_provider = { server = \"agent-hud\", tool = \"statusline\" } }\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			codexHome := filepath.Join(tmp, "codex-home")
+			dataDir := filepath.Join(tmp, "data")
+			if err := os.MkdirAll(codexHome, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			cfgPath := filepath.Join(codexHome, "config.toml")
+			store := settings.NewJSONSettingsStore(settings.WithEnv(map[string]string{
+				"HOME":          tmp,
+				"XDG_DATA_HOME": dataDir,
+				"CODEX_HOME":    codexHome,
+			}))
+			binPath := filepath.Join(dataDir, "agent-hud", "bin", "agent-hud")
+
+			// Wire over a foreign provider so that a backup exists, then rewrite the
+			// file the way the user did in the review: the provider is kept (it is
+			// agent-hud's) but `tui` now holds a multi-line array.
+			if err := os.WriteFile(cfgPath, []byte("[tui]\nstatus_line_provider = { server = \"other-hud\", tool = \"statusline\" }\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			wireRes, err := store.Wire("codex", binPath, true)
+			if err != nil {
+				t.Fatalf("Wire --replace: %v", err)
+			}
+			rewritten := tc.tuiTable + "\n[mcp_servers.agent-hud]\ncommand = " + strconv.Quote(binPath) + "\nargs = [\"mcp\"]\n\n[features]\ntui_extensions_statusline = true\n"
+			if err := os.WriteFile(cfgPath, []byte(rewritten), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			res, err := store.Unwire("codex")
+			if err == nil {
+				t.Fatalf("Unwire must refuse when agent-hud's provider cannot be removed, got %+v\nfile:\n%s", res, mustRead(t, cfgPath))
+			}
+			if !strings.Contains(err.Error(), "status_line_provider") {
+				t.Fatalf("the error must name the key that blocks the edit, got: %v", err)
+			}
+			// The file was not touched, and the backup is still there for a manual restore.
+			if got := mustRead(t, cfgPath); got != rewritten {
+				t.Fatalf("a refused Unwire must leave config.toml byte-identical\n got: %q\nwant: %q", got, rewritten)
+			}
+			if _, err := os.Stat(wireRes.BackupPath); err != nil {
+				t.Fatalf("backup must be kept when Unwire is refused: %v", err)
+			}
+		})
+	}
+}
+
+func mustRead(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
 }
 
 func TestCodexTomlMultilineFakeHeaderQuotedTablesSubtablesAndCorruptGuard(t *testing.T) {
