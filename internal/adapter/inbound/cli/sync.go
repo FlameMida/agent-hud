@@ -87,9 +87,19 @@ func (r *Runner) runSync(ctx context.Context, args []string, stdout, stderr io.W
 		return 1
 	}
 
-	cwd := strings.TrimSpace(*cwdFlag)
-	if cwd == "" && env != nil {
-		cwd = strings.TrimSpace(env["PWD"])
+	cwdExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "cwd" {
+			cwdExplicit = true
+		}
+	})
+	var cwd string
+	if cwdExplicit {
+		if strings.TrimSpace(*cwdFlag) != "" {
+			cwd = *cwdFlag
+		}
+	} else if env != nil && strings.TrimSpace(env["PWD"]) != "" {
+		cwd = env["PWD"]
 	}
 	explicitCfg := strings.TrimSpace(*cfgPath)
 

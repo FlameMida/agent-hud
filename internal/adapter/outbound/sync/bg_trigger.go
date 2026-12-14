@@ -45,8 +45,11 @@ func (t *BackgroundTrigger) Trigger(req port.BackgroundSyncRequest) error {
 			args = append(args, "--scope", scope)
 		}
 	}
-	if cwd := strings.TrimSpace(req.CWD); cwd != "" {
-		args = append(args, "--cwd", cwd)
+	if req.NoWorkspace {
+		args = append(args, "--cwd=")
+	} else if strings.TrimSpace(req.CWD) != "" {
+		// Preserve raw non-empty CWD verbatim including legal trailing spaces.
+		args = append(args, "--cwd", req.CWD)
 	}
 	if host := strings.TrimSpace(req.HostID); host != "" {
 		args = append(args, "--host", host)

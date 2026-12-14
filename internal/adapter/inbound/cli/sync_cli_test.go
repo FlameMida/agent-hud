@@ -145,3 +145,50 @@ func TestInspectPlainDefaultLocaleShowsUpdatedQuotaNote(t *testing.T) {
 		t.Fatalf("inspect --plain missing updated inspect.quota.note referencing behavior.offline & AGENT_HUD_OFFLINE:\n%s", out)
 	}
 }
+
+type capturingSyncUseCase struct {
+	lastReq port.SyncRequest
+}
+
+func (c *capturingSyncUseCase) Sync(_ context.Context, req port.SyncRequest) (port.SyncReport, int, error) {
+	c.lastReq = req
+	return port.SyncReport{OK: true}, 0, nil
+}
+
+func TestBackgroundSyncNoWorkspaceExplicitEmptyCWDAndRawTrailingSpace(t *testing.T) {
+	capSync := &capturingSyncUseCase{}
+	runner := cli.NewRunner(cli.Deps{Sync: capSync})
+	envWithDotPWD := map[string]string{"PWD": "."}
+
+	// 1. Explicit "--cwd=" MUST pass "" to SyncService and NEVER fall back to env["PWD"]=".".
+	var out, errBuf bytes.Buffer
+	code := runner.Run(context.Background(), []string{"sync", "--target", "pricing", "--cwd="}, strings.NewReader(""), &out, &errBuf, envWithDotPWD)
+	if code != 0 {
+		t.Fatalf("sync --cwd= exit=%d, want 0 (stderr=%q)", code, errBuf.String())
+	}
+	if capSync.lastReq.CWD != "" {
+		t.Fatalf("sync --cwd= fell back to PWD: got CWD=%q, want empty", capSync.lastReq.CWD)
+	}
+
+	// 2. Explicit "--cwd" with trailing space "/tmp/repo " MUST preserve raw trailing space.
+	out.Reset()
+	errBuf.Reset()
+	code = runner.Run(context.Background(), []string{"sync", "--target", "pricing", "--cwd", "/tmp/repo "}, strings.NewReader(""), &out, &errBuf, envWithDotPWD)
+	if code != 0 {
+		t.Fatalf("sync --cwd trailing space exit=%d, want 0", code)
+	}
+	if capSync.lastReq.CWD != "/tmp/repo " {
+		t.Fatalf("sync --cwd lost trailing space: got %q, want %q", capSync.lastReq.CWD, "/tmp/repo ")
+	}
+
+	// 3. Omitted "--cwd" falls back to raw env["PWD"] preserving trailing space.
+	out.Reset()
+	errBuf.Reset()
+	code = runner.Run(context.Background(), []string{"sync", "--target", "pricing"}, strings.NewReader(""), &out, &errBuf, map[string]string{"PWD": "/tmp/pwd "})
+	if code != 0 {
+		t.Fatalf("sync omitted cwd exit=%d, want 0", code)
+	}
+	if capSync.lastReq.CWD != "/tmp/pwd " {
+		t.Fatalf("sync omitted cwd lost raw PWD: got %q, want %q", capSync.lastReq.CWD, "/tmp/pwd ")
+	}
+}

@@ -443,7 +443,7 @@
   - `sync.BackgroundTrigger.Trigger`（`NoWorkspace==true` 追加 `--cwd=`，非空保原值）
   - `cli/sync.go`（`fs.Visit` 区分显式 `--cwd` 与未传参数，保留非空原值）
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `internal/adapter/inbound/mcp/phase3_mcp_parity_test.go`（直译 MODIFIED Requirement 4 Scenario MCP ①–⑥）：
     - `TestMCPValidEmptyNullWinsAndSurvivesControlledEvictionAndScopeSwitch`：① 可注入 `MaxCachedFrames=2`，A(`seq=1, WORKING`) 在途、B(`seq=2, "null"`) 获胜并 `Commit()` 后触发淘汰并显式断言 B 已从 `frames` 移除，随后 A 完成零 `Commit()` 返 `"null"`；② 同线程 A(工作区 X, `seq=1`) 在途、B(X, `seq=2, "null"`) 获胜、C(工作区 Y, `seq=3`) 覆盖缓存，A 完成零 `Commit()` 返 `"null"`。
     - `TestMCPDegradeWindowRaceAndPoolFullWithEviction`：③ 常规降级窗口竞争（A `seq=1` 阻塞于可控 `RenderFallback`，B `seq=2` 提交 `"null"` 后 A 返回仍返 `"null"`）；④ 满池＋并发获胜＋实际淘汰组合（`MaxInFlight=1, MaxCachedFrames=1`，B 占槽、同线程 A 满池降级阻塞于 `RenderFallback`，期间 B 获胜 `"null"` 退出、线程 U 获胜实际淘汰 T 的帧缓存，A 完成降级因 `activeRefs` 保住 `winningSeq` 仍丢弃 `WORKING` 返 `"null"`）。
@@ -451,22 +451,22 @@
   - `internal/adapter/outbound/sync/bg_trigger_test.go` & `internal/adapter/inbound/cli/sync_cli_test.go`：
     - `TestBackgroundSyncNoWorkspaceExplicitEmptyCWDAndRawTrailingSpace`：验证 `NoWorkspace=true` 传 argv `--cwd=`（不带字面引号）、非空 `"/tmp/repo "` 原样传递；`cli/sync.go` 在 `env["PWD"]="."` 下收到显式 `--cwd=` 传 `""` 给 `SyncService`（绝不回退 `"."`），未传 `--cwd` 才回退原值 `env["PWD"]`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/inbound/mcp ./internal/adapter/outbound/sync ./internal/adapter/inbound/cli -run "TestMCPValidEmptyNull|TestMCPDegradeWindowRace|TestMCPMissingWorkspace|TestBackgroundSyncNoWorkspace"`
   预期：断言失败（`mcp/server.go:462` 拒绝 `"null"` 进入获胜门、无 `activeRefs`/后检、`extractThreadMeta` 对 CWD 做 `TrimSpace` 且回退 `BaseEnv["PWD"]`、`bg_trigger.go` 空 CWD 不传 `--cwd=`、`cli/sync.go` 总是回退 `PWD`）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 更新 `internal/adapter/inbound/mcp/server.go`：移除 `extractThreadMeta` 非空 `TrimSpace`；缺失 `workspace.cwd` 时 `delete(effEnv, "PWD")` 且不从 `BaseEnv["PWD"]` 回退；编码同源结构化 `scopeKey`（缺失 `thread.id` 用 `"default:" + scopeKey`）；允许合法 `"null"` 进获胜门并设置 `isValidEmpty: true` 调用 `Commit()`；实现 `activeRefs` + `winningSeq` + 可注入容量 `frames` 分离管理及空闲淘汰同步清理；`degradeFrame` 实现 `frameMu` 前检（满池原子快照 `entryWinSeq` + `activeRefs++`）→ 锁外 `RenderFallback` → 后检（重查同作用域缓存与 `winningSeq > entryWinSeq`）+ `defer` 递减与清理。
   - 更新 `internal/adapter/outbound/sync/bg_trigger.go`（`NoWorkspace==true` 追加 `"--cwd="`，非空 `req.CWD` 保原值传递）与 `internal/adapter/inbound/cli/sync.go`（`fs.Visit` 检测是否显式传入 `"cwd"`，非空保原值不 `TrimSpace`）。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/adapter/inbound/mcp ./internal/adapter/outbound/sync ./internal/adapter/inbound/cli -run "TestMCP|TestBackgroundSync|TestSync" && go vet ./...`
   预期：全部通过（含既有 `phase2_winning_gate_test.go` 与 `deadline_isolation_test.go`），`go vet` 零告警。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T09): harden MCP activeRefs watermark and double-checked degrade, propagate NoWorkspace through sync"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：先行红绿 | `TestMCPValidEmptyNullWinsAndSurvivesControlledEvictionAndScopeSwitch`, `TestMCPDegradeWindowRaceAndPoolFullWithEviction`, `TestMCPMissingWorkspaceIsolationUnderNonEmptyBaseEnvPWDAndCustomNoLeak`, `TestBackgroundSyncNoWorkspaceExplicitEmptyCWDAndRawTrailingSpace` | 红：3/3 包失败（缺 `MaxCachedFrames`、`bg_trigger` 漏 `--cwd=`、`cli/sync` 强制回退 `PWD`） | 绿：`feat(T09)`（26 passed across mcp/sync/cli + 22/22 mcp & sync 全套含 `phase2_winning_gate_test`/`deadline_isolation_test` + `go vet ./...` 零告警）
 
 ---
 

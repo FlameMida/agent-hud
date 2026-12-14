@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,21 +35,24 @@ type contextLedgerFlusher interface {
 
 // Options configures the stdio MCP server.
 type Options struct {
-	Version       string
-	Render        port.RenderUseCase
-	Ledger        port.LedgerStore
-	SWRFlusher    port.Flusher
-	QueueFlushers []port.Flusher
-	Flushers      []port.Flusher
-	BaseEnv       map[string]string
-	RenderTimeout time.Duration
-	MaxInFlight   int
-	NowFn         func() time.Time
+	Version         string
+	Render          port.RenderUseCase
+	Ledger          port.LedgerStore
+	SWRFlusher      port.Flusher
+	QueueFlushers   []port.Flusher
+	Flushers        []port.Flusher
+	BaseEnv         map[string]string
+	RenderTimeout   time.Duration
+	MaxInFlight     int
+	MaxCachedFrames int
+	NowFn           func() time.Time
 }
 
 type cachedFrame struct {
 	text                 string
 	seq                  uint64
+	scopeKey             string
+	isValidEmpty         bool
 	frameExpiresAtUnixMs int64
 	updatedAt            time.Time
 }
@@ -57,15 +61,18 @@ type cachedFrame struct {
 // with bounded concurrency, decoupled compute/commit 220ms hard deadlines, activity-expiry-aware
 // fallback frames, and bounded <=450ms shutdown flushing.
 type Server struct {
-	opts    Options
-	wmu     sync.Mutex
-	nowFn   func() time.Time
-	sem     chan struct{}
-	seq     atomic.Uint64
-	closing atomic.Bool
+	opts      Options
+	wmu       sync.Mutex
+	nowFn     func() time.Time
+	sem       chan struct{}
+	seq       atomic.Uint64
+	closing   atomic.Bool
+	maxCached int
 
-	frameMu sync.Mutex
-	frames  map[string]cachedFrame
+	frameMu    sync.Mutex
+	frames     map[string]cachedFrame
+	winningSeq map[string]uint64
+	activeRefs map[string]int
 }
 
 // NewServer constructs a stdio MCP server.
@@ -80,15 +87,22 @@ func NewServer(opts Options) *Server {
 	if maxInFlight <= 0 {
 		maxInFlight = defaultMaxInFlight
 	}
+	maxCached := opts.MaxCachedFrames
+	if maxCached <= 0 {
+		maxCached = maxCachedFrames
+	}
 	nowFn := opts.NowFn
 	if nowFn == nil {
 		nowFn = time.Now
 	}
 	return &Server{
-		opts:   opts,
-		nowFn:  nowFn,
-		sem:    make(chan struct{}, maxInFlight),
-		frames: make(map[string]cachedFrame),
+		opts:       opts,
+		nowFn:      nowFn,
+		sem:        make(chan struct{}, maxInFlight),
+		maxCached:  maxCached,
+		frames:     make(map[string]cachedFrame),
+		winningSeq: make(map[string]uint64),
+		activeRefs: make(map[string]int),
 	}
 }
 
@@ -403,15 +417,23 @@ func (s *Server) renderSafe(ctx context.Context, stateJSON []byte) (resultText s
 		return "null"
 	}
 
-	threadKey, cwd := extractThreadMeta(stateJSON)
+	threadID, cwd := extractThreadMeta(stateJSON)
+	scopeKey := encodeMCPScopeKey(cwd)
+	threadKey := threadID
+	if threadKey == "" {
+		threadKey = "default:" + scopeKey
+	}
+
 	effEnv := make(map[string]string, len(s.opts.BaseEnv)+1)
 	for k, v := range s.opts.BaseEnv {
 		effEnv[k] = v
 	}
-	if cwd != "" {
+	if strings.TrimSpace(cwd) != "" {
 		effEnv["PWD"] = cwd
 	} else {
-		cwd = effEnv["PWD"]
+		// Missing thread.workspace.cwd MUST NOT inherit BaseEnv["PWD"].
+		delete(effEnv, "PWD")
+		cwd = ""
 	}
 
 	req := port.RenderRequest{
@@ -426,18 +448,29 @@ func (s *Server) renderSafe(ctx context.Context, stateJSON []byte) (resultText s
 	select {
 	case s.sem <- struct{}{}:
 	default:
-		return s.degradeFrame(threadKey, req)
+		return s.degradeFrame(threadKey, scopeKey, 0, req)
 	}
 
+	s.frameMu.Lock()
 	reqSeq := s.seq.Add(1)
+	s.activeRefs[threadKey]++
+	s.frameMu.Unlock()
+	defer func() {
+		s.frameMu.Lock()
+		s.activeRefs[threadKey]--
+		s.cleanupThreadLocked(threadKey)
+		s.frameMu.Unlock()
+	}()
+
 	absDeadline := s.nowFn().Add(s.opts.RenderTimeout)
 	renderCtx, cancel := context.WithTimeout(ctx, s.opts.RenderTimeout)
 
 	type workerResult struct {
-		text       string
-		expiryMs   int64
-		commitFn   func()
-		validFrame bool
+		text         string
+		expiryMs     int64
+		commitFn     func()
+		validFrame   bool
+		isValidEmpty bool
 	}
 	resCh := make(chan workerResult, 1)
 
@@ -459,12 +492,14 @@ func (s *Server) renderSafe(ctx context.Context, stateJSON []byte) (resultText s
 				return
 			}
 			trimmed := bytes.TrimSpace(prep.Output)
-			if len(trimmed) > 0 && json.Valid(trimmed) && !bytes.Equal(trimmed, []byte("null")) {
+			if len(trimmed) > 0 && json.Valid(trimmed) {
+				isEmpty := bytes.Equal(trimmed, []byte("null"))
 				out = workerResult{
-					text:       string(trimmed),
-					expiryMs:   prep.NextActivityExpiryUnixMs,
-					commitFn:   prep.Commit,
-					validFrame: true,
+					text:         string(trimmed),
+					expiryMs:     prep.NextActivityExpiryUnixMs,
+					commitFn:     prep.Commit,
+					validFrame:   true,
+					isValidEmpty: isEmpty,
 				}
 			}
 			return
@@ -476,10 +511,12 @@ func (s *Server) renderSafe(ctx context.Context, stateJSON []byte) (resultText s
 			return
 		}
 		trimmed := bytes.TrimSpace(raw)
-		if len(trimmed) > 0 && json.Valid(trimmed) && !bytes.Equal(trimmed, []byte("null")) {
+		if len(trimmed) > 0 && json.Valid(trimmed) {
+			isEmpty := bytes.Equal(trimmed, []byte("null"))
 			out = workerResult{
-				text:       string(trimmed),
-				validFrame: true,
+				text:         string(trimmed),
+				validFrame:   true,
+				isValidEmpty: isEmpty,
 			}
 		}
 	}()
@@ -491,22 +528,24 @@ func (s *Server) renderSafe(ctx context.Context, stateJSON []byte) (resultText s
 	case res := <-resCh:
 		if !res.validFrame {
 			cancel()
-			return s.degradeFrame(threadKey, req)
+			return s.degradeFrame(threadKey, scopeKey, reqSeq, req)
 		}
 		// Strict per-thread atomic winning gate checked BEFORE cancel() is invoked:
-		// ctx.Err() == nil && !closing && now.Before(absDeadline) && reqSeq > frames[threadKey].seq.
+		// ctx.Err() == nil && !closing && now.Before(absDeadline) && reqSeq > winningSeq[threadKey].
 		s.frameMu.Lock()
 		now := s.nowFn()
-		prev, hasPrev := s.frames[threadKey]
+		prevWin := s.winningSeq[threadKey]
 		won := ctx.Err() == nil &&
 			renderCtx.Err() == nil &&
 			!s.closing.Load() &&
 			now.Before(absDeadline) &&
-			(!hasPrev || reqSeq > prev.seq)
+			reqSeq > prevWin
 		if won {
 			s.storeCachedFrameLocked(threadKey, cachedFrame{
 				text:                 res.text,
 				seq:                  reqSeq,
+				scopeKey:             scopeKey,
+				isValidEmpty:         res.isValidEmpty,
 				frameExpiresAtUnixMs: res.expiryMs,
 				updatedAt:            now,
 			})
@@ -515,9 +554,9 @@ func (s *Server) renderSafe(ctx context.Context, stateJSON []byte) (resultText s
 		cancel()
 
 		if !won {
-			return s.degradeFrame(threadKey, req)
+			return s.degradeFrame(threadKey, scopeKey, reqSeq, req)
 		}
-		// Winning branch: non-blocking Commit() (enqueues onto AsyncCommitQueue when configured).
+		// Winning branch (including legal "null"): non-blocking Commit() (enqueues onto AsyncCommitQueue when configured).
 		if res.commitFn != nil {
 			res.commitFn()
 		}
@@ -526,62 +565,148 @@ func (s *Server) renderSafe(ctx context.Context, stateJSON []byte) (resultText s
 	case <-timer.C:
 		// Hard deadline hit: abandon slow worker immediately (worker NEVER calls commitFn or storeCachedFrame).
 		cancel()
-		return s.degradeFrame(threadKey, req)
+		return s.degradeFrame(threadKey, scopeKey, reqSeq, req)
 
 	case <-ctx.Done():
 		cancel()
-		return s.degradeFrame(threadKey, req)
+		return s.degradeFrame(threadKey, scopeKey, reqSeq, req)
+	}
+}
+
+func (s *Server) cleanupThreadLocked(threadKey string) {
+	if s.activeRefs[threadKey] > 0 {
+		return
+	}
+	delete(s.activeRefs, threadKey)
+	if _, inFrames := s.frames[threadKey]; !inFrames {
+		delete(s.winningSeq, threadKey)
+	}
+}
+
+func (s *Server) evictOneFrameLocked() {
+	// Prefer evicting the oldest idle entry (activeRefs == 0) and clean up its winningSeq immediately.
+	var oldestIdleKey string
+	var oldestIdleTime time.Time
+	for k, f := range s.frames {
+		if s.activeRefs[k] > 0 {
+			continue
+		}
+		if oldestIdleKey == "" || f.updatedAt.Before(oldestIdleTime) {
+			oldestIdleKey = k
+			oldestIdleTime = f.updatedAt
+		}
+	}
+	if oldestIdleKey != "" {
+		delete(s.frames, oldestIdleKey)
+		s.cleanupThreadLocked(oldestIdleKey)
+		return
+	}
+
+	// All cached entries have activeRefs > 0: evict oldest frame content ONLY, preserving winningSeq!
+	var oldestKey string
+	var oldestTime time.Time
+	for k, f := range s.frames {
+		if oldestKey == "" || f.updatedAt.Before(oldestTime) {
+			oldestKey = k
+			oldestTime = f.updatedAt
+		}
+	}
+	if oldestKey != "" {
+		delete(s.frames, oldestKey)
 	}
 }
 
 func (s *Server) storeCachedFrameLocked(threadKey string, frame cachedFrame) {
-	if prev, ok := s.frames[threadKey]; ok && frame.seq <= prev.seq {
+	if frame.seq <= s.winningSeq[threadKey] {
 		return
 	}
-	if len(s.frames) >= maxCachedFrames {
-		var oldestKey string
-		var oldestTime time.Time
-		for k, f := range s.frames {
-			if oldestKey == "" || f.updatedAt.Before(oldestTime) {
-				oldestKey = k
-				oldestTime = f.updatedAt
-			}
-		}
-		if oldestKey != "" {
-			delete(s.frames, oldestKey)
-		}
+	s.winningSeq[threadKey] = frame.seq
+	if _, exists := s.frames[threadKey]; !exists && len(s.frames) >= s.maxCached {
+		s.evictOneFrameLocked()
 	}
 	s.frames[threadKey] = frame
 }
 
-func (s *Server) degradeFrame(threadKey string, req port.RenderRequest) string {
-	nowMs := s.nowFn().UnixMilli()
-
-	// 1. Prefer the last valid frame for this thread ONLY if its transient activity has NOT expired.
-	s.frameMu.Lock()
-	cf, hasCached := s.frames[threadKey]
-	s.frameMu.Unlock()
-
-	if hasCached && cf.text != "" && cf.text != "null" {
-		if cf.frameExpiresAtUnixMs == 0 || nowMs < cf.frameExpiresAtUnixMs {
-			return cf.text
+func (s *Server) resolveDegradeFromCacheLocked(
+	threadKey, reqScopeKey string,
+	entryWinSeq uint64,
+	checkSuperseded bool,
+	nowMs int64,
+) (string, bool) {
+	if cf, ok := s.frames[threadKey]; ok && cf.scopeKey == reqScopeKey {
+		if cf.isValidEmpty {
+			return "null", true
+		}
+		if cf.text != "" && cf.text != "null" && (cf.frameExpiresAtUnixMs == 0 || nowMs < cf.frameExpiresAtUnixMs) {
+			return cf.text, true
 		}
 	}
+	if checkSuperseded && s.winningSeq[threadKey] > entryWinSeq {
+		return "null", true
+	}
+	return "", false
+}
 
-	// 2. Cached frame absent or past FrameExpiresAtUnixMs: rebuild a clean stdin-only UiTree frame
-	//    (zero external collectors, zero disk writes, zero expired tool chips).
+func (s *Server) degradeFrame(threadKey, reqScopeKey string, reqSeq uint64, req port.RenderRequest) string {
+	nowMs := s.nowFn().UnixMilli()
+
+	// 1. Pre-check inside frameMu:
+	//    - Pool-full requests (reqSeq == 0) atomically snapshot entryWinSeq and pin activeRefs[threadKey]++.
+	//    - Worker-pool requests (reqSeq > 0) already pinned activeRefs[threadKey] in renderSafe.
+	s.frameMu.Lock()
+	pinnedHere := false
+	entryWinSeq := reqSeq
+	if reqSeq == 0 {
+		entryWinSeq = s.winningSeq[threadKey]
+		s.activeRefs[threadKey]++
+		pinnedHere = true
+	}
+	if pinnedHere {
+		defer func() {
+			s.frameMu.Lock()
+			s.activeRefs[threadKey]--
+			s.cleanupThreadLocked(threadKey)
+			s.frameMu.Unlock()
+		}()
+	}
+
+	if out, decided := s.resolveDegradeFromCacheLocked(threadKey, reqScopeKey, entryWinSeq, reqSeq > 0, nowMs); decided {
+		s.frameMu.Unlock()
+		return out
+	}
+	s.frameMu.Unlock()
+
+	// 2. Lock-free stdin-only fallback outside frameMu (zero collectors, zero disk IO, zero app locks).
+	candidate := "null"
 	if dec, ok := s.opts.Render.(port.DeferredCommitRenderUseCase); ok {
 		if out, err := dec.RenderFallback(req); err == nil {
 			trimmed := bytes.TrimSpace(out)
 			if len(trimmed) > 0 && json.Valid(trimmed) {
-				return string(trimmed)
+				candidate = string(trimmed)
 			}
 		}
 	}
-	return "null"
+
+	// 3. Post-check inside frameMu before returning candidate: discard stale fallback if any newer winner
+	//    committed during RenderFallback (including "null", frame eviction, or workspace scope switch).
+	nowMs = s.nowFn().UnixMilli()
+	s.frameMu.Lock()
+	if out, decided := s.resolveDegradeFromCacheLocked(threadKey, reqScopeKey, entryWinSeq, true, nowMs); decided {
+		s.frameMu.Unlock()
+		return out
+	}
+	s.frameMu.Unlock()
+	return candidate
 }
 
-func extractThreadMeta(stateJSON []byte) (threadKey, cwd string) {
+func encodeMCPScopeKey(rawCWD string) string {
+	if strings.TrimSpace(rawCWD) == "" {
+		return "0:"
+	}
+	return "1:" + filepath.Clean(rawCWD)
+}
+
+func extractThreadMeta(stateJSON []byte) (threadID, cwd string) {
 	var probe struct {
 		Thread *struct {
 			ID        string `json:"id"`
@@ -591,15 +716,13 @@ func extractThreadMeta(stateJSON []byte) (threadKey, cwd string) {
 		} `json:"thread"`
 	}
 	if json.Unmarshal(stateJSON, &probe) == nil && probe.Thread != nil {
-		threadKey = strings.TrimSpace(probe.Thread.ID)
-		if probe.Thread.Workspace != nil {
-			cwd = strings.TrimSpace(probe.Thread.Workspace.CWD)
+		threadID = strings.TrimSpace(probe.Thread.ID)
+		if probe.Thread.Workspace != nil && strings.TrimSpace(probe.Thread.Workspace.CWD) != "" {
+			// Preserve raw non-empty CWD verbatim including legal trailing spaces.
+			cwd = probe.Thread.Workspace.CWD
 		}
 	}
-	if threadKey == "" {
-		threadKey = "default"
-	}
-	return threadKey, cwd
+	return threadID, cwd
 }
 
 func (s *Server) writeResp(w io.Writer, resp rpcResponse) error {
