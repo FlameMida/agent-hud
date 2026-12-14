@@ -398,31 +398,31 @@
   - `app.InspectService.Inspect`（绝对身份端口验签、历史相对路径/`NoWorkspace` fail-closed 跳过、`EffectiveLocale`）
   - `app.DoctorService.Diagnose`（`EmitSucceeded` + `isValidUiTreeJSON` 7 态校验）
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `internal/app/phase3_app_test.go`：
     - `TestRenderServiceRealWidthPiSlotAndRenderFallbackZeroDiskZeroAppLock`（直译 MODIFIED Requirement 3 Scenarios 1 & 4）：验证 `Render`/`WidthOverride`/`Preview` 100 列等价与 Claude `COLUMNS=4` 空帧；验证 Pi `below`/`above` 默认抑制 `paddingTop=0`、`hostOverrides.pi.layout.paddingTop=1` 恢复顶空行；验证工作区 A（含未提交 `PrepareRender`）绝不串用工作区 B，`""`/`"."`/`"/tmp/repo "`/`"/tmp/repo"` 缓存键互不碰撞；在持 Profile 写侧锁、慢速阻塞外部语言包、存在 `~/.claude/settings.json` 与冷数字时区偏移下调用 `RenderFallback`，断言零磁盘 IO 与零应用层锁等待。
     - `TestPreviewServiceWorkspaceInvalidParityAndCLIThemePrecedence`（直译 MODIFIED Requirement 6 Scenario `Render`/`Preview` 一致与 ADDED Requirement 2 Scenario 1）：工作区损坏时 `Preview` 与 `Render` 均保留全局 `nord` 主题；CLI `req.Theme="nord"` 压过 `hostOverrides.codex.theme.name="capsule"` 同时保留全局单槽 `theme.colors.model="#FF5500"`。
     - `TestInspectServiceRelativeAbsIdentityHMACAndNoWorkspaceLocale`（直译 ADDED Requirement 1 Scenarios ⑥⑧⑨ 与 MODIFIED Requirement 4 Scenario ⑤ 服务层部分）：① 覆盖 Claude/Agy 可写渲染（`CWD="/tmp/a@example.com/repo"`、`transcript_path="/Users/dev@example.com/session.jsonl"`、全局 `custom:d` 命令 `pwd` 涵盖直接执行与缓存命中）及 Codex 自动解析敏感路径持久化 `SessionSnapshot`，断言落盘快照与 `custom` 缓存字节均零明文邮箱；同目录调用 `InspectService` 验签通过且跳过已脱敏 `TranscriptPath` 探查、报告零明文邮箱且不含 `CWDDigest`，异目录 `/tmp/b@example.com/repo` 被拒绝；② 真实磁盘两相邻目录 `"/tmp/a@example.com/repo "`（`feat-space`、1 规则文件）与 `"/tmp/a@example.com/repo"`（`main`、2 规则文件）经 `InspectService` 验签通过后冷采集与 SWR 缓存命中均严格区分；③ 共享同一缓存目录的两个实例分别启动于 `/project/A`（1 规则）与 `/project/B`（2 规则）在 2 秒 TTL 内先后以 `CWD="."` 渲染分别得 `1` 与 `2` 个规则文件，`/project/A` 下 `"."` 落盘绝对 `/project/A` 且相对敏感路径 `a@example.com/repo` 在 `/project/B` 被拒绝，遗留历史相对路径快照 fail-closed 跳过；④ `NoWorkspace=true` 与验签失败时 `InspectReport.EffectiveLocale` 返回全局 `en`（不读当前目录 `ja`）。
     - `TestDoctorServiceSevenSmokeStatesAndFrozenRootUiTreeProtocol`（直译 MODIFIED Requirement 8 Scenario Doctor 七态）：覆盖①默认 `full` 非空、②`layout.rows=[["duration"]]` 合法 ANSI 空帧、③Codex 合法 `"null"`、④合法字符串根 `"ok"`、⑤失败或 `nil` emitter（`EmitSucceeded==false`）、⑥非法 JSON `"{bad"`、⑦全部 12 类违反冻结根约束的非法根（`true`、`{"type":"bar"}`、`{"type":"row"}`、`{"type":"unknown"}`、`{"type":"box","props":{},"children":[]}`、`{"type":"box","props":{"gap":0,"direction":"bad"},"children":[]}`、`{"type":"box","props":{"gap":0,"wrap":"wrap"},"children":[]}`、`{"type":"badge","children":[]}`、`{"type":"icon","props":{"name":"invalid"}}`、`{"type":"row","props":{"gap":9007199254740992},"children":[]}`、`{"type":"list","children":[null]}`、`{"type":"link","props":{"href":"file:///tmp/x"},"children":[]}`），断言 ①–④ `SmokeRenderOK==true`、⑤–⑦ `SmokeRenderOK==false`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/app -run "TestRenderServiceRealWidth|TestPreviewServiceWorkspaceInvalid|TestInspectServiceRelativeAbsIdentity|TestDoctorServiceSevenSmoke"`
   预期：断言失败（`RenderFallback` 共享单指针且调用旧 `s.builder`/`DetectWidth(..., pad)`、`PreviewService` 工作区损坏回退 `full`、`DoctorService` 把合法空帧判失败且接受 `true`/`{"type":"bar"}`、`InspectService` 借用调用目录且无 `EffectiveLocale`）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 重构 `internal/app/render_service.go`：恒传 `horizPadding=0`；使用 `config.ResolveForHost`；应用 Pi `below`/`above` 槽位 `paddingTop` 策略；注入 `HomeDir`/`NoColor`/`HeightBudget`；记录裁剪前 `HudNormalHeight` → 调用 `layout.ApplyVerticalBudget` → 记录裁剪后 `HudHasNotice` 与 `EmitSucceeded`；可写路径绑定 `absCWD`（保留末尾空格、零 `EvalSymlinks`）与 `NoWorkspace` 注入快照/后台同步/Git/Workspace/custom 采集副本（`hasCWD==false` 跳过 `custom`）；`lastKnownProfiles` 改用写时复制 `atomic.Pointer[profileSnapshot]`（32-LRU，仅获胜 `Commit()` 或直接 `Render` 写入），`RenderFallback` 使用 `DisklessNormalizer` + `MemoryOnlyTranslator` 独立 `layout.NewBuilder(memTr)` + 纯词法 `canonicalScopeCWD`（严禁 `os.Getwd()`）。
   - 更新 `internal/app/preview_service.go`：`ErrWorkspaceConfigInvalid` 保留合法全局视觉 Profile、`ResolveForHost` 后叠加 CLI flags（含 `req.Theme`）、样例补深层路径与 `HomeDir`；同步迁移 `preview_draft_and_inspect_test.go:77`。
   - 更新 `internal/app/inspect_service.go`：处理 `NoWorkspace` 与历史相对路径快照 fail-closed 跳过；经 `SnapshotCWDVerifier` 端口接口恒时验签 `callerAbsCWD`；产出 `report.EffectiveLocale`（报告外部输出剔除 `CWDDigest` 与明文敏感路径）。
   - 新建 `internal/app/uitree_validate.go` 实现冻结根协议 `isValidUiTreeJSON`（仅用标准库 `encoding/json`/`net/url`/`math` 零 `adapter` 导入），并在 `internal/app/doctor_service.go` 补齐 Codex 冒烟 payload `"name": null, "cwd": cwd` 与 `RenderWithMetaUseCase` `EmitSucceeded` 判定。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/app ./internal -run "TestRenderServiceRealWidth|TestPreviewServiceWorkspaceInvalid|TestInspectServiceRelativeAbsIdentity|TestDoctorServiceSevenSmoke|TestPreviewDraft|TestASTArchitectureBoundaries" && go vet ./...`
   预期：全部通过，`TestASTArchitectureBoundaries` 零违规，`go vet` 零告警。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T08): integrate RenderService lock-free fallback, Preview parity, Inspect HMAC identity, and Doctor UiTree validation"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：先行红绿 | `TestRenderServiceRealWidthPiSlotAndRenderFallbackZeroDiskZeroAppLock`, `TestPreviewServiceWorkspaceInvalidParityAndCLIThemePrecedence`, `TestInspectServiceRelativeAbsIdentityHMACAndNoWorkspaceLocale`, `TestDoctorServiceSevenSmokeStatesAndFrozenRootUiTreeProtocol` | 红：编译失败（无 `profileWriteMu` 写时复制表及 `InspectService.SetTranslator` 等） | 绿：`feat(T08)`（`./internal/app` 83/83 passed + `TestASTArchitectureBoundaries` 零违规 + `go vet ./...` 零告警）
 
 ---
 

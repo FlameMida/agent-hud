@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -127,7 +126,7 @@ func (s *DoctorService) Diagnose(ctx context.Context, hostFilter string, cwd str
 		for _, h := range hostsToCheck {
 			req := port.RenderRequest{
 				HostID:        h,
-				RawStdin:      smokePayloadForHost(h),
+				RawStdin:      smokePayloadForHost(h, cwd),
 				WidthOverride: 100,
 				CWD:           cwd,
 				SkipSnapshot:  true,
@@ -136,14 +135,24 @@ func (s *DoctorService) Diagnose(ctx context.Context, hostFilter string, cwd str
 			if h == "codex" {
 				req.Format = "uitree"
 			}
-			out, err := s.renderSvc.Render(ctx, req)
-			if err != nil || len(out) == 0 {
+			var out []byte
+			var emitOK bool
+			var err error
+			if metaSvc, ok := s.renderSvc.(port.RenderWithMetaUseCase); ok {
+				var res port.RenderResult
+				res, err = metaSvc.RenderWithMeta(ctx, req)
+				out = res.Output
+				emitOK = res.EmitSucceeded
+			} else {
+				out, err = s.renderSvc.Render(ctx, req)
+				emitOK = err == nil && len(out) > 0
+			}
+			if err != nil || !emitOK {
 				allSmokeOK = false
 				continue
 			}
 			if h == "codex" {
-				trimmed := bytes.TrimSpace(out)
-				if !json.Valid(trimmed) || bytes.Equal(trimmed, []byte("null")) {
+				if !isValidUiTreeJSON(out) {
 					allSmokeOK = false
 				}
 			}
@@ -155,12 +164,32 @@ func (s *DoctorService) Diagnose(ctx context.Context, hostFilter string, cwd str
 	return report, nil
 }
 
-func smokePayloadForHost(host string) []byte {
+func smokePayloadForHost(host, cwd string) []byte {
 	switch host {
 	case "pi":
 		return []byte(`{"model":{"provider":"anthropic","id":"claude-sonnet-4","display_name":"SmokeCheck"},"context":{"used_tokens":1000,"max_tokens":100000,"used_percentage":1}}`)
 	case "codex":
-		return []byte(`{"app":{"cli_version":"0.174.0","display_mode":"standard"},"account":{"rate_limits":[]},"config":{"statusline_items":[]},"thread":{"id":"smoke","agent":{"state":"ready"},"model":{"provider":"openai","id":"gpt-5.4","display_name":"SmokeCheck"},"workspace":{},"usage":{"context":{"used_tokens":1000,"context_window_size":100000,"used_percentage":1}}}}`)
+		doc := map[string]any{
+			"app":     map[string]any{"cli_version": "0.174.0", "display_mode": "standard"},
+			"account": map[string]any{"rate_limits": []any{}},
+			"config":  map[string]any{"statusline_items": []any{}},
+			"thread": map[string]any{
+				"id":        "smoke",
+				"name":      nil,
+				"agent":     map[string]any{"state": "ready"},
+				"model":     map[string]any{"provider": "openai", "id": "gpt-5.4", "display_name": "SmokeCheck"},
+				"workspace": map[string]any{"cwd": cwd},
+				"usage": map[string]any{
+					"context": map[string]any{
+						"used_tokens":         1000,
+						"context_window_size": 100000,
+						"used_percentage":     1,
+					},
+				},
+			},
+		}
+		b, _ := json.Marshal(doc)
+		return b
 	default:
 		return []byte(`{"model":{"display_name":"SmokeCheck"}}`)
 	}

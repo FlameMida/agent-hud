@@ -4,7 +4,11 @@ import (
 	"context"
 	"errors"
 	"math"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -14,7 +18,27 @@ import (
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
-const collectorBudget = 700 * time.Millisecond
+const (
+	collectorBudget      = 700 * time.Millisecond
+	maxLastKnownProfiles = 32
+)
+
+type profileScopeKey struct {
+	HostID     string
+	HasCWD     bool
+	CleanCWD   string
+	ConfigPath string
+}
+
+type profileCacheEntry struct {
+	key     profileScopeKey
+	profile config.Profile
+	seq     uint64
+}
+
+type profileSnapshot struct {
+	entries map[profileScopeKey]profileCacheEntry
+}
 
 type observedQuotaSnapshotStore interface {
 	SaveObserved(scopeKey string, quotas []hud.QuotaBucket, observedAt, now time.Time) error
@@ -67,9 +91,11 @@ type RenderService struct {
 	builder          *layout.Builder
 	emitter          port.TargetEmitter
 	namedEmitters    map[string]port.TargetEmitter
-	tr               port.Translator
-	nowFn            func() time.Time
-	lastKnownProfile atomic.Pointer[config.Profile]
+	tr                port.Translator
+	nowFn             func() time.Time
+	profileWriteMu    sync.Mutex
+	profileWriteSeq   uint64
+	lastKnownProfiles atomic.Pointer[profileSnapshot]
 }
 
 // NewRenderService constructs a RenderService with explicit port dependencies.
@@ -197,6 +223,9 @@ func (s *RenderService) RenderWithMeta(ctx context.Context, req port.RenderReque
 	}
 	return port.RenderResult{
 		Output:                   prep.Output,
+		EmitSucceeded:            prep.EmitSucceeded,
+		HudNormalHeight:          prep.HudNormalHeight,
+		HudHasNotice:             prep.HudHasNotice,
 		NextActivityExpiryUnixMs: prep.NextActivityExpiryUnixMs,
 		SessionStateRevision:     prep.SessionStateRevision,
 		SessionSourceGen:         prep.SessionSourceGen,
@@ -211,56 +240,262 @@ func (s *RenderService) PrepareRender(ctx context.Context, req port.RenderReques
 	return s.renderCore(ctx, req, true)
 }
 
+func canonicalScopeCWD(rawCWD string) (hasCWD bool, cleanCWD string) {
+	if strings.TrimSpace(rawCWD) == "" {
+		return false, ""
+	}
+	return true, filepath.Clean(rawCWD)
+}
+
+func makeProfileScopeKey(hostID, rawCWD, configPath string) profileScopeKey {
+	hasCWD, cleanCWD := canonicalScopeCWD(rawCWD)
+	return profileScopeKey{
+		HostID:     hostID,
+		HasCWD:     hasCWD,
+		CleanCWD:   cleanCWD,
+		ConfigPath: strings.TrimSpace(configPath),
+	}
+}
+
+func (s *RenderService) loadLastKnownProfile(key profileScopeKey) (config.Profile, bool) {
+	snap := s.lastKnownProfiles.Load()
+	if snap == nil {
+		return config.Profile{}, false
+	}
+	ent, ok := snap.entries[key]
+	if !ok {
+		return config.Profile{}, false
+	}
+	return config.CloneProfile(ent.profile), true
+}
+
+func (s *RenderService) storeLastKnownProfile(key profileScopeKey, prof config.Profile) {
+	s.profileWriteMu.Lock()
+	defer s.profileWriteMu.Unlock()
+
+	cur := s.lastKnownProfiles.Load()
+	capHint := 1
+	if cur != nil {
+		capHint = len(cur.entries) + 1
+	}
+	next := make(map[profileScopeKey]profileCacheEntry, capHint)
+	if cur != nil {
+		for k, v := range cur.entries {
+			next[k] = v
+		}
+	}
+	s.profileWriteSeq++
+	next[key] = profileCacheEntry{
+		key:     key,
+		profile: config.CloneProfile(prof),
+		seq:     s.profileWriteSeq,
+	}
+	if len(next) > maxLastKnownProfiles {
+		var oldestKey profileScopeKey
+		var oldestSeq uint64
+		first := true
+		for k, v := range next {
+			if first || v.seq < oldestSeq {
+				oldestKey = k
+				oldestSeq = v.seq
+				first = false
+			}
+		}
+		delete(next, oldestKey)
+	}
+	s.lastKnownProfiles.Store(&profileSnapshot{entries: next})
+}
+
+func isWindowsDriveRelative(p string) bool {
+	if len(p) < 2 || p[1] != ':' {
+		return false
+	}
+	c := p[0]
+	if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+		return false
+	}
+	if len(p) == 2 {
+		return true
+	}
+	return p[2] != '/' && p[2] != '\\'
+}
+
+// resolveAbsCWD binds a non-empty CWD (including relative "." or paths with legal trailing spaces)
+// to an absolute directory identity without EvalSymlinks or TrimSpace.
+// Must NEVER be called inside RenderFallback.
+func resolveAbsCWD(rawCWD string) (string, bool) {
+	if strings.TrimSpace(rawCWD) == "" {
+		return "", false
+	}
+	if isWindowsDriveRelative(rawCWD) {
+		return "", false
+	}
+	if filepath.IsAbs(rawCWD) {
+		return filepath.Clean(rawCWD), true
+	}
+	wd, err := os.Getwd()
+	if err != nil || strings.TrimSpace(wd) == "" {
+		return "", false
+	}
+	joined := filepath.Join(wd, rawCWD)
+	if !filepath.IsAbs(joined) {
+		return "", false
+	}
+	return joined, true
+}
+
+func envForNormalizer(reqEnv map[string]string, reqCWD string) map[string]string {
+	if strings.TrimSpace(reqCWD) == "" {
+		return reqEnv
+	}
+	if reqEnv != nil && reqEnv["PWD"] == reqCWD {
+		return reqEnv
+	}
+	cp := make(map[string]string, len(reqEnv)+1)
+	for k, v := range reqEnv {
+		cp[k] = v
+	}
+	cp["PWD"] = reqCWD
+	return cp
+}
+
+func resolveHomeDir(env map[string]string, allowOSFallback bool) string {
+	if env != nil {
+		if h := strings.TrimSpace(env["HOME"]); h != "" {
+			return h
+		}
+		if h := strings.TrimSpace(env["USERPROFILE"]); h != "" {
+			return h
+		}
+		return ""
+	}
+	if allowOSFallback {
+		if h, err := os.UserHomeDir(); err == nil && strings.TrimSpace(h) != "" {
+			return h
+		}
+	}
+	return ""
+}
+
+func resolveNoColor(env map[string]string) bool {
+	if env == nil {
+		return false
+	}
+	return strings.TrimSpace(env["NO_COLOR"]) != "" || strings.EqualFold(strings.TrimSpace(env["TERM"]), "dumb")
+}
+
+func resolveHeightBudget(state hud.CanonicalState, env map[string]string) int {
+	if state.HeightBudget > 0 {
+		return state.HeightBudget
+	}
+	if env != nil {
+		if raw := strings.TrimSpace(env["LINES"]); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+func hostReservedLines(hostID, surface string) int {
+	switch strings.ToLower(strings.TrimSpace(hostID)) {
+	case "claude", "agy":
+		return 6
+	case "pi":
+		if surface == "below" || surface == "above" {
+			return 8
+		}
+		return 6
+	case "codex":
+		return 0
+	default:
+		return 0
+	}
+}
+
+func applyPiSlotPaddingPolicy(effProfile *config.Profile, hostID, surface string) {
+	if effProfile == nil {
+		return
+	}
+	if hostID == "pi" && (surface == "below" || surface == "above") && !effProfile.PiPaddingTopExplicit {
+		zero := 0
+		effProfile.Layout.PaddingTop = &zero
+	}
+}
+
 // RenderFallback synchronously builds a 100% diskless stdin-only fallback frame using only
-// raw stdin and the in-memory atomic lastKnownProfile (cold fallback: in-memory PresetProfile("full")).
-// Performs ZERO config reads, ZERO cache/snapshot/ledger reads, ZERO locks, and ZERO subprocesses.
+// raw stdin, lock-free atomic lastKnownProfiles (cold fallback: in-memory PresetProfile("full")),
+// DisklessNormalizer, and lock-free MemoryOnlyTranslator.
+// Performs ZERO config reads, ZERO cache/snapshot/ledger reads, ZERO os.Getwd/EvalSymlinks,
+// ZERO application-layer lock waits, and ZERO subprocesses.
 func (s *RenderService) RenderFallback(req port.RenderRequest) ([]byte, error) {
 	hostID := strings.ToLower(strings.TrimSpace(req.HostID))
 	norm := s.hosts[hostID]
+	normEnv := envForNormalizer(req.Env, req.CWD)
 
 	state := hud.CanonicalState{HostID: hostID}
 	if norm != nil {
-		state, _ = norm.Normalize(req.RawStdin, req.Env)
-	}
-	if state.Workspace.CWD == "" {
-		if req.CWD != "" {
-			state.Workspace.CWD = req.CWD
-		} else if req.Env != nil {
-			state.Workspace.CWD = req.Env["PWD"]
+		if dn, ok := norm.(port.DisklessNormalizer); ok {
+			state, _ = dn.NormalizeDiskless(req.RawStdin, normEnv)
+		} else {
+			state, _ = norm.Normalize(req.RawStdin, normEnv)
 		}
+	}
+	rawCWD := ""
+	if strings.TrimSpace(state.Workspace.CWD) != "" {
+		rawCWD = state.Workspace.CWD
+	} else if strings.TrimSpace(req.CWD) != "" {
+		rawCWD = req.CWD
+		state.Workspace.CWD = rawCWD
+	} else if req.Env != nil && strings.TrimSpace(req.Env["PWD"]) != "" {
+		rawCWD = req.Env["PWD"]
+		state.Workspace.CWD = rawCWD
 	}
 	if state.GatewayHost == "" && strings.TrimSpace(req.GatewayHost) != "" {
 		state.GatewayHost = strings.ToLower(strings.TrimSpace(req.GatewayHost))
 	}
 
-	var profile config.Profile
-	if cached := s.lastKnownProfile.Load(); cached != nil {
-		profile = config.CloneProfile(*cached)
-	} else {
+	scopeKey := makeProfileScopeKey(hostID, rawCWD, req.ConfigPath)
+	profile, hit := s.loadLastKnownProfile(scopeKey)
+	if !hit {
 		profile, _ = config.PresetProfile("full")
 	}
-	if s.tr != nil {
-		if req.Env != nil && req.Env["AGENT_HUD_LOCALE"] != "" {
-			profile.Locale = s.tr.ResolveLocale(req.Env["AGENT_HUD_LOCALE"], req.Env)
-		} else {
-			profile.Locale = s.tr.ResolveLocale(profile.Locale, req.Env)
-		}
+
+	var fbTr layout.Translator = s.tr
+	if mt, ok := s.tr.(port.MemoryOnlyTranslator); ok {
+		fbTr = mt.MemoryOnlyView()
 	}
 
-	effProfile := profile.WithHostOverride(hostID)
+	effProfile := config.ResolveForHost(profile, hostID)
+	if fbTr != nil {
+		if req.Env != nil && strings.TrimSpace(req.Env["AGENT_HUD_LOCALE"]) != "" {
+			effProfile.Locale = fbTr.ResolveLocale(req.Env["AGENT_HUD_LOCALE"], req.Env)
+		} else {
+			effProfile.Locale = fbTr.ResolveLocale(effProfile.Locale, req.Env)
+		}
+	}
+	applyPiSlotPaddingPolicy(&effProfile, hostID, state.Surface)
+
 	widthBudget := req.WidthOverride
 	if widthBudget <= 0 {
 		if norm != nil {
-			widthBudget = norm.DetectWidth(req.RawStdin, req.Env, effProfile.Layout.HorizontalPadding)
+			widthBudget = norm.DetectWidth(req.RawStdin, req.Env, 0)
 		} else {
 			widthBudget = 120
 		}
 	}
 	state.WidthBudget = widthBudget
+	state.Workspace.HomeDir = resolveHomeDir(req.Env, false)
+	state.NoColor = resolveNoColor(req.Env)
+	state.HeightBudget = resolveHeightBudget(state, req.Env)
 	applyContextWindowFallback(&state)
 	state.NowUnixMs = s.nowFn().UnixMilli()
 
-	ir := s.builder.Build(state, effProfile, widthBudget)
+	fbBuilder := layout.NewBuilder(fbTr)
+	ir := fbBuilder.Build(state, effProfile, widthBudget)
+	layout.ApplyVerticalBudget(&ir, state.HeightBudget, hostReservedLines(hostID, state.Surface), state.HasExtensionStatus)
+
 	targetEmitter := s.selectEmitter(hostID, req.Format)
 	if targetEmitter == nil {
 		return nil, nil
@@ -290,24 +525,43 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 	hostID := strings.ToLower(strings.TrimSpace(req.HostID))
 	norm := s.hosts[hostID]
 
-	// 1. Normalize stdin first (tolerating malformed input) to discover workspace CWD.
-	cwd := req.CWD
-	if cwd == "" && req.Env != nil {
-		cwd = req.Env["PWD"]
-	}
-
+	// 1. Normalize stdin first (tolerating malformed input) with frozen CWD priority:
+	//    payload CWD > explicit req.CWD > env["PWD"] (non-empty preserved verbatim without TrimSpace).
+	normEnv := envForNormalizer(req.Env, req.CWD)
 	prelimState := hud.CanonicalState{HostID: hostID}
 	if norm != nil {
-		prelimState, _ = norm.Normalize(req.RawStdin, req.Env)
+		prelimState, _ = norm.Normalize(req.RawStdin, normEnv)
 	}
-	if prelimState.Workspace.CWD != "" {
-		cwd = prelimState.Workspace.CWD
-	} else if cwd != "" {
-		prelimState.Workspace.CWD = cwd
+	rawCWD := ""
+	if strings.TrimSpace(prelimState.Workspace.CWD) != "" {
+		rawCWD = prelimState.Workspace.CWD
+	} else if strings.TrimSpace(req.CWD) != "" {
+		rawCWD = req.CWD
+		prelimState.Workspace.CWD = rawCWD
+	} else if req.Env != nil && strings.TrimSpace(req.Env["PWD"]) != "" {
+		rawCWD = req.Env["PWD"]
+		prelimState.Workspace.CWD = rawCWD
 	}
 	if prelimState.GatewayHost == "" && strings.TrimSpace(req.GatewayHost) != "" {
 		prelimState.GatewayHost = strings.ToLower(strings.TrimSpace(req.GatewayHost))
 	}
+
+	hasCWD, _ := canonicalScopeCWD(rawCWD)
+	noWorkspace := !hasCWD
+	absCWD := ""
+	absOK := false
+	effectiveDir := ""
+	if hasCWD {
+		absCWD, absOK = resolveAbsCWD(rawCWD)
+		if absOK {
+			effectiveDir = absCWD
+		} else {
+			effectiveDir = rawCWD
+		}
+	}
+	scopeKey := makeProfileScopeKey(hostID, rawCWD, req.ConfigPath)
+
+	var deferredCommits []func()
 
 	// 2. Load effective config; decouple visual display profile from fail-closed EffectiveNetworkPolicy.
 	profile, _ := config.PresetProfile("full")
@@ -315,13 +569,20 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 	configRecoveredFromUndo := false
 	var cfgLoadErr error
 	if s.cfgStore != nil {
-		loaded, _, err := s.cfgStore.LoadEffective(cwd, req.ConfigPath)
+		loaded, _, err := s.cfgStore.LoadEffective(effectiveDir, req.ConfigPath)
 		cfgLoadErr = err
 		switch {
 		case err == nil:
 			profile = loaded
 			cp := config.CloneProfile(loaded)
-			s.lastKnownProfile.Store(&cp)
+			if deferCommit {
+				sk := scopeKey
+				deferredCommits = append(deferredCommits, func() {
+					s.storeLastKnownProfile(sk, cp)
+				})
+			} else {
+				s.storeLastKnownProfile(scopeKey, cp)
+			}
 		case errors.Is(err, port.ErrWorkspaceConfigInvalid):
 			// Preserve valid global display profile while forcing fail-closed offline policy.
 			profile = loaded
@@ -342,26 +603,30 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 		netPolicy.AgyAutoSync = false
 	}
 
+	// 3. Single-entry host resolution, locale resolution, Pi slot padding policy, and real host width.
+	effProfile := config.ResolveForHost(profile, hostID)
 	if s.tr != nil {
-		if req.Env != nil && req.Env["AGENT_HUD_LOCALE"] != "" {
-			profile.Locale = s.tr.ResolveLocale(req.Env["AGENT_HUD_LOCALE"], req.Env)
+		if req.Env != nil && strings.TrimSpace(req.Env["AGENT_HUD_LOCALE"]) != "" {
+			effProfile.Locale = s.tr.ResolveLocale(req.Env["AGENT_HUD_LOCALE"], req.Env)
 		} else {
-			profile.Locale = s.tr.ResolveLocale(profile.Locale, req.Env)
+			effProfile.Locale = s.tr.ResolveLocale(effProfile.Locale, req.Env)
 		}
 	}
+	applyPiSlotPaddingPolicy(&effProfile, hostID, prelimState.Surface)
 
-	// 3. Compute effective width budget using horizontal padding from profile.
-	effProfile := profile.WithHostOverride(hostID)
 	widthBudget := req.WidthOverride
 	if widthBudget <= 0 {
 		if norm != nil {
-			widthBudget = norm.DetectWidth(req.RawStdin, req.Env, effProfile.Layout.HorizontalPadding)
+			widthBudget = norm.DetectWidth(req.RawStdin, req.Env, 0)
 		} else {
 			widthBudget = 120
 		}
 	}
 	state := prelimState
 	state.WidthBudget = widthBudget
+	state.Workspace.HomeDir = resolveHomeDir(req.Env, true)
+	state.NoColor = resolveNoColor(req.Env)
+	state.HeightBudget = resolveHeightBudget(state, req.Env)
 
 	// 4. Pre-prune: compute active segment IDs for this host and width BEFORE running any collector.
 	effectiveRows := effProfile.EffectiveRows(hostID, widthBudget)
@@ -395,12 +660,12 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 				baseCollectors = append(baseCollectors, col)
 			}
 		}
-		hasDynamicCustom = s.customRunner != nil && len(effProfile.CustomSegments) > 0 && hasAnyCustomActive(effProfile.CustomSegments, activeSet)
+		// Skip custom segments entirely when workspace CWD is absent (noWorkspace isolation).
+		hasDynamicCustom = hasCWD && s.customRunner != nil && len(effProfile.CustomSegments) > 0 && hasAnyCustomActive(effProfile.CustomSegments, activeSet)
 	}
 
 	var deferredSWRRefreshes []func()
 	var missedCustomIDs []string
-	var deferredCommits []func()
 
 	if len(activeCollectors) > 0 || hasDynamicCustom {
 		budget := collectorBudget
@@ -432,7 +697,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 		if hasDynamicCustom {
 			if deferCommit {
 				if coRunner, ok := s.customRunner.(cacheOnlyCustomRunner); ok {
-					cachedCustomOut, missedCustomIDs = coRunner.RunCacheOnly(state.Workspace.CWD, effProfile.CustomSegments, activeSet, staging)
+					cachedCustomOut, missedCustomIDs = coRunner.RunCacheOnly(effectiveDir, effProfile.CustomSegments, activeSet, staging)
 				}
 			} else {
 				customCh = make(chan map[string]string, 1)
@@ -442,6 +707,11 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 
 		for i, col := range activeCollectors {
 			local := cloneStateForCollector(state)
+			if hasCWD {
+				local.Workspace.CWD = effectiveDir
+			} else {
+				local.Workspace.CWD = ""
+			}
 			bgCol := baseCollectors[i]
 			go func(idx int, c, bgC port.Collector, st hud.CanonicalState) {
 				ok := true
@@ -476,7 +746,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 			}(i, col, bgCol, local)
 		}
 		if customCh != nil {
-			cwdSnap := state.Workspace.CWD
+			cwdSnap := effectiveDir
 			specsSnap := effProfile.CustomSegments
 			go func() {
 				var out map[string]string
@@ -585,12 +855,12 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 		})
 	}
 	// Deferred uncached custom segment shells run ONLY after Commit() wins!
-	if len(missedCustomIDs) > 0 && s.customRunner != nil {
+	if hasCWD && len(missedCustomIDs) > 0 && s.customRunner != nil {
 		missedActive := make(map[string]struct{}, len(missedCustomIDs))
 		for _, id := range missedCustomIDs {
 			missedActive["custom:"+id] = struct{}{}
 		}
-		cwdSnap := state.Workspace.CWD
+		cwdSnap := effectiveDir
 		specsSnap := effProfile.CustomSegments
 		runner := s.customRunner
 		deferredCommits = append(deferredCommits, func() {
@@ -627,7 +897,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 
 	var cfgDomainKey, cfgFileHash string
 	if digester, ok := s.cfgStore.(configDomainDigester); ok {
-		if dk, fh, valid := digester.ConfigDomainDigest(cwd, req.ConfigPath); valid {
+		if dk, fh, valid := digester.ConfigDomainDigest(effectiveDir, req.ConfigPath); valid {
 			cfgDomainKey, cfgFileHash = dk, fh
 		}
 	}
@@ -784,7 +1054,8 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 					Target:              "pricing",
 					ConfigPath:          req.ConfigPath,
 					IsCLIExplicitConfig: req.IsCLIExplicitConfig,
-					CWD:                 cwd,
+					CWD:                 effectiveDir,
+					NoWorkspace:         noWorkspace,
 					HostID:              hostID,
 				}
 				triggerPricing := func() { _ = s.syncTrigger.Trigger(pReq) }
@@ -802,7 +1073,8 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 				Scope:               agyScopeKey,
 				ConfigPath:          req.ConfigPath,
 				IsCLIExplicitConfig: req.IsCLIExplicitConfig,
-				CWD:                 cwd,
+				CWD:                 effectiveDir,
+				NoWorkspace:         noWorkspace,
 				HostID:              "agy",
 			}
 			stateCheck := cloneCanonicalState(state)
@@ -829,13 +1101,29 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 
 	// 11. Persist lightweight session snapshot for `agent-hud inspect` on non-smoke, writable renders.
 	if s.sessionSnap != nil && !req.SkipSnapshot && !skipWrites {
+		snapState := cloneCanonicalState(state)
+		snapCWD := ""
+		if hasCWD {
+			snapCWD = effectiveDir
+			snapState.Workspace.CWD = effectiveDir
+			if snapState.Workspace.ProjectDir != "" && !filepath.IsAbs(snapState.Workspace.ProjectDir) {
+				if pAbs, pOK := resolveAbsCWD(snapState.Workspace.ProjectDir); pOK {
+					snapState.Workspace.ProjectDir = pAbs
+				}
+			}
+		} else {
+			snapState.Workspace.CWD = ""
+			snapState.Workspace.ProjectDir = ""
+			snapState.Workspace.ProjectName = ""
+		}
 		snap := port.SessionSnapshot{
 			SchemaVersion:  1,
 			CapturedAtUnix: now.UTC().Unix(),
 			HostID:         hostID,
 			SessionID:      state.Workspace.SessionID,
-			CWD:            state.Workspace.CWD,
-			State:          cloneCanonicalState(state),
+			CWD:            snapCWD,
+			NoWorkspace:    noWorkspace,
+			State:          snapState,
 		}
 		saveSnap := func() {
 			if seqStore, ok := s.sessionSnap.(sequencedSessionSnapshotStore); ok && intakeSnapSeq > 0 {
@@ -851,7 +1139,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 		}
 	}
 
-	// 12. Build LayoutIR and attach config recovery notice if global/workspace JSONC was invalid.
+	// 12. Build LayoutIR, attach raw notice, compute HudNormalHeight, and enforce global vertical budget.
 	ir := s.builder.Build(state, effProfile, widthBudget)
 	if configRecoveredFromUndo {
 		notice := "Config error, recovered from undo backup. Run `agent-hud doctor --fix` to restore."
@@ -870,6 +1158,13 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 		}
 		ir.Notice = notice
 	}
+
+	hudNormalHeight := 0
+	if len(ir.Rows) > 0 {
+		hudNormalHeight = ir.PaddingTop + len(ir.Rows) + (len(ir.Rows)-1)*ir.RowGap
+	}
+	layout.ApplyVerticalBudget(&ir, state.HeightBudget, hostReservedLines(hostID, state.Surface), state.HasExtensionStatus)
+	hudHasNotice := strings.TrimSpace(layout.SanitizeText(ir.Notice)) != ""
 
 	// Build Commit callback: dispatches non-blockingly through AsyncCommitQueue when configured,
 	// or executes inline when no queue is attached (e.g. direct unit tests).
@@ -893,6 +1188,8 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 	}
 
 	prep := port.PreparedRender{
+		HudNormalHeight:          hudNormalHeight,
+		HudHasNotice:             hudHasNotice,
 		NextActivityExpiryUnixMs: nextExpiryMs,
 		SessionStateRevision:     evalRes.CostCandidate.SessionStateRevision,
 		SessionSourceGen:         evalRes.CostCandidate.SessionSourceGen,
@@ -909,6 +1206,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 		return prep, nil
 	}
 	prep.Output = out
+	prep.EmitSucceeded = true
 	return prep, nil
 }
 
