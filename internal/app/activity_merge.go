@@ -294,31 +294,50 @@ func normalizeActivityCategory(cat string, isMCP bool) string {
 }
 
 // computeNextActivityExpiry returns the earliest future expiry timestamp (Unix ms) among
-// currently visible completed transient chips, or 0 if no completed chips are awaiting expiry.
+// currently visible completed transient chips and active in-flight speed projections,
+// or 0 if no transient items are awaiting expiry.
 func computeNextActivityExpiry(state *hud.CanonicalState, activeSet map[string]struct{}, nowMs int64, retentionSec int) int64 {
-	if state == nil || retentionSec <= 0 || nowMs <= 0 {
+	if state == nil || nowMs <= 0 {
 		return 0
 	}
+	var earliest int64
+
+	// 1. Transient completed tool/MCP/agent chips (retentionSec > 0).
+	checkTools := activeSet == nil
 	if activeSet != nil {
 		_, showTools := activeSet["tools"]
 		_, showMCP := activeSet["mcp"]
-		if !showTools && !showMCP {
-			return 0
+		checkTools = showTools || showMCP
+	}
+	if checkTools && retentionSec > 0 {
+		retentionMs := int64(retentionSec) * 1000
+		for _, t := range state.Tools {
+			if t.Running || t.CompletedAtUnixMs <= 0 {
+				continue
+			}
+			exp := t.CompletedAtUnixMs + retentionMs
+			if exp > nowMs {
+				if earliest == 0 || exp < earliest {
+					earliest = exp
+				}
+			}
 		}
 	}
-	retentionMs := int64(retentionSec) * 1000
-	var earliest int64
-	for _, t := range state.Tools {
-		if t.Running || t.CompletedAtUnixMs <= 0 {
-			continue
-		}
-		exp := t.CompletedAtUnixMs + retentionMs
+
+	// 2. Active non-streaming in-flight speed projection (InFlightStartMs + 300_000ms).
+	checkSpeed := activeSet == nil
+	if activeSet != nil {
+		_, checkSpeed = activeSet["speed"]
+	}
+	if checkSpeed && state.Speed != nil && state.Speed.InFlight && state.Speed.InFlightStartMs > 0 {
+		exp := state.Speed.InFlightStartMs + hud.SpeedInFlightProjectionMaxMs
 		if exp > nowMs {
 			if earliest == 0 || exp < earliest {
 				earliest = exp
 			}
 		}
 	}
+
 	return earliest
 }
 

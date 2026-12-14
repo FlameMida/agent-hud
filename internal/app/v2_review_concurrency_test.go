@@ -219,7 +219,7 @@ func TestReviewLedgerInMemoryHotPathPreviewPeriodicFlushAndQuotaLockRespect(t *t
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	stopFlush := ledger.StartPeriodicFlush(bgCtx, 25*time.Millisecond)
 	deadline := time.Now().Add(500 * time.Millisecond)
-	ledgerFile := filepath.Join(cacheDir, "daily-cost.json")
+	ledgerFile := filepath.Join(cacheDir, "daily-cost-v2.json")
 	for time.Now().Before(deadline) {
 		if _, statErr := os.Stat(ledgerFile); statErr == nil {
 			break
@@ -229,12 +229,12 @@ func TestReviewLedgerInMemoryHotPathPreviewPeriodicFlushAndQuotaLockRespect(t *t
 	bgCancel()
 	stopFlush()
 	if _, statErr := os.Stat(ledgerFile); statErr != nil {
-		t.Fatalf("periodic background flush did not persist daily-cost.json: %v", statErr)
+		t.Fatalf("periodic background flush did not persist daily-cost-v2.json: %v", statErr)
 	}
 
 	// 4. QuotaSnapshotStore.SaveObserved MUST respect held file lock instead of performing unlocked RMW.
 	qStore := cache.NewQuotaSnapshotStore(cacheDir, 5*time.Minute)
-	lockPath := filepath.Join(cacheDir, "quota-snapshot-provider-anthropic.json.lock")
+	lockPath := filepath.Join(cacheDir, "quota-snapshot-v2-provider-anthropic.json.lock")
 	unlock, lErr := paths.AcquireFileLock(lockPath, 10*time.Second, time.Second)
 	if lErr != nil {
 		t.Fatalf("acquire test lock: %v", lErr)

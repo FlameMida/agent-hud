@@ -512,7 +512,7 @@
   - `app.SWRCoordinator.CollectWithOptions(ctx context.Context, col port.Collector, input hud.CanonicalState, opts SWRCollectOptions) (hud.CanonicalState, func(), bool)`（返回可选 deferred bg-refresh 回调供 `PreparedRender.Commit()` 调用，`activeProbe` 持至退出，文件变化且 `colCtx >= 25ms` 单飞前台穿透并补读落后等待者）
   - `app.RenderService` 新增注入方法：`SetCostResolver`、`SetSyncTrigger`、`SetCommitQueue`、`SetStagingFactory`；`PrepareRender` 零磁盘副作用、`RenderFallback` 零磁盘读
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `internal/app/phase2_render_integration_test.go` 直接映射 Scenarios：
     - `TestPrepareRenderStagingZeroDiskAndDisklessRenderFallback`：真实 `FileCache + Transcript + CustomSegmentRunner + 慢采集器` 触发 `PrepareRender` 超时放弃 → 超时前后磁盘文件与字节级零变化、零 `.last-prune`、未缓存 custom shell 执行 `0` 次、Stale 后台刷新 `0` 次；冷缓存（无配置文件）调用 `RenderFallback` → 零配置读盘/零快照读盘/零锁 IO 且 `< 5ms` 返回合法帧。
     - `TestConditionalTranscriptPruneHiddenQuotaBYOMFullLineGateAndSWRSingleflight`：
@@ -520,24 +520,24 @@
       - 场景 B：① Agy 布局仅激活 `model`（`quota` 隐藏），stdin 含账号、`plan_tier=PRO` 与旧内联桶而 transcript 含 `MODEL_*_BYOM` → 检出 BYOM 清桶、禁写具名订阅快照、禁触发 sync；② 扫至 `12000B` 得 `SawBYOM=false` 后提交前宿主追加完整 `MODEL_ALPHA_BYOM` 行至 `13000B` → 检出未覆盖完整行补读捕获 BYOM（或超时禁写禁同步）；③ 无有效 transcript 证明禁写禁同步；
       - 场景 C：Codex MCP 连续追加 rollout 与后台刷新并发到达 → `activeProbe` 单飞无双协程并发读、落后等待者补读增量、`computeNextActivityExpiry` 返回 `InFlightStartMs + 300_000`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/app -run "TestPrepareRenderStagingZeroDisk|TestConditionalTranscriptPruneHiddenQuota"`
   预期：编译/断言失败（当前 `PrepareRender` 直接写 `FileCache` 且触发 Stale bg 刷新，`RenderFallback` 调 `RenderWithMeta` 读配置，隐藏 `quota` 时跳过 Agy BYOM 核验）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 实现 `internal/app/async_commit_queue.go`（有界非阻塞 `Enqueue`，维护独立服务 `ctx`，`FlushContext` 在预算内排空）。
   - 升级 `internal/adapter/outbound/collector/custom/collector.go` 支持 `RunCacheOnly` 与 `RefreshBackground`。
   - 升级 `internal/app/swr_coordinator.go` 记录 `resolvedFilePath`，保持 `activeProbe` 至探测协程真正退出，支持 `fileChanged && colCtx >= 25ms` 单飞前台穿透及落后等待者补读，并将 `PrepareRender` 下的 Stale 刷新延迟至返回的 deferred 回调。
   - 升级 `internal/app/render_service.go` 整合 `StagingCacheStore`、原子 `lastKnownProfile` 无盘 `RenderFallback`、Fail-Closed `EffectiveNetworkPolicy`、条件 transcript 与布局无关全完整行 Agy BYOM 门禁、配额 v2 投影、`CostResolver`、`InFlightStartMs + 300_000` 过期与非阻塞 `BackgroundSyncTrigger`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/app ./internal/adapter/outbound/collector/custom -run "TestPrepareRenderStagingZeroDisk|TestConditionalTranscriptPruneHiddenQuota|TestReview|TestCodexFullSnapshot|TestQuotaFourHostMatrix|TestCustom" && go vet ./...`
   预期：全部通过（含已迁移的 3 份 `internal/app` 既有回归测试），零竞态。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T10): integrate staging PrepareRender, diskless RenderFallback, Agy BYOM full-line gate, and SWR penetration"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：TestPrepareRenderStagingZeroDiskAndDisklessRenderFallback / TestConditionalTranscriptPruneHiddenQuotaBYOMFullLineGateAndSWRSingleflight | 红：SetCostResolver/SetStagingFactory/SetSyncTrigger/SWRCoordinator.CollectWithOptions 尚未实现，PrepareRender 尚无暂存隔离与隐藏 quota 下 Agy BYOM 全行门禁 | 绿：T10 提交（19 passed across 3 packages 含全部 3 份已迁移 app 回归测试与 TestASTArchitectureBoundaries，go vet 零告警）
 
 ---
 

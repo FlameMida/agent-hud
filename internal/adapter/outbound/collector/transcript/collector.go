@@ -123,12 +123,19 @@ func (c *Collector) WithCache(store port.CacheStore) *Collector {
 	}
 }
 
+// WithCacheStore implements port.CacheScopedCollector.
+func (c *Collector) WithCacheStore(store port.CacheStore) port.Collector {
+	return c.WithCache(store)
+}
+
 // Name returns the collector name.
 func (c *Collector) Name() string { return "transcript" }
 
-// RequiredBy returns the segment IDs that rely on transcript telemetry.
+// RequiredBy returns the segment IDs that rely unconditionally on transcript telemetry.
+// NOTE: "cost" is intentionally excluded here and handled conditionally in RenderService so
+// narrow official direct Claude renders with host-reported cost skip transcript scanning.
 func (c *Collector) RequiredBy() []string {
-	return []string{"tokens", "speed", "cache", "duration", "tools", "agents", "tasks", "mcp", "session", "cost"}
+	return []string{"tokens", "speed", "cache", "duration", "tools", "agents", "tasks", "mcp", "session"}
 }
 
 // LastBytesRead reports the number of transcript bytes scanned during the most recent Collect call.
@@ -561,4 +568,60 @@ func (c *Collector) CollectWithStatus(ctx context.Context, state *hud.CanonicalS
 	return port.CollectStatusOK, nil
 }
 
-var _ port.StatusCollector = (*Collector)(nil)
+// LoadAgySteps returns cached main-agent PLANNER_RESPONSE step observations for path.
+func (c *Collector) LoadAgySteps(path string) []hud.AgyStepObservation {
+	cur, ok := c.LoadCachedCursor(path)
+	if !ok || len(cur.AgyStepResponses) == 0 {
+		return nil
+	}
+	out := make([]hud.AgyStepObservation, 0, len(cur.AgyStepResponses))
+	for _, r := range cur.AgyStepResponses {
+		out = append(out, hud.AgyStepObservation{
+			StepIndex:    r.StepIndex,
+			HasStepIndex: r.HasStepIndex,
+			OutputTokens: r.OutputTokens,
+			TimestampMs:  r.TimestampMs,
+		})
+	}
+	return out
+}
+
+// VerifyAgyCompleteNonBYOM checks whether the live Agy transcript for state exists, covers all
+// complete '\n' lines currently on disk, and contains zero BYOM models. If new complete lines
+// were appended after an earlier scan, it performs a bounded rescan to capture late BYOM lines.
+func (c *Collector) VerifyAgyCompleteNonBYOM(ctx context.Context, state *hud.CanonicalState) (verifiedNonBYOM bool, sawBYOM bool) {
+	if state == nil {
+		return false, false
+	}
+	path := c.resolvePath(state)
+	if path == "" {
+		return false, false
+	}
+	cur, hasCur := c.LoadCachedCursor(path)
+	if hasCur && cur.SawBYOM {
+		return false, true
+	}
+	if hasCur && cur.SchemaVersion == cursorSchemaVersion && c.IsCandidateCoveringLiveCompleteLines(path, cur.Offset) {
+		return !cur.SawBYOM, cur.SawBYOM
+	}
+	// Live file has unscanned complete lines or no v3 cursor yet -> rescan within ctx budget.
+	if ctx != nil && ctx.Err() != nil {
+		return false, false
+	}
+	cand, err := c.ScanToCandidate(ctx, path, "agy", state.Workspace.SessionID)
+	if err != nil {
+		return false, false
+	}
+	if cand.Cursor.SawBYOM {
+		return false, true
+	}
+	if !cand.TranscriptComplete || !c.IsCandidateCoveringLiveCompleteLines(path, cand.ProbeOffset) {
+		return false, false
+	}
+	return true, false
+}
+
+var (
+	_ port.StatusCollector      = (*Collector)(nil)
+	_ port.CacheScopedCollector = (*Collector)(nil)
+)

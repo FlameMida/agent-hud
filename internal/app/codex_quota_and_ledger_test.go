@@ -124,16 +124,16 @@ func TestCodexFullSnapshotAndFiveMinuteProviderQuotaSharing(t *testing.T) {
 		t.Fatalf("codex openrouter leaked provider-openai 42%% snapshot:\n%s", plainOR)
 	}
 
-	// Flush ledger and verify host-namespaced key "codex:thr-1" is persisted to daily-cost.json.
+	// Flush ledger and verify host-namespaced key "codex:thr-1" is persisted to daily-cost-v2.json.
 	if err := ledger.Flush(time.Now()); err != nil {
 		t.Fatalf("ledger flush failed: %v", err)
 	}
-	ledgerRaw, err := os.ReadFile(filepath.Join(cacheDir, "daily-cost.json"))
+	ledgerRaw, err := os.ReadFile(filepath.Join(cacheDir, "daily-cost-v2.json"))
 	if err != nil {
-		t.Fatalf("read daily-cost.json: %v", err)
+		t.Fatalf("read daily-cost-v2.json: %v", err)
 	}
 	if !strings.Contains(string(ledgerRaw), `"codex:thr-1"`) {
-		t.Fatalf("daily-cost.json missing host-namespaced codex:thr-1 key:\n%s", string(ledgerRaw))
+		t.Fatalf("daily-cost-v2.json missing host-namespaced codex:thr-1 key:\n%s", string(ledgerRaw))
 	}
 
 	// 4. Verify PreviewService applies hostOverrides.codex.theme to output (R2-M5).

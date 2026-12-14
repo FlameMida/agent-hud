@@ -31,6 +31,14 @@ func NewCollector(cache port.CacheStore) *Collector {
 	}
 }
 
+// WithCacheStore returns a lightweight workspace Collector view backed by store.
+func (c *Collector) WithCacheStore(store port.CacheStore) port.Collector {
+	return &Collector{
+		cache: store,
+		ttl:   c.ttl,
+	}
+}
+
 func (c *Collector) Name() string         { return "workspace" }
 func (c *Collector) RequiredBy() []string { return []string{"environment", "mcp"} }
 

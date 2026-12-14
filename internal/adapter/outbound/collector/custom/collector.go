@@ -73,6 +73,55 @@ func (r *Runner) Run(ctx context.Context, cwd string, specs map[string]config.Cu
 	return state.Custom
 }
 
+// RunCacheOnly reads fresh cached outputs for active global custom segments from store without
+// executing ANY shell command, returning cached results plus the list of cache-missed segment IDs.
+func (r *Runner) RunCacheOnly(
+	cwd string,
+	specs map[string]config.CustomSegmentSpec,
+	activeSet map[string]struct{},
+	store port.CacheStore,
+) (results map[string]string, missed []string) {
+	if len(specs) == 0 || len(activeSet) == 0 {
+		return nil, nil
+	}
+	readStore := store
+	if readStore == nil {
+		readStore = r.cache
+	}
+	keys := make([]string, 0, len(specs))
+	for id := range specs {
+		if _, ok := activeSet["custom:"+id]; ok {
+			keys = append(keys, id)
+		}
+	}
+	sort.Strings(keys)
+	for _, id := range keys {
+		spec := specs[id]
+		if strings.TrimSpace(spec.Command) == "" {
+			continue
+		}
+		ttlMs := spec.CacheTTLMs
+		if ttlMs <= 0 {
+			ttlMs = defaultCacheTTLMs
+		}
+		cacheKey := id + "|" + cwd + "|" + spec.Command
+		if readStore != nil {
+			if raw, modTime, hit := readStore.Read(cacheBucketCustom, cacheKey); hit &&
+				time.Since(modTime) < time.Duration(ttlMs)*time.Millisecond {
+				if val := firstLine(string(raw)); val != "" {
+					if results == nil {
+						results = make(map[string]string)
+					}
+					results[id] = val
+				}
+				continue
+			}
+		}
+		missed = append(missed, id)
+	}
+	return results, missed
+}
+
 func (c *Collector) Name() string { return "custom" }
 
 func (c *Collector) RequiredBy() []string {

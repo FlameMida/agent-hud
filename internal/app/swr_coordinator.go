@@ -14,13 +14,28 @@ import (
 )
 
 const (
-	swrMaxEntriesPerDomain = 64
-	swrIdleEvictAfter      = 10 * time.Minute
-	swrMaxStaleAge         = 60 * time.Second
-	swrBreakerThreshold    = 3
-	swrBreakerCooldown     = 30 * time.Second
-	swrBgProbeTimeout      = 700 * time.Millisecond
+	swrMaxEntriesPerDomain       = 64
+	swrIdleEvictAfter            = 10 * time.Minute
+	swrMaxStaleAge               = 60 * time.Second
+	swrBreakerThreshold          = 3
+	swrBreakerCooldown           = 30 * time.Second
+	swrBgProbeTimeout            = 700 * time.Millisecond
+	swrMinPenetrateBudget        = 25 * time.Millisecond
 )
+
+// SWRCollectOptions controls per-request SWR caching, deferred background refreshes, and file-change penetration.
+type SWRCollectOptions struct {
+	ReadOnly            bool
+	DeferBackground     bool // When true (PrepareRender), never spawns bgCtx refresh; returns deferred callback instead.
+	BypassStaleOnChange bool // When true and fileChanged && remaining ctx >= 25ms, penetrates to singleflight foreground probe.
+}
+
+type swrActiveProbe struct {
+	doneCh chan struct{}
+	state  hud.CanonicalState
+	status port.CollectStatus
+	ok     bool
+}
 
 type swrEntry struct {
 	domain        string
@@ -39,8 +54,9 @@ type swrEntry struct {
 	openUntil           time.Time
 	halfOpenInFlight    bool
 
-	inflightCh chan struct{}
-	refreshing bool
+	// activeProbe is held strictly until the executing probe goroutine exits, guaranteeing
+	// singleflight across both foreground and background probes on the same file/domain key.
+	activeProbe *swrActiveProbe
 }
 
 // SWRCoordinator provides data-domain-scoped stale-while-revalidate caching and per-key
@@ -75,8 +91,24 @@ func NewSWRCoordinator(_ []port.Collector, nowFn func() time.Time) *SWRCoordinat
 // Collect retrieves cached telemetry for col's real data domain or executes a bounded
 // cold-first probe / background singleflight refresh with 3x/30s circuit breaking.
 func (c *SWRCoordinator) Collect(ctx context.Context, col port.Collector, input hud.CanonicalState, readOnly bool) (hud.CanonicalState, bool) {
+	st, _, hit := c.CollectWithOptions(ctx, col, input, SWRCollectOptions{
+		ReadOnly:            readOnly,
+		DeferBackground:     false,
+		BypassStaleOnChange: false,
+	})
+	return st, hit
+}
+
+// CollectWithOptions executes SWR lookup/probe with optional deferred background refresh (for PrepareRender)
+// and singleflight foreground penetration when a watched file changed and >=25ms budget remains.
+func (c *SWRCoordinator) CollectWithOptions(
+	ctx context.Context,
+	col port.Collector,
+	input hud.CanonicalState,
+	opts SWRCollectOptions,
+) (hud.CanonicalState, func(), bool) {
 	if c == nil || col == nil {
-		return hud.CanonicalState{}, false
+		return hud.CanonicalState{}, nil, false
 	}
 	domain := strings.ToLower(strings.TrimSpace(col.Name()))
 	if domain == "" {
@@ -84,157 +116,217 @@ func (c *SWRCoordinator) Collect(ctx context.Context, col port.Collector, input 
 	}
 	key, filePath := resolveSWRDomainKey(domain, input)
 	if key == "" {
-		return hud.CanonicalState{}, false
+		return hud.CanonicalState{}, nil, false
 	}
 
-	var curMtime, curSize int64
-	if filePath != "" {
-		if fi, err := os.Stat(filePath); err == nil && !fi.IsDir() {
-			curMtime = fi.ModTime().UnixNano()
-			curSize = fi.Size()
+	freshTTL := swrFreshTTLForDomain(domain)
+
+	for attempt := 0; attempt < 2; attempt++ {
+		var curMtime, curSize int64
+		if filePath != "" {
+			if fi, err := os.Stat(filePath); err == nil && !fi.IsDir() {
+				curMtime = fi.ModTime().UnixNano()
+				curSize = fi.Size()
+			}
+		}
+
+		now := c.nowFn()
+
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			return hud.CanonicalState{}, nil, false
+		}
+		ent := c.getOrCreateEntryLocked(domain, key, now)
+		ent.lastAccess = now
+
+		fileChanged := filePath != "" && ent.hasData && (ent.fileMtimeNano != curMtime || ent.fileSize != curSize)
+		age := now.Sub(ent.updatedAt)
+
+		// 1. Fresh hit (does not touch circuit breaker counters).
+		if ent.hasData && !fileChanged && age >= 0 && age <= freshTTL {
+			out := cloneCanonicalState(ent.state)
+			c.mu.Unlock()
+			return out, nil, true
+		}
+
+		// 2. Stale hit (<= maxStale): either penetrate foreground singleflight if fileChanged && budget >= 25ms,
+		//    or return stale immediately with immediate/deferred singleflight background refresh.
+		if ent.hasData && age >= 0 && age <= swrMaxStaleAge {
+			penetrate := opts.BypassStaleOnChange && fileChanged && !opts.ReadOnly && hasRemainingBudget(ctx, swrMinPenetrateBudget)
+			if !penetrate {
+				out := cloneCanonicalState(ent.state)
+				if !opts.ReadOnly && ent.activeProbe == nil {
+					if opts.DeferBackground {
+						// Do NOT mutate breaker or spawn bgCtx goroutine inside PrepareRender; defer until Commit().
+						probeInput := cloneCanonicalState(input)
+						c.mu.Unlock()
+						deferFn := func() {
+							c.triggerDeferredBackgroundRefresh(col, domain, key, probeInput, filePath)
+						}
+						return out, deferFn, true
+					}
+					if c.canStartProbeLocked(ent, now) {
+						ent.nextProbeVersion++
+						ver := ent.nextProbeVersion
+						probe := &swrActiveProbe{doneCh: make(chan struct{})}
+						ent.activeProbe = probe
+						c.trackBgStartLocked()
+						probeInput := cloneCanonicalState(input)
+						c.mu.Unlock()
+						go c.runBackgroundRefresh(col, ent, probe, probeInput, ver, filePath)
+						return out, nil, true
+					}
+				}
+				c.mu.Unlock()
+				return out, nil, true
+			}
+		}
+
+		// 3. ReadOnly cannot execute foreground probes.
+		if opts.ReadOnly {
+			c.mu.Unlock()
+			return hud.CanonicalState{}, nil, false
+		}
+
+		// 4. Singleflight join: if ANY probe (foreground or background) is active for this key, wait for it.
+		if ent.activeProbe != nil {
+			probe := ent.activeProbe
+			c.mu.Unlock()
+			select {
+			case <-probe.doneCh:
+				// Check whether the file advanced again while we were waiting; if >=25ms remains, catch up once.
+				if attempt == 0 && filePath != "" && opts.BypassStaleOnChange && hasRemainingBudget(ctx, swrMinPenetrateBudget) {
+					if fi, err := os.Stat(filePath); err == nil && !fi.IsDir() {
+						c.mu.Lock()
+						lagging := !ent.hasData || ent.fileMtimeNano != fi.ModTime().UnixNano() || ent.fileSize != fi.Size()
+						c.mu.Unlock()
+						if lagging {
+							continue
+						}
+					}
+				}
+				c.mu.Lock()
+				if ent.hasData {
+					out := cloneCanonicalState(ent.state)
+					c.mu.Unlock()
+					return out, nil, true
+				}
+				c.mu.Unlock()
+				return hud.CanonicalState{}, nil, false
+			case <-ctx.Done():
+				return hud.CanonicalState{}, nil, false
+			}
+		}
+
+		// 5. Check circuit breaker before launching a new foreground singleflight probe.
+		if !c.canStartProbeLocked(ent, now) {
+			c.mu.Unlock()
+			return hud.CanonicalState{}, nil, false
+		}
+
+		ent.nextProbeVersion++
+		ver := ent.nextProbeVersion
+		probe := &swrActiveProbe{doneCh: make(chan struct{})}
+		ent.activeProbe = probe
+		c.trackBgStartLocked()
+		probeInput := cloneCanonicalState(input)
+		c.mu.Unlock()
+
+		// Derive probe context canceled if either caller ctx or coordinator bgCtx cancels.
+		probeCtx, probeCancel := context.WithCancel(ctx)
+		stopBgWatch := context.AfterFunc(c.bgCtx, probeCancel)
+
+		go func() {
+			defer func() {
+				stopBgWatch()
+				probeCancel()
+			}()
+			st := cloneCanonicalState(probeInput)
+			var status port.CollectStatus
+			ok := true
+			func() {
+				defer func() {
+					if recover() != nil {
+						ok = false
+						status = port.CollectStatusFailedOrTimeout
+					}
+				}()
+				status, _ = runCollectorWithStatus(probeCtx, col, &st)
+			}()
+
+			c.mu.Lock()
+			if !c.closed {
+				c.finishProbeLocked(ent, ver, st, status, ok, filePath, c.nowFn())
+			} else {
+				ent.halfOpenInFlight = false
+			}
+			probe.state = cloneCanonicalState(st)
+			probe.status = status
+			probe.ok = ok
+			if ent.activeProbe == probe {
+				ent.activeProbe = nil
+			}
+			close(probe.doneCh)
+			c.trackBgDoneLocked()
+			c.mu.Unlock()
+		}()
+
+		select {
+		case <-probe.doneCh:
+			hasData := probe.ok && (probe.status == port.CollectStatusOK || probe.status == port.CollectStatusDegraded)
+			if !hasData {
+				return hud.CanonicalState{}, nil, false
+			}
+			return cloneCanonicalState(probe.state), nil, true
+
+		case <-ctx.Done():
+			// Do NOT clear ent.activeProbe early: the slot remains held until the goroutine truly exits.
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				c.mu.Lock()
+				c.recordFailureLocked(ent, c.nowFn())
+				c.mu.Unlock()
+			}
+			return hud.CanonicalState{}, nil, false
 		}
 	}
 
-	now := c.nowFn()
-	freshTTL := swrFreshTTLForDomain(domain)
+	return hud.CanonicalState{}, nil, false
+}
 
+func (c *SWRCoordinator) triggerDeferredBackgroundRefresh(col port.Collector, domain, key string, input hud.CanonicalState, filePath string) {
+	if c == nil || col == nil {
+		return
+	}
+	now := c.nowFn()
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
-		return hud.CanonicalState{}, false
+		return
 	}
 	ent := c.getOrCreateEntryLocked(domain, key, now)
-	ent.lastAccess = now
-
-	fileChanged := filePath != "" && ent.hasData && (ent.fileMtimeNano != curMtime || ent.fileSize != curSize)
-	age := now.Sub(ent.updatedAt)
-
-	// 1. Fresh hit (does not touch circuit breaker counters).
-	if ent.hasData && !fileChanged && age >= 0 && age <= freshTTL {
-		out := cloneCanonicalState(ent.state)
+	if ent.activeProbe != nil || !c.canStartProbeLocked(ent, now) {
 		c.mu.Unlock()
-		return out, true
+		return
 	}
-
-	// 2. Stale hit (<= maxStale): return stale immediately and trigger singleflight background refresh if allowed.
-	if ent.hasData && age >= 0 && age <= swrMaxStaleAge {
-		out := cloneCanonicalState(ent.state)
-		if !readOnly && !ent.refreshing && ent.inflightCh == nil && c.canStartProbeLocked(ent, now) {
-			ent.refreshing = true
-			ent.nextProbeVersion++
-			ver := ent.nextProbeVersion
-			c.trackBgStartLocked()
-			probeInput := cloneCanonicalState(input)
-			c.mu.Unlock()
-			go c.runBackgroundRefresh(col, ent, probeInput, ver, filePath)
-			return out, true
-		}
-		c.mu.Unlock()
-		return out, true
-	}
-
-	// 3. Cold miss (or expired > maxStale): readOnly cannot probe.
-	if readOnly {
-		c.mu.Unlock()
-		return hud.CanonicalState{}, false
-	}
-
-	// If another foreground probe for this exact key is already running, join it (singleflight).
-	if ent.inflightCh != nil {
-		waitCh := ent.inflightCh
-		c.mu.Unlock()
-		select {
-		case <-waitCh:
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			if ent.hasData {
-				return cloneCanonicalState(ent.state), true
-			}
-			return hud.CanonicalState{}, false
-		case <-ctx.Done():
-			return hud.CanonicalState{}, false
-		}
-	}
-
-	// Check circuit breaker before starting a foreground probe.
-	if !c.canStartProbeLocked(ent, now) {
-		c.mu.Unlock()
-		return hud.CanonicalState{}, false
-	}
-
 	ent.nextProbeVersion++
 	ver := ent.nextProbeVersion
-	waitCh := make(chan struct{})
-	ent.inflightCh = waitCh
-	probeInput := cloneCanonicalState(input)
+	probe := &swrActiveProbe{doneCh: make(chan struct{})}
+	ent.activeProbe = probe
+	c.trackBgStartLocked()
 	c.mu.Unlock()
 
-	type probeOutcome struct {
-		state  hud.CanonicalState
-		status port.CollectStatus
-		err    error
-		ok     bool
-	}
-	doneCh := make(chan probeOutcome, 1)
-
-	go func() {
-		st := cloneCanonicalState(probeInput)
-		var status port.CollectStatus
-		var pErr error
-		ok := true
-		defer func() {
-			if recover() != nil {
-				ok = false
-				status = port.CollectStatusFailedOrTimeout
-			}
-			doneCh <- probeOutcome{state: st, status: status, err: pErr, ok: ok}
-		}()
-		status, pErr = runCollectorWithStatus(ctx, col, &st)
-	}()
-
-	select {
-	case res := <-doneCh:
-		c.mu.Lock()
-		c.finishProbeLocked(ent, ver, res.state, res.status, res.ok, filePath, c.nowFn())
-		if ent.inflightCh == waitCh {
-			ent.inflightCh = nil
-			close(waitCh)
-		}
-		hasData := res.ok && (res.status == port.CollectStatusOK || res.status == port.CollectStatusDegraded)
-		var out hud.CanonicalState
-		if hasData {
-			out = cloneCanonicalState(res.state)
-		}
-		c.mu.Unlock()
-		return out, hasData
-
-	case <-ctx.Done():
-		// Caller deadline/cancel hit before probe completed: record timeout failure if DeadlineExceeded
-		// and release waiter slot so subsequent callers aren't blocked by a rogue goroutine.
-		isTimeout := errors.Is(ctx.Err(), context.DeadlineExceeded)
-		c.mu.Lock()
-		if isTimeout {
-			c.recordFailureLocked(ent, c.nowFn())
-		} else {
-			ent.halfOpenInFlight = false
-		}
-		if ent.inflightCh == waitCh {
-			ent.inflightCh = nil
-			close(waitCh)
-		}
-		c.mu.Unlock()
-		return hud.CanonicalState{}, false
-	}
+	go c.runBackgroundRefresh(col, ent, probe, cloneCanonicalState(input), ver, filePath)
 }
 
-func (c *SWRCoordinator) runBackgroundRefresh(col port.Collector, ent *swrEntry, input hud.CanonicalState, ver uint64, filePath string) {
-	defer func() {
-		c.mu.Lock()
-		ent.refreshing = false
-		c.trackBgDoneLocked()
-		c.mu.Unlock()
-	}()
-
+func (c *SWRCoordinator) runBackgroundRefresh(
+	col port.Collector,
+	ent *swrEntry,
+	probe *swrActiveProbe,
+	input hud.CanonicalState,
+	ver uint64,
+	filePath string,
+) {
 	probeCtx, cancel := context.WithTimeout(c.bgCtx, swrBgProbeTimeout)
 	defer cancel()
 
@@ -257,7 +349,28 @@ func (c *SWRCoordinator) runBackgroundRefresh(col port.Collector, ent *swrEntry,
 	} else {
 		ent.halfOpenInFlight = false
 	}
+	probe.state = cloneCanonicalState(st)
+	probe.status = status
+	probe.ok = ok
+	if ent.activeProbe == probe {
+		ent.activeProbe = nil
+	}
+	close(probe.doneCh)
+	c.trackBgDoneLocked()
 	c.mu.Unlock()
+}
+
+func hasRemainingBudget(ctx context.Context, min time.Duration) bool {
+	if ctx == nil {
+		return true
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		return time.Until(dl) >= min
+	}
+	return true
 }
 
 func runCollectorWithStatus(ctx context.Context, col port.Collector, st *hud.CanonicalState) (port.CollectStatus, error) {
@@ -363,7 +476,7 @@ func (c *SWRCoordinator) getOrCreateEntryLocked(domain, key string, now time.Tim
 	if len(dm) >= swrMaxEntriesPerDomain {
 		// 1. Evict idle entries > 10m.
 		for k, e := range dm {
-			if e.refreshing || e.inflightCh != nil {
+			if e.activeProbe != nil {
 				continue
 			}
 			if now.Sub(e.lastAccess) > swrIdleEvictAfter {
@@ -376,7 +489,7 @@ func (c *SWRCoordinator) getOrCreateEntryLocked(domain, key string, now time.Tim
 		var lruKey string
 		var lruTime time.Time
 		for k, e := range dm {
-			if e.refreshing || e.inflightCh != nil {
+			if e.activeProbe != nil {
 				continue
 			}
 			if lruKey == "" || e.lastAccess.Before(lruTime) {

@@ -69,6 +69,13 @@ type StatusCollector interface {
 	CollectWithStatus(ctx context.Context, state *hud.CanonicalState) (CollectStatus, error)
 }
 
+// CacheScopedCollector is an optional extension of Collector allowing callers (such as
+// PrepareRender staging or read-only Inspect) to inject a request-scoped CacheStore view.
+type CacheScopedCollector interface {
+	Collector
+	WithCacheStore(store CacheStore) Collector
+}
+
 // CustomSegmentRunner dynamically executes globally configured customSegments
 // matching the current viewport's active segment set.
 type CustomSegmentRunner interface {

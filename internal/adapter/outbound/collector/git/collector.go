@@ -56,16 +56,20 @@ type gitFlight struct {
 	err    error
 }
 
+type gitFlightGroup struct {
+	mu      sync.Mutex
+	flights map[string]*gitFlight
+}
+
 // Collector gathers read-only Git status and diff stats with hard timeouts, cache invalidation,
 // and per-repository in-flight singleflight deduplication for concurrent multi-window renders.
 type Collector struct {
-	cache    port.CacheStore
-	timeout  time.Duration
-	ttl      time.Duration
-	gitBin   string
-	onExec   func(args []string)
-	flightMu sync.Mutex
-	flights  map[string]*gitFlight
+	cache   port.CacheStore
+	timeout time.Duration
+	ttl     time.Duration
+	gitBin  string
+	onExec  func(args []string)
+	group   *gitFlightGroup
 }
 
 // NewCollector constructs a read-only Git Collector.
@@ -78,6 +82,7 @@ func NewCollector(cache port.CacheStore, cmdTimeout time.Duration, opts ...Optio
 		timeout: cmdTimeout,
 		ttl:     defaultCacheTTL,
 		gitBin:  "git",
+		group:   &gitFlightGroup{},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -85,6 +90,18 @@ func NewCollector(cache port.CacheStore, cmdTimeout time.Duration, opts ...Optio
 		}
 	}
 	return c
+}
+
+// WithCacheStore returns a lightweight Git Collector view backed by store while sharing singleflight dedup.
+func (c *Collector) WithCacheStore(store port.CacheStore) port.Collector {
+	return &Collector{
+		cache:   store,
+		timeout: c.timeout,
+		ttl:     c.ttl,
+		gitBin:  c.gitBin,
+		onExec:  c.onExec,
+		group:   c.group,
+	}
 }
 
 // Name returns the collector name.
@@ -139,12 +156,12 @@ func (c *Collector) CollectWithStatus(ctx context.Context, state *hud.CanonicalS
 
 	// 2. Deduplicate concurrent probes for the same repository (singleflight).
 	flightKey := filepath.Clean(gitDir) + "|" + fp
-	c.flightMu.Lock()
-	if c.flights == nil {
-		c.flights = make(map[string]*gitFlight)
+	c.group.mu.Lock()
+	if c.group.flights == nil {
+		c.group.flights = make(map[string]*gitFlight)
 	}
-	if existing, ok := c.flights[flightKey]; ok {
-		c.flightMu.Unlock()
+	if existing, ok := c.group.flights[flightKey]; ok {
+		c.group.mu.Unlock()
 		select {
 		case <-existing.done:
 			if existing.info != nil {
@@ -157,8 +174,8 @@ func (c *Collector) CollectWithStatus(ctx context.Context, state *hud.CanonicalS
 		}
 	}
 	flight := &gitFlight{done: make(chan struct{}), status: port.CollectStatusOK}
-	c.flights[flightKey] = flight
-	c.flightMu.Unlock()
+	c.group.flights[flightKey] = flight
+	c.group.mu.Unlock()
 
 	// Run git probe under its own bounded timeout so one caller canceling early
 	// does not poison peer waiters sharing this singleflight probe.
@@ -170,9 +187,9 @@ func (c *Collector) CollectWithStatus(ctx context.Context, state *hud.CanonicalS
 		flight.status = probeStatus
 		flight.err = probeErr
 		close(flight.done)
-		c.flightMu.Lock()
-		delete(c.flights, flightKey)
-		c.flightMu.Unlock()
+		c.group.mu.Lock()
+		delete(c.group.flights, flightKey)
+		c.group.mu.Unlock()
 	}()
 
 	deadlineCtx, cancel := context.WithTimeout(context.Background(), c.timeout)

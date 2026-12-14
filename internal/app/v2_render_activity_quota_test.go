@@ -82,6 +82,17 @@ func TestQuotaFourHostMatrixAndObservedAtNoRedrawRenewal(t *testing.T) {
 		},
 	}
 
+	// Provide verified non-BYOM transcripts for Agy subscription accounts A and B per phase-2 Agy !SawBYOM gate.
+	agyTxA := filepath.Join(tmp, "agy-alice.jsonl")
+	agyTxB := filepath.Join(tmp, "agy-bob.jsonl")
+	nonBYOMLine := `{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-13T12:00:00Z","model":"gemini-2.5-pro","input_tokens":500,"output_tokens":100}` + "\n"
+	if err := os.WriteFile(agyTxA, []byte(nonBYOMLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(agyTxB, []byte(nonBYOMLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	svc := app.NewRenderService(
 		map[string]port.HostNormalizer{
 			"agy":    agy.NewNormalizer(),
@@ -90,7 +101,7 @@ func TestQuotaFourHostMatrixAndObservedAtNoRedrawRenewal(t *testing.T) {
 			"pi":     piStub,
 		},
 		cfgStore,
-		nil,
+		[]port.Collector{transcript.NewCollector(cache.NewFileCache(cacheDir), transcript.WithNowFn(func() time.Time { return now }))},
 		nil,
 		quotaSnap,
 		layout.NewBuilder(tr),
@@ -101,13 +112,14 @@ func TestQuotaFourHostMatrixAndObservedAtNoRedrawRenewal(t *testing.T) {
 
 	ctx := context.Background()
 
-	// 1. Agy account A (alice@example.com) subscription writes 35% to agy-<hashA>.
-	agyA := []byte(`{
-		"email": "alice@example.com",
-		"plan_tier": "PRO",
-		"model": {"id": "gemini-2.5-pro", "display_name": "Gemini 2.5 Pro"},
-		"quota": {"gemini-5h": {"remaining_fraction": 0.65}}
-	}`)
+	// 1. Agy account A (alice@example.com) subscription with verified non-BYOM transcript writes 35% to agy-<hashA>.
+	agyA, _ := json.Marshal(map[string]any{
+		"email":           "alice@example.com",
+		"plan_tier":       "PRO",
+		"transcript_path": agyTxA,
+		"model":           map[string]any{"id": "gemini-2.5-pro", "display_name": "Gemini 2.5 Pro"},
+		"quota":           map[string]any{"gemini-5h": map[string]any{"remaining_fraction": 0.65}},
+	})
 	outA, err := svc.Render(ctx, port.RenderRequest{HostID: "agy", RawStdin: agyA, WidthOverride: 120, CWD: tmp})
 	if err != nil {
 		t.Fatalf("agy account A render failed: %v", err)
@@ -116,24 +128,26 @@ func TestQuotaFourHostMatrixAndObservedAtNoRedrawRenewal(t *testing.T) {
 		t.Fatalf("expected agy account A 35%%, got:\n%s", stripAnsiRe.ReplaceAllString(string(outA), ""))
 	}
 
-	// 2. Agy account B (bob@example.com) subscription writes 80% to agy-<hashB>, isolated from A.
-	agyB := []byte(`{
-		"email": "bob@example.com",
-		"plan_tier": "PRO",
-		"model": {"id": "gemini-2.5-pro", "display_name": "Gemini 2.5 Pro"},
-		"quota": {"gemini-5h": {"remaining_fraction": 0.20}}
-	}`)
+	// 2. Agy account B (bob@example.com) subscription with verified non-BYOM transcript writes 80% to agy-<hashB>, isolated from A.
+	agyB, _ := json.Marshal(map[string]any{
+		"email":           "bob@example.com",
+		"plan_tier":       "PRO",
+		"transcript_path": agyTxB,
+		"model":           map[string]any{"id": "gemini-2.5-pro", "display_name": "Gemini 2.5 Pro"},
+		"quota":           map[string]any{"gemini-5h": map[string]any{"remaining_fraction": 0.20}},
+	})
 	_, err = svc.Render(ctx, port.RenderRequest{HostID: "agy", RawStdin: agyB, WidthOverride: 120, CWD: tmp})
 	if err != nil {
 		t.Fatalf("agy account B render failed: %v", err)
 	}
 
-	// Account A without inline quota (still subscription via plan_tier) reads A's 35%, NOT B's 80%.
-	agyANoQuota := []byte(`{
-		"email": "alice@example.com",
-		"plan_tier": "PRO",
-		"model": {"id": "gemini-2.5-pro", "display_name": "Gemini 2.5 Pro"}
-	}`)
+	// Account A without inline quota (still subscription via plan_tier + verified non-BYOM transcript) reads A's 35%, NOT B's 80%.
+	agyANoQuota, _ := json.Marshal(map[string]any{
+		"email":           "alice@example.com",
+		"plan_tier":       "PRO",
+		"transcript_path": agyTxA,
+		"model":           map[string]any{"id": "gemini-2.5-pro", "display_name": "Gemini 2.5 Pro"},
+	})
 	outA2, err := svc.Render(ctx, port.RenderRequest{HostID: "agy", RawStdin: agyANoQuota, WidthOverride: 120, CWD: tmp})
 	if err != nil {
 		t.Fatalf("agy account A reload failed: %v", err)

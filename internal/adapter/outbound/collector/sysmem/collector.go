@@ -35,6 +35,14 @@ func NewCollector(cache port.CacheStore) *Collector {
 	}
 }
 
+// WithCacheStore returns a lightweight sysmem Collector view backed by store.
+func (c *Collector) WithCacheStore(store port.CacheStore) port.Collector {
+	return &Collector{
+		cache: store,
+		ttl:   c.ttl,
+	}
+}
+
 func (c *Collector) Name() string         { return "sysmem" }
 func (c *Collector) RequiredBy() []string { return []string{"memory"} }
 

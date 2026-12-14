@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/domain/config"
@@ -32,22 +33,43 @@ type ledgerSummaryPreviewer interface {
 	PreviewSummary(sessionID string, sessionUSD float64, now time.Time) (todayUSD, weekUSD float64)
 }
 
+type cacheOnlyCustomRunner interface {
+	RunCacheOnly(cwd string, specs map[string]config.CustomSegmentSpec, activeSet map[string]struct{}, store port.CacheStore) (results map[string]string, missed []string)
+}
+
+type agyStepProvider interface {
+	LoadAgySteps(path string) []hud.AgyStepObservation
+}
+
+type agyCompleteNonBYOMVerifier interface {
+	VerifyAgyCompleteNonBYOM(ctx context.Context, state *hud.CanonicalState) (verifiedNonBYOM bool, sawBYOM bool)
+}
+
+type configDomainDigester interface {
+	ConfigDomainDigest(cwd, overridePath string) (domainKey, fileHash string)
+}
+
 // RenderService orchestrates host normalization, lazy collector scheduling, layout building, and emission.
 type RenderService struct {
-	hosts         map[string]port.HostNormalizer
-	cfgStore      port.ConfigStore
-	collectors    []port.Collector
-	customRunner  port.CustomSegmentRunner
-	ledger        port.LedgerStore
-	quotaSnap     port.QuotaSnapshotStore
-	sessionSnap   port.SessionSnapshotStore
-	hookStore     port.HookEventStore
-	swr           *SWRCoordinator
-	builder       *layout.Builder
-	emitter       port.TargetEmitter
-	namedEmitters map[string]port.TargetEmitter
-	tr            port.Translator
-	nowFn         func() time.Time
+	hosts            map[string]port.HostNormalizer
+	cfgStore         port.ConfigStore
+	collectors       []port.Collector
+	customRunner     port.CustomSegmentRunner
+	ledger           port.LedgerStore
+	quotaSnap        port.QuotaSnapshotStore
+	sessionSnap      port.SessionSnapshotStore
+	hookStore        port.HookEventStore
+	swr              *SWRCoordinator
+	costResolver     *CostResolver
+	syncTrigger      port.BackgroundSyncTrigger
+	commitQueue      port.AsyncCommitQueue
+	stagingFactory   func() port.StagingCacheStore
+	builder          *layout.Builder
+	emitter          port.TargetEmitter
+	namedEmitters    map[string]port.TargetEmitter
+	tr               port.Translator
+	nowFn            func() time.Time
+	lastKnownProfile atomic.Pointer[config.Profile]
 }
 
 // NewRenderService constructs a RenderService with explicit port dependencies.
@@ -97,6 +119,27 @@ func (s *RenderService) SetSWRCoordinator(swr *SWRCoordinator) {
 	s.swr = swr
 }
 
+// SetCostResolver injects the tiered pricing, decoupled context window, and causal Outbox resolver.
+func (s *RenderService) SetCostResolver(r *CostResolver) {
+	s.costResolver = r
+}
+
+// SetSyncTrigger injects the non-blocking detached background sync launcher.
+func (s *RenderService) SetSyncTrigger(t port.BackgroundSyncTrigger) {
+	s.syncTrigger = t
+}
+
+// SetCommitQueue injects the serialized non-blocking post-render persistence queue.
+func (s *RenderService) SetCommitQueue(q port.AsyncCommitQueue) {
+	s.commitQueue = q
+}
+
+// SetStagingFactory injects a request-scoped StagingCacheStore constructor used during PrepareRender
+// to guarantee zero disk writes, zero .last-prune touches, and zero uncached shell execs until Commit().
+func (s *RenderService) SetStagingFactory(fn func() port.StagingCacheStore) {
+	s.stagingFactory = fn
+}
+
 // SetNowFn overrides the clock source (primarily for deterministic testing).
 func (s *RenderService) SetNowFn(fn func() time.Time) {
 	if fn != nil {
@@ -131,7 +174,6 @@ func (s *RenderService) selectEmitter(hostID, requestedFormat string) port.Targe
 	if fmtKey == "ansi" {
 		return s.emitter
 	}
-	// Fallback for unrecognized format on render: prefer host's natural emitter.
 	if hostID == "codex" {
 		if e, ok := s.namedEmitters["uitree"]; ok && e != nil {
 			return e
@@ -147,7 +189,7 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 }
 
 // RenderWithMeta executes a single HUD render pass and returns both emitted bytes and
-// render-derived scheduling metadata (such as NextActivityExpiryUnixMs for transient chips).
+// render-derived scheduling / session revision metadata.
 func (s *RenderService) RenderWithMeta(ctx context.Context, req port.RenderRequest) (port.RenderResult, error) {
 	prep, err := s.renderCore(ctx, req, false)
 	if err != nil {
@@ -156,29 +198,90 @@ func (s *RenderService) RenderWithMeta(ctx context.Context, req port.RenderReque
 	return port.RenderResult{
 		Output:                   prep.Output,
 		NextActivityExpiryUnixMs: prep.NextActivityExpiryUnixMs,
+		SessionStateRevision:     prep.SessionStateRevision,
+		SessionSourceGen:         prep.SessionSourceGen,
+		SessionLeafEntryID:       prep.SessionLeafEntryID,
 	}, nil
 }
 
-// PrepareRender computes a HUD frame without performing persistence writes (SessionSnapshot,
-// QuotaSnapshot, CostLedger) and returns a Commit callback that the caller invokes ONLY if
-// the request completes within its hard deadline.
+// PrepareRender computes a HUD frame without performing persistence writes (StagingCacheStore,
+// SessionSnapshot, QuotaSnapshot, CostState/Outbox, CostLedger, SyncTrigger) and returns a Commit
+// callback that the caller invokes ONLY if the request wins within its hard deadline.
 func (s *RenderService) PrepareRender(ctx context.Context, req port.RenderRequest) (port.PreparedRender, error) {
 	return s.renderCore(ctx, req, true)
 }
 
-// RenderFallback synchronously builds a stdin-only fallback frame with zero external collectors,
-// zero custom commands, and zero disk writes.
+// RenderFallback synchronously builds a 100% diskless stdin-only fallback frame using only
+// raw stdin and the in-memory atomic lastKnownProfile (cold fallback: in-memory PresetProfile("full")).
+// Performs ZERO config reads, ZERO cache/snapshot/ledger reads, ZERO locks, and ZERO subprocesses.
 func (s *RenderService) RenderFallback(req port.RenderRequest) ([]byte, error) {
-	fbReq := req
-	fbReq.ReadOnly = true
-	fbReq.SkipSnapshot = true
-	res, err := s.RenderWithMeta(context.Background(), fbReq)
-	return res.Output, err
+	hostID := strings.ToLower(strings.TrimSpace(req.HostID))
+	norm := s.hosts[hostID]
+
+	state := hud.CanonicalState{HostID: hostID}
+	if norm != nil {
+		state, _ = norm.Normalize(req.RawStdin, req.Env)
+	}
+	if state.Workspace.CWD == "" {
+		if req.CWD != "" {
+			state.Workspace.CWD = req.CWD
+		} else if req.Env != nil {
+			state.Workspace.CWD = req.Env["PWD"]
+		}
+	}
+	if state.GatewayHost == "" && strings.TrimSpace(req.GatewayHost) != "" {
+		state.GatewayHost = strings.ToLower(strings.TrimSpace(req.GatewayHost))
+	}
+
+	var profile config.Profile
+	if cached := s.lastKnownProfile.Load(); cached != nil {
+		profile = config.CloneProfile(*cached)
+	} else {
+		profile, _ = config.PresetProfile("full")
+	}
+	if s.tr != nil {
+		if req.Env != nil && req.Env["AGENT_HUD_LOCALE"] != "" {
+			profile.Locale = s.tr.ResolveLocale(req.Env["AGENT_HUD_LOCALE"], req.Env)
+		} else {
+			profile.Locale = s.tr.ResolveLocale(profile.Locale, req.Env)
+		}
+	}
+
+	effProfile := profile.WithHostOverride(hostID)
+	widthBudget := req.WidthOverride
+	if widthBudget <= 0 {
+		if norm != nil {
+			widthBudget = norm.DetectWidth(req.RawStdin, req.Env, effProfile.Layout.HorizontalPadding)
+		} else {
+			widthBudget = 120
+		}
+	}
+	state.WidthBudget = widthBudget
+	applyContextWindowFallback(&state)
+	state.NowUnixMs = s.nowFn().UnixMilli()
+
+	ir := s.builder.Build(state, effProfile, widthBudget)
+	targetEmitter := s.selectEmitter(hostID, req.Format)
+	if targetEmitter == nil {
+		return nil, nil
+	}
+	out, err := targetEmitter.Emit(ir, effProfile.EffectiveTheme(), widthBudget)
+	if err != nil {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func (s *RenderService) findTranscriptCollector() port.Collector {
+	for _, col := range s.collectors {
+		if col != nil && strings.EqualFold(col.Name(), "transcript") {
+			return col
+		}
+	}
+	return nil
 }
 
 func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, deferCommit bool) (port.PreparedRender, error) {
-	// Reserve monotonic snapshot sequence at request intake BEFORE slow collectors run,
-	// so concurrent older slow renders can never overwrite newer fast renders.
 	var intakeSnapSeq uint64
 	if seqStore, ok := s.sessionSnap.(sequencedSessionSnapshotStore); ok {
 		intakeSnapSeq = seqStore.NextSeq()
@@ -202,25 +305,43 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 	} else if cwd != "" {
 		prelimState.Workspace.CWD = cwd
 	}
+	if prelimState.GatewayHost == "" && strings.TrimSpace(req.GatewayHost) != "" {
+		prelimState.GatewayHost = strings.ToLower(strings.TrimSpace(req.GatewayHost))
+	}
 
-	// 2. Load effective config; honor undo-recovered global profile or fall back to "full" preset on error.
+	// 2. Load effective config; decouple visual display profile from fail-closed EffectiveNetworkPolicy.
 	profile, _ := config.PresetProfile("full")
 	configCorrupted := false
 	configRecoveredFromUndo := false
+	var cfgLoadErr error
 	if s.cfgStore != nil {
 		loaded, _, err := s.cfgStore.LoadEffective(cwd, req.ConfigPath)
-		if errors.Is(err, port.ErrConfigRecoveredFromUndo) {
-			configRecoveredFromUndo = true
+		cfgLoadErr = err
+		switch {
+		case err == nil:
 			profile = loaded
-		} else if err != nil {
+			cp := config.CloneProfile(loaded)
+			s.lastKnownProfile.Store(&cp)
+		case errors.Is(err, port.ErrWorkspaceConfigInvalid):
+			// Preserve valid global display profile while forcing fail-closed offline policy.
+			profile = loaded
 			configCorrupted = true
-			profile, _ = config.PresetProfile("full")
-		} else {
+		case errors.Is(err, port.ErrConfigRecoveredFromUndo):
 			profile = loaded
+			configRecoveredFromUndo = true
+		default:
+			profile, _ = config.PresetProfile("full")
+			configCorrupted = true
 		}
 	}
 
-	// Resolve locale from explicit override, config.jsonc, or environment (LC_ALL/LANG).
+	netPolicy := config.ResolveEffectiveNetworkPolicy(profile, config.Profile{}, hostID, req.Env, req.Offline, cfgLoadErr)
+	// IPC-supplied non-default ConfigPath never elevates to automatic background network sync.
+	if strings.TrimSpace(req.ConfigPath) != "" && !req.IsCLIExplicitConfig {
+		netPolicy.PricingAutoRefresh = false
+		netPolicy.AgyAutoSync = false
+	}
+
 	if s.tr != nil {
 		if req.Env != nil && req.Env["AGENT_HUD_LOCALE"] != "" {
 			profile.Locale = s.tr.ResolveLocale(req.Env["AGENT_HUD_LOCALE"], req.Env)
@@ -246,9 +367,13 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 	effectiveRows := effProfile.EffectiveRows(hostID, widthBudget)
 	activeSet := collectActiveSegments(effectiveRows)
 
-	// 5. Concurrently execute ONLY collectors whose RequiredBy() intersects activeSet
-	//    (plus conditional transcript backfill exceptions), skipping all external collectors
-	//    and custom commands when ReadOnly is set (e.g., doctor smoke render).
+	// In PrepareRender mode, create ONE request-scoped StagingCacheStore to intercept all collector/custom writes.
+	var staging port.StagingCacheStore
+	if deferCommit && s.stagingFactory != nil && !req.ReadOnly {
+		staging = s.stagingFactory()
+	}
+
+	// 5. Select ONLY active collectors + conditional transcript backfill (including layout-independent Agy !SawBYOM gate).
 	var activeCollectors []port.Collector
 	hasDynamicCustom := false
 	if !req.ReadOnly {
@@ -256,18 +381,28 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 			if col == nil {
 				continue
 			}
+			isTr := strings.EqualFold(col.Name(), "transcript")
 			if hasSegmentOverlap(col.RequiredBy(), activeSet) ||
-				(col.Name() == "transcript" && shouldConditionallyRunTranscript(hostID, state, effProfile, activeSet, widthBudget)) {
-				activeCollectors = append(activeCollectors, col)
+				(isTr && shouldConditionallyRunTranscript(hostID, state, effProfile, activeSet, widthBudget)) {
+				runCol := col
+				if staging != nil {
+					if scoped, ok := col.(port.CacheScopedCollector); ok {
+						runCol = scoped.WithCacheStore(staging)
+					}
+				}
+				activeCollectors = append(activeCollectors, runCol)
 			}
 		}
 		hasDynamicCustom = s.customRunner != nil && len(effProfile.CustomSegments) > 0 && hasAnyCustomActive(effProfile.CustomSegments, activeSet)
 	}
 
+	var deferredSWRRefreshes []func()
+	var missedCustomIDs []string
+	var deferredCommits []func()
+
 	if len(activeCollectors) > 0 || hasDynamicCustom {
 		budget := collectorBudget
 		if dl, ok := ctx.Deadline(); ok {
-			// Reserve 120ms headroom for layout, emission, and snapshot/ledger persistence inside tight caller deadlines.
 			rem := time.Until(dl) - 120*time.Millisecond
 			if rem < 50*time.Millisecond {
 				rem = 50 * time.Millisecond
@@ -280,17 +415,27 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 		defer cancel()
 
 		type collectorDone struct {
-			idx      int
-			state    hud.CanonicalState
-			ok       bool
-			timedOut bool
+			idx       int
+			state     hud.CanonicalState
+			deferBgFn func()
+			ok        bool
+			timedOut  bool
 		}
 		resCh := make(chan collectorDone, len(activeCollectors))
 		var customCh chan map[string]string
 		remaining := len(activeCollectors)
+
+		// In PrepareRender mode, run custom segments strictly cache-only (ZERO uncached shell execs!).
+		var cachedCustomOut map[string]string
 		if hasDynamicCustom {
-			customCh = make(chan map[string]string, 1)
-			remaining++
+			if deferCommit {
+				if coRunner, ok := s.customRunner.(cacheOnlyCustomRunner); ok {
+					cachedCustomOut, missedCustomIDs = coRunner.RunCacheOnly(state.Workspace.CWD, effProfile.CustomSegments, activeSet, staging)
+				}
+			} else {
+				customCh = make(chan map[string]string, 1)
+				remaining++
+			}
 		}
 
 		for i, col := range activeCollectors {
@@ -298,15 +443,22 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 			go func(idx int, c port.Collector, st hud.CanonicalState) {
 				ok := true
 				timedOut := false
+				var deferBg func()
 				defer func() {
 					if recover() != nil {
 						ok = false
 					}
-					resCh <- collectorDone{idx: idx, state: st, ok: ok, timedOut: timedOut}
+					resCh <- collectorDone{idx: idx, state: st, deferBgFn: deferBg, ok: ok, timedOut: timedOut}
 				}()
 				if s.swr != nil {
-					if swrState, hit := s.swr.Collect(colCtx, c, st, req.ReadOnly); hit {
+					swrOpts := SWRCollectOptions{
+						ReadOnly:            req.ReadOnly,
+						DeferBackground:     deferCommit,
+						BypassStaleOnChange: strings.EqualFold(c.Name(), "transcript"),
+					}
+					if swrState, bgFn, hit := s.swr.CollectWithOptions(colCtx, c, st, swrOpts); hit {
 						st = swrState
+						deferBg = bgFn
 					} else if colCtx.Err() != nil {
 						timedOut = true
 						ok = false
@@ -319,7 +471,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 				}
 			}(i, col, local)
 		}
-		if hasDynamicCustom {
+		if customCh != nil {
 			cwdSnap := state.Workspace.CWD
 			specsSnap := effProfile.CustomSegments
 			go func() {
@@ -337,6 +489,9 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 		results := make([]hud.CanonicalState, len(activeCollectors))
 		collected := make([]bool, len(activeCollectors))
 		var customOut map[string]string
+		if len(cachedCustomOut) > 0 {
+			customOut = cachedCustomOut
+		}
 		collectorTimedOut := false
 
 	waitLoop:
@@ -350,13 +505,15 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 					results[done.idx] = done.state
 					collected[done.idx] = true
 				}
+				if done.deferBgFn != nil {
+					deferredSWRRefreshes = append(deferredSWRRefreshes, done.deferBgFn)
+				}
 				remaining--
 			case out := <-customCh:
 				customOut = out
 				customCh = nil
 				remaining--
 			case <-colCtx.Done():
-				// Drain any already-buffered results without blocking on rogue collectors.
 				for {
 					select {
 					case done := <-resCh:
@@ -366,6 +523,9 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 						if done.ok {
 							results[done.idx] = done.state
 							collected[done.idx] = true
+						}
+						if done.deferBgFn != nil {
+							deferredSWRRefreshes = append(deferredSWRRefreshes, done.deferBgFn)
 						}
 						remaining--
 					case out := <-customCh:
@@ -383,6 +543,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 		}
 
 		if deferCommit && collectorTimedOut {
+			// Abandoned PrepareRender: staging is discarded untouched, missed custom shells & SWR refreshes never fire!
 			return port.PreparedRender{}, context.DeadlineExceeded
 		}
 
@@ -401,33 +562,173 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 		}
 	}
 
-	// Fill missing Context.Limit from static model table when Used > 0 and Limit == 0.
-	applyContextWindowFallback(&state)
+	// Stage commit of StagingCacheStore first inside deferredCommits (runs ONLY if PrepareRender wins!).
+	if staging != nil {
+		stSnap := staging
+		deferredCommits = append(deferredCommits, func() {
+			commitCtx, cCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+			defer cCancel()
+			_ = stSnap.Commit(commitCtx)
+		})
+	}
+	// Deferred SWR background refreshes run ONLY on Commit().
+	if len(deferredSWRRefreshes) > 0 {
+		refreshes := deferredSWRRefreshes
+		deferredCommits = append(deferredCommits, func() {
+			for _, fn := range refreshes {
+				fn()
+			}
+		})
+	}
+	// Deferred uncached custom segment shells run ONLY after Commit() wins!
+	if len(missedCustomIDs) > 0 && s.customRunner != nil {
+		missedActive := make(map[string]struct{}, len(missedCustomIDs))
+		for _, id := range missedCustomIDs {
+			missedActive["custom:"+id] = struct{}{}
+		}
+		cwdSnap := state.Workspace.CWD
+		specsSnap := effProfile.CustomSegments
+		runner := s.customRunner
+		deferredCommits = append(deferredCommits, func() {
+			bgCtx, cCancel := context.WithTimeout(context.Background(), collectorBudget)
+			defer cCancel()
+			_ = runner.Run(bgCtx, cwdSnap, specsSnap, missedActive)
+		})
+	}
 
-	// 6. Merge Hook sidecar, anchor render clock, apply four-host quota access matrix, and update ledger/snapshots.
 	now := s.nowFn()
 	nowMs := now.UnixMilli()
 	state.NowUnixMs = nowMs
 
+	// 6. Merge Hook sidecar & run shared read-only telemetry evaluator (Agy speed, CostResolver, context window).
 	if s.hookStore != nil && !req.ReadOnly && hostID != "" && strings.TrimSpace(state.Workspace.SessionID) != "" {
 		if hs, ok := s.hookStore.LoadFresh(hostID, state.Workspace.SessionID, now); ok {
 			mergeHookActivity(&state, &hs)
 		}
 	}
 
+	trCol := s.findTranscriptCollector()
+	var agySteps []hud.AgyStepObservation
+	if hostID == "agy" && trCol != nil && state.Workspace.TranscriptPath != "" {
+		stepSrc := trCol
+		if staging != nil {
+			if scoped, ok := trCol.(port.CacheScopedCollector); ok {
+				stepSrc = scoped.WithCacheStore(staging)
+			}
+		}
+		if sp, ok := stepSrc.(agyStepProvider); ok {
+			agySteps = sp.LoadAgySteps(state.Workspace.TranscriptPath)
+		}
+	}
+
+	var cfgDomainKey, cfgFileHash string
+	if digester, ok := s.cfgStore.(configDomainDigester); ok {
+		cfgDomainKey, cfgFileHash = digester.ConfigDomainDigest(cwd, req.ConfigPath)
+	}
+
+	var evalRes TelemetryEvalResult
+	if s.costResolver != nil || (hostID == "agy" && s.hookStore != nil && len(agySteps) > 0) {
+		evalRes = EvaluateTelemetryReadOnly(&state, effProfile, TelemetryReadOnlyDeps{
+			CostResolver:    s.costResolver,
+			QuotaSnap:       s.quotaSnap,
+			HookStore:       s.hookStore,
+			AgySteps:        agySteps,
+			ConfigDomainKey: cfgDomainKey,
+			ConfigFileHash:  cfgFileHash,
+		}, now)
+	}
+
+	// Fill missing Context.Limit from static model table when Used > 0 and Limit == 0.
+	applyContextWindowFallback(&state)
+
 	nextExpiryMs := computeNextActivityExpiry(&state, activeSet, nowMs, effProfile.ActivityRetentionSecValue())
 
-	// Skip ALL disk writes when ReadOnly is set or ctx is canceled/expired (Canceled OR DeadlineExceeded).
 	skipWrites := req.ReadOnly || ctx.Err() != nil
 
-	var deferredCommits []func()
+	// 7. Layout-independent Agy !SawBYOM full-line gate & unified Quota v2 arbitration.
+	agyVerifiedNonBYOM := false
+	var agyVerifier agyCompleteNonBYOMVerifier
+	if hostID == "agy" {
+		if trCol != nil {
+			checkCol := trCol
+			if staging != nil {
+				if scoped, ok := trCol.(port.CacheScopedCollector); ok {
+					checkCol = scoped.WithCacheStore(staging)
+				}
+			}
+			if v, ok := checkCol.(agyCompleteNonBYOMVerifier); ok {
+				agyVerifier = v
+				if !strings.EqualFold(state.BillingMode, "api") {
+					vCtx, vCancel := context.WithTimeout(ctx, 150*time.Millisecond)
+					okNonBYOM, sawBYOM := v.VerifyAgyCompleteNonBYOM(vCtx, &state)
+					vCancel()
+					if sawBYOM {
+						state.BillingMode = "api"
+						state.Quotas = nil
+						agyVerifiedNonBYOM = false
+					} else {
+						agyVerifiedNonBYOM = okNonBYOM
+					}
+				}
+			}
+		}
+		if strings.EqualFold(state.BillingMode, "api") {
+			state.Quotas = nil
+			agyVerifiedNonBYOM = false
+		}
+	}
 
-	quotaCommit := s.applyQuotaAccessMatrix(&state, hostID, activeSet, now, skipWrites, deferCommit)
+	quotaCommit, agyScopeKey := s.applyQuotaAccessMatrix(
+		&state,
+		hostID,
+		activeSet,
+		now,
+		skipWrites,
+		deferCommit,
+		agyVerifiedNonBYOM,
+		agyVerifier,
+	)
 	if quotaCommit != nil {
 		deferredCommits = append(deferredCommits, quotaCommit)
 	}
 
-	if s.ledger != nil && !skipWrites && state.Cost != nil && state.Cost.HasSession {
+	// 8. Commit Agy matched speed invocations (if any).
+	if !skipWrites && evalRes.HasAgySpeedCommit && s.hookStore != nil {
+		if imStore, ok := s.hookStore.(port.InvocationMatchHookStore); ok {
+			sid := strings.TrimSpace(state.Workspace.SessionID)
+			cands := append([]port.InvocationMatchCandidate(nil), evalRes.AgyMatchedSpeed...)
+			latestInv := evalRes.AgyLatestInvNum
+			commitSpeed := func() {
+				_, _ = imStore.CommitMatchedInvocations("agy", sid, cands, latestInv, now)
+			}
+			if deferCommit {
+				deferredCommits = append(deferredCommits, commitSpeed)
+			} else {
+				commitSpeed()
+			}
+		}
+	}
+
+	// 9. Cost commit: CostResolver (v2 Outbox + CostState + CostLedger v2) or legacy direct LedgerStore fallback.
+	if s.costResolver != nil {
+		if !skipWrites && evalRes.CostCandidate.ShouldCommit && !evalRes.CostCandidate.RejectedByAncestry {
+			candCopy := evalRes.CostCandidate
+			commitCost := func() {
+				_, _, _ = s.costResolver.CommitCandidate(candCopy, now)
+			}
+			if deferCommit {
+				deferredCommits = append(deferredCommits, commitCost)
+			} else {
+				todayUSD, weekUSD, cErr := s.costResolver.CommitCandidate(candCopy, now)
+				if cErr == nil && state.Cost != nil {
+					state.Cost.TodayUSD = todayUSD
+					state.Cost.HasToday = true
+					state.Cost.WeekUSD = weekUSD
+					state.Cost.HasWeek = true
+				}
+			}
+		}
+	} else if s.ledger != nil && !skipWrites && state.Cost != nil && state.Cost.HasSession {
 		if _, wantCost := activeSet["cost"]; wantCost && (effProfile.ShowDailyEnabled() || effProfile.ShowWeeklyEnabled()) {
 			sid := strings.TrimSpace(state.Workspace.SessionID)
 			if sid == "" {
@@ -467,7 +768,60 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 		}
 	}
 
-	// Persist lightweight session snapshot for `agent-hud inspect` on non-smoke, writable renders.
+	// 10. Background sync triggers (strictly gated by Fail-Closed EffectiveNetworkPolicy & Agy !SawBYOM full-line gate).
+	if !skipWrites && !netPolicy.Offline && s.syncTrigger != nil {
+		// 10a. Pricing catalog auto-refresh when stale.
+		if netPolicy.PricingAutoRefresh && s.costResolver != nil && s.costResolver.catalogStore != nil {
+			refreshHours := effProfile.PricingRefreshHoursValue()
+			if s.costResolver.catalogStore.IsStale(now, refreshHours) {
+				pReq := port.BackgroundSyncRequest{
+					Target:              "pricing",
+					ConfigPath:          req.ConfigPath,
+					IsCLIExplicitConfig: req.IsCLIExplicitConfig,
+					CWD:                 cwd,
+					HostID:              hostID,
+				}
+				triggerPricing := func() { _ = s.syncTrigger.Trigger(pReq) }
+				if deferCommit {
+					deferredCommits = append(deferredCommits, triggerPricing)
+				} else {
+					triggerPricing()
+				}
+			}
+		}
+		// 10b. Agy subscription quota auto-sync (strictly requires verified !SawBYOM full-line proof!).
+		if hostID == "agy" && netPolicy.AgyAutoSync && agyVerifiedNonBYOM && !strings.EqualFold(state.BillingMode, "api") {
+			qReq := port.BackgroundSyncRequest{
+				Target:              "quota",
+				Scope:               agyScopeKey,
+				ConfigPath:          req.ConfigPath,
+				IsCLIExplicitConfig: req.IsCLIExplicitConfig,
+				CWD:                 cwd,
+				HostID:              "agy",
+			}
+			stateCheck := cloneCanonicalState(state)
+			verifier := agyVerifier
+			triggerQuota := func() {
+				// Re-verify live complete lines right before spawning Agy sync in case a BYOM line was appended!
+				if verifier != nil {
+					vCtx, vCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+					okNonBYOM, sawBYOM := verifier.VerifyAgyCompleteNonBYOM(vCtx, &stateCheck)
+					vCancel()
+					if sawBYOM || !okNonBYOM {
+						return
+					}
+				}
+				_ = s.syncTrigger.Trigger(qReq)
+			}
+			if deferCommit {
+				deferredCommits = append(deferredCommits, triggerQuota)
+			} else {
+				triggerQuota()
+			}
+		}
+	}
+
+	// 11. Persist lightweight session snapshot for `agent-hud inspect` on non-smoke, writable renders.
 	if s.sessionSnap != nil && !req.SkipSnapshot && !skipWrites {
 		snap := port.SessionSnapshot{
 			SchemaVersion:  1,
@@ -491,7 +845,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 		}
 	}
 
-	// 7. Build LayoutIR and attach config recovery notice if global/workspace JSONC was invalid.
+	// 12. Build LayoutIR and attach config recovery notice if global/workspace JSONC was invalid.
 	ir := s.builder.Build(state, effProfile, widthBudget)
 	if configRecoveredFromUndo {
 		notice := "Config error, recovered from undo backup. Run `agent-hud doctor --fix` to restore."
@@ -511,25 +865,45 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 		ir.Notice = notice
 	}
 
+	// Build Commit callback: dispatches non-blockingly through AsyncCommitQueue when configured,
+	// or executes inline when no queue is attached (e.g. direct unit tests).
+	commitKey := hostID + ":" + state.Workspace.SessionID
 	commitFn := func() {
-		for _, fn := range deferredCommits {
-			fn()
+		if len(deferredCommits) == 0 {
+			return
 		}
+		runAll := func() {
+			for _, fn := range deferredCommits {
+				fn()
+			}
+		}
+		if s.commitQueue != nil {
+			s.commitQueue.Enqueue(commitKey, func(_ context.Context) {
+				runAll()
+			})
+			return
+		}
+		runAll()
+	}
+
+	prep := port.PreparedRender{
+		NextActivityExpiryUnixMs: nextExpiryMs,
+		SessionStateRevision:     evalRes.CostCandidate.SessionStateRevision,
+		SessionSourceGen:         evalRes.CostCandidate.SessionSourceGen,
+		SessionLeafEntryID:       evalRes.CostCandidate.SessionLeafEntryID,
+		Commit:                   commitFn,
 	}
 
 	targetEmitter := s.selectEmitter(hostID, req.Format)
 	if targetEmitter == nil {
-		return port.PreparedRender{NextActivityExpiryUnixMs: nextExpiryMs, Commit: commitFn}, nil
+		return prep, nil
 	}
 	out, err := targetEmitter.Emit(ir, effProfile.EffectiveTheme(), widthBudget)
 	if err != nil {
-		return port.PreparedRender{NextActivityExpiryUnixMs: nextExpiryMs, Commit: commitFn}, nil
+		return prep, nil
 	}
-	return port.PreparedRender{
-		Output:                   out,
-		NextActivityExpiryUnixMs: nextExpiryMs,
-		Commit:                   commitFn,
-	}, nil
+	prep.Output = out
+	return prep, nil
 }
 
 func (s *RenderService) applyQuotaAccessMatrix(
@@ -539,11 +913,13 @@ func (s *RenderService) applyQuotaAccessMatrix(
 	now time.Time,
 	skipWrites bool,
 	deferCommit bool,
-) func() {
+	agyVerifiedNonBYOM bool,
+	agyVerifier agyCompleteNonBYOMVerifier,
+) (func(), string) {
 	// Agy strong/weak API/BYOM mode clears inline subscription buckets and forbids snapshot read/write.
 	if hostID == "agy" && strings.EqualFold(strings.TrimSpace(state.BillingMode), "api") {
 		state.Quotas = nil
-		return nil
+		return nil, ""
 	}
 
 	ttl := 5 * time.Minute
@@ -575,7 +951,7 @@ func (s *RenderService) applyQuotaAccessMatrix(
 	}
 
 	if s.quotaSnap == nil {
-		return nil
+		return nil, ""
 	}
 
 	emailHash := ""
@@ -584,12 +960,69 @@ func (s *RenderService) applyQuotaAccessMatrix(
 	}
 	scopeKey := hud.QuotaScopeKey(hostID, state.Model.Provider, state.Model.ID, state.BillingMode, emailHash)
 	if scopeKey == "" {
-		// Isolated API mode, unknown Agy billing mode, or third-party gateway: never read/write shared snapshots.
-		return nil
+		return nil, ""
 	}
 
+	// Agy named subscription snapshot write strictly requires verified !SawBYOM full-line transcript proof.
+	allowWrite := !skipWrites
+	if hostID == "agy" && !agyVerifiedNonBYOM {
+		allowWrite = false
+	}
+
+	// Preferred v2 lossless set-union arbitration path when QuotaSnapshotStore implements ArbitratedQuotaSnapshotStore.
+	if arbStore, ok := s.quotaSnap.(port.ArbitratedQuotaSnapshotStore); ok {
+		incomingObs := quotaBucketsToObservations(state.Quotas, state.QuotaObservedAtUnix, nowUnix)
+
+		// Load existing v2 bucket state and merge incoming observations in memory so EVERY non-isolated
+		// render frame immediately adopts the arbitrated winning buckets.
+		existingBuckets, hasExisting := arbStore.LoadArbitratedState(scopeKey, nowUTC)
+		if !hasExisting && hostID == "claude" && scopeKey == "provider-anthropic" {
+			existingBuckets, hasExisting = arbStore.LoadArbitratedState("claude", nowUTC)
+		}
+
+		if len(incomingObs) > 0 {
+			projected := projectMergedQuotaBuckets(existingBuckets, incomingObs, nowUnix, int64(ttl.Seconds()))
+			if len(projected) > 0 {
+				state.Quotas = projected
+			}
+			if allowWrite {
+				obsCopy := append([]hud.QuotaObservation(nil), incomingObs...)
+				stateCheck := cloneCanonicalState(*state)
+				commit := func() {
+					// Re-verify Agy live complete lines right before writing named subscription snapshot!
+					if hostID == "agy" && agyVerifier != nil {
+						vCtx, vCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+						okNonBYOM, sawBYOM := agyVerifier.VerifyAgyCompleteNonBYOM(vCtx, &stateCheck)
+						vCancel()
+						if sawBYOM || !okNonBYOM {
+							return
+						}
+					}
+					_, _ = arbStore.SaveArbitrated(scopeKey, obsCopy, nowUTC)
+				}
+				if deferCommit {
+					return commit, scopeKey
+				}
+				commit()
+			}
+			return nil, scopeKey
+		}
+
+		if _, wantQuota := activeSet["quota"]; wantQuota {
+			if fresh, ok := s.quotaSnap.LoadFresh(scopeKey, nowUTC); ok {
+				state.Quotas = fresh
+			} else if hostID == "claude" && scopeKey == "provider-anthropic" {
+				if fresh, ok := s.quotaSnap.LoadFresh("claude", nowUTC); ok {
+					state.Quotas = fresh
+				}
+			}
+		}
+		return nil, scopeKey
+	}
+
+	// Fallback legacy QuotaSnapshotStore path.
 	if len(state.Quotas) > 0 {
-		if !skipWrites {
+		if allowWrite {
 			obsAt := nowUTC
 			if state.QuotaObservedAtUnix > 0 {
 				obsAt = time.Unix(state.QuotaObservedAtUnix, 0).UTC()
@@ -602,11 +1035,11 @@ func (s *RenderService) applyQuotaAccessMatrix(
 				}
 			}
 			if deferCommit {
-				return commit
+				return commit, scopeKey
 			}
 			commit()
 		}
-		return nil
+		return nil, scopeKey
 	}
 
 	if _, wantQuota := activeSet["quota"]; wantQuota {
@@ -618,7 +1051,107 @@ func (s *RenderService) applyQuotaAccessMatrix(
 			}
 		}
 	}
-	return nil
+	return nil, scopeKey
+}
+
+func quotaBucketsToObservations(buckets []hud.QuotaBucket, observedAtUnix, nowUnix int64) []hud.QuotaObservation {
+	if len(buckets) == 0 {
+		return nil
+	}
+	out := make([]hud.QuotaObservation, 0, len(buckets))
+	for _, b := range buckets {
+		id := strings.TrimSpace(b.ID)
+		if id == "" {
+			continue
+		}
+		srcKind := hud.QuotaSourcePassive
+		if b.Authoritative {
+			srcKind = hud.QuotaSourceAuthoritative
+		} else if observedAtUnix > 0 {
+			srcKind = hud.QuotaSourceExplicit
+		}
+		resetSrc := b.ResetSource
+		effResetAt := b.ResetAtUnix
+		if resetSrc == "" {
+			if effResetAt > 0 {
+				resetSrc = "absolute"
+			} else if b.ResetInSec > 0 {
+				resetSrc = "relative"
+			}
+		}
+		if resetSrc == "relative" && observedAtUnix > 0 && b.ResetInSec > 0 && effResetAt == 0 {
+			effResetAt = observedAtUnix + b.ResetInSec
+		}
+		obs := hud.QuotaObservation{
+			BucketID:         id,
+			Label:            b.Label,
+			SourceKind:       srcKind,
+			ObservedAtUnix:   observedAtUnix,
+			SavedAtUnix:      nowUnix,
+			ResetSource:      resetSrc,
+			EffectiveResetAt: effResetAt,
+			UsedPct:          b.Ratio.UsedPct,
+			HasPct:           b.Ratio.HasPct,
+			LeftText:         b.Ratio.LeftText,
+			ResetInSec:       b.ResetInSec,
+		}
+		obs.ContentHash = hud.QuotaObservationContentHash(obs)
+		out = append(out, obs)
+	}
+	return out
+}
+
+func projectMergedQuotaBuckets(
+	existing map[string]hud.QuotaBucketState,
+	incoming []hud.QuotaObservation,
+	nowUnix int64,
+	ttlSec int64,
+) []hud.QuotaBucket {
+	byID := make(map[string]hud.QuotaBucketState, len(existing)+len(incoming))
+	for id, st := range existing {
+		stCopy := st
+		stCopy.Observations = append([]hud.QuotaObservation(nil), st.Observations...)
+		if st.ExpiredPassiveHashes != nil {
+			stCopy.ExpiredPassiveHashes = make(map[string]int64, len(st.ExpiredPassiveHashes))
+			for k, v := range st.ExpiredPassiveHashes {
+				stCopy.ExpiredPassiveHashes[k] = v
+			}
+		}
+		byID[id] = stCopy
+	}
+	for _, obs := range incoming {
+		st := byID[obs.BucketID]
+		// Reject replayed expired timeless passive observations recorded in ExpiredPassiveHashes.
+		if obs.SourceKind == hud.QuotaSourcePassive && obs.ObservedAtUnix == 0 && len(st.ExpiredPassiveHashes) > 0 {
+			pf := hud.QuotaObservationPassiveFingerprint(obs)
+			if expAt, blocked := st.ExpiredPassiveHashes[pf]; blocked && nowUnix-expAt <= hud.QuotaExpiredPassiveRetention {
+				continue
+			}
+		}
+		st.Observations = append(st.Observations, obs)
+		byID[obs.BucketID] = st
+	}
+
+	var projected []hud.QuotaBucket
+	for id, st := range byID {
+		tolSec := hud.QuotaClusterToleranceSec(id)
+		bounded := hud.BoundQuotaObservations(st.Observations, nowUnix, ttlSec, tolSec)
+		if b, ok := hud.ProjectQuotaBucket(bounded, nowUnix, ttlSec, tolSec); ok {
+			projected = append(projected, b)
+		}
+	}
+	// Deterministic bucket order.
+	for i := 1; i < len(projected); i++ {
+		for j := i; j > 0; j-- {
+			oi, oj := hud.QuotaBucketOrder(projected[j-1].ID), hud.QuotaBucketOrder(projected[j].ID)
+			if oj < oi || (oj == oi && projected[j].ID < projected[j-1].ID) {
+				projected[j-1], projected[j] = projected[j], projected[j-1]
+			} else {
+				break
+			}
+		}
+	}
+	return projected
 }
 
 func saveQuotaWithObserved(store port.QuotaSnapshotStore, scopeKey string, quotas []hud.QuotaBucket, observedAt, now time.Time) {
@@ -629,6 +1162,25 @@ func saveQuotaWithObserved(store port.QuotaSnapshotStore, scopeKey string, quota
 	_ = store.Save(scopeKey, quotas, now)
 }
 
+func needsTranscriptForCost(state hud.CanonicalState, effProfile config.Profile) bool {
+	costMode := strings.ToLower(strings.TrimSpace(effProfile.Cost.Source))
+	if costMode == "calculate" {
+		return true
+	}
+	if state.Cost == nil || !state.Cost.HasSession {
+		return true
+	}
+	if len(effProfile.Pricing.ChannelMultipliers) > 0 {
+		return true
+	}
+	for _, ov := range effProfile.Pricing.Overrides {
+		if ov.Input != nil || ov.Output != nil || ov.CacheRead != nil || ov.CacheWrite5m != nil || ov.CacheWrite1h != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func shouldConditionallyRunTranscript(
 	hostID string,
 	state hud.CanonicalState,
@@ -637,17 +1189,24 @@ func shouldConditionallyRunTranscript(
 	widthBudget int,
 ) bool {
 	hasSource := strings.TrimSpace(state.Workspace.TranscriptPath) != "" ||
-		(hostID == "agy" && strings.TrimSpace(state.Workspace.SessionID) != "")
+		(hostID == "agy" && strings.TrimSpace(state.Workspace.SessionID) != "") ||
+		(hostID == "codex" && strings.TrimSpace(state.Workspace.SessionID) != "")
 	if !hasSource {
 		return false
 	}
 	if hostID == "agy" {
+		// Layout-independent Agy !SawBYOM gate: whenever quota segment is active OR stdin carries inline quota buckets,
+		// transcript MUST run to verify !SawBYOM before allowing subscription display/write/sync!
+		_, wantQuota := activeSet["quota"]
+		if !strings.EqualFold(strings.TrimSpace(state.BillingMode), "api") && (wantQuota || len(state.Quotas) > 0) {
+			return true
+		}
 		if _, wantCtx := activeSet["context"]; wantCtx && (state.Context.Used == 0 || state.Context.Limit == 0) {
 			return true
 		}
-		if _, wantQuota := activeSet["quota"]; wantQuota && strings.TrimSpace(state.BillingMode) == "" {
-			return true
-		}
+	}
+	if _, wantCost := activeSet["cost"]; wantCost && needsTranscriptForCost(state, effProfile) {
+		return true
 	}
 	if hostID == "claude" && !effProfile.IsNarrow(widthBudget) {
 		if _, wantModel := activeSet["model"]; wantModel &&
@@ -671,6 +1230,9 @@ func applyContextWindowFallback(state *hud.CanonicalState) {
 		if lim > 0 {
 			state.Context.Limit = lim
 			state.Context.HasLimit = true
+			if state.Context.LimitSource == "" {
+				state.Context.LimitSource = "builtin"
+			}
 		}
 	}
 	if state.Context.Limit > 0 && !state.Context.HasPct {
@@ -680,6 +1242,9 @@ func applyContextWindowFallback(state *hud.CanonicalState) {
 		}
 		state.Context.UsedPct = math.Round(pct*10) / 10
 		state.Context.HasPct = true
+		if state.Context.PctSource == "" {
+			state.Context.PctSource = "derived"
+		}
 	}
 	if state.Context.Unit == "" {
 		state.Context.Unit = "tokens"
@@ -717,8 +1282,6 @@ func hasAnyCustomActive(specs map[string]config.CustomSegmentSpec, active map[st
 	return false
 }
 
-// cloneStateForCollector passes only read-only value input context to each collector goroutine
-// so unrelated collectors never carry stale pointer output fields (like Tokens) back into mergeCollectorResult.
 func cloneStateForCollector(s hud.CanonicalState) hud.CanonicalState {
 	return hud.CanonicalState{
 		HostID:      s.HostID,
