@@ -45,6 +45,7 @@ type RenderRequest struct {
 	SkipSnapshot        bool   // When true (e.g. doctor smoke render), skips persisting SessionSnapshot
 	ReadOnly            bool   // When true (e.g. doctor), disables all disk writes, custom segment execs, and background refreshes
 	Offline             bool   // When true, enforces fail-closed offline policy for this render pass
+	GatewayHost         string // Optional allowlisted gateway hostname override (e.g. from Pi IPC)
 }
 
 // RenderUseCase renders a normalized HUD statusline for a host.
@@ -52,10 +53,13 @@ type RenderUseCase interface {
 	Render(ctx context.Context, req RenderRequest) ([]byte, error)
 }
 
-// RenderResult carries rendered output bytes together with render-derived scheduling metadata.
+// RenderResult carries rendered output bytes together with render-derived scheduling and session revision metadata.
 type RenderResult struct {
 	Output                   []byte
 	NextActivityExpiryUnixMs int64
+	SessionStateRevision     uint64
+	SessionSourceGen         uint64
+	SessionLeafEntryID       string
 }
 
 // RenderWithMetaUseCase is an optional non-breaking extension of RenderUseCase that returns
@@ -69,6 +73,9 @@ type RenderWithMetaUseCase interface {
 type PreparedRender struct {
 	Output                   []byte
 	NextActivityExpiryUnixMs int64
+	SessionStateRevision     uint64
+	SessionSourceGen         uint64
+	SessionLeafEntryID       string
 	Commit                   func()
 }
 

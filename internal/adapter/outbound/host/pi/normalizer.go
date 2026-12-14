@@ -140,6 +140,73 @@ type payload struct {
 	RateLimitHeaders      map[string]string `json:"rate_limit_headers"`
 	RateLimitObservedAtMs int64             `json:"rate_limit_observed_at_ms"`
 	GatewayHost           string            `json:"gateway_host"`
+
+	Speed       *piSpeedPayload                   `json:"speed"`
+	ModelUsage  map[string]piModelUsagePayload    `json:"model_usage"`
+	BranchProof *hud.PiBranchProof                `json:"branch_proof"`
+}
+
+type piSpeedPayload struct {
+	CurrentTokSec     float64             `json:"currentTokSec"`
+	CurrentProvenance hud.SpeedProvenance `json:"currentProvenance"`
+	SessionAvgTokSec  float64             `json:"sessionAvgTokSec"`
+	SampleCount       int                 `json:"sampleCount"`
+	TTFTMs            int64               `json:"ttftMs"`
+	TTFTProvenance    hud.SpeedProvenance `json:"ttftProvenance"`
+	InFlight          bool                `json:"inFlight"`
+	InFlightStartMs   int64               `json:"inFlightStartMs"`
+}
+
+type piTokenVectorPayload struct {
+	UncachedInput int64 `json:"uncachedInput"`
+	Output        int64 `json:"output"`
+	CacheRead     int64 `json:"cacheRead"`
+	CacheWrite5m  int64 `json:"cacheWrite5m"`
+	CacheWrite1h  int64 `json:"cacheWrite1h"`
+	// Snake-case fallbacks for forward/external compatibility.
+	UncachedInputSn int64 `json:"uncached_input"`
+	CacheReadSn     int64 `json:"cache_read"`
+	CacheWrite5mSn  int64 `json:"cache_write_5m"`
+	CacheWrite1hSn  int64 `json:"cache_write_1h"`
+}
+
+func (v piTokenVectorPayload) toDomain() hud.TokenPricingVector {
+	uncached := v.UncachedInput
+	if uncached == 0 {
+		uncached = v.UncachedInputSn
+	}
+	cacheRead := v.CacheRead
+	if cacheRead == 0 {
+		cacheRead = v.CacheReadSn
+	}
+	cw5m := v.CacheWrite5m
+	if cw5m == 0 {
+		cw5m = v.CacheWrite5mSn
+	}
+	cw1h := v.CacheWrite1h
+	if cw1h == 0 {
+		cw1h = v.CacheWrite1hSn
+	}
+	return hud.TokenPricingVector{
+		UncachedInput: maxInt64(0, uncached),
+		Output:        maxInt64(0, v.Output),
+		CacheRead:     maxInt64(0, cacheRead),
+		CacheWrite5m:  maxInt64(0, cw5m),
+		CacheWrite1h:  maxInt64(0, cw1h),
+	}
+}
+
+type piModelUsagePayload struct {
+	Normal        piTokenVectorPayload `json:"normal"`
+	LongContext   piTokenVectorPayload `json:"longContext"`
+	LongContextSn piTokenVectorPayload `json:"long_context"`
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 // Normalize translates Pi JSON payload and allowlisted rate-limit headers into CanonicalState.
@@ -295,8 +362,84 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 			state.Cost = &hud.CostInfo{
 				SessionUSD: *p.Usage.TotalCostUSD,
 				HasSession: true,
+				Source:     "host",
+				TrustTier:  3,
 			}
 		}
+	}
+
+	// Unified SpeedInfo (prefers structured payload.speed, falls back cleanly to legacy usage.speed_tok_sec).
+	if p.Speed != nil && (p.Speed.CurrentTokSec > 0 || p.Speed.SessionAvgTokSec > 0 || p.Speed.TTFTMs > 0) {
+		ttftProv := p.Speed.TTFTProvenance
+		if ttftProv == "" {
+			if p.Speed.TTFTMs > 0 {
+				ttftProv = hud.SpeedProvenanceMeasured
+			} else {
+				ttftProv = hud.SpeedProvenanceUnavailable
+			}
+		}
+		curProv := p.Speed.CurrentProvenance
+		if curProv == "" && p.Speed.CurrentTokSec > 0 {
+			curProv = hud.SpeedProvenanceMeasured
+		}
+		state.Speed = &hud.SpeedInfo{
+			CurrentTokSec:     p.Speed.CurrentTokSec,
+			CurrentProvenance: curProv,
+			SessionAvgTokSec:  p.Speed.SessionAvgTokSec,
+			SampleCount:       p.Speed.SampleCount,
+			TTFTMs:            p.Speed.TTFTMs,
+			TTFTProvenance:    ttftProv,
+			InFlight:          p.Speed.InFlight,
+			InFlightStartMs:   p.Speed.InFlightStartMs,
+		}
+		if p.Speed.CurrentTokSec > 0 {
+			if state.Tokens == nil {
+				state.Tokens = &hud.TokenStats{}
+			}
+			state.Tokens.SpeedTokSec = p.Speed.CurrentTokSec
+		}
+	} else if p.Usage != nil && p.Usage.SpeedTokSec > 0 && !math.IsNaN(p.Usage.SpeedTokSec) && !math.IsInf(p.Usage.SpeedTokSec, 0) {
+		state.Speed = &hud.SpeedInfo{
+			CurrentTokSec:     p.Usage.SpeedTokSec,
+			CurrentProvenance: hud.SpeedProvenanceEstimated,
+			TTFTMs:            0,
+			TTFTProvenance:    hud.SpeedProvenanceUnavailable,
+		}
+	}
+
+	// 10-dimensional dual-bucket per-model usage from Pi's refreshUsageFromBranch.
+	if len(p.ModelUsage) > 0 {
+		mu := make(map[string]hud.ModelTokenUsage, len(p.ModelUsage))
+		for rawModel, entry := range p.ModelUsage {
+			m := strings.TrimSpace(rawModel)
+			if m == "" {
+				continue
+			}
+			normVec := entry.Normal.toDomain()
+			lcVec := entry.LongContext.toDomain()
+			if lcVec.IsZero() {
+				lcVec = entry.LongContextSn.toDomain()
+			}
+			combined := hud.ModelTokenUsage{
+				Normal:      normVec,
+				LongContext: lcVec,
+			}
+			if !combined.IsZero() {
+				mu[m] = combined
+			}
+		}
+		if len(mu) > 0 {
+			state.ModelUsage = mu
+		}
+	}
+
+	// Pi forward/reverse session-tree ancestry proof for CostResolver revision/fork adjudication.
+	if p.BranchProof != nil {
+		bp := *p.BranchProof
+		if len(p.BranchProof.RecentAncestorIDs) > 0 {
+			bp.RecentAncestorIDs = append([]string(nil), p.BranchProof.RecentAncestorIDs...)
+		}
+		state.BranchProof = &bp
 	}
 
 	// Duration

@@ -115,4 +115,30 @@ func TestHookServiceAgyProtojsonFullyIdleAndMCPClassification(t *testing.T) {
 	if stCleared.PendingConfirm {
 		t.Fatalf("expected PendingConfirm cleared on subsequent pre-tool")
 	}
+
+	// 7. Agy PreInvocation / PostInvocation parse invocationNum, initialNumSteps, stepIdx, and error into Invocations.
+	t0 := now.Add(10 * time.Second)
+	t1 := now.Add(14 * time.Second)
+	svcInv := app.NewHookService(store, func() time.Time { return t0 })
+	svcInv.Handle(context.Background(), "agy", "pre-invocation", []byte(`{
+		"conversationId": "conv-inv",
+		"invocationNum": 0,
+		"initialNumSteps": 0,
+		"stepIdx": 0
+	}`))
+	svcInvEnd := app.NewHookService(store, func() time.Time { return t1 })
+	svcInvEnd.Handle(context.Background(), "agy", "post-invocation", []byte(`{
+		"conversationId": "conv-inv",
+		"invocationNum": 0,
+		"initialNumSteps": 0,
+		"error": null
+	}`))
+	stInv, ok := store.LoadFresh("agy", "conv-inv", t1)
+	if !ok || len(stInv.Invocations) != 1 {
+		t.Fatalf("expected 1 recorded Agy invocation window, got ok=%v inv=%+v", ok, stInv.Invocations)
+	}
+	w := stInv.Invocations[0]
+	if w.InvocationNum != 0 || w.InitialNumSteps != 0 || w.StartedAtMs != t0.UnixMilli() || w.EndedAtMs != t1.UnixMilli() || w.HasError {
+		t.Fatalf("unexpected Agy invocation window: %+v", w)
+	}
 }

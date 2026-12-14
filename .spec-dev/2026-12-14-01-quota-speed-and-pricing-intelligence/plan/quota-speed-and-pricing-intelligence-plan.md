@@ -420,7 +420,7 @@
   - `adapters/pi/state.ts` 产出 `speed`、`model_usage`（`normal`/`long_context`）、`branch_proof`（`{baseStateRevision, baseLeafEntryId, leafEntryId, branchDepth, branchPathHash, recentAncestorIds, baseLeafFoundAtDepth, baseLeafPrefixHash, branchScanComplete, targetIsBaseAncestor, reverseScanComplete}`）
   - `host/pi.Normalizer` 解析上述扩展字段并向后兼容旧 `usage.speed_tok_sec`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `internal/adapter/outbound/storage/cache/hook_invocation_match_test.go` 直接映射 Agy Scenario：
     - `TestHookStoreCommitMatchedInvocationsBatch2To66ProtectsZeroAndSealsPermanentGap`：70 轮会话含 `invocationNum=0` 已结算、调用 1 永久丢失，分别测试逐次提交与**单批同时提交调用 2–66**（65 条）后重放调用 1 与早期已结算调用 → 两种方式均精准累计 66 条（不跳过 2–34）、随后封闭调用 1 永久缺口使乱序集合 `<= 64`、迟到调用 1 与重放零重复累加；开放上界时间护栏 `[StartedAtMs-1000, EndedAtMs+5000]` 拒绝歧义样本与子代理步。
   - `adapters/pi/__tests__/phase2_telemetry_branch.test.ts` 直接映射 Pi Scenarios：
@@ -429,23 +429,23 @@
     - 跨越 64/65/80/1000 节点同分支前进时产出 `baseLeafFoundAtDepth == baseDepth && baseLeafPrefixHash == baseHash && branchScanComplete == true`；回退旧祖先（`R→A→B` 回 `R→A`）通过反向 `getBranch(baseLeafEntryId)` 产出 `targetIsBaseAncestor == true && reverseScanComplete == true`；真分叉（`R→C`）产出 `baseLeafFoundAtDepth == -1 && targetIsBaseAncestor == false && reverseScanComplete == true`；监听 `session_start`/`session_tree` 维护 `sessionGeneration`。
   - `internal/adapter/outbound/host/pi/phase2_normalizer_test.go`：验证 Go Normalizer 完整解析 Pi 新载荷（含 `branch_proof`、`model_usage`、`speed`、`gatewayHost`）并兼容旧 `usage.speed_tok_sec`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/outbound/storage/cache ./internal/adapter/outbound/host/pi -run "TestHookStoreCommitMatchedInvocations|TestPiNormalizerPhase2" && node --test adapters/pi/__tests__/phase2_telemetry_branch.test.ts`
   预期：编译/断言失败（`CommitMatchedInvocations`、Pi 分支证明与新载荷解析尚未实现）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 更新 `internal/app/hook_service.go` 解析 Agy `invocationNum`/`initialNumSteps`/`stepIdx` 并记录调用起止时间窗口与 `InitialNumSteps`。
   - 在 `internal/adapter/outbound/storage/cache/hook_store.go` 实现 `CommitMatchedInvocations`（新会话 `MatchedHighWatermark = -1`，锁内先将候选按 `invocationNum` 升序逐条匹配并连续推进水位，全部处理完后再用 `latestObservedInvNum - 32` 封永久缺口并清理 `<= MatchedHighWatermark`）。
   - 更新 `adapters/pi/{state.ts,extension.ts,client.ts}`、`internal/adapter/inbound/daemon/{protocol.go,server.go}` 与 `internal/adapter/outbound/host/pi/normalizer.go` 完成全部速度、逐条消息 200k 分类、正/反向分支祖先证明与白名单 IPC 透传（同步验证 `pi_embed.go` 资产同步）。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/adapter/outbound/storage/cache ./internal/app ./internal/adapter/outbound/host/pi ./internal/adapter/inbound/daemon -run "TestHookStoreCommitMatchedInvocations|TestHookService|TestPiNormalizerPhase2" && node --test adapters/pi/__tests__/*.test.ts && go vet ./...`
   预期：Go 与 Node 测试全部通过，`go vet` 零告警。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T08): add Agy invocation-range hook matching and Pi branch-proof speed/usage IPC alignment"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：TestHookStoreCommitMatchedInvocationsBatch2To66ProtectsZeroAndSealsPermanentGap / TestPiNormalizerPhase2SpeedModelUsageBranchProofAndLegacyFallback / phase2_telemetry_branch.test.ts | 红：CommitMatchedInvocations、hud.MatchAgyInvocationSteps、PiBranchProof 及 Pi TS 速度/分支证明尚未实现 | 绿：T08 提交（7 passed across 6 Go packages 含 PiEmbed 与 AST 边界检查，18/18 Node 测试全通过，go vet 零告警）
 
 ---
 

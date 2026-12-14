@@ -1,6 +1,17 @@
+import { createHash } from "node:crypto";
+
 const MAX_TRACKED_TOOLS = 20;
 const MAX_COUNTED_IDS = 512;
 const REDACT_MAX_LEN = 48;
+
+const LONG_CONTEXT_THRESHOLD = 200_000;
+const MAX_MODEL_USAGE_ENTRIES = 32;
+const MAX_RECENT_ANCESTORS = 64;
+const MAX_SPEED_SAMPLES = 256;
+const SPEED_MIN_DENOM_MS = 500;
+const SPEED_MAX_SPAN_MS = 15 * 60 * 1000;
+const SPEED_SLIDING_WINDOW_MS = 3000;
+const MAX_PAYLOAD_BYTES = 60 * 1024;
 
 const ALLOWLIST_PREFIXES = [
   "anthropic-ratelimit-",
@@ -75,6 +86,51 @@ export function filterRateLimitHeaders(
   return out;
 }
 
+type SpeedProvenance = "measured" | "estimated" | "unavailable";
+
+interface SpeedSample {
+  outputTokens: number;
+  effectiveGenMs: number;
+  spanMs: number;
+  ttftMs: number;
+  ttftProvenance: SpeedProvenance;
+  provenance: SpeedProvenance;
+  completedAtMs: number;
+}
+
+interface LiveStreamMeasurement {
+  tokSec: number;
+  provenance: SpeedProvenance;
+  observedAtMs: number;
+}
+
+interface TokenPricingVector {
+  uncachedInput: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite5m: number;
+  cacheWrite1h?: number;
+}
+
+interface ModelTokenUsageEntry {
+  normal: TokenPricingVector;
+  longContext: TokenPricingVector;
+}
+
+export interface PiBranchProof {
+  baseStateRevision: number;
+  baseLeafEntryId: string;
+  leafEntryId: string;
+  branchDepth: number;
+  branchPathHash: string;
+  recentAncestorIds: string[];
+  baseLeafFoundAtDepth: number;
+  baseLeafPrefixHash: string;
+  branchScanComplete: boolean;
+  targetIsBaseAncestor: boolean;
+  reverseScanComplete: boolean;
+}
+
 interface ToolEntry {
   id: string;
   name: string;
@@ -101,6 +157,46 @@ interface ContextSnapshot {
   usedPercentage: number | null;
 }
 
+function stepBranchHash(prevHash: string, entryId: string): string {
+  return createHash("sha256").update(`${prevHash}\0${entryId}`, "utf8").digest("hex").slice(0, 24);
+}
+
+function extractSafeGatewayHost(raw: string | undefined): string {
+  if (!raw || typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  try {
+    const urlStr = trimmed.includes("://") ? trimmed : `https://${trimmed}`;
+    const u = new URL(urlStr);
+    return (u.hostname || "").trim().toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+function emptyTokenVector(): TokenPricingVector {
+  return { uncachedInput: 0, output: 0, cacheRead: 0, cacheWrite5m: 0 };
+}
+
+function isTokenVectorZero(v: TokenPricingVector): boolean {
+  return v.uncachedInput === 0 && v.output === 0 && v.cacheRead === 0 && v.cacheWrite5m === 0 && (v.cacheWrite1h ?? 0) === 0;
+}
+
+function totalTokensInEntry(e: ModelTokenUsageEntry): number {
+  return (
+    e.normal.uncachedInput +
+    e.normal.output +
+    e.normal.cacheRead +
+    e.normal.cacheWrite5m +
+    (e.normal.cacheWrite1h ?? 0) +
+    e.longContext.uncachedInput +
+    e.longContext.output +
+    e.longContext.cacheRead +
+    e.longContext.cacheWrite5m +
+    (e.longContext.cacheWrite1h ?? 0)
+  );
+}
+
 /**
  * Pure in-memory session telemetry aggregator for Pi.
  * Zero disk I/O and zero subprocesses; produces JSON matching Go host/pi.Normalizer.
@@ -113,6 +209,7 @@ export class PiSessionState {
   cwd = "";
   sessionStartMs: number;
   hostVersion = "";
+  gatewayHost = "";
 
   runState: "ready" | "working" | "confirm" = "ready";
   pendingConfirmations = 0;
@@ -148,8 +245,30 @@ export class PiSessionState {
   private countedCompletedIds: string[] = [];
   private countedCompletedSet = new Set<string>();
 
+  // Real-time streaming speed & TTFT telemetry state.
+  private hasTurnStart = false;
+  private turnStartMs = 0;
+  private streamInFlight = false;
   private streamStartMs = 0;
+  private streamFirstTokenMs = 0;
+  private streamTtftMs = 0;
+  private streamTtftProvenance: SpeedProvenance = "unavailable";
   private streamChars = 0;
+  private streamOutputWatermark = 0;
+  private streamHasTrueDelta = false;
+  private streamWindow: Array<{ tsMs: number; outTok: number }> = [];
+  private liveSpeed: LiveStreamMeasurement | undefined = undefined;
+  private speedSamples: SpeedSample[] = [];
+
+  // Per-model 10-dim dual-bucket usage (rebuilt solely in refreshUsageFromBranch).
+  private modelUsage = new Map<string, ModelTokenUsageEntry>();
+
+  // Daemon-acknowledged monotonic session revision & forward/reverse branch ancestry proof.
+  private baseStateRevision = 0;
+  private baseSourceGen = 0;
+  private baseLeafEntryId = "";
+  private branchProof: PiBranchProof | null = null;
+
   private tools: ToolEntry[] = [];
   private rateLimitStatus: number | undefined = undefined;
   private rateLimitHeaders: Record<string, string> | undefined = undefined;
@@ -160,7 +279,32 @@ export class PiSessionState {
     this.sessionStartMs = this.nowFn();
   }
 
+  /** Synchronizes the daemon-committed monotonic session revision & leaf anchor. */
+  syncDaemonSessionRevision(stateRevision: number, sourceGen: number, leafEntryId: string): void {
+    if (typeof stateRevision === "number" && stateRevision > this.baseStateRevision) {
+      this.baseStateRevision = stateRevision;
+      if (typeof sourceGen === "number" && sourceGen > 0) {
+        this.baseSourceGen = sourceGen;
+      }
+      if (typeof leafEntryId === "string" && leafEntryId.trim() !== "") {
+        this.baseLeafEntryId = leafEntryId.trim();
+      }
+    } else if (
+      typeof stateRevision === "number" &&
+      stateRevision === this.baseStateRevision &&
+      this.baseLeafEntryId === "" &&
+      typeof leafEntryId === "string" &&
+      leafEntryId.trim() !== ""
+    ) {
+      this.baseLeafEntryId = leafEntryId.trim();
+      if (typeof sourceGen === "number" && sourceGen > 0) {
+        this.baseSourceGen = sourceGen;
+      }
+    }
+  }
+
   resetForSession(ctx: any, pi: any): void {
+    const prevSessionId = this.sessionId;
     this.sessionStartMs = this.nowFn();
     this.runState = "ready";
     this.agentWorking = false;
@@ -173,11 +317,43 @@ export class PiSessionState {
     this.agentsCompleted = 0;
     this.countedCompletedIds = [];
     this.countedCompletedSet.clear();
-    this.streamStartMs = 0;
-    this.streamChars = 0;
+    this.resetStreamState();
+    this.speedSamples = [];
     this.speedTokSec = 0;
+    this.modelUsage.clear();
+    this.branchProof = null;
     this.clearRateLimitCache();
+
+    // Determine whether we switched to a brand-new session ID; reset daemon base revision if so.
+    let nextSid = "";
+    try {
+      const sid = ctx?.sessionManager?.getSessionId?.();
+      if (typeof sid === "string") nextSid = sid;
+    } catch {
+      /* ignore */
+    }
+    if (nextSid !== prevSessionId) {
+      this.baseStateRevision = 0;
+      this.baseSourceGen = 0;
+      this.baseLeafEntryId = "";
+    }
+
     this.hydrateFromContext(ctx, pi);
+  }
+
+  private resetStreamState(): void {
+    this.hasTurnStart = false;
+    this.turnStartMs = 0;
+    this.streamInFlight = false;
+    this.streamStartMs = 0;
+    this.streamFirstTokenMs = 0;
+    this.streamTtftMs = 0;
+    this.streamTtftProvenance = "unavailable";
+    this.streamChars = 0;
+    this.streamOutputWatermark = 0;
+    this.streamHasTrueDelta = false;
+    this.streamWindow = [];
+    this.liveSpeed = undefined;
   }
 
   hydrateFromContext(ctx: any, pi: any): void {
@@ -237,6 +413,10 @@ export class PiSessionState {
     }
   }
 
+  /**
+   * Single authoritative rebuild of session token totals, per-message >200k dual-bucket model_usage,
+   * and forward/reverse branch ancestry proof directly from Pi's active sessionManager.getBranch().
+   */
   refreshUsageFromBranch(ctx: any): void {
     let input = 0;
     let output = 0;
@@ -247,15 +427,41 @@ export class PiSessionState {
     let hasCost = false;
     let compactions = 0;
 
+    const nextModelUsage = new Map<string, ModelTokenUsageEntry>();
+    let branchProof: PiBranchProof | null = null;
+
     try {
-      const branch = ctx?.sessionManager?.getBranch?.();
+      const sm = ctx?.sessionManager;
+      const branch = sm?.getBranch?.();
       if (Array.isArray(branch)) {
-        for (const entry of branch) {
+        const entryIds: string[] = [];
+        let pathHash = "";
+        let depth = 0;
+        let baseLeafFoundAtDepth = -1;
+        let baseLeafPrefixHash = "";
+
+        for (let idx = 0; idx < branch.length; idx++) {
+          const entry = branch[idx];
           if (!entry || typeof entry !== "object") continue;
+
+          const entryId =
+            typeof entry.id === "string" && entry.id.trim() !== ""
+              ? entry.id.trim()
+              : `idx-${idx}`;
+          depth++;
+          pathHash = stepBranchHash(pathHash, entryId);
+          entryIds.push(entryId);
+
+          if (this.baseLeafEntryId !== "" && entryId === this.baseLeafEntryId) {
+            baseLeafFoundAtDepth = depth;
+            baseLeafPrefixHash = pathHash;
+          }
+
           if (entry.type === "compaction") {
             compactions++;
             continue;
           }
+
           const usage =
             entry.type === "message" && entry.message?.role === "assistant"
               ? entry.message.usage
@@ -263,21 +469,114 @@ export class PiSessionState {
                 ? entry.usage
                 : undefined;
           if (!usage || typeof usage !== "object") continue;
-          if (typeof usage.input === "number") input += usage.input;
-          if (typeof usage.output === "number") output += usage.output;
-          if (typeof usage.cacheRead === "number") cacheRead += usage.cacheRead;
-          if (typeof usage.cacheWrite === "number") cacheWrite += usage.cacheWrite;
-          if (typeof usage.totalTokens === "number") {
+
+          const uIn = typeof usage.input === "number" && usage.input > 0 ? usage.input : 0;
+          const uOut = typeof usage.output === "number" && usage.output > 0 ? usage.output : 0;
+          const uCR = typeof usage.cacheRead === "number" && usage.cacheRead > 0 ? usage.cacheRead : 0;
+          const uCW = typeof usage.cacheWrite === "number" && usage.cacheWrite > 0 ? usage.cacheWrite : 0;
+          const uCW5m = typeof usage.cacheWrite5m === "number" && usage.cacheWrite5m > 0 ? usage.cacheWrite5m : uCW;
+          const uCW1h = typeof usage.cacheWrite1h === "number" && usage.cacheWrite1h > 0 ? usage.cacheWrite1h : 0;
+
+          input += uIn;
+          output += uOut;
+          cacheRead += uCR;
+          cacheWrite += uCW5m + uCW1h;
+          if (typeof usage.totalTokens === "number" && usage.totalTokens > 0) {
             total += usage.totalTokens;
           }
           if (typeof usage.cost?.total === "number") {
             cost += usage.cost.total;
             hasCost = true;
           }
+
+          // Classify EACH assistant message individually against >200,000 prompt threshold.
+          const msgModel =
+            (typeof entry.message?.model === "string" && entry.message.model.trim()) ||
+            (typeof entry.model === "string" && entry.model.trim()) ||
+            this.model.id;
+          if (msgModel) {
+            let bucket = nextModelUsage.get(msgModel);
+            if (!bucket) {
+              bucket = { normal: emptyTokenVector(), longContext: emptyTokenVector() };
+              nextModelUsage.set(msgModel, bucket);
+            }
+            const promptTokens = uIn + uCR + uCW5m + uCW1h;
+            const target = promptTokens > LONG_CONTEXT_THRESHOLD ? bucket.longContext : bucket.normal;
+            target.uncachedInput += uIn;
+            target.output += uOut;
+            target.cacheRead += uCR;
+            target.cacheWrite5m += uCW5m;
+            if (uCW1h > 0) {
+              target.cacheWrite1h = (target.cacheWrite1h ?? 0) + uCW1h;
+            }
+          }
+        }
+
+        const leafEntryId = entryIds.length > 0 ? entryIds[entryIds.length - 1]! : "";
+        const recentAncestorIds =
+          entryIds.length > MAX_RECENT_ANCESTORS
+            ? entryIds.slice(entryIds.length - MAX_RECENT_ANCESTORS)
+            : entryIds;
+
+        // Reverse scan via official getBranch(baseLeafEntryId) when baseLeaf is NOT on current branch.
+        let targetIsBaseAncestor = false;
+        let reverseScanComplete = false;
+        if (baseLeafFoundAtDepth === -1 && this.baseLeafEntryId !== "" && typeof sm?.getBranch === "function") {
+          try {
+            const revBranch = sm.getBranch(this.baseLeafEntryId);
+            if (Array.isArray(revBranch) && revBranch.length > 0) {
+              let revHash = "";
+              for (let rIdx = 0; rIdx < revBranch.length; rIdx++) {
+                const rEntry = revBranch[rIdx];
+                if (!rEntry || typeof rEntry !== "object") continue;
+                const rId =
+                  typeof rEntry.id === "string" && rEntry.id.trim() !== ""
+                    ? rEntry.id.trim()
+                    : `idx-${rIdx}`;
+                revHash = stepBranchHash(revHash, rId);
+                if (leafEntryId !== "" && rId === leafEntryId && revHash === pathHash) {
+                  targetIsBaseAncestor = true;
+                  break;
+                }
+              }
+              reverseScanComplete = true;
+            }
+          } catch {
+            reverseScanComplete = false;
+          }
+        }
+
+        if (depth > 0 || this.baseStateRevision > 0 || this.baseLeafEntryId !== "") {
+          branchProof = {
+            baseStateRevision: this.baseStateRevision,
+            baseLeafEntryId: this.baseLeafEntryId,
+            leafEntryId,
+            branchDepth: depth,
+            branchPathHash: pathHash,
+            recentAncestorIds,
+            baseLeafFoundAtDepth,
+            baseLeafPrefixHash,
+            branchScanComplete: true,
+            targetIsBaseAncestor,
+            reverseScanComplete,
+          };
         }
       }
     } catch {
       /* ignore */
+    }
+
+    // Cap modelUsage to MAX_MODEL_USAGE_ENTRIES (32) keeping highest-token models and active model.
+    if (nextModelUsage.size > MAX_MODEL_USAGE_ENTRIES) {
+      const sorted = Array.from(nextModelUsage.entries()).sort((a, b) => {
+        if (a[0] === this.model.id) return -1;
+        if (b[0] === this.model.id) return 1;
+        return totalTokensInEntry(b[1]) - totalTokensInEntry(a[1]);
+      });
+      nextModelUsage.clear();
+      for (const [k, v] of sorted.slice(0, MAX_MODEL_USAGE_ENTRIES)) {
+        nextModelUsage.set(k, v);
+      }
     }
 
     this.inputTokens = input;
@@ -288,6 +587,8 @@ export class PiSessionState {
     this.totalCostUsd = cost;
     this.hasCost = hasCost;
     this.compactions = compactions;
+    this.modelUsage = nextModelUsage;
+    this.branchProof = branchProof;
   }
 
   refreshMcpReadOnly(pi: any): void {
@@ -303,17 +604,20 @@ export class PiSessionState {
     this.rateLimitObservedAtMs = undefined;
   }
 
-  onModelSelect(model: { id?: string; name?: string; provider?: string } | undefined): void {
+  onModelSelect(model: { id?: string; name?: string; provider?: string; baseUrl?: string } | undefined): void {
     this.setModelFields(model, true);
   }
 
   private setModelFields(
-    model: { id?: string; name?: string; provider?: string } | undefined,
+    model: { id?: string; name?: string; provider?: string; baseUrl?: string } | undefined,
     clearOnChange: boolean,
   ): void {
     const nextId = typeof model?.id === "string" ? model.id : "";
     const nextName = typeof model?.name === "string" && model.name ? model.name : nextId;
     const nextProvider = typeof model?.provider === "string" ? model.provider : "";
+    if (typeof model?.baseUrl === "string" && model.baseUrl.trim() !== "") {
+      this.gatewayHost = extractSafeGatewayHost(model.baseUrl);
+    }
 
     const changed = nextId !== this.model.id || nextProvider !== this.model.provider;
     this.model.id = nextId;
@@ -335,7 +639,11 @@ export class PiSessionState {
     this.sessionName = typeof name === "string" ? name : "";
   }
 
-  onProviderResponse(status: number, headers: Record<string, string>): void {
+  onProviderResponse(status: number, headers: Record<string, string>, urlOrHost?: string): void {
+    if (urlOrHost) {
+      const host = extractSafeGatewayHost(urlOrHost);
+      if (host) this.gatewayHost = host;
+    }
     const filtered = filterRateLimitHeaders(headers);
     if (Object.keys(filtered).length > 0 || status === 429) {
       this.rateLimitStatus = status;
@@ -356,6 +664,8 @@ export class PiSessionState {
   onAgentEnd(): void {
     const now = this.nowFn();
     this.activeThinking = false;
+    this.streamInFlight = false;
+    this.liveSpeed = undefined;
     for (const entry of this.tools) {
       if (entry.running) {
         entry.running = false;
@@ -369,6 +679,8 @@ export class PiSessionState {
   onAgentSettled(): void {
     this.agentWorking = false;
     this.activeThinking = false;
+    this.streamInFlight = false;
+    this.liveSpeed = undefined;
     if (this.pendingConfirmations === 0) {
       this.runState = "ready";
     }
@@ -386,42 +698,159 @@ export class PiSessionState {
     }
   }
 
-  onMessageStart(role: string | undefined): void {
-    if (role !== "assistant") return;
-    this.streamStartMs = this.nowFn();
-    this.streamChars = 0;
+  /** Records the exact turn_start timestamp for one-shot consumption by the next assistant message_start. */
+  onTurnStart(): void {
+    this.hasTurnStart = true;
+    this.turnStartMs = this.nowFn();
   }
 
-  onMessageUpdate(role: string | undefined, assistantEvent: any): boolean {
+  onMessageStart(role: string | undefined): void {
+    if (role !== "assistant") return;
+    const now = this.nowFn();
+    this.streamStartMs = this.hasTurnStart ? this.turnStartMs : now;
+    this.hasTurnStart = false;
+    this.streamInFlight = true;
+    this.streamFirstTokenMs = 0;
+    this.streamTtftMs = 0;
+    this.streamTtftProvenance = "unavailable";
+    this.streamChars = 0;
+    this.streamOutputWatermark = 0;
+    this.streamHasTrueDelta = false;
+    this.streamWindow = [];
+    this.liveSpeed = undefined;
+  }
+
+  onMessageUpdate(role: string | undefined, assistantEvent: any, message?: any): boolean {
     if (role !== "assistant" || !assistantEvent) return false;
+    const now = this.nowFn();
     const t = assistantEvent.type;
     if (t === "thinking_delta" || t === "thinking_start") {
       this.activeThinking = true;
     } else if (t === "text_delta" || t === "text_start") {
       this.activeThinking = false;
     }
+
     const delta = typeof assistantEvent.delta === "string" ? assistantEvent.delta : "";
-    if (delta.length === 0) return false;
+    const partialOutRaw = assistantEvent?.partial?.usage?.output ?? message?.usage?.output;
+    const hasPartialOutAdvance =
+      typeof partialOutRaw === "number" &&
+      Number.isFinite(partialOutRaw) &&
+      partialOutRaw > this.streamOutputWatermark;
+
+    const hasContent = delta.length > 0 || hasPartialOutAdvance;
+    if (!hasContent) {
+      return false;
+    }
+
+    // Record measured TTFT strictly on first non-empty delta or real partial output advance.
+    if (this.streamFirstTokenMs === 0) {
+      this.streamFirstTokenMs = now;
+      if (this.streamStartMs > 0 && now >= this.streamStartMs && now - this.streamStartMs <= SPEED_MAX_SPAN_MS) {
+        this.streamTtftMs = now - this.streamStartMs;
+        this.streamTtftProvenance = "measured";
+      }
+    }
+
+    if (hasPartialOutAdvance) {
+      this.streamOutputWatermark = partialOutRaw;
+      this.streamHasTrueDelta = true;
+      this.streamWindow.push({ tsMs: now, outTok: partialOutRaw });
+      const cutoff = now - SPEED_SLIDING_WINDOW_MS;
+      while (this.streamWindow.length > 2 && this.streamWindow[1]!.tsMs < cutoff) {
+        this.streamWindow.shift();
+      }
+      const elapsedMs = now - (this.streamFirstTokenMs || this.streamStartMs);
+      if (elapsedMs >= SPEED_MIN_DENOM_MS) {
+        let rate = 0;
+        if (this.streamWindow.length >= 2) {
+          const first = this.streamWindow[0]!;
+          const last = this.streamWindow[this.streamWindow.length - 1]!;
+          const winMs = last.tsMs - first.tsMs;
+          const winTok = last.outTok - first.outTok;
+          if (winMs >= SPEED_MIN_DENOM_MS && winTok > 0) {
+            rate = (winTok * 1000) / winMs;
+          }
+        }
+        if (rate <= 0) {
+          rate = (partialOutRaw * 1000) / Math.max(elapsedMs, SPEED_MIN_DENOM_MS);
+        }
+        if (Number.isFinite(rate) && rate > 0) {
+          this.liveSpeed = {
+            tokSec: rate,
+            provenance: "measured",
+            observedAtMs: now,
+          };
+          this.speedTokSec = Math.round(rate * 10) / 10;
+        }
+      }
+      return true;
+    }
 
     this.streamChars += delta.length;
-    const elapsedSec = (this.nowFn() - this.streamStartMs) / 1000;
-    if (elapsedSec >= 0.25) {
-      // Conservative ~4 chars/token streaming estimate until authoritative message_end usage arrives.
-      this.speedTokSec = Math.round((this.streamChars / 4 / elapsedSec) * 10) / 10;
+    if (!this.streamHasTrueDelta) {
+      const elapsedMs = now - (this.streamFirstTokenMs || this.streamStartMs);
+      if (elapsedMs >= 250) {
+        const denomMs = Math.max(elapsedMs, SPEED_MIN_DENOM_MS);
+        const rate = ((this.streamChars / 4) * 1000) / denomMs;
+        if (Number.isFinite(rate) && rate > 0) {
+          this.liveSpeed = {
+            tokSec: rate,
+            provenance: "estimated",
+            observedAtMs: now,
+          };
+          this.speedTokSec = Math.round(rate * 10) / 10;
+        }
+      }
     }
     return true;
   }
 
   onMessageEnd(message: any, ctx: any): void {
     if (message?.role !== "assistant") return;
+    const now = this.nowFn();
     this.activeThinking = false;
+    this.streamInFlight = false;
+    this.liveSpeed = undefined;
+
     const usage = message.usage;
-    if (usage && typeof usage === "object") {
-      const elapsedSec = this.streamStartMs > 0 ? (this.nowFn() - this.streamStartMs) / 1000 : 0;
-      if (elapsedSec >= 0.1 && typeof usage.output === "number" && usage.output > 0) {
-        this.speedTokSec = Math.round((usage.output / elapsedSec) * 10) / 10;
+    if (
+      usage &&
+      typeof usage === "object" &&
+      typeof usage.output === "number" &&
+      usage.output > 0 &&
+      this.streamStartMs > 0
+    ) {
+      const genStart = this.streamFirstTokenMs > 0 ? this.streamFirstTokenMs : this.streamStartMs;
+      const effectiveGenMs = now - genStart;
+      const spanMs = now - this.streamStartMs;
+      if (effectiveGenMs >= 0 && spanMs > 0 && spanMs <= SPEED_MAX_SPAN_MS) {
+        const denomMs = Math.max(effectiveGenMs, SPEED_MIN_DENOM_MS);
+        const rate = (usage.output * 1000) / denomMs;
+        if (Number.isFinite(rate) && rate > 0) {
+          const ttftMs = this.streamTtftMs > 0 ? this.streamTtftMs : 0;
+          const ttftProvenance: SpeedProvenance = ttftMs > 0 ? this.streamTtftProvenance : "unavailable";
+          this.speedSamples.push({
+            outputTokens: usage.output,
+            effectiveGenMs,
+            spanMs,
+            ttftMs,
+            ttftProvenance,
+            provenance: "measured",
+            completedAtMs: now,
+          });
+          if (this.speedSamples.length > MAX_SPEED_SAMPLES) {
+            this.speedSamples.shift();
+          }
+          this.speedTokSec = Math.round(rate * 10) / 10;
+        }
       }
     }
+
+    this.streamStartMs = 0;
+    this.streamFirstTokenMs = 0;
+    this.streamTtftMs = 0;
+    this.streamTtftProvenance = "unavailable";
+
     this.refreshUsageFromBranch(ctx);
     this.refreshContextUsage(ctx);
   }
@@ -506,6 +935,79 @@ export class PiSessionState {
     }
   }
 
+  private buildSpeedPayload(): Record<string, unknown> | undefined {
+    let totalOut = 0;
+    let totalDenomMs = 0;
+    for (const s of this.speedSamples) {
+      const denom = Math.max(s.effectiveGenMs, SPEED_MIN_DENOM_MS);
+      totalOut += s.outputTokens;
+      totalDenomMs += denom;
+    }
+    const sampleCount = this.speedSamples.length;
+    const sessionAvgTokSec = sampleCount > 0 && totalDenomMs > 0 ? (totalOut * 1000) / totalDenomMs : 0;
+
+    let currentTokSec = 0;
+    let currentProvenance: SpeedProvenance = "unavailable";
+    let ttftMs = 0;
+    let ttftProvenance: SpeedProvenance = "unavailable";
+
+    if (this.streamInFlight) {
+      if (this.streamTtftMs > 0 && this.streamTtftProvenance !== "unavailable") {
+        ttftMs = this.streamTtftMs;
+        ttftProvenance = this.streamTtftProvenance;
+      }
+      if (this.liveSpeed && this.liveSpeed.tokSec > 0) {
+        currentTokSec = this.liveSpeed.tokSec;
+        currentProvenance = this.liveSpeed.provenance;
+      }
+    } else if (sampleCount > 0) {
+      const last = this.speedSamples[sampleCount - 1]!;
+      const denom = Math.max(last.effectiveGenMs, SPEED_MIN_DENOM_MS);
+      currentTokSec = (last.outputTokens * 1000) / denom;
+      currentProvenance = last.provenance;
+      if (last.ttftMs > 0 && last.ttftProvenance !== "unavailable") {
+        ttftMs = last.ttftMs;
+        ttftProvenance = last.ttftProvenance;
+      }
+    }
+
+    if (currentTokSec <= 0 && sessionAvgTokSec <= 0 && ttftMs <= 0) {
+      return undefined;
+    }
+
+    return {
+      currentTokSec,
+      currentProvenance,
+      sessionAvgTokSec,
+      sampleCount,
+      ttftMs,
+      ttftProvenance,
+      inFlight: this.streamInFlight,
+      inFlightStartMs: this.streamInFlight ? this.streamStartMs : 0,
+    };
+  }
+
+  private serializeModelUsage(maxEntries = MAX_MODEL_USAGE_ENTRIES): Record<string, unknown> | undefined {
+    if (this.modelUsage.size === 0) return undefined;
+    const out: Record<string, unknown> = {};
+    let count = 0;
+    for (const [modelId, entry] of this.modelUsage.entries()) {
+      if (count >= maxEntries) break;
+      const obj: Record<string, unknown> = {};
+      if (!isTokenVectorZero(entry.normal)) {
+        obj.normal = { ...entry.normal };
+      }
+      if (!isTokenVectorZero(entry.longContext)) {
+        obj.longContext = { ...entry.longContext };
+      }
+      if (Object.keys(obj).length > 0) {
+        out[modelId] = obj;
+        count++;
+      }
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  }
+
   toPayload(width: number, gitBranch?: string | null): Record<string, unknown> {
     const now = this.nowFn();
     const durationSec = Math.max(0, Math.floor((now - this.sessionStartMs) / 1000));
@@ -531,6 +1033,10 @@ export class PiSessionState {
       },
     };
 
+    if (this.gatewayHost) {
+      payload.gateway_host = this.gatewayHost;
+    }
+
     if (this.context) {
       payload.context = {
         used_tokens: this.context.usedTokens,
@@ -549,6 +1055,20 @@ export class PiSessionState {
         total_cost_usd: this.hasCost ? this.totalCostUsd : undefined,
         speed_tok_sec: this.speedTokSec,
       };
+    }
+
+    const speedPayload = this.buildSpeedPayload();
+    if (speedPayload) {
+      payload.speed = speedPayload;
+    }
+
+    const modelUsageObj = this.serializeModelUsage(MAX_MODEL_USAGE_ENTRIES);
+    if (modelUsageObj) {
+      payload.model_usage = modelUsageObj;
+    }
+
+    if (this.branchProof) {
+      payload.branch_proof = { ...this.branchProof };
     }
 
     if (this.tools.length > 0) {
@@ -599,6 +1119,16 @@ export class PiSessionState {
       payload.rate_limit_status = 429;
       if (this.rateLimitObservedAtMs !== undefined) {
         payload.rate_limit_observed_at_ms = this.rateLimitObservedAtMs;
+      }
+    }
+
+    // Hard <64 KiB payload size guard (trim lowest-priority model_usage entries if ever exceeded).
+    if (payload.model_usage && Buffer.byteLength(JSON.stringify(payload), "utf8") > MAX_PAYLOAD_BYTES) {
+      for (let cap = 16; cap >= 1; cap = Math.floor(cap / 2)) {
+        payload.model_usage = this.serializeModelUsage(cap);
+        if (Buffer.byteLength(JSON.stringify(payload), "utf8") <= MAX_PAYLOAD_BYTES) {
+          break;
+        }
       }
     }
 

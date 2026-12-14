@@ -162,15 +162,18 @@ func parseClaudeHookAllowlist(evSlug string, raw []byte, now time.Time) (port.Ho
 }
 
 type agyHookPayload struct {
-	ConversationID string          `json:"conversationId"`
-	SessionID      string          `json:"session_id"`
-	CWD            string          `json:"cwd"`
-	TranscriptPath string          `json:"transcriptPath"`
-	ModelName      string          `json:"modelName"`
-	HookEventName  string          `json:"hookEventName"`
-	FullyIdle      *bool           `json:"fullyIdle"`
-	Error          json.RawMessage `json:"error"`
-	ToolCall       *struct {
+	ConversationID  string          `json:"conversationId"`
+	SessionID       string          `json:"session_id"`
+	CWD             string          `json:"cwd"`
+	TranscriptPath  string          `json:"transcriptPath"`
+	ModelName       string          `json:"modelName"`
+	HookEventName   string          `json:"hookEventName"`
+	FullyIdle       *bool           `json:"fullyIdle"`
+	InvocationNum   *int            `json:"invocationNum"`
+	InitialNumSteps *int            `json:"initialNumSteps"`
+	StepIdx         *int            `json:"stepIdx"`
+	Error           json.RawMessage `json:"error"`
+	ToolCall        *struct {
 		ID   string         `json:"id"`
 		Name string         `json:"name"`
 		Args map[string]any `json:"args"`
@@ -220,6 +223,9 @@ func parseAgyHookAllowlist(evSlug string, raw []byte, now time.Time) (port.HookE
 		CWD:             strings.TrimSpace(p.CWD),
 		TranscriptPath:  strings.TrimSpace(p.TranscriptPath),
 		ModelName:       strings.TrimSpace(p.ModelName),
+		InvocationNum:   p.InvocationNum,
+		InitialNumSteps: p.InitialNumSteps,
+		StepIdx:         p.StepIdx,
 	}, true
 }
 

@@ -37,6 +37,7 @@ type ServerConfig struct {
 	Version             string
 	Render              port.RenderUseCase
 	Ledger              port.LedgerStore
+	CostState           port.CostStateStore
 	Env                 map[string]string
 	MaxConcurrentRender int
 }
@@ -305,14 +306,26 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, triggerShutdown 
 				}
 				continue
 			}
-			if wErr := writeJSON(HelloResponse{
+			helloResp := HelloResponse{
 				ID:           req.ID,
 				Type:         "hello_ok",
 				Protocol:     ProtocolVersion,
 				Version:      s.cfg.Version,
 				PID:          os.Getpid(),
 				Capabilities: []string{"render", "ping", "shutdown"},
-			}); wErr != nil {
+			}
+			if s.cfg.CostState != nil && strings.TrimSpace(req.SessionID) != "" {
+				host := strings.TrimSpace(req.Host)
+				if host == "" {
+					host = "pi"
+				}
+				if cs, ok := s.cfg.CostState.Load(host, strings.TrimSpace(req.SessionID)); ok {
+					helloResp.SessionStateRevision = cs.StateRevision
+					helloResp.SessionSourceGen = cs.SourceGen
+					helloResp.SessionLeafEntryID = cs.LastLeafEntryID
+				}
+			}
+			if wErr := writeJSON(helloResp); wErr != nil {
 				return
 			}
 
@@ -421,13 +434,18 @@ func (s *Server) executeRender(ctx context.Context, req Request) RenderResponse 
 		cwd = effEnv["PWD"]
 	}
 
+	// IPC ConfigPath is NEVER elevated to CLI explicit config trust; only allowlisted Offline & GatewayHost pass through.
+	reqOffline := req.Offline != nil && *req.Offline
 	renderReq := port.RenderRequest{
-		HostID:        hostID,
-		RawStdin:      req.Payload,
-		Env:           effEnv,
-		WidthOverride: req.Width,
-		ConfigPath:    req.ConfigPath,
-		CWD:           cwd,
+		HostID:              hostID,
+		RawStdin:            req.Payload,
+		Env:                 effEnv,
+		WidthOverride:       req.Width,
+		ConfigPath:          req.ConfigPath,
+		IsCLIExplicitConfig: false,
+		CWD:                 cwd,
+		Offline:             reqOffline,
+		GatewayHost:         strings.TrimSpace(req.GatewayHost),
 	}
 	var out []byte
 	var err error
@@ -435,6 +453,9 @@ func (s *Server) executeRender(ctx context.Context, req Request) RenderResponse 
 		res, rErr := rwm.RenderWithMeta(renderCtx, renderReq)
 		out = res.Output
 		resp.NextActivityExpiryUnixMs = res.NextActivityExpiryUnixMs
+		resp.SessionStateRevision = res.SessionStateRevision
+		resp.SessionSourceGen = res.SessionSourceGen
+		resp.SessionLeafEntryID = res.SessionLeafEntryID
 		err = rErr
 	} else {
 		out, err = s.cfg.Render.Render(renderCtx, renderReq)

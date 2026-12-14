@@ -151,6 +151,14 @@ export interface RenderRequestArgs {
   width: number;
   cwd: string;
   payload: Record<string, unknown>;
+  offline?: boolean;
+  gatewayHost?: string;
+}
+
+export interface SessionRevisionInfo {
+  sessionStateRevision: number;
+  sessionSourceGen: number;
+  sessionLeafEntryId: string;
 }
 
 export interface RenderResult {
@@ -159,6 +167,9 @@ export interface RenderResult {
   width: number;
   elapsedMs: number;
   nextActivityExpiryUnixMs?: number;
+  sessionStateRevision?: number;
+  sessionSourceGen?: number;
+  sessionLeafEntryId?: string;
 }
 
 export interface DaemonClientStatus {
@@ -213,6 +224,7 @@ export class DaemonClient {
   private daemonVersion = "";
   private daemonPid = 0;
   private daemonCapabilities: string[] = [];
+  private lastSessionRevision: SessionRevisionInfo | null = null;
   private closed = false;
 
   constructor(opts: DaemonClientOptions = {}) {
@@ -277,21 +289,42 @@ export class DaemonClient {
     });
   }
 
+  getLastSessionRevision(): SessionRevisionInfo | null {
+    return this.lastSessionRevision ? { ...this.lastSessionRevision } : null;
+  }
+
   async render(req: RenderRequestArgs): Promise<RenderResult | null> {
     if (this.closed || !this.binaryPath) return null;
     const sock = await this.ensureConnected(req.sessionId);
     if (!sock || this.closed) return null;
 
     try {
-      const resp = await this.sendRequest(sock, {
+      const body: Record<string, unknown> = {
         type: "render",
         host: "pi",
         sessionId: req.sessionId,
         width: req.width,
         cwd: req.cwd,
         payload: req.payload,
-      });
+      };
+      if (typeof req.offline === "boolean") {
+        body.offline = req.offline;
+      }
+      if (typeof req.gatewayHost === "string" && req.gatewayHost.trim() !== "") {
+        body.gatewayHost = req.gatewayHost.trim();
+      }
+      const resp = await this.sendRequest(sock, body);
       if (resp && resp.type === "render_result" && resp.ok === true && Array.isArray(resp.lines)) {
+        const rev = typeof resp.sessionStateRevision === "number" ? resp.sessionStateRevision : 0;
+        const gen = typeof resp.sessionSourceGen === "number" ? resp.sessionSourceGen : 0;
+        const leaf = typeof resp.sessionLeafEntryId === "string" ? resp.sessionLeafEntryId : "";
+        if (rev > 0 || leaf !== "") {
+          this.lastSessionRevision = {
+            sessionStateRevision: rev,
+            sessionSourceGen: gen,
+            sessionLeafEntryId: leaf,
+          };
+        }
         return {
           ok: true,
           lines: resp.lines.filter((l: unknown): l is string => typeof l === "string"),
@@ -299,6 +332,9 @@ export class DaemonClient {
           elapsedMs: typeof resp.elapsedMs === "number" ? resp.elapsedMs : 0,
           nextActivityExpiryUnixMs:
             typeof resp.nextActivityExpiryUnixMs === "number" ? resp.nextActivityExpiryUnixMs : 0,
+          sessionStateRevision: rev,
+          sessionSourceGen: gen,
+          sessionLeafEntryId: leaf,
         };
       }
       return null;
@@ -489,6 +525,16 @@ export class DaemonClient {
         this.daemonVersion = version;
         this.daemonPid = pid;
         this.daemonCapabilities = capabilities;
+        const rev = typeof resp.sessionStateRevision === "number" ? resp.sessionStateRevision : 0;
+        const gen = typeof resp.sessionSourceGen === "number" ? resp.sessionSourceGen : 0;
+        const leaf = typeof resp.sessionLeafEntryId === "string" ? resp.sessionLeafEntryId : "";
+        if (rev > 0 || leaf !== "") {
+          this.lastSessionRevision = {
+            sessionStateRevision: rev,
+            sessionSourceGen: gen,
+            sessionLeafEntryId: leaf,
+          };
+        }
         return { version, pid, capabilities };
       }
       return null;

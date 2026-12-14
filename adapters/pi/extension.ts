@@ -10,11 +10,18 @@ export interface ExtensionClientLike {
     width: number;
     cwd: string;
     payload: Record<string, unknown>;
+    offline?: boolean;
+    gatewayHost?: string;
   }): Promise<RenderResult | null>;
   disconnect(): void;
   resume?(): void;
   reconnect?(): void;
   prewarm?(sessionId: string): void;
+  getLastSessionRevision?(): {
+    sessionStateRevision: number;
+    sessionSourceGen: number;
+    sessionLeafEntryId: string;
+  } | null;
   isConnected(): boolean;
   getStatus(): DaemonClientStatus;
 }
@@ -199,6 +206,14 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
 
       const reqGen = sessionGeneration;
       const reqWidth = lastWidth > 0 ? lastWidth : 120;
+      const helloRev = c.getLastSessionRevision?.();
+      if (helloRev) {
+        state.syncDaemonSessionRevision(
+          helloRev.sessionStateRevision,
+          helloRev.sessionSourceGen,
+          helloRev.sessionLeafEntryId,
+        );
+      }
       const gitBranch = activeFooterData?.getGitBranch?.() ?? null;
       const payload = state.toPayload(reqWidth, gitBranch);
 
@@ -208,6 +223,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
           width: reqWidth,
           cwd: state.cwd,
           payload,
+          gatewayHost: state.gatewayHost || undefined,
         });
         // Drop late responses from a previous session, reload, or /agent-hud off.
         if (reqGen !== sessionGeneration || !isTuiActive || surface === "off") {
@@ -216,6 +232,13 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
         initialRenderPending = false;
         hasSettledRender = true;
         if (res && res.ok) {
+          if (typeof res.sessionStateRevision === "number" && res.sessionStateRevision > 0) {
+            state.syncDaemonSessionRevision(
+              res.sessionStateRevision,
+              res.sessionSourceGen ?? 0,
+              res.sessionLeafEntryId ?? "",
+            );
+          }
           cachedLines = res.lines;
           hasValidEmptyFrame = res.lines.length === 0;
           scheduleExpiryRedraw(res.nextActivityExpiryUnixMs ?? 0, reqGen);
@@ -477,7 +500,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
 
     pi.on("after_provider_response", (event: any) => {
       if (!isTuiActive) return;
-      state.onProviderResponse(Number(event?.status ?? 0), event?.headers ?? {});
+      state.onProviderResponse(Number(event?.status ?? 0), event?.headers ?? {}, event?.url ?? event?.gatewayHost);
       scheduleRender(NORMAL_DEBOUNCE_MS);
     });
 
@@ -507,6 +530,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
 
     pi.on("turn_start", (_event: any, ctx: any) => {
       if (!isTuiActive) return;
+      state.onTurnStart();
       state.refreshMcpReadOnly(pi);
       state.refreshContextUsage(ctx);
       scheduleRender(NORMAL_DEBOUNCE_MS);
@@ -527,7 +551,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
 
     pi.on("message_update", (event: any) => {
       if (!isTuiActive) return;
-      if (state.onMessageUpdate(event?.message?.role, event?.assistantMessageEvent)) {
+      if (state.onMessageUpdate(event?.message?.role, event?.assistantMessageEvent, event?.message)) {
         scheduleRender(STREAM_THROTTLE_MS);
       }
     });

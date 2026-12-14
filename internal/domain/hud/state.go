@@ -188,6 +188,7 @@ type CanonicalState struct {
 	QuotaObservedAtUnix int64                      `json:"quotaObservedAtUnix,omitempty"`
 	GatewayHost         string                     `json:"-"` // internal normalized gateway hostname for pricing/channel lookup
 	TranscriptComplete  bool                       `json:"-"` // internal proof that scan covered all complete lines on disk
+	BranchProof         *PiBranchProof             `json:"-"` // internal Pi session-tree ancestry proof for CostResolver
 	Status              AgentStatus                `json:"status"`
 	Model               ModelInfo                  `json:"model"`
 	Context             MetricRatio                `json:"context"`

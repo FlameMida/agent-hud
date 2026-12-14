@@ -18,17 +18,20 @@ import (
 )
 
 const (
-	hookSidecarSchemaVersion = 1
-	hookLockStaleAge         = 2 * time.Second
-	hookLockWaitBudget       = 50 * time.Millisecond
-	hookSidecarFreshTTL      = 30 * time.Minute
-	hookSidecarMaxFiles      = 50
-	hookSidecarMaxAge        = 24 * time.Hour
-	hookMaxActiveItems       = 32
-	hookMaxCompletedEvents   = 256
-	hookMaxTombstones        = 512
-	hookTombstoneTTLMs       = int64(10 * time.Minute / time.Millisecond)
-	hookPendingConfirmTTLMs  = int64(5 * time.Minute / time.Millisecond)
+	hookSidecarSchemaVersion  = 1
+	hookLockStaleAge          = 2 * time.Second
+	hookLockWaitBudget        = 50 * time.Millisecond
+	hookSidecarFreshTTL       = 30 * time.Minute
+	hookSidecarMaxFiles       = 50
+	hookSidecarMaxAge         = 24 * time.Hour
+	hookMaxActiveItems        = 32
+	hookMaxCompletedEvents    = 256
+	hookMaxTombstones         = 512
+	hookMaxInvocations        = 128
+	hookMaxMatchedOutOfOrder  = 64
+	hookPermanentGapLookback  = 32
+	hookTombstoneTTLMs        = int64(10 * time.Minute / time.Millisecond)
+	hookPendingConfirmTTLMs   = int64(5 * time.Minute / time.Millisecond)
 )
 
 // HookEventStore persists per-session lightweight hook sidecar files under <cacheDir>/hooks/
@@ -84,17 +87,24 @@ func (s *HookEventStore) Apply(event port.HookEvent, now time.Time) error {
 		}
 		isNewFile = true
 		st = port.HookSessionState{
-			SchemaVersion: hookSidecarSchemaVersion,
-			HostID:        host,
-			SessionID:     sid,
+			SchemaVersion:        hookSidecarSchemaVersion,
+			HostID:               host,
+			SessionID:            sid,
+			MatchedHighWatermark: -1,
+			HasMatchedWatermark:  true,
 		}
 	} else {
 		if json.Unmarshal(raw, &st) != nil || st.SchemaVersion != hookSidecarSchemaVersion {
 			st = port.HookSessionState{
-				SchemaVersion: hookSidecarSchemaVersion,
-				HostID:        host,
-				SessionID:     sid,
+				SchemaVersion:        hookSidecarSchemaVersion,
+				HostID:               host,
+				SessionID:            sid,
+				MatchedHighWatermark: -1,
+				HasMatchedWatermark:  true,
 			}
+		} else if !st.HasMatchedWatermark {
+			st.MatchedHighWatermark = -1
+			st.HasMatchedWatermark = true
 		}
 	}
 
@@ -154,7 +164,198 @@ func (s *HookEventStore) LoadFresh(hostID, sessionID string, now time.Time) (por
 		st.PendingConfirm = false
 		st.PendingConfirmAt = 0
 	}
+	if !st.HasMatchedWatermark {
+		st.MatchedHighWatermark = -1
+		st.HasMatchedWatermark = true
+	}
 	return st, true
+}
+
+// CommitMatchedInvocations atomically commits unambiguously matched Agy invocation speed observations
+// under the per-session file lock. Inside the lock it strictly:
+//  1. Initializes MatchedHighWatermark = -1 when unset (protecting legal invocationNum == 0),
+//  2. Sorts and applies every valid unseen candidate > MatchedHighWatermark in ascending order,
+//     advancing MatchedHighWatermark continuously as consecutive gaps close,
+//  3. ONLY AFTER all batch candidates are processed, seals permanent missing gaps up to
+//     latestObservedInvNum - 32, deletes keys <= MatchedHighWatermark, advances continuously again,
+//     and enforces len(MatchedOutOfOrder) <= 64.
+func (s *HookEventStore) CommitMatchedInvocations(
+	hostID, sessionID string,
+	candidates []port.InvocationMatchCandidate,
+	latestObservedInvNum int,
+	now time.Time,
+) (port.HookSessionState, error) {
+	if s == nil || strings.TrimSpace(s.hooksDir) == "" {
+		return port.HookSessionState{}, nil
+	}
+	host := strings.ToLower(strings.TrimSpace(hostID))
+	sid := strings.TrimSpace(sessionID)
+	if host == "" || sid == "" {
+		return port.HookSessionState{}, nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	sidecar := s.sidecarPath(host, sid)
+	unlock, err := paths.AcquireFileLock(sidecar+".lock", hookLockStaleAge, hookLockWaitBudget)
+	if err != nil {
+		// Non-blocking fallback: return current disk snapshot without stalling render.
+		st, _ := s.LoadFresh(host, sid, now)
+		return st, nil
+	}
+	defer unlock()
+
+	var st port.HookSessionState
+	isNewFile := false
+	raw, rErr := os.ReadFile(sidecar)
+	if rErr != nil {
+		if !errors.Is(rErr, os.ErrNotExist) {
+			return port.HookSessionState{}, rErr
+		}
+		isNewFile = true
+		st = port.HookSessionState{
+			SchemaVersion:        hookSidecarSchemaVersion,
+			HostID:               host,
+			SessionID:            sid,
+			MatchedHighWatermark: -1,
+			HasMatchedWatermark:  true,
+		}
+	} else {
+		if json.Unmarshal(raw, &st) != nil || st.SchemaVersion != hookSidecarSchemaVersion {
+			st = port.HookSessionState{
+				SchemaVersion:        hookSidecarSchemaVersion,
+				HostID:               host,
+				SessionID:            sid,
+				MatchedHighWatermark: -1,
+				HasMatchedWatermark:  true,
+			}
+		} else if !st.HasMatchedWatermark {
+			st.MatchedHighWatermark = -1
+			st.HasMatchedWatermark = true
+		}
+	}
+
+	outOfOrder := make(map[int]struct{}, len(st.MatchedOutOfOrder)+len(candidates))
+	for _, n := range st.MatchedOutOfOrder {
+		if n > st.MatchedHighWatermark {
+			outOfOrder[n] = struct{}{}
+		}
+	}
+
+	advanceContinuous := func() {
+		for {
+			next := st.MatchedHighWatermark + 1
+			if _, ok := outOfOrder[next]; !ok {
+				break
+			}
+			delete(outOfOrder, next)
+			st.MatchedHighWatermark = next
+		}
+	}
+
+	// Step 1 (strictly FIRST): sort batch candidates ascending and commit every valid unseen match.
+	sorted := append([]port.InvocationMatchCandidate(nil), candidates...)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].InvocationNum < sorted[j].InvocationNum
+	})
+
+	maxSeenInBatch := latestObservedInvNum
+	changed := isNewFile
+	for _, c := range sorted {
+		if c.InvocationNum < 0 || c.OutputTokens <= 0 || c.EffectiveGenMs < 0 || c.EffectiveGenMs > hud.SpeedMaxResponseSpanMs {
+			continue
+		}
+		if c.SpanMs > hud.SpeedMaxResponseSpanMs {
+			continue
+		}
+		if c.InvocationNum > maxSeenInBatch {
+			maxSeenInBatch = c.InvocationNum
+		}
+		if c.InvocationNum <= st.MatchedHighWatermark {
+			continue
+		}
+		if _, dup := outOfOrder[c.InvocationNum]; dup {
+			continue
+		}
+		denom := c.EffectiveGenMs
+		if denom < hud.SpeedMinEffectiveDenomMs {
+			denom = hud.SpeedMinEffectiveDenomMs
+		}
+		st.MatchedOutTokens += c.OutputTokens
+		st.MatchedGenMs += denom
+		st.MatchedCount++
+		outOfOrder[c.InvocationNum] = struct{}{}
+		advanceContinuous()
+		changed = true
+	}
+
+	// Step 2 (strictly AFTER Step 1): seal permanent lost gaps using latestObservedInvNum - 32.
+	if maxSeenInBatch >= hookPermanentGapLookback {
+		sealTarget := maxSeenInBatch - hookPermanentGapLookback
+		if sealTarget > st.MatchedHighWatermark {
+			st.MatchedHighWatermark = sealTarget
+			for n := range outOfOrder {
+				if n <= st.MatchedHighWatermark {
+					delete(outOfOrder, n)
+				}
+			}
+			advanceContinuous()
+			changed = true
+		}
+	}
+
+	// Enforce strict <= 64 out-of-order cap by advancing watermark past oldest excess entries if needed.
+	if len(outOfOrder) > hookMaxMatchedOutOfOrder {
+		keys := make([]int, 0, len(outOfOrder))
+		for n := range outOfOrder {
+			keys = append(keys, n)
+		}
+		sort.Ints(keys)
+		excess := len(keys) - hookMaxMatchedOutOfOrder
+		if excess > 0 {
+			newWM := keys[excess-1]
+			if newWM > st.MatchedHighWatermark {
+				st.MatchedHighWatermark = newWM
+			}
+			for n := range outOfOrder {
+				if n <= st.MatchedHighWatermark {
+					delete(outOfOrder, n)
+				}
+			}
+			advanceContinuous()
+			changed = true
+		}
+	}
+
+	if len(outOfOrder) > 0 {
+		keys := make([]int, 0, len(outOfOrder))
+		for n := range outOfOrder {
+			keys = append(keys, n)
+		}
+		sort.Ints(keys)
+		st.MatchedOutOfOrder = keys
+	} else {
+		st.MatchedOutOfOrder = nil
+	}
+
+	if changed {
+		ts := now.UnixMilli()
+		if ts > st.UpdatedAtUnixMs {
+			st.UpdatedAtUnixMs = ts
+		}
+		encoded, mErr := json.Marshal(st)
+		if mErr != nil {
+			return st, mErr
+		}
+		if wErr := writeHookFileAtomic(sidecar, encoded); wErr != nil {
+			return st, wErr
+		}
+		if isNewFile {
+			s.pruneOldSidecars(now)
+		}
+	}
+	return st, nil
 }
 
 func applyHookEventToState(st *port.HookSessionState, ev port.HookEvent, ts int64) {
@@ -323,8 +524,20 @@ func applyHookEventToState(st *port.HookSessionState, ev port.HookEvent, ts int6
 		st.PendingConfirm = false
 		st.PendingConfirmAt = 0
 
-	case "session-start", "pre-invocation", "post-invocation":
+	case "session-start":
 		// Metadata/liveness update only; MUST NOT clear ActiveTools or ActiveAgents.
+
+	case "pre-invocation":
+		// Record Agy invocation start & initialNumSteps; MUST NOT clear ActiveTools or ActiveAgents.
+		if ev.InvocationNum != nil && *ev.InvocationNum >= 0 {
+			upsertHookInvocationWindow(st, *ev.InvocationNum, ev.InitialNumSteps, ts, 0, false)
+		}
+
+	case "post-invocation":
+		// Record Agy invocation end & error status; MUST NOT clear ActiveTools or ActiveAgents.
+		if ev.InvocationNum != nil && *ev.InvocationNum >= 0 {
+			upsertHookInvocationWindow(st, *ev.InvocationNum, ev.InitialNumSteps, 0, ts, ev.HasError)
+		}
 
 	case "stop":
 		st.PendingConfirm = false
@@ -500,3 +713,47 @@ func writeHookFileAtomic(path string, data []byte) error {
 	cleanup = false
 	return nil
 }
+
+func upsertHookInvocationWindow(st *port.HookSessionState, invNum int, initialSteps *int, startedAtMs, endedAtMs int64, hasErr bool) {
+	idx := -1
+	for i := range st.Invocations {
+		if st.Invocations[i].InvocationNum == invNum {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		win := port.HookInvocationWindow{
+			InvocationNum: invNum,
+			StartedAtMs:   startedAtMs,
+			EndedAtMs:     endedAtMs,
+			HasError:      hasErr,
+		}
+		if initialSteps != nil {
+			win.InitialNumSteps = *initialSteps
+		}
+		st.Invocations = append(st.Invocations, win)
+	} else {
+		win := &st.Invocations[idx]
+		if initialSteps != nil {
+			win.InitialNumSteps = *initialSteps
+		}
+		if startedAtMs > 0 && (win.StartedAtMs == 0 || startedAtMs < win.StartedAtMs) {
+			win.StartedAtMs = startedAtMs
+		}
+		if endedAtMs > 0 && endedAtMs > win.EndedAtMs {
+			win.EndedAtMs = endedAtMs
+		}
+		if hasErr {
+			win.HasError = true
+		}
+	}
+	sort.Slice(st.Invocations, func(i, j int) bool {
+		return st.Invocations[i].InvocationNum < st.Invocations[j].InvocationNum
+	})
+	if len(st.Invocations) > hookMaxInvocations {
+		st.Invocations = append([]port.HookInvocationWindow(nil), st.Invocations[len(st.Invocations)-hookMaxInvocations:]...)
+	}
+}
+
+var _ port.InvocationMatchHookStore = (*HookEventStore)(nil)
