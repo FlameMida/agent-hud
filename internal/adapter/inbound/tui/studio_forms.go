@@ -23,18 +23,21 @@ func (m *StudioModel) renderFormRow(label, propPath string, optionChips []string
 		lblStyle = m.styles.FieldLabelFoc
 	}
 
-	// Narrow terminal (<90 cols): uniformly stack ALL fields vertically so no mixed 1-row/2-row rhythm occurs.
-	if m.width > 0 && m.width < 90 {
-		optW := editorW - 4
-		if optW < 24 {
-			optW = 24
+	// Narrow terminal (<90 cols or narrow editor pane): uniformly stack ALL fields vertically.
+	if (m.width > 0 && m.width < 90) || editorW < 56 {
+		if editorW < 1 {
+			editorW = 1
+		}
+		optW := editorW - 2
+		if optW < 1 {
+			optW = 1
 		}
 		wrapped := wrapChipLines(optionChips, optW)
 		var out []string
-		out = append(out, marker+lblStyle.Render(label))
-		out = append(out, "  "+m.styles.FieldProp.Render(propPath))
+		out = append(out, clipLineVisible(marker+lblStyle.Render(label), editorW))
+		out = append(out, clipLineVisible("  "+m.styles.FieldProp.Render(propPath), editorW))
 		for _, line := range wrapped {
-			out = append(out, "  "+line)
+			out = append(out, clipLineVisible("  "+line, editorW))
 		}
 		return strings.Join(out, "\n") + "\n"
 	}
@@ -47,8 +50,8 @@ func (m *StudioModel) renderFormRow(label, propPath string, optionChips []string
 		leftColW = 28
 	}
 	rightColW := editorW - leftColW - 2
-	if rightColW < 24 {
-		rightColW = 24
+	if rightColW < 1 {
+		rightColW = 1
 	}
 
 	leftLine1 := padRightVisible(truncateVisible(marker+label, leftColW), leftColW)
@@ -100,14 +103,18 @@ func wrapChips(chips []string, maxW int) string {
 }
 
 func wrapChipLines(chips []string, maxW int) []string {
-	if maxW < 20 {
-		maxW = 20
+	if maxW < 1 {
+		maxW = 1
 	}
 	var lines []string
 	var cur strings.Builder
 	curW := 0
 	for _, ch := range chips {
 		w := uniseg.StringWidth(stripANSISeq(ch))
+		if w > maxW {
+			ch = clipLineVisible(ch, maxW)
+			w = uniseg.StringWidth(stripANSISeq(ch))
+		}
 		if curW > 0 && curW+1+w > maxW {
 			lines = append(lines, cur.String())
 			cur.Reset()
@@ -574,7 +581,21 @@ func (m *StudioModel) setColorSlot(slot, val string) {
 func (m *StudioModel) renderSection4(editorW int) string {
 	tr := m.deps.Translator
 	loc := m.locale
+	rawTarget := m.readEditTarget()
 	effTheme := m.effectiveEditProfile().EffectiveTheme()
+	resetHint := tText(tr, loc, "tui.opt.reset_inherit", "[Backspace/u] Inherit")
+
+	rawThemeName := rawTarget.Theme.Name
+	inheritLbl := tText(tr, loc, "tui.opt.inherit", "Inherit Global")
+	if rawThemeName == "" && effTheme.Name != "" {
+		inheritLbl = fmt.Sprintf("%s (→ %s)", inheritLbl, effTheme.Name)
+	}
+	themeChips := []string{m.chipStyled(inheritLbl, rawThemeName == "")}
+	for _, name := range config.ThemeNames() {
+		lbl := fmt.Sprintf("%s (%s)", tText(tr, loc, "tui.opt.theme."+name, name), name)
+		themeChips = append(themeChips, m.chipStyled(lbl, rawThemeName == name))
+	}
+	themeChips = append(themeChips, m.chipStyled(resetHint, false))
 
 	var iconChips []string
 	for _, ic := range IconOptions {
@@ -589,8 +610,9 @@ func (m *StudioModel) renderSection4(editorW int) string {
 	sepChips = append(sepChips, m.chipStyled(tText(tr, loc, "tui.opt.custom", "[Enter] Custom"), false))
 
 	var rows []string
-	rows = append(rows, m.renderFormRow(tText(tr, loc, "tui.field.icons", "Icon Style"), m.propPath("theme.icons"), iconChips, editorW, m.fieldIdx == 0))
-	rows = append(rows, m.renderFormRow(tText(tr, loc, "tui.field.separator", "Separator"), m.propPath("theme.separator"), sepChips, editorW, m.fieldIdx == 1))
+	rows = append(rows, m.renderFormRow(tText(tr, loc, "tui.field.theme_name", "Color Theme"), m.propPath("theme.name"), themeChips, editorW, m.fieldIdx == 0))
+	rows = append(rows, m.renderFormRow(tText(tr, loc, "tui.field.icons", "Icon Style"), m.propPath("theme.icons"), iconChips, editorW, m.fieldIdx == 1))
+	rows = append(rows, m.renderFormRow(tText(tr, loc, "tui.field.separator", "Separator"), m.propPath("theme.separator"), sepChips, editorW, m.fieldIdx == 2))
 
 	effColors := effTheme.Colors
 	effValFor := func(slot string) string {
@@ -630,19 +652,22 @@ func (m *StudioModel) renderSection4(editorW int) string {
 			swatch = m.styles.FieldLabel.Foreground(resolveSwatchColor(eff)).Render("■")
 		}
 		display := fmt.Sprintf("%s %s [←/→ · Enter]", swatch, eff)
+		if val == "" {
+			display = fmt.Sprintf("%s %s (%s)", swatch, eff, tText(tr, loc, "tui.opt.inherit", "Inherit Global"))
+		}
 		rows = append(rows, m.renderFormRow(
 			colorSlotDisplayName(tr, loc, slot),
 			m.propPath("theme.colors."+slot),
-			[]string{m.chipStyled(display, m.fieldIdx == i+2)},
+			[]string{m.chipStyled(display, m.fieldIdx == i+3)},
 			editorW,
-			m.fieldIdx == i+2,
+			m.fieldIdx == i+3,
 		))
 	}
 	return strings.Join(rows, "")
 }
 
 func (m *StudioModel) handleSection4Key(key string) bool {
-	maxField := len(ColorSlots) + 1
+	maxField := len(ColorSlots) + 2
 	switch key {
 	case "up", "k":
 		if m.fieldIdx > 0 {
@@ -654,18 +679,46 @@ func (m *StudioModel) handleSection4Key(key string) bool {
 			m.fieldIdx++
 		}
 		return true
+	case "backspace", "u":
+		// Scoped single-field reset to inherit: removes ONLY the focused field from the current
+		// editing layer (base or hostOverrides.<host>) without disturbing sibling fields or colors.
+		switch m.fieldIdx {
+		case 0:
+			m.mutateEditTarget(func(p *config.Profile) { p.Theme.Name = "" })
+			return true
+		case 1:
+			m.mutateEditTarget(func(p *config.Profile) { p.Theme.Icons = "" })
+			return true
+		case 2:
+			m.mutateEditTarget(func(p *config.Profile) { p.Theme.Separator = "" })
+			return true
+		default:
+			slotIdx := m.fieldIdx - 3
+			if slotIdx >= 0 && slotIdx < len(ColorSlots) {
+				m.setColorSlot(ColorSlots[slotIdx], "")
+				return true
+			}
+		}
+		return false
 	case "left", "right", "enter", " ", "space":
 		delta := 1
 		if key == "left" {
 			delta = -1
 		}
 		if m.fieldIdx == 0 {
+			opts := append([]string{""}, config.ThemeNames()...)
+			cur := m.readEditTarget().Theme.Name
+			next := cycleOption(opts, cur, delta)
+			m.mutateEditTarget(func(p *config.Profile) { p.Theme.Name = next })
+			return true
+		}
+		if m.fieldIdx == 1 {
 			cur := m.effectiveEditProfile().EffectiveTheme().Icons
 			next := cycleOption(IconOptions, cur, delta)
 			m.mutateEditTarget(func(p *config.Profile) { p.Theme.Icons = next })
 			return true
 		}
-		if m.fieldIdx == 1 {
+		if m.fieldIdx == 2 {
 			if key == "enter" {
 				m.startTextEdit("separator", m.propPath("theme.separator"), m.effectiveEditProfile().EffectiveTheme().Separator)
 				return true
@@ -675,7 +728,7 @@ func (m *StudioModel) handleSection4Key(key string) bool {
 			m.mutateEditTarget(func(p *config.Profile) { p.Theme.Separator = next })
 			return true
 		}
-		slotIdx := m.fieldIdx - 2
+		slotIdx := m.fieldIdx - 3
 		if slotIdx >= 0 && slotIdx < len(ColorSlots) {
 			slot := ColorSlots[slotIdx]
 			if key == "enter" {
@@ -1105,14 +1158,17 @@ func (m *StudioModel) pruneCustomSegmentFromLayouts(name string) {
 func (m *StudioModel) renderSection7(editorW int) string {
 	tr := m.deps.Translator
 	loc := m.locale
-	boxW := editorW - 2
-	if boxW < 36 {
-		boxW = 36
+	boxW := editorW
+	if boxW < 1 {
+		boxW = 1
 	}
 
 	if m.opts.Project {
 		banner := m.styles.Warn.Render("🔒 "+tText(tr, loc, "tui.project_lock.title", "Security Policy Lock (ADR-0003)")) +
 			"\n" + tText(tr, loc, "tui.project_lock.body", "Workspace .agent-hud.jsonc cannot define or modify customSegments.")
+		if boxW <= m.styles.LockBanner.GetHorizontalFrameSize() {
+			return clipLineVisible(m.styles.Warn.Render("🔒 ADR-0003"), boxW) + "\n"
+		}
 		return m.styles.LockBanner.Width(boxW).Render(banner) + "\n"
 	}
 

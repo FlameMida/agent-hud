@@ -252,6 +252,11 @@ func (m *StudioModel) ActiveModal() string {
 	return m.activeModal
 }
 
+// PreviewState returns a snapshot of the live PreviewDock state (host, format, compact tab).
+func (m *StudioModel) PreviewState() PreviewDock {
+	return m.preview
+}
+
 // Init schedules gentle animation ticks unless ReducedMotion is active.
 func (m *StudioModel) Init() tea.Cmd {
 	if m.reducedMotion {
@@ -514,7 +519,8 @@ func blockLines(s string) int {
 	return strings.Count(s, "\n") + 1
 }
 
-// View renders the full-screen Option A Config Studio view (AltScreen=true) bounded to terminal height.
+// View renders the full-screen Option A Config Studio view (AltScreen=true) strictly bounded
+// to the physical terminal viewport (exact H physical lines, footer pinned at H-1, width <= W).
 func (m *StudioModel) View() tea.View {
 	tr := m.deps.Translator
 	loc := m.locale
@@ -527,7 +533,19 @@ func (m *StudioModel) View() tea.View {
 		h = 38
 	}
 
-	// 1. Header bar: Title + Scope Pill + Optional Host Layer Pill + Dirty/Saved Pill
+	// 1. Pinned 1-line Footer (always index H-1).
+	footer := renderSingleLineBar(
+		m.styles.Footer,
+		tText(tr, loc, "tui.footer", "[1-7] Sections  [Ctrl+S] Save  [Ctrl+Z] Undo  [?] Help  [q] Quit"),
+		w,
+	)
+	if h == 1 {
+		v := tea.NewView(footer)
+		v.AltScreen = true
+		return v
+	}
+
+	// 2. Single-line Header Bar.
 	scopePill := m.styles.BadgeGlobal.Render(tText(tr, loc, "tui.scope.global", "Global Config"))
 	if m.opts.Project {
 		scopePill = m.styles.BadgeProject.Render(tText(tr, loc, "tui.scope.project", "Workspace Config (--project)"))
@@ -546,157 +564,251 @@ func (m *StudioModel) View() tea.View {
 		))
 	}
 	headerParts = append(headerParts, statusPill)
-	header := m.styles.HeaderBar.Width(w).MaxWidth(w).Render(strings.Join(headerParts, "  "))
+	header := renderSingleLineBar(m.styles.HeaderBar, strings.Join(headerParts, "  "), w)
 
-	// 2. Top Full-Width Live Preview Dock (Option A)
-	previewStr := m.preview.Render(
-		context.Background(),
-		m.deps.Preview,
-		tr,
-		m.styles,
-		loc,
-		m.previewProfile(),
-		w,
-		h,
-		false,
-	)
-
-	// 3. Bottom chrome: optional inline edit bar, optional toast, and footer
-	var bottomParts []string
+	// 3. Optional bottom chrome above footer (omitted cleanly when empty — zero ghost blank lines).
+	var bottomChrome []string
 	if m.editingText {
-		editBar := m.styles.ActionBar.Width(w - 2).Render(
-			fmt.Sprintf("%s %s: %s  %s  %s",
-				tText(tr, loc, "tui.edit.bar", "Edit"),
-				m.editProp,
-				m.textInput.View(),
-				tText(tr, loc, "tui.edit.apply", "[Enter] Apply"),
-				tText(tr, loc, "tui.edit.cancel", "[Esc] Cancel"),
-			),
+		editText := fmt.Sprintf("%s %s: %s  %s  %s",
+			tText(tr, loc, "tui.edit.bar", "Edit"),
+			m.editProp,
+			m.textInput.View(),
+			tText(tr, loc, "tui.edit.apply", "[Enter] Apply"),
+			tText(tr, loc, "tui.edit.cancel", "[Esc] Cancel"),
 		)
-		bottomParts = append(bottomParts, editBar)
+		editW := w
+		if editW > m.styles.ActionBar.GetHorizontalFrameSize() {
+			bottomChrome = append(bottomChrome, m.styles.ActionBar.Width(editW).Render(clipLineVisible(editText, editW-m.styles.ActionBar.GetHorizontalFrameSize())))
+		} else {
+			bottomChrome = append(bottomChrome, clipLineVisible(editText, w))
+		}
 	}
 	if m.toast != "" {
-		toastLine := truncateVisible(" "+m.toast, w-2)
+		toastLine := clipLineVisible(" "+m.toast, w)
 		if m.toastIsErr {
-			bottomParts = append(bottomParts, m.styles.ToastErr.Render(toastLine))
+			bottomChrome = append(bottomChrome, m.styles.ToastErr.Render(toastLine))
 		} else {
-			bottomParts = append(bottomParts, m.styles.ToastOK.Render(toastLine))
+			bottomChrome = append(bottomChrome, m.styles.ToastOK.Render(toastLine))
 		}
-	} else {
-		// Always reserve a constant 1-line status/toast slot above the footer so neither the editor nor footer ever jumps.
-		bottomParts = append(bottomParts, "")
 	}
-	footer := m.styles.Footer.Width(w).MaxWidth(w).Render(
-		truncateVisible(tText(tr, loc, "tui.footer", "[1-7] Sections  [Ctrl+S] Save  [Ctrl+Z] Undo  [?] Help  [q] Quit"), w-2),
-	)
-	bottomParts = append(bottomParts, footer)
-	bottomBlock := strings.Join(bottomParts, "\n")
-	bottomH := blockLines(bottomBlock)
 
-	// 4. Active modal overlay: centered inside remaining AltScreen viewport without ever clipping!
+	bottomH := 1 // pinned footer
+	for _, blk := range bottomChrome {
+		bottomH += blockLines(blk)
+	}
+	midH := h - blockLines(header) - bottomH
+	if midH < 0 {
+		midH = 0
+	}
+
+	// 4. Active modal overlay: bounded strictly inside remaining physical viewport.
 	if m.activeModal != "" {
-		modalBox := renderModalOverlay(tr, m.styles, loc, m.activeModal, w)
-		modalLines := blockLines(modalBox)
-		availWithPreview := h - blockLines(header) - blockLines(previewStr) - bottomH
-		var parts []string
-		if availWithPreview >= modalLines {
-			parts = append(parts, header, previewStr, lipgloss.Place(w, availWithPreview, lipgloss.Center, lipgloss.Center, modalBox), bottomBlock)
-		} else {
-			availNoPreview := h - blockLines(header) - bottomH
-			if availNoPreview < modalLines {
-				availNoPreview = modalLines
+		var topBlocks []string
+		topBlocks = append(topBlocks, header)
+		availModalH := midH
+		if midH >= 16 && w >= 24 {
+			prevBudget := minInt(midH-10, 14)
+			if previewStr := m.preview.Render(
+				context.Background(),
+				m.deps.Preview,
+				tr,
+				m.styles,
+				loc,
+				m.previewProfile(),
+				m.opts.Env,
+				w,
+				h,
+				prevBudget,
+				false,
+			); previewStr != "" {
+				pLines := blockLines(previewStr)
+				if midH-pLines >= 9 {
+					topBlocks = append(topBlocks, previewStr)
+					availModalH = midH - pLines
+				}
 			}
-			parts = append(parts, header, lipgloss.Place(w, availNoPreview, lipgloss.Center, lipgloss.Center, modalBox), bottomBlock)
 		}
-		v := tea.NewView(strings.Join(parts, "\n"))
+		modalBox := renderModalOverlay(tr, m.styles, loc, m.activeModal, w, availModalH)
+		var body string
+		if availModalH > 0 && modalBox != "" {
+			body = lipgloss.Place(w, availModalH, lipgloss.Center, lipgloss.Center, modalBox)
+		}
+		v := tea.NewView(finalizeViewport(topBlocks, body, bottomChrome, footer, w, h))
 		v.AltScreen = true
 		return v
 	}
 
-	// 5. Bottom Workspace: Left 7-Section Nav Rail (or compact strip on <90 cols) + Scrollable Right Editor Viewport
+	// 5. Top Live Preview Dock budgeted against remaining physical space.
 	secKeys := []string{"tui.sec.1", "tui.sec.2", "tui.sec.3", "tui.sec.4", "tui.sec.5", "tui.sec.6", "tui.sec.7"}
 	secDescKeys := []string{"tui.sec.1.desc", "tui.sec.2.desc", "tui.sec.3.desc", "tui.sec.4.desc", "tui.sec.5.desc", "tui.sec.6.desc", "tui.sec.7.desc"}
 
-	bodyH := h - blockLines(header) - blockLines(previewStr) - bottomH
-	if bodyH < 4 {
-		bodyH = 4
+	var minWorkspaceH int
+	switch {
+	case w < 24:
+		minWorkspaceH = 4 // 1 active section tab + >=3 body lines
+	case h < 20:
+		minWorkspaceH = maxInt(4, midH/2)
+	case h < 32:
+		minWorkspaceH = 10
+	default:
+		minWorkspaceH = 14
+	}
+	previewBudget := midH - minWorkspaceH
+	if previewBudget > 18 {
+		previewBudget = 18
+	}
+	if previewBudget < 0 {
+		previewBudget = 0
 	}
 
+	previewStr := ""
+	if previewBudget > 0 {
+		previewStr = m.preview.Render(
+			context.Background(),
+			m.deps.Preview,
+			tr,
+			m.styles,
+			loc,
+			m.previewProfile(),
+			m.opts.Env,
+			w,
+			h,
+			previewBudget,
+			false,
+		)
+	}
+
+	topBlocks := []string{header}
+	if previewStr != "" {
+		topBlocks = append(topBlocks, previewStr)
+	}
+
+	bodyH := midH - blockLines(previewStr)
+	if bodyH < 0 {
+		bodyH = 0
+	}
+
+	// 6. Bottom Workspace:
+	//    - w < 24: single active section tab + scrollable body
+	//    - 24 <= w < 90: compact nav pill strip + scrollable body (degrades to single tab if tight)
+	//    - w >= 90: left nav rail + scrollable right editor viewport
 	var workspace string
-	if w < 90 {
-		var navPills []string
-		for i, k := range secKeys {
-			lbl := tText(tr, loc, k, fmt.Sprintf("%d", i+1))
-			if i == 6 && m.opts.Project {
-				lbl += " 🔒"
-			}
-			if i == m.activeSection {
-				navPills = append(navPills, m.styles.NavActive.Render(lbl))
+	if bodyH > 0 {
+		activeLbl := tText(tr, loc, secKeys[m.activeSection], fmt.Sprintf("%d", m.activeSection+1))
+		if m.activeSection == 6 && m.opts.Project {
+			activeLbl += " 🔒"
+		}
+
+		switch {
+		case w < 24:
+			navLine := clipLineVisible(m.styles.NavActive.Render(truncateVisible(activeLbl, maxInt(1, w-2))), w)
+			vpH := bodyH - 1
+			if vpH > 0 {
+				rawSec := m.renderActiveSection(secKeys[m.activeSection], secDescKeys[m.activeSection], w)
+				workspace = navLine + "\n" + m.renderEditorViewport(rawSec, w, vpH)
 			} else {
-				navPills = append(navPills, m.styles.NavItem.Render(lbl))
+				workspace = navLine
 			}
-		}
-		navStrip := wrapChips(navPills, w-2)
-		navH := blockLines(navStrip)
-		gapLine := "\n"
-		vpH := bodyH - navH
-		if vpH >= 4 {
-			gapLine = "\n\n"
-			vpH--
-		}
-		if vpH < 1 {
-			vpH = 1
-		}
-		rawSec := m.renderActiveSection(secKeys[m.activeSection], secDescKeys[m.activeSection], w-2)
-		workspace = navStrip + gapLine + m.renderEditorViewport(rawSec, w-2, vpH)
-	} else {
-		const navW = 26
-		var navLines []string
-		for i, k := range secKeys {
-			lbl := tText(tr, loc, k, fmt.Sprintf("%d", i+1))
-			if i == 6 && m.opts.Project {
-				lbl += " 🔒"
+
+		case w < 90:
+			var navPills []string
+			for i, k := range secKeys {
+				lbl := tText(tr, loc, k, fmt.Sprintf("%d", i+1))
+				if i == 6 && m.opts.Project {
+					lbl += " 🔒"
+				}
+				if i == m.activeSection {
+					navPills = append(navPills, m.styles.NavActive.Render(lbl))
+				} else {
+					navPills = append(navPills, m.styles.NavItem.Render(lbl))
+				}
 			}
-			lbl = padRightVisible(truncateVisible(lbl, navW-4), navW-4)
-			if i == m.activeSection {
-				navLines = append(navLines, m.styles.NavActive.Render(lbl))
+			navStrip := wrapChips(navPills, w)
+			navH := blockLines(navStrip)
+			if navH >= bodyH {
+				navStrip = clipLineVisible(m.styles.NavActive.Render(truncateVisible(activeLbl, maxInt(1, w-2))), w)
+				navH = 1
+			}
+			vpH := bodyH - navH
+			gapLine := "\n"
+			if vpH >= 5 {
+				gapLine = "\n\n"
+				vpH--
+			}
+			if vpH > 0 {
+				rawSec := m.renderActiveSection(secKeys[m.activeSection], secDescKeys[m.activeSection], w)
+				workspace = navStrip + gapLine + m.renderEditorViewport(rawSec, w, vpH)
 			} else {
-				navLines = append(navLines, m.styles.NavItem.Render(lbl))
+				workspace = navStrip
 			}
+
+		default:
+			navW := 26
+			if w-navW < 20 {
+				navW = maxInt(12, w/3)
+			}
+			innerNavW := maxInt(1, navW-m.styles.NavRail.GetHorizontalFrameSize()-m.styles.NavItem.GetHorizontalFrameSize())
+			var navLines []string
+			for i, k := range secKeys {
+				lbl := tText(tr, loc, k, fmt.Sprintf("%d", i+1))
+				if i == 6 && m.opts.Project {
+					lbl += " 🔒"
+				}
+				lbl = padRightVisible(truncateVisible(lbl, innerNavW), innerNavW)
+				if i == m.activeSection {
+					navLines = append(navLines, m.styles.NavActive.Render(lbl))
+				} else {
+					navLines = append(navLines, m.styles.NavItem.Render(lbl))
+				}
+			}
+			navCol := m.styles.NavRail.Width(navW).Render(strings.Join(navLines, "\n"))
+			if nl := strings.Split(navCol, "\n"); len(nl) > bodyH {
+				navCol = strings.Join(nl[:bodyH], "\n")
+			}
+			editorW := w - navW
+			if editorW < 1 {
+				editorW = 1
+			}
+			vpW := editorW - 1
+			if vpW < 1 {
+				vpW = 1
+			}
+			rawSec := m.renderActiveSection(secKeys[m.activeSection], secDescKeys[m.activeSection], vpW)
+			vpView := m.renderEditorViewport(rawSec, vpW, bodyH)
+			editorCol := lipgloss.NewStyle().Width(editorW).PaddingLeft(1).Render(vpView)
+			workspace = lipgloss.JoinHorizontal(lipgloss.Top, navCol, editorCol)
 		}
-		navCol := m.styles.NavRail.Width(navW).Render(strings.Join(navLines, "\n"))
-		if nl := strings.Split(navCol, "\n"); len(nl) > bodyH {
-			navCol = strings.Join(nl[:bodyH], "\n")
-		}
-		editorW := w - navW - 2
-		if editorW < 40 {
-			editorW = 40
-		}
-		rawSec := m.renderActiveSection(secKeys[m.activeSection], secDescKeys[m.activeSection], editorW-2)
-		vpView := m.renderEditorViewport(rawSec, editorW-2, bodyH)
-		editorCol := lipgloss.NewStyle().Width(editorW).PaddingLeft(1).Render(vpView)
-		workspace = lipgloss.JoinHorizontal(lipgloss.Top, navCol, editorCol)
 	}
 
-	parts := []string{header, previewStr, workspace, bottomBlock}
-	v := tea.NewView(strings.Join(parts, "\n"))
+	v := tea.NewView(finalizeViewport(topBlocks, workspace, bottomChrome, footer, w, h))
 	v.AltScreen = true
 	return v
 }
 
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
 func (m *StudioModel) renderEditorViewport(rawSection string, vpW, vpH int) string {
-	if vpW < 24 {
-		vpW = 24
+	if vpW <= 0 || vpH <= 0 {
+		return ""
 	}
-	if vpH < 2 {
-		vpH = 2
+	// Pre-clip every content line to vpW so viewport never overflows horizontally.
+	rawLines := strings.Split(rawSection, "\n")
+	for i, ln := range rawLines {
+		rawLines[i] = clipLineVisible(ln, vpW)
 	}
+	clipped := strings.Join(rawLines, "\n")
+
 	m.editorVP.SetWidth(vpW)
 	m.editorVP.SetHeight(vpH)
-	m.editorVP.SetContent(rawSection)
+	m.editorVP.SetContent(clipped)
 
 	if !m.manualScroll {
-		focusLine := m.findFocusedLine(rawSection)
+		focusLine := m.findFocusedLine(clipped)
 		yOff := m.editorVP.YOffset()
 		if focusLine < yOff {
 			m.editorVP.SetYOffset(focusLine)

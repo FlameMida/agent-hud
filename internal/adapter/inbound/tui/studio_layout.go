@@ -449,78 +449,297 @@ func (m *StudioModel) handleLayoutSectionKey(key string) bool {
 		}
 
 	case layoutFocusSettings:
-		switch key {
-		case "up", "k":
-			if m.layoutSettingIdx > 0 {
-				m.layoutSettingIdx--
+		return m.handleLayoutSettingsKey(key)
+	}
+	return false
+}
+
+type layoutSettingKind int
+
+const (
+	layoutSettingInt layoutSettingKind = iota
+	layoutSettingEnum
+	layoutSettingHideSegments
+)
+
+type layoutSettingField struct {
+	id           string
+	labelKey     string
+	fallback     string
+	prop         string
+	kind         layoutSettingKind
+	min          int
+	max          int
+	step         int
+	unitKey      string
+	unitFallback string
+	options      []string
+	optKeyPrefix string
+	isExplicit   func(target config.Profile) bool
+	effInt       func(eff config.Profile) int
+	setInt       func(p *config.Profile, v int)
+	effEnum      func(eff config.Profile) string
+	setEnum      func(p *config.Profile, v string)
+	reset        func(p *config.Profile)
+}
+
+func intPtr(v int) *int { return &v }
+
+var layoutSettingFields = []layoutSettingField{
+	{
+		id:         "paddingLeft",
+		labelKey:   "tui.field.padding_left",
+		fallback:   "Left Padding",
+		prop:       "layout.paddingLeft",
+		kind:       layoutSettingInt,
+		min:        0,
+		max:        20,
+		step:       1,
+		isExplicit: func(t config.Profile) bool { return t.Layout.PaddingLeft != nil },
+		effInt:     func(e config.Profile) int { return e.EffectivePaddingLeft() },
+		setInt:     func(p *config.Profile, v int) { p.Layout.PaddingLeft = intPtr(v) },
+		reset:      func(p *config.Profile) { p.Layout.PaddingLeft = nil },
+	},
+	{
+		id:         "paddingRight",
+		labelKey:   "tui.field.padding_right",
+		fallback:   "Right Padding",
+		prop:       "layout.paddingRight",
+		kind:       layoutSettingInt,
+		min:        0,
+		max:        20,
+		step:       1,
+		isExplicit: func(t config.Profile) bool { return t.Layout.PaddingRight != nil },
+		effInt:     func(e config.Profile) int { return e.EffectivePaddingRight() },
+		setInt:     func(p *config.Profile, v int) { p.Layout.PaddingRight = intPtr(v) },
+		reset:      func(p *config.Profile) { p.Layout.PaddingRight = nil },
+	},
+	{
+		id:         "paddingTop",
+		labelKey:   "tui.field.padding_top",
+		fallback:   "Top Blank Lines",
+		prop:       "layout.paddingTop",
+		kind:       layoutSettingInt,
+		min:        0,
+		max:        4,
+		step:       1,
+		isExplicit: func(t config.Profile) bool { return t.Layout.PaddingTop != nil },
+		effInt:     func(e config.Profile) int { return e.EffectivePaddingTop() },
+		setInt:     func(p *config.Profile, v int) { p.Layout.PaddingTop = intPtr(v) },
+		reset:      func(p *config.Profile) { p.Layout.PaddingTop = nil },
+	},
+	{
+		id:         "rowGap",
+		labelKey:   "tui.field.row_gap",
+		fallback:   "Row Gap",
+		prop:       "layout.rowGap",
+		kind:       layoutSettingInt,
+		min:        0,
+		max:        2,
+		step:       1,
+		isExplicit: func(t config.Profile) bool { return t.Layout.RowGap != nil },
+		effInt:     func(e config.Profile) int { return e.EffectiveRowGap() },
+		setInt:     func(p *config.Profile, v int) { p.Layout.RowGap = intPtr(v) },
+		reset:      func(p *config.Profile) { p.Layout.RowGap = nil },
+	},
+	{
+		id:           "alignMode",
+		labelKey:     "tui.field.align_mode",
+		fallback:     "Alignment Mode",
+		prop:         "layout.alignMode",
+		kind:         layoutSettingEnum,
+		options:      AlignModeOptions,
+		optKeyPrefix: "tui.opt.align.",
+		isExplicit:   func(t config.Profile) bool { return t.Layout.AlignMode != "" },
+		effEnum:      func(e config.Profile) string { return e.EffectiveAlignMode() },
+		setEnum:      func(p *config.Profile, v string) { p.Layout.AlignMode = v },
+		reset:        func(p *config.Profile) { p.Layout.AlignMode = "" },
+	},
+	{
+		id:         "minGap",
+		labelKey:   "tui.field.min_gap",
+		fallback:   "Min Left/Right Gap",
+		prop:       "layout.minGap",
+		kind:       layoutSettingInt,
+		min:        1,
+		max:        16,
+		step:       1,
+		isExplicit: func(t config.Profile) bool { return t.Layout.MinGap != nil },
+		effInt:     func(e config.Profile) int { return e.EffectiveMinGap() },
+		setInt:     func(p *config.Profile, v int) { p.Layout.MinGap = intPtr(v) },
+		reset:      func(p *config.Profile) { p.Layout.MinGap = nil },
+	},
+	{
+		id:           "path.style",
+		labelKey:     "tui.field.path_style",
+		fallback:     "Project Path Style",
+		prop:         "layout.path.style",
+		kind:         layoutSettingEnum,
+		options:      PathStyleOptions,
+		optKeyPrefix: "tui.opt.path.",
+		isExplicit:   func(t config.Profile) bool { return t.Layout.Path.Style != "" },
+		effEnum:      func(e config.Profile) string { return e.EffectivePathStyle() },
+		setEnum:      func(p *config.Profile, v string) { p.Layout.Path.Style = v },
+		reset:        func(p *config.Profile) { p.Layout.Path.Style = "" },
+	},
+	{
+		id:         "path.depth",
+		labelKey:   "tui.field.path_depth",
+		fallback:   "Path Depth",
+		prop:       "layout.path.depth",
+		kind:       layoutSettingInt,
+		min:        1,
+		max:        10,
+		step:       1,
+		isExplicit: func(t config.Profile) bool { return t.Layout.Path.Depth != nil },
+		effInt:     func(e config.Profile) int { return e.EffectivePathDepth() },
+		setInt:     func(p *config.Profile, v int) { p.Layout.Path.Depth = intPtr(v) },
+		reset:      func(p *config.Profile) { p.Layout.Path.Depth = nil },
+	},
+	{
+		id:         "path.maxLength",
+		labelKey:   "tui.field.path_max_length",
+		fallback:   "Path Max Length",
+		prop:       "layout.path.maxLength",
+		kind:       layoutSettingInt,
+		min:        8,
+		max:        120,
+		step:       4,
+		isExplicit: func(t config.Profile) bool { return t.Layout.Path.MaxLength != nil },
+		effInt:     func(e config.Profile) int { return e.EffectivePathMaxLength() },
+		setInt:     func(p *config.Profile, v int) { p.Layout.Path.MaxLength = intPtr(v) },
+		reset:      func(p *config.Profile) { p.Layout.Path.MaxLength = nil },
+	},
+	{
+		id:         "horizontalPadding",
+		labelKey:   "tui.field.horizontal_padding",
+		fallback:   "Horizontal Padding",
+		prop:       "layout.horizontalPadding",
+		kind:       layoutSettingInt,
+		min:        0,
+		max:        20,
+		step:       1,
+		isExplicit: func(t config.Profile) bool { return t.Layout.HorizontalPadding > 0 },
+		effInt:     func(e config.Profile) int { return e.Layout.HorizontalPadding },
+		setInt:     func(p *config.Profile, v int) { p.Layout.HorizontalPadding = v },
+		reset:      func(p *config.Profile) { p.Layout.HorizontalPadding = 0 },
+	},
+	{
+		id:           "narrow.breakpoint",
+		labelKey:     "tui.field.narrow_breakpoint",
+		fallback:     "Narrow Breakpoint",
+		prop:         "layout.narrow.breakpoint",
+		kind:         layoutSettingInt,
+		min:          40,
+		max:          300,
+		step:         5,
+		unitKey:      "tui.layout.cols_unit",
+		unitFallback: "cols",
+		isExplicit:   func(t config.Profile) bool { return t.Layout.Narrow.Breakpoint > 0 },
+		effInt:       func(e config.Profile) int { return e.NarrowBreakpoint() },
+		setInt:       func(p *config.Profile, v int) { p.Layout.Narrow.Breakpoint = v },
+		reset:        func(p *config.Profile) { p.Layout.Narrow.Breakpoint = 0 },
+	},
+	{
+		id:         "hideSegments",
+		labelKey:   "tui.field.hide_segments",
+		fallback:   "Narrow Hidden Segments",
+		prop:       "layout.narrow.hideSegments",
+		kind:       layoutSettingHideSegments,
+		isExplicit: func(t config.Profile) bool { return t.Layout.Narrow.HideSegments != nil },
+		reset:      func(p *config.Profile) { p.Layout.Narrow.HideSegments = nil },
+	},
+}
+
+func (m *StudioModel) handleLayoutSettingsKey(key string) bool {
+	if m.layoutSettingIdx < 0 {
+		m.layoutSettingIdx = 0
+	}
+	if m.layoutSettingIdx >= len(layoutSettingFields) {
+		m.layoutSettingIdx = len(layoutSettingFields) - 1
+	}
+	field := layoutSettingFields[m.layoutSettingIdx]
+
+	switch key {
+	case "up", "k":
+		if m.layoutSettingIdx > 0 {
+			m.layoutSettingIdx--
+		}
+		return true
+	case "down", "j":
+		if m.layoutSettingIdx+1 < len(layoutSettingFields) {
+			m.layoutSettingIdx++
+		}
+		return true
+	case "backspace", "u":
+		// Scoped single-field reset to inherit (deletes ONLY this field from current edit layer).
+		if field.reset != nil {
+			m.mutateEditTarget(func(p *config.Profile) {
+				field.reset(p)
+			})
+			return true
+		}
+		return false
+	case "left":
+		switch field.kind {
+		case layoutSettingInt:
+			cur := field.effInt(m.effectiveEditProfile())
+			next := cur - field.step
+			if next < field.min {
+				next = field.min
+			}
+			if next != cur || !field.isExplicit(m.readEditTarget()) {
+				m.mutateEditTarget(func(p *config.Profile) { field.setInt(p, next) })
 			}
 			return true
-		case "down", "j":
-			if m.layoutSettingIdx < 2 {
-				m.layoutSettingIdx++
+		case layoutSettingEnum:
+			cur := field.effEnum(m.effectiveEditProfile())
+			next := cycleOption(field.options, cur, -1)
+			m.mutateEditTarget(func(p *config.Profile) { field.setEnum(p, next) })
+			return true
+		case layoutSettingHideSegments:
+			if m.hideSegCursor > 0 {
+				m.hideSegCursor--
 			}
 			return true
-		case "left":
-			switch m.layoutSettingIdx {
-			case 0: // horizontalPadding
-				effPad := m.effectiveEditProfile().Layout.HorizontalPadding
-				if effPad > 0 {
-					m.mutateEditTarget(func(p *config.Profile) {
-						p.Layout.HorizontalPadding = effPad - 1
-					})
-				}
-			case 1: // narrow.breakpoint
-				bp := m.effectiveEditProfile().NarrowBreakpoint()
-				if bp > 40 {
-					nextBP := bp - 5
-					if nextBP < 40 {
-						nextBP = 40
-					}
-					m.mutateEditTarget(func(p *config.Profile) {
-						p.Layout.Narrow.Breakpoint = nextBP
-					})
-				}
-			case 2: // hideSegments cursor
-				if m.hideSegCursor > 0 {
-					m.hideSegCursor--
-				}
+		}
+	case "right", "l":
+		switch field.kind {
+		case layoutSettingInt:
+			cur := field.effInt(m.effectiveEditProfile())
+			next := cur + field.step
+			if next > field.max {
+				next = field.max
+			}
+			if next != cur || !field.isExplicit(m.readEditTarget()) {
+				m.mutateEditTarget(func(p *config.Profile) { field.setInt(p, next) })
 			}
 			return true
-		case "right", "l":
-			switch m.layoutSettingIdx {
-			case 0: // horizontalPadding
-				effPad := m.effectiveEditProfile().Layout.HorizontalPadding
-				if effPad < 20 {
-					m.mutateEditTarget(func(p *config.Profile) {
-						p.Layout.HorizontalPadding = effPad + 1
-					})
-				}
-			case 1: // narrow.breakpoint
-				bp := m.effectiveEditProfile().NarrowBreakpoint()
-				if bp < 300 {
-					nextBP := bp + 5
-					if nextBP > 300 {
-						nextBP = 300
-					}
-					m.mutateEditTarget(func(p *config.Profile) {
-						p.Layout.Narrow.Breakpoint = nextBP
-					})
-				}
-			case 2: // hideSegments cursor
-				mods := m.AllPaletteModules()
-				if m.hideSegCursor+1 < len(mods) {
-					m.hideSegCursor++
-				}
+		case layoutSettingEnum:
+			cur := field.effEnum(m.effectiveEditProfile())
+			next := cycleOption(field.options, cur, 1)
+			m.mutateEditTarget(func(p *config.Profile) { field.setEnum(p, next) })
+			return true
+		case layoutSettingHideSegments:
+			mods := m.AllPaletteModules()
+			if m.hideSegCursor+1 < len(mods) {
+				m.hideSegCursor++
 			}
 			return true
-		case "enter", " ", "space":
-			if m.layoutSettingIdx == 2 {
-				mods := m.AllPaletteModules()
-				if m.hideSegCursor >= 0 && m.hideSegCursor < len(mods) {
-					m.toggleHideSegment(mods[m.hideSegCursor])
-				}
-				return true
+		}
+	case "enter", " ", "space":
+		switch field.kind {
+		case layoutSettingEnum:
+			cur := field.effEnum(m.effectiveEditProfile())
+			next := cycleOption(field.options, cur, 1)
+			m.mutateEditTarget(func(p *config.Profile) { field.setEnum(p, next) })
+			return true
+		case layoutSettingHideSegments:
+			mods := m.AllPaletteModules()
+			if m.hideSegCursor >= 0 && m.hideSegCursor < len(mods) {
+				m.toggleHideSegment(mods[m.hideSegCursor])
 			}
+			return true
 		}
 	}
 	return false
@@ -559,12 +778,16 @@ func (m *StudioModel) renderLayoutSection(editorW int) string {
 		}
 		selSummary = fmt.Sprintf("[%s (%s) · R%d·%s]", moduleDisplayName(tr, loc, modID), modID, m.selectedRow+1, sideName)
 	}
-	barW := editorW - 2
-	if barW < 36 {
-		barW = 36
+	barW := editorW
+	if barW < 1 {
+		barW = 1
 	}
 	actionText := selSummary + "\n" + tText(tr, loc, "tui.layout.action_bar", "Actions: [←/→] Select  [[]/[]] Reorder  [r] Flip L/R  [x/Del] Remove  [J/K] Move Row  [+/-] Row  [m] Wide/Narrow")
-	lines = append(lines, m.styles.ActionBar.Width(barW).Render(actionText))
+	if barW <= m.styles.ActionBar.GetHorizontalFrameSize() {
+		lines = append(lines, clipLineVisible(selSummary, barW))
+	} else {
+		lines = append(lines, m.styles.ActionBar.Width(barW).Render(actionText))
+	}
 
 	// Row cards with clean button-free module chips (localized name + ID only) + exact JSONC row path caption.
 	rows := m.activeMatrixRows()
@@ -572,7 +795,10 @@ func (m *StudioModel) renderLayoutSection(editorW int) string {
 	rightLbl := tText(tr, loc, "tui.layout.right", "Right")
 	rowLbl := tText(tr, loc, "tui.layout.row_label", "Row")
 	emptyLbl := tText(tr, loc, "tui.layout.empty", "(empty)")
-	colsUnit := tText(tr, loc, "tui.layout.cols_unit", "cols")
+	chipInnerW := barW - m.styles.RowCard.GetHorizontalFrameSize() - 10
+	if chipInnerW < 1 {
+		chipInnerW = 1
+	}
 
 	for rIdx, r := range rows {
 		var leftChips, rightChips []string
@@ -596,11 +822,11 @@ func (m *StudioModel) renderLayoutSection(editorW int) string {
 
 		leftStr := m.styles.Muted.Render(emptyLbl)
 		if len(leftChips) > 0 {
-			leftStr = wrapChips(leftChips, barW-14)
+			leftStr = wrapChips(leftChips, chipInnerW)
 		}
 		rightStr := m.styles.Muted.Render(emptyLbl)
 		if len(rightChips) > 0 {
-			rightStr = wrapChips(rightChips, barW-14)
+			rightStr = wrapChips(rightChips, chipInnerW)
 		}
 
 		rowProp := fmt.Sprintf("%s[%d]", targetProp, rIdx)
@@ -610,7 +836,9 @@ func (m *StudioModel) renderLayoutSection(editorW int) string {
 			m.styles.Muted.Render(leftLbl), leftStr,
 			m.styles.Muted.Render(rightLbl), rightStr,
 		)
-		if rIdx == m.selectedRow {
+		if barW <= m.styles.RowCard.GetHorizontalFrameSize() {
+			lines = append(lines, clipLineVisible(fmt.Sprintf("%s %d", rowLbl, rIdx+1), barW))
+		} else if rIdx == m.selectedRow {
 			lines = append(lines, m.styles.RowCardActive.Width(barW).Render(body))
 		} else {
 			lines = append(lines, m.styles.RowCard.Width(barW).Render(body))
@@ -636,47 +864,76 @@ func (m *StudioModel) renderLayoutSection(editorW int) string {
 			}
 		}
 	}
+	palInnerW := barW - m.styles.PaletteBox.GetHorizontalFrameSize()
+	if palInnerW < 1 {
+		palInnerW = 1
+	}
 	palContent := m.styles.FieldLabel.Render(tText(tr, loc, "tui.layout.palette_title", "Available Module Palette")) +
-		"\n" + wrapChips(palChips, barW-4)
-	lines = append(lines, m.styles.PaletteBox.Width(barW).Render(palContent))
+		"\n" + wrapChips(palChips, palInnerW)
+	if barW <= m.styles.PaletteBox.GetHorizontalFrameSize() {
+		lines = append(lines, clipLineVisible(tText(tr, loc, "tui.layout.palette_title", "Palette"), barW))
+	} else {
+		lines = append(lines, m.styles.PaletteBox.Width(barW).Render(palContent))
+	}
 
-	// Layout numeric & narrow hideSegments settings using deterministic 2-column form grid.
+	// Declarative layout, spacing, alignment, path, and narrow settings with scoped inherit reset.
 	effLayout := m.effectiveEditProfile()
-	lines = append(lines, m.renderFormRow(
-		tText(tr, loc, "tui.field.horizontal_padding", "Horizontal Padding"),
-		m.propPath("layout.horizontalPadding"),
-		[]string{m.chipStyled(fmt.Sprintf("%d", effLayout.Layout.HorizontalPadding), m.layoutFocus == layoutFocusSettings && m.layoutSettingIdx == 0)},
-		editorW,
-		m.layoutFocus == layoutFocusSettings && m.layoutSettingIdx == 0,
-	))
-	lines = append(lines, m.renderFormRow(
-		tText(tr, loc, "tui.field.narrow_breakpoint", "Narrow Breakpoint"),
-		m.propPath("layout.narrow.breakpoint"),
-		[]string{m.chipStyled(fmt.Sprintf("%d %s", effLayout.NarrowBreakpoint(), colsUnit), m.layoutFocus == layoutFocusSettings && m.layoutSettingIdx == 1)},
-		editorW,
-		m.layoutFocus == layoutFocusSettings && m.layoutSettingIdx == 1,
-	))
+	rawTarget := m.readEditTarget()
+	inheritLbl := tText(tr, loc, "tui.opt.inherit", "Inherit Global")
+	resetHint := tText(tr, loc, "tui.opt.reset_inherit", "[Backspace/u] Inherit")
 
-	hiddenSet := make(map[string]bool)
-	for _, id := range m.effectiveHideSegments() {
-		hiddenSet[id] = true
-	}
-	var hideChips []string
-	for idx, modID := range palette {
-		lbl := fmt.Sprintf("%s (%s)", moduleDisplayName(tr, loc, modID), modID)
-		if hiddenSet[modID] {
-			lbl = "✓ " + lbl
+	for idx, field := range layoutSettingFields {
+		focused := m.layoutFocus == layoutFocusSettings && m.layoutSettingIdx == idx
+		label := tText(tr, loc, field.labelKey, field.fallback)
+		prop := m.propPath(field.prop)
+		explicit := field.isExplicit != nil && field.isExplicit(rawTarget)
+
+		var chips []string
+		switch field.kind {
+		case layoutSettingInt:
+			val := field.effInt(effLayout)
+			valText := fmt.Sprintf("%d", val)
+			if field.unitKey != "" {
+				valText = fmt.Sprintf("%d %s", val, tText(tr, loc, field.unitKey, field.unitFallback))
+			}
+			if !explicit {
+				valText += " (" + inheritLbl + ")"
+			}
+			chips = append(chips, m.chipStyled(valText, focused))
+			if focused {
+				chips = append(chips, m.chipStyled(resetHint, false))
+			}
+		case layoutSettingEnum:
+			cur := field.effEnum(effLayout)
+			for _, opt := range field.options {
+				optLbl := tText(tr, loc, field.optKeyPrefix+opt, opt)
+				chips = append(chips, m.chipStyled(optLbl, cur == opt))
+			}
+			if !explicit {
+				chips = append(chips, m.chipStyled(inheritLbl, false))
+			} else if focused {
+				chips = append(chips, m.chipStyled(resetHint, false))
+			}
+		case layoutSettingHideSegments:
+			hiddenSet := make(map[string]bool)
+			for _, id := range m.effectiveHideSegments() {
+				hiddenSet[id] = true
+			}
+			for mIdx, modID := range palette {
+				lbl := fmt.Sprintf("%s (%s)", moduleDisplayName(tr, loc, modID), modID)
+				if hiddenSet[modID] {
+					lbl = "✓ " + lbl
+				}
+				active := hiddenSet[modID] || (focused && mIdx == m.hideSegCursor)
+				chips = append(chips, m.chipStyled(lbl, active))
+			}
+			if focused {
+				chips = append(chips, m.chipStyled(resetHint, false))
+			}
 		}
-		active := hiddenSet[modID] || (m.layoutFocus == layoutFocusSettings && m.layoutSettingIdx == 2 && idx == m.hideSegCursor)
-		hideChips = append(hideChips, m.chipStyled(lbl, active))
+
+		lines = append(lines, m.renderFormRow(label, prop, chips, editorW, focused))
 	}
-	lines = append(lines, m.renderFormRow(
-		tText(tr, loc, "tui.field.hide_segments", "Narrow Hidden Segments"),
-		m.propPath("layout.narrow.hideSegments"),
-		hideChips,
-		editorW,
-		m.layoutFocus == layoutFocusSettings && m.layoutSettingIdx == 2,
-	))
 
 	return strings.Join(lines, "\n")
 }

@@ -145,10 +145,18 @@ func TestFiveLanguageTUICatalogKeyParityAndNonEmpty(t *testing.T) {
 		"tui.layout.target_wide", "tui.layout.target_narrow", "tui.layout.row_label", "tui.layout.left", "tui.layout.right",
 		// Fields & modals & project lock
 		"tui.field.preset", "tui.field.locale", "tui.field.hud_locale",
-		"tui.field.rows_target", "tui.field.horizontal_padding", "tui.field.narrow_breakpoint", "tui.field.hide_segments",
+		"tui.field.rows_target", "tui.field.padding_left", "tui.field.padding_right", "tui.field.padding_top",
+		"tui.field.row_gap", "tui.field.align_mode", "tui.field.min_gap",
+		"tui.field.path_style", "tui.field.path_depth", "tui.field.path_max_length",
+		"tui.field.horizontal_padding", "tui.field.narrow_breakpoint", "tui.field.hide_segments",
 		"tui.field.metric_scope", "tui.field.value_format", "tui.field.bar_style", "tui.field.bar_width",
 		"tui.field.narrow_bar_width", "tui.field.bar_filled", "tui.field.bar_empty",
-		"tui.field.icons", "tui.field.separator", "tui.field.colors",
+		"tui.field.theme_name", "tui.field.icons", "tui.field.separator", "tui.field.colors",
+		"tui.opt.theme.default", "tui.opt.theme.tokyo-night", "tui.opt.theme.catppuccin-mocha",
+		"tui.opt.theme.nord", "tui.opt.theme.minimal-mono", "tui.opt.theme.capsule",
+		"tui.opt.align.between", "tui.opt.align.flow",
+		"tui.opt.path.basename", "tui.opt.path.tail", "tui.opt.path.fish", "tui.opt.path.full",
+		"tui.opt.reset_inherit",
 		"tui.field.thresh_context", "tui.field.thresh_quota", "tui.field.thresh_memory",
 		"tui.field.currency", "tui.field.fx_rate", "tui.field.show_daily", "tui.field.show_weekly",
 		"tui.field.host_target", "tui.field.host_override_clear",
@@ -393,5 +401,69 @@ func TestMemoryOnlyTranslatorZeroWaitWhileCustomPackBlocks(t *testing.T) {
 	}
 	if gotCalls := readCalls.Load(); gotCalls != 1 {
 		t.Fatalf("post-publish MemoryOnlyView triggered disk read: readCalls=%d, want 1", gotCalls)
+	}
+}
+
+func TestFiveLocaleParityForPhase3TUIKeys(t *testing.T) {
+	langs := []string{"en", "zh-CN", "zh-TW", "ja", "ko"}
+	phase3Keys := []string{
+		"tui.field.theme_name",
+		"tui.opt.theme.default",
+		"tui.opt.theme.tokyo-night",
+		"tui.opt.theme.catppuccin-mocha",
+		"tui.opt.theme.nord",
+		"tui.opt.theme.minimal-mono",
+		"tui.opt.theme.capsule",
+		"tui.opt.reset_inherit",
+		"tui.field.padding_left",
+		"tui.field.padding_right",
+		"tui.field.padding_top",
+		"tui.field.row_gap",
+		"tui.field.align_mode",
+		"tui.field.min_gap",
+		"tui.field.path_style",
+		"tui.field.path_depth",
+		"tui.field.path_max_length",
+		"tui.opt.align.between",
+		"tui.opt.align.flow",
+		"tui.opt.path.basename",
+		"tui.opt.path.tail",
+		"tui.opt.path.fish",
+		"tui.opt.path.full",
+	}
+
+	catalogs := make(map[string]map[string]string, len(langs))
+	for _, lang := range langs {
+		raw, err := os.ReadFile(filepath.Join("locales", lang+".json"))
+		if err != nil {
+			t.Fatalf("read locales/%s.json: %v", lang, err)
+		}
+		var m map[string]string
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("parse locales/%s.json: %v", lang, err)
+		}
+		catalogs[lang] = m
+		for _, k := range phase3Keys {
+			if strings.TrimSpace(m[k]) == "" {
+				t.Errorf("locale %s missing or empty Phase 3 TUI key %q", lang, k)
+			}
+		}
+	}
+
+	// Verify 100% identical key set across all 5 locales.
+	for _, lang := range langs[1:] {
+		if len(catalogs[lang]) != len(catalogs["en"]) {
+			t.Errorf("locale %s key count = %d, want %d (en)", lang, len(catalogs[lang]), len(catalogs["en"]))
+		}
+		for k := range catalogs["en"] {
+			if _, ok := catalogs[lang][k]; !ok {
+				t.Errorf("locale %s missing key %q", lang, k)
+			}
+		}
+		for k := range catalogs[lang] {
+			if _, ok := catalogs["en"][k]; !ok {
+				t.Errorf("locale %s has extra key %q", lang, k)
+			}
+		}
 	}
 }

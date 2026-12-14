@@ -58,6 +58,12 @@ var BarStyleOptions = []string{"bar", "blocks", "squares", "none"}
 // IconOptions lists supported icon sets.
 var IconOptions = []string{"unicode", "nerd", "ascii"}
 
+// AlignModeOptions lists supported row alignment modes.
+var AlignModeOptions = []string{"between", "flow"}
+
+// PathStyleOptions lists supported project path formatting styles.
+var PathStyleOptions = []string{"basename", "tail", "fish", "full"}
+
 // CurrencyOptions lists supported offline cost currencies.
 var CurrencyOptions = []string{"$", "¥", "both"}
 
@@ -307,4 +313,225 @@ func truncateVisible(s string, maxW int) string {
 	}
 	b.WriteString("…")
 	return b.String()
+}
+
+// clipLineVisible hard-clips a single line (potentially containing ANSI CSI or OSC-8 sequences)
+// so its rendered visible width is strictly <= maxW. Open OSC-8 hyperlinks and SGR styles are
+// closed cleanly when truncation occurs so styling never bleeds into surrounding borders.
+func clipLineVisible(line string, maxW int) string {
+	if maxW <= 0 || line == "" {
+		return ""
+	}
+	if uniseg.StringWidth(stripANSISeq(line)) <= maxW {
+		return line
+	}
+
+	var b strings.Builder
+	b.Grow(len(line))
+	curW := 0
+	sawCSI := false
+	osc8Open := false
+	clipped := false
+
+	i := 0
+	for i < len(line) {
+		if line[i] == 0x1b && i+1 < len(line) {
+			next := line[i+1]
+			if next == '[' {
+				// CSI sequence: ESC [ [0-9;?]* [ -/]* [@-~]
+				j := i + 2
+				for j < len(line) && (line[j] < 0x40 || line[j] > 0x7e) {
+					j++
+				}
+				if j < len(line) {
+					j++
+				}
+				seq := line[i:j]
+				b.WriteString(seq)
+				sawCSI = true
+				i = j
+				continue
+			}
+			if next == ']' {
+				// OSC sequence: terminated by BEL (0x07) or ST (ESC \)
+				j := i + 2
+				for j < len(line) {
+					if line[j] == 0x07 {
+						j++
+						break
+					}
+					if line[j] == 0x1b && j+1 < len(line) && line[j+1] == '\\' {
+						j += 2
+						break
+					}
+					j++
+				}
+				seq := line[i:j]
+				if strings.HasPrefix(seq, "\x1b]8;") {
+					// Open hyperlink if URI after second ';' is non-empty.
+					parts := strings.SplitN(seq, ";", 3)
+					if len(parts) == 3 {
+						uri := strings.TrimSuffix(strings.TrimSuffix(parts[2], "\x1b\\"), "\x07")
+						osc8Open = uri != ""
+					}
+				}
+				b.WriteString(seq)
+				i = j
+				continue
+			}
+		}
+
+		// Plain text segment until next ESC.
+		j := i + 1
+		for j < len(line) && line[j] != 0x1b {
+			j++
+		}
+		seg := line[i:j]
+		gr := uniseg.NewGraphemes(seg)
+		for gr.Next() {
+			g := gr.Str()
+			gw := uniseg.StringWidth(g)
+			if curW+gw > maxW {
+				clipped = true
+				break
+			}
+			b.WriteString(g)
+			curW += gw
+		}
+		if clipped {
+			break
+		}
+		i = j
+	}
+
+	if clipped {
+		if osc8Open {
+			b.WriteString("\x1b]8;;\x1b\\")
+		}
+		if sawCSI {
+			b.WriteString("\x1b[0m")
+		}
+	}
+	return b.String()
+}
+
+// hardWrapPlain hard-wraps plain text (such as compact single-line UiTree JSON) by grapheme
+// cluster so every returned line has visible width strictly <= maxW.
+func hardWrapPlain(s string, maxW int) []string {
+	if maxW <= 0 {
+		return nil
+	}
+	rawLines := strings.Split(s, "\n")
+	out := make([]string, 0, len(rawLines))
+	for _, rl := range rawLines {
+		if rl == "" {
+			out = append(out, "")
+			continue
+		}
+		var cur strings.Builder
+		curW := 0
+		gr := uniseg.NewGraphemes(rl)
+		for gr.Next() {
+			g := gr.Str()
+			gw := uniseg.StringWidth(g)
+			if gw > maxW {
+				// Replace over-wide grapheme (e.g. wide CJK when maxW == 1) with width-1 placeholder.
+				g = "."
+				gw = 1
+			}
+			if curW > 0 && curW+gw > maxW {
+				out = append(out, cur.String())
+				cur.Reset()
+				curW = 0
+			}
+			cur.WriteString(g)
+			curW += gw
+		}
+		out = append(out, cur.String())
+	}
+	return out
+}
+
+// renderSingleLineBar renders a single-line styled chrome bar (header or footer) bounded strictly
+// to width w without wrapping onto a second line even on tiny terminals.
+func renderSingleLineBar(style lipgloss.Style, content string, w int) string {
+	if w <= 0 {
+		return ""
+	}
+	s := style
+	if w <= s.GetHorizontalFrameSize() {
+		s = s.Padding(0, 0)
+	}
+	innerW := w - s.GetHorizontalFrameSize()
+	if innerW < 1 {
+		innerW = 1
+	}
+	clipped := clipLineVisible(content, innerW)
+	rendered := s.Width(w).MaxWidth(w).Render(clipped)
+	if idx := strings.IndexByte(rendered, '\n'); idx >= 0 {
+		rendered = rendered[:idx]
+	}
+	return clipLineVisible(rendered, w)
+}
+
+// finalizeViewport assembles non-empty top blocks, body, optional bottom chrome, and a pinned
+// single-line footer into an exact (w x h) AltScreen frame:
+//   - empty/hidden blocks are omitted without inserting ghost blank lines;
+//   - total physical line count is strictly == h;
+//   - footer is pinned at line index h-1;
+//   - every physical line has visible width strictly <= w.
+func finalizeViewport(topBlocks []string, body string, bottomBlocks []string, footerLine string, w, h int) string {
+	if h <= 0 || w <= 0 {
+		return ""
+	}
+	footer := clipLineVisible(footerLine, w)
+	if idx := strings.IndexByte(footer, '\n'); idx >= 0 {
+		footer = clipLineVisible(footer[:idx], w)
+	}
+	if h == 1 {
+		return footer
+	}
+
+	availAbove := h - 1
+	var aboveBottom []string
+	for _, blk := range bottomBlocks {
+		if blk == "" {
+			continue
+		}
+		for _, ln := range strings.Split(blk, "\n") {
+			aboveBottom = append(aboveBottom, clipLineVisible(ln, w))
+		}
+	}
+	if len(aboveBottom) > availAbove {
+		aboveBottom = aboveBottom[len(aboveBottom)-availAbove:]
+	}
+
+	availMain := availAbove - len(aboveBottom)
+	var mainLines []string
+	for _, blk := range topBlocks {
+		if blk == "" {
+			continue
+		}
+		for _, ln := range strings.Split(blk, "\n") {
+			mainLines = append(mainLines, clipLineVisible(ln, w))
+		}
+	}
+	if body != "" {
+		for _, ln := range strings.Split(body, "\n") {
+			mainLines = append(mainLines, clipLineVisible(ln, w))
+		}
+	}
+
+	if len(mainLines) > availMain {
+		mainLines = mainLines[:availMain]
+	}
+	for len(mainLines) < availMain {
+		mainLines = append(mainLines, "")
+	}
+
+	all := make([]string, 0, h)
+	all = append(all, mainLines...)
+	all = append(all, aboveBottom...)
+	all = append(all, footer)
+	return strings.Join(all, "\n")
 }

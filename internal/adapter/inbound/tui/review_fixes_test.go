@@ -98,8 +98,9 @@ func TestReviewFixesStudioViewportModalsRowMoveHostLayerAndCustomCRUD(t *testing
 		m.Update(pressRune('6'))
 		// Default host layer is "base" (index 0); press Right to switch editing layer to "claude".
 		m.Update(pressCode(tea.KeyRight))
-		// Switch to Section 4 (Theme) and change icons -> writes into hostOverrides.claude.theme.icons, NOT global theme.icons!
+		// Switch to Section 4 (Theme) and change icons (fieldIdx=1 below theme.name) -> writes into hostOverrides.claude.theme.icons, NOT global theme.icons!
 		m.Update(pressRune('4'))
+		m.Update(pressCode(tea.KeyDown))  // fieldIdx 0 (theme.name) -> 1 (theme.icons)
 		m.Update(pressCode(tea.KeyRight)) // unicode -> nerd
 		d := m.Draft()
 		if d.Theme.Icons != "" {

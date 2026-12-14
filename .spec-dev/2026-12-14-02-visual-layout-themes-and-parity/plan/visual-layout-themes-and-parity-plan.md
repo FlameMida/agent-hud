@@ -546,34 +546,34 @@
   - `tui.PreviewDock`（`CycleCompactTab()` 同步 `d.Format`、透传 `Env`、无人工最小钳制的真实 `GetHorizontalFrameSize`/`GetVerticalFrameSize` 物理画布裁剪与 JSON 硬折行、`canvasW<=0 || maxContentLines<=0` 隐藏预览盒）
   - 5 语 `locales/*.json` 新增 TUI 翻译键（100% 键集合相等）
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `internal/adapter/inbound/tui/phase3_tui_test.go`（直译 MODIFIED Requirement 7 Scenario）：
     - `TestStudioScopedInheritBaseSwitchLongUiTreeJSONAndTinyViewport16x10`：加载全局 `theme.name="nord", theme.colors.model="#FF5500"` 且 `hostOverrides.codex` 仅含 `theme.name="capsule"` 的带注释 `config.jsonc`；在 Codex 宿主层将 `theme.name` 恢复为 `inherit`（清空 `hostOverrides.codex`），断言预览立即回退至全局 `nord` + `#FF5500`；显式切回基础/全局层再于 Section 2 设 `paddingLeft=0, paddingTop=4, rowGap=2, path.style=full`，按 `t` 切 `CompactTab` 至 `UiTree`（断言 `d.Format=="uitree"`）渲染超长单行 JSON，再 `Ctrl+S` 保存，断言 `hostOverrides.codex` 保持干净移除、未改动注释 100% 保留；在 `120×36`、`90×24`、`16×10` 下均满足物理行数 `== H`、底栏位于 `H-1`、每行可见宽 `<= W`。
     - `TestWizardInheritsGlobalLayoutAndTinyViewport16x10WithModal`：加载含 4 行 + `top=4, gap=2` 全局布局基线的配置装配 `WizardModel`，在 `120×36`、`90×24`、`16×10`（含常规步进与 `foreignConfirmOpen` 替换确认弹窗态）下渲染，断言 `Wizard` 预览反映全局大间距布局且全尺寸满足物理行数 `== H`、底栏位于 `H-1`、每行可见宽 `<= W`。
   - `internal/adapter/outbound/i18n/translator_test.go`：`TestFiveLocaleParityForPhase3TUIKeys` 断言全部新增 Section 2/4 TUI 翻译键（主题/边距/对齐/路径/恢复继承）存在于五语词典且五语键集合 100% 相等。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/inbound/tui ./internal/adapter/outbound/i18n -run "TestStudioScopedInherit|TestWizardInheritsGlobalLayout|TestFiveLocaleParityForPhase3TUIKeys"`
   预期：断言失败（Section 4 无主题项、Section 2 无新边距/路径字段、`CycleCompactTab` 不同步 `d.Format`、`WizardModel.buildDraftProfile` 不带全局 `Layout`、长 JSON 与 `16×10` 突破物理高度/宽度、五语词典缺新增 TUI 键）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 更新 `studio_forms.go`（Section 4 新增 `inherit` + 6 主题项与 `Backspace`/`u` 作用域单字段删除，移除 `boxW<36` 下限）与 `studio_layout.go`（Section 2 用声明式字段描述表暴露 `paddingLeft`/`paddingRight`/`paddingTop`/`rowGap`/`alignMode`/`minGap`/`path.{style,depth,maxLength}` 及 `Backspace`/`u` 恢复继承，保留 `+/-` 增删行热键零冲突）。
   - 更新 `modals.go` 移除 `boxW < 36` 硬编码最小钳制，使极小视口弹窗宽 `<= W` 且高不越界。
   - 更新 `preview_dock.go`：`CycleCompactTab()` 同步更新 `d.Format`；`Render` 接收 `env` 与物理上限 `(boxWidth, maxBoxH)` 并透传 `Env` 至 `PreviewRequest`；移除 `innerW >= 40` / `w >= 40` 与 `max(16,...)`/`max(1,...)` 人工钳制，按 `canvasW = boxWidth - style.GetHorizontalFrameSize()` 与 `maxContentLines = maxBoxH - style.GetVerticalFrameSize()` 裁剪 ANSI 与硬折行 `UiTree` JSON（`canvasW<=0 || maxContentLines<=0` 返空串由外层省略）；`Wide 120` 在 `canvasW > 0` 按 `120` 生成并按 `canvasW` 水平裁剪。
   - 更新 `studio.go` 与 `wizard.go`：`WizardModel.buildDraftProfile()` 继承已有全局 `Layout` 基线；外层标题、导航/步进条、预览区、编辑区/弹窗与底栏统一按剩余物理空间分配（省略空块不留幽灵空行、移除 `bodyH>=4`/`vpW>=24`/`vpH>=2`/`navW>=20`/`boxW>=36` 硬编码下限、`<24` 列切换单当前分区标签 + 可滚动正文，末尾统一收口保证物理行数 `== H`、底栏 `H-1`、每行宽 `<= W`）；同步迁移 `tui/review_fixes_test.go`（Section 4 索引偏移）。
   - 同步补充 5 语 `locales/{en,zh-CN,zh-TW,ja,ko}.json` 全部新增 TUI 主题/边距/对齐/路径/恢复继承翻译键并更新 `translator_test.go:145` 必需键列表。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/adapter/inbound/tui ./internal/adapter/outbound/i18n && go vet ./...`
   预期：全部 TUI 与 i18n 测试通过，`go vet` 零告警。
 
-- [ ] **步骤 5：还原自查**
+- [x] **步骤 5：还原自查**
   - 运行交互式 `go run ./cmd/agent-hud config`（于临时 `HOME` / 隔离配置）与 `go run ./cmd/agent-hud init` 分别在 `120×36` 与 `90×24` 终端视口检查：Section 4 切换 `inherit` 与 6 套主题实时联动 `PreviewDock`（对照定稿 `final-hud-v2-r5.html` 6 套主题配色）、Section 2 调整边距/路径即时生效、按 `t` 切 `UiTree JSON` 硬折行不撑破底栏、中文/英文标签完整显示无原始键、`Ctrl+S` 无损保存。
 
-- [ ] **步骤 6：提交**
+- [x] **步骤 6：提交**
   `git commit -m "feat(T11): add TUI Studio theme/layout controls with scoped inherit, Wizard layout baseline, unified viewport guard, and 5-locale keys"`
 
-红转绿记录：[执行时填写：测试名 | 红的原因 | 绿的提交]
+红转绿记录：先行红绿 | `TestStudioScopedInheritBaseSwitchLongUiTreeJSONAndTinyViewport16x10`, `TestWizardInheritsGlobalLayoutAndTinyViewport16x10WithModal`, `TestFiveLocaleParityForPhase3TUIKeys` | 红：Section 4 缺 `theme.name` 与 `Backspace`/`u` 作用域恢复继承、`WizardModel.buildDraftProfile` 未继承全局 `Layout`、5 语词典缺 23 个新增 Phase 3 TUI 键 | 绿：`feat(T11)`（`tui` 32/32 + `i18n` 11/11 共 43 passed `-race` + `go vet ./...` 零告警 + 实跑 PTY `config` 与 `config --wizard` 120×36 / 90×24 还原自查全通过）
 
 ---
 
@@ -625,3 +625,4 @@
   - T05：运行 `go run ./cmd/agent-hud preview --width 140` 与 `--width 80` 核对宽/窄屏 ANSI 输出，对照 `final-hud-v2-r5.html` 源码确认：顶留白 1 行、左缩进 2 格、行末零未着色空格、三行右锚点对齐（Row1 `14m │ $0.48`、Row2 `68 tok/s`、Row3 `沙箱/会话`）、全高 `█░` + ` │ ` 与 R5 TrueColor SGR 一致（注：`NO_COLOR` 环境变量贯通与深路径样例按计划在 T08 补齐，当前 `ir.NoColor` 已由单测验证；未启动浏览器，以源码与原始 CLI 输出字节逐项核对）。
   - T06：运行 `go run ./cmd/agent-hud preview --host codex --format uitree --width 120` 与 `--width 80` 核对合法 JSON `UiTree`：根 `col(gap:0)`、左右 `justify:"between"`、`gap:4`、段内 `row(gap:0)` 保空格与双色条、段间 `row(gap:1)` 显式元素无裸字符串、默认 `status-*` 语义色、无 `file://` 与伪造空白节点。
   - T10：实跑真实 Go Companion Daemon + Pi `DaemonClient` 于 `140`/`80` 列 × `footer`/`below`/`above` 打印渲染行，对照 `final-hud-v2-r5.html` Pi 屏确认：`footer` 带 1 行顶留白（`hudNormalHeight=3`）与 2 格左缩进、`below`/`above` 紧贴无顶留白（`hudNormalHeight=2`）、80 列单行保留右锚点 `~68 tok/s` 且零溢出，共享在线 Daemon 下双窗口 `NO_COLOR`/胶囊降级与 `offline` 隔离全部生效。
+  - T11：在隔离临时 `HOME`/`XDG_CONFIG_HOME` 真实 PTY 下分别运行 `agent-hud config`（`120×36` `zh-CN` 与 `90×24` `en`）及 `agent-hud config --wizard`（`120×36` 与 `90×24`，注：向导 CLI 子命令实为 `config --wizard`，非 `init`），核验 Section 4 `inherit` + 6 套内置主题实时联动 `PreviewDock` TrueColor/胶囊 SGR、Section 2 边距/路径即时生效、`t`×2 切换 `UiTree JSON` 硬折行不撑破底栏、中/英界面标签零原始键回退，以及 `Ctrl+S` 无损回写保留文件头注释。
