@@ -54,8 +54,10 @@ func TestMalformedInputOrGitTimeoutDegradesZeroExitWithoutIndexLock(t *testing.T
 
 	fc := cache.NewFileCache(t.TempDir())
 	var execCalls atomic.Int32
-	col := gitcol.NewCollector(fc, 200*time.Millisecond,
-		gitcol.WithTTL(2*time.Second),
+	// Give real git subprocesses enough headroom for macOS xcrun shim overhead on busy CI VMs;
+	// strict 200ms timeout degradation is verified independently in step 2 with slow-git.
+	col := gitcol.NewCollector(fc, 2*time.Second,
+		gitcol.WithTTL(10*time.Second),
 		gitcol.WithExecHook(func(_ []string) {
 			execCalls.Add(1)
 		}),
