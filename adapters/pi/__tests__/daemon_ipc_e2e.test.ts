@@ -11,12 +11,28 @@ import { DaemonClient, resolveSocketPath } from "../client.ts";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, "../../..");
 
+async function waitForPidExit(pid: number, timeoutMs = 2500): Promise<void> {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return;
+  }
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
 test("超长 POSIX 路径下 Go 与 TypeScript 计算出一致短路径并跨语言互通", async () => {
   if (process.platform === "win32") {
     return;
   }
 
   const workDir = mkdtempSync(join(tmpdir(), "ahud-e2e-"));
+  let activePid = 0;
   try {
     // Build real Go agent-hud binary from current worktree.
     const binPath = join(workDir, "agent-hud");
@@ -38,6 +54,7 @@ test("超长 POSIX 路径下 Go 与 TypeScript 计算出一致短路径并跨语
       XDG_CACHE_HOME: deepCache,
       XDG_DATA_HOME: join(workDir, "data"),
       AGENT_HUD_DAEMON_IDLE_TIMEOUT: "250ms",
+      AGENT_HUD_OFFLINE: "1",
     };
     delete env.XDG_RUNTIME_DIR;
     delete env.AGENT_HUD_SOCKET;
@@ -113,7 +130,8 @@ test("超长 POSIX 路径下 Go 与 TypeScript 计算出一致短路径并跨语
       },
     });
     assert.ok(recovered && recovered.ok, "client must recover cleanly after daemon SIGKILL");
-    assert.notEqual(recoveredClient.getStatus().pid, firstPid, "recovered daemon must have a new PID");
+    activePid = recoveredClient.getStatus().pid;
+    assert.notEqual(activePid, firstPid, "recovered daemon must have a new PID");
 
     // Disconnect clients and wait for Go daemon idle auto-shutdown + socket unlink ("关窗即净").
     client.disconnect();
@@ -123,8 +141,18 @@ test("超长 POSIX 路径下 Go 与 TypeScript 计算出一致短路径并跨语
       await new Promise((r) => setTimeout(r, 40));
     }
     assert.equal(existsSync(sockPath), false, `daemon should auto-exit and unlink socket ${sockPath}`);
+    // Wait for daemon process exit so step-5 shutdown receipt & lock teardown finish before rmSync.
+    await waitForPidExit(activePid, 2500);
   } finally {
-    rmSync(workDir, { recursive: true, force: true });
+    if (activePid > 0) {
+      try {
+        process.kill(activePid, "SIGKILL");
+      } catch {
+        // already exited
+      }
+      await waitForPidExit(activePid, 1000);
+    }
+    rmSync(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -133,6 +161,7 @@ test("Phase 3: below/above 槽位留白策略与共享在线 Daemon 下双窗口
     return;
   }
   const workDir = mkdtempSync(join(tmpdir(), "ahud-p3-e2e-"));
+  let daemonPid = 0;
   try {
     const binPath = join(workDir, "agent-hud");
     execFileSync("go", ["build", "-o", binPath, "./cmd/agent-hud"], {
@@ -243,11 +272,22 @@ test("Phase 3: below/above 槽位留白策略与共享在线 Daemon 下双窗口
       assert.ok(resBelowExplicit && resBelowExplicit.ok);
       assert.equal(resBelowExplicit.lines[0], "", "explicit hostOverrides.pi.layout.paddingTop=1 must restore top blank line in below mode");
       assert.equal(resBelowExplicit.hudNormalHeight, 2);
+      daemonPid = clientA.getStatus().pid;
     } finally {
+      daemonPid = daemonPid || clientA.getStatus().pid || clientB.getStatus().pid;
       clientA.disconnect();
       clientB.disconnect();
     }
   } finally {
-    rmSync(workDir, { recursive: true, force: true });
+    await waitForPidExit(daemonPid, 2500);
+    if (daemonPid > 0) {
+      try {
+        process.kill(daemonPid, "SIGKILL");
+      } catch {
+        // already exited
+      }
+      await waitForPidExit(daemonPid, 1000);
+    }
+    rmSync(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
