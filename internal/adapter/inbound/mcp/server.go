@@ -79,7 +79,7 @@ type Server struct {
 // NewServer constructs a stdio MCP server.
 func NewServer(opts Options) *Server {
 	if opts.Version == "" {
-		opts.Version = "1.0.0"
+		opts.Version = "2.0.0"
 	}
 	if opts.RenderTimeout <= 0 {
 		opts.RenderTimeout = DefaultRenderTimeout

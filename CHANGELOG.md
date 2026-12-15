@@ -6,6 +6,78 @@ This project adheres to [Semantic Versioning](https://semver.org/) and [Conventi
 
 ## [Unreleased]
 
+## [v2.0.0] - 2026-12-15
+
+### English
+
+Major **v2.0.0** release of **Agent HUD** — introducing agent-native lifecycle commands, 6 built-in themes with unified cross-host layout parity, cross-window quota arbitration, live speed & fixed-point pricing intelligence, OS-level stability barriers, and the brand-new **Desk Console** visual identity.
+
+#### Highlights
+
+- **Agent-Native Lifecycle & Headless Commands**:
+  - Added headless `--json` commands for agents and automation: `agent-hud init --detect/--apply`, `agent-hud config inspect/apply/themes/preview/undo/reset`, and two-phase resumable `agent-hud uninstall --plan/--apply` (`--resume` & `--expected-run-id`).
+  - Added native Pi `/agent-hud init|config|doctor|uninstall|sync` interactive `ctx.ui` menus, managed `SKILL.md` synchronization, and an offline embedded Pi package (`pi_embed.go`).
+  - Protected concurrent lifecycle operations with 4 OS-level advisory file locks (`lifecycle-{data,binary,cache,config}.flock`) and per-request Daemon shutdown receipts.
+- **6 Built-in Themes & Cross-Host Visual Parity**:
+  - Added 6 TrueColor themes (`default`, `tokyo-night`, `catppuccin-mocha`, `nord`, `minimal-mono`, `capsule`), real outer margins (`paddingTop` / `paddingLeft` / `paddingRight`), and 4-level smart path compression.
+  - Updated the `full` preset layout (moving `speed` to row 2 right and `environment`/`session` to row 3 right; `<100`-col narrow mode hides `environment` and `session`) with strict width/height parity across ANSI, Codex `UiTree`, and Pi.
+- **Cross-Window Quota Arbitration, Speed & Real-Time Pricing Intelligence**:
+  - Added lossless cross-window quota arbitration (`quota-snapshot-v2`) and background singleflight `agent-hud sync` (`--target all|pricing|quota`) with zero synchronous network calls on the render hot path and one-toggle offline mode (`behavior.offline` / `AGENT_HUD_OFFLINE=1`).
+  - Added unified 4-host TTFT / `tok/s` / session average speed metrics, fixed-point integer `CostLedger` v2 with 4-tier live model pricing, downward correction support, and context-window overrides.
+- **Stability, Self-Healing & Security Hardening**:
+  - Added three-state host ownership verification with complete original backups (`wire-state/<host>.json`), CC/Agy lightweight Hooks sidecars with 5s transient activity cleanup, and strictly read-only redacted `doctor` diagnostics.
+  - Added `SECURITY.md`, `CONTRIBUTING.md`, bilingual issue/PR templates, SHA-pinned CI/Release workflows with `golangci-lint` + `govulncheck` release gates, and hardened lock/shutdown concurrency across macOS, Linux, and Windows.
+- **New Desk Console Brand Identity**:
+  - Replaced the legacy brand kit with the **Desk Console** identity across logos, module icons, 3D console artwork, social previews, 5-language adaptive README diagrams, and reproducible `assets/source/` build scripts.
+
+---
+
+### 简体中文
+
+**Agent HUD v2.0.0** 大版本发布 —— 带来 Agent 原生生命周期命令、6 套内置主题与四端视觉布局对齐、跨窗口配额仲裁、实时生成速度与定点计费引擎、OS 级稳定性屏障以及全新 **Desk Console（桌面控制台）** 品牌视觉。
+
+#### 核心亮点
+
+- **Agent 原生生命周期与无头命令**：
+  - 新增无头 `--json` 生命周期子命令：`agent-hud init --detect/--apply`、`agent-hud config inspect/apply/themes/preview/undo/reset` 以及支持 `--resume` 与 `--expected-run-id` 的两阶段可恢复卸载 `agent-hud uninstall --plan/--apply`。
+  - Pi 端新增 `/agent-hud init|config|doctor|uninstall|sync` 原生 `ctx.ui` 交互菜单、受管 `SKILL.md` 自动同步与仓库根离线内嵌 Pi 包（`pi_embed.go`）。
+  - 新增四锁 OS 内核并发屏障（`lifecycle-{data,binary,cache,config}.flock`）与按请求隔离的 Daemon 关停收据，保障升级、渲染与卸载并发安全。
+- **6 套内置主题与四端视觉对齐**：
+  - 新增 6 套 TrueColor 内置主题（`default`、`tokyo-night`、`catppuccin-mocha`、`nord`、`minimal-mono`、`capsule`）、真实外边距与 4 级路径智能压缩。
+  - 优化 `full` 预设布局（`speed` 移至第 2 行右侧、`environment`/`session` 移至第 3 行右侧，`<100` 列窄屏仅隐藏 `environment` 与 `session`），在 ANSI、Codex `UiTree` 与 Pi 端实现一致的宽高预算控制。
+- **跨窗口配额仲裁、速度统计与实时计费**：
+  - 新增无损跨窗口配额仲裁（`quota-snapshot-v2`）与后台单飞同步命令 `agent-hud sync`（`--target all|pricing|quota`），渲染热路径保持零同步网络等待，并支持 `behavior.offline` / `AGENT_HUD_OFFLINE=1` 一键离线关闭。
+  - 新增四端统一的 TTFT / `tok/s` / 会话均速统计，升级定点整数 `CostLedger` v2 与四级实时模型定价，支持向下校正与上下文窗口覆写。
+- **稳定性底座、自愈与供应链安全**：
+  - 新增分宿主三态所有权校验、完整原始配置备份（`wire-state/<host>.json`）、CC/Agy 轻量 Hooks 侧车与 5s 瞬态活动清理，以及严格只读脱敏的 `doctor` 诊断。
+  - 新增 `SECURITY.md`、`CONTRIBUTING.md` 与双语 Issue/PR 模板，将 CI 与 Release 供应链全部固定至 40 位 SHA 并加入 `golangci-lint` / `govulncheck` 发布门禁，同时加固多平台文件锁与异步关停并发稳定性。
+- **全新 Desk Console（桌面控制台）品牌视觉**：
+  - 全面换用 **Desk Console** 品牌体系，覆盖 Logo、18 个模块图标、3D 控制台插图、社交分享图、五语明暗自适应 README 配图及可复现的 `assets/source/` 工程源文件。
+
+---
+
+### Quick Install / 快速安装
+
+```bash
+# Claude Code (native plugin / 原生插件)
+/plugin install agent-hud --marketplace FlameMida/agent-hud
+
+# Antigravity CLI (native plugin / 原生插件)
+agy plugin install https://github.com/FlameMida/agent-hud
+
+# Pi Coding Agent (native package / 原生包)
+pi install npm:agent-hud
+
+# Codex CLI (native plugin marketplace / 原生插件市场)
+codex plugin marketplace add https://github.com/FlameMida/agent-hud
+codex plugin add agent-hud@agent-hud
+
+# Standalone binary (fail-closed SHA-256 verified / 独立二进制安装，强制 SHA-256 校验)
+AGENT_HUD_VERSION=2.0.0 ./scripts/install.sh
+```
+
+**Full Changelog**: [v1.0.0...v2.0.0](https://github.com/FlameMida/agent-hud/compare/v1.0.0...v2.0.0)
+
 ## [v1.0.0] - 2026-12-08
 
 ### English
