@@ -996,4 +996,6 @@
 
 ## 执行记录
 
-[执行时填写：工作区与分支、偏差、任务外发现、Requirement 对账、交付方式]
+- **工作区与分支**：复用隔离工作区 `/Users/maverick/workspace/agent-hud/.worktrees/feature/hud-v2-overhaul`，分支 `feature/hud-v2-overhaul`（起点提交 `8226def`），保留既有未跟踪的 `#1`/`#2`/`#3` `acceptance/` 目录不动。
+- **收尾预先决定**：做完再问。
+- **偏差与任务外发现**：（执行过程中持续记录）
