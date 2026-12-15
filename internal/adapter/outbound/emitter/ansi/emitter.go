@@ -5,8 +5,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/rivo/uniseg"
-
 	"github.com/FlameMida/agent-hud/internal/domain/config"
 	"github.com/FlameMida/agent-hud/internal/domain/layout"
 )
@@ -22,24 +20,58 @@ func NewEmitter() *Emitter {
 }
 
 // Emit renders LayoutIR into ANSI-colored terminal lines constrained by widthBudget.
+// Never splits a row across multiple lines; every emitted line's visible width is strictly <= HostWidth.
 func (e *Emitter) Emit(ir layout.LayoutIR, theme config.ThemeSpec, widthBudget int) ([]byte, error) {
+	if ir.HostWidth < 0 || widthBudget < 0 {
+		return nil, nil
+	}
 	if theme.Colors == (config.ColorPalette{}) {
 		theme.Colors = config.DefaultTheme().Colors
 	}
-	sep := ir.Separator
-	if sep == "" {
-		sep = theme.Separator
+	ascii := strings.EqualFold(theme.Icons, "ascii")
+	ellipsis := "…"
+	if ascii {
+		ellipsis = "."
 	}
-	if sep == "" {
-		if strings.EqualFold(theme.Icons, "ascii") {
-			sep = " | "
-		} else {
-			sep = " │ "
-		}
-	}
-	sep = SanitizeText(sep)
+	noColor := ir.NoColor
 
-	var lines []string
+	var sep string
+	if ir.Separator != "" {
+		sep = layout.SanitizeSeparator(ir.Separator)
+	} else if theme.Separator != "" {
+		sep = layout.SanitizeSeparator(theme.Separator)
+	} else if ascii {
+		sep = " | "
+	} else {
+		sep = " │ "
+	}
+
+	padL := ir.PaddingLeft
+	if padL < 0 {
+		padL = 0
+	}
+	contentWidth := ir.ContentWidth
+	if contentWidth == 0 && widthBudget > 0 {
+		contentWidth = widthBudget
+	}
+	hostLimit := ir.HostWidth
+	if hostLimit == 0 && widthBudget > 0 {
+		hostLimit = widthBudget
+	}
+	if hostLimit > 0 && padL > hostLimit {
+		padL = 0
+	}
+	if hostLimit > 0 && contentWidth > hostLimit-padL {
+		contentWidth = hostLimit - padL
+	}
+	indent := strings.Repeat(" ", padL)
+
+	alignMode := ir.AlignMode
+	if alignMode != "flow" {
+		alignMode = "between"
+	}
+
+	var blocks []string
 	for _, row := range ir.Rows {
 		leftSpans := joinSegments(row.Left, sep)
 		rightSpans := joinSegments(row.Right, sep)
@@ -47,61 +79,110 @@ func (e *Emitter) Emit(ir layout.LayoutIR, theme config.ThemeSpec, widthBudget i
 			continue
 		}
 
-		leftW := measureSpans(leftSpans)
-		rightW := measureSpans(rightSpans)
-
-		if len(rightSpans) == 0 {
-			lines = append(lines, renderSpansTruncated(leftSpans, theme, widthBudget))
-			continue
+		rowMinGap := row.MinGap
+		if rowMinGap <= 0 {
+			rowMinGap = ir.MinGap
 		}
-		if len(leftSpans) == 0 {
-			if widthBudget > 0 && rightW < widthBudget {
-				pad := strings.Repeat(" ", widthBudget-rightW)
-				lines = append(lines, pad+renderSpansTruncated(rightSpans, theme, widthBudget))
+		if rowMinGap <= 0 {
+			rowMinGap = config.DefaultMinGap
+		}
+
+		var rendered string
+		switch {
+		case len(rightSpans) == 0:
+			rendered = renderSpansFit(leftSpans, theme, contentWidth, noColor, ellipsis)
+		case len(leftSpans) == 0:
+			rightW := measureSpans(rightSpans)
+			if alignMode != "flow" && contentWidth > 0 && rightW < contentWidth {
+				rendered = strings.Repeat(" ", contentWidth-rightW) + renderSpansFit(rightSpans, theme, contentWidth, noColor, ellipsis)
 			} else {
-				lines = append(lines, renderSpansTruncated(rightSpans, theme, widthBudget))
+				rendered = renderSpansFit(rightSpans, theme, contentWidth, noColor, ellipsis)
 			}
-			continue
-		}
-
-		if widthBudget <= 0 {
+		case alignMode == "flow":
 			combined := make([]layout.Span, 0, len(leftSpans)+1+len(rightSpans))
 			combined = append(combined, leftSpans...)
-			combined = append(combined, layout.Span{Kind: layout.SpanText, Text: "  "})
+			if sep != "" {
+				combined = append(combined, layout.Span{Kind: layout.SpanText, Text: sep, Role: layout.RoleSeparator})
+			}
 			combined = append(combined, rightSpans...)
-			lines = append(lines, renderSpansTruncated(combined, theme, 0))
-			continue
+			rendered = renderSpansFit(combined, theme, contentWidth, noColor, ellipsis)
+		default: // "between"
+			leftW := measureSpans(leftSpans)
+			rightW := measureSpans(rightSpans)
+			if contentWidth <= 0 {
+				rendered = renderSpans(leftSpans, theme, noColor) + strings.Repeat(" ", rowMinGap) + renderSpans(rightSpans, theme, noColor)
+			} else if leftW+rightW+1 <= contentWidth {
+				gap := contentWidth - leftW - rightW
+				rendered = renderSpans(leftSpans, theme, noColor) + strings.Repeat(" ", gap) + renderSpans(rightSpans, theme, noColor)
+			} else {
+				// Single-line invariant: NEVER split an overflowing manual IR into two lines.
+				combined := make([]layout.Span, 0, len(leftSpans)+1+len(rightSpans))
+				combined = append(combined, leftSpans...)
+				combined = append(combined, layout.Span{Kind: layout.SpanText, Text: " "})
+				combined = append(combined, rightSpans...)
+				rendered = renderSpansFit(combined, theme, contentWidth, noColor, ellipsis)
+			}
 		}
 
-		if leftW+1+rightW <= widthBudget {
-			gap := widthBudget - leftW - rightW
-			leftStr := renderSpans(leftSpans, theme)
-			rightStr := renderSpans(rightSpans, theme)
-			lines = append(lines, leftStr+strings.Repeat(" ", gap)+rightStr)
-		} else {
-			// Split into stacked lines when left + right exceed available width budget.
-			lines = append(lines, renderSpansTruncated(leftSpans, theme, widthBudget))
-			lines = append(lines, renderSpansTruncated(rightSpans, theme, widthBudget))
-		}
+		line := enforceLineWidthGuard(indent+rendered, hostLimit, ellipsis)
+		blocks = append(blocks, line)
 	}
 
-	if notice := SanitizeText(strings.TrimSpace(ir.Notice)); notice != "" {
-		prefix := "⚠ "
-		if strings.EqualFold(theme.Icons, "ascii") {
-			prefix = "! "
-		}
+	effNoticeW := ir.ContentWidth
+	if effNoticeW == 0 && widthBudget > 0 {
+		effNoticeW = widthBudget
+	}
+	if hostLimit > 0 && effNoticeW > hostLimit-padL {
+		effNoticeW = hostLimit - padL
+	}
+	if noticeLine := layout.FormatNoticeLine(ir.Notice, ascii, effNoticeW); noticeLine != "" {
 		noticeSpans := []layout.Span{{
 			Kind: layout.SpanText,
-			Text: prefix + notice,
+			Text: noticeLine,
 			Role: layout.RoleWarn,
 		}}
-		lines = append(lines, renderSpansTruncated(noticeSpans, theme, widthBudget))
+		line := enforceLineWidthGuard(indent+renderSpans(noticeSpans, theme, noColor), hostLimit, ellipsis)
+		blocks = append(blocks, line)
 	}
 
-	if len(lines) == 0 {
+	if len(blocks) == 0 {
 		return nil, nil
 	}
-	return []byte(strings.Join(lines, "\n") + "\n"), nil
+
+	padTop := ir.PaddingTop
+	if padTop < 0 {
+		padTop = 0
+	}
+	rowGap := ir.RowGap
+	if rowGap < 0 {
+		rowGap = 0
+	}
+
+	outLines := make([]string, 0, padTop+len(blocks)+(len(blocks)-1)*rowGap)
+	for i := 0; i < padTop; i++ {
+		outLines = append(outLines, "")
+	}
+	for i, blk := range blocks {
+		if i > 0 {
+			for g := 0; g < rowGap; g++ {
+				outLines = append(outLines, "")
+			}
+		}
+		outLines = append(outLines, blk)
+	}
+	return []byte(strings.Join(outLines, "\n") + "\n"), nil
+}
+
+func enforceLineWidthGuard(line string, hostLimit int, ellipsis string) string {
+	if hostLimit <= 0 {
+		return line
+	}
+	plain := layout.SanitizeText(line)
+	if layout.MeasureVisibleWidth(plain) <= hostLimit {
+		return line
+	}
+	// Ultimate safety net: plain grapheme truncation guarantees visible width <= hostLimit and zero unclosed SGR.
+	return layout.TruncateVisible(plain, hostLimit, ellipsis)
 }
 
 func joinSegments(segs []layout.SegmentNode, sep string) []layout.Span {
@@ -137,87 +218,57 @@ func joinSegments(segs []layout.SegmentNode, sep string) []layout.Span {
 func measureSpans(spans []layout.Span) int {
 	total := 0
 	for _, sp := range spans {
-		total += uniseg.StringWidth(sp.Text)
+		total += layout.SpanVisibleWidth(sp)
 	}
 	return total
 }
 
-func renderSpansTruncated(spans []layout.Span, theme config.ThemeSpec, maxWidth int) string {
-	if maxWidth <= 0 {
-		return renderSpans(spans, theme)
+func renderSpansFit(spans []layout.Span, theme config.ThemeSpec, maxWidth int, noColor bool, ellipsis string) string {
+	if maxWidth <= 0 || measureSpans(spans) <= maxWidth {
+		return renderSpans(spans, theme, noColor)
 	}
-	if measureSpans(spans) <= maxWidth {
-		return renderSpans(spans, theme)
-	}
-
-	ellipsis := "…"
-	ellipsisW := 1
-	if strings.EqualFold(theme.Icons, "ascii") {
-		ellipsis = "."
-		ellipsisW = 1
-	}
-	budget := maxWidth - ellipsisW
-	if budget < 0 {
-		budget = 0
+	if len(spans) == 1 {
+		tr := layout.TruncateSpanToWidth(spans[0], maxWidth, ellipsis)
+		if tr.Text == "" {
+			return ""
+		}
+		return renderSpans([]layout.Span{tr}, theme, noColor)
 	}
 
 	var truncated []layout.Span
-	used := 0
+	rem := maxWidth
 	for _, sp := range spans {
-		if used >= budget {
+		if rem <= 0 {
 			break
 		}
-		w := uniseg.StringWidth(sp.Text)
-		if used+w <= budget {
+		w := layout.SpanVisibleWidth(sp)
+		if w <= rem {
 			truncated = append(truncated, sp)
-			used += w
+			rem -= w
 			continue
 		}
-		rem := budget - used
-		part := truncateGraphemes(sp.Text, rem)
-		if part != "" {
-			cp := sp
-			cp.Text = part
-			truncated = append(truncated, cp)
+		tr := layout.TruncateSpanToWidth(sp, rem, ellipsis)
+		if tr.Text != "" {
+			truncated = append(truncated, tr)
 		}
 		break
 	}
-	if maxWidth >= ellipsisW {
-		truncated = append(truncated, layout.Span{
-			Kind: layout.SpanText,
-			Text: ellipsis,
-			Role: layout.RoleMuted,
-		})
-	}
-	return renderSpans(truncated, theme)
-}
-
-func truncateGraphemes(s string, maxCols int) string {
-	if maxCols <= 0 {
-		return ""
-	}
-	g := uniseg.NewGraphemes(s)
-	var b strings.Builder
-	w := 0
-	for g.Next() {
-		cw := g.Width()
-		if w+cw > maxCols {
-			break
+	if len(truncated) == 0 && len(spans) > 0 {
+		tr := layout.TruncateSpanToWidth(spans[0], maxWidth, ellipsis)
+		if tr.Text != "" {
+			truncated = append(truncated, tr)
 		}
-		b.WriteString(g.Str())
-		w += cw
 	}
-	return b.String()
+	return renderSpans(truncated, theme, noColor)
 }
 
-func renderSpans(spans []layout.Span, theme config.ThemeSpec) string {
+func renderSpans(spans []layout.Span, theme config.ThemeSpec, noColor bool) string {
 	var b strings.Builder
 	styled := false
 	for _, sp := range spans {
 		if sp.Text == "" {
 			continue
 		}
-		code := sgrForSpan(sp, theme)
 		url := ""
 		if sp.Kind == layout.SpanLink && sp.URL != "" {
 			url = SanitizeURL(sp.URL)
@@ -228,14 +279,33 @@ func renderSpans(spans []layout.Span, theme config.ThemeSpec) string {
 			b.WriteString(url)
 			b.WriteString("\x07")
 		}
-		if code != "" {
-			b.WriteString(code)
-			styled = true
+
+		if noColor {
+			if sp.Capsule {
+				b.WriteByte('[')
+				b.WriteString(sp.Text)
+				b.WriteByte(']')
+			} else {
+				b.WriteString(sp.Text)
+			}
+		} else {
+			code := sgrForSpan(sp, theme)
+			if code != "" {
+				b.WriteString(code)
+				styled = true
+			}
+			if sp.Capsule {
+				b.WriteByte(' ')
+				b.WriteString(sp.Text)
+				b.WriteByte(' ')
+			} else {
+				b.WriteString(sp.Text)
+			}
+			if code != "" {
+				b.WriteString(sgrReset)
+			}
 		}
-		b.WriteString(sp.Text)
-		if code != "" {
-			b.WriteString(sgrReset)
-		}
+
 		if url != "" {
 			b.WriteString("\x1b]8;;\x07")
 		}
@@ -249,16 +319,39 @@ func renderSpans(spans []layout.Span, theme config.ThemeSpec) string {
 func sgrForSpan(sp layout.Span, theme config.ThemeSpec) string {
 	colorSpec := colorForRole(sp.Role, theme.Colors)
 	fg := parseColorSGR(colorSpec)
-	if fg == "" && !sp.Bold {
-		return ""
-	}
-	if fg != "" && sp.Bold {
-		return "\x1b[1;" + fg + "m"
+
+	var parts []string
+	if sp.Bold || sp.Capsule {
+		parts = append(parts, "1")
 	}
 	if fg != "" {
-		return "\x1b[" + fg + "m"
+		parts = append(parts, fg)
 	}
-	return "\x1b[1m"
+	if sp.Capsule {
+		parts = append(parts, capsuleBgSGR(colorSpec))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "\x1b[" + strings.Join(parts, ";") + "m"
+}
+
+// capsuleBgSGR blends the span's TrueColor foreground at 16% alpha over the R5 capsule canvas (#0f131d)
+// to produce a crisp subtle TrueColor background pill matching final-hud-v2-r5.html.
+func capsuleBgSGR(colorSpec string) string {
+	spec := strings.TrimSpace(strings.ToLower(colorSpec))
+	if strings.HasPrefix(spec, "#") && len(spec) == 7 {
+		r, err1 := strconv.ParseUint(spec[1:3], 16, 8)
+		g, err2 := strconv.ParseUint(spec[3:5], 16, 8)
+		b, err3 := strconv.ParseUint(spec[5:7], 16, 8)
+		if err1 == nil && err2 == nil && err3 == nil {
+			bgR := (15*84 + int(r)*16) / 100
+			bgG := (19*84 + int(g)*16) / 100
+			bgB := (29*84 + int(b)*16) / 100
+			return fmt.Sprintf("48;2;%d;%d;%d", bgR, bgG, bgB)
+		}
+	}
+	return "48;2;30;41;66"
 }
 
 func colorForRole(role layout.ColorRole, p config.ColorPalette) string {

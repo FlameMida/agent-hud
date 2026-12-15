@@ -3,7 +3,13 @@ package app
 import (
 	"context"
 	"errors"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/domain/config"
@@ -12,22 +18,85 @@ import (
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
-const collectorBudget = 700 * time.Millisecond
+const (
+	collectorBudget      = 700 * time.Millisecond
+	maxLastKnownProfiles = 32
+)
+
+type profileScopeKey struct {
+	HostID     string
+	HasCWD     bool
+	CleanCWD   string
+	ConfigPath string
+}
+
+type profileCacheEntry struct {
+	key     profileScopeKey
+	profile config.Profile
+	seq     uint64
+}
+
+type profileSnapshot struct {
+	entries map[profileScopeKey]profileCacheEntry
+}
+
+type observedQuotaSnapshotStore interface {
+	SaveObserved(scopeKey string, quotas []hud.QuotaBucket, observedAt, now time.Time) error
+}
+
+type quotaSnapshotTTLProvider interface {
+	TTL() time.Duration
+}
+
+type sequencedSessionSnapshotStore interface {
+	NextSeq() uint64
+	SaveWithSeq(seq uint64, snap port.SessionSnapshot, now time.Time) error
+}
+
+type ledgerSummaryPreviewer interface {
+	PreviewSummary(sessionID string, sessionUSD float64, now time.Time) (todayUSD, weekUSD float64)
+}
+
+type cacheOnlyCustomRunner interface {
+	RunCacheOnly(cwd string, specs map[string]config.CustomSegmentSpec, activeSet map[string]struct{}, store port.CacheStore) (results map[string]string, missed []string)
+}
+
+type agyStepProvider interface {
+	LoadAgySteps(path string) []hud.AgyStepObservation
+}
+
+type agyCompleteNonBYOMVerifier interface {
+	VerifyAgyCompleteNonBYOM(ctx context.Context, state *hud.CanonicalState) (verifiedNonBYOM bool, sawBYOM bool)
+}
+
+type configDomainDigester interface {
+	ConfigDomainDigest(cwd, overridePath string) (domainKey, fileHash string, valid bool)
+}
 
 // RenderService orchestrates host normalization, lazy collector scheduling, layout building, and emission.
 type RenderService struct {
-	hosts         map[string]port.HostNormalizer
-	cfgStore      port.ConfigStore
-	collectors    []port.Collector
-	customRunner  port.CustomSegmentRunner
-	ledger        port.LedgerStore
-	quotaSnap     port.QuotaSnapshotStore
-	sessionSnap   port.SessionSnapshotStore
-	builder       *layout.Builder
-	emitter       port.TargetEmitter
-	namedEmitters map[string]port.TargetEmitter
-	tr            port.Translator
-	nowFn         func() time.Time
+	hosts             map[string]port.HostNormalizer
+	cfgStore          port.ConfigStore
+	collectors        []port.Collector
+	customRunner      port.CustomSegmentRunner
+	ledger            port.LedgerStore
+	quotaSnap         port.QuotaSnapshotStore
+	sessionSnap       port.SessionSnapshotStore
+	hookStore         port.HookEventStore
+	swr               *SWRCoordinator
+	costResolver      *CostResolver
+	syncTrigger       port.BackgroundSyncTrigger
+	commitQueue       port.AsyncCommitQueue
+	stagingFactory    func() port.StagingCacheStore
+	persistenceErrors port.PersistenceErrorRecorder
+	builder           *layout.Builder
+	emitter           port.TargetEmitter
+	namedEmitters     map[string]port.TargetEmitter
+	tr                port.Translator
+	nowFn             func() time.Time
+	profileWriteMu    sync.Mutex
+	profileWriteSeq   uint64
+	lastKnownProfiles atomic.Pointer[profileSnapshot]
 }
 
 // NewRenderService constructs a RenderService with explicit port dependencies.
@@ -57,6 +126,19 @@ func NewRenderService(
 	}
 }
 
+// SetPersistenceErrorRecorder attaches a service-lifetime persistence error tracker.
+func (s *RenderService) SetPersistenceErrorRecorder(r port.PersistenceErrorRecorder) {
+	if s != nil {
+		s.persistenceErrors = r
+	}
+}
+
+func (s *RenderService) recordPersistenceError(stage string, err error) {
+	if s != nil && s.persistenceErrors != nil && err != nil {
+		s.persistenceErrors.RecordPersistenceError(stage, err)
+	}
+}
+
 // SetCustomSegmentRunner configures a dynamic global custom segment runner.
 func (s *RenderService) SetCustomSegmentRunner(r port.CustomSegmentRunner) {
 	s.customRunner = r
@@ -65,6 +147,44 @@ func (s *RenderService) SetCustomSegmentRunner(r port.CustomSegmentRunner) {
 // SetSessionSnapshotStore configures optional lightweight render snapshot persistence.
 func (s *RenderService) SetSessionSnapshotStore(store port.SessionSnapshotStore) {
 	s.sessionSnap = store
+}
+
+// SetHookEventStore configures optional lightweight per-session CC/Agy hook sidecar reads.
+func (s *RenderService) SetHookEventStore(store port.HookEventStore) {
+	s.hookStore = store
+}
+
+// SetSWRCoordinator enables domain-scoped SWR caching and circuit breaking for long-lived processes.
+func (s *RenderService) SetSWRCoordinator(swr *SWRCoordinator) {
+	s.swr = swr
+}
+
+// SetCostResolver injects the tiered pricing, decoupled context window, and causal Outbox resolver.
+func (s *RenderService) SetCostResolver(r *CostResolver) {
+	s.costResolver = r
+}
+
+// SetSyncTrigger injects the non-blocking detached background sync launcher.
+func (s *RenderService) SetSyncTrigger(t port.BackgroundSyncTrigger) {
+	s.syncTrigger = t
+}
+
+// SetCommitQueue injects the serialized non-blocking post-render persistence queue.
+func (s *RenderService) SetCommitQueue(q port.AsyncCommitQueue) {
+	s.commitQueue = q
+}
+
+// SetStagingFactory injects a request-scoped StagingCacheStore constructor used during PrepareRender
+// to guarantee zero disk writes, zero .last-prune touches, and zero uncached shell execs until Commit().
+func (s *RenderService) SetStagingFactory(fn func() port.StagingCacheStore) {
+	s.stagingFactory = fn
+}
+
+// SetNowFn overrides the clock source (primarily for deterministic testing).
+func (s *RenderService) SetNowFn(fn func() time.Time) {
+	if fn != nil {
+		s.nowFn = fn
+	}
 }
 
 // SetNamedEmitter registers an additional named TargetEmitter (e.g., "uitree", "ansi").
@@ -94,7 +214,6 @@ func (s *RenderService) selectEmitter(hostID, requestedFormat string) port.Targe
 	if fmtKey == "ansi" {
 		return s.emitter
 	}
-	// Fallback for unrecognized format on render: prefer host's natural emitter.
 	if hostID == "codex" {
 		if e, ok := s.namedEmitters["uitree"]; ok && e != nil {
 			return e
@@ -105,82 +224,466 @@ func (s *RenderService) selectEmitter(hostID, requestedFormat string) port.Targe
 
 // Render executes a single HUD render pass with narrow-aware lazy collector pruning and zero-failure fallback.
 func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]byte, error) {
+	res, err := s.RenderWithMeta(ctx, req)
+	return res.Output, err
+}
+
+// RenderWithMeta executes a single HUD render pass and returns both emitted bytes and
+// render-derived scheduling / session revision metadata.
+func (s *RenderService) RenderWithMeta(ctx context.Context, req port.RenderRequest) (port.RenderResult, error) {
+	prep, err := s.renderCore(ctx, req, false)
+	if err != nil {
+		return port.RenderResult{}, err
+	}
+	return port.RenderResult{
+		Output:                   prep.Output,
+		EmitSucceeded:            prep.EmitSucceeded,
+		HudNormalHeight:          prep.HudNormalHeight,
+		HudHasNotice:             prep.HudHasNotice,
+		NextActivityExpiryUnixMs: prep.NextActivityExpiryUnixMs,
+		SessionStateRevision:     prep.SessionStateRevision,
+		SessionSourceGen:         prep.SessionSourceGen,
+		SessionLeafEntryID:       prep.SessionLeafEntryID,
+	}, nil
+}
+
+// PrepareRender computes a HUD frame without performing persistence writes (StagingCacheStore,
+// SessionSnapshot, QuotaSnapshot, CostState/Outbox, CostLedger, SyncTrigger) and returns a Commit
+// callback that the caller invokes ONLY if the request wins within its hard deadline.
+func (s *RenderService) PrepareRender(ctx context.Context, req port.RenderRequest) (port.PreparedRender, error) {
+	return s.renderCore(ctx, req, true)
+}
+
+func canonicalScopeCWD(rawCWD string) (hasCWD bool, cleanCWD string) {
+	if strings.TrimSpace(rawCWD) == "" {
+		return false, ""
+	}
+	return true, filepath.Clean(rawCWD)
+}
+
+func makeProfileScopeKey(hostID, rawCWD, configPath string) profileScopeKey {
+	hasCWD, cleanCWD := canonicalScopeCWD(rawCWD)
+	return profileScopeKey{
+		HostID:     hostID,
+		HasCWD:     hasCWD,
+		CleanCWD:   cleanCWD,
+		ConfigPath: strings.TrimSpace(configPath),
+	}
+}
+
+func (s *RenderService) loadLastKnownProfile(key profileScopeKey) (config.Profile, bool) {
+	snap := s.lastKnownProfiles.Load()
+	if snap == nil {
+		return config.Profile{}, false
+	}
+	ent, ok := snap.entries[key]
+	if !ok {
+		return config.Profile{}, false
+	}
+	return config.CloneProfile(ent.profile), true
+}
+
+func (s *RenderService) storeLastKnownProfile(key profileScopeKey, prof config.Profile) {
+	s.profileWriteMu.Lock()
+	defer s.profileWriteMu.Unlock()
+
+	cur := s.lastKnownProfiles.Load()
+	capHint := 1
+	if cur != nil {
+		capHint = len(cur.entries) + 1
+	}
+	next := make(map[profileScopeKey]profileCacheEntry, capHint)
+	if cur != nil {
+		for k, v := range cur.entries {
+			next[k] = v
+		}
+	}
+	s.profileWriteSeq++
+	next[key] = profileCacheEntry{
+		key:     key,
+		profile: config.CloneProfile(prof),
+		seq:     s.profileWriteSeq,
+	}
+	if len(next) > maxLastKnownProfiles {
+		var oldestKey profileScopeKey
+		var oldestSeq uint64
+		first := true
+		for k, v := range next {
+			if first || v.seq < oldestSeq {
+				oldestKey = k
+				oldestSeq = v.seq
+				first = false
+			}
+		}
+		delete(next, oldestKey)
+	}
+	s.lastKnownProfiles.Store(&profileSnapshot{entries: next})
+}
+
+func isWindowsDriveRelative(p string) bool {
+	if len(p) < 2 || p[1] != ':' {
+		return false
+	}
+	c := p[0]
+	if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') {
+		return false
+	}
+	if len(p) == 2 {
+		return true
+	}
+	return p[2] != '/' && p[2] != '\\'
+}
+
+// resolveAbsCWD binds a non-empty CWD (including relative "." or paths with legal trailing spaces)
+// to an absolute directory identity without EvalSymlinks or TrimSpace.
+// Must NEVER be called inside RenderFallback.
+func resolveAbsCWD(rawCWD string) (string, bool) {
+	if strings.TrimSpace(rawCWD) == "" {
+		return "", false
+	}
+	if isWindowsDriveRelative(rawCWD) {
+		return "", false
+	}
+	if filepath.IsAbs(rawCWD) {
+		return filepath.Clean(rawCWD), true
+	}
+	wd, err := os.Getwd()
+	if err != nil || strings.TrimSpace(wd) == "" {
+		return "", false
+	}
+	joined := filepath.Join(wd, rawCWD)
+	if !filepath.IsAbs(joined) {
+		return "", false
+	}
+	return joined, true
+}
+
+func envForNormalizer(reqEnv map[string]string, reqCWD string) map[string]string {
+	if strings.TrimSpace(reqCWD) == "" {
+		return reqEnv
+	}
+	if reqEnv != nil && reqEnv["PWD"] == reqCWD {
+		return reqEnv
+	}
+	cp := make(map[string]string, len(reqEnv)+1)
+	for k, v := range reqEnv {
+		cp[k] = v
+	}
+	cp["PWD"] = reqCWD
+	return cp
+}
+
+func resolveHomeDir(env map[string]string, allowOSFallback bool) string {
+	if env != nil {
+		if h := strings.TrimSpace(env["HOME"]); h != "" {
+			return h
+		}
+		if h := strings.TrimSpace(env["USERPROFILE"]); h != "" {
+			return h
+		}
+		return ""
+	}
+	if allowOSFallback {
+		if h, err := os.UserHomeDir(); err == nil && strings.TrimSpace(h) != "" {
+			return h
+		}
+	}
+	return ""
+}
+
+func resolveNoColor(env map[string]string) bool {
+	if env == nil {
+		return false
+	}
+	return strings.TrimSpace(env["NO_COLOR"]) != "" || strings.EqualFold(strings.TrimSpace(env["TERM"]), "dumb")
+}
+
+func resolveHeightBudget(state hud.CanonicalState, env map[string]string) int {
+	if state.HeightBudget > 0 {
+		return state.HeightBudget
+	}
+	if env != nil {
+		if raw := strings.TrimSpace(env["LINES"]); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+func hostReservedLines(hostID, surface string) int {
+	switch strings.ToLower(strings.TrimSpace(hostID)) {
+	case "claude", "agy":
+		return 6
+	case "pi":
+		if surface == "below" || surface == "above" {
+			return 8
+		}
+		return 6
+	case "codex":
+		return 0
+	default:
+		return 0
+	}
+}
+
+func applyPiSlotPaddingPolicy(effProfile *config.Profile, hostID, surface string) {
+	if effProfile == nil {
+		return
+	}
+	if hostID == "pi" && (surface == "below" || surface == "above") && !effProfile.PiPaddingTopExplicit {
+		zero := 0
+		effProfile.Layout.PaddingTop = &zero
+	}
+}
+
+// RenderFallback synchronously builds a 100% diskless stdin-only fallback frame using only
+// raw stdin, lock-free atomic lastKnownProfiles (cold fallback: in-memory PresetProfile("full")),
+// DisklessNormalizer, and lock-free MemoryOnlyTranslator.
+// Performs ZERO config reads, ZERO cache/snapshot/ledger reads, ZERO os.Getwd/EvalSymlinks,
+// ZERO application-layer lock waits, and ZERO subprocesses.
+func (s *RenderService) RenderFallback(req port.RenderRequest) ([]byte, error) {
 	hostID := strings.ToLower(strings.TrimSpace(req.HostID))
 	norm := s.hosts[hostID]
+	normEnv := envForNormalizer(req.Env, req.CWD)
 
-	// 1. Normalize stdin first (tolerating malformed input) to discover workspace CWD.
-	cwd := req.CWD
-	if cwd == "" && req.Env != nil {
-		cwd = req.Env["PWD"]
-	}
-
-	prelimState := hud.CanonicalState{HostID: hostID}
+	state := hud.CanonicalState{HostID: hostID}
 	if norm != nil {
-		prelimState, _ = norm.Normalize(req.RawStdin, req.Env)
-	}
-	if prelimState.Workspace.CWD != "" {
-		cwd = prelimState.Workspace.CWD
-	} else if cwd != "" {
-		prelimState.Workspace.CWD = cwd
-	}
-
-	// 2. Load effective config; fall back to default "full" preset on syntax error.
-	profile, _ := config.PresetProfile("full")
-	configCorrupted := false
-	if s.cfgStore != nil {
-		loaded, _, err := s.cfgStore.LoadEffective(cwd, req.ConfigPath)
-		if err != nil {
-			configCorrupted = true
-			profile, _ = config.PresetProfile("full")
+		if dn, ok := norm.(port.DisklessNormalizer); ok {
+			state, _ = dn.NormalizeDiskless(req.RawStdin, normEnv)
 		} else {
-			profile = loaded
+			state, _ = norm.Normalize(req.RawStdin, normEnv)
 		}
 	}
-
-	// Resolve locale from explicit override, config.jsonc, or environment (LC_ALL/LANG).
-	if s.tr != nil {
-		if req.Env != nil && req.Env["AGENT_HUD_LOCALE"] != "" {
-			profile.Locale = s.tr.ResolveLocale(req.Env["AGENT_HUD_LOCALE"], req.Env)
-		} else {
-			profile.Locale = s.tr.ResolveLocale(profile.Locale, req.Env)
-		}
+	rawCWD := ""
+	if strings.TrimSpace(state.Workspace.CWD) != "" {
+		rawCWD = state.Workspace.CWD
+	} else if strings.TrimSpace(req.CWD) != "" {
+		rawCWD = req.CWD
+		state.Workspace.CWD = rawCWD
+	} else if req.Env != nil && strings.TrimSpace(req.Env["PWD"]) != "" {
+		rawCWD = req.Env["PWD"]
+		state.Workspace.CWD = rawCWD
+	}
+	if state.GatewayHost == "" && strings.TrimSpace(req.GatewayHost) != "" {
+		state.GatewayHost = strings.ToLower(strings.TrimSpace(req.GatewayHost))
 	}
 
-	// 3. Compute effective width budget using horizontal padding from profile.
-	effProfile := profile.WithHostOverride(hostID)
+	scopeKey := makeProfileScopeKey(hostID, rawCWD, req.ConfigPath)
+	profile, hit := s.loadLastKnownProfile(scopeKey)
+	if !hit {
+		profile, _ = config.PresetProfile("full")
+	}
+
+	fbTr := s.tr
+	if mt, ok := s.tr.(port.MemoryOnlyTranslator); ok {
+		fbTr = mt.MemoryOnlyView()
+	}
+
+	effProfile := config.ResolveForHost(profile, hostID)
+	if fbTr != nil {
+		if req.Env != nil && strings.TrimSpace(req.Env["AGENT_HUD_LOCALE"]) != "" {
+			effProfile.Locale = fbTr.ResolveLocale(req.Env["AGENT_HUD_LOCALE"], req.Env)
+		} else {
+			effProfile.Locale = fbTr.ResolveLocale(effProfile.Locale, req.Env)
+		}
+	}
+	applyPiSlotPaddingPolicy(&effProfile, hostID, state.Surface)
+
 	widthBudget := req.WidthOverride
 	if widthBudget <= 0 {
 		if norm != nil {
-			widthBudget = norm.DetectWidth(req.RawStdin, req.Env, effProfile.Layout.HorizontalPadding)
+			widthBudget = norm.DetectWidth(req.RawStdin, req.Env, 0)
+		} else {
+			widthBudget = 120
+		}
+	}
+	state.WidthBudget = widthBudget
+	state.Workspace.HomeDir = resolveHomeDir(req.Env, false)
+	state.NoColor = resolveNoColor(req.Env)
+	state.HeightBudget = resolveHeightBudget(state, req.Env)
+	applyContextWindowFallback(&state)
+	state.NowUnixMs = s.nowFn().UnixMilli()
+
+	fbBuilder := layout.NewBuilder(fbTr)
+	ir := fbBuilder.Build(state, effProfile, widthBudget)
+	layout.ApplyVerticalBudget(&ir, state.HeightBudget, hostReservedLines(hostID, state.Surface), state.HasExtensionStatus)
+
+	targetEmitter := s.selectEmitter(hostID, req.Format)
+	if targetEmitter == nil {
+		return nil, nil
+	}
+	out, err := targetEmitter.Emit(ir, effProfile.EffectiveTheme(), widthBudget)
+	if err != nil {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func (s *RenderService) findTranscriptCollector() port.Collector {
+	for _, col := range s.collectors {
+		if col != nil && strings.EqualFold(col.Name(), "transcript") {
+			return col
+		}
+	}
+	return nil
+}
+
+func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, deferCommit bool) (port.PreparedRender, error) {
+	var intakeSnapSeq uint64
+	if seqStore, ok := s.sessionSnap.(sequencedSessionSnapshotStore); ok {
+		intakeSnapSeq = seqStore.NextSeq()
+	}
+
+	hostID := strings.ToLower(strings.TrimSpace(req.HostID))
+	norm := s.hosts[hostID]
+
+	// 1. Normalize stdin first (tolerating malformed input) with frozen CWD priority:
+	//    payload CWD > explicit req.CWD > env["PWD"] (non-empty preserved verbatim without TrimSpace).
+	normEnv := envForNormalizer(req.Env, req.CWD)
+	prelimState := hud.CanonicalState{HostID: hostID}
+	if norm != nil {
+		prelimState, _ = norm.Normalize(req.RawStdin, normEnv)
+	}
+	rawCWD := ""
+	if strings.TrimSpace(prelimState.Workspace.CWD) != "" {
+		rawCWD = prelimState.Workspace.CWD
+	} else if strings.TrimSpace(req.CWD) != "" {
+		rawCWD = req.CWD
+		prelimState.Workspace.CWD = rawCWD
+	} else if req.Env != nil && strings.TrimSpace(req.Env["PWD"]) != "" {
+		rawCWD = req.Env["PWD"]
+		prelimState.Workspace.CWD = rawCWD
+	}
+	if prelimState.GatewayHost == "" && strings.TrimSpace(req.GatewayHost) != "" {
+		prelimState.GatewayHost = strings.ToLower(strings.TrimSpace(req.GatewayHost))
+	}
+
+	hasCWD, _ := canonicalScopeCWD(rawCWD)
+	noWorkspace := !hasCWD
+	absCWD := ""
+	absOK := false
+	effectiveDir := ""
+	if hasCWD {
+		absCWD, absOK = resolveAbsCWD(rawCWD)
+		if absOK {
+			effectiveDir = absCWD
+		} else {
+			effectiveDir = rawCWD
+		}
+	}
+	scopeKey := makeProfileScopeKey(hostID, rawCWD, req.ConfigPath)
+
+	var deferredCommits []func()
+
+	// 2. Load effective config; decouple visual display profile from fail-closed EffectiveNetworkPolicy.
+	profile, _ := config.PresetProfile("full")
+	configCorrupted := false
+	configRecoveredFromUndo := false
+	var cfgLoadErr error
+	if s.cfgStore != nil {
+		loaded, _, err := s.cfgStore.LoadEffective(effectiveDir, req.ConfigPath)
+		cfgLoadErr = err
+		switch {
+		case err == nil:
+			profile = loaded
+			cp := config.CloneProfile(loaded)
+			if deferCommit {
+				sk := scopeKey
+				deferredCommits = append(deferredCommits, func() {
+					s.storeLastKnownProfile(sk, cp)
+				})
+			} else {
+				s.storeLastKnownProfile(scopeKey, cp)
+			}
+		case errors.Is(err, port.ErrWorkspaceConfigInvalid):
+			// Preserve valid global display profile while forcing fail-closed offline policy.
+			profile = loaded
+			configCorrupted = true
+		case errors.Is(err, port.ErrConfigRecoveredFromUndo):
+			profile = loaded
+			configRecoveredFromUndo = true
+		default:
+			profile, _ = config.PresetProfile("full")
+			configCorrupted = true
+		}
+	}
+
+	netPolicy := config.ResolveEffectiveNetworkPolicy(profile, config.Profile{}, hostID, req.Env, req.Offline, cfgLoadErr)
+	// IPC-supplied non-default ConfigPath never elevates to automatic background network sync.
+	if strings.TrimSpace(req.ConfigPath) != "" && !req.IsCLIExplicitConfig {
+		netPolicy.PricingAutoRefresh = false
+		netPolicy.AgyAutoSync = false
+	}
+
+	// 3. Single-entry host resolution, locale resolution, Pi slot padding policy, and real host width.
+	effProfile := config.ResolveForHost(profile, hostID)
+	if s.tr != nil {
+		if req.Env != nil && strings.TrimSpace(req.Env["AGENT_HUD_LOCALE"]) != "" {
+			effProfile.Locale = s.tr.ResolveLocale(req.Env["AGENT_HUD_LOCALE"], req.Env)
+		} else {
+			effProfile.Locale = s.tr.ResolveLocale(effProfile.Locale, req.Env)
+		}
+	}
+	applyPiSlotPaddingPolicy(&effProfile, hostID, prelimState.Surface)
+
+	widthBudget := req.WidthOverride
+	if widthBudget <= 0 {
+		if norm != nil {
+			widthBudget = norm.DetectWidth(req.RawStdin, req.Env, 0)
 		} else {
 			widthBudget = 120
 		}
 	}
 	state := prelimState
 	state.WidthBudget = widthBudget
+	state.Workspace.HomeDir = resolveHomeDir(req.Env, true)
+	state.NoColor = resolveNoColor(req.Env)
+	state.HeightBudget = resolveHeightBudget(state, req.Env)
 
 	// 4. Pre-prune: compute active segment IDs for this host and width BEFORE running any collector.
 	effectiveRows := effProfile.EffectiveRows(hostID, widthBudget)
 	activeSet := collectActiveSegments(effectiveRows)
 
-	// 5. Concurrently execute ONLY collectors whose RequiredBy() intersects activeSet,
-	//    with per-goroutine panic recovery and an overall bounded collector deadline.
-	var activeCollectors []port.Collector
-	for _, col := range s.collectors {
-		if col == nil {
-			continue
-		}
-		if hasSegmentOverlap(col.RequiredBy(), activeSet) {
-			activeCollectors = append(activeCollectors, col)
-		}
+	// In PrepareRender mode, create ONE request-scoped StagingCacheStore to intercept all collector/custom writes.
+	var staging port.StagingCacheStore
+	if deferCommit && s.stagingFactory != nil && !req.ReadOnly {
+		staging = s.stagingFactory()
 	}
 
-	hasDynamicCustom := s.customRunner != nil && len(effProfile.CustomSegments) > 0 && hasAnyCustomActive(effProfile.CustomSegments, activeSet)
+	// 5. Select ONLY active collectors + conditional transcript backfill (including layout-independent Agy !SawBYOM gate).
+	var activeCollectors []port.Collector
+	var baseCollectors []port.Collector
+	hasDynamicCustom := false
+	if !req.ReadOnly {
+		for _, col := range s.collectors {
+			if col == nil {
+				continue
+			}
+			isTr := strings.EqualFold(col.Name(), "transcript")
+			if hasSegmentOverlap(col.RequiredBy(), activeSet) ||
+				(isTr && shouldConditionallyRunTranscript(hostID, state, effProfile, activeSet, widthBudget, s.costResolver)) {
+				runCol := col
+				if staging != nil {
+					if scoped, ok := col.(port.CacheScopedCollector); ok {
+						runCol = scoped.WithCacheStore(staging)
+					}
+				}
+				activeCollectors = append(activeCollectors, runCol)
+				baseCollectors = append(baseCollectors, col)
+			}
+		}
+		// Skip custom segments entirely when workspace CWD is absent (noWorkspace isolation).
+		hasDynamicCustom = hasCWD && s.customRunner != nil && len(effProfile.CustomSegments) > 0 && hasAnyCustomActive(effProfile.CustomSegments, activeSet)
+	}
+
+	var deferredSWRRefreshes []func()
+	var missedCustomIDs []string
 
 	if len(activeCollectors) > 0 || hasDynamicCustom {
 		budget := collectorBudget
 		if dl, ok := ctx.Deadline(); ok {
-			// Reserve 120ms headroom for layout, emission, and snapshot/ledger persistence inside tight caller deadlines (e.g. MCP 1s limit).
 			rem := time.Until(dl) - 120*time.Millisecond
 			if rem < 50*time.Millisecond {
 				rem = 50 * time.Millisecond
@@ -193,33 +696,71 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 		defer cancel()
 
 		type collectorDone struct {
-			idx   int
-			state hud.CanonicalState
-			ok    bool
+			idx       int
+			state     hud.CanonicalState
+			deferBgFn func()
+			ok        bool
+			timedOut  bool
 		}
 		resCh := make(chan collectorDone, len(activeCollectors))
 		var customCh chan map[string]string
 		remaining := len(activeCollectors)
+
+		// In PrepareRender mode, run custom segments strictly cache-only (ZERO uncached shell execs!).
+		var cachedCustomOut map[string]string
 		if hasDynamicCustom {
-			customCh = make(chan map[string]string, 1)
-			remaining++
+			if deferCommit {
+				if coRunner, ok := s.customRunner.(cacheOnlyCustomRunner); ok {
+					cachedCustomOut, missedCustomIDs = coRunner.RunCacheOnly(effectiveDir, effProfile.CustomSegments, activeSet, staging)
+				}
+			} else {
+				customCh = make(chan map[string]string, 1)
+				remaining++
+			}
 		}
 
 		for i, col := range activeCollectors {
 			local := cloneStateForCollector(state)
-			go func(idx int, c port.Collector, st hud.CanonicalState) {
+			if hasCWD {
+				local.Workspace.CWD = effectiveDir
+			} else {
+				local.Workspace.CWD = ""
+			}
+			bgCol := baseCollectors[i]
+			go func(idx int, c, bgC port.Collector, st hud.CanonicalState) {
 				ok := true
+				timedOut := false
+				var deferBg func()
 				defer func() {
 					if recover() != nil {
 						ok = false
 					}
-					resCh <- collectorDone{idx: idx, state: st, ok: ok}
+					resCh <- collectorDone{idx: idx, state: st, deferBgFn: deferBg, ok: ok, timedOut: timedOut}
 				}()
-				_ = c.Collect(colCtx, &st)
-			}(i, col, local)
+				if s.swr != nil {
+					swrOpts := SWRCollectOptions{
+						ReadOnly:            req.ReadOnly,
+						DeferBackground:     deferCommit,
+						BypassStaleOnChange: strings.EqualFold(c.Name(), "transcript"),
+						BgCollector:         bgC,
+					}
+					if swrState, bgFn, hit := s.swr.CollectWithOptions(colCtx, c, st, swrOpts); hit {
+						st = swrState
+						deferBg = bgFn
+					} else if colCtx.Err() != nil {
+						timedOut = true
+						ok = false
+					}
+					return
+				}
+				if cErr := c.Collect(colCtx, &st); cErr != nil && colCtx.Err() != nil {
+					timedOut = true
+					ok = false
+				}
+			}(i, col, bgCol, local)
 		}
-		if hasDynamicCustom {
-			cwdSnap := state.Workspace.CWD
+		if customCh != nil {
+			cwdSnap := effectiveDir
 			specsSnap := effProfile.CustomSegments
 			go func() {
 				var out map[string]string
@@ -236,14 +777,24 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 		results := make([]hud.CanonicalState, len(activeCollectors))
 		collected := make([]bool, len(activeCollectors))
 		var customOut map[string]string
+		if len(cachedCustomOut) > 0 {
+			customOut = cachedCustomOut
+		}
+		collectorTimedOut := false
 
 	waitLoop:
 		for remaining > 0 {
 			select {
 			case done := <-resCh:
+				if done.timedOut {
+					collectorTimedOut = true
+				}
 				if done.ok {
 					results[done.idx] = done.state
 					collected[done.idx] = true
+				}
+				if done.deferBgFn != nil {
+					deferredSWRRefreshes = append(deferredSWRRefreshes, done.deferBgFn)
 				}
 				remaining--
 			case out := <-customCh:
@@ -251,22 +802,37 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 				customCh = nil
 				remaining--
 			case <-colCtx.Done():
-				// Drain any already-buffered results without blocking on rogue collectors.
 				for {
 					select {
 					case done := <-resCh:
+						if done.timedOut {
+							collectorTimedOut = true
+						}
 						if done.ok {
 							results[done.idx] = done.state
 							collected[done.idx] = true
 						}
+						if done.deferBgFn != nil {
+							deferredSWRRefreshes = append(deferredSWRRefreshes, done.deferBgFn)
+						}
+						remaining--
 					case out := <-customCh:
 						customOut = out
 						customCh = nil
+						remaining--
 					default:
+						if remaining > 0 {
+							collectorTimedOut = true
+						}
 						break waitLoop
 					}
 				}
 			}
+		}
+
+		if deferCommit && collectorTimedOut {
+			// Abandoned PrepareRender: staging is discarded untouched, missed custom shells & SWR refreshes never fire!
+			return port.PreparedRender{}, context.DeadlineExceeded
 		}
 
 		for i := range activeCollectors {
@@ -284,39 +850,181 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 		}
 	}
 
-	// 6. Cross-host provider-scoped quota snapshot & host-namespaced daily/weekly cost ledger.
-	// Skip disk writes if the caller explicitly canceled ctx (e.g. SIGTERM).
+	// Stage commit of StagingCacheStore first inside deferredCommits (runs ONLY if PrepareRender wins!).
+	if staging != nil {
+		stSnap := staging
+		deferredCommits = append(deferredCommits, func() {
+			commitCtx, cCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+			defer cCancel()
+			_ = stSnap.Commit(commitCtx)
+		})
+	}
+	// Deferred SWR background refreshes run ONLY on Commit().
+	if len(deferredSWRRefreshes) > 0 {
+		refreshes := deferredSWRRefreshes
+		deferredCommits = append(deferredCommits, func() {
+			for _, fn := range refreshes {
+				fn()
+			}
+		})
+	}
+	// Deferred uncached custom segment shells run ONLY after Commit() wins!
+	if hasCWD && len(missedCustomIDs) > 0 && s.customRunner != nil {
+		missedActive := make(map[string]struct{}, len(missedCustomIDs))
+		for _, id := range missedCustomIDs {
+			missedActive["custom:"+id] = struct{}{}
+		}
+		cwdSnap := effectiveDir
+		specsSnap := effProfile.CustomSegments
+		runner := s.customRunner
+		deferredCommits = append(deferredCommits, func() {
+			bgCtx, cCancel := context.WithTimeout(context.Background(), collectorBudget)
+			defer cCancel()
+			_ = runner.Run(bgCtx, cwdSnap, specsSnap, missedActive)
+		})
+	}
+
 	now := s.nowFn()
-	ctxCanceled := errors.Is(ctx.Err(), context.Canceled)
-	if s.quotaSnap != nil {
-		prov := hud.CanonicalProvider(hostID, state.Model.Provider, state.Model.ID)
-		if len(state.Quotas) > 0 {
-			if !ctxCanceled {
-				if prov != "" {
-					_ = s.quotaSnap.Save("provider-"+prov, state.Quotas, now)
-					if hostID == "claude" {
-						_ = s.quotaSnap.Save(hostID, state.Quotas, now)
-					}
-				} else {
-					_ = s.quotaSnap.Save(hostID, state.Quotas, now)
+	nowMs := now.UnixMilli()
+	state.NowUnixMs = nowMs
+
+	// 6. Merge Hook sidecar & run shared read-only telemetry evaluator (Agy speed, CostResolver, context window).
+	if s.hookStore != nil && !req.ReadOnly && hostID != "" && strings.TrimSpace(state.Workspace.SessionID) != "" {
+		if hs, ok := s.hookStore.LoadFresh(hostID, state.Workspace.SessionID, now); ok {
+			mergeHookActivity(&state, &hs)
+		}
+	}
+
+	trCol := s.findTranscriptCollector()
+	var agySteps []hud.AgyStepObservation
+	if hostID == "agy" && trCol != nil && state.Workspace.TranscriptPath != "" {
+		stepSrc := trCol
+		if staging != nil {
+			if scoped, ok := trCol.(port.CacheScopedCollector); ok {
+				stepSrc = scoped.WithCacheStore(staging)
+			}
+		}
+		if sp, ok := stepSrc.(agyStepProvider); ok {
+			agySteps = sp.LoadAgySteps(state.Workspace.TranscriptPath)
+		}
+	}
+
+	var cfgDomainKey, cfgFileHash string
+	if digester, ok := s.cfgStore.(configDomainDigester); ok {
+		if dk, fh, valid := digester.ConfigDomainDigest(effectiveDir, req.ConfigPath); valid {
+			cfgDomainKey, cfgFileHash = dk, fh
+		}
+	}
+
+	var evalRes TelemetryEvalResult
+	if s.costResolver != nil || (hostID == "agy" && s.hookStore != nil && len(agySteps) > 0) {
+		evalRes = EvaluateTelemetryReadOnly(&state, effProfile, TelemetryReadOnlyDeps{
+			CostResolver:    s.costResolver,
+			QuotaSnap:       s.quotaSnap,
+			HookStore:       s.hookStore,
+			AgySteps:        agySteps,
+			ConfigDomainKey: cfgDomainKey,
+			ConfigFileHash:  cfgFileHash,
+		}, now)
+	}
+
+	// Fill missing Context.Limit from static model table when Used > 0 and Limit == 0.
+	applyContextWindowFallback(&state)
+
+	nextExpiryMs := computeNextActivityExpiry(&state, activeSet, nowMs, effProfile.ActivityRetentionSecValue())
+
+	skipWrites := req.ReadOnly || ctx.Err() != nil
+
+	// 7. Layout-independent Agy !SawBYOM full-line gate & unified Quota v2 arbitration.
+	agyVerifiedNonBYOM := false
+	var agyVerifier agyCompleteNonBYOMVerifier
+	if hostID == "agy" {
+		if trCol != nil {
+			checkCol := trCol
+			if staging != nil {
+				if scoped, ok := trCol.(port.CacheScopedCollector); ok {
+					checkCol = scoped.WithCacheStore(staging)
 				}
 			}
-		} else if _, wantQuota := activeSet["quota"]; wantQuota {
-			if prov != "" {
-				if fresh, ok := s.quotaSnap.LoadFresh("provider-"+prov, now); ok {
-					state.Quotas = fresh
-				} else if hostID == "claude" {
-					if fresh, ok := s.quotaSnap.LoadFresh(hostID, now); ok {
-						state.Quotas = fresh
+			if v, ok := checkCol.(agyCompleteNonBYOMVerifier); ok {
+				agyVerifier = v
+				if !strings.EqualFold(state.BillingMode, "api") {
+					vCtx, vCancel := context.WithTimeout(ctx, 150*time.Millisecond)
+					okNonBYOM, sawBYOM := v.VerifyAgyCompleteNonBYOM(vCtx, &state)
+					vCancel()
+					if sawBYOM {
+						state.BillingMode = "api"
+						state.Quotas = nil
+						agyVerifiedNonBYOM = false
+					} else {
+						agyVerifiedNonBYOM = okNonBYOM
 					}
 				}
-			} else if fresh, ok := s.quotaSnap.LoadFresh(hostID, now); ok {
-				state.Quotas = fresh
+			}
+		}
+		if strings.EqualFold(state.BillingMode, "api") {
+			state.Quotas = nil
+			agyVerifiedNonBYOM = false
+		}
+	}
+
+	quotaCommit, agyScopeKey := s.applyQuotaAccessMatrix(
+		&state,
+		hostID,
+		activeSet,
+		now,
+		skipWrites,
+		deferCommit,
+		agyVerifiedNonBYOM,
+		agyVerifier,
+	)
+	if quotaCommit != nil {
+		deferredCommits = append(deferredCommits, quotaCommit)
+	}
+
+	// 8. Commit Agy matched speed invocations (if any).
+	if !skipWrites && evalRes.HasAgySpeedCommit && s.hookStore != nil {
+		if imStore, ok := s.hookStore.(port.InvocationMatchHookStore); ok {
+			sid := strings.TrimSpace(state.Workspace.SessionID)
+			cands := append([]port.InvocationMatchCandidate(nil), evalRes.AgyMatchedSpeed...)
+			latestInv := evalRes.AgyLatestInvNum
+			commitSpeed := func() {
+				if _, cErr := imStore.CommitMatchedInvocations("agy", sid, cands, latestInv, now); cErr != nil {
+					s.recordPersistenceError("hook_store.commit_matched_invocations", cErr)
+				}
+			}
+			if deferCommit {
+				deferredCommits = append(deferredCommits, commitSpeed)
+			} else {
+				commitSpeed()
 			}
 		}
 	}
 
-	if s.ledger != nil && !ctxCanceled && state.Cost != nil && state.Cost.HasSession {
+	// 9. Cost commit: CostResolver (v2 Outbox + CostState + CostLedger v2) or legacy direct LedgerStore fallback.
+	if s.costResolver != nil {
+		if !skipWrites && evalRes.CostCandidate.ShouldCommit && !evalRes.CostCandidate.RejectedByAncestry {
+			candCopy := evalRes.CostCandidate
+			commitCost := func() {
+				if _, _, cErr := s.costResolver.CommitCandidate(candCopy, now); cErr != nil {
+					s.recordPersistenceError("cost_resolver.commit_candidate", cErr)
+				}
+			}
+			if deferCommit {
+				deferredCommits = append(deferredCommits, commitCost)
+			} else {
+				todayUSD, weekUSD, cErr := s.costResolver.CommitCandidate(candCopy, now)
+				if cErr != nil {
+					s.recordPersistenceError("cost_resolver.commit_candidate", cErr)
+				} else if state.Cost != nil {
+					state.Cost.TodayUSD = todayUSD
+					state.Cost.HasToday = true
+					state.Cost.WeekUSD = weekUSD
+					state.Cost.HasWeek = true
+				}
+			}
+		}
+	} else if s.ledger != nil && !skipWrites && state.Cost != nil && state.Cost.HasSession {
 		if _, wantCost := activeSet["cost"]; wantCost && (effProfile.ShowDailyEnabled() || effProfile.ShowWeeklyEnabled()) {
 			sid := strings.TrimSpace(state.Workspace.SessionID)
 			if sid == "" {
@@ -326,31 +1034,150 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 			if hostID != "" {
 				ledgerKey = hostID + ":" + sid
 			}
-			if todayUSD, weekUSD, err := s.ledger.RecordAndSummarize(ledgerKey, state.Cost.SessionUSD, now); err == nil {
+			sessionUSD := state.Cost.SessionUSD
+			if deferCommit {
+				var todayUSD, weekUSD float64
+				if prev, ok := s.ledger.(ledgerSummaryPreviewer); ok {
+					todayUSD, weekUSD = prev.PreviewSummary(ledgerKey, sessionUSD, now)
+				} else {
+					todayUSD, weekUSD, _ = s.ledger.Summarize(now)
+					if todayUSD < sessionUSD {
+						todayUSD = sessionUSD
+					}
+					if weekUSD < todayUSD {
+						weekUSD = todayUSD
+					}
+				}
 				state.Cost.TodayUSD = todayUSD
 				state.Cost.HasToday = true
 				state.Cost.WeekUSD = weekUSD
 				state.Cost.HasWeek = true
+				deferredCommits = append(deferredCommits, func() {
+					if _, _, lErr := s.ledger.RecordAndSummarize(ledgerKey, sessionUSD, now); lErr != nil {
+						s.recordPersistenceError("ledger.record", lErr)
+					}
+				})
+			} else if todayUSD, weekUSD, err := s.ledger.RecordAndSummarize(ledgerKey, sessionUSD, now); err == nil {
+				state.Cost.TodayUSD = todayUSD
+				state.Cost.HasToday = true
+				state.Cost.WeekUSD = weekUSD
+				state.Cost.HasWeek = true
+			} else {
+				s.recordPersistenceError("ledger.record", err)
 			}
 		}
 	}
 
-	// Persist lightweight session snapshot for `agent-hud inspect` on non-smoke renders.
-	// Any persistence error is silently ignored so render never fails or blocks.
-	if s.sessionSnap != nil && !req.SkipSnapshot && !ctxCanceled {
-		_ = s.sessionSnap.SaveIfChanged(port.SessionSnapshot{
+	// 10. Background sync triggers (strictly gated by Fail-Closed EffectiveNetworkPolicy & Agy !SawBYOM full-line gate).
+	if !skipWrites && !netPolicy.Offline && s.syncTrigger != nil {
+		// 10a. Pricing catalog auto-refresh when stale.
+		if netPolicy.PricingAutoRefresh && s.costResolver != nil && s.costResolver.catalogStore != nil {
+			refreshHours := effProfile.PricingRefreshHoursValue()
+			if s.costResolver.catalogStore.IsStale(now, refreshHours) {
+				pReq := port.BackgroundSyncRequest{
+					Target:              "pricing",
+					ConfigPath:          req.ConfigPath,
+					IsCLIExplicitConfig: req.IsCLIExplicitConfig,
+					CWD:                 effectiveDir,
+					NoWorkspace:         noWorkspace,
+					HostID:              hostID,
+				}
+				triggerPricing := func() { _ = s.syncTrigger.Trigger(pReq) }
+				if deferCommit {
+					deferredCommits = append(deferredCommits, triggerPricing)
+				} else {
+					triggerPricing()
+				}
+			}
+		}
+		// 10b. Agy subscription quota auto-sync (strictly requires verified !SawBYOM full-line proof!).
+		if hostID == "agy" && netPolicy.AgyAutoSync && agyVerifiedNonBYOM && !strings.EqualFold(state.BillingMode, "api") {
+			qReq := port.BackgroundSyncRequest{
+				Target:              "quota",
+				Scope:               agyScopeKey,
+				ConfigPath:          req.ConfigPath,
+				IsCLIExplicitConfig: req.IsCLIExplicitConfig,
+				CWD:                 effectiveDir,
+				NoWorkspace:         noWorkspace,
+				HostID:              "agy",
+			}
+			stateCheck := cloneCanonicalState(state)
+			verifier := agyVerifier
+			triggerQuota := func() {
+				// Re-verify live complete lines right before spawning Agy sync in case a BYOM line was appended!
+				if verifier != nil {
+					vCtx, vCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+					okNonBYOM, sawBYOM := verifier.VerifyAgyCompleteNonBYOM(vCtx, &stateCheck)
+					vCancel()
+					if sawBYOM || !okNonBYOM {
+						return
+					}
+				}
+				_ = s.syncTrigger.Trigger(qReq)
+			}
+			if deferCommit {
+				deferredCommits = append(deferredCommits, triggerQuota)
+			} else {
+				triggerQuota()
+			}
+		}
+	}
+
+	// 11. Persist lightweight session snapshot for `agent-hud inspect` on non-smoke, writable renders.
+	if s.sessionSnap != nil && !req.SkipSnapshot && !skipWrites {
+		snapState := cloneCanonicalState(state)
+		snapCWD := ""
+		if hasCWD {
+			snapCWD = effectiveDir
+			snapState.Workspace.CWD = effectiveDir
+			if snapState.Workspace.ProjectDir != "" && !filepath.IsAbs(snapState.Workspace.ProjectDir) {
+				if pAbs, pOK := resolveAbsCWD(snapState.Workspace.ProjectDir); pOK {
+					snapState.Workspace.ProjectDir = pAbs
+				}
+			}
+		} else {
+			snapState.Workspace.CWD = ""
+			snapState.Workspace.ProjectDir = ""
+			snapState.Workspace.ProjectName = ""
+		}
+		snap := port.SessionSnapshot{
 			SchemaVersion:  1,
 			CapturedAtUnix: now.UTC().Unix(),
 			HostID:         hostID,
 			SessionID:      state.Workspace.SessionID,
-			CWD:            state.Workspace.CWD,
-			State:          state,
-		}, now)
+			CWD:            snapCWD,
+			NoWorkspace:    noWorkspace,
+			State:          snapState,
+		}
+		saveSnap := func() {
+			if seqStore, ok := s.sessionSnap.(sequencedSessionSnapshotStore); ok && intakeSnapSeq > 0 {
+				if sErr := seqStore.SaveWithSeq(intakeSnapSeq, snap, now); sErr != nil {
+					s.recordPersistenceError("session_snapshot.save", sErr)
+				}
+				return
+			}
+			if sErr := s.sessionSnap.SaveIfChanged(snap, now); sErr != nil {
+				s.recordPersistenceError("session_snapshot.save", sErr)
+			}
+		}
+		if deferCommit {
+			deferredCommits = append(deferredCommits, saveSnap)
+		} else {
+			saveSnap()
+		}
 	}
 
-	// 7. Build LayoutIR and attach config recovery notice if global/workspace JSONC was corrupted.
+	// 12. Build LayoutIR, attach raw notice, compute HudNormalHeight, and enforce global vertical budget.
 	ir := s.builder.Build(state, effProfile, widthBudget)
-	if configCorrupted {
+	if configRecoveredFromUndo {
+		notice := "Config error, recovered from undo backup. Run `agent-hud doctor --fix` to restore."
+		if s.tr != nil {
+			if localized := s.tr.HUD(effProfile.Locale, effProfile.HUDLocale, "hud.config_undo_recovered_notice", nil); localized != "" && localized != "hud.config_undo_recovered_notice" {
+				notice = localized
+			}
+		}
+		ir.Notice = notice
+	} else if configCorrupted {
 		notice := "Config error, using defaults. Type /agent-hud to fix config."
 		if s.tr != nil {
 			if localized := s.tr.HUD(effProfile.Locale, effProfile.HUDLocale, "hud.config_error_notice", nil); localized != "" && localized != "hud.config_error_notice" {
@@ -360,15 +1187,439 @@ func (s *RenderService) Render(ctx context.Context, req port.RenderRequest) ([]b
 		ir.Notice = notice
 	}
 
+	hudNormalHeight := 0
+	if len(ir.Rows) > 0 {
+		hudNormalHeight = ir.PaddingTop + len(ir.Rows) + (len(ir.Rows)-1)*ir.RowGap
+	}
+	layout.ApplyVerticalBudget(&ir, state.HeightBudget, hostReservedLines(hostID, state.Surface), state.HasExtensionStatus)
+	hudHasNotice := strings.TrimSpace(layout.SanitizeText(ir.Notice)) != ""
+
+	// Build Commit callback: dispatches non-blockingly through AsyncCommitQueue when configured,
+	// or executes inline when no queue is attached (e.g. direct unit tests).
+	commitKey := hostID + ":" + state.Workspace.SessionID
+	commitFn := func() {
+		if len(deferredCommits) == 0 {
+			return
+		}
+		runAll := func() {
+			for _, fn := range deferredCommits {
+				fn()
+			}
+		}
+		if s.commitQueue != nil {
+			s.commitQueue.Enqueue(commitKey, func(_ context.Context) {
+				runAll()
+			})
+			return
+		}
+		runAll()
+	}
+
+	prep := port.PreparedRender{
+		HudNormalHeight:          hudNormalHeight,
+		HudHasNotice:             hudHasNotice,
+		NextActivityExpiryUnixMs: nextExpiryMs,
+		SessionStateRevision:     evalRes.CostCandidate.SessionStateRevision,
+		SessionSourceGen:         evalRes.CostCandidate.SessionSourceGen,
+		SessionLeafEntryID:       evalRes.CostCandidate.SessionLeafEntryID,
+		Commit:                   commitFn,
+	}
+
 	targetEmitter := s.selectEmitter(hostID, req.Format)
 	if targetEmitter == nil {
-		return nil, nil
+		return prep, nil
 	}
 	out, err := targetEmitter.Emit(ir, effProfile.EffectiveTheme(), widthBudget)
 	if err != nil {
-		return nil, nil
+		return prep, nil
 	}
-	return out, nil
+	prep.Output = out
+	prep.EmitSucceeded = true
+	return prep, nil
+}
+
+func (s *RenderService) applyQuotaAccessMatrix(
+	state *hud.CanonicalState,
+	hostID string,
+	activeSet map[string]struct{},
+	now time.Time,
+	skipWrites bool,
+	deferCommit bool,
+	agyVerifiedNonBYOM bool,
+	agyVerifier agyCompleteNonBYOMVerifier,
+) (func(), string) {
+	// Agy strong/weak API/BYOM mode clears inline subscription buckets and forbids snapshot read/write.
+	if hostID == "agy" && strings.EqualFold(strings.TrimSpace(state.BillingMode), "api") {
+		state.Quotas = nil
+		return nil, ""
+	}
+
+	ttl := 5 * time.Minute
+	if tp, ok := s.quotaSnap.(quotaSnapshotTTLProvider); ok && tp.TTL() > 0 {
+		ttl = tp.TTL()
+	}
+
+	nowUTC := now.UTC()
+	nowUnix := nowUTC.Unix()
+
+	// Capture raw quota observations BEFORE mutating state.Quotas[*].ResetInSec for display countdowns,
+	// so anchored relative/absolute observations never suffer countdown drift or fingerprint churn.
+	var preCountdownObs []hud.QuotaObservation
+	if len(state.Quotas) > 0 {
+		if state.QuotaObservedAtUnix > 0 {
+			age := nowUTC.Sub(time.Unix(state.QuotaObservedAtUnix, 0).UTC())
+			if age > ttl {
+				state.Quotas = nil
+			}
+		}
+		if len(state.Quotas) > 0 {
+			preCountdownObs = quotaBucketsToObservations(state.Quotas, state.QuotaObservedAtUnix, nowUnix)
+		}
+		for i := range state.Quotas {
+			if state.Quotas[i].ResetAtUnix > 0 {
+				rem := state.Quotas[i].ResetAtUnix - nowUnix
+				if rem < 0 {
+					rem = 0
+				}
+				state.Quotas[i].ResetInSec = rem
+				state.Quotas[i].ResetText = ""
+			}
+		}
+	}
+
+	if s.quotaSnap == nil {
+		return nil, ""
+	}
+
+	emailHash := ""
+	if state.Session != nil {
+		emailHash = state.Session.AccountEmailHash
+	}
+	scopeKey := hud.QuotaScopeKey(hostID, state.Model.Provider, state.Model.ID, state.BillingMode, emailHash)
+	if scopeKey == "" {
+		return nil, ""
+	}
+
+	// Agy named subscription snapshot write strictly requires verified !SawBYOM full-line transcript proof.
+	allowWrite := !skipWrites
+	if hostID == "agy" && !agyVerifiedNonBYOM {
+		allowWrite = false
+	}
+
+	// Preferred v2 lossless set-union arbitration path when QuotaSnapshotStore implements ArbitratedQuotaSnapshotStore.
+	if arbStore, ok := s.quotaSnap.(port.ArbitratedQuotaSnapshotStore); ok {
+		incomingObs := preCountdownObs
+
+		// Load existing v2 bucket state and merge incoming observations in memory so EVERY non-isolated
+		// render frame immediately adopts the arbitrated winning buckets.
+		existingBuckets, hasExisting := arbStore.LoadArbitratedState(scopeKey, nowUTC)
+		if !hasExisting && hostID == "claude" && scopeKey == "provider-anthropic" {
+			existingBuckets, _ = arbStore.LoadArbitratedState("claude", nowUTC)
+		}
+
+		if len(incomingObs) > 0 {
+			projected := projectMergedQuotaBuckets(existingBuckets, incomingObs, nowUnix, int64(ttl.Seconds()))
+			if len(projected) > 0 {
+				state.Quotas = projected
+			}
+			if allowWrite {
+				obsCopy := append([]hud.QuotaObservation(nil), incomingObs...)
+				stateCheck := cloneCanonicalState(*state)
+				commit := func() {
+					// Re-verify Agy live complete lines right before writing named subscription snapshot!
+					if hostID == "agy" && agyVerifier != nil {
+						vCtx, vCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+						okNonBYOM, sawBYOM := agyVerifier.VerifyAgyCompleteNonBYOM(vCtx, &stateCheck)
+						vCancel()
+						if sawBYOM || !okNonBYOM {
+							return
+						}
+					}
+					if _, qErr := arbStore.SaveArbitrated(scopeKey, obsCopy, nowUTC); qErr != nil {
+						s.recordPersistenceError("quota_snapshot.save_arbitrated", qErr)
+					}
+				}
+				if deferCommit {
+					return commit, scopeKey
+				}
+				commit()
+			}
+			return nil, scopeKey
+		}
+
+		if _, wantQuota := activeSet["quota"]; wantQuota {
+			if fresh, ok := s.quotaSnap.LoadFresh(scopeKey, nowUTC); ok {
+				state.Quotas = fresh
+			} else if hostID == "claude" && scopeKey == "provider-anthropic" {
+				if fresh, ok := s.quotaSnap.LoadFresh("claude", nowUTC); ok {
+					state.Quotas = fresh
+				}
+			}
+		}
+		return nil, scopeKey
+	}
+
+	// Fallback legacy QuotaSnapshotStore path.
+	if len(state.Quotas) > 0 {
+		if allowWrite {
+			obsAt := nowUTC
+			if state.QuotaObservedAtUnix > 0 {
+				obsAt = time.Unix(state.QuotaObservedAtUnix, 0).UTC()
+			}
+			quotasCopy := append([]hud.QuotaBucket(nil), state.Quotas...)
+			commit := func() {
+				saveQuotaWithObserved(s.quotaSnap, scopeKey, quotasCopy, obsAt, nowUTC)
+				if hostID == "claude" && scopeKey == "provider-anthropic" {
+					saveQuotaWithObserved(s.quotaSnap, "claude", quotasCopy, obsAt, nowUTC)
+				}
+			}
+			if deferCommit {
+				return commit, scopeKey
+			}
+			commit()
+		}
+		return nil, scopeKey
+	}
+
+	if _, wantQuota := activeSet["quota"]; wantQuota {
+		if fresh, ok := s.quotaSnap.LoadFresh(scopeKey, nowUTC); ok {
+			state.Quotas = fresh
+		} else if hostID == "claude" && scopeKey == "provider-anthropic" {
+			if fresh, ok := s.quotaSnap.LoadFresh("claude", nowUTC); ok {
+				state.Quotas = fresh
+			}
+		}
+	}
+	return nil, scopeKey
+}
+
+func quotaBucketsToObservations(buckets []hud.QuotaBucket, observedAtUnix, nowUnix int64) []hud.QuotaObservation {
+	if len(buckets) == 0 {
+		return nil
+	}
+	out := make([]hud.QuotaObservation, 0, len(buckets))
+	for _, b := range buckets {
+		id := strings.TrimSpace(b.ID)
+		if id == "" {
+			continue
+		}
+		srcKind := hud.QuotaSourcePassive
+		if b.Authoritative {
+			srcKind = hud.QuotaSourceAuthoritative
+		} else if observedAtUnix > 0 {
+			srcKind = hud.QuotaSourceExplicit
+		}
+		resetSrc := b.ResetSource
+		effResetAt := b.ResetAtUnix
+		if resetSrc == "" {
+			if effResetAt > 0 {
+				resetSrc = "absolute"
+			} else if b.ResetInSec > 0 {
+				resetSrc = "relative"
+			}
+		}
+		if resetSrc == "relative" && observedAtUnix > 0 && b.ResetInSec > 0 && effResetAt == 0 {
+			effResetAt = observedAtUnix + b.ResetInSec
+		}
+		obs := hud.NormalizeQuotaObservation(hud.QuotaObservation{
+			BucketID:         id,
+			Label:            b.Label,
+			SourceKind:       srcKind,
+			ObservedAtUnix:   observedAtUnix,
+			SavedAtUnix:      nowUnix,
+			ResetSource:      resetSrc,
+			ResetAtUnix:      b.ResetAtUnix,
+			EffectiveResetAt: effResetAt,
+			UsedPct:          b.Ratio.UsedPct,
+			HasPct:           b.Ratio.HasPct,
+			Used:             b.Ratio.Used,
+			Limit:            b.Ratio.Limit,
+			HasLimit:         b.Ratio.HasLimit,
+			LeftText:         b.Ratio.LeftText,
+			Unit:             b.Ratio.Unit,
+			ResetInSec:       b.ResetInSec,
+			ResetText:        b.ResetText,
+		})
+		out = append(out, obs)
+	}
+	return out
+}
+
+func projectMergedQuotaBuckets(
+	existing map[string]hud.QuotaBucketState,
+	incoming []hud.QuotaObservation,
+	nowUnix int64,
+	ttlSec int64,
+) []hud.QuotaBucket {
+	byID := make(map[string]hud.QuotaBucketState, len(existing)+len(incoming))
+	for id, st := range existing {
+		stCopy := st
+		stCopy.Observations = append([]hud.QuotaObservation(nil), st.Observations...)
+		if st.ExpiredPassiveHashes != nil {
+			stCopy.ExpiredPassiveHashes = make(map[string]int64, len(st.ExpiredPassiveHashes))
+			for k, v := range st.ExpiredPassiveHashes {
+				stCopy.ExpiredPassiveHashes[k] = v
+			}
+		}
+		byID[id] = stCopy
+	}
+	for _, obs := range incoming {
+		st := byID[obs.BucketID]
+		// Reject replayed expired timeless passive observations recorded in ExpiredPassiveHashes.
+		if obs.SourceKind == hud.QuotaSourcePassive && obs.ObservedAtUnix == 0 && len(st.ExpiredPassiveHashes) > 0 {
+			pf := hud.QuotaObservationPassiveFingerprint(obs)
+			if expAt, blocked := st.ExpiredPassiveHashes[pf]; blocked && nowUnix-expAt <= hud.QuotaExpiredPassiveRetention {
+				continue
+			}
+		}
+		st.Observations = append(st.Observations, obs)
+		byID[obs.BucketID] = st
+	}
+
+	var projected []hud.QuotaBucket
+	for id, st := range byID {
+		tolSec := hud.QuotaClusterToleranceSec(id)
+		bounded := hud.BoundQuotaObservations(st.Observations, nowUnix, ttlSec, tolSec)
+		if b, ok := hud.ProjectQuotaBucket(bounded, nowUnix, ttlSec, tolSec); ok {
+			projected = append(projected, b)
+		}
+	}
+	// Deterministic bucket order.
+	for i := 1; i < len(projected); i++ {
+		for j := i; j > 0; j-- {
+			oi, oj := hud.QuotaBucketOrder(projected[j-1].ID), hud.QuotaBucketOrder(projected[j].ID)
+			if oj < oi || (oj == oi && projected[j].ID < projected[j-1].ID) {
+				projected[j-1], projected[j] = projected[j], projected[j-1]
+			} else {
+				break
+			}
+		}
+	}
+	return projected
+}
+
+func saveQuotaWithObserved(store port.QuotaSnapshotStore, scopeKey string, quotas []hud.QuotaBucket, observedAt, now time.Time) {
+	if obsStore, ok := store.(observedQuotaSnapshotStore); ok {
+		_ = obsStore.SaveObserved(scopeKey, quotas, observedAt, now)
+		return
+	}
+	_ = store.Save(scopeKey, quotas, now)
+}
+
+func needsTranscriptForCost(hostID string, state hud.CanonicalState, effProfile config.Profile, costResolver *CostResolver) bool {
+	costMode := strings.ToLower(strings.TrimSpace(effProfile.Cost.Source))
+	if costMode == "catalog" {
+		return true
+	}
+	if state.Cost == nil || !state.Cost.HasSession {
+		return true
+	}
+	if len(effProfile.Pricing.ChannelMultipliers) > 0 {
+		return true
+	}
+	for _, ov := range effProfile.Pricing.Overrides {
+		if ov.Input != nil || ov.Output != nil || ov.CacheRead != nil || ov.CacheWrite5m != nil || ov.CacheWrite1h != nil {
+			return true
+		}
+	}
+	// Third-party gateway host requires per-model breakdown.
+	if gw := strings.ToLower(strings.TrimSpace(state.GatewayHost)); gw != "" && !isOfficialGatewayHost(gw) {
+		return true
+	}
+	// Model ID with explicit gateway prefix (e.g. openrouter/..., bedrock/...) requires per-model breakdown.
+	modelID := strings.ToLower(strings.TrimSpace(state.Model.ID))
+	if strings.Contains(modelID, "/") {
+		return true
+	}
+	// Non-known official Claude model requires transcript breakdown on Claude host.
+	if hostID == "claude" && modelID != "" && !strings.HasPrefix(modelID, "claude-") {
+		return true
+	}
+	// Persisted CostState with unknown model requires transcript breakdown to retry pricing.
+	if costResolver != nil && costResolver.HasUnknownModel(hostID, state.Workspace.SessionID) {
+		return true
+	}
+	return false
+}
+
+func isOfficialGatewayHost(host string) bool {
+	switch strings.ToLower(strings.TrimSpace(host)) {
+	case "", "api.anthropic.com", "api.openai.com", "generativelanguage.googleapis.com":
+		return true
+	default:
+		return false
+	}
+}
+
+func shouldConditionallyRunTranscript(
+	hostID string,
+	state hud.CanonicalState,
+	effProfile config.Profile,
+	activeSet map[string]struct{},
+	widthBudget int,
+	costResolver *CostResolver,
+) bool {
+	hasSource := strings.TrimSpace(state.Workspace.TranscriptPath) != "" ||
+		(hostID == "agy" && strings.TrimSpace(state.Workspace.SessionID) != "") ||
+		(hostID == "codex" && strings.TrimSpace(state.Workspace.SessionID) != "")
+	if !hasSource {
+		return false
+	}
+	if hostID == "agy" {
+		// Layout-independent Agy !SawBYOM gate: whenever quota segment is active OR stdin carries inline quota buckets,
+		// transcript MUST run to verify !SawBYOM before allowing subscription display/write/sync!
+		_, wantQuota := activeSet["quota"]
+		if !strings.EqualFold(strings.TrimSpace(state.BillingMode), "api") && (wantQuota || len(state.Quotas) > 0) {
+			return true
+		}
+	}
+	if _, wantCtx := activeSet["context"]; wantCtx && (state.Context.UsedUnknown || (state.Context.Used == 0 && !state.Context.HasPct) || state.Context.Limit == 0) {
+		return true
+	}
+	if _, wantCost := activeSet["cost"]; wantCost && needsTranscriptForCost(hostID, state, effProfile, costResolver) {
+		return true
+	}
+	if hostID == "claude" && !effProfile.IsNarrow(widthBudget) {
+		if _, wantModel := activeSet["model"]; wantModel &&
+			state.Model.EffortSource != "stdin" &&
+			strings.TrimSpace(state.Workspace.TranscriptPath) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func applyContextWindowFallback(state *hud.CanonicalState) {
+	if state == nil || state.Context.Used <= 0 || state.Context.UsedUnknown {
+		return
+	}
+	if state.Context.Limit == 0 {
+		lim := hud.DefaultContextWindow(state.Model.ID)
+		if lim == 0 {
+			lim = hud.DefaultContextWindow(state.Model.DisplayName)
+		}
+		if lim > 0 {
+			state.Context.Limit = lim
+			state.Context.HasLimit = true
+			if state.Context.LimitSource == "" {
+				state.Context.LimitSource = "builtin"
+			}
+		}
+	}
+	if state.Context.Limit > 0 && !state.Context.HasPct {
+		pct := float64(state.Context.Used) * 100.0 / float64(state.Context.Limit)
+		if pct > 100 {
+			pct = 100
+		}
+		state.Context.UsedPct = math.Round(pct*10) / 10
+		state.Context.HasPct = true
+		if state.Context.PctSource == "" {
+			state.Context.PctSource = "derived"
+		}
+	}
+	if state.Context.Unit == "" {
+		state.Context.Unit = "tokens"
+	}
 }
 
 func collectActiveSegments(rows []config.RowSpec) map[string]struct{} {
@@ -402,18 +1653,72 @@ func hasAnyCustomActive(specs map[string]config.CustomSegmentSpec, active map[st
 	return false
 }
 
-// cloneStateForCollector passes only read-only input context to each collector goroutine
-// so unrelated collectors never carry stale output fields (like Tokens) back into mergeCollectorResult.
 func cloneStateForCollector(s hud.CanonicalState) hud.CanonicalState {
 	return hud.CanonicalState{
 		HostID:      s.HostID,
 		WidthBudget: s.WidthBudget,
+		BillingMode: s.BillingMode,
+		Model:       s.Model,
+		Context:     s.Context,
 		Workspace:   s.Workspace,
 		DurationSec: s.DurationSec,
 	}
 }
 
 func mergeCollectorResult(dst, src *hud.CanonicalState) {
+	if dst.Workspace.TranscriptPath == "" && src.Workspace.TranscriptPath != "" {
+		dst.Workspace.TranscriptPath = src.Workspace.TranscriptPath
+	}
+	if strings.EqualFold(src.BillingMode, "api") && !strings.EqualFold(dst.BillingMode, "api") {
+		dst.BillingMode = "api"
+		if strings.EqualFold(dst.HostID, "agy") {
+			dst.Quotas = nil
+		}
+	}
+	if src.TranscriptComplete {
+		dst.TranscriptComplete = true
+	}
+	if src.SourceGen > dst.SourceGen {
+		dst.SourceGen = src.SourceGen
+	}
+	if (dst.Context.UsedUnknown || (dst.Context.Used == 0 && !dst.Context.HasPct)) && !src.Context.UsedUnknown && src.Context.Used > 0 {
+		wasUnknown := dst.Context.UsedUnknown
+		dst.Context.Used = src.Context.Used
+		dst.Context.UsedUnknown = false
+		if wasUnknown && src.Context.HasPct && src.Context.PctSource == "derived" {
+			dst.Context.UsedPct = src.Context.UsedPct
+			dst.Context.HasPct = true
+			dst.Context.PctSource = "derived"
+		}
+	}
+	if src.Context.Limit > 0 && (dst.Context.Limit == 0 || (dst.Context.LimitSource == "builtin" && src.Context.LimitSource == "host")) {
+		dst.Context.Limit = src.Context.Limit
+		dst.Context.HasLimit = src.Context.HasLimit
+		if src.Context.LimitSource != "" {
+			dst.Context.LimitSource = src.Context.LimitSource
+		}
+	}
+	if !dst.Context.HasPct && src.Context.HasPct {
+		dst.Context.UsedPct = src.Context.UsedPct
+		dst.Context.HasPct = true
+		if dst.Context.PctSource == "" && src.Context.PctSource != "" {
+			dst.Context.PctSource = src.Context.PctSource
+		}
+	}
+	if dst.Context.Unit == "" && src.Context.Unit != "" {
+		dst.Context.Unit = src.Context.Unit
+	}
+	if src.Model.EffortSource == "transcript" && dst.Model.EffortSource != "stdin" {
+		dst.Model.EffortSource = "transcript"
+		dst.Model.ExplicitEffortDisabled = src.Model.ExplicitEffortDisabled
+		dst.Model.Effort = src.Model.Effort
+	} else if src.Model.ExplicitEffortDisabled && !dst.Model.ExplicitEffortDisabled {
+		dst.Model.ExplicitEffortDisabled = true
+		dst.Model.Effort = ""
+	} else if dst.Model.Effort == "" && !dst.Model.ExplicitEffortDisabled && src.Model.Effort != "" {
+		dst.Model.Effort = src.Model.Effort
+	}
+
 	if src.Git != nil {
 		g := *src.Git
 		dst.Git = &g
@@ -447,11 +1752,53 @@ func mergeCollectorResult(dst, src *hud.CanonicalState) {
 			}
 		}
 	}
+	if src.Speed != nil {
+		sp := *src.Speed
+		dst.Speed = &sp
+	}
+	if len(src.ModelUsage) > 0 {
+		if dst.ModelUsage == nil {
+			dst.ModelUsage = make(map[string]hud.ModelTokenUsage, len(src.ModelUsage))
+		}
+		for k, v := range src.ModelUsage {
+			dst.ModelUsage[k] = v
+		}
+	}
+	if src.Cost != nil && src.Cost.HasSession && (dst.Cost == nil || !dst.Cost.HasSession) {
+		c := *src.Cost
+		dst.Cost = &c
+	}
 	if dst.DurationSec == 0 && src.DurationSec > 0 {
 		dst.DurationSec = src.DurationSec
 	}
 	if len(src.Tools) > 0 {
 		dst.Tools = append([]hud.ToolChip(nil), src.Tools...)
+	}
+	if src.Activity != nil {
+		a := *src.Activity
+		if a.TranscriptSeenIDs != nil {
+			a.TranscriptSeenIDs = append([]string(nil), src.Activity.TranscriptSeenIDs...)
+		}
+		if dst.Activity == nil {
+			dst.Activity = &a
+		} else {
+			if a.ToolsCompleted > dst.Activity.ToolsCompleted {
+				dst.Activity.ToolsCompleted = a.ToolsCompleted
+			}
+			if a.MCPCompleted > dst.Activity.MCPCompleted {
+				dst.Activity.MCPCompleted = a.MCPCompleted
+			}
+			if a.MCPErrors > dst.Activity.MCPErrors {
+				dst.Activity.MCPErrors = a.MCPErrors
+			}
+			if a.AgentsCompleted > dst.Activity.AgentsCompleted {
+				dst.Activity.AgentsCompleted = a.AgentsCompleted
+			}
+			if a.TranscriptLastTsMs > dst.Activity.TranscriptLastTsMs {
+				dst.Activity.TranscriptLastTsMs = a.TranscriptLastTsMs
+				dst.Activity.TranscriptSeenIDs = a.TranscriptSeenIDs
+			}
+		}
 	}
 	if src.Agents != nil {
 		if dst.Agents == nil || len(src.Agents.Items) > 0 || src.Agents.Total > dst.Agents.Total || src.Agents.Running != dst.Agents.Running {
@@ -465,6 +1812,14 @@ func mergeCollectorResult(dst, src *hud.CanonicalState) {
 		if dst.Tasks == nil || len(src.Tasks.Items) > 0 || src.Tasks.Total > dst.Tasks.Total || src.Tasks.Done > dst.Tasks.Done {
 			t := *src.Tasks
 			t.Items = append([]hud.TaskItem(nil), src.Tasks.Items...)
+			if dst.Tasks != nil {
+				if t.Background == 0 && dst.Tasks.Background > 0 {
+					t.Background = dst.Tasks.Background
+				}
+				if t.ArtifactCount == 0 && dst.Tasks.ArtifactCount > 0 {
+					t.ArtifactCount = dst.Tasks.ArtifactCount
+				}
+			}
 			dst.Tasks = &t
 		}
 	}
@@ -518,3 +1873,9 @@ func mergeCollectorResult(dst, src *hud.CanonicalState) {
 		}
 	}
 }
+
+var (
+	_ port.RenderUseCase               = (*RenderService)(nil)
+	_ port.RenderWithMetaUseCase       = (*RenderService)(nil)
+	_ port.DeferredCommitRenderUseCase = (*RenderService)(nil)
+)

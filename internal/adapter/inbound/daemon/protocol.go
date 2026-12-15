@@ -17,37 +17,57 @@ const (
 
 // Request is an inbound NDJSON request envelope.
 type Request struct {
-	ID         string            `json:"id,omitempty"`
-	Type       string            `json:"type"`
-	Protocol   int               `json:"protocol,omitempty"`
-	Host       string            `json:"host,omitempty"`
-	SessionID  string            `json:"sessionId,omitempty"`
-	ClientPID  int               `json:"clientPid,omitempty"`
-	Width      int               `json:"width,omitempty"`
-	CWD        string            `json:"cwd,omitempty"`
-	ConfigPath string            `json:"configPath,omitempty"`
-	Env        map[string]string `json:"env,omitempty"`
-	Payload    json.RawMessage   `json:"payload,omitempty"`
+	ID          string            `json:"id,omitempty"`
+	RequestID   string            `json:"requestId,omitempty"`
+	Type        string            `json:"type"`
+	Protocol    int               `json:"protocol,omitempty"`
+	Host        string            `json:"host,omitempty"`
+	SessionID   string            `json:"sessionId,omitempty"`
+	ClientPID   int               `json:"clientPid,omitempty"`
+	Width       int               `json:"width,omitempty"`
+	CWD         string            `json:"cwd,omitempty"`
+	ConfigPath  string            `json:"configPath,omitempty"`
+	Offline     *bool             `json:"offline,omitempty"`
+	GatewayHost string            `json:"gatewayHost,omitempty"`
+	Env         map[string]string `json:"env,omitempty"`
+	Payload     json.RawMessage   `json:"payload,omitempty"`
 }
 
 // HelloResponse replies to a "hello" handshake request.
 type HelloResponse struct {
-	ID           string   `json:"id,omitempty"`
-	Type         string   `json:"type"`
-	Protocol     int      `json:"protocol"`
-	Version      string   `json:"version"`
-	PID          int      `json:"pid"`
-	Capabilities []string `json:"capabilities"`
+	ID                   string   `json:"id,omitempty"`
+	Type                 string   `json:"type"`
+	Protocol             int      `json:"protocol"`
+	Version              string   `json:"version"`
+	PID                  int      `json:"pid"`
+	InstanceID           string   `json:"instanceId,omitempty"`
+	Capabilities         []string `json:"capabilities"`
+	SessionStateRevision uint64   `json:"sessionStateRevision,omitempty"`
+	SessionSourceGen     uint64   `json:"sessionSourceGen,omitempty"`
+	SessionLeafEntryID   string   `json:"sessionLeafEntryId,omitempty"`
 }
 
-// RenderResponse replies to a "render" request with pre-rendered sanitized ANSI lines.
+// RenderResponse replies to a "render" request with pre-rendered sanitized ANSI lines
+// and optional transient activity expiry and session revision metadata.
 type RenderResponse struct {
-	ID        string   `json:"id,omitempty"`
-	Type      string   `json:"type"`
-	OK        bool     `json:"ok"`
-	Lines     []string `json:"lines"`
-	Width     int      `json:"width"`
-	ElapsedMs int64    `json:"elapsedMs"`
+	ID                       string   `json:"id,omitempty"`
+	Type                     string   `json:"type"`
+	OK                       bool     `json:"ok"`
+	Lines                    []string `json:"lines"`
+	Width                    int      `json:"width"`
+	ElapsedMs                int64    `json:"elapsedMs"`
+	HudNormalHeight          int      `json:"hudNormalHeight,omitempty"`
+	HudHasNotice             bool     `json:"hudHasNotice,omitempty"`
+	NextActivityExpiryUnixMs int64    `json:"nextActivityExpiryUnixMs,omitempty"`
+	SessionStateRevision     uint64   `json:"sessionStateRevision,omitempty"`
+	SessionSourceGen         uint64   `json:"sessionSourceGen,omitempty"`
+	SessionLeafEntryID       string   `json:"sessionLeafEntryId,omitempty"`
+}
+
+// OKResponse acknowledges a control request (such as graceful "shutdown") before acting on it.
+type OKResponse struct {
+	ID   string `json:"id,omitempty"`
+	Type string `json:"type"`
 }
 
 // PongResponse replies to a "ping" health/status probe.

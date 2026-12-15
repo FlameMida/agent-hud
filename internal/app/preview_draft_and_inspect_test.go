@@ -65,6 +65,21 @@ func TestPreviewDraftZeroDiskWriteCoversAll18ModulesAndCustom(t *testing.T) {
 	}
 
 	ctx := context.Background()
+	out150, err := svc.Preview(ctx, port.PreviewRequest{
+		HostID:       "claude",
+		Width:        150,
+		DraftProfile: &draft,
+	})
+	if err != nil {
+		t.Fatalf("Preview width=150 failed: %v", err)
+	}
+	s150 := string(out150)
+	for _, want := range []string{"mem", "mcp:", "k8s", "Week"} {
+		if !strings.Contains(s150, want) {
+			t.Fatalf("expected wide width=150 draft preview to contain %q, got:\n%s", want, s150)
+		}
+	}
+
 	out120, err := svc.Preview(ctx, port.PreviewRequest{
 		HostID:       "claude",
 		Width:        120,
@@ -74,7 +89,7 @@ func TestPreviewDraftZeroDiskWriteCoversAll18ModulesAndCustom(t *testing.T) {
 		t.Fatalf("Preview width=120 failed: %v", err)
 	}
 	s120 := string(out120)
-	for _, want := range []string{"mem", "mcp:", "k8s", "Week"} {
+	for _, want := range []string{"mem", "mcp:", "k8s", "$0.48"} {
 		if !strings.Contains(s120, want) {
 			t.Fatalf("expected width=120 draft preview to contain %q, got:\n%s", want, s120)
 		}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/url"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -40,21 +41,22 @@ func (n *Normalizer) ID() string {
 }
 
 // DetectWidth returns terminal width from COLUMNS (minus horizontal padding) or default 120.
+// Known positive widths are never artificially inflated to 20.
 func (n *Normalizer) DetectWidth(_ []byte, env map[string]string, horizPadding int) int {
 	if env != nil {
 		if raw, ok := env["COLUMNS"]; ok && strings.TrimSpace(raw) != "" {
 			if cols, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && cols > 0 {
 				w := cols - 2*horizPadding
-				if w < 20 {
-					return 20
+				if w <= 0 {
+					return -1
 				}
 				return w
 			}
 		}
 	}
 	w := defaultWidth - 2*horizPadding
-	if w < 20 {
-		return 20
+	if w <= 0 {
+		return -1
 	}
 	return w
 }
@@ -148,13 +150,18 @@ type threadInfo struct {
 // Normalize translates Codex StatuslineState JSON into CanonicalState, tolerating partial or malformed JSON.
 func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.CanonicalState, error) {
 	state := hud.CanonicalState{HostID: "codex"}
+	if env != nil {
+		if gw := extractGatewayHost(env["OPENAI_BASE_URL"], env["OPENAI_API_BASE"]); gw != "" {
+			state.GatewayHost = gw
+		}
+	}
 
 	var snap statuslineSnapshot
 	if len(bytes.TrimSpace(rawStdin)) > 0 {
 		if err := json.Unmarshal(rawStdin, &snap); err != nil {
-			// Degrade cleanly on malformed/truncated JSON while preserving PWD fallback.
+			// Degrade cleanly on malformed/truncated JSON while preserving raw PWD fallback.
 			if env != nil && strings.TrimSpace(env["PWD"]) != "" {
-				state.Workspace.CWD = strings.TrimSpace(env["PWD"])
+				state.Workspace.CWD = env["PWD"]
 				state.Workspace.ProjectName = projectBaseName(state.Workspace.CWD)
 			}
 			return state, nil
@@ -174,9 +181,9 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		}
 
 		if t.Workspace != nil && strings.TrimSpace(t.Workspace.CWD) != "" {
-			state.Workspace.CWD = strings.TrimSpace(t.Workspace.CWD)
+			state.Workspace.CWD = t.Workspace.CWD
 		} else if env != nil && strings.TrimSpace(env["PWD"]) != "" {
-			state.Workspace.CWD = strings.TrimSpace(env["PWD"])
+			state.Workspace.CWD = env["PWD"]
 		}
 		if state.Workspace.CWD != "" {
 			state.Workspace.ProjectName = projectBaseName(state.Workspace.CWD)
@@ -219,22 +226,31 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 
 		if t.Usage != nil {
 			if c := t.Usage.Context; c != nil {
+				hasUsed := false
 				if c.UsedTokens != nil && *c.UsedTokens >= 0 {
 					state.Context.Used = *c.UsedTokens
+					hasUsed = true
 				}
 				if c.ContextWindowSize != nil && *c.ContextWindowSize > 0 {
 					state.Context.Limit = *c.ContextWindowSize
 					state.Context.HasLimit = true
+					state.Context.LimitSource = "host"
 				}
 				if c.UsedPercentage != nil && !math.IsNaN(*c.UsedPercentage) && !math.IsInf(*c.UsedPercentage, 0) {
 					state.Context.UsedPct = clampPct(*c.UsedPercentage)
 					state.Context.HasPct = true
-				} else if state.Context.HasLimit && state.Context.Limit > 0 && c.UsedTokens != nil && *c.UsedTokens >= 0 {
+					state.Context.PctSource = "host"
+				} else if state.Context.HasLimit && state.Context.Limit > 0 && hasUsed {
 					state.Context.UsedPct = clampPct(float64(state.Context.Used) * 100.0 / float64(state.Context.Limit))
 					state.Context.HasPct = true
+					state.Context.PctSource = "derived"
 				}
-				if state.Context.Used == 0 && state.Context.HasPct && state.Context.HasLimit && state.Context.Limit > 0 {
+				if !hasUsed && state.Context.HasPct && state.Context.HasLimit && state.Context.Limit > 0 {
 					state.Context.Used = int64(math.Round(state.Context.UsedPct / 100.0 * float64(state.Context.Limit)))
+					hasUsed = true
+				}
+				if !hasUsed && !state.Context.HasPct && state.Context.HasLimit && state.Context.Limit > 0 {
+					state.Context.UsedUnknown = true
 				}
 			}
 
@@ -289,7 +305,7 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 			}
 		}
 	} else if env != nil && strings.TrimSpace(env["PWD"]) != "" {
-		state.Workspace.CWD = strings.TrimSpace(env["PWD"])
+		state.Workspace.CWD = env["PWD"]
 		state.Workspace.ProjectName = projectBaseName(state.Workspace.CWD)
 	}
 
@@ -358,6 +374,8 @@ func buildQuotaBucket(fallbackID, fallbackLabel string, win *rateLimitWindow, no
 		b.ID = fallbackID
 	}
 	if win.ResetsAt != nil && *win.ResetsAt > 0 {
+		b.ResetAtUnix = *win.ResetsAt
+		b.ResetSource = "absolute"
 		rem := *win.ResetsAt - now.Unix()
 		if rem > 0 {
 			b.ResetInSec = rem
@@ -365,6 +383,27 @@ func buildQuotaBucket(fallbackID, fallbackLabel string, win *rateLimitWindow, no
 		}
 	}
 	return b
+}
+
+func extractGatewayHost(rawURLs ...string) string {
+	for _, raw := range rawURLs {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if !strings.Contains(s, "://") {
+			s = "https://" + s
+		}
+		u, err := url.Parse(s)
+		if err != nil {
+			continue
+		}
+		host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+		if host != "" {
+			return host
+		}
+	}
+	return ""
 }
 
 func formatWindowLabel(minutes int64) string {
@@ -417,10 +456,10 @@ func clampPct(v float64) float64 {
 }
 
 func projectBaseName(cwd string) string {
-	cleaned := strings.TrimSpace(cwd)
-	if cleaned == "" {
+	if strings.TrimSpace(cwd) == "" {
 		return ""
 	}
+	cleaned := cwd
 	// Handle both POSIX and Windows-style paths safely across platforms.
 	if strings.Contains(cleaned, "\\") && !strings.Contains(cleaned, "/") {
 		cleaned = strings.ReplaceAll(cleaned, "\\", "/")

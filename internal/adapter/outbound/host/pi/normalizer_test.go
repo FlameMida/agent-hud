@@ -190,7 +190,79 @@ func TestPiNormalizerSessionStateAndGracefulDegradation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Normalize null context failed: %v", err)
 	}
-	if stNull.Context.HasLimit != true || stNull.Context.Limit != 200000 || stNull.Context.Used != 0 {
+	if stNull.Context.HasLimit != true || stNull.Context.Limit != 200000 || stNull.Context.Used != 0 || !stNull.Context.UsedUnknown || stNull.Context.HasPct {
 		t.Fatalf("unexpected null context state: %+v", stNull.Context)
+	}
+
+	// Explicit 0 tokens / 0% MUST NOT be marked UsedUnknown.
+	zeroCtx := []byte(`{"model":{"id":"gpt-5"},"context":{"used_tokens":0,"max_tokens":200000,"used_percentage":0}}`)
+	stZero, err := norm.Normalize(zeroCtx, nil)
+	if err != nil {
+		t.Fatalf("Normalize zero context failed: %v", err)
+	}
+	if stZero.Context.UsedUnknown || !stZero.Context.HasPct || stZero.Context.UsedPct != 0 || stZero.Context.Used != 0 {
+		t.Fatalf("unexpected explicit zero context state: %+v", stZero.Context)
+	}
+}
+
+func TestPiDetectWidthCompositeAndRawCWD(t *testing.T) {
+	norm := pi.NewNormalizer()
+
+	for _, w := range []int{1, 2, 8, 16} {
+		raw := []byte(fmt.Sprintf(`{"terminal_width": %d}`, w))
+		if got := norm.DetectWidth(raw, nil, 0); got != w {
+			t.Fatalf("DetectWidth(terminal_width=%d) = %d, want %d", w, got, w)
+		}
+		if got := norm.DetectWidth(nil, map[string]string{"COLUMNS": fmt.Sprintf("%d", w)}, 0); got != w {
+			t.Fatalf("DetectWidth(COLUMNS=%d) = %d, want %d", w, got, w)
+		}
+	}
+	if got := norm.DetectWidth(nil, nil, 0); got != 120 {
+		t.Fatalf("DetectWidth(default) = %d, want 120", got)
+	}
+
+	raw := []byte(`{
+		"cwd": "/tmp/repo ",
+		"terminal_width": 80,
+		"terminal_height": 18,
+		"surface": "below",
+		"has_extension_status": true,
+		"rate_limit_status": 200,
+		"rate_limit_headers": {
+			"anthropic-ratelimit-unified-5h-utilization": "0.5",
+			"anthropic-ratelimit-unified-5h-reset": "2026-12-14T20:00:00+08:00"
+		}
+	}`)
+	st, err := norm.Normalize(raw, map[string]string{"LINES": "24"})
+	if err != nil {
+		t.Fatalf("Normalize: %v", err)
+	}
+	if st.Workspace.CWD != "/tmp/repo " || st.Workspace.ProjectName != "repo " {
+		t.Fatalf("raw trailing-space CWD lost: CWD=%q ProjectName=%q", st.Workspace.CWD, st.Workspace.ProjectName)
+	}
+	if st.Surface != "below" {
+		t.Fatalf("Surface = %q, want below", st.Surface)
+	}
+	if st.HeightBudget != 18 {
+		t.Fatalf("HeightBudget = %d, want 18 (terminal_height overrides LINES)", st.HeightBudget)
+	}
+	if !st.HasExtensionStatus {
+		t.Fatalf("HasExtensionStatus = false, want true")
+	}
+	wantUnix := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC).Unix()
+	if len(st.Quotas) != 1 || st.Quotas[0].ResetAtUnix != wantUnix {
+		t.Fatalf("ResetAtUnix = %+v, want %d", st.Quotas, wantUnix)
+	}
+
+	// Fallback to LINES when terminal_height is absent and preserve raw PWD trailing space.
+	stLines, err := norm.Normalize([]byte(`{"surface":"footer"}`), map[string]string{"LINES": "14", "PWD": "/tmp/pwd "})
+	if err != nil {
+		t.Fatalf("Normalize LINES fallback: %v", err)
+	}
+	if stLines.HeightBudget != 14 {
+		t.Fatalf("HeightBudget from LINES = %d, want 14", stLines.HeightBudget)
+	}
+	if stLines.Workspace.CWD != "/tmp/pwd " || stLines.Workspace.ProjectName != "pwd " {
+		t.Fatalf("PWD trailing-space lost: CWD=%q ProjectName=%q", stLines.Workspace.CWD, stLines.Workspace.ProjectName)
 	}
 }

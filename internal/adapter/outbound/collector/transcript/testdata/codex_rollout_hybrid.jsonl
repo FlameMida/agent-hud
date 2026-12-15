@@ -1,0 +1,13 @@
+{"ordinal":1,"type":"session_meta","timestamp":"2026-12-14T10:00:00.000Z","payload":{"id":"tid-hybrid-1","model_provider":"openai","subagent_history_start_ordinal":3}}
+{"ordinal":2,"type":"token_usage_record","timestamp":"2026-12-14T10:00:01.000Z","payload":{"response_id":"resp-copied","model":"gpt-5.4","usage":{"input_tokens":99999,"output_tokens":99999}}}
+{"ordinal":3,"type":"turn_context","timestamp":"2026-12-14T10:00:05.000Z","payload":{"turn_id":"turn-1","model":"gpt-5.4"}}
+{"ordinal":4,"type":"event_msg","timestamp":"2026-12-14T10:00:10.000Z","payload":{"type":"task_started"}}
+{"ordinal":5,"type":"response_item","timestamp":"2026-12-14T10:00:12.000Z","payload":{"type":"function_call","name":"shell_command","call_id":"call-1"}}
+{"ordinal":6,"type":"response_item","timestamp":"2026-12-14T10:00:12.000Z","payload":{"type":"function_call","name":"shell_command","call_id":"call-2"}}
+{"ordinal":7,"type":"response_item","timestamp":"2026-12-14T10:00:22.000Z","payload":{"type":"function_call_output","call_id":"call-1","output":"ok"}}
+{"ordinal":8,"type":"response_item","timestamp":"2026-12-14T10:00:22.000Z","payload":{"type":"function_call_output","call_id":"call-2","output":"ok"}}
+{"ordinal":9,"type":"event_msg","timestamp":"2026-12-14T10:00:18.000Z","payload":{"type":"item_completed","item":{"type":"Reasoning","started_at":"2026-12-14T10:00:10.000Z","completed_at":"2026-12-14T10:00:18.000Z"}}}
+{"ordinal":10,"type":"event_msg","timestamp":"2026-12-14T10:00:25.000Z","payload":{"type":"item_completed","item":{"type":"AgentMessage","started_at":"2026-12-14T10:00:16.000Z","completed_at":"2026-12-14T10:00:25.000Z"}}}
+{"ordinal":11,"type":"event_msg","timestamp":"2026-12-14T10:00:25.000Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10000,"cached_input_tokens":4000,"output_tokens":500,"reasoning_output_tokens":200},"last_token_usage":{"input_tokens":10000,"cached_input_tokens":4000,"output_tokens":500,"reasoning_output_tokens":200}}}}
+{"ordinal":12,"type":"token_usage_record","timestamp":"2026-12-14T10:00:25.050Z","payload":{"response_id":"resp-1","model":"gpt-5.4","usage":{"input_tokens":10000,"cached_input_tokens":4000,"output_tokens":500,"reasoning_output_tokens":200},"thread_token_usage":{"input_tokens":10000,"cached_input_tokens":4000,"output_tokens":500,"reasoning_output_tokens":200}}}
+{"ordinal":13,"type":"event_msg","timestamp":"2026-12-14T10:00:25.100Z","payload":{"type":"task_complete"}}

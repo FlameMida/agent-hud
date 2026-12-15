@@ -1,0 +1,993 @@
+package cli_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	agenthud "github.com/FlameMida/agent-hud"
+	"github.com/FlameMida/agent-hud/internal/adapter/inbound/cli"
+	"github.com/FlameMida/agent-hud/internal/adapter/inbound/daemon"
+	"github.com/FlameMida/agent-hud/internal/adapter/inbound/mcp"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/settings"
+	"github.com/FlameMida/agent-hud/internal/app"
+	"github.com/FlameMida/agent-hud/internal/port"
+)
+
+func uninstallTestEnv(t *testing.T) (map[string]string, string) {
+	t.Helper()
+	root, err := os.MkdirTemp("", "ahu-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	extBinDir := filepath.Join(root, "extbin")
+	env := map[string]string{
+		"HOME":                       root,
+		"XDG_CONFIG_HOME":            filepath.Join(root, "cfg"),
+		"XDG_CACHE_HOME":             filepath.Join(root, "cache"),
+		"XDG_DATA_HOME":              filepath.Join(root, "data"),
+		"CLAUDE_CONFIG_DIR":          filepath.Join(root, "claude"),
+		"ANTIGRAVITY_CLI_CONFIG_DIR": filepath.Join(root, "agy-cli"),
+		"ANTIGRAVITY_HOOKS_PATH":     filepath.Join(root, "agy-cfg", "hooks.json"),
+		"ANTIGRAVITY_SKILLS_DIR":     filepath.Join(root, "agy-cfg", "skills"),
+		"CODEX_HOME":                 filepath.Join(root, "codex"),
+		"PI_CODING_AGENT_DIR":        filepath.Join(root, "pi"),
+		"AGENT_HUD_SOCKET":           filepath.Join(root, "cache", "agent-hud", "daemon.sock"),
+		"AGENT_HUD_BIN":              "",
+		"AGENT_HUD_PACKAGE_DIR":      "",
+		"PATH":                       extBinDir + string(os.PathListSeparator) + "/usr/bin:/bin",
+	}
+	return env, root
+}
+
+func uWriteFile(t *testing.T, p, body string, perm os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(body), perm); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func uSHA(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func uRunCLI(runner *cli.Runner, env map[string]string, args ...string) (int, string, string) {
+	var out, errBuf bytes.Buffer
+	code := runner.Run(context.Background(), args, strings.NewReader(""), &out, &errBuf, env)
+	return code, out.String(), errBuf.String()
+}
+
+func uInstallManagedBinary(t *testing.T, env map[string]string, body string) string {
+	t.Helper()
+	binPath := paths.StableBinaryPath(env)
+	uWriteFile(t, binPath, body, 0o755)
+	meta, _ := json.Marshal(paths.ManagedBinaryMetadata{
+		SchemaVersion:   1,
+		BinaryName:      filepath.Base(binPath),
+		SHA256:          uSHA(body),
+		InstalledAtUnix: time.Now().Unix(),
+	})
+	uWriteFile(t, filepath.Join(filepath.Dir(binPath), ".agent-hud-managed.json"), string(meta), 0o600)
+	return binPath
+}
+
+func uDeadPID(t *testing.T) int {
+	t.Helper()
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.Command("cmd", "/c", "exit", "0")
+	} else {
+		cmd = exec.Command("true")
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := cmd.Process.Pid
+	_ = cmd.Wait()
+	return pid
+}
+
+func uAssertNoDirOrLock(t *testing.T, root string, forbidden ...string) {
+	t.Helper()
+	for _, p := range forbidden {
+		if _, err := os.Lstat(p); !os.IsNotExist(err) {
+			t.Fatalf("expected %s not to exist (zero-lock/zero-write), err=%v", p, err)
+		}
+	}
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && (strings.HasSuffix(d.Name(), ".flock") || strings.HasSuffix(d.Name(), ".lock") || d.Name() == "uninstall-journal.json") {
+			t.Fatalf("unexpected lock/journal created during read-only/blocked op: %s", p)
+		}
+		return nil
+	})
+}
+
+func TestCLIUninstallPlanReadOnlyDependenciesCodexPluginAndWorkspaceNotice(t *testing.T) {
+	env, root := uninstallTestEnv(t)
+	stableBin := paths.StableBinaryPath(env)
+
+	// Claude wired to stable binary.
+	uWriteFile(t, filepath.Join(env["CLAUDE_CONFIG_DIR"], "settings.json"),
+		fmt.Sprintf(`{"statusLine":{"type":"command","command":"%s render --host claude"}}`, stableBin), 0o600)
+	// Codex: foreign primary slot, enabled plugins."agent-hud@local", no local [mcp_servers.agent-hud].
+	uWriteFile(t, filepath.Join(env["CODEX_HOME"], "config.toml"),
+		"[tui]\nstatus_line_provider = \"other\"\n\n[plugins.\"agent-hud@local\"]\nenabled = true\n", 0o600)
+	// Pi: local custom agent-hud package implicitly referencing stable binary.
+	localPkg := filepath.Join(root, "my-agent-hud")
+	uWriteFile(t, filepath.Join(localPkg, "package.json"), `{"name":"agent-hud","pi":{"extensions":["adapters/pi/index.ts"]}}`, 0o600)
+	uWriteFile(t, filepath.Join(env["PI_CODING_AGENT_DIR"], "settings.json"),
+		fmt.Sprintf(`{"packages":[%q]}`, localPkg), 0o600)
+	// Workspace config.
+	cwd := filepath.Join(root, "ws")
+	uWriteFile(t, filepath.Join(cwd, ".agent-hud.jsonc"), `{"theme":{"name":"nord"}}`, 0o600)
+
+	runner := cli.NewDefaultRunner(env)
+	code, stdout, stderr := uRunCLI(runner, env, "uninstall", "--plan", "--purge", "all", "--cwd", cwd, "--json")
+	if code != 0 {
+		t.Fatalf("plan exit=%d stderr=%s stdout=%s", code, stderr, stdout)
+	}
+
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(stdout), &raw); err != nil {
+		t.Fatalf("unmarshal plan: %v\nstdout=%s", err, stdout)
+	}
+	if raw["requiresConfirmPurge"] != true {
+		t.Fatalf("requiresConfirmPurge = %v, want true", raw["requiresConfirmPurge"])
+	}
+	if raw["hasUnfinishedJournal"] != false {
+		t.Fatalf("hasUnfinishedJournal = %v, want false", raw["hasUnfinishedJournal"])
+	}
+	deps, ok := raw["dependencies"].([]any)
+	if !ok || len(deps) != 4 {
+		t.Fatalf("dependencies = %#v, want 4", raw["dependencies"])
+	}
+	seenCodex, seenAgyHooks, seenPi := false, false, false
+	for _, item := range deps {
+		m := item.(map[string]any)
+		if _, has := m["pendingRestoreDigests"]; !has {
+			t.Fatalf("missing pendingRestoreDigests on %v", m["host"])
+		}
+		switch m["host"] {
+		case "codex":
+			seenCodex = true
+			if m["pluginEnabled"] != true || m["referencesManagedBinary"] != true {
+				t.Fatalf("codex dep = %#v, want pluginEnabled=true & referencesManagedBinary=true", m)
+			}
+			if m["primarySlotOwnership"] != "foreign" {
+				t.Fatalf("codex primarySlotOwnership = %v, want foreign", m["primarySlotOwnership"])
+			}
+		case "agy":
+			if v, ok := m["resolvedHooksTarget"].(string); ok && v != "" {
+				seenAgyHooks = true
+			}
+		case "pi":
+			if m["referencesManagedBinary"] == true {
+				seenPi = true
+			}
+		}
+	}
+	if !seenCodex || !seenAgyHooks || !seenPi {
+		t.Fatalf("missing expected dep signals: codex=%v agyHooks=%v pi=%v", seenCodex, seenAgyHooks, seenPi)
+	}
+	followups := fmt.Sprintf("%v", raw["manualFollowups"])
+	if !strings.Contains(followups, ".agent-hud.jsonc") {
+		t.Fatalf("manualFollowups missing workspace config notice: %v", raw["manualFollowups"])
+	}
+
+	// Zero directory / lock / journal creation.
+	uAssertNoDirOrLock(t, root, paths.DataDir(env), paths.CacheDir(env), paths.ConfigDir(env))
+}
+
+func TestCLIUninstallApplyBlocksPreChecksCodexPluginAndPiZeroLockZeroWrite(t *testing.T) {
+	expectBlocked := func(t *testing.T, env map[string]string, root, wantCode string, args ...string) {
+		t.Helper()
+		runner := cli.NewDefaultRunner(env)
+		code, stdout, stderr := uRunCLI(runner, env, args...)
+		if code != 2 {
+			t.Fatalf("args=%v exit=%d want 2; stdout=%s stderr=%s", args, code, stdout, stderr)
+		}
+		var envObj map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &envObj); err != nil {
+			t.Fatalf("args=%v invalid JSON: %v stdout=%s", args, err, stdout)
+		}
+		if envObj["errorCode"] != wantCode {
+			t.Fatalf("args=%v errorCode=%v want %q; stdout=%s", args, envObj["errorCode"], wantCode, stdout)
+		}
+		uAssertNoDirOrLock(t, root, paths.DataDir(env), paths.CacheDir(env), paths.ConfigDir(env))
+	}
+
+	t.Run("missing_confirm_purge", func(t *testing.T) {
+		env, root := uninstallTestEnv(t)
+		expectBlocked(t, env, root, "purge_confirmation_required", "uninstall", "--apply", "--purge-cache", "--json")
+	})
+
+	t.Run("codex_mcp_unwired_primary", func(t *testing.T) {
+		env, root := uninstallTestEnv(t)
+		stableBin := paths.StableBinaryPath(env)
+		uWriteFile(t, filepath.Join(env["CODEX_HOME"], "config.toml"),
+			fmt.Sprintf("[tui]\nstatus_line_provider = \"other\"\n\n[mcp_servers.agent-hud]\ncommand = %q\nargs = [\"mcp\"]\n", stableBin), 0o600)
+		expectBlocked(t, env, root, "active_hosts_depend_on_target", "uninstall", "--apply", "--hosts", "claude", "--purge-binary", "--confirm-purge", "--json")
+	})
+
+	t.Run("codex_plugin_enabled_only", func(t *testing.T) {
+		env, root := uninstallTestEnv(t)
+		uWriteFile(t, filepath.Join(env["CODEX_HOME"], "config.toml"),
+			"[plugins.\"agent-hud@local\"]\nenabled = true\n", 0o600)
+		expectBlocked(t, env, root, "active_hosts_depend_on_target", "uninstall", "--apply", "--hosts", "claude", "--purge-binary", "--confirm-purge", "--json")
+	})
+
+	t.Run("pi_corrupt_managed_pkg_ref", func(t *testing.T) {
+		env, root := uninstallTestEnv(t)
+		piPkgDir := filepath.Join(paths.DataDir(env), "pi-package")
+		uWriteFile(t, filepath.Join(env["PI_CODING_AGENT_DIR"], "settings.json"),
+			fmt.Sprintf(`{"packages":[%q]}`, piPkgDir), 0o600)
+		expectBlocked(t, env, root, "active_hosts_depend_on_target", "uninstall", "--apply", "--hosts", "claude", "--purge-pi-package", "--confirm-purge", "--json")
+	})
+
+	t.Run("pi_custom_local_pkg_implicit_binary", func(t *testing.T) {
+		env, root := uninstallTestEnv(t)
+		localPkg := filepath.Join(root, "custom-agent-hud")
+		uWriteFile(t, filepath.Join(localPkg, "package.json"), `{"name":"agent-hud","pi":{"extensions":["adapters/pi/index.ts"]}}`, 0o600)
+		uWriteFile(t, filepath.Join(env["PI_CODING_AGENT_DIR"], "settings.json"),
+			fmt.Sprintf(`{"packages":[%q]}`, localPkg), 0o600)
+		expectBlocked(t, env, root, "active_hosts_depend_on_target", "uninstall", "--apply", "--hosts", "claude", "--purge-binary", "--confirm-purge", "--json")
+	})
+
+	t.Run("invalid_args", func(t *testing.T) {
+		cases := [][]string{
+			{"uninstall", "--json"},
+			{"uninstall", "--plan", "--apply", "--json"},
+			{"uninstall", "--apply", "--expected-run-id", "abc", "--json"},
+			{"uninstall", "--apply", "--purge", "bad", "--confirm-purge", "--json"},
+		}
+		for _, tc := range cases {
+			env, root := uninstallTestEnv(t)
+			expectBlocked(t, env, root, "invalid_args", tc...)
+		}
+	})
+}
+
+func TestCLIUninstallApplyPreservesForeignPrimarySlotsAndPartialBackups(t *testing.T) {
+	env, _ := uninstallTestEnv(t)
+	stableBin := uInstallManagedBinary(t, env, "bin-v1")
+
+	// Agy: wire first, then overwrite statusLine with foreign owner and add sibling "orca-status".
+	setupStore := settings.NewJSONSettingsStore(settings.WithEnv(env))
+	if _, err := setupStore.Wire("agy", stableBin, false); err != nil {
+		t.Fatal(err)
+	}
+	agySettings := filepath.Join(env["ANTIGRAVITY_CLI_CONFIG_DIR"], "settings.json")
+	uWriteFile(t, agySettings, `{"statusLine":{"type":"command","command":"foreign-hud"}}`, 0o600)
+	agyHooks := env["ANTIGRAVITY_HOOKS_PATH"]
+	hRaw, err := os.ReadFile(agyHooks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hDoc map[string]any
+	if err := json.Unmarshal(hRaw, &hDoc); err != nil {
+		t.Fatal(err)
+	}
+	hDoc["orca-status"] = map[string]any{"Stop": []map[string]any{{"type": "command", "command": "orca-status stop"}}}
+	hBytes, _ := json.Marshal(hDoc)
+	uWriteFile(t, agyHooks, string(hBytes), 0o600)
+
+	// Codex: foreign provider + tui_extensions_statusline=true + own MCP + dual-field backup.
+	codexCfg := filepath.Join(env["CODEX_HOME"], "config.toml")
+	uWriteFile(t, codexCfg, fmt.Sprintf(`[features]
+tui_extensions_statusline = true
+
+[tui]
+status_line_provider = "foreign-provider"
+
+[mcp_servers.agent-hud]
+command = %q
+args = ["mcp"]
+`, stableBin), 0o600)
+	codexBkPath := filepath.Join(paths.DataDir(env), "backups", "codex-statusline.json")
+	codexBk, _ := json.Marshal(map[string]any{
+		"host":                "codex",
+		"backedUpAt":          "2026-12-15T00:00:00Z",
+		"hadPrevious":         true,
+		"previousProviderRaw": `"default"`,
+		"providerPending":     true,
+		"mcpPending":          true,
+		"featurePrevious":     "false",
+	})
+	uWriteFile(t, codexBkPath, string(codexBk), 0o600)
+
+	runner := cli.NewDefaultRunner(env)
+	code, stdout, stderr := uRunCLI(runner, env, "uninstall", "--apply", "--hosts", "agy,codex", "--json")
+	if code != 0 {
+		t.Fatalf("apply exit=%d stderr=%s stdout=%s", code, stderr, stdout)
+	}
+	var rep port.UninstallReport
+	if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
+		t.Fatalf("unmarshal report: %v\n%s", err, stdout)
+	}
+	if !rep.OK {
+		t.Fatalf("expected OK=true, got %+v", rep)
+	}
+	statuses := map[string]string{}
+	for _, st := range rep.Steps {
+		statuses[st.ID] = st.Status
+	}
+	if statuses["host.agy"] != "partial_foreign_preserved" || statuses["host.codex"] != "partial_foreign_preserved" {
+		t.Fatalf("unexpected statuses: %+v", statuses)
+	}
+
+	gotAgy, _ := os.ReadFile(agySettings)
+	if !strings.Contains(string(gotAgy), "foreign-hud") {
+		t.Fatalf("agy foreign statusLine lost: %s", gotAgy)
+	}
+	gotHooks, _ := os.ReadFile(agyHooks)
+	if strings.Contains(string(gotHooks), "agent-hud") || !strings.Contains(string(gotHooks), "orca-status") {
+		t.Fatalf("agy hooks mismatch: %s", gotHooks)
+	}
+	gotCodex, _ := os.ReadFile(codexCfg)
+	if !strings.Contains(string(gotCodex), "foreign-provider") || !strings.Contains(string(gotCodex), "tui_extensions_statusline = true") {
+		t.Fatalf("codex foreign slot/feature lost: %s", gotCodex)
+	}
+	if strings.Contains(string(gotCodex), "[mcp_servers.agent-hud]") {
+		t.Fatalf("codex owned MCP not removed: %s", gotCodex)
+	}
+	gotBk, err := os.ReadFile(codexBkPath)
+	if err != nil || !strings.Contains(string(gotBk), "previousProviderRaw") {
+		t.Fatalf("codex unconsumed provider backup lost: err=%v body=%s", err, gotBk)
+	}
+}
+
+type fakeDaemonCtrl struct {
+	mu           sync.Mutex
+	shutdownFn   func(ctx context.Context, requestID string, onBeforeIPC func(port.DaemonTargetInfo) error) (port.DaemonShutdownResult, error)
+	inspectFn    func(requestID, expectedInstanceID string) (port.DaemonShutdownReceipt, bool, error)
+	removeFn     func(requestID string) error
+	isPIDDeadFn  func(pid int) bool
+	shutdownCall int
+	removedIDs   []string
+}
+
+func (f *fakeDaemonCtrl) Shutdown(ctx context.Context, requestID string, onBeforeIPC func(port.DaemonTargetInfo) error) (port.DaemonShutdownResult, error) {
+	f.mu.Lock()
+	f.shutdownCall++
+	fn := f.shutdownFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, requestID, onBeforeIPC)
+	}
+	return port.DaemonShutdownResult{Action: "not_running"}, nil
+}
+
+func (f *fakeDaemonCtrl) InspectLastShutdownReceipt(requestID, expectedInstanceID string) (port.DaemonShutdownReceipt, bool, error) {
+	if f.inspectFn != nil {
+		return f.inspectFn(requestID, expectedInstanceID)
+	}
+	return port.DaemonShutdownReceipt{}, false, nil
+}
+
+func (f *fakeDaemonCtrl) RemoveShutdownReceipt(requestID string) error {
+	f.mu.Lock()
+	f.removedIDs = append(f.removedIDs, requestID)
+	fn := f.removeFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(requestID)
+	}
+	return nil
+}
+
+func (f *fakeDaemonCtrl) IsPIDDead(pid int) bool {
+	if f.isPIDDeadFn != nil {
+		return f.isPIDDeadFn(pid)
+	}
+	return true
+}
+
+func TestCLIUninstallApplyResumeRunIDGuardReceiptIsolationCrossCacheMCPAndPreservation(t *testing.T) {
+	t.Run("partial_failure_resume_guards_and_preservation", func(t *testing.T) {
+		env, root := uninstallTestEnv(t)
+		stableBin := uInstallManagedBinary(t, env, "bin-v1")
+		cfgDir := paths.ConfigDir(env)
+		cacheDir := paths.CacheDir(env)
+		dataDir := paths.DataDir(env)
+
+		// Wire Claude and Agy via real store with injectable write failure hook.
+		var failMu sync.Mutex
+		failClaude := false
+		store := settings.NewJSONSettingsStore(
+			settings.WithEnv(env),
+			settings.WithEmbeddedPiPackage(agenthud.PiPackageFS, "1.0.0"),
+			settings.WithWriteAtomicHook(func(target string, _ []byte) error {
+				failMu.Lock()
+				defer failMu.Unlock()
+				if failClaude && (strings.Contains(target, "claude-settings.json") || strings.Contains(target, filepath.Join("claude", "settings.json"))) {
+					return errors.New("injected claude write error")
+				}
+				return nil
+			}),
+		)
+		// Symlink claude settings & agy hooks to real files so we can test drift.
+		realClaude := filepath.Join(root, "real-claude-settings.json")
+		uWriteFile(t, realClaude, `{}`, 0o600)
+		_ = os.MkdirAll(env["CLAUDE_CONFIG_DIR"], 0o700)
+		claudeLink := filepath.Join(env["CLAUDE_CONFIG_DIR"], "settings.json")
+		if runtime.GOOS != "windows" {
+			if err := os.Symlink(realClaude, claudeLink); err != nil {
+				t.Fatal(err)
+			}
+		}
+		realHooks := filepath.Join(root, "real-agy-hooks.json")
+		uWriteFile(t, realHooks, `{}`, 0o600)
+		_ = os.MkdirAll(filepath.Dir(env["ANTIGRAVITY_HOOKS_PATH"]), 0o700)
+		if runtime.GOOS != "windows" {
+			if err := os.Symlink(realHooks, env["ANTIGRAVITY_HOOKS_PATH"]); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if _, err := store.Wire("claude", stableBin, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Wire("agy", stableBin, false); err != nil {
+			t.Fatal(err)
+		}
+
+		// Extract real embedded pi-package and place user-extra.txt.
+		piPkgDir, _, err := settings.EnsureEmbeddedPiPackage(dataDir, agenthud.PiPackageFS, "1.0.0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		piUserExtra := filepath.Join(piPkgDir, "user-extra.txt")
+		uWriteFile(t, piUserExtra, "keep-pi", 0o600)
+
+		// Populate removable and preserved files.
+		uWriteFile(t, filepath.Join(cfgDir, "config.jsonc"), `{"theme":{"name":"nord"}}`, 0o600)
+		uWriteFile(t, filepath.Join(cacheDir, "daily-cost-v2.json"), `{}`, 0o600)
+		uWriteFile(t, filepath.Join(cacheDir, "sync-state", ".stub-12345678", "open"), "sh", 0o600)
+		preserved := []string{
+			filepath.Join(cfgDir, "config.mybackup.jsonc"),
+			filepath.Join(cfgDir, "locales", "custom.json"),
+			filepath.Join(cacheDir, "daily-cost-notes.json.bak"),
+			filepath.Join(cacheDir, "quota-notes.json"),
+			filepath.Join(cacheDir, "quota-snapshot-notes.json"),
+			filepath.Join(cacheDir, "sync-state", ".stub-12345678", "user-extra"),
+			filepath.Join(dataDir, "backups", "pi-statusline.json"),
+			piUserExtra,
+		}
+		for _, p := range preserved {
+			uWriteFile(t, p, "keep", 0o600)
+		}
+		extBin := filepath.Join(root, "extbin", "agent-hud")
+		uWriteFile(t, extBin, "ext", 0o755)
+
+		cleaner := paths.NewUninstallCleaner(env)
+		binMgr := paths.NewBinaryManager()
+		daemonCtrl := daemon.NewController(env["AGENT_HUD_SOCKET"], cacheDir)
+		svc := app.NewUninstallService("1.0.0", store, daemonCtrl, cleaner, binMgr)
+		runner := cli.NewRunner(cli.Deps{Uninstall: svc})
+
+		// (2) --resume without journal -> exit 2 no_uninstall_journal.
+		if code, out, _ := uRunCLI(runner, env, "uninstall", "--apply", "--resume", "--json"); code != 2 || !strings.Contains(out, "no_uninstall_journal") {
+			t.Fatalf("no journal resume: code=%d out=%s", code, out)
+		}
+
+		// (1) First run fails on Claude write error -> exit 1 partial_failure, Agy done, Phase B blocked.
+		failMu.Lock()
+		failClaude = true
+		failMu.Unlock()
+		code, stdout, stderr := uRunCLI(runner, env, "uninstall", "--apply", "--purge", "all", "--confirm-purge", "--json")
+		if code != 1 {
+			t.Fatalf("first apply exit=%d want 1; out=%s err=%s", code, stdout, stderr)
+		}
+		var rep1 port.UninstallReport
+		if err := json.Unmarshal([]byte(stdout), &rep1); err != nil {
+			t.Fatal(err)
+		}
+		if rep1.ErrorCode != "partial_failure" || rep1.RunID == "" {
+			t.Fatalf("rep1 = %+v", rep1)
+		}
+		st1 := map[string]string{}
+		for _, s := range rep1.Steps {
+			st1[s.ID] = s.Status
+		}
+		if st1["host.agy"] != "done" || st1["host.claude"] != "failed" || st1["purge.cache"] != "blocked_by_prior_failure" || st1["purge.binary"] != "blocked_by_prior_failure" {
+			t.Fatalf("st1 = %+v", st1)
+		}
+
+		// (3) Unfinished journal without --resume -> exit 2 unfinished_uninstall_journal.
+		if c, o, _ := uRunCLI(runner, env, "uninstall", "--apply", "--json"); c != 2 || !strings.Contains(o, "unfinished_uninstall_journal") {
+			t.Fatalf("missing --resume: code=%d out=%s", c, o)
+		}
+
+		// (4a) --expected-run-id mismatch (unlocked pre-check).
+		if c, o, _ := uRunCLI(runner, env, "uninstall", "--apply", "--resume", "--expected-run-id", "wrong-run-id", "--confirm-purge", "--json"); c != 2 || !strings.Contains(o, "resume_run_id_mismatch") {
+			t.Fatalf("precheck runId mismatch: code=%d out=%s", c, o)
+		}
+
+		// (4b) --expected-run-id mismatch (in-lock re-verification after concurrent journal replacement).
+		origJournal, hasJ, err := cleaner.LoadJournal()
+		if err != nil || !hasJ {
+			t.Fatalf("load journal: %v %v", hasJ, err)
+		}
+		svc.SetBeforeLockHook(func() {
+			swapped := origJournal
+			swapped.RunID = "concurrently-replaced-run-id"
+			_ = cleaner.SaveJournal(swapped)
+		})
+		if c, o, _ := uRunCLI(runner, env, "uninstall", "--apply", "--resume", "--expected-run-id", rep1.RunID, "--confirm-purge", "--json"); c != 2 || !strings.Contains(o, "resume_run_id_mismatch") {
+			t.Fatalf("in-lock runId mismatch: code=%d out=%s", c, o)
+		}
+		svc.SetBeforeLockHook(nil)
+		if err := cleaner.SaveJournal(origJournal); err != nil {
+			t.Fatal(err)
+		}
+
+		// (5) Conflicting --hosts -> exit 2 resume_plan_mismatch.
+		if c, o, _ := uRunCLI(runner, env, "uninstall", "--apply", "--resume", "--hosts", "claude", "--confirm-purge", "--json"); c != 2 || !strings.Contains(o, "resume_plan_mismatch") {
+			t.Fatalf("plan mismatch: code=%d out=%s", c, o)
+		}
+
+		// (8) Inherited purge journal without --confirm-purge -> exit 2 purge_confirmation_required.
+		if c, o, _ := uRunCLI(runner, env, "uninstall", "--apply", "--resume", "--expected-run-id", rep1.RunID, "--json"); c != 2 || !strings.Contains(o, "purge_confirmation_required") {
+			t.Fatalf("resume missing confirm-purge: code=%d out=%s", c, o)
+		}
+
+		// (7a) Drift XDG_CONFIG_HOME -> exit 2 resume_target_drift.
+		envDrift := make(map[string]string, len(env))
+		for k, v := range env {
+			envDrift[k] = v
+		}
+		envDrift["XDG_CONFIG_HOME"] = filepath.Join(root, "cfg-other")
+		rDrift := cli.NewDefaultRunner(envDrift)
+		if c, o, _ := uRunCLI(rDrift, envDrift, "uninstall", "--apply", "--resume", "--expected-run-id", rep1.RunID, "--confirm-purge", "--json"); c != 2 || !strings.Contains(o, "resume_target_drift") {
+			t.Fatalf("cfg drift: code=%d out=%s", c, o)
+		}
+
+		if runtime.GOOS != "windows" {
+			// (7b) Drift claude settings symlink -> resume_target_drift.
+			altClaude := filepath.Join(root, "alt-claude-settings.json")
+			uWriteFile(t, altClaude, `{}`, 0o600)
+			_ = os.Remove(claudeLink)
+			_ = os.Symlink(altClaude, claudeLink)
+			if c, o, _ := uRunCLI(runner, env, "uninstall", "--apply", "--resume", "--expected-run-id", rep1.RunID, "--confirm-purge", "--json"); c != 2 || !strings.Contains(o, "resume_target_drift") {
+				t.Fatalf("claude symlink drift: code=%d out=%s", c, o)
+			}
+			_ = os.Remove(claudeLink)
+			_ = os.Symlink(realClaude, claudeLink)
+
+			// (7c) Drift agy hooks symlink -> resume_target_drift.
+			altHooks := filepath.Join(root, "alt-agy-hooks.json")
+			uWriteFile(t, altHooks, `{}`, 0o600)
+			_ = os.Remove(env["ANTIGRAVITY_HOOKS_PATH"])
+			_ = os.Symlink(altHooks, env["ANTIGRAVITY_HOOKS_PATH"])
+			if c, o, _ := uRunCLI(runner, env, "uninstall", "--apply", "--resume", "--expected-run-id", rep1.RunID, "--confirm-purge", "--json"); c != 2 || !strings.Contains(o, "resume_target_drift") {
+				t.Fatalf("agy hooks symlink drift: code=%d out=%s", c, o)
+			}
+			_ = os.Remove(env["ANTIGRAVITY_HOOKS_PATH"])
+			_ = os.Symlink(realHooks, env["ANTIGRAVITY_HOOKS_PATH"])
+		}
+
+		// (10) Re-wire Agy externally, lift Claude failure, resume -> exit 0, everything cleaned, user files preserved.
+		if _, err := store.Wire("agy", stableBin, false); err != nil {
+			t.Fatal(err)
+		}
+		failMu.Lock()
+		failClaude = false
+		failMu.Unlock()
+		c2, out2, err2 := uRunCLI(runner, env, "uninstall", "--apply", "--resume", "--expected-run-id", rep1.RunID, "--confirm-purge", "--json")
+		if c2 != 0 {
+			t.Fatalf("resume exit=%d err=%s out=%s", c2, err2, out2)
+		}
+		var rep2 port.UninstallReport
+		_ = json.Unmarshal([]byte(out2), &rep2)
+		if !rep2.OK || !rep2.Resumed {
+			t.Fatalf("rep2 = %+v", rep2)
+		}
+		if _, hasJ, _ := cleaner.LoadJournal(); hasJ {
+			t.Fatalf("expected journal removed after successful resume")
+		}
+		if _, err := os.Stat(stableBin); !os.IsNotExist(err) {
+			t.Fatalf("expected stable binary removed")
+		}
+		// Agy re-wiring was detected and re-unwired.
+		agyRaw, _ := os.ReadFile(filepath.Join(env["ANTIGRAVITY_CLI_CONFIG_DIR"], "settings.json"))
+		if strings.Contains(string(agyRaw), "agent-hud") {
+			t.Fatalf("agy was not re-unwired on resume: %s", agyRaw)
+		}
+		for _, p := range append(preserved, extBin) {
+			if _, err := os.Stat(p); err != nil {
+				t.Fatalf("preserved file missing after resume: %s (%v)", p, err)
+			}
+		}
+
+		// Run SweepOrphans & EnsureEmbeddedPiPackage afterwards: preserved user files must survive!
+		_ = paths.SweepOrphans(paths.SweepDirs{CacheDir: cacheDir, DataDir: dataDir, ConfigDir: cfgDir}, time.Now().Add(5*time.Minute))
+		if _, _, err := settings.EnsureEmbeddedPiPackage(dataDir, agenthud.PiPackageFS, "1.0.0"); err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range preserved {
+			if _, err := os.Stat(p); err != nil {
+				t.Fatalf("preserved file lost after SweepOrphans/EnsureEmbeddedPiPackage: %s (%v)", p, err)
+			}
+		}
+	})
+
+	t.Run("partial_hosts_resume_omits_hosts", func(t *testing.T) {
+		env, _ := uninstallTestEnv(t)
+		stableBin := uInstallManagedBinary(t, env, "bin-v1")
+		fail := true
+		store := settings.NewJSONSettingsStore(
+			settings.WithEnv(env),
+			settings.WithWriteAtomicHook(func(target string, _ []byte) error {
+				if fail && strings.Contains(target, "claude") {
+					return errors.New("fail claude")
+				}
+				return nil
+			}),
+		)
+		fail = false
+		_, _ = store.Wire("claude", stableBin, false)
+		_, _ = store.Wire("agy", stableBin, false)
+		fail = true
+		svc := app.NewUninstallService("1.0.0", store, &fakeDaemonCtrl{}, paths.NewUninstallCleaner(env), paths.NewBinaryManager())
+		r := cli.NewRunner(cli.Deps{Uninstall: svc})
+		if c, _, _ := uRunCLI(r, env, "uninstall", "--apply", "--hosts", "claude", "--json"); c != 1 {
+			t.Fatalf("expected exit 1, got %d", c)
+		}
+		fail = false
+		if c, o, _ := uRunCLI(r, env, "uninstall", "--apply", "--resume", "--json"); c != 0 {
+			t.Fatalf("resume exit=%d out=%s", c, o)
+		}
+		// Agy MUST remain wired because original request was --hosts claude only.
+		agyRaw, _ := os.ReadFile(filepath.Join(env["ANTIGRAVITY_CLI_CONFIG_DIR"], "settings.json"))
+		if !strings.Contains(string(agyRaw), "agent-hud") {
+			t.Fatalf("agy was unexpectedly unwired during --hosts claude resume: %s", agyRaw)
+		}
+	})
+
+	t.Run("daemon_latch_replacement_and_isolated_receipt", func(t *testing.T) {
+		// (9a) Daemon A flush fails, then not_running -> daemon_flush_unverified exit 1.
+		env, _ := uninstallTestEnv(t)
+		deadPID := uDeadPID(t)
+		fc := &fakeDaemonCtrl{
+			shutdownFn: func(_ context.Context, reqID string, onBeforeIPC func(port.DaemonTargetInfo) error) (port.DaemonShutdownResult, error) {
+				_ = onBeforeIPC(port.DaemonTargetInfo{Running: true, PID: deadPID, InstanceID: "inst-A", HasShutdownCap: true})
+				return port.DaemonShutdownResult{Action: "failed", Reason: "flush_unverified", RequestID: reqID}, errors.New("flush failed")
+			},
+			isPIDDeadFn: func(int) bool { return true },
+		}
+		store := settings.NewJSONSettingsStore(settings.WithEnv(env))
+		cleaner := paths.NewUninstallCleaner(env)
+		svc := app.NewUninstallService("1.0.0", store, fc, cleaner, paths.NewBinaryManager())
+		r := cli.NewRunner(cli.Deps{Uninstall: svc})
+		if c, o, _ := uRunCLI(r, env, "uninstall", "--apply", "--purge-cache", "--confirm-purge", "--json"); c != 1 || !strings.Contains(o, "daemon_flush_unverified") {
+			t.Fatalf("9a first: c=%d o=%s", c, o)
+		}
+		// Now daemon is not_running and receipt is missing -> MUST still fail daemon_flush_unverified!
+		fc.shutdownFn = func(context.Context, string, func(port.DaemonTargetInfo) error) (port.DaemonShutdownResult, error) {
+			return port.DaemonShutdownResult{Action: "not_running"}, nil
+		}
+		if c, o, _ := uRunCLI(r, env, "uninstall", "--apply", "--resume", "--confirm-purge", "--json"); c != 1 || !strings.Contains(o, "daemon_flush_unverified") {
+			t.Fatalf("9a resume: c=%d o=%s", c, o)
+		}
+
+		// (9b) Replacement Daemon B (inst-B) running -> MUST NOT accept B's receipt for inst-A!
+		fc.inspectFn = func(_, _ string) (port.DaemonShutdownReceipt, bool, error) {
+			return port.DaemonShutdownReceipt{InstanceID: "inst-B", OK: true}, false, nil
+		}
+		if c, o, _ := uRunCLI(r, env, "uninstall", "--apply", "--resume", "--confirm-purge", "--json"); c != 1 || !strings.Contains(o, "daemon_flush_unverified") {
+			t.Fatalf("9b resume: c=%d o=%s", c, o)
+		}
+
+		// (9c) Daemon A wrote isolated receipt r1 before crash; replacement B wrote daemon-last-shutdown.json and r2.
+		// Using real daemon.Controller against real cache dir.
+		envC, _ := uninstallTestEnv(t)
+		cacheC := paths.CacheDir(envC)
+		cleanerC := paths.NewUninstallCleaner(envC)
+		r1 := "0123456789abcdef0123456789abcdef"
+		r2 := "fedcba9876543210fedcba9876543210"
+		recA, _ := json.Marshal(port.DaemonShutdownReceipt{
+			InstanceID:        "inst-A",
+			PID:               deadPID,
+			RequestID:         r1,
+			OK:                true,
+			StageErrors:       []string{},
+			PersistenceErrors: []string{},
+			CompletedAtUnixMs: time.Now().UnixMilli(),
+		})
+		recB, _ := json.Marshal(port.DaemonShutdownReceipt{
+			InstanceID:        "inst-B",
+			PID:               deadPID,
+			RequestID:         r2,
+			OK:                false,
+			StageErrors:       []string{"boom"},
+			PersistenceErrors: []string{},
+			CompletedAtUnixMs: time.Now().UnixMilli(),
+		})
+		recAPath := filepath.Join(cacheC, "daemon-shutdown-receipt-"+r1+".json")
+		uWriteFile(t, recAPath, string(recA), 0o600)
+		uWriteFile(t, filepath.Join(cacheC, "daemon-last-shutdown.json"), string(recB), 0o600)
+		uWriteFile(t, filepath.Join(cacheC, "daemon-shutdown-receipt-"+r2+".json"), string(recB), 0o600)
+		targetsC := cleanerC.ResolveBaseTargets()
+		storeC := settings.NewJSONSettingsStore(settings.WithEnv(envC))
+		depClaude, _ := storeC.InspectHostDependencies("claude")
+		targetsC.HostSettings["claude"] = depClaude.SettingsPath
+		targetsC.ResolvedHostSettingsTargets["claude"] = depClaude.ResolvedSettingsTarget
+		targetsC.HostHooks["claude"] = depClaude.HooksPath
+		targetsC.ResolvedHostHooksTargets["claude"] = depClaude.ResolvedHooksTarget
+		targetsC.HostSkills["claude"] = depClaude.SkillPath
+		jC := port.UninstallJournal{
+			SchemaVersion: 1,
+			RunID:         "run-9c",
+			StartedAtUnix: time.Now().Unix(),
+			UpdatedAtUnix: time.Now().Unix(),
+			Request: port.UninstallJournalRequest{
+				Hosts:           []string{"claude"},
+				PurgeCache:      true,
+				ResolvedTargets: targetsC,
+			},
+			Steps: []port.UninstallJournalStep{
+				{ID: "host.claude", Phase: "phase_a", Target: "claude", Status: "done"},
+				{
+					ID:                     "daemon.shutdown",
+					Phase:                  "phase_a",
+					Target:                 "daemon",
+					Status:                 "in_progress",
+					ShutdownRequestID:      r1,
+					DaemonInstanceID:       "inst-A",
+					DaemonInstancePID:      deadPID,
+					UnresolvedFlushFailure: true,
+				},
+				{ID: "purge.cache", Phase: "phase_b", Target: "cache", Status: "pending"},
+			},
+		}
+		if err := cleanerC.SaveJournal(jC); err != nil {
+			t.Fatal(err)
+		}
+		rC := cli.NewDefaultRunner(envC)
+		if c, o, e := uRunCLI(rC, envC, "uninstall", "--apply", "--resume", "--expected-run-id", "run-9c", "--confirm-purge", "--json"); c != 0 {
+			t.Fatalf("9c resume exit=%d err=%s out=%s", c, e, o)
+		}
+		if _, err := os.Stat(recAPath); !os.IsNotExist(err) {
+			t.Fatalf("9c expected r1 receipt cleaned on completion")
+		}
+	})
+
+	t.Run("pi_multiset_rewire_resume_and_finalize", func(t *testing.T) {
+		env, root := uninstallTestEnv(t)
+		pkgA := filepath.Join(root, "pkg-a", "agent-hud")
+		pkgB := filepath.Join(root, "pkg-b", "agent-hud")
+		pkgManaged := filepath.Join(root, "pkg-managed", "agent-hud")
+		pkgNew := filepath.Join(root, "pkg-new", "agent-hud")
+		for _, d := range []string{pkgA, pkgB, pkgManaged, pkgNew} {
+			uWriteFile(t, filepath.Join(d, "package.json"), `{"name":"agent-hud","pi":{"extensions":["adapters/pi/index.ts"]}}`, 0o600)
+		}
+		piSettings := filepath.Join(env["PI_CODING_AGENT_DIR"], "settings.json")
+		uWriteFile(t, piSettings, fmt.Sprintf(`{"packages":[%q,"npm:unrelated-pkg",%q,%q]}`, pkgA, pkgB, pkgA), 0o600)
+		stableBin := uInstallManagedBinary(t, env, "bin-v1")
+
+		failClaude := false
+		store := settings.NewJSONSettingsStore(
+			settings.WithEnv(env),
+			settings.WithEmbeddedPiPackage(agenthud.PiPackageFS, "1.0.0"),
+			settings.WithWriteAtomicHook(func(target string, _ []byte) error {
+				if failClaude && strings.Contains(target, "claude") {
+					return errors.New("fail claude")
+				}
+				return nil
+			}),
+		)
+		if _, err := store.WireWithOptions("pi", stableBin, port.WireOptions{PackageDir: pkgManaged}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Wire("claude", stableBin, false); err != nil {
+			t.Fatal(err)
+		}
+
+		failClaude = true
+		svc := app.NewUninstallService("1.0.0", store, &fakeDaemonCtrl{}, paths.NewUninstallCleaner(env), paths.NewBinaryManager())
+		r := cli.NewRunner(cli.Deps{Uninstall: svc})
+		if c, o, _ := uRunCLI(r, env, "uninstall", "--apply", "--hosts", "pi,claude", "--json"); c != 1 {
+			t.Fatalf("first pi+claude apply: c=%d o=%s", c, o)
+		}
+		// pi-wire.json MUST still exist (deferred until finalize).
+		piBk := filepath.Join(paths.DataDir(env), "backups", "pi-wire.json")
+		if _, err := os.Stat(piBk); err != nil {
+			t.Fatalf("expected deferred pi-wire.json preserved before finalize: %v", err)
+		}
+		// External plain wire followed by explicit --package-dir pkgNew.
+		if _, err := store.WireWithOptions("pi", stableBin, port.WireOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.WireWithOptions("pi", stableBin, port.WireOptions{PackageDir: pkgNew}); err != nil {
+			t.Fatal(err)
+		}
+		// Resume -> restores [A, unrelated, B, A] and removes pi-wire.json on finalize.
+		failClaude = false
+		if c, o, e := uRunCLI(r, env, "uninstall", "--apply", "--resume", "--json"); c != 0 {
+			t.Fatalf("resume pi+claude: c=%d e=%s o=%s", c, e, o)
+		}
+		var doc struct {
+			Packages []string `json:"packages"`
+		}
+		rawPi, _ := os.ReadFile(piSettings)
+		if err := json.Unmarshal(rawPi, &doc); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{pkgA, "npm:unrelated-pkg", pkgB, pkgA}
+		if len(doc.Packages) != len(want) {
+			t.Fatalf("pi packages = %#v, want %#v", doc.Packages, want)
+		}
+		for i := range want {
+			if doc.Packages[i] != want[i] {
+				t.Fatalf("pi packages[%d] = %q, want %q (full=%#v)", i, doc.Packages[i], want[i], doc.Packages)
+			}
+		}
+		if _, err := os.Stat(piBk); !os.IsNotExist(err) {
+			t.Fatalf("expected pi-wire.json deleted after FinalizeHostUninstall")
+		}
+	})
+
+	t.Run("cross_cache_active_mcp_blocks_purge_binary_and_windows_lock_exit_codes", func(t *testing.T) {
+		env1, root := uninstallTestEnv(t)
+		stableBin := uInstallManagedBinary(t, env1, "bin-v1")
+		env2 := make(map[string]string, len(env1))
+		for k, v := range env1 {
+			env2[k] = v
+		}
+		env2["XDG_CACHE_HOME"] = filepath.Join(root, "cache-other")
+		env2["AGENT_HUD_SOCKET"] = filepath.Join(root, "cache-other", "agent-hud", "daemon.sock")
+
+		pr, pw := io.Pipe()
+		srv := mcp.NewServer(mcp.Options{Version: "1.0.0", BaseEnv: env2})
+		ctx, cancel := context.WithCancel(context.Background())
+		doneCh := make(chan error, 1)
+		go func() {
+			doneCh <- srv.Serve(ctx, pr, io.Discard)
+		}()
+		// Wait deterministically without grabbing LOCK_EX (which would race against Serve's 0ms LOCK_SH):
+		// Serve acquires L1b/L2 before spawning its stdin reader, and io.Pipe.Write unblocks only once read.
+		readyCh := make(chan error, 1)
+		go func() {
+			_, wErr := pw.Write([]byte("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"))
+			readyCh <- wErr
+		}()
+		select {
+		case wErr := <-readyCh:
+			if wErr != nil {
+				t.Fatalf("write MCP readiness probe: %v", wErr)
+			}
+		case sErr := <-doneCh:
+			t.Fatalf("MCP server exited before becoming ready: %v", sErr)
+		case <-time.After(2 * time.Second):
+			cancel()
+			_ = pw.Close()
+			t.Fatalf("timed out waiting for MCP server to read readiness probe")
+		}
+		r1 := cli.NewDefaultRunner(env1)
+		c, out, _ := uRunCLI(r1, env1, "uninstall", "--apply", "--purge-binary", "--confirm-purge", "--json")
+		cancel()
+		_ = pw.Close()
+		<-doneCh
+		if c != 1 || !strings.Contains(out, "uninstall_in_progress") {
+			t.Fatalf("cross-cache MCP should block --purge-binary with exit 1: c=%d out=%s", c, out)
+		}
+		if _, err := os.Stat(stableBin); err != nil {
+			t.Fatalf("stable binary was removed while MCP held L1b: %v", err)
+		}
+
+		// Clean journal then test Windows running-exe lock -> exit 0 manualActionRequired=true, vs generic EACCES -> exit 1.
+		_ = paths.NewUninstallCleaner(env1).RemoveJournal()
+		errLock := errors.New("sharing violation")
+		errPerm := errors.New("EACCES")
+		store := settings.NewJSONSettingsStore(settings.WithEnv(env1))
+		cWinLock := paths.NewUninstallCleaner(env1,
+			paths.WithRemoveFileFn(func(string) error { return errLock }),
+			paths.WithRunningExeLockedPredicate(func(err error) bool { return errors.Is(err, errLock) }),
+		)
+		rWin := cli.NewRunner(cli.Deps{Uninstall: app.NewUninstallService("1.0.0", store, &fakeDaemonCtrl{}, cWinLock, paths.NewBinaryManager())})
+		if cw, ow, _ := uRunCLI(rWin, env1, "uninstall", "--apply", "--purge-binary", "--confirm-purge", "--json"); cw != 0 || !strings.Contains(ow, `"manualActionRequired": true`) {
+			t.Fatalf("windows lock: c=%d out=%s", cw, ow)
+		}
+		cWinPerm := paths.NewUninstallCleaner(env1,
+			paths.WithRemoveFileFn(func(string) error { return errPerm }),
+			paths.WithRunningExeLockedPredicate(func(err error) bool { return errors.Is(err, errLock) }),
+		)
+		rPerm := cli.NewRunner(cli.Deps{Uninstall: app.NewUninstallService("1.0.0", store, &fakeDaemonCtrl{}, cWinPerm, paths.NewBinaryManager())})
+		if cp, op, _ := uRunCLI(rPerm, env1, "uninstall", "--apply", "--purge-binary", "--confirm-purge", "--json"); cp != 1 || !strings.Contains(op, `"failed"`) {
+			t.Fatalf("generic perm error: c=%d out=%s", cp, op)
+		}
+	})
+
+	t.Run("phase_b_cache_failure_blocks_binary_and_xdg_overlap_repo_overlap", func(t *testing.T) {
+		env, root := uninstallTestEnv(t)
+		shared := filepath.Join(root, "xdg-shared")
+		env["XDG_CONFIG_HOME"] = shared
+		env["XDG_CACHE_HOME"] = shared
+		env["XDG_DATA_HOME"] = shared
+		stableBin := uInstallManagedBinary(t, env, "bin-v1")
+		cfgFile := filepath.Join(paths.ConfigDir(env), "config.jsonc")
+		uWriteFile(t, cfgFile, `{"theme":{"name":"nord"}}`, 0o600)
+		// Live cache lock forces purge.cache to fail and MUST block purge.binary.
+		liveLock := filepath.Join(paths.CacheDir(env), "daily-cost-v2.json.lock")
+		uWriteFile(t, liveLock, fmt.Sprintf("%d-1\n", os.Getpid()), 0o600)
+
+		r := cli.NewDefaultRunner(env)
+		c, out, _ := uRunCLI(r, env, "uninstall", "--apply", "--purge-cache", "--purge-binary", "--confirm-purge", "--json")
+		_ = os.Remove(liveLock)
+		if c != 1 {
+			t.Fatalf("expected exit 1 on purge.cache failure, got %d out=%s", c, out)
+		}
+		var rep port.UninstallReport
+		_ = json.Unmarshal([]byte(out), &rep)
+		st := map[string]string{}
+		for _, s := range rep.Steps {
+			st[s.ID] = s.Status
+		}
+		if st["purge.cache"] != "failed" || st["purge.binary"] != "blocked_by_prior_failure" {
+			t.Fatalf("expected purge.cache failed & purge.binary blocked, got %+v", st)
+		}
+		if _, err := os.Stat(stableBin); err != nil {
+			t.Fatalf("stable binary was removed despite purge.cache failure")
+		}
+		if _, err := os.Stat(cfgFile); err != nil {
+			t.Fatalf("config.jsonc was removed in overlapping XDG dir when only cache+binary requested")
+		}
+
+		// Repo overlap -> exit 0 with manualActionRequired=true, binary preserved.
+		_ = paths.NewUninstallCleaner(env).RemoveJournal()
+		goMod := filepath.Join(paths.DataDir(env), "go.mod")
+		uWriteFile(t, goMod, "module example.com/test\n", 0o600)
+		cr, or, _ := uRunCLI(r, env, "uninstall", "--apply", "--purge-binary", "--confirm-purge", "--json")
+		if cr != 0 || !strings.Contains(or, `"manualActionRequired": true`) {
+			t.Fatalf("repo overlap: c=%d out=%s", cr, or)
+		}
+		if _, err := os.Stat(stableBin); err != nil {
+			t.Fatalf("repo overlap binary was deleted")
+		}
+	})
+
+	t.Run("posix_chmod_readonly_claude_dir_blocks_phase_b", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("requires non-root POSIX permissions")
+		}
+		env, _ := uninstallTestEnv(t)
+		stableBin := uInstallManagedBinary(t, env, "bin-v1")
+		store := settings.NewJSONSettingsStore(settings.WithEnv(env))
+		if _, err := store.Wire("claude", stableBin, false); err != nil {
+			t.Fatal(err)
+		}
+		claudeDir := env["CLAUDE_CONFIG_DIR"]
+		if err := os.Chmod(claudeDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(claudeDir, 0o700) })
+
+		r := cli.NewDefaultRunner(env)
+		c, out, _ := uRunCLI(r, env, "uninstall", "--apply", "--hosts", "claude", "--purge-binary", "--confirm-purge", "--json")
+		if c != 1 || !strings.Contains(out, "partial_failure") {
+			t.Fatalf("chmod readonly dir: c=%d out=%s", c, out)
+		}
+		if _, err := os.Stat(stableBin); err != nil {
+			t.Fatalf("binary removed despite readonly claude dir failure")
+		}
+	})
+}

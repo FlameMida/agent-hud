@@ -1,0 +1,5 @@
+{"type":"api-request","id":"req-001","timestamp":"2026-12-14T10:00:10.000Z"}
+{"type":"assistant","timestamp":"2026-12-14T10:00:10.500Z","requestRef":"req-001","apiBlockIndex":0,"message":{"role":"assistant","model":"claude-sonnet-4-5","content":[]}}
+{"type":"assistant","timestamp":"2026-12-14T10:00:14.000Z","requestRef":"req-001","apiBlockIndex":1,"thinkingDurationMs":2500,"message":{"role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"thinking","thinking":"analyzing problem"}],"usage":{"input_tokens":1000,"output_tokens":200,"cache_read_input_tokens":500,"cache_creation_input_tokens":100}}}
+{"type":"assistant","timestamp":"2026-12-14T10:00:19.000Z","requestRef":"req-001","apiBlockIndex":2,"message":{"id":"msg-001","role":"assistant","model":"claude-sonnet-4-5","stop_reason":"end_turn","content":[{"type":"text","text":"here is the solution"}],"usage":{"input_tokens":1000,"output_tokens":750,"cache_read_input_tokens":500,"cache_creation_input_tokens":100}}}
+{"type":"cost-state","timestamp":"2026-12-14T10:00:19.100Z","totalCostUSD":0.015,"totalAPIDurationWithoutRetries":9000,"hasUnknownModelCost":false}

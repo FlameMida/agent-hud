@@ -7,7 +7,9 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/rivo/uniseg"
 
@@ -16,6 +18,7 @@ import (
 	"github.com/FlameMida/agent-hud/internal/domain/config"
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
 	"github.com/FlameMida/agent-hud/internal/domain/layout"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 var ansiRE = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
@@ -142,10 +145,18 @@ func TestFiveLanguageTUICatalogKeyParityAndNonEmpty(t *testing.T) {
 		"tui.layout.target_wide", "tui.layout.target_narrow", "tui.layout.row_label", "tui.layout.left", "tui.layout.right",
 		// Fields & modals & project lock
 		"tui.field.preset", "tui.field.locale", "tui.field.hud_locale",
-		"tui.field.rows_target", "tui.field.horizontal_padding", "tui.field.narrow_breakpoint", "tui.field.hide_segments",
+		"tui.field.rows_target", "tui.field.padding_left", "tui.field.padding_right", "tui.field.padding_top",
+		"tui.field.row_gap", "tui.field.align_mode", "tui.field.min_gap",
+		"tui.field.path_style", "tui.field.path_depth", "tui.field.path_max_length",
+		"tui.field.horizontal_padding", "tui.field.narrow_breakpoint", "tui.field.hide_segments",
 		"tui.field.metric_scope", "tui.field.value_format", "tui.field.bar_style", "tui.field.bar_width",
 		"tui.field.narrow_bar_width", "tui.field.bar_filled", "tui.field.bar_empty",
-		"tui.field.icons", "tui.field.separator", "tui.field.colors",
+		"tui.field.theme_name", "tui.field.icons", "tui.field.separator", "tui.field.colors",
+		"tui.opt.theme.default", "tui.opt.theme.tokyo-night", "tui.opt.theme.catppuccin-mocha",
+		"tui.opt.theme.nord", "tui.opt.theme.minimal-mono", "tui.opt.theme.capsule",
+		"tui.opt.align.between", "tui.opt.align.flow",
+		"tui.opt.path.basename", "tui.opt.path.tail", "tui.opt.path.fish", "tui.opt.path.full",
+		"tui.opt.reset_inherit",
 		"tui.field.thresh_context", "tui.field.thresh_quota", "tui.field.thresh_memory",
 		"tui.field.currency", "tui.field.fx_rate", "tui.field.show_daily", "tui.field.show_weekly",
 		"tui.field.host_target", "tui.field.host_override_clear",
@@ -224,6 +235,69 @@ func TestFiveLanguageTUICatalogKeyParityAndNonEmpty(t *testing.T) {
 	}
 }
 
+func TestFiveLanguagePhase2KeysAlignedAndQuotaNoteUpdated(t *testing.T) {
+	langs := []string{"en", "zh-CN", "zh-TW", "ja", "ko"}
+	phase2Keys := []string{
+		"inspect.quota.note",
+		"inspect.label.speed",
+		"inspect.label.cost_source",
+		"sync.status.updated",
+		"sync.status.skipped",
+		"sync.status.offline",
+		"sync.status.failed",
+		"tui.field.offline",
+		"tui.field.cost_source",
+	}
+	forbiddenOldCopy := map[string][]string{
+		"en":    {"zero network polling"},
+		"zh-CN": {"零云端轮询", "零网络轮询"},
+		"zh-TW": {"零雲端輪詢", "零網路輪詢"},
+		"ja":    {"外部通信なし"},
+		"ko":    {"네트워크 폴링 없음"},
+	}
+
+	catalogs := make(map[string]map[string]string, len(langs))
+	for _, lang := range langs {
+		raw, err := os.ReadFile(filepath.Join("locales", lang+".json"))
+		if err != nil {
+			t.Fatalf("read locales/%s.json: %v", lang, err)
+		}
+		var m map[string]string
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("parse locales/%s.json: %v", lang, err)
+		}
+		catalogs[lang] = m
+
+		for _, key := range phase2Keys {
+			if strings.TrimSpace(m[key]) == "" {
+				t.Errorf("locale %s missing or empty Phase 2 key %q", lang, key)
+			}
+		}
+
+		note := m["inspect.quota.note"]
+		for _, old := range forbiddenOldCopy[lang] {
+			if strings.Contains(strings.ToLower(note), strings.ToLower(old)) {
+				t.Errorf("locale %s inspect.quota.note still contains outdated zero-network wording %q: %q", lang, old, note)
+			}
+		}
+		if !strings.Contains(note, "behavior.offline") || !strings.Contains(note, "AGENT_HUD_OFFLINE") {
+			t.Errorf("locale %s inspect.quota.note must document behavior.offline and AGENT_HUD_OFFLINE toggle: %q", lang, note)
+		}
+	}
+
+	// Exact 100% key parity across all 5 locale files.
+	for _, lang := range langs[1:] {
+		if len(catalogs[lang]) != len(catalogs["en"]) {
+			t.Errorf("locale %s key count %d != en key count %d", lang, len(catalogs[lang]), len(catalogs["en"]))
+		}
+		for k := range catalogs["en"] {
+			if _, ok := catalogs[lang][k]; !ok {
+				t.Errorf("locale %s missing key %q present in en.json", lang, k)
+			}
+		}
+	}
+}
+
 func TestLazyLocaleLoadingConcurrentRaceSafe(t *testing.T) {
 	customDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(customDir, "fr.json"), []byte(`{"hud.ctx":"contexte"}`), 0o600); err != nil {
@@ -255,5 +329,141 @@ func TestLazyLocaleLoadingConcurrentRaceSafe(t *testing.T) {
 	}
 	for i := 0; i < len(langs)*4; i++ {
 		<-done
+	}
+}
+
+func TestMemoryOnlyTranslatorZeroWaitWhileCustomPackBlocks(t *testing.T) {
+	customDir := t.TempDir()
+	jaPath := filepath.Join(customDir, "ja.json")
+	if err := os.WriteFile(jaPath, []byte(`{"hud.ctx":"CUSTOM_JA_CTX"}`), 0o600); err != nil {
+		t.Fatalf("write ja.json: %v", err)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var readCalls atomic.Int32
+
+	tr, err := i18n.NewEmbedTranslatorWithReadFile(customDir, func(path string) ([]byte, error) {
+		n := readCalls.Add(1)
+		if n == 1 {
+			close(entered)
+			<-release
+		}
+		return os.ReadFile(path)
+	})
+	if err != nil {
+		t.Fatalf("NewEmbedTranslatorWithReadFile: %v", err)
+	}
+
+	var memCap port.MemoryOnlyTranslator = tr
+
+	// Launch a blocking custom-pack load for "ja".
+	blockedDone := make(chan string, 1)
+	go func() {
+		blockedDone <- tr.Text("ja", "hud.ctx", nil)
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for custom pack read to start blocking")
+	}
+
+	// While custom pack read is actively blocked, MemoryOnlyView MUST return immediately without lock wait or disk IO.
+	memRes := make(chan string, 1)
+	go func() {
+		memTr := memCap.MemoryOnlyView()
+		memRes <- memTr.Text("ja", "hud.ctx", nil) + "|" + memTr.HUD("en", "zh-CN", "hud.ctx", nil)
+	}()
+
+	select {
+	case got := <-memRes:
+		if got != "文脈|上下文" {
+			t.Fatalf("MemoryOnlyView while custom blocked = %q, want %q", got, "文脈|上下文")
+		}
+	case <-time.After(150 * time.Millisecond):
+		close(release)
+		t.Fatal("MemoryOnlyView blocked waiting for external custom pack lock/read")
+	}
+
+	if gotCalls := readCalls.Load(); gotCalls != 1 {
+		close(release)
+		t.Fatalf("MemoryOnlyView triggered external file read: readCalls=%d, want 1", gotCalls)
+	}
+
+	// Unblock external custom pack and confirm it completes and publishes to snapshot.
+	close(release)
+	if got := <-blockedDone; got != "CUSTOM_JA_CTX" {
+		t.Fatalf("blocked Text(ja) = %q, want CUSTOM_JA_CTX", got)
+	}
+	if got := memCap.MemoryOnlyView().Text("ja", "hud.ctx", nil); got != "CUSTOM_JA_CTX" {
+		t.Fatalf("MemoryOnlyView after publish = %q, want CUSTOM_JA_CTX from atomic snapshot", got)
+	}
+	if gotCalls := readCalls.Load(); gotCalls != 1 {
+		t.Fatalf("post-publish MemoryOnlyView triggered disk read: readCalls=%d, want 1", gotCalls)
+	}
+}
+
+func TestFiveLocaleParityForPhase3TUIKeys(t *testing.T) {
+	langs := []string{"en", "zh-CN", "zh-TW", "ja", "ko"}
+	phase3Keys := []string{
+		"tui.field.theme_name",
+		"tui.opt.theme.default",
+		"tui.opt.theme.tokyo-night",
+		"tui.opt.theme.catppuccin-mocha",
+		"tui.opt.theme.nord",
+		"tui.opt.theme.minimal-mono",
+		"tui.opt.theme.capsule",
+		"tui.opt.reset_inherit",
+		"tui.field.padding_left",
+		"tui.field.padding_right",
+		"tui.field.padding_top",
+		"tui.field.row_gap",
+		"tui.field.align_mode",
+		"tui.field.min_gap",
+		"tui.field.path_style",
+		"tui.field.path_depth",
+		"tui.field.path_max_length",
+		"tui.opt.align.between",
+		"tui.opt.align.flow",
+		"tui.opt.path.basename",
+		"tui.opt.path.tail",
+		"tui.opt.path.fish",
+		"tui.opt.path.full",
+	}
+
+	catalogs := make(map[string]map[string]string, len(langs))
+	for _, lang := range langs {
+		raw, err := os.ReadFile(filepath.Join("locales", lang+".json"))
+		if err != nil {
+			t.Fatalf("read locales/%s.json: %v", lang, err)
+		}
+		var m map[string]string
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("parse locales/%s.json: %v", lang, err)
+		}
+		catalogs[lang] = m
+		for _, k := range phase3Keys {
+			if strings.TrimSpace(m[k]) == "" {
+				t.Errorf("locale %s missing or empty Phase 3 TUI key %q", lang, k)
+			}
+		}
+	}
+
+	// Verify 100% identical key set across all 5 locales.
+	for _, lang := range langs[1:] {
+		if len(catalogs[lang]) != len(catalogs["en"]) {
+			t.Errorf("locale %s key count = %d, want %d (en)", lang, len(catalogs[lang]), len(catalogs["en"]))
+		}
+		for k := range catalogs["en"] {
+			if _, ok := catalogs[lang][k]; !ok {
+				t.Errorf("locale %s missing key %q", lang, k)
+			}
+		}
+		for k := range catalogs[lang] {
+			if _, ok := catalogs["en"][k]; !ok {
+				t.Errorf("locale %s has extra key %q", lang, k)
+			}
+		}
 	}
 }

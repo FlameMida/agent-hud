@@ -1,8 +1,11 @@
 package agy
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"math"
+	"net/url"
 	"path"
 	"path/filepath"
 	"sort"
@@ -33,13 +36,14 @@ type widthProbe struct {
 }
 
 // DetectWidth prefers terminal_width from Agy stdin JSON, falling back to COLUMNS or 120.
+// Known positive widths are never artificially inflated to 20.
 func (n *Normalizer) DetectWidth(rawStdin []byte, env map[string]string, horizPadding int) int {
 	if len(rawStdin) > 0 {
 		var probe widthProbe
 		if err := json.Unmarshal(rawStdin, &probe); err == nil && probe.TerminalWidth > 0 {
 			w := probe.TerminalWidth - 2*horizPadding
-			if w < 20 {
-				return 20
+			if w <= 0 {
+				return -1
 			}
 			return w
 		}
@@ -48,16 +52,16 @@ func (n *Normalizer) DetectWidth(rawStdin []byte, env map[string]string, horizPa
 		if raw, ok := env["COLUMNS"]; ok && strings.TrimSpace(raw) != "" {
 			if cols, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && cols > 0 {
 				w := cols - 2*horizPadding
-				if w < 20 {
-					return 20
+				if w <= 0 {
+					return -1
 				}
 				return w
 			}
 		}
 	}
 	w := defaultWidth - 2*horizPadding
-	if w < 20 {
-		return 20
+	if w <= 0 {
+		return -1
 	}
 	return w
 }
@@ -72,13 +76,26 @@ type payload struct {
 	AgentState     string `json:"agent_state"`
 	CycleMode      string `json:"cycle_mode"`
 	VimMode        string `json:"vim_mode"`
-	SandboxEnabled *bool  `json:"sandbox_enabled"`
-	Version        string `json:"version"`
-	SessionTitle   string `json:"session_title"`
-	Title          string `json:"title"`
-	GitBranch      string `json:"git_branch"`
-	DurationSec    int64  `json:"duration_sec"`
-	AgentStatus    *struct {
+	Vim            *struct {
+		Mode string `json:"mode"`
+	} `json:"vim"`
+	SandboxEnabled *bool `json:"sandbox_enabled"`
+	Sandbox        *struct {
+		Enabled *bool `json:"enabled"`
+	} `json:"sandbox"`
+	Version                 string `json:"version"`
+	SessionTitle            string `json:"session_title"`
+	ConversationTitle       string `json:"conversation_title"`
+	Title                   string `json:"title"`
+	Email                   string `json:"email"`
+	PlanTier                string `json:"plan_tier"`
+	GitBranch               string `json:"git_branch"`
+	DurationSec             int64  `json:"duration_sec"`
+	TaskCount               int    `json:"task_count"`
+	ArtifactCount           int    `json:"artifact_count"`
+	ToolConfirmationPending bool   `json:"tool_confirmation_pending"`
+	PendingInputCount       int    `json:"pending_input_count"`
+	AgentStatus             *struct {
 		State                string `json:"state"`
 		PendingConfirmations int    `json:"pending_confirmations"`
 	} `json:"agent_status"`
@@ -98,18 +115,31 @@ type payload struct {
 		AddedDirs  []string `json:"added_dirs"`
 	} `json:"workspace"`
 	Context *struct {
-		UsedTokens     int64    `json:"used_tokens"`
-		MaxTokens      int64    `json:"max_tokens"`
-		UsedPercentage *float64 `json:"used_percentage"`
+		UsedTokens          *int64   `json:"used_tokens"`
+		MaxTokens           int64    `json:"max_tokens"`
+		UsedPercentage      *float64 `json:"used_percentage"`
+		RemainingPercentage *float64 `json:"remaining_percentage"`
 	} `json:"context"`
 	ContextWindow *struct {
-		ContextWindowSize int64    `json:"context_window_size"`
-		UsedTokens        int64    `json:"used_tokens"`
-		UsedPercentage    *float64 `json:"used_percentage"`
+		ContextWindowSize   int64    `json:"context_window_size"`
+		UsedTokens          *int64   `json:"used_tokens"`
+		TotalInputTokens    int64    `json:"total_input_tokens"`
+		TotalOutputTokens   int64    `json:"total_output_tokens"`
+		UsedPercentage      *float64 `json:"used_percentage"`
+		RemainingPercentage *float64 `json:"remaining_percentage"`
+		CurrentUsage        *struct {
+			InputTokens              int64 `json:"input_tokens"`
+			OutputTokens             int64 `json:"output_tokens"`
+			CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
+			CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
+		} `json:"current_usage"`
 	} `json:"context_window"`
-	Quota map[string]agyQuotaBucket `json:"quota"`
+	Quota json.RawMessage `json:"quota"`
 	Cost  *struct {
+		TotalUSD        *float64 `json:"total_usd"`
 		TotalCostUSD    *float64 `json:"total_cost_usd"`
+		SubagentUSD     *float64 `json:"subagent_usd"`
+		Estimated       bool     `json:"estimated"`
 		TotalDurationMs int64    `json:"total_duration_ms"`
 	} `json:"cost"`
 	Agents *struct {
@@ -117,6 +147,11 @@ type payload struct {
 		Total   int      `json:"total"`
 		Roles   []string `json:"roles"`
 	} `json:"agents"`
+	Subagents []struct {
+		Name   string `json:"name"`
+		Role   string `json:"role"`
+		Status string `json:"status"`
+	} `json:"subagents"`
 	Tasks *struct {
 		Done          int `json:"done"`
 		Total         int `json:"total"`
@@ -129,21 +164,30 @@ type payload struct {
 }
 
 type agyQuotaBucket struct {
-	RemainingFraction *float64 `json:"remaining_fraction"`
-	UsedPercentage    *float64 `json:"used_percentage"`
-	ResetTime         string   `json:"reset_time"`
-	ResetInSec        int64    `json:"reset_in_sec"`
-	ResetInSeconds    int64    `json:"reset_in_seconds"`
-	LeftText          string   `json:"left_text"`
+	RemainingFraction *float64        `json:"remaining_fraction"`
+	RemainingAmount   *float64        `json:"remaining_amount"`
+	UsedPercentage    *float64        `json:"used_percentage"`
+	ResetTime         json.RawMessage `json:"reset_time"`
+	ResetInSec        int64           `json:"reset_in_sec"`
+	ResetInSeconds    int64           `json:"reset_in_seconds"`
+	LeftText          string          `json:"left_text"`
+	Disabled          bool            `json:"disabled"`
 }
 
-// Normalize parses Agy CLI stdin payload into CanonicalState, inverting remaining_fraction into used percentage.
+// Normalize parses Agy CLI stdin payload into CanonicalState, inverting remaining_fraction into used percentage,
+// performing field-level context/context_window merge, hashing email internally, and running Stage 1 BillingMode adjudication.
 func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.CanonicalState, error) {
+	now := time.Now()
 	state := hud.CanonicalState{
 		HostID:      n.ID(),
 		WidthBudget: n.DetectWidth(rawStdin, env, 0),
 	}
-	if env != nil && env["PWD"] != "" {
+	if env != nil {
+		if gw := extractGatewayHost(env["AGY_BASE_URL"], env["ANTHROPIC_BASE_URL"], env["OPENAI_BASE_URL"], env["GEMINI_BASE_URL"], env["GOOGLE_GEMINI_BASE_URL"]); gw != "" {
+			state.GatewayHost = gw
+		}
+	}
+	if env != nil && strings.TrimSpace(env["PWD"]) != "" {
 		state.Workspace.CWD = env["PWD"]
 		state.Workspace.ProjectName = baseName(env["PWD"])
 	}
@@ -156,12 +200,13 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		return state, err
 	}
 
-	// Workspace
-	cwd := p.Workspace.CurrentDir
-	if cwd == "" {
+	// Workspace (preserve raw non-empty CWD including legal trailing spaces).
+	cwd := ""
+	if strings.TrimSpace(p.Workspace.CurrentDir) != "" {
+		cwd = p.Workspace.CurrentDir
+	} else if strings.TrimSpace(p.CWD) != "" {
 		cwd = p.CWD
-	}
-	if cwd == "" && env != nil {
+	} else if env != nil && strings.TrimSpace(env["PWD"]) != "" {
 		cwd = env["PWD"]
 	}
 	projName := p.Workspace.Name
@@ -181,7 +226,7 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		SessionID:      sessionID,
 	}
 
-	// Status
+	// Status & Vim
 	agentState := strings.ToLower(strings.TrimSpace(p.Status))
 	if agentState == "" {
 		agentState = strings.ToLower(strings.TrimSpace(p.AgentState))
@@ -193,11 +238,21 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		}
 		pending = p.AgentStatus.PendingConfirmations
 	}
+	if p.PendingInputCount > 0 && pending == 0 {
+		pending = p.PendingInputCount
+	}
+	if p.ToolConfirmationPending {
+		agentState = "confirm"
+	}
+	vimRaw := p.VimMode
+	if vimRaw == "" && p.Vim != nil {
+		vimRaw = p.Vim.Mode
+	}
 	state.Status = hud.AgentStatus{
 		State:        agentState,
 		PendingCount: pending,
 		CycleMode:    p.CycleMode,
-		VimMode:      shortVimMode(p.VimMode),
+		VimMode:      shortVimMode(vimRaw),
 	}
 
 	// Model
@@ -221,95 +276,226 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		RouteTag:    p.Model.RouteTag,
 	}
 
-	// Context
+	// Field-level merge across context and context_window (non-zero wins; used_percentage > remaining_percentage).
 	var used, limit int64
+	var hasUsed bool
 	var usedPct float64
 	var hasPct bool
+	pctSource := ""
+
 	if p.Context != nil {
-		used = p.Context.UsedTokens
-		limit = p.Context.MaxTokens
+		if p.Context.UsedTokens != nil && *p.Context.UsedTokens >= 0 {
+			used = *p.Context.UsedTokens
+			hasUsed = true
+		}
+		if p.Context.MaxTokens > 0 {
+			limit = p.Context.MaxTokens
+		}
 		if p.Context.UsedPercentage != nil {
 			usedPct = clampPct(*p.Context.UsedPercentage)
 			hasPct = true
+			pctSource = "host"
 		}
-	} else if p.ContextWindow != nil {
-		used = p.ContextWindow.UsedTokens
-		limit = p.ContextWindow.ContextWindowSize
-		if p.ContextWindow.UsedPercentage != nil {
+	}
+	if p.ContextWindow != nil {
+		if !hasUsed {
+			if p.ContextWindow.UsedTokens != nil && *p.ContextWindow.UsedTokens >= 0 {
+				used = *p.ContextWindow.UsedTokens
+				hasUsed = true
+			} else if p.ContextWindow.CurrentUsage != nil {
+				cu := p.ContextWindow.CurrentUsage
+				used = cu.InputTokens + cu.CacheCreationInputTokens + cu.CacheReadInputTokens
+				hasUsed = true
+			}
+		}
+		if limit == 0 && p.ContextWindow.ContextWindowSize > 0 {
+			limit = p.ContextWindow.ContextWindowSize
+		}
+		if !hasPct && p.ContextWindow.UsedPercentage != nil {
 			usedPct = clampPct(*p.ContextWindow.UsedPercentage)
 			hasPct = true
+			pctSource = "host"
 		}
 	}
-	if !hasPct && limit > 0 && used > 0 {
+	if !hasPct && p.Context != nil && p.Context.RemainingPercentage != nil {
+		usedPct = clampPct(100.0 - *p.Context.RemainingPercentage)
+		hasPct = true
+		pctSource = "host"
+	}
+	if !hasPct && p.ContextWindow != nil && p.ContextWindow.RemainingPercentage != nil {
+		usedPct = clampPct(100.0 - *p.ContextWindow.RemainingPercentage)
+		hasPct = true
+		pctSource = "host"
+	}
+	if !hasPct && limit > 0 && hasUsed {
 		usedPct = clampPct(float64(used) * 100 / float64(limit))
 		hasPct = true
+		pctSource = "derived"
 	}
-	if used == 0 && hasPct && limit > 0 {
-		used = int64(math.Round(usedPct / 100.0 * float64(limit)))
+	// Do NOT fabricate Used from usedPct * limit on Agy: Agy's used_percentage tracks its
+	// internal compaction threshold (~512k) rather than raw context_window_size (1M).
+	// Leaving UsedUnknown=true allows transcript.Collector to backfill real prompt tokens.
+	usedUnknown := !hasUsed && (hasPct || limit > 0)
+	limitSource := ""
+	if limit > 0 {
+		limitSource = "host"
 	}
 	state.Context = hud.MetricRatio{
-		Used:     used,
-		Limit:    limit,
-		HasLimit: limit > 0,
-		UsedPct:  usedPct,
-		HasPct:   hasPct,
-		Unit:     "tokens",
+		Used:        used,
+		Limit:       limit,
+		HasLimit:    limit > 0,
+		UsedPct:     usedPct,
+		HasPct:      hasPct,
+		UsedUnknown: usedUnknown,
+		Unit:        "tokens",
+		LimitSource: limitSource,
+		PctSource:   pctSource,
 	}
 
-	// Quotas: Agy provides remaining_fraction (0..1); invert to used_percentage = 100*(1 - remaining_fraction).
-	if len(p.Quota) > 0 {
-		keys := make([]string, 0, len(p.Quota))
-		for k := range p.Quota {
-			keys = append(keys, k)
-		}
-		sort.Slice(keys, func(i, j int) bool {
-			return quotaOrder(keys[i]) < quotaOrder(keys[j])
-		})
-		for _, k := range keys {
-			b := p.Quota[k]
-			var pct float64
-			var hasPct bool
-			if b.RemainingFraction != nil {
-				pct = clampPct((1.0 - *b.RemainingFraction) * 100.0)
-				hasPct = true
-			} else if b.UsedPercentage != nil {
-				pct = clampPct(*b.UsedPercentage)
-				hasPct = true
+	// Tokens & Cache from context_window
+	if p.ContextWindow != nil {
+		cw := p.ContextWindow
+		if cw.TotalInputTokens > 0 || cw.TotalOutputTokens > 0 || cw.CurrentUsage != nil {
+			ts := &hud.TokenStats{
+				Input:  cw.TotalInputTokens,
+				Output: cw.TotalOutputTokens,
+				Total:  cw.TotalInputTokens + cw.TotalOutputTokens,
 			}
-			if !hasPct && strings.TrimSpace(b.LeftText) == "" {
-				continue
-			}
-			resetSec := b.ResetInSeconds
-			if resetSec <= 0 {
-				resetSec = b.ResetInSec
-			}
-			if resetSec <= 0 && b.ResetTime != "" {
-				if ts, err := time.Parse(time.RFC3339, b.ResetTime); err == nil {
-					if d := time.Until(ts); d > 0 {
-						resetSec = int64(d.Seconds())
+			if cw.CurrentUsage != nil {
+				cu := cw.CurrentUsage
+				ts.CacheRead = cu.CacheReadInputTokens
+				ts.CacheWrite = cu.CacheCreationInputTokens
+				denom := cu.InputTokens + cu.CacheReadInputTokens + cu.CacheCreationInputTokens
+				if denom > 0 && cu.CacheReadInputTokens > 0 {
+					pct := clampPct(float64(cu.CacheReadInputTokens) * 100 / float64(denom))
+					ts.CacheHot = true
+					ts.CacheRatio = &hud.MetricRatio{
+						Used:     cu.CacheReadInputTokens,
+						Limit:    denom,
+						HasLimit: false,
+						UsedPct:  pct,
+						HasPct:   true,
 					}
 				}
 			}
-			id := normalizeQuotaID(k)
-			state.Quotas = append(state.Quotas, hud.QuotaBucket{
-				ID:    id,
-				Label: id,
-				Ratio: hud.MetricRatio{
-					UsedPct:  pct,
-					HasPct:   hasPct,
-					LeftText: b.LeftText,
-				},
-				ResetInSec: resetSec,
-			})
+			state.Tokens = ts
 		}
+	}
+
+	// Quotas: parse raw quota object to distinguish absent vs explicit empty {} vs all disabled.
+	quotaExplicitEmpty := false
+	quotaAllDisabled := false
+	if rawQ := strings.TrimSpace(string(p.Quota)); rawQ != "" && rawQ != "null" {
+		var qMap map[string]agyQuotaBucket
+		if json.Unmarshal(p.Quota, &qMap) == nil {
+			if len(qMap) == 0 {
+				quotaExplicitEmpty = true
+			} else {
+				keys := make([]string, 0, len(qMap))
+				for k := range qMap {
+					keys = append(keys, k)
+				}
+				sort.Slice(keys, func(i, j int) bool {
+					return quotaOrder(keys[i]) < quotaOrder(keys[j])
+				})
+				enabledCount := 0
+				for _, k := range keys {
+					b := qMap[k]
+					if b.Disabled {
+						continue
+					}
+					enabledCount++
+					var pct float64
+					var hasPct bool
+					leftText := strings.TrimSpace(b.LeftText)
+					if b.RemainingFraction != nil {
+						pct = clampPct((1.0 - *b.RemainingFraction) * 100.0)
+						hasPct = true
+					} else if b.UsedPercentage != nil {
+						pct = clampPct(*b.UsedPercentage)
+						hasPct = true
+					}
+					if b.RemainingAmount != nil && leftText == "" {
+						leftText = strconv.FormatFloat(*b.RemainingAmount, 'f', -1, 64)
+					}
+					if !hasPct && leftText == "" {
+						continue
+					}
+					resetSec := b.ResetInSeconds
+					if resetSec <= 0 {
+						resetSec = b.ResetInSec
+					}
+					resetAtUnix := parseFlexibleUnix(b.ResetTime)
+					resetSource := ""
+					if resetAtUnix > 0 {
+						resetSource = "absolute"
+						if resetSec <= 0 {
+							if diff := resetAtUnix - now.Unix(); diff > 0 {
+								resetSec = diff
+							}
+						}
+					} else if resetSec > 0 {
+						// Timeless passive relative input: NEVER bake now.Unix()+resetSec into ResetAtUnix.
+						resetSource = "relative"
+					}
+					id := normalizeQuotaID(k)
+					state.Quotas = append(state.Quotas, hud.QuotaBucket{
+						ID:    id,
+						Label: id,
+						Ratio: hud.MetricRatio{
+							UsedPct:  pct,
+							HasPct:   hasPct,
+							LeftText: leftText,
+						},
+						ResetInSec:  resetSec,
+						ResetAtUnix: resetAtUnix,
+						ResetSource: resetSource,
+					})
+				}
+				if enabledCount == 0 {
+					quotaAllDisabled = true
+				}
+			}
+		}
+	}
+
+	// Stage 1 BillingMode adjudication for Agy.
+	strongAPI := isAgyAPISignal(p.Model.RouteTag) ||
+		isAgyAPISignal(p.PlanTier) ||
+		strings.Contains(strings.ToLower(p.Model.ID), "_byom") ||
+		strings.Contains(strings.ToLower(p.Model.ID), "byom")
+	weakAPI := quotaExplicitEmpty || quotaAllDisabled
+
+	switch {
+	case strongAPI:
+		state.BillingMode = "api"
+		state.Quotas = nil // Strong API signal immediately clears any stale native subscription buckets.
+	case len(state.Quotas) > 0:
+		state.BillingMode = "subscription"
+	case weakAPI:
+		state.BillingMode = "api"
+		state.Quotas = nil
+	case strings.TrimSpace(p.PlanTier) != "":
+		state.BillingMode = "subscription"
+	default:
+		state.BillingMode = ""
 	}
 
 	// Cost & Duration
 	if p.Cost != nil {
-		if p.Cost.TotalCostUSD != nil {
+		var costPtr *float64
+		if p.Cost.TotalUSD != nil {
+			costPtr = p.Cost.TotalUSD
+		} else if p.Cost.TotalCostUSD != nil {
+			costPtr = p.Cost.TotalCostUSD
+		} else if p.Cost.SubagentUSD != nil {
+			costPtr = p.Cost.SubagentUSD
+		}
+		if costPtr != nil {
 			state.Cost = &hud.CostInfo{
-				SessionUSD: *p.Cost.TotalCostUSD,
+				SessionUSD: *costPtr,
 				HasSession: true,
+				Estimated:  p.Cost.Estimated,
 			}
 		}
 		if p.Cost.TotalDurationMs > 0 {
@@ -320,7 +506,7 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		state.DurationSec = p.DurationSec
 	}
 
-	// Agents, Tasks, Env
+	// Agents / Subagents
 	if p.Agents != nil {
 		state.Agents = &hud.AgentCounts{
 			Running: p.Agents.Running,
@@ -328,6 +514,40 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 			Roles:   append([]string(nil), p.Agents.Roles...),
 		}
 	}
+	if len(p.Subagents) > 0 {
+		if state.Agents == nil {
+			state.Agents = &hud.AgentCounts{}
+		}
+		for _, sub := range p.Subagents {
+			st := strings.ToLower(strings.TrimSpace(sub.Status))
+			if st != "running" && st != "completed" {
+				continue
+			}
+			role := strings.TrimSpace(sub.Role)
+			if role == "" {
+				role = strings.TrimSpace(sub.Name)
+			}
+			state.Agents.Total++
+			isRunning := st == "running"
+			if isRunning {
+				state.Agents.Running++
+				if role != "" {
+					state.Agents.Roles = append(state.Agents.Roles, role)
+				}
+			}
+			if role != "" {
+				state.Agents.Items = append(state.Agents.Items, hud.AgentItem{
+					Role:    role,
+					Running: isRunning,
+				})
+			}
+		}
+		if state.Agents.Total == 0 && state.Agents.Running == 0 && len(state.Agents.Roles) == 0 {
+			state.Agents = nil
+		}
+	}
+
+	// Tasks: top-level task_count maps strictly to Tasks.Background (never Tasks.Total).
 	if p.Tasks != nil {
 		state.Tasks = &hud.TaskCounts{
 			Done:          p.Tasks.Done,
@@ -336,10 +556,29 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 			ArtifactCount: p.Tasks.ArtifactCount,
 		}
 	}
+	if p.TaskCount > 0 || p.ArtifactCount > 0 {
+		if state.Tasks == nil {
+			state.Tasks = &hud.TaskCounts{}
+		}
+		if p.TaskCount > 0 && state.Tasks.Background == 0 {
+			state.Tasks.Background = p.TaskCount
+		}
+		if p.ArtifactCount > 0 && state.Tasks.ArtifactCount == 0 {
+			state.Tasks.ArtifactCount = p.ArtifactCount
+		}
+	}
+
+	// Sandbox (flat sandbox_enabled or nested sandbox.enabled)
+	var sbVal *bool
 	if p.SandboxEnabled != nil {
+		sbVal = p.SandboxEnabled
+	} else if p.Sandbox != nil && p.Sandbox.Enabled != nil {
+		sbVal = p.Sandbox.Enabled
+	}
+	if sbVal != nil {
 		state.Env = &hud.EnvInfo{
 			SandboxKnown: true,
-			SandboxOn:    *p.SandboxEnabled,
+			SandboxOn:    *sbVal,
 		}
 	}
 
@@ -352,19 +591,79 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		state.Git = &hud.GitInfo{Branch: branch}
 	}
 
-	// Session metadata
+	// Session metadata (including internal SHA-256 email hash even when email is the sole session field).
 	title := p.SessionTitle
+	if title == "" {
+		title = p.ConversationTitle
+	}
 	if title == "" {
 		title = p.Title
 	}
-	if title != "" || p.Version != "" {
+	emailHash := hashEmailInternal(p.Email)
+	if title != "" || p.Version != "" || p.PlanTier != "" || emailHash != "" {
 		state.Session = &hud.SessionMeta{
-			Title:       title,
-			HostVersion: p.Version,
+			Title:            title,
+			HostVersion:      p.Version,
+			PlanTier:         p.PlanTier,
+			AccountEmailHash: emailHash,
 		}
 	}
 
 	return state, nil
+}
+
+func isAgyAPISignal(raw string) bool {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return false
+	}
+	return s == "api" || s == "byom" || s == "byok" ||
+		strings.Contains(s, "byom") || strings.Contains(s, "byok") ||
+		strings.HasPrefix(s, "api-") || strings.HasSuffix(s, "-api") || strings.Contains(s, "_api")
+}
+
+func hashEmailInternal(raw string) string {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	if norm == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(norm))
+	return hex.EncodeToString(sum[:])
+}
+
+func parseFlexibleUnix(raw json.RawMessage) int64 {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" {
+		return 0
+	}
+	var num float64
+	if json.Unmarshal(raw, &num) == nil && num > 0 {
+		sec := int64(num)
+		if sec > 1_000_000_000_000 {
+			sec /= 1000
+		}
+		return sec
+	}
+	var str string
+	if json.Unmarshal(raw, &str) == nil {
+		str = strings.TrimSpace(str)
+		if str == "" {
+			return 0
+		}
+		if ts, err := time.ParseInLocation(time.RFC3339Nano, str, time.UTC); err == nil {
+			return ts.Unix()
+		}
+		if ts, err := time.ParseInLocation(time.RFC3339, str, time.UTC); err == nil {
+			return ts.Unix()
+		}
+		if v, err := strconv.ParseInt(str, 10, 64); err == nil && v > 0 {
+			if v > 1_000_000_000_000 {
+				v /= 1000
+			}
+			return v
+		}
+	}
+	return 0
 }
 
 func clampPct(v float64) float64 {
@@ -378,8 +677,7 @@ func clampPct(v float64) float64 {
 }
 
 func baseName(p string) string {
-	p = strings.TrimSpace(p)
-	if p == "" {
+	if strings.TrimSpace(p) == "" {
 		return ""
 	}
 	b := filepath.Base(p)
@@ -441,4 +739,25 @@ func quotaOrder(k string) string {
 	default:
 		return "3_" + k
 	}
+}
+
+func extractGatewayHost(rawURLs ...string) string {
+	for _, raw := range rawURLs {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if !strings.Contains(s, "://") {
+			s = "https://" + s
+		}
+		u, err := url.Parse(s)
+		if err != nil {
+			continue
+		}
+		host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+		if host != "" {
+			return host
+		}
+	}
+	return ""
 }

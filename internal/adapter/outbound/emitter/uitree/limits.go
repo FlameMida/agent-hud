@@ -8,7 +8,10 @@ import (
 	"io"
 	"strconv"
 	"strings"
-	"unicode/utf8"
+
+	"github.com/rivo/uniseg"
+
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
 )
 
 // Hard ceilings enforced by Codex CLI statusline UiTree parser.
@@ -335,8 +338,10 @@ func encodeElement(enc *jsontext.Encoder, el *element) error {
 	return enc.WriteToken(jsontext.EndObject)
 }
 
-// enforceLimits guarantees the marshaled UiTree satisfies all four Codex hard limits.
-func enforceLimits(root *element, ellipsis string) ([]byte, error) {
+// enforceLimits guarantees the marshaled UiTree satisfies all four Codex hard limits
+// while preserving container roles (zero orphan separators), grapheme boundaries, and
+// width-aware ellipsis placement (final surviving row width <= effWidth when effWidth > 0).
+func enforceLimits(root *element, ellipsis string, effWidth int) ([]byte, error) {
 	if root == nil {
 		return []byte("null"), nil
 	}
@@ -349,40 +354,53 @@ func enforceLimits(root *element, ellipsis string) ([]byte, error) {
 		return raw, nil
 	}
 
-	// 1. Only prune nodes when node count actually exceeds MaxNodes.
+	// 1. Role-aware node pruning when node count exceeds MaxNodes.
 	nodes, _, _ := measureElement(root)
 	if nodes > MaxNodes {
-		pruneExcessNodes(root, MaxNodes-4, ellipsis)
+		pruneExcessNodes(root, MaxNodes, ellipsis, effWidth)
 		if raw, ok := tryMarshalWithinLimits(root); ok {
 			return raw, nil
 		}
 	}
 
-	// 2. Only cap leaf bytes when leaf UTF-8 actually exceeds MaxLeafUTF8Bytes.
+	// 2. Grapheme-safe leaf byte cap when leaf UTF-8 exceeds MaxLeafUTF8Bytes.
 	_, _, leafBytes := measureElement(root)
 	if leafBytes > MaxLeafUTF8Bytes {
 		capLeafBytes(root, MaxLeafUTF8Bytes-64, ellipsis)
+		stripOrphanSeparators(root)
 		if raw, ok := tryMarshalWithinLimits(root); ok {
 			return raw, nil
 		}
 	}
 
-	// 3. Iteratively drop trailing children (penetrating single-child wrapper containers) until JSON fits <= MaxJSONBytes.
+	// 3. Iteratively drop trailing whole segments/rows (stripping adjacent separators) until JSON <= MaxJSONBytes.
+	dropped := false
 	for attempt := 0; attempt < MaxNodes*2; attempt++ {
 		if !dropLastLeafOrRow(root) {
 			break
 		}
+		dropped = true
+		stripOrphanSeparators(root)
 		if raw, ok := tryMarshalWithinLimits(root); ok {
+			if dropped {
+				applyWidthAwareEllipsis(root, ellipsis, effWidth)
+				if rawEll, okEll := tryMarshalWithinLimits(root); okEll {
+					return rawEll, nil
+				}
+			}
 			return raw, nil
 		}
 	}
 
-	// 4. Ultimate failsafe: flatten to a single truncated plain string (1 node, depth 0).
+	// 4. Ultimate failsafe: flatten to a single grapheme-truncated plain string (1 node, depth 0).
 	flat := strings.TrimSpace(flattenText(root))
 	if flat == "" {
 		return []byte("null"), nil
 	}
 	flat = truncateUTF8Bytes(flat, 4096, ellipsis)
+	if effWidth > 0 {
+		flat = layout.TruncateVisible(flat, effWidth, ellipsis)
+	}
 	raw, err := json.Marshal(flat)
 	if err != nil {
 		return []byte("null"), nil
@@ -391,6 +409,9 @@ func enforceLimits(root *element, ellipsis string) ([]byte, error) {
 }
 
 func tryMarshalWithinLimits(root *element) ([]byte, bool) {
+	if root == nil || len(root.Children) == 0 {
+		return nil, false
+	}
 	nodes, depth, leafBytes := measureElement(root)
 	if nodes > MaxNodes || depth > MaxDepth || leafBytes > MaxLeafUTF8Bytes {
 		return nil, false
@@ -402,17 +423,37 @@ func tryMarshalWithinLimits(root *element) ([]byte, bool) {
 	return raw, true
 }
 
-func pruneExcessNodes(root *element, maxNodes int, ellipsis string) {
+func pruneExcessNodes(root *element, maxNodes int, ellipsis string, effWidth int) {
 	if maxNodes < 4 {
 		maxNodes = 4
 	}
 	used := 0
 	truncated := false
+
 	var keepElem func(el *element) *element
 	keepElem = func(el *element) *element {
 		if el == nil {
 			return nil
 		}
+		// Keep atomic units (segment / bar / separator) whole whenever possible.
+		if el.Role == roleSegment || el.Role == roleBar || el.Role == roleSeparator {
+			subNodes, _, _ := measureElement(el)
+			if used+subNodes <= maxNodes {
+				used += subNodes
+				return el
+			}
+			// If this is a separator, never keep partial separator.
+			if el.Role == roleSeparator {
+				truncated = true
+				return nil
+			}
+			// If we already kept something else, drop this whole segment cleanly.
+			if used > 2 {
+				truncated = true
+				return nil
+			}
+		}
+
 		// Need room for this element plus at least 1 child.
 		if used+2 > maxNodes {
 			truncated = true
@@ -420,7 +461,22 @@ func pruneExcessNodes(root *element, maxNodes int, ellipsis string) {
 		}
 		used++
 		var kept []uiChild
-		for _, c := range el.Children {
+		for i := 0; i < len(el.Children); i++ {
+			c := el.Children[i]
+			// Inside a roleSide container, check separator + following segment together so we never leave an orphan separator.
+			if el.Role == roleSide && c.elem != nil && c.elem.Role == roleSeparator {
+				if i+1 < len(el.Children) && el.Children[i+1].elem != nil {
+					sepNodes, _, _ := measureElement(c.elem)
+					nextNodes, _, _ := measureElement(el.Children[i+1].elem)
+					if used+sepNodes+nextNodes > maxNodes {
+						truncated = true
+						break
+					}
+				} else {
+					truncated = true
+					break
+				}
+			}
 			if c.elem != nil {
 				if ke := keepElem(c.elem); ke != nil {
 					kept = append(kept, uiChild{elem: ke})
@@ -436,6 +492,10 @@ func pruneExcessNodes(root *element, maxNodes int, ellipsis string) {
 				kept = append(kept, c)
 			}
 		}
+
+		if el.Role == roleSide {
+			kept = trimTrailingSeparators(kept)
+		}
 		if len(kept) == 0 {
 			used--
 			return nil
@@ -445,10 +505,276 @@ func pruneExcessNodes(root *element, maxNodes int, ellipsis string) {
 	}
 
 	if res := keepElem(root); res != nil && truncated {
-		if used+1 <= MaxNodes {
-			appendEllipsis(root, ellipsis)
+		stripOrphanSeparators(root)
+		applyWidthAwareEllipsis(root, ellipsis, effWidth)
+	}
+}
+
+func trimTrailingSeparators(kids []uiChild) []uiChild {
+	for len(kids) > 0 {
+		last := kids[len(kids)-1]
+		if last.elem != nil && last.elem.Role == roleSeparator {
+			kids = kids[:len(kids)-1]
+			continue
+		}
+		break
+	}
+	for len(kids) > 0 {
+		first := kids[0]
+		if first.elem != nil && first.elem.Role == roleSeparator {
+			kids = kids[1:]
+			continue
+		}
+		break
+	}
+	return kids
+}
+
+func stripOrphanSeparators(el *element) {
+	if el == nil {
+		return
+	}
+	for i := range el.Children {
+		if el.Children[i].elem != nil {
+			stripOrphanSeparators(el.Children[i].elem)
 		}
 	}
+	// Prune any child elements that became empty.
+	var nonEmpty []uiChild
+	for _, c := range el.Children {
+		if c.elem != nil && len(c.elem.Children) == 0 {
+			continue
+		}
+		nonEmpty = append(nonEmpty, c)
+	}
+	if el.Role == roleSide {
+		nonEmpty = trimTrailingSeparators(nonEmpty)
+	}
+	el.Children = nonEmpty
+}
+
+// applyWidthAwareEllipsis places ellipsis on the true last surviving row while keeping
+// that row's logical column width strictly <= effWidth (when effWidth > 0) and truncating
+// strictly on Unicode grapheme boundaries so Emoji/ZWJ clusters are never torn.
+func applyWidthAwareEllipsis(root *element, ellipsis string, effWidth int) {
+	if root == nil {
+		return
+	}
+	targetRow := findLastSurvivingRow(root)
+	if targetRow == nil {
+		return
+	}
+	ellW := layout.MeasureVisibleWidth(ellipsis)
+
+	for attempt := 0; attempt < 32; attempt++ {
+		lastLeaf := findLastTextLeaf(targetRow)
+		if lastLeaf == nil {
+			return
+		}
+		if strings.HasSuffix(*lastLeaf, ellipsis) {
+			if effWidth <= 0 || logicalElemWidth(targetRow) <= effWidth {
+				return
+			}
+		}
+
+		curRowW := logicalElemWidth(targetRow)
+		if effWidth <= 0 || curRowW+ellW <= effWidth {
+			*lastLeaf = *lastLeaf + ellipsis
+			return
+		}
+
+		leafW := layout.MeasureVisibleWidth(*lastLeaf)
+		otherW := curRowW - leafW
+		availForLeaf := effWidth - otherW
+		if availForLeaf >= ellW {
+			prefixBudget := availForLeaf - ellW
+			prefix := truncateGraphemesByWidth(*lastLeaf, prefixBudget)
+			*lastLeaf = prefix + ellipsis
+			return
+		}
+
+		// Preceding segments already consume >= effWidth - ellW; drop the trailing segment + separator and retry.
+		if !dropLastLeafOrRow(targetRow) {
+			// Only one surviving element/segment left (possibly a multi-run roleSegment/roleBar whose
+			// preceding runs already exceed effWidth - ellW): flatten into a single text node and
+			// hard-fit strictly to effWidth so the row width invariant holds unconditionally.
+			flatText := collectPlainText(targetRow)
+			var fitted string
+			if effWidth >= ellW {
+				prefix := truncateGraphemesByWidth(flatText, effWidth-ellW)
+				fitted = prefix + ellipsis
+			} else {
+				fitted = layout.TruncateVisible(flatText, effWidth, ellipsis)
+			}
+			tp := firstTextProps(targetRow)
+			targetRow.Children = []uiChild{{elem: &element{
+				Type:      "text",
+				Role:      roleGeneric,
+				TextProps: tp,
+				Children:  []uiChild{{text: fitted}},
+			}}}
+			return
+		}
+		stripOrphanSeparators(targetRow)
+	}
+}
+
+func collectPlainText(el *element) string {
+	if el == nil {
+		return ""
+	}
+	var sb strings.Builder
+	var walk func(e *element)
+	walk = func(e *element) {
+		if e == nil {
+			return
+		}
+		gap := 0
+		if e.Type == "row" && e.RowProps != nil && e.RowProps.Gap > 0 {
+			gap = e.RowProps.Gap
+		}
+		emitted := 0
+		for _, ch := range e.Children {
+			if ch.elem != nil {
+				if emitted > 0 && gap > 0 {
+					sb.WriteString(strings.Repeat(" ", gap))
+				}
+				walk(ch.elem)
+				emitted++
+			} else if ch.text != "" {
+				if emitted > 0 && gap > 0 {
+					sb.WriteString(strings.Repeat(" ", gap))
+				}
+				sb.WriteString(ch.text)
+				emitted++
+			}
+		}
+	}
+	walk(el)
+	return sb.String()
+}
+
+func firstTextProps(el *element) *textProps {
+	if el == nil {
+		return nil
+	}
+	if el.Type == "text" {
+		if el.TextProps == nil {
+			return nil
+		}
+		cp := *el.TextProps
+		return &cp
+	}
+	for _, ch := range el.Children {
+		if ch.elem != nil {
+			if p := firstTextProps(ch.elem); p != nil {
+				return p
+			}
+		}
+	}
+	return nil
+}
+
+func findLastSurvivingRow(root *element) *element {
+	if root == nil {
+		return nil
+	}
+	if root.Role == roleRoot || root.Type == "col" {
+		for i := len(root.Children) - 1; i >= 0; i-- {
+			if sub := root.Children[i].elem; sub != nil && len(sub.Children) > 0 {
+				return sub
+			}
+		}
+		return nil
+	}
+	return root
+}
+
+func findLastTextLeaf(el *element) *string {
+	if el == nil {
+		return nil
+	}
+	for i := len(el.Children) - 1; i >= 0; i-- {
+		if el.Children[i].elem != nil {
+			if p := findLastTextLeaf(el.Children[i].elem); p != nil {
+				return p
+			}
+		} else {
+			return &el.Children[i].text
+		}
+	}
+	return nil
+}
+
+func logicalElemWidth(el *element) int {
+	if el == nil {
+		return 0
+	}
+	switch el.Type {
+	case "row":
+		gap := 0
+		if el.RowProps != nil {
+			gap = el.RowProps.Gap
+		}
+		total := 0
+		for i, c := range el.Children {
+			if i > 0 {
+				total += gap
+			}
+			if c.elem != nil {
+				total += logicalElemWidth(c.elem)
+			} else {
+				total += layout.MeasureVisibleWidth(c.text)
+			}
+		}
+		return total
+	case "col":
+		best := 0
+		for _, c := range el.Children {
+			w := 0
+			if c.elem != nil {
+				w = logicalElemWidth(c.elem)
+			} else {
+				w = layout.MeasureVisibleWidth(c.text)
+			}
+			if w > best {
+				best = w
+			}
+		}
+		return best
+	default:
+		var sb strings.Builder
+		var collect func(*element)
+		collect = func(n *element) {
+			for _, c := range n.Children {
+				if c.elem != nil {
+					collect(c.elem)
+				} else {
+					sb.WriteString(c.text)
+				}
+			}
+		}
+		collect(el)
+		return layout.MeasureVisibleWidth(sb.String())
+	}
+}
+
+func truncateGraphemesByWidth(s string, maxCols int) string {
+	if maxCols <= 0 || s == "" {
+		return ""
+	}
+	g := uniseg.NewGraphemes(s)
+	var b strings.Builder
+	w := 0
+	for g.Next() {
+		cw := g.Width()
+		if w+cw > maxCols {
+			break
+		}
+		b.WriteString(g.Str())
+		w += cw
+	}
+	return b.String()
 }
 
 func capLeafBytes(root *element, budget int, ellipsis string) {
@@ -484,6 +810,9 @@ func capLeafBytes(root *element, budget int, ellipsis string) {
 				break
 			}
 		}
+		if el.Role == roleSide {
+			kept = trimTrailingSeparators(kept)
+		}
 		if len(kept) == 0 {
 			return nil
 		}
@@ -498,64 +827,26 @@ func dropLastLeafOrRow(el *element) bool {
 		return false
 	}
 	last := el.Children[len(el.Children)-1]
-	// Descend into container children even when len(sub.Children) == 1 (e.g. col -> [row0] -> [leftRow])
-	// so large link lists inside nested rows are trimmed instead of collapsing the whole tree to plain text.
-	if sub := last.elem; sub != nil && (sub.Type == "col" || sub.Type == "row") && len(sub.Children) > 0 {
+	// Descend into structural containers (root/row/side) to drop whole trailing segments rather than collapsing the tree.
+	if sub := last.elem; sub != nil && (sub.Type == "col" || (sub.Type == "row" && sub.Role != roleSegment && sub.Role != roleBar)) && len(sub.Children) > 0 {
 		if dropLastLeafOrRow(sub) {
 			if len(sub.Children) == 0 {
 				el.Children = el.Children[:len(el.Children)-1]
+				if el.Role == roleSide {
+					el.Children = trimTrailingSeparators(el.Children)
+				}
 			}
 			return true
 		}
 	}
 	if len(el.Children) > 1 {
 		el.Children = el.Children[:len(el.Children)-1]
+		if el.Role == roleSide {
+			el.Children = trimTrailingSeparators(el.Children)
+		}
 		return true
 	}
 	return false
-}
-
-func appendEllipsis(el *element, ellipsis string) {
-	if el == nil {
-		return
-	}
-	target := findEllipsisRow(el)
-	if target != nil {
-		target.Children = append(target.Children, uiChild{text: ellipsis})
-	}
-}
-
-// findEllipsisRow locates the deepest trailing content row (without justify="between" or outer multi-row gap)
-// so appending an ellipsis never breaks two-column alignment or inserts bogus gaps.
-func findEllipsisRow(el *element) *element {
-	if el == nil {
-		return nil
-	}
-	if el.Type == "col" {
-		for i := len(el.Children) - 1; i >= 0; i-- {
-			if sub := el.Children[i].elem; sub != nil {
-				if found := findEllipsisRow(sub); found != nil {
-					return found
-				}
-			}
-		}
-		return nil
-	}
-	if el.Type == "row" {
-		rp := el.RowProps
-		// If this row wraps child rows (justify="between" or legacy multi-row gap > 0), descend into the last child row.
-		if rp != nil && (rp.Justify != "" || rp.Gap > 0) {
-			for i := len(el.Children) - 1; i >= 0; i-- {
-				if sub := el.Children[i].elem; sub != nil && sub.Type == "row" {
-					if found := findEllipsisRow(sub); found != nil {
-						return found
-					}
-				}
-			}
-		}
-		return el
-	}
-	return nil
 }
 
 func flattenText(root *element) string {
@@ -566,7 +857,7 @@ func flattenText(root *element) string {
 			return
 		}
 		for i, c := range el.Children {
-			if i > 0 && (el.Type == "col" || el.Type == "row") {
+			if i > 0 && (el.Type == "col" || (el.Type == "row" && el.RowProps != nil && el.RowProps.Gap > 0)) {
 				if b.Len() > 0 && !strings.HasSuffix(b.String(), " ") {
 					b.WriteByte(' ')
 				}
@@ -582,6 +873,8 @@ func flattenText(root *element) string {
 	return b.String()
 }
 
+// truncateUTF8Bytes truncates s to at most maxBytes UTF-8 bytes strictly on Unicode grapheme
+// boundaries (never tearing multi-rune Emoji/ZWJ clusters).
 func truncateUTF8Bytes(s string, maxBytes int, ellipsis string) string {
 	if maxBytes <= 0 {
 		return ""
@@ -590,23 +883,26 @@ func truncateUTF8Bytes(s string, maxBytes int, ellipsis string) string {
 		return s
 	}
 	if maxBytes <= len(ellipsis) {
-		return truncateRawUTF8(s, maxBytes)
+		return truncateGraphemesByBytes(s, maxBytes)
 	}
-	return truncateRawUTF8(s, maxBytes-len(ellipsis)) + ellipsis
+	return truncateGraphemesByBytes(s, maxBytes-len(ellipsis)) + ellipsis
 }
 
-func truncateRawUTF8(s string, maxBytes int) string {
+func truncateGraphemesByBytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || s == "" {
+		return ""
+	}
 	if len(s) <= maxBytes {
 		return s
 	}
-	cut := 0
-	for i := 0; i < len(s); {
-		_, size := utf8.DecodeRuneInString(s[i:])
-		if i+size > maxBytes {
+	g := uniseg.NewGraphemes(s)
+	var b strings.Builder
+	for g.Next() {
+		cluster := g.Str()
+		if b.Len()+len(cluster) > maxBytes {
 			break
 		}
-		i += size
-		cut = i
+		b.WriteString(cluster)
 	}
-	return s[:cut]
+	return b.String()
 }

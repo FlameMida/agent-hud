@@ -31,6 +31,14 @@ func NewCollector(cache port.CacheStore) *Collector {
 	}
 }
 
+// WithCacheStore returns a lightweight workspace Collector view backed by store.
+func (c *Collector) WithCacheStore(store port.CacheStore) port.Collector {
+	return &Collector{
+		cache: store,
+		ttl:   c.ttl,
+	}
+}
+
 func (c *Collector) Name() string         { return "workspace" }
 func (c *Collector) RequiredBy() []string { return []string{"environment", "mcp"} }
 
@@ -41,13 +49,32 @@ type cachedWorkspaceInfo struct {
 }
 
 // Collect populates workspace rule file counts, hooks, and MCP server counts (2s cached).
-func (c *Collector) Collect(_ context.Context, state *hud.CanonicalState) error {
+func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) error {
+	_, _ = c.CollectWithStatus(ctx, state)
+	return nil
+}
+
+// CollectWithStatus executes lightweight workspace inspection and classifies status for SWR.
+func (c *Collector) CollectWithStatus(ctx context.Context, state *hud.CanonicalState) (port.CollectStatus, error) {
 	if state == nil {
-		return nil
+		return port.CollectStatusEmptyOrUnsupported, nil
 	}
-	cwd := strings.TrimSpace(state.Workspace.CWD)
-	if cwd == "" {
-		return nil
+	if ctx != nil && ctx.Err() != nil {
+		return port.CollectStatusCanceled, nil
+	}
+	if strings.TrimSpace(state.Workspace.CWD) == "" {
+		return port.CollectStatusEmptyOrUnsupported, nil
+	}
+	cwd := state.Workspace.CWD
+	if !filepath.IsAbs(cwd) {
+		if abs, err := filepath.Abs(cwd); err == nil {
+			cwd = abs
+		}
+	} else {
+		cwd = filepath.Clean(cwd)
+	}
+	if _, err := os.Stat(cwd); err != nil {
+		return port.CollectStatusEmptyOrUnsupported, nil
 	}
 
 	var info cachedWorkspaceInfo
@@ -62,7 +89,7 @@ func (c *Collector) Collect(_ context.Context, state *hud.CanonicalState) error 
 
 	if !hit {
 		info = scanWorkspace(cwd)
-		if c.cache != nil {
+		if c.cache != nil && (ctx == nil || ctx.Err() == nil) {
 			if encoded, err := json.Marshal(info); err == nil {
 				_ = c.cache.WriteAtomic(cacheBucketWorkspace, cwd, encoded)
 			}
@@ -82,8 +109,10 @@ func (c *Collector) Collect(_ context.Context, state *hud.CanonicalState) error 
 		}
 		state.MCP.ServerCount = info.MCPServers
 	}
-	return nil
+	return port.CollectStatusOK, nil
 }
+
+var _ port.StatusCollector = (*Collector)(nil)
 
 func scanWorkspace(cwd string) cachedWorkspaceInfo {
 	var info cachedWorkspaceInfo

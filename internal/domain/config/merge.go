@@ -2,18 +2,83 @@ package config
 
 import "sort"
 
-// SecurityWarning reports a blocked unsafe configuration entry (e.g., workspace customSegments).
+// SecurityWarning reports a blocked unsafe configuration entry (e.g., workspace customSegments
+// or workspace attempts to relax global offline/auto-refresh restrictions).
 type SecurityWarning struct {
 	SourcePath string `json:"sourcePath,omitempty"`
 	BlockedKey string `json:"blockedKey"`
 	Reason     string `json:"reason"`
 }
 
-const blockedCustomCmdReason = "workspace .agent-hud.jsonc cannot define or override customSegments executable commands"
+const (
+	blockedCustomCmdReason        = "workspace .agent-hud.jsonc cannot define or override customSegments executable commands"
+	blockedRelaxOfflineReason     = "workspace .agent-hud.jsonc cannot relax global offline mode"
+	blockedRelaxPricingReason     = "workspace .agent-hud.jsonc cannot re-enable globally disabled pricing.autoRefresh"
+	blockedRelaxAgyAutoSyncReason = "workspace .agent-hud.jsonc cannot re-enable globally disabled quota.agyAutoSync"
+)
+
+type globalNetRestrictions struct {
+	offline         bool
+	pricingDisabled bool
+	agyDisabled     bool
+}
+
+func computeNetRestrictions(root, host Profile) globalNetRestrictions {
+	offline := boolPtrTrue(root.Behavior.Offline) || boolPtrTrue(host.Behavior.Offline)
+	return globalNetRestrictions{
+		offline:         offline,
+		pricingDisabled: offline || boolPtrFalse(root.Pricing.AutoRefresh) || boolPtrFalse(host.Pricing.AutoRefresh),
+		agyDisabled:     offline || boolPtrFalse(root.Quota.AgyAutoSync) || boolPtrFalse(host.Quota.AgyAutoSync),
+	}
+}
+
+// ApplyGlobalProfile overlays a trusted global configuration onto a preset base profile,
+// preserving all global fields including customSegments, pricing, quota, behavior, and hostOverrides.
+func ApplyGlobalProfile(base, global Profile) Profile {
+	out := cloneProfile(base)
+	overlayProfileFields(&out, global)
+	if len(global.CustomSegments) > 0 {
+		if out.CustomSegments == nil {
+			out.CustomSegments = make(map[string]CustomSegmentSpec, len(global.CustomSegments))
+		}
+		for k, v := range global.CustomSegments {
+			out.CustomSegments[k] = v
+		}
+	}
+	if len(global.HostOverrides) > 0 {
+		if out.HostOverrides == nil {
+			out.HostOverrides = make(map[string]*Profile, len(global.HostOverrides))
+		}
+		hosts := make([]string, 0, len(global.HostOverrides))
+		for h := range global.HostOverrides {
+			hosts = append(hosts, h)
+		}
+		sort.Strings(hosts)
+		for _, h := range hosts {
+			ov := global.HostOverrides[h]
+			if ov == nil {
+				continue
+			}
+			if existing, ok := out.HostOverrides[h]; ok && existing != nil {
+				combined := ApplyGlobalProfile(*existing, *ov)
+				out.HostOverrides[h] = &combined
+			} else {
+				cp := cloneProfile(*ov)
+				out.HostOverrides[h] = &cp
+			}
+		}
+	}
+	return out
+}
 
 // MergeWorkspaceOverlay merges safe workspace settings onto global Profile while stripping
-// any workspace-defined customSegments commands and emitting deterministic SecurityWarnings.
+// any workspace-defined customSegments commands and blocking any workspace attempt (root or
+// hostOverrides.<host>) to relax global offline or auto-refresh restrictions.
 func MergeWorkspaceOverlay(global, workspace Profile, hasWorkspaceCustomCmds bool) (Profile, []SecurityWarning) {
+	return mergeWorkspaceWithRestrictions(global, workspace, hasWorkspaceCustomCmds, computeNetRestrictions(global, Profile{}), "")
+}
+
+func mergeWorkspaceWithRestrictions(global, workspace Profile, hasWorkspaceCustomCmds bool, restrict globalNetRestrictions, keyPrefix string) (Profile, []SecurityWarning) {
 	merged := cloneProfile(global)
 	var warnings []SecurityWarning
 
@@ -26,89 +91,48 @@ func MergeWorkspaceOverlay(global, workspace Profile, hasWorkspaceCustomCmds boo
 		sort.Strings(keys)
 		for _, k := range keys {
 			warnings = append(warnings, SecurityWarning{
-				BlockedKey: "customSegments." + k,
+				BlockedKey: keyPrefix + "customSegments." + k,
 				Reason:     blockedCustomCmdReason,
 			})
 		}
 	} else if hasWorkspaceCustomCmds {
 		warnings = append(warnings, SecurityWarning{
-			BlockedKey: "customSegments",
+			BlockedKey: keyPrefix + "customSegments",
 			Reason:     blockedCustomCmdReason,
 		})
 	}
 
-	// 2. Overlay safe workspace fields.
-	if workspace.Preset != "" {
-		merged.Preset = workspace.Preset
-		if base, err := PresetProfile(workspace.Preset); err == nil && len(workspace.Layout.Rows) == 0 {
-			merged.Layout.Rows = cloneRows(base.Layout.Rows)
-			if workspace.Layout.Narrow.HideSegments == nil && len(workspace.Layout.Narrow.Rows) == 0 {
-				merged.Layout.Narrow.HideSegments = cloneStringSlice(base.Layout.Narrow.HideSegments)
-			}
-		}
+	// 2. Sanitize workspace network toggles against global restrictions (strict monotonic tightening).
+	wsCopy := cloneProfile(workspace)
+	wsCopy.CustomSegments = nil
+	wsCopy.HostOverrides = nil
+
+	if restrict.offline && boolPtrFalse(wsCopy.Behavior.Offline) {
+		wsCopy.Behavior.Offline = nil
+		warnings = append(warnings, SecurityWarning{
+			BlockedKey: keyPrefix + "behavior.offline",
+			Reason:     blockedRelaxOfflineReason,
+		})
 	}
-	if workspace.Locale != "" {
-		merged.Locale = workspace.Locale
+	if restrict.pricingDisabled && boolPtrTrue(wsCopy.Pricing.AutoRefresh) {
+		wsCopy.Pricing.AutoRefresh = nil
+		warnings = append(warnings, SecurityWarning{
+			BlockedKey: keyPrefix + "pricing.autoRefresh",
+			Reason:     blockedRelaxPricingReason,
+		})
 	}
-	if workspace.HUDLocale != "" {
-		merged.HUDLocale = workspace.HUDLocale
-	}
-	if len(workspace.Layout.Rows) > 0 {
-		merged.Layout.Rows = cloneRows(workspace.Layout.Rows)
-	}
-	if workspace.Layout.HorizontalPadding > 0 {
-		merged.Layout.HorizontalPadding = workspace.Layout.HorizontalPadding
-	}
-	if workspace.Layout.Narrow.Breakpoint > 0 {
-		merged.Layout.Narrow.Breakpoint = workspace.Layout.Narrow.Breakpoint
-	}
-	if len(workspace.Layout.Narrow.Rows) > 0 {
-		merged.Layout.Narrow.Rows = cloneRows(workspace.Layout.Narrow.Rows)
-	}
-	if workspace.Layout.Narrow.HideSegments != nil {
-		merged.Layout.Narrow.HideSegments = cloneStringSlice(workspace.Layout.Narrow.HideSegments)
+	if restrict.agyDisabled && boolPtrTrue(wsCopy.Quota.AgyAutoSync) {
+		wsCopy.Quota.AgyAutoSync = nil
+		warnings = append(warnings, SecurityWarning{
+			BlockedKey: keyPrefix + "quota.agyAutoSync",
+			Reason:     blockedRelaxAgyAutoSyncReason,
+		})
 	}
 
-	// Metrics
-	merged.Metrics.Default = mergeMetricSpec(merged.Metrics.Default, workspace.Metrics.Default)
-	if len(workspace.Metrics.Modules) > 0 {
-		if merged.Metrics.Modules == nil {
-			merged.Metrics.Modules = make(map[string]MetricDisplaySpec, len(workspace.Metrics.Modules))
-		}
-		for mod, spec := range workspace.Metrics.Modules {
-			merged.Metrics.Modules[mod] = mergeMetricSpec(merged.Metrics.Modules[mod], spec)
-		}
-	}
+	// 3. Overlay safe fields.
+	overlayProfileFields(&merged, wsCopy)
 
-	// Theme
-	if workspace.Theme.Icons != "" {
-		merged.Theme.Icons = workspace.Theme.Icons
-	}
-	if workspace.Theme.Separator != "" {
-		merged.Theme.Separator = workspace.Theme.Separator
-	}
-	mergeColors(&merged.Theme.Colors, workspace.Theme.Colors)
-
-	// Thresholds
-	mergeThresholds(&merged.Thresholds, workspace.Thresholds)
-
-	// Cost
-	if workspace.Cost.Currency != "" {
-		merged.Cost.Currency = workspace.Cost.Currency
-	}
-	if workspace.Cost.FXRateCNY > 0 {
-		merged.Cost.FXRateCNY = workspace.Cost.FXRateCNY
-	}
-	if workspace.Cost.ShowDaily != nil {
-		v := *workspace.Cost.ShowDaily
-		merged.Cost.ShowDaily = &v
-	}
-	if workspace.Cost.ShowWeekly != nil {
-		v := *workspace.Cost.ShowWeekly
-		merged.Cost.ShowWeekly = &v
-	}
-
-	// Host overrides (recursively stripping any nested customSegments).
+	// 4. Host overrides (recursively stripping nested customSegments and blocking network relaxations).
 	if len(workspace.HostOverrides) > 0 {
 		if merged.HostOverrides == nil {
 			merged.HostOverrides = make(map[string]*Profile, len(workspace.HostOverrides))
@@ -123,55 +147,250 @@ func MergeWorkspaceOverlay(global, workspace Profile, hasWorkspaceCustomCmds boo
 			if ov == nil {
 				continue
 			}
-			sanitized, nestedWarns := stripCustomSegmentsRecursive(*ov, "hostOverrides."+h)
-			warnings = append(warnings, nestedWarns...)
+			var existingGlobalHost Profile
 			if existing, ok := merged.HostOverrides[h]; ok && existing != nil {
-				combined, combWarns := MergeWorkspaceOverlay(*existing, sanitized, false)
-				warnings = append(warnings, combWarns...)
-				merged.HostOverrides[h] = &combined
-			} else {
-				merged.HostOverrides[h] = &sanitized
+				existingGlobalHost = *existing
 			}
+			hostRestrict := globalNetRestrictions{
+				offline:         restrict.offline || boolPtrTrue(existingGlobalHost.Behavior.Offline),
+				pricingDisabled: restrict.pricingDisabled || boolPtrTrue(existingGlobalHost.Behavior.Offline) || boolPtrFalse(existingGlobalHost.Pricing.AutoRefresh),
+				agyDisabled:     restrict.agyDisabled || boolPtrTrue(existingGlobalHost.Behavior.Offline) || boolPtrFalse(existingGlobalHost.Quota.AgyAutoSync),
+			}
+			combined, hostWarns := mergeWorkspaceWithRestrictions(
+				existingGlobalHost,
+				*ov,
+				false,
+				hostRestrict,
+				keyPrefix+"hostOverrides."+h+".",
+			)
+			warnings = append(warnings, hostWarns...)
+			merged.HostOverrides[h] = &combined
 		}
 	}
 
 	return merged, warnings
 }
 
-func stripCustomSegmentsRecursive(p Profile, prefix string) (Profile, []SecurityWarning) {
-	cp := cloneProfile(p)
-	var warnings []SecurityWarning
-	if len(cp.CustomSegments) > 0 {
-		ckeys := make([]string, 0, len(cp.CustomSegments))
-		for ck := range cp.CustomSegments {
-			ckeys = append(ckeys, ck)
-		}
-		sort.Strings(ckeys)
-		for _, ck := range ckeys {
-			warnings = append(warnings, SecurityWarning{
-				BlockedKey: prefix + ".customSegments." + ck,
-				Reason:     blockedCustomCmdReason,
-			})
-		}
-		cp.CustomSegments = nil
-	}
-	if len(cp.HostOverrides) > 0 {
-		hosts := make([]string, 0, len(cp.HostOverrides))
-		for h := range cp.HostOverrides {
-			hosts = append(hosts, h)
-		}
-		sort.Strings(hosts)
-		for _, h := range hosts {
-			inner := cp.HostOverrides[h]
-			if inner == nil {
-				continue
+func overlayProfileFields(dst *Profile, src Profile) {
+	if src.Preset != "" {
+		dst.Preset = src.Preset
+		if base, err := PresetProfile(src.Preset); err == nil && len(src.Layout.Rows) == 0 {
+			dst.Layout.Rows = cloneRows(base.Layout.Rows)
+			if src.Layout.Narrow.HideSegments == nil && len(src.Layout.Narrow.Rows) == 0 {
+				dst.Layout.Narrow.HideSegments = cloneStringSlice(base.Layout.Narrow.HideSegments)
 			}
-			cleaned, innerWarns := stripCustomSegmentsRecursive(*inner, prefix+".hostOverrides."+h)
-			warnings = append(warnings, innerWarns...)
-			cp.HostOverrides[h] = &cleaned
 		}
 	}
-	return cp, warnings
+	if src.Locale != "" {
+		dst.Locale = src.Locale
+	}
+	if src.HUDLocale != "" {
+		dst.HUDLocale = src.HUDLocale
+	}
+	if len(src.Layout.Rows) > 0 {
+		dst.Layout.Rows = cloneRows(src.Layout.Rows)
+	}
+	if src.Layout.HorizontalPadding > 0 {
+		dst.Layout.HorizontalPadding = src.Layout.HorizontalPadding
+	}
+	if src.Layout.PaddingLeft != nil {
+		v := *src.Layout.PaddingLeft
+		dst.Layout.PaddingLeft = &v
+	}
+	if src.Layout.PaddingRight != nil {
+		v := *src.Layout.PaddingRight
+		dst.Layout.PaddingRight = &v
+	}
+	if src.Layout.PaddingTop != nil {
+		v := *src.Layout.PaddingTop
+		dst.Layout.PaddingTop = &v
+	}
+	if src.Layout.RowGap != nil {
+		v := *src.Layout.RowGap
+		dst.Layout.RowGap = &v
+	}
+	if src.Layout.AlignMode != "" {
+		dst.Layout.AlignMode = src.Layout.AlignMode
+	}
+	if src.Layout.MinGap != nil {
+		v := *src.Layout.MinGap
+		dst.Layout.MinGap = &v
+	}
+	if src.Layout.Path.Style != "" {
+		dst.Layout.Path.Style = src.Layout.Path.Style
+	}
+	if src.Layout.Path.Depth != nil {
+		v := *src.Layout.Path.Depth
+		dst.Layout.Path.Depth = &v
+	}
+	if src.Layout.Path.MaxLength != nil {
+		v := *src.Layout.Path.MaxLength
+		dst.Layout.Path.MaxLength = &v
+	}
+	if src.Layout.Narrow.Breakpoint > 0 {
+		dst.Layout.Narrow.Breakpoint = src.Layout.Narrow.Breakpoint
+	}
+	if len(src.Layout.Narrow.Rows) > 0 {
+		dst.Layout.Narrow.Rows = cloneRows(src.Layout.Narrow.Rows)
+	}
+	if src.Layout.Narrow.HideSegments != nil {
+		dst.Layout.Narrow.HideSegments = cloneStringSlice(src.Layout.Narrow.HideSegments)
+	}
+
+	// Metrics
+	dst.Metrics.Default = mergeMetricSpec(dst.Metrics.Default, src.Metrics.Default)
+	if len(src.Metrics.Modules) > 0 {
+		if dst.Metrics.Modules == nil {
+			dst.Metrics.Modules = make(map[string]MetricDisplaySpec, len(src.Metrics.Modules))
+		}
+		for mod, spec := range src.Metrics.Modules {
+			dst.Metrics.Modules[mod] = mergeMetricSpec(dst.Metrics.Modules[mod], spec)
+		}
+	}
+
+	// Theme
+	if src.Theme.Name != "" {
+		dst.Theme.Name = src.Theme.Name
+	}
+	if src.Theme.Icons != "" {
+		dst.Theme.Icons = src.Theme.Icons
+	}
+	if src.Theme.Separator != "" {
+		dst.Theme.Separator = src.Theme.Separator
+	}
+	mergeColors(&dst.Theme.Colors, src.Theme.Colors)
+
+	// Thresholds
+	mergeThresholds(&dst.Thresholds, src.Thresholds)
+
+	// Cost
+	if src.Cost.Currency != "" {
+		dst.Cost.Currency = src.Cost.Currency
+	}
+	if src.Cost.FXRateCNY > 0 {
+		dst.Cost.FXRateCNY = src.Cost.FXRateCNY
+	}
+	if src.Cost.ShowDaily != nil {
+		v := *src.Cost.ShowDaily
+		dst.Cost.ShowDaily = &v
+	}
+	if src.Cost.ShowWeekly != nil {
+		v := *src.Cost.ShowWeekly
+		dst.Cost.ShowWeekly = &v
+	}
+	if src.Cost.Source != "" {
+		dst.Cost.Source = src.Cost.Source
+	}
+
+	// Behavior
+	if src.Behavior.ActivityRetentionSec != nil {
+		v := *src.Behavior.ActivityRetentionSec
+		dst.Behavior.ActivityRetentionSec = &v
+	}
+	if src.Behavior.Offline != nil {
+		v := *src.Behavior.Offline
+		dst.Behavior.Offline = &v
+	}
+
+	// Pricing & Quota
+	mergePricingSpec(&dst.Pricing, src.Pricing)
+	mergeQuotaSpec(&dst.Quota, src.Quota)
+}
+
+func clonePricingOverrideSpec(src PricingOverrideSpec) PricingOverrideSpec {
+	var out PricingOverrideSpec
+	if src.Input != nil {
+		v := *src.Input
+		out.Input = &v
+	}
+	if src.Output != nil {
+		v := *src.Output
+		out.Output = &v
+	}
+	if src.CacheRead != nil {
+		v := *src.CacheRead
+		out.CacheRead = &v
+	}
+	if src.CacheWrite5m != nil {
+		v := *src.CacheWrite5m
+		out.CacheWrite5m = &v
+	}
+	if src.CacheWrite1h != nil {
+		v := *src.CacheWrite1h
+		out.CacheWrite1h = &v
+	}
+	if src.ContextWindow != nil {
+		v := *src.ContextWindow
+		out.ContextWindow = &v
+	}
+	return out
+}
+
+func mergePricingOverrideSpec(dst, src PricingOverrideSpec) PricingOverrideSpec {
+	out := clonePricingOverrideSpec(dst)
+	if src.Input != nil {
+		v := *src.Input
+		out.Input = &v
+	}
+	if src.Output != nil {
+		v := *src.Output
+		out.Output = &v
+	}
+	if src.CacheRead != nil {
+		v := *src.CacheRead
+		out.CacheRead = &v
+	}
+	if src.CacheWrite5m != nil {
+		v := *src.CacheWrite5m
+		out.CacheWrite5m = &v
+	}
+	if src.CacheWrite1h != nil {
+		v := *src.CacheWrite1h
+		out.CacheWrite1h = &v
+	}
+	if src.ContextWindow != nil {
+		v := *src.ContextWindow
+		out.ContextWindow = &v
+	}
+	return out
+}
+
+func mergePricingSpec(dst *PricingSpec, src PricingSpec) {
+	if src.AutoRefresh != nil {
+		v := *src.AutoRefresh
+		dst.AutoRefresh = &v
+	}
+	if src.RefreshHours != nil {
+		v := *src.RefreshHours
+		dst.RefreshHours = &v
+	}
+	if len(src.Overrides) > 0 {
+		if dst.Overrides == nil {
+			dst.Overrides = make(map[string]PricingOverrideSpec, len(src.Overrides))
+		}
+		for k, v := range src.Overrides {
+			dst.Overrides[k] = mergePricingOverrideSpec(dst.Overrides[k], v)
+		}
+	}
+	if len(src.ChannelMultipliers) > 0 {
+		if dst.ChannelMultipliers == nil {
+			dst.ChannelMultipliers = make(map[string]float64, len(src.ChannelMultipliers))
+		}
+		for k, v := range src.ChannelMultipliers {
+			dst.ChannelMultipliers[k] = v
+		}
+	}
+}
+
+func mergeQuotaSpec(dst *QuotaSpec, src QuotaSpec) {
+	if src.AgyAutoSync != nil {
+		v := *src.AgyAutoSync
+		dst.AgyAutoSync = &v
+	}
+	if src.AgySyncCooldownSec != nil {
+		v := *src.AgySyncCooldownSec
+		dst.AgySyncCooldownSec = &v
+	}
 }
 
 func cloneProfile(p Profile) Profile {
@@ -180,6 +399,34 @@ func cloneProfile(p Profile) Profile {
 	out.Layout.Narrow.Rows = cloneRows(p.Layout.Narrow.Rows)
 	if p.Layout.Narrow.HideSegments != nil {
 		out.Layout.Narrow.HideSegments = cloneStringSlice(p.Layout.Narrow.HideSegments)
+	}
+	if p.Layout.PaddingLeft != nil {
+		v := *p.Layout.PaddingLeft
+		out.Layout.PaddingLeft = &v
+	}
+	if p.Layout.PaddingRight != nil {
+		v := *p.Layout.PaddingRight
+		out.Layout.PaddingRight = &v
+	}
+	if p.Layout.PaddingTop != nil {
+		v := *p.Layout.PaddingTop
+		out.Layout.PaddingTop = &v
+	}
+	if p.Layout.RowGap != nil {
+		v := *p.Layout.RowGap
+		out.Layout.RowGap = &v
+	}
+	if p.Layout.MinGap != nil {
+		v := *p.Layout.MinGap
+		out.Layout.MinGap = &v
+	}
+	if p.Layout.Path.Depth != nil {
+		v := *p.Layout.Path.Depth
+		out.Layout.Path.Depth = &v
+	}
+	if p.Layout.Path.MaxLength != nil {
+		v := *p.Layout.Path.MaxLength
+		out.Layout.Path.MaxLength = &v
 	}
 	if p.Metrics.Modules != nil {
 		out.Metrics.Modules = make(map[string]MetricDisplaySpec, len(p.Metrics.Modules))
@@ -194,6 +441,42 @@ func cloneProfile(p Profile) Profile {
 	if p.Cost.ShowWeekly != nil {
 		v := *p.Cost.ShowWeekly
 		out.Cost.ShowWeekly = &v
+	}
+	if p.Behavior.ActivityRetentionSec != nil {
+		v := *p.Behavior.ActivityRetentionSec
+		out.Behavior.ActivityRetentionSec = &v
+	}
+	if p.Behavior.Offline != nil {
+		v := *p.Behavior.Offline
+		out.Behavior.Offline = &v
+	}
+	if p.Pricing.AutoRefresh != nil {
+		v := *p.Pricing.AutoRefresh
+		out.Pricing.AutoRefresh = &v
+	}
+	if p.Pricing.RefreshHours != nil {
+		v := *p.Pricing.RefreshHours
+		out.Pricing.RefreshHours = &v
+	}
+	if p.Pricing.Overrides != nil {
+		out.Pricing.Overrides = make(map[string]PricingOverrideSpec, len(p.Pricing.Overrides))
+		for k, v := range p.Pricing.Overrides {
+			out.Pricing.Overrides[k] = clonePricingOverrideSpec(v)
+		}
+	}
+	if p.Pricing.ChannelMultipliers != nil {
+		out.Pricing.ChannelMultipliers = make(map[string]float64, len(p.Pricing.ChannelMultipliers))
+		for k, v := range p.Pricing.ChannelMultipliers {
+			out.Pricing.ChannelMultipliers[k] = v
+		}
+	}
+	if p.Quota.AgyAutoSync != nil {
+		v := *p.Quota.AgyAutoSync
+		out.Quota.AgyAutoSync = &v
+	}
+	if p.Quota.AgySyncCooldownSec != nil {
+		v := *p.Quota.AgySyncCooldownSec
+		out.Quota.AgySyncCooldownSec = &v
 	}
 	if p.CustomSegments != nil {
 		out.CustomSegments = make(map[string]CustomSegmentSpec, len(p.CustomSegments))

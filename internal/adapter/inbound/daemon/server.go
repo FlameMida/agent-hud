@@ -3,6 +3,8 @@ package daemon
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,8 +19,13 @@ import (
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
+	"github.com/FlameMida/agent-hud/internal/app"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
+
+type contextLedgerFlusher interface {
+	FlushWithContext(ctx context.Context, now time.Time) error
+}
 
 const (
 	defaultIdleTimeout       = 15 * time.Second
@@ -33,24 +40,35 @@ const (
 type ServerConfig struct {
 	SocketPath          string
 	CacheDir            string
+	DataDir             string
 	IdleTimeout         time.Duration
+	ShutdownDrainWait   time.Duration
 	Version             string
 	Render              port.RenderUseCase
 	Ledger              port.LedgerStore
+	CostState           port.CostStateStore
+	SWRFlusher          port.Flusher
+	QueueFlushers       []port.Flusher
+	PersistenceErrors   port.PersistenceErrorRecorder
+	StopPeriodicFlush   func()
+	CleanupSockHook     func() error
+	NowFn               func() time.Time
 	Env                 map[string]string
 	MaxConcurrentRender int
 }
 
 // Server serves concurrent NDJSON render/hello/ping requests over a local IPC socket or Windows Named Pipe.
 type Server struct {
-	cfg     ServerConfig
-	started time.Time
+	cfg        ServerConfig
+	started    time.Time
+	instanceID string
 
-	stateMu      sync.Mutex
-	activeConns  int64
-	inFlight     int64
-	shuttingDown bool
-	idleTimer    *time.Timer
+	stateMu           sync.Mutex
+	activeConns       int64
+	inFlight          int64
+	shuttingDown      bool
+	shutdownRequestID string
+	idleTimer         *time.Timer
 
 	activeGauge atomic.Int64
 	renderSem   chan struct{}
@@ -77,20 +95,44 @@ func (s *Server) Run(ctx context.Context) error {
 	if s.cfg.IdleTimeout <= 0 {
 		return fmt.Errorf("idle timeout must be > 0 (got %v)", s.cfg.IdleTimeout)
 	}
-	sockPath := strings.TrimSpace(s.cfg.SocketPath)
-	if sockPath == "" {
+	sockPath := s.cfg.SocketPath
+	if strings.TrimSpace(sockPath) == "" {
 		sockPath = paths.RuntimeSocketPath(s.cfg.Env)
 	}
-	if sockPath == "" {
+	if strings.TrimSpace(sockPath) == "" {
 		return errors.New("cannot resolve daemon socket path")
 	}
 
-	lockDir := strings.TrimSpace(s.cfg.CacheDir)
-	if lockDir == "" {
+	dataDir := s.cfg.DataDir
+	if strings.TrimSpace(dataDir) != "" {
+		binLockPath := filepath.Join(dataDir, "bin", "lifecycle-binary.flock")
+		unlockBin, acq, bErr := paths.TryAcquireSharedLock(binLockPath)
+		if bErr != nil {
+			return fmt.Errorf("acquire binary lifecycle lock: %w", bErr)
+		}
+		if !acq {
+			return port.ErrUninstallInProgress
+		}
+		defer unlockBin()
+	}
+
+	lockDir := s.cfg.CacheDir
+	if strings.TrimSpace(lockDir) == "" {
 		lockDir = filepath.Dir(sockPath)
 	}
-	lockPath := filepath.Join(lockDir, "daemon-start.lock")
+	cacheLockPath := paths.LifecycleCacheLockPath(lockDir)
+	if cacheLockPath != "" {
+		unlockCache, acq, cErr := paths.TryAcquireSharedLock(cacheLockPath)
+		if cErr != nil {
+			return fmt.Errorf("acquire cache lifecycle lock: %w", cErr)
+		}
+		if !acq {
+			return port.ErrUninstallInProgress
+		}
+		defer unlockCache()
+	}
 
+	lockPath := filepath.Join(lockDir, "daemon-start.lock")
 	unlock, err := paths.AcquireFileLock(lockPath, defaultStartupLockStale, defaultStartupLockWait)
 	if err != nil {
 		return fmt.Errorf("acquire daemon startup lock: %w", err)
@@ -102,8 +144,16 @@ func (s *Server) Run(ctx context.Context) error {
 		unlock()
 		return nil
 	}
+	liveLockPath := filepath.Join(lockDir, "daemon-live.lock")
+	unlockLive, liveErr := paths.AcquireFileLock(liveLockPath, 24*time.Hour, defaultStartupLockWait)
+	if liveErr != nil {
+		unlock()
+		return fmt.Errorf("acquire daemon-live.lock: %w", liveErr)
+	}
+
 	if probeRes.StaleSocket {
 		if rmErr := removeStaleSocketPath(sockPath); rmErr != nil {
+			unlockLive()
 			unlock()
 			return fmt.Errorf("clean stale socket %s: %w", sockPath, rmErr)
 		}
@@ -111,6 +161,7 @@ func (s *Server) Run(ctx context.Context) error {
 
 	ln, cleanupSock, err := listenLocal(sockPath)
 	if err != nil {
+		unlockLive()
 		// One last race check in case another instance finished binding just before our listen.
 		if retryRes, _ := Probe(ctx, sockPath, defaultProbeTimeout); retryRes.Running {
 			unlock()
@@ -119,6 +170,9 @@ func (s *Server) Run(ctx context.Context) error {
 		unlock()
 		return fmt.Errorf("listen %s: %w", sockPath, err)
 	}
+	defer unlockLive()
+
+	s.instanceID = newDaemonInstanceID()
 	unlock()
 
 	s.started = time.Now()
@@ -192,11 +246,31 @@ func (s *Server) Run(ctx context.Context) error {
 		go func(c net.Conn) {
 			defer connWG.Done()
 			defer s.onConnClosed()
-			s.handleConn(serveCtx, c)
+			s.handleConn(serveCtx, c, func() {
+				s.stateMu.Lock()
+				s.shuttingDown = true
+				if s.idleTimer != nil {
+					s.idleTimer.Stop()
+				}
+				s.stateMu.Unlock()
+				serveCancel()
+				closeListener()
+			})
 		}(conn)
 	}
 
-	// Bounded graceful drain of in-flight connections.
+	// Strict teardown order:
+	// 1. Stop and join periodic ledger flusher before collecting final persistence errors.
+	if s.cfg.StopPeriodicFlush != nil {
+		s.cfg.StopPeriodicFlush()
+	}
+
+	// 2. Bounded graceful drain of in-flight connections.
+	drainWait := s.cfg.ShutdownDrainWait
+	if drainWait <= 0 {
+		drainWait = defaultShutdownDrainWait
+	}
+	connDrainTimedOut := false
 	drainDone := make(chan struct{})
 	go func() {
 		connWG.Wait()
@@ -204,14 +278,128 @@ func (s *Server) Run(ctx context.Context) error {
 	}()
 	select {
 	case <-drainDone:
-	case <-time.After(defaultShutdownDrainWait):
+	case <-time.After(drainWait):
+		connDrainTimedOut = true
 	}
 
-	// Flush any buffered 30s-throttled ledger updates before exit.
-	if s.cfg.Ledger != nil {
-		_ = s.cfg.Ledger.Flush(time.Now())
+	// 3. Bounded shutdown coordinator: SWR -> queues/snapshots -> CostLedger flush.
+	var drainQueues port.Flusher
+	if len(s.cfg.QueueFlushers) > 0 {
+		drainQueues = app.MultiFlusher(s.cfg.QueueFlushers)
 	}
-	cleanupSock()
+	nowFn := s.cfg.NowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	var flushLedger port.Flusher
+	if s.cfg.Ledger != nil {
+		ledger := s.cfg.Ledger
+		flushLedger = app.FlusherFunc(func(fctx context.Context) error {
+			if cl, ok := ledger.(contextLedgerFlusher); ok {
+				return cl.FlushWithContext(fctx, nowFn())
+			}
+			return ledger.Flush(nowFn())
+		})
+	}
+	s.stateMu.Lock()
+	reqID := s.shutdownRequestID
+	s.stateMu.Unlock()
+	budget := app.DefaultShutdownBudget
+	if isValidShutdownRequestID(reqID) {
+		// Explicit uninstall shutdown allows up to 1.5s bounded flush so 150ms+ drains do not race the queue cap.
+		budget = 1500 * time.Millisecond
+	}
+	sdReport := app.RunShutdownCoordinatorWithResult(budget, s.cfg.SWRFlusher, drainQueues, flushLedger, time.Now)
+
+	// 4. Clean up local socket endpoint and capture any non-ENOENT error.
+	cleanupErr := cleanupSock()
+	if cleanupErr == nil && s.cfg.CleanupSockHook != nil {
+		cleanupErr = s.cfg.CleanupSockHook()
+	}
+	cleanupErrStr := ""
+	if cleanupErr != nil && !errors.Is(cleanupErr, os.ErrNotExist) {
+		cleanupErrStr = cleanupErr.Error()
+	}
+
+	// 5. Snapshot PersistenceErrorTracker and atomically write per-request isolated receipt
+	//    (or daemon-last-shutdown.json for idle/signal exit) BEFORE releasing daemon-live.lock -> L2 -> L1b.
+	pErrs := []string{}
+	if s.cfg.PersistenceErrors != nil {
+		if snap := s.cfg.PersistenceErrors.SnapshotErrors(); len(snap) > 0 {
+			pErrs = snap
+		}
+	}
+	stageErrs := sdReport.Errors
+	if stageErrs == nil {
+		stageErrs = []string{}
+	}
+	normReqID := strings.ToLower(strings.TrimSpace(reqID))
+	receipt := port.DaemonShutdownReceipt{
+		InstanceID:        s.instanceID,
+		PID:               os.Getpid(),
+		RequestID:         normReqID,
+		OK:                sdReport.OK && !connDrainTimedOut && cleanupErrStr == "" && len(pErrs) == 0,
+		TimedOut:          sdReport.TimedOut,
+		Panicked:          sdReport.Panicked,
+		ConnDrainTimedOut: connDrainTimedOut,
+		CleanupSockErr:    cleanupErrStr,
+		StageErrors:       stageErrs,
+		PersistenceErrors: pErrs,
+		CompletedAtUnixMs: time.Now().UTC().UnixMilli(),
+	}
+	_ = writeShutdownReceiptAtomic(receiptPathForRequest(lockDir, normReqID), receipt)
+	return nil
+}
+
+func newDaemonInstanceID() string {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("%d-%d-%s", os.Getpid(), time.Now().UTC().UnixNano(), hex.EncodeToString(b[:]))
+}
+
+func writeShutdownReceiptAtomic(target string, receipt port.DaemonShutdownReceipt) error {
+	if strings.TrimSpace(target) == "" {
+		return nil
+	}
+	encoded, err := json.Marshal(receipt)
+	if err != nil {
+		return err
+	}
+	encoded = append(encoded, '\n')
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(encoded); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		return err
+	}
+	cleanup = false
 	return nil
 }
 
@@ -227,7 +415,7 @@ func (s *Server) onConnClosed() {
 	}
 }
 
-func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
+func (s *Server) handleConn(ctx context.Context, conn net.Conn, triggerShutdown func()) {
 	defer func() { _ = conn.Close() }()
 
 	// Close connection proactively when daemon shuts down so blocked readers unblock cleanly.
@@ -296,16 +484,52 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 				}
 				continue
 			}
-			if wErr := writeJSON(HelloResponse{
+			helloResp := HelloResponse{
 				ID:           req.ID,
 				Type:         "hello_ok",
 				Protocol:     ProtocolVersion,
 				Version:      s.cfg.Version,
 				PID:          os.Getpid(),
-				Capabilities: []string{"render", "ping"},
-			}); wErr != nil {
+				InstanceID:   s.instanceID,
+				Capabilities: []string{"render", "ping", "shutdown"},
+			}
+			if s.cfg.CostState != nil && strings.TrimSpace(req.SessionID) != "" {
+				host := strings.TrimSpace(req.Host)
+				if host == "" {
+					host = "pi"
+				}
+				if cs, ok := s.cfg.CostState.Load(host, strings.TrimSpace(req.SessionID)); ok {
+					helloResp.SessionStateRevision = cs.StateRevision
+					helloResp.SessionSourceGen = cs.SourceGen
+					helloResp.SessionLeafEntryID = cs.LastLeafEntryID
+				}
+			}
+			if wErr := writeJSON(helloResp); wErr != nil {
 				return
 			}
+
+		case "shutdown":
+			reqID := strings.TrimSpace(req.RequestID)
+			if reqID == "" {
+				reqID = strings.TrimSpace(req.ID)
+			}
+			if reqID != "" {
+				s.stateMu.Lock()
+				if s.shutdownRequestID == "" {
+					s.shutdownRequestID = reqID
+				}
+				s.stateMu.Unlock()
+			}
+			// Strictly write and flush OK ACK BEFORE triggering serveCtx cancellation so the
+			// caller reliably observes confirmation while Run() proceeds to drain & Ledger.Flush().
+			_ = writeJSON(OKResponse{
+				ID:   req.ID,
+				Type: "ok",
+			})
+			if triggerShutdown != nil {
+				triggerShutdown()
+			}
+			return
 
 		case "ping":
 			uptime := int64(time.Since(s.started).Seconds())
@@ -389,25 +613,49 @@ func (s *Server) executeRender(ctx context.Context, req Request) RenderResponse 
 	if hostID == "" {
 		hostID = "pi"
 	}
-	effEnv := mergeEnv(s.cfg.Env, req.Env)
-	cwd := strings.TrimSpace(req.CWD)
-	if cwd != "" {
+	effEnv := mergeAllowlistedEnv(s.cfg.Env, req.Env)
+	cwd := ""
+	if strings.TrimSpace(req.CWD) != "" {
+		// Preserve raw non-empty CWD verbatim including legal trailing spaces.
+		cwd = req.CWD
 		if effEnv == nil {
 			effEnv = make(map[string]string, 1)
 		}
 		effEnv["PWD"] = cwd
-	} else if effEnv != nil {
+	} else if effEnv != nil && strings.TrimSpace(effEnv["PWD"]) != "" {
 		cwd = effEnv["PWD"]
 	}
 
-	out, err := s.cfg.Render.Render(renderCtx, port.RenderRequest{
-		HostID:        hostID,
-		RawStdin:      req.Payload,
-		Env:           effEnv,
-		WidthOverride: req.Width,
-		ConfigPath:    req.ConfigPath,
-		CWD:           cwd,
-	})
+	// IPC ConfigPath is NEVER elevated to CLI explicit config trust; monotonic offline tightening
+	// guarantees online clients cannot relax an offline daemon and offline clients stay strictly offline.
+	daemonOffline := isEnvOfflineTruthy(s.cfg.Env)
+	reqOffline := daemonOffline || (req.Offline != nil && *req.Offline)
+	renderReq := port.RenderRequest{
+		HostID:              hostID,
+		RawStdin:            req.Payload,
+		Env:                 effEnv,
+		WidthOverride:       req.Width,
+		ConfigPath:          req.ConfigPath,
+		IsCLIExplicitConfig: false,
+		CWD:                 cwd,
+		Offline:             reqOffline,
+		GatewayHost:         strings.TrimSpace(req.GatewayHost),
+	}
+	var out []byte
+	var err error
+	if rwm, ok := s.cfg.Render.(port.RenderWithMetaUseCase); ok {
+		res, rErr := rwm.RenderWithMeta(renderCtx, renderReq)
+		out = res.Output
+		resp.HudNormalHeight = res.HudNormalHeight
+		resp.HudHasNotice = res.HudHasNotice
+		resp.NextActivityExpiryUnixMs = res.NextActivityExpiryUnixMs
+		resp.SessionStateRevision = res.SessionStateRevision
+		resp.SessionSourceGen = res.SessionSourceGen
+		resp.SessionLeafEntryID = res.SessionLeafEntryID
+		err = rErr
+	} else {
+		out, err = s.cfg.Render.Render(renderCtx, renderReq)
+	}
 	resp.ElapsedMs = time.Since(start).Milliseconds()
 	if err != nil {
 		resp.OK = false
@@ -420,18 +668,40 @@ func (s *Server) executeRender(ctx context.Context, req Request) RenderResponse 
 	return resp
 }
 
-func mergeEnv(base, overlay map[string]string) map[string]string {
+var allowedDaemonEnvKeys = map[string]struct{}{
+	"NO_COLOR":    {},
+	"TERM":        {},
+	"HOME":        {},
+	"USERPROFILE": {},
+	"LINES":       {},
+}
+
+func mergeAllowlistedEnv(base, overlay map[string]string) map[string]string {
 	if len(base) == 0 && len(overlay) == 0 {
 		return nil
 	}
-	merged := make(map[string]string, len(base)+len(overlay))
+	merged := make(map[string]string, len(base)+len(allowedDaemonEnvKeys))
 	for k, v := range base {
 		merged[k] = v
 	}
 	for k, v := range overlay {
-		merged[k] = v
+		if _, allowed := allowedDaemonEnvKeys[k]; allowed {
+			merged[k] = v
+		}
 	}
 	return merged
+}
+
+func isEnvOfflineTruthy(env map[string]string) bool {
+	if len(env) == 0 {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(env["AGENT_HUD_OFFLINE"])) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
 }
 
 // Dial opens a local IPC connection (Unix domain socket on POSIX, Named Pipe on Windows).

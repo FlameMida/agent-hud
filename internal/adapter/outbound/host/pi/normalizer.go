@@ -3,6 +3,7 @@ package pi
 import (
 	"encoding/json"
 	"math"
+	"net/url"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
 )
 
 const defaultWidth = 120
@@ -34,13 +36,14 @@ type widthProbe struct {
 }
 
 // DetectWidth prefers terminal_width from Pi payload, falling back to COLUMNS or 120.
+// Known positive widths are never artificially inflated to 20.
 func (n *Normalizer) DetectWidth(rawStdin []byte, env map[string]string, horizPadding int) int {
 	if len(rawStdin) > 0 {
 		var probe widthProbe
 		if err := json.Unmarshal(rawStdin, &probe); err == nil && probe.TerminalWidth > 0 {
 			w := probe.TerminalWidth - 2*horizPadding
-			if w < 20 {
-				return 20
+			if w <= 0 {
+				return -1
 			}
 			return w
 		}
@@ -49,29 +52,32 @@ func (n *Normalizer) DetectWidth(rawStdin []byte, env map[string]string, horizPa
 		if raw, ok := env["COLUMNS"]; ok && strings.TrimSpace(raw) != "" {
 			if cols, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && cols > 0 {
 				w := cols - 2*horizPadding
-				if w < 20 {
-					return 20
+				if w <= 0 {
+					return -1
 				}
 				return w
 			}
 		}
 	}
 	w := defaultWidth - 2*horizPadding
-	if w < 20 {
-		return 20
+	if w <= 0 {
+		return -1
 	}
 	return w
 }
 
 type payload struct {
-	SessionID     string `json:"session_id"`
-	SessionName   string `json:"session_name"`
-	CWD           string `json:"cwd"`
-	TerminalWidth int    `json:"terminal_width"`
-	HostVersion   string `json:"host_version"`
-	GitBranch     string `json:"git_branch"`
-	DurationSec   int64  `json:"duration_sec"`
-	Compactions   int    `json:"compactions"`
+	SessionID          string `json:"session_id"`
+	SessionName        string `json:"session_name"`
+	CWD                string `json:"cwd"`
+	TerminalWidth      int    `json:"terminal_width"`
+	TerminalHeight     int    `json:"terminal_height"`
+	Surface            string `json:"surface"`
+	HasExtensionStatus bool   `json:"has_extension_status"`
+	HostVersion        string `json:"host_version"`
+	GitBranch          string `json:"git_branch"`
+	DurationSec        int64  `json:"duration_sec"`
+	Compactions        int    `json:"compactions"`
 
 	Status *struct {
 		State                string `json:"state"`
@@ -109,21 +115,102 @@ type payload struct {
 	} `json:"usage"`
 
 	Tools []struct {
-		Name       string `json:"name"`
-		Target     string `json:"target"`
-		Running    bool   `json:"running"`
-		DurationMs int64  `json:"duration_ms"`
-		Count      int    `json:"count"`
-		HasError   bool   `json:"has_error"`
+		ID            string `json:"id"`
+		Name          string `json:"name"`
+		Target        string `json:"target"`
+		Running       bool   `json:"running"`
+		StartedAtMs   int64  `json:"started_at_ms"`
+		CompletedAtMs int64  `json:"completed_at_ms"`
+		DurationMs    int64  `json:"duration_ms"`
+		Count         int    `json:"count"`
+		HasError      bool   `json:"has_error"`
+		IsMCP         bool   `json:"is_mcp"`
+		Category      string `json:"category"`
 	} `json:"tools"`
+
+	Activity *struct {
+		ToolsCompleted  int `json:"tools_completed"`
+		MCPCompleted    int `json:"mcp_completed"`
+		MCPErrors       int `json:"mcp_errors"`
+		AgentsCompleted int `json:"agents_completed"`
+	} `json:"activity"`
 
 	MCP *struct {
 		ServerCount int `json:"server_count"`
 		ErrorCount  int `json:"error_count"`
 	} `json:"mcp"`
 
-	RateLimitStatus  int               `json:"rate_limit_status"`
-	RateLimitHeaders map[string]string `json:"rate_limit_headers"`
+	RateLimitStatus       int               `json:"rate_limit_status"`
+	RateLimitHeaders      map[string]string `json:"rate_limit_headers"`
+	RateLimitObservedAtMs int64             `json:"rate_limit_observed_at_ms"`
+	GatewayHost           string            `json:"gateway_host"`
+
+	Speed       *piSpeedPayload                `json:"speed"`
+	ModelUsage  map[string]piModelUsagePayload `json:"model_usage"`
+	BranchProof *hud.PiBranchProof             `json:"branch_proof"`
+}
+
+type piSpeedPayload struct {
+	CurrentTokSec     float64             `json:"currentTokSec"`
+	CurrentProvenance hud.SpeedProvenance `json:"currentProvenance"`
+	SessionAvgTokSec  float64             `json:"sessionAvgTokSec"`
+	SampleCount       int                 `json:"sampleCount"`
+	TTFTMs            int64               `json:"ttftMs"`
+	TTFTProvenance    hud.SpeedProvenance `json:"ttftProvenance"`
+	InFlight          bool                `json:"inFlight"`
+	InFlightStartMs   int64               `json:"inFlightStartMs"`
+}
+
+type piTokenVectorPayload struct {
+	UncachedInput int64 `json:"uncachedInput"`
+	Output        int64 `json:"output"`
+	CacheRead     int64 `json:"cacheRead"`
+	CacheWrite5m  int64 `json:"cacheWrite5m"`
+	CacheWrite1h  int64 `json:"cacheWrite1h"`
+	// Snake-case fallbacks for forward/external compatibility.
+	UncachedInputSn int64 `json:"uncached_input"`
+	CacheReadSn     int64 `json:"cache_read"`
+	CacheWrite5mSn  int64 `json:"cache_write_5m"`
+	CacheWrite1hSn  int64 `json:"cache_write_1h"`
+}
+
+func (v piTokenVectorPayload) toDomain() hud.TokenPricingVector {
+	uncached := v.UncachedInput
+	if uncached == 0 {
+		uncached = v.UncachedInputSn
+	}
+	cacheRead := v.CacheRead
+	if cacheRead == 0 {
+		cacheRead = v.CacheReadSn
+	}
+	cw5m := v.CacheWrite5m
+	if cw5m == 0 {
+		cw5m = v.CacheWrite5mSn
+	}
+	cw1h := v.CacheWrite1h
+	if cw1h == 0 {
+		cw1h = v.CacheWrite1hSn
+	}
+	return hud.TokenPricingVector{
+		UncachedInput: maxInt64(0, uncached),
+		Output:        maxInt64(0, v.Output),
+		CacheRead:     maxInt64(0, cacheRead),
+		CacheWrite5m:  maxInt64(0, cw5m),
+		CacheWrite1h:  maxInt64(0, cw1h),
+	}
+}
+
+type piModelUsagePayload struct {
+	Normal        piTokenVectorPayload `json:"normal"`
+	LongContext   piTokenVectorPayload `json:"longContext"`
+	LongContextSn piTokenVectorPayload `json:"long_context"`
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 // Normalize translates Pi JSON payload and allowlisted rate-limit headers into CanonicalState.
@@ -135,10 +222,11 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 	now := nowFn()
 
 	state := hud.CanonicalState{
-		HostID:      n.ID(),
-		WidthBudget: n.DetectWidth(rawStdin, env, 0),
+		HostID:       n.ID(),
+		WidthBudget:  n.DetectWidth(rawStdin, env, 0),
+		HeightBudget: parsePositiveEnvInt(env, "LINES"),
 	}
-	if env != nil && env["PWD"] != "" {
+	if env != nil && strings.TrimSpace(env["PWD"]) != "" {
 		state.Workspace.CWD = env["PWD"]
 		state.Workspace.ProjectName = baseName(env["PWD"])
 	}
@@ -151,9 +239,19 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		return state, err
 	}
 
+	// Composite layout surface, height budget (terminal_height > LINES > 0), and extension status.
+	state.Surface = strings.ToLower(strings.TrimSpace(p.Surface))
+	if p.TerminalHeight > 0 {
+		state.HeightBudget = p.TerminalHeight
+	}
+	state.HasExtensionStatus = p.HasExtensionStatus
+
 	// Workspace (TranscriptPath intentionally omitted for Pi; live telemetry comes from payload).
-	cwd := strings.TrimSpace(p.CWD)
-	if cwd == "" && env != nil {
+	// Preserve raw non-empty CWD including legal trailing spaces.
+	cwd := ""
+	if strings.TrimSpace(p.CWD) != "" {
+		cwd = p.CWD
+	} else if env != nil && strings.TrimSpace(env["PWD"]) != "" {
 		cwd = env["PWD"]
 	}
 	state.Workspace = hud.WorkspaceInfo{
@@ -199,32 +297,54 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		}
 	}
 
+	if env != nil {
+		if gw := extractGatewayHost(p.GatewayHost, env["ANTHROPIC_BASE_URL"], env["OPENAI_BASE_URL"], env["GEMINI_BASE_URL"], env["OPENROUTER_BASE_URL"]); gw != "" {
+			state.GatewayHost = gw
+		}
+	} else if gw := extractGatewayHost(p.GatewayHost); gw != "" {
+		state.GatewayHost = gw
+	}
+
 	// Context window (tolerate null tokens/percent right after compaction).
 	if p.Context != nil {
 		var used int64
-		if p.Context.UsedTokens != nil && *p.Context.UsedTokens > 0 {
+		var hasUsed bool
+		if p.Context.UsedTokens != nil && *p.Context.UsedTokens >= 0 {
 			used = *p.Context.UsedTokens
+			hasUsed = true
 		}
 		limit := p.Context.MaxTokens
 		var usedPct float64
 		var hasPct bool
+		pctSource := ""
 		if p.Context.UsedPercentage != nil {
 			usedPct = clampPct(*p.Context.UsedPercentage)
 			hasPct = true
-		} else if limit > 0 && used > 0 {
+			pctSource = "host"
+		} else if limit > 0 && hasUsed {
 			usedPct = clampPct(float64(used) * 100.0 / float64(limit))
 			hasPct = true
+			pctSource = "derived"
 		}
-		if used == 0 && hasPct && limit > 0 {
+		if !hasUsed && hasPct && limit > 0 {
 			used = int64(math.Round(usedPct / 100.0 * float64(limit)))
+			hasUsed = true
+		}
+		usedUnknown := !hasUsed && !hasPct && limit > 0
+		limitSource := ""
+		if limit > 0 {
+			limitSource = "host"
 		}
 		state.Context = hud.MetricRatio{
-			Used:     used,
-			Limit:    limit,
-			HasLimit: limit > 0,
-			UsedPct:  usedPct,
-			HasPct:   hasPct,
-			Unit:     "tokens",
+			Used:        used,
+			Limit:       limit,
+			HasLimit:    limit > 0,
+			UsedPct:     usedPct,
+			HasPct:      hasPct,
+			UsedUnknown: usedUnknown,
+			Unit:        "tokens",
+			LimitSource: limitSource,
+			PctSource:   pctSource,
 		}
 	}
 
@@ -262,8 +382,84 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 			state.Cost = &hud.CostInfo{
 				SessionUSD: *p.Usage.TotalCostUSD,
 				HasSession: true,
+				Source:     "host",
+				TrustTier:  3,
 			}
 		}
+	}
+
+	// Unified SpeedInfo (prefers structured payload.speed, falls back cleanly to legacy usage.speed_tok_sec).
+	if p.Speed != nil && (p.Speed.CurrentTokSec > 0 || p.Speed.SessionAvgTokSec > 0 || p.Speed.TTFTMs > 0) {
+		ttftProv := p.Speed.TTFTProvenance
+		if ttftProv == "" {
+			if p.Speed.TTFTMs > 0 {
+				ttftProv = hud.SpeedProvenanceMeasured
+			} else {
+				ttftProv = hud.SpeedProvenanceUnavailable
+			}
+		}
+		curProv := p.Speed.CurrentProvenance
+		if curProv == "" && p.Speed.CurrentTokSec > 0 {
+			curProv = hud.SpeedProvenanceMeasured
+		}
+		state.Speed = &hud.SpeedInfo{
+			CurrentTokSec:     p.Speed.CurrentTokSec,
+			CurrentProvenance: curProv,
+			SessionAvgTokSec:  p.Speed.SessionAvgTokSec,
+			SampleCount:       p.Speed.SampleCount,
+			TTFTMs:            p.Speed.TTFTMs,
+			TTFTProvenance:    ttftProv,
+			InFlight:          p.Speed.InFlight,
+			InFlightStartMs:   p.Speed.InFlightStartMs,
+		}
+		if p.Speed.CurrentTokSec > 0 {
+			if state.Tokens == nil {
+				state.Tokens = &hud.TokenStats{}
+			}
+			state.Tokens.SpeedTokSec = p.Speed.CurrentTokSec
+		}
+	} else if p.Usage != nil && p.Usage.SpeedTokSec > 0 && !math.IsNaN(p.Usage.SpeedTokSec) && !math.IsInf(p.Usage.SpeedTokSec, 0) {
+		state.Speed = &hud.SpeedInfo{
+			CurrentTokSec:     p.Usage.SpeedTokSec,
+			CurrentProvenance: hud.SpeedProvenanceEstimated,
+			TTFTMs:            0,
+			TTFTProvenance:    hud.SpeedProvenanceUnavailable,
+		}
+	}
+
+	// 10-dimensional dual-bucket per-model usage from Pi's refreshUsageFromBranch.
+	if len(p.ModelUsage) > 0 {
+		mu := make(map[string]hud.ModelTokenUsage, len(p.ModelUsage))
+		for rawModel, entry := range p.ModelUsage {
+			m := strings.TrimSpace(rawModel)
+			if m == "" {
+				continue
+			}
+			normVec := entry.Normal.toDomain()
+			lcVec := entry.LongContext.toDomain()
+			if lcVec.IsZero() {
+				lcVec = entry.LongContextSn.toDomain()
+			}
+			combined := hud.ModelTokenUsage{
+				Normal:      normVec,
+				LongContext: lcVec,
+			}
+			if !combined.IsZero() {
+				mu[m] = combined
+			}
+		}
+		if len(mu) > 0 {
+			state.ModelUsage = mu
+		}
+	}
+
+	// Pi forward/reverse session-tree ancestry proof for CostResolver revision/fork adjudication.
+	if p.BranchProof != nil {
+		bp := *p.BranchProof
+		if len(p.BranchProof.RecentAncestorIDs) > 0 {
+			bp.RecentAncestorIDs = append([]string(nil), p.BranchProof.RecentAncestorIDs...)
+		}
+		state.BranchProof = &bp
 	}
 
 	// Duration
@@ -279,14 +475,45 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 			if name == "" {
 				continue
 			}
+			isMCP := t.IsMCP
+			cat := strings.ToLower(strings.TrimSpace(t.Category))
+			lowName := strings.ToLower(name)
+			if !isMCP && (strings.HasPrefix(lowName, "mcp__") || strings.HasPrefix(lowName, "mcp_") || lowName == "call_mcp_tool") {
+				isMCP = true
+			}
+			if cat == "" {
+				switch {
+				case isMCP:
+					cat = "mcp"
+				case lowName == "agent" || lowName == "task" || lowName == "invoke_subagent":
+					cat = "agent"
+				default:
+					cat = "tool"
+				}
+			}
 			state.Tools = append(state.Tools, hud.ToolChip{
-				Name:       name,
-				Target:     t.Target,
-				Running:    t.Running,
-				DurationMs: t.DurationMs,
-				Count:      t.Count,
-				HasError:   t.HasError,
+				ID:                strings.TrimSpace(t.ID),
+				Name:              layout.RedactSensitive(name),
+				Target:            layout.RedactSensitive(t.Target),
+				Running:           t.Running,
+				DurationMs:        t.DurationMs,
+				StartedAtUnixMs:   t.StartedAtMs,
+				CompletedAtUnixMs: t.CompletedAtMs,
+				Count:             t.Count,
+				HasError:          t.HasError,
+				IsMCP:             isMCP,
+				Category:          cat,
 			})
+		}
+	}
+
+	// Session-lifetime mutually-exclusive activity summary from Pi.
+	if p.Activity != nil && (p.Activity.ToolsCompleted > 0 || p.Activity.MCPCompleted > 0 || p.Activity.MCPErrors > 0 || p.Activity.AgentsCompleted > 0) {
+		state.Activity = &hud.ActivitySummary{
+			ToolsCompleted:  p.Activity.ToolsCompleted,
+			MCPCompleted:    p.Activity.MCPCompleted,
+			MCPErrors:       p.Activity.MCPErrors,
+			AgentsCompleted: p.Activity.AgentsCompleted,
 		}
 	}
 
@@ -314,9 +541,23 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		}
 	}
 
-	// Rate-limit headers -> normalized Quotas by explicit family precedence.
-	if len(p.RateLimitHeaders) > 0 {
-		state.Quotas = parseRateLimitHeaders(p.RateLimitHeaders, p.RateLimitStatus, now)
+	// Rate-limit headers -> normalized Quotas by explicit family precedence, anchored to
+	// rate_limit_observed_at_ms when provided so UI redraws never renew TTL or drift ResetAtUnix.
+	if len(p.RateLimitHeaders) > 0 || p.RateLimitStatus == 429 {
+		obsTime := now
+		hasTrustedObs := false
+		if p.RateLimitObservedAtMs > 0 {
+			obsTime = time.UnixMilli(p.RateLimitObservedAtMs).UTC()
+			state.QuotaObservedAtUnix = obsTime.Unix()
+			hasTrustedObs = true
+		}
+		quotas := parseRateLimitHeaders(p.RateLimitHeaders, p.RateLimitStatus, obsTime)
+		for i := range quotas {
+			if quotas[i].ResetAtUnix == 0 && quotas[i].ResetInSec > 0 && hasTrustedObs {
+				quotas[i].ResetAtUnix = obsTime.UTC().Unix() + quotas[i].ResetInSec
+			}
+		}
+		state.Quotas = quotas
 	}
 
 	return state, nil
@@ -377,12 +618,14 @@ func parseRateLimitHeaders(rawHeaders map[string]string, status int, now time.Ti
 	}
 
 	// Supplement / 429 fallback: retry-after.
-	retrySec := parseRetryAfter(h["retry-after"], now)
-	if retrySec > 0 {
+	retrySec, retryAbs, retrySrc := parseRetryAfterMeta(h["retry-after"], now)
+	if retrySec > 0 || retryAbs > 0 {
 		if len(quotas) > 0 {
 			for i := range quotas {
-				if quotas[i].ResetInSec <= 0 {
+				if quotas[i].ResetInSec <= 0 && quotas[i].ResetAtUnix <= 0 {
 					quotas[i].ResetInSec = retrySec
+					quotas[i].ResetAtUnix = retryAbs
+					quotas[i].ResetSource = retrySrc
 				}
 			}
 		} else if status == 429 {
@@ -393,7 +636,9 @@ func parseRateLimitHeaders(rawHeaders map[string]string, status int, now time.Ti
 					UsedPct: 100,
 					HasPct:  true,
 				},
-				ResetInSec: retrySec,
+				ResetInSec:  retrySec,
+				ResetAtUnix: retryAbs,
+				ResetSource: retrySrc,
 			})
 		}
 	}
@@ -416,6 +661,7 @@ func parseAnthropicUnifiedBucket(h map[string]string, id, utilKey, resetKey stri
 	if v > 1 {
 		v = 1
 	}
+	resetSec, resetAbs, resetSrc := parseResetValueMeta(h[resetKey], now)
 	return hud.QuotaBucket{
 		ID:    id,
 		Label: id,
@@ -423,7 +669,9 @@ func parseAnthropicUnifiedBucket(h map[string]string, id, utilKey, resetKey stri
 			UsedPct: clampPct(v * 100.0),
 			HasPct:  true,
 		},
-		ResetInSec: parseResetValue(h[resetKey], now),
+		ResetInSec:  resetSec,
+		ResetAtUnix: resetAbs,
+		ResetSource: resetSrc,
 	}, true
 }
 
@@ -436,9 +684,9 @@ func parseCodexBucket(h map[string]string, id, pctKey, resetAfterKey, resetAtKey
 	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
 		return hud.QuotaBucket{}, false
 	}
-	resetSec := parseResetValue(h[resetAfterKey], now)
-	if resetSec <= 0 {
-		resetSec = parseResetValue(h[resetAtKey], now)
+	resetSec, resetAbs, resetSrc := parseResetValueMeta(h[resetAtKey], now)
+	if resetAbs == 0 && resetSec <= 0 {
+		resetSec, resetAbs, resetSrc = parseResetValueMeta(h[resetAfterKey], now)
 	}
 	return hud.QuotaBucket{
 		ID:    id,
@@ -447,7 +695,9 @@ func parseCodexBucket(h map[string]string, id, pctKey, resetAfterKey, resetAtKey
 			UsedPct: clampPct(v),
 			HasPct:  true,
 		},
-		ResetInSec: resetSec,
+		ResetInSec:  resetSec,
+		ResetAtUnix: resetAbs,
+		ResetSource: resetSrc,
 	}, true
 }
 
@@ -467,7 +717,7 @@ func parseRemainingLimitBucket(h map[string]string, id string, limitKeys, remKey
 		used = 0
 	}
 	pct := clampPct((used / limit) * 100.0)
-	resetSec := parseResetValue(firstHeader(h, resetKeys), now)
+	resetSec, resetAbs, resetSrc := parseResetValueMeta(firstHeader(h, resetKeys), now)
 	return hud.QuotaBucket{
 		ID:    id,
 		Label: id,
@@ -475,7 +725,9 @@ func parseRemainingLimitBucket(h map[string]string, id string, limitKeys, remKey
 			UsedPct: pct,
 			HasPct:  true,
 		},
-		ResetInSec: resetSec,
+		ResetInSec:  resetSec,
+		ResetAtUnix: resetAbs,
+		ResetSource: resetSrc,
 	}, true
 }
 
@@ -488,60 +740,82 @@ func firstHeader(h map[string]string, keys []string) string {
 	return ""
 }
 
-// parseResetValue parses duration strings ("1m30s"), numeric seconds ("600"),
-// Unix epoch timestamps (> 1e9), or RFC3339 timestamps into positive seconds remaining.
-func parseResetValue(raw string, now time.Time) int64 {
+// parseResetValueMeta parses duration strings ("1m30s"), numeric seconds ("600"),
+// Unix epoch timestamps (> 1e9), or RFC3339 timestamps into (resetInSec, resetAtUnix, resetSource).
+func parseResetValueMeta(raw string, now time.Time) (resetInSec int64, resetAtUnix int64, resetSource string) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return 0
+		return 0, 0, ""
 	}
 	if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 		if f <= 0 {
-			return 0
+			return 0, 0, ""
 		}
 		if f > 1_000_000_000 {
-			// Unix epoch seconds (or milliseconds if > 1e12).
 			sec := int64(f)
 			if f > 1_000_000_000_000 {
 				sec = int64(f / 1000)
 			}
-			d := time.Unix(sec, 0).Sub(now)
-			if d > 0 {
-				return int64(math.Round(d.Seconds()))
+			var rem int64
+			if d := time.Unix(sec, 0).Sub(now); d > 0 {
+				rem = int64(math.Round(d.Seconds()))
 			}
-			return 0
+			return rem, sec, "absolute"
 		}
-		return int64(math.Round(f))
+		return int64(math.Round(f)), 0, "relative"
 	}
 	if d, err := time.ParseDuration(s); err == nil && d > 0 {
-		return int64(math.Round(d.Seconds()))
+		return int64(math.Round(d.Seconds())), 0, "relative"
 	}
-	if ts, err := time.Parse(time.RFC3339, s); err == nil {
+	if ts, err := time.ParseInLocation(time.RFC3339, s, time.UTC); err == nil {
+		var rem int64
 		if d := ts.Sub(now); d > 0 {
-			return int64(math.Round(d.Seconds()))
+			rem = int64(math.Round(d.Seconds()))
 		}
-		return 0
+		return rem, ts.Unix(), "absolute"
 	}
-	return 0
+	return 0, 0, ""
 }
 
-func parseRetryAfter(raw string, now time.Time) int64 {
+func parseRetryAfterMeta(raw string, now time.Time) (resetInSec int64, resetAtUnix int64, resetSource string) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return 0
+		return 0, 0, ""
 	}
 	if n, err := strconv.ParseInt(s, 10, 64); err == nil && n > 0 {
-		return n
+		return n, 0, "relative"
 	}
 	for _, layout := range []string{time.RFC1123, time.RFC1123Z, time.RFC850, time.ANSIC} {
-		if ts, err := time.Parse(layout, s); err == nil {
+		if ts, err := time.ParseInLocation(layout, s, time.UTC); err == nil {
+			var rem int64
 			if d := ts.Sub(now); d > 0 {
-				return int64(math.Round(d.Seconds()))
+				rem = int64(math.Round(d.Seconds()))
 			}
-			return 0
+			return rem, ts.Unix(), "absolute"
 		}
 	}
-	return 0
+	return 0, 0, ""
+}
+
+func extractGatewayHost(rawURLs ...string) string {
+	for _, raw := range rawURLs {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if !strings.Contains(s, "://") {
+			s = "https://" + s
+		}
+		u, err := url.Parse(s)
+		if err != nil {
+			continue
+		}
+		host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+		if host != "" {
+			return host
+		}
+	}
+	return ""
 }
 
 func clampPct(v float64) float64 {
@@ -555,8 +829,7 @@ func clampPct(v float64) float64 {
 }
 
 func baseName(p string) string {
-	p = strings.TrimSpace(p)
-	if p == "" {
+	if strings.TrimSpace(p) == "" {
 		return ""
 	}
 	b := filepath.Base(p)
@@ -564,6 +837,21 @@ func baseName(p string) string {
 		return path.Base(strings.ReplaceAll(p, `\`, `/`))
 	}
 	return b
+}
+
+func parsePositiveEnvInt(env map[string]string, key string) int {
+	if env == nil {
+		return 0
+	}
+	raw := strings.TrimSpace(env[key])
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
 }
 
 func shortVimMode(m string) string {

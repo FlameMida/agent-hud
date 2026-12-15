@@ -102,3 +102,61 @@ func TestContextMetricOrthogonalFormatsAndMissingDenominatorFallback(t *testing.
 		}
 	})
 }
+
+func TestContextMetricUsedUnknownAndPctOnlyFormats(t *testing.T) {
+	unknownWithLimit := hud.MetricRatio{
+		Used:        0,
+		Limit:       200_000,
+		HasLimit:    true,
+		HasPct:      false,
+		UsedUnknown: true,
+	}
+	unknownNoLimit := hud.MetricRatio{
+		UsedUnknown: true,
+	}
+	pctOnlyUnknownUsed := hud.MetricRatio{
+		Used:        0,
+		Limit:       1_048_576,
+		HasLimit:    true,
+		UsedPct:     45,
+		HasPct:      true,
+		UsedUnknown: true,
+	}
+	explicitZero := hud.MetricRatio{
+		Used:        0,
+		Limit:       200_000,
+		HasLimit:    true,
+		UsedPct:     0,
+		HasPct:      true,
+		UsedUnknown: false,
+	}
+
+	barBoth := config.MetricDisplaySpec{ValueFormat: "both", BarStyle: "bar", BarWidth: 10, NarrowBarWidth: 5}
+	barFrac := config.MetricDisplaySpec{ValueFormat: "fraction", BarStyle: "bar", BarWidth: 10}
+	barPct := config.MetricDisplaySpec{ValueFormat: "percent", BarStyle: "bar", BarWidth: 10}
+
+	if got := layout.FormatMetric(unknownWithLimit, barBoth, false, false).String(); got != "░░░░░░░░░░ ? (?/200k)" {
+		t.Errorf("unknown both wide = %q, want %q", got, "░░░░░░░░░░ ? (?/200k)")
+	}
+	if got := layout.FormatMetric(unknownWithLimit, barBoth, true, false).String(); got != "░░░░░ ?" {
+		t.Errorf("unknown both narrow = %q, want %q", got, "░░░░░ ?")
+	}
+	if got := layout.FormatMetric(unknownWithLimit, barFrac, false, false).String(); got != "░░░░░░░░░░ ?/200k" {
+		t.Errorf("unknown fraction = %q, want %q", got, "░░░░░░░░░░ ?/200k")
+	}
+	if got := layout.FormatMetric(unknownWithLimit, barPct, false, false).String(); got != "░░░░░░░░░░ ?" {
+		t.Errorf("unknown percent = %q, want %q", got, "░░░░░░░░░░ ?")
+	}
+	if got := layout.FormatMetric(unknownNoLimit, barBoth, false, false).String(); got != "░░░░░░░░░░ ?" {
+		t.Errorf("unknown no-limit both = %q, want %q", got, "░░░░░░░░░░ ?")
+	}
+	if got := layout.FormatMetric(pctOnlyUnknownUsed, barBoth, false, false).String(); got != "█████░░░░░ 45%" {
+		t.Errorf("pct-only unknown used (both) = %q, want %q", got, "█████░░░░░ 45%")
+	}
+	if got := layout.FormatMetric(pctOnlyUnknownUsed, barFrac, false, false).String(); got != "█████░░░░░ 45%" {
+		t.Errorf("pct-only unknown used (fraction) = %q, want %q", got, "█████░░░░░ 45%")
+	}
+	if got := layout.FormatMetric(explicitZero, barBoth, false, false).String(); got != "░░░░░░░░░░ 0% (0/200k)" {
+		t.Errorf("explicit zero (both) = %q, want %q", got, "░░░░░░░░░░ 0% (0/200k)")
+	}
+}

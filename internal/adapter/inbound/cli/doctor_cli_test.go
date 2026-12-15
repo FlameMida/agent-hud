@@ -51,8 +51,8 @@ func TestDoctorAndRenderReportBlockedWorkspaceCustomCommand(t *testing.T) {
 		t.Fatalf("workspace custom command was executed! %s exists", pwnFile)
 	}
 	renderedLines := strings.Split(strings.TrimRight(stripANSI(rOut.String()), "\n"), "\n")
-	if len(renderedLines) != 2 {
-		t.Errorf("compact preset should render 2 lines, got %d:\n%s", len(renderedLines), stripANSI(rOut.String()))
+	if len(renderedLines) != 3 || renderedLines[0] != "" {
+		t.Errorf("compact preset should render 3 lines (1 leading top blank + 2 content rows), got %d:\n%s", len(renderedLines), stripANSI(rOut.String()))
 	}
 
 	// 2. Doctor --json must report SecurityWarnings naming customSegments.pwn.
@@ -100,5 +100,43 @@ func TestDoctorAndRenderReportBlockedWorkspaceCustomCommand(t *testing.T) {
 	lastLine := lines[len(lines)-1]
 	if !strings.Contains(lastLine, "/agent-hud") {
 		t.Errorf("expected final line to contain '/agent-hud' recovery guidance, got %q", lastLine)
+	}
+}
+
+func TestDoctorCLIValidEmptyLayoutPassesSmoke(t *testing.T) {
+	tmp := t.TempDir()
+	cfgHome := filepath.Join(tmp, "xdg-cfg")
+	cacheHome := filepath.Join(tmp, "xdg-cache")
+	dataHome := filepath.Join(tmp, "xdg-data")
+	wsDir := filepath.Join(tmp, "ws")
+	cfgDir := filepath.Join(cfgHome, "agent-hud")
+	for _, d := range []string{cfgDir, cacheHome, dataHome, wsDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.jsonc"), []byte(`{"layout":{"rows":[["duration"]]}}`+"\n"), 0o600); err != nil {
+		t.Fatalf("write config.jsonc: %v", err)
+	}
+
+	env := map[string]string{
+		"HOME":            tmp,
+		"XDG_CONFIG_HOME": cfgHome,
+		"XDG_CACHE_HOME":  cacheHome,
+		"XDG_DATA_HOME":   dataHome,
+		"PWD":             wsDir,
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := cli.Run(context.Background(), []string{"doctor", "--host", "all", "--json"}, strings.NewReader(""), &stdout, &stderr, env)
+	if code != 0 {
+		t.Fatalf("doctor --host all --json exit=%d, want 0 (stdout=%s stderr=%s)", code, stdout.String(), stderr.String())
+	}
+	var report port.DoctorReport
+	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
+		t.Fatalf("unmarshal doctor JSON: %v (raw=%q)", err, stdout.String())
+	}
+	if !report.ConfigValid || !report.SmokeRenderOK || !report.OK {
+		t.Fatalf("expected ConfigValid=true, SmokeRenderOK=true, OK=true for valid empty layout, got %+v", report)
 	}
 }

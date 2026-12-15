@@ -4,8 +4,10 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"os"
 	"time"
 
 	"github.com/Microsoft/go-winio"
@@ -23,7 +25,7 @@ func currentUserPipeSDDL() (string, error) {
 	return fmt.Sprintf("D:P(A;;GA;;;%s)(A;;GA;;;SY)", sid), nil
 }
 
-func listenLocal(pipePath string) (net.Listener, func(), error) {
+func listenLocal(pipePath string) (net.Listener, func() error, error) {
 	sddl, err := currentUserPipeSDDL()
 	if err != nil {
 		return nil, nil, err
@@ -36,7 +38,11 @@ func listenLocal(pipePath string) (net.Listener, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	return ln, func() {}, nil
+	return ln, func() error { return nil }, nil
+}
+
+func isEndpointMissing(_ string, dialErr error) bool {
+	return errors.Is(dialErr, windows.ERROR_FILE_NOT_FOUND) || errors.Is(dialErr, os.ErrNotExist)
 }
 
 func dialLocal(ctx context.Context, pipePath string, timeout time.Duration) (net.Conn, error) {

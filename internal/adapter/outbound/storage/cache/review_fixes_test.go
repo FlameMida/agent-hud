@@ -17,7 +17,7 @@ func TestCostLedgerStaleLockUnremovableDoesNotHang(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	lockPath := filepath.Join(dir, "daily-cost.json.lock")
+	lockPath := filepath.Join(dir, "daily-cost-v2.json.lock")
 	if err := os.WriteFile(lockPath, []byte("stale"), 0o600); err != nil {
 		t.Fatalf("write stale lock: %v", err)
 	}
@@ -62,11 +62,15 @@ func TestFileCachePrunePreservesCostLedgerAndQuotaSnapshot(t *testing.T) {
 		t.Fatalf("WriteAtomic: %v", err)
 	}
 
-	// Age daily-cost.json and the git cache file to 10 days old (> 7d prune cutoff).
+	// Age daily-cost-v2.json, quota-snapshot-v2-claude.json, and the git cache file to 10 days old (> 7d prune cutoff).
 	tenDaysAgo := now.Add(-10 * 24 * time.Hour)
-	ledgerPath := filepath.Join(dir, "daily-cost.json")
+	ledgerPath := filepath.Join(dir, "daily-cost-v2.json")
+	quotaPath := filepath.Join(dir, "quota-snapshot-v2-claude.json")
 	if err := os.Chtimes(ledgerPath, tenDaysAgo, tenDaysAgo); err != nil {
 		t.Fatalf("chtimes ledger: %v", err)
+	}
+	if err := os.Chtimes(quotaPath, tenDaysAgo, tenDaysAgo); err != nil {
+		t.Fatalf("chtimes quota v2: %v", err)
 	}
 	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
 		if err == nil && !d.IsDir() && filepath.Base(p) != ".last-prune" {
@@ -80,7 +84,10 @@ func TestFileCachePrunePreservesCostLedgerAndQuotaSnapshot(t *testing.T) {
 	}
 
 	if _, err := os.Stat(ledgerPath); err != nil {
-		t.Fatalf("PruneOlderThan deleted daily-cost.json: %v", err)
+		t.Fatalf("PruneOlderThan deleted daily-cost-v2.json: %v", err)
+	}
+	if _, err := os.Stat(quotaPath); err != nil {
+		t.Fatalf("PruneOlderThan deleted quota-snapshot-v2-claude.json: %v", err)
 	}
 	if _, _, hit := fc.Read("git", "repo-a"); hit {
 		t.Errorf("expected 10-day-old git cache entry to be pruned")

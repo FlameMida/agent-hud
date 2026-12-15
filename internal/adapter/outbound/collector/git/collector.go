@@ -3,6 +3,7 @@ package git
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -49,20 +50,26 @@ func WithExecHook(fn func(args []string)) Option {
 }
 
 type gitFlight struct {
-	done chan struct{}
-	info *hud.GitInfo
+	done   chan struct{}
+	info   *hud.GitInfo
+	status port.CollectStatus
+	err    error
+}
+
+type gitFlightGroup struct {
+	mu      sync.Mutex
+	flights map[string]*gitFlight
 }
 
 // Collector gathers read-only Git status and diff stats with hard timeouts, cache invalidation,
 // and per-repository in-flight singleflight deduplication for concurrent multi-window renders.
 type Collector struct {
-	cache    port.CacheStore
-	timeout  time.Duration
-	ttl      time.Duration
-	gitBin   string
-	onExec   func(args []string)
-	flightMu sync.Mutex
-	flights  map[string]*gitFlight
+	cache   port.CacheStore
+	timeout time.Duration
+	ttl     time.Duration
+	gitBin  string
+	onExec  func(args []string)
+	group   *gitFlightGroup
 }
 
 // NewCollector constructs a read-only Git Collector.
@@ -75,6 +82,7 @@ func NewCollector(cache port.CacheStore, cmdTimeout time.Duration, opts ...Optio
 		timeout: cmdTimeout,
 		ttl:     defaultCacheTTL,
 		gitBin:  "git",
+		group:   &gitFlightGroup{},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -82,6 +90,18 @@ func NewCollector(cache port.CacheStore, cmdTimeout time.Duration, opts ...Optio
 		}
 	}
 	return c
+}
+
+// WithCacheStore returns a lightweight Git Collector view backed by store while sharing singleflight dedup.
+func (c *Collector) WithCacheStore(store port.CacheStore) port.Collector {
+	return &Collector{
+		cache:   store,
+		timeout: c.timeout,
+		ttl:     c.ttl,
+		gitBin:  c.gitBin,
+		onExec:  c.onExec,
+		group:   c.group,
+	}
 }
 
 // Name returns the collector name.
@@ -97,17 +117,34 @@ type cachedGitEntry struct {
 
 // Collect populates state.Git safely without holding index locks or exceeding cmdTimeout.
 func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) error {
+	_, _ = c.CollectWithStatus(ctx, state)
+	return nil
+}
+
+// CollectWithStatus executes a read-only Git status/diff probe and classifies the outcome
+// for SWR circuit breaking (non-git directories return CollectStatusEmptyOrUnsupported).
+func (c *Collector) CollectWithStatus(ctx context.Context, state *hud.CanonicalState) (port.CollectStatus, error) {
 	if state == nil {
-		return nil
+		return port.CollectStatusEmptyOrUnsupported, nil
 	}
-	cwd := strings.TrimSpace(state.Workspace.CWD)
-	if cwd == "" {
-		return nil
+	if strings.TrimSpace(state.Workspace.CWD) == "" {
+		return port.CollectStatusEmptyOrUnsupported, nil
+	}
+	cwd := state.Workspace.CWD
+	if !filepath.IsAbs(cwd) {
+		if abs, err := filepath.Abs(cwd); err == nil {
+			cwd = abs
+		}
+	} else {
+		cwd = filepath.Clean(cwd)
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return port.CollectStatusCanceled, nil
 	}
 
 	gitDir, isWorktree, ok := findGitDir(cwd)
 	if !ok {
-		return nil
+		return port.CollectStatusEmptyOrUnsupported, nil
 	}
 
 	fp := repoFingerprint(gitDir)
@@ -119,42 +156,47 @@ func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) erro
 			if err := json.Unmarshal(raw, &entry); err == nil && entry.Fingerprint == fp {
 				info := entry.Info
 				state.Git = &info
-				return nil
+				return port.CollectStatusOK, nil
 			}
 		}
 	}
 
 	// 2. Deduplicate concurrent probes for the same repository (singleflight).
 	flightKey := filepath.Clean(gitDir) + "|" + fp
-	c.flightMu.Lock()
-	if c.flights == nil {
-		c.flights = make(map[string]*gitFlight)
+	c.group.mu.Lock()
+	if c.group.flights == nil {
+		c.group.flights = make(map[string]*gitFlight)
 	}
-	if existing, ok := c.flights[flightKey]; ok {
-		c.flightMu.Unlock()
+	if existing, ok := c.group.flights[flightKey]; ok {
+		c.group.mu.Unlock()
 		select {
 		case <-existing.done:
 			if existing.info != nil {
 				cp := *existing.info
 				state.Git = &cp
 			}
+			return existing.status, existing.err
 		case <-ctx.Done():
+			return port.CollectStatusCanceled, nil
 		}
-		return nil
 	}
-	flight := &gitFlight{done: make(chan struct{})}
-	c.flights[flightKey] = flight
-	c.flightMu.Unlock()
+	flight := &gitFlight{done: make(chan struct{}), status: port.CollectStatusOK}
+	c.group.flights[flightKey] = flight
+	c.group.mu.Unlock()
 
 	// Run git probe under its own bounded timeout so one caller canceling early
 	// does not poison peer waiters sharing this singleflight probe.
 	var probeResult *hud.GitInfo
+	probeStatus := port.CollectStatusOK
+	var probeErr error
 	defer func() {
 		flight.info = probeResult
+		flight.status = probeStatus
+		flight.err = probeErr
 		close(flight.done)
-		c.flightMu.Lock()
-		delete(c.flights, flightKey)
-		c.flightMu.Unlock()
+		c.group.mu.Lock()
+		delete(c.group.flights, flightKey)
+		c.group.mu.Unlock()
 	}()
 
 	deadlineCtx, cancel := context.WithTimeout(context.Background(), c.timeout)
@@ -194,7 +236,7 @@ func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) erro
 	statusOut, err := c.runGit(deadlineCtx, cwd, statusArgs)
 	if err != nil {
 		cancelDiff()
-		// Timeout or failure: gracefully degrade by reading .git/HEAD directly.
+		// Timeout or failure: gracefully degrade by reading .git/HEAD directly while signaling FailedOrTimeout.
 		if branch := readHeadBranch(gitDir); branch != "" {
 			probeResult = &hud.GitInfo{
 				Branch:     branch,
@@ -203,7 +245,13 @@ func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) erro
 			cp := *probeResult
 			state.Git = &cp
 		}
-		return nil
+		if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
+			probeStatus = port.CollectStatusCanceled
+			return probeStatus, nil
+		}
+		probeStatus = port.CollectStatusFailedOrTimeout
+		probeErr = err
+		return probeStatus, probeErr
 	}
 
 	info := parsePorcelainV2(string(statusOut))
@@ -223,9 +271,12 @@ func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) erro
 				added, deleted := parseNumstat(string(res.out))
 				info.AddedLines = added
 				info.DelLines = deleted
+			} else {
+				probeStatus = port.CollectStatusDegraded
 			}
 		case <-deadlineCtx.Done():
 			cancelDiff()
+			probeStatus = port.CollectStatusDegraded
 		}
 	}
 
@@ -233,8 +284,8 @@ func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) erro
 	cp := info
 	state.Git = &cp
 
-	// 4. Persist to atomic file cache.
-	if c.cache != nil {
+	// 4. Persist to atomic file cache only if caller context has not been abandoned/canceled.
+	if c.cache != nil && (ctx == nil || ctx.Err() == nil) {
 		if encoded, mErr := json.Marshal(cachedGitEntry{
 			Fingerprint: fp,
 			Info:        info,
@@ -242,8 +293,10 @@ func (c *Collector) Collect(ctx context.Context, state *hud.CanonicalState) erro
 			_ = c.cache.WriteAtomic(cacheBucketGit, cwd, encoded)
 		}
 	}
-	return nil
+	return probeStatus, nil
 }
+
+var _ port.StatusCollector = (*Collector)(nil)
 
 func (c *Collector) runGit(ctx context.Context, dir string, args []string) ([]byte, error) {
 	if c.onExec != nil {

@@ -1,0 +1,671 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-hud v2 界面定稿总览（final-hud-v2-r5）</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --surface: #171b26;
+    --surface-2: #1d2230;
+    --border: #2c344a;
+    --text: #e6ebf5;
+    --muted: #8b95b5;
+    --accent: #7aa2f7;
+    --ok: #9ece6a;
+    --warn: #e0af68;
+    --crit: #f7768e;
+  }
+  html[data-theme="light"] {
+    --bg: #f4f6fb;
+    --surface: #ffffff;
+    --surface-2: #eef2f9;
+    --border: #d5dce9;
+    --text: #1b2234;
+    --muted: #5a647e;
+    --accent: #2f5bd3;
+    --ok: #2e7d32;
+    --warn: #b26a00;
+    --crit: #c62828;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px 28px 60px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
+    font-size: 14px;
+    line-height: 1.55;
+  }
+  .page { max-width: 1240px; margin: 0 auto; }
+  header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 16px;
+    flex-wrap: wrap;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 20px;
+  }
+  h1 { margin: 0 0 4px; font-size: 20px; }
+  h2 { margin: 26px 0 10px; font-size: 16px; }
+  h3 { margin: 0 0 8px; font-size: 14px; }
+  .sub { color: var(--muted); font-size: 13px; margin: 0; }
+  .toolbar {
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+    align-items: center;
+    padding: 12px 14px;
+    border-radius: 10px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    margin-bottom: 18px;
+    font-size: 12.5px;
+  }
+  .ctrl { display: inline-flex; align-items: center; gap: 6px; }
+  .ctrl-label { color: var(--muted); font-weight: 600; }
+  .pills {
+    display: inline-flex;
+    gap: 3px;
+    padding: 3px;
+    border-radius: 8px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+  }
+  .pill {
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    padding: 4px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 12px;
+    font-family: inherit;
+  }
+  .pill.active {
+    background: #2b4273;
+    color: #ffffff;
+    font-weight: 600;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+    margin-bottom: 16px;
+  }
+  .card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+  }
+  .tag {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--muted);
+  }
+  .tag.rec {
+    border-color: rgba(122, 162, 247, 0.5);
+    color: var(--accent);
+    font-weight: 600;
+  }
+  /* Terminal Emulator Box */
+  .term {
+    background: #141722;
+    color: #c8d3f5;
+    border: 1px solid #2b334b;
+    border-radius: 8px;
+    font-family: ui-monospace, "SF Mono", Menlo, Monaco, "JetBrains Mono", Consolas, monospace;
+    font-size: 12px;
+    line-height: 1.5;
+    overflow-x: auto;
+  }
+  .term-chrome {
+    padding: 6px 14px;
+    font-size: 11.5px;
+    display: flex;
+    justify-content: space-between;
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+    color: #7882a6;
+    background: #10131c;
+  }
+  .term-inner {
+    padding: 0 0 6px 0;
+  }
+  .term-inner.w-wide { width: 100%; min-width: 920px; }
+  .term-inner.w-narrow { max-width: 640px; }
+  .pad-top { height: 1.35em; }
+  .hud-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    padding: 0 16px; /* paddingLeft=2, paddingRight=2 */
+    gap: 30px;       /* minGap >= 4 chars */
+    white-space: nowrap;
+  }
+  .hud-row.flow {
+    justify-content: flex-start;
+    gap: 0;
+  }
+  .hud-left, .hud-right { display: block; white-space: pre; }
+  .term-footer-hint {
+    padding: 6px 16px 2px;
+    font-size: 12px;
+    color: #677196;
+    border-top: 1px dashed rgba(255,255,255,0.07);
+    margin-top: 4px;
+    display: flex;
+    justify-content: space-between;
+  }
+  .counter-btn {
+    text-decoration: underline;
+    text-decoration-style: dotted;
+    cursor: pointer;
+  }
+  .counter-btn:hover { opacity: 0.85; }
+  .inspect-drawer {
+    margin-top: 8px;
+    padding: 10px 14px;
+    border-radius: 6px;
+    background: #101420;
+    border: 1px solid #303a59;
+    color: #c8d3f5;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 12px;
+    display: none;
+  }
+  .inspect-drawer.open { display: block; }
+  .theme-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+  .theme-grid > .card { min-width: 0; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+    margin-top: 8px;
+  }
+  th, td {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  th { color: var(--muted); font-weight: 600; background: var(--surface-2); }
+  code {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 12px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: var(--surface-2);
+  }
+  .badge-pill { padding: 0 6px; border-radius: 4px; font-weight: 700; }
+  .note-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 12px;
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <header>
+    <div>
+      <h1>agent-hud v2 界面定稿总览（<code>final-hud-v2-r5</code>）</h1>
+      <p class="sub">保留 <strong>全高进度条 <code>█░</code> + 竖线分隔 <code> │ </code></strong> · <strong>优化两端贴靠 <code>between</code></strong>（左右对称留白 <code>2</code> 格、顶留 <code>1</code> 行、<code>rowGap=0</code>、<code>minGap=4</code>、防折行不遮挡底部栏）</p>
+    </div>
+    <div class="ctrl">
+      <span class="ctrl-label">页面浅/深色：</span>
+      <div class="pills" id="page-theme-pills">
+        <button class="pill active" onclick="setPageTheme('dark')">深色</button>
+        <button class="pill" onclick="setPageTheme('light')">浅色</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="toolbar">
+    <div class="ctrl">
+      <span class="ctrl-label">宿主场景：</span>
+      <div class="pills" id="host-pills">
+        <button class="pill active" data-v="claude" onclick="set('host','claude')">Claude (三方API)</button>
+        <button class="pill" data-v="agy-sub" onclick="set('host','agy-sub')">Agy (订阅)</button>
+        <button class="pill" data-v="agy-api" onclick="set('host','agy-api')">Agy (API/BYOM)</button>
+        <button class="pill" data-v="codex" onclick="set('host','codex')">Codex (MCP)</button>
+        <button class="pill" data-v="pi" onclick="set('host','pi')">Pi (Daemon)</button>
+      </div>
+    </div>
+    <div class="ctrl">
+      <span class="ctrl-label">终端视口：</span>
+      <div class="pills" id="vp-pills">
+        <button class="pill active" data-v="wide" onclick="set('vp','wide')">宽屏 140 列</button>
+        <button class="pill" data-v="narrow" onclick="set('vp','narrow')">窄屏 80 列</button>
+      </div>
+    </div>
+    <div class="ctrl">
+      <span class="ctrl-label">路径风格：</span>
+      <div class="pills" id="path-pills">
+        <button class="pill active" data-v="fish" onclick="set('path','fish')">fish</button>
+        <button class="pill" data-v="tail2" onclick="set('path','tail2')">tail-2</button>
+        <button class="pill" data-v="base" onclick="set('path','base')">basename</button>
+        <button class="pill" data-v="full" onclick="set('path','full')">full 智能压缩</button>
+      </div>
+    </div>
+    <div class="ctrl">
+      <span class="ctrl-label">路径上限：</span>
+      <div class="pills" id="maxlen-pills">
+        <button class="pill" data-v="16" onclick="set('maxLen','16')">16列</button>
+        <button class="pill active" data-v="24" onclick="set('maxLen','24')">24列(默认)</button>
+        <button class="pill" data-v="36" onclick="set('maxLen','36')">36列</button>
+      </div>
+    </div>
+    <div class="ctrl">
+      <span class="ctrl-label">瞬态状态：</span>
+      <div class="pills" id="state-pills">
+        <button class="pill active" data-v="running" onclick="set('state','running')">运行中</button>
+        <button class="pill" data-v="grace5s" onclick="set('state','grace5s')">刚完成 (5s倒计时)</button>
+        <button class="pill" data-v="cleared" onclick="set('state','cleared')">5s后已清除</button>
+        <button class="pill" data-v="degraded" onclick="set('state','degraded')">配置降级自愈态</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 1. 主定稿：默认主题 -->
+  <div class="card">
+    <div class="card-head">
+      <div>
+        <h3 style="display:inline;margin-right:8px;">默认定稿样式：<code>default</code>（经典全高 <code>█░</code> + 竖线 <code> │ </code> + 优化两端贴靠）</h3>
+        <span class="tag rec">开箱默认</span>
+        <span class="tag">paddingLeft=2 · paddingRight=2 · paddingTop=1 · rowGap=0</span>
+      </div>
+      <span class="tag" id="host-meta-tag"></span>
+    </div>
+    <div id="primary-stage"></div>
+    <div class="inspect-drawer" id="inspect-drawer">
+      <div style="color:#7dcfff;font-weight:700;margin-bottom:4px;">agent-hud inspect · 本会话执行详情（点击 HUD 计数器模拟展开）</div>
+      <div>• Tools (14): Bash ×4 (last: go test ./... 1.8s) · Edit ×6 · Read ×4</div>
+      <div>• MCP (2): codegraph.find_refs (ok, 420ms) · semi-mcp.get_doc (ok, 180ms)</div>
+      <div>• Subagents (1): research/Codebase Explorer (done, 12.4s)</div>
+      <div style="color:#7982a9;margin-top:4px;">注：终端环境下通过 OSC-8 链接或 <code>agent-hud inspect</code> / Pi 快捷键唤起完整详情面板。</div>
+    </div>
+  </div>
+
+  <!-- 2. 多套内置主题库 -->
+  <h2>内置多套主题库（所有主题默认均保留 <code>█░</code> + <code> │ </code>，可按需切细条/点分隔）</h2>
+  <p class="sub" style="margin-bottom:12px;">全部随二进制内置，一行 <code>/agent-hud config</code> 即可切换，并同步作用于四端（Codex UiTree 自动映射有效颜色与语义色）。</p>
+  <div class="theme-grid" id="gallery-stage"></div>
+
+  <!-- 3. 界面约定、组件映射表与模拟边界 -->
+  <h2>界面约定摘要、组件映射表与还原要点</h2>
+  <div class="card">
+    <div class="note-grid">
+      <div>
+        <h3>技术栈与渲染约定</h3>
+        <p class="sub">Go 1.27 <code>CGO_ENABLED=0</code> 单二进制 · 六边形架构（<code>domain/layout.LayoutIR</code> → <code>ansi.Emitter</code> / <code>uitree.Emitter</code>）· <code>uniseg</code> 东亚宽列宽计算 · 等价演示（终端字体像素存在模拟器级差异）。</p>
+      </div>
+      <div>
+        <h3>防重叠与稳定性硬契约</h3>
+        <p class="sub">每行实际可用宽 <code>contentW = width - paddingLeft - paddingRight</code>；<code>minGap=4</code>；超宽按「路径 → git → 进度条 5 格 → 次要括号 → 低优段」渐进收缩，绝不软折行压住底部提示栏。</p>
+      </div>
+      <div>
+        <h3>模拟边界</h3>
+        <p class="sub">本页中模型名、配额、TTFT/均速、费用、5s 倒计时与点击展开抽屉均为前端静态演示数据；真实数据由各宿主归一化器、增量 transcript/rollout 采集器、实时价格引擎与跨窗口配额仲裁器实时提供。</p>
+      </div>
+    </div>
+    <table>
+      <thead>
+        <tr><th>原型区域</th><th>项目组件与变体</th><th>源码路径</th><th>类型</th><th>说明</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>外边距与顶部留白壳</td>
+          <td><code>LayoutSpec { PaddingLeft, PaddingRight, PaddingTop, RowGap, AlignMode, MinGap }</code> + 双 Emitter</td>
+          <td><code>internal/domain/config/profile.go</code><br><code>internal/adapter/outbound/emitter/{ansi,uitree}/</code></td>
+          <td>扩展</td>
+          <td>真实输出左右缩进空格与顶部空行（原 <code>HorizontalPadding</code> 仅扣预算未缩进）；Codex UiTree 段内 <code>Gap: 0</code> 消除多余空格</td>
+        </tr>
+        <tr>
+          <td>多套内置主题库</td>
+          <td><code>ThemePreset(name)</code>（<code>default</code> / <code>tokyo-night</code> / <code>catppuccin-mocha</code> / <code>nord</code> / <code>minimal-mono</code> / <code>capsule</code>）</td>
+          <td><code>internal/domain/config/themes.go</code></td>
+          <td>新增</td>
+          <td>保留默认 <code>█░</code> 与 <code> │ </code>，打包调色板/风格同时允许单字段覆盖</td>
+        </tr>
+        <tr>
+          <td>可调路径段</td>
+          <td><code>renderProject</code>（<code>pathStyle</code> × <code>pathDepth</code> × <code>maxLength</code>）</td>
+          <td><code>internal/domain/layout/segments.go</code></td>
+          <td>扩展</td>
+          <td>支持 <code>basename</code> / <code>tail</code> / <code>fish</code> / <code>full</code> + <code>maxLength</code> 与动态行预算联动：先 <code>$HOME→~</code>，超预算时自动逐级将中间目录缩写为首字母（<code>~/w/c/a/MDM</code>）→ 折叠为 <code>~/…/MDM</code>，始终完整保尾并挂 OSC-8 原路径超链接</td>
+        </tr>
+        <tr>
+          <td>三行均衡两端贴靠</td>
+          <td><code>Builder.Build</code> 渐进降级 + 右侧三行锚点</td>
+          <td><code>internal/domain/layout/builder.go</code><br><code>internal/domain/config/presets.go</code></td>
+          <td>扩展</td>
+          <td>Row1 右 <code>duration·cost</code>、Row2 右 <code>speed</code>、Row3 右 <code>environment·session</code>；隐藏 <code>DurationSec==0</code> 噪音</td>
+        </tr>
+        <tr>
+          <td>TTFT / tok/s / 均速段</td>
+          <td><code>renderSpeed</code> + <code>TokenStats</code> 扩展</td>
+          <td><code>internal/domain/hud/state.go</code><br><code>internal/domain/layout/segments.go</code></td>
+          <td>扩展</td>
+          <td>展示 <code>TTFT Xs · Yt/s (avg Z)</code>，窄屏自动缩为 <code>Xs · Yt/s</code></td>
+        </tr>
+        <tr>
+          <td>5s 瞬态活动 + 执行计数器</td>
+          <td><code>renderTools</code> / <code>renderAgents</code> / <code>renderMCP</code> + <code>ActivityCounters</code></td>
+          <td><code>internal/adapter/outbound/collector/transcript/</code><br><code>internal/domain/layout/segments.go</code></td>
+          <td>扩展</td>
+          <td>运行中实时展示；完成后保留 5s 自动清除并累加入 <code>tools:N · mcp:M · agents:K</code> 计数器（支持 OSC-8 链接 / <code>inspect</code> 展开）</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<script>
+const st = { host: 'claude', vp: 'wide', path: 'fish', maxLen: '24', state: 'running' };
+
+const RAW_DEEP_PATH = '/Users/maverick/workspace/company/apps/MDM';
+function formatSmartPath(raw, style, maxCols, isNarrow) {
+  const cap = isNarrow ? Math.min(maxCols, 16) : maxCols;
+  const tilde = raw.replace(/^\/Users\/[^/]+/, '~');
+  const parts = tilde.split('/').filter(Boolean);
+  const leaf = parts[parts.length - 1] || tilde;
+
+  function fitMiddleCollapse(str, limit) {
+    if (str.length <= limit) return str;
+    // Step 1: fish-shorten intermediate dirs left-to-right while keeping root (~) and leaf intact
+    const segs = str.split('/').filter(Boolean);
+    for (let i = 1; i < segs.length - 1 && segs.join('/').length > limit; i++) {
+      segs[i] = segs[i][0];
+    }
+    let cand = segs.join('/');
+    if (cand.length <= limit) return cand;
+    // Step 2: collapse middle segments to ellipsis while preserving leaf
+    if (segs.length >= 3) {
+      const collapsed = `${segs[0]}/…/${leaf}`;
+      if (collapsed.length <= limit) return collapsed;
+    }
+    const ellLeaf = `…/${leaf}`;
+    if (ellLeaf.length <= limit) return ellLeaf;
+    return leaf.length <= limit ? leaf : leaf.slice(0, Math.max(1, limit - 1)) + '…';
+  }
+
+  if (style === 'base') {
+    return leaf.length <= cap ? leaf : leaf.slice(0, Math.max(1, cap - 1)) + '…';
+  }
+  if (style === 'tail2') {
+    const tail = parts.length >= 2 ? parts.slice(-2).join('/') : leaf;
+    return fitMiddleCollapse(tail, cap);
+  }
+  if (style === 'fish') {
+    const fishParts = parts.map((seg, i) => (i === 0 || i === parts.length - 1 ? seg : seg[0]));
+    return fitMiddleCollapse(fishParts.join('/'), cap);
+  }
+  // style === 'full': show ~/... if it fits budget, otherwise progressively compress middle ancestors -> ~/w/c/a/MDM -> ~/…/MDM
+  return fitMiddleCollapse(tilde, cap);
+}
+
+const hosts = {
+  claude: {
+    tag: 'Claude Code · 三方 API（5级链补齐 xhigh + 实时计费）',
+    status: '⚙ WORKING', mode: 'BYPASS',
+    model: 'Gemini 4 Neon (xhigh)', modelShort: 'Gemini 4 Neon',
+    ctxPct: 29, ctxF: 3, ctxFrac: '(291.7k/1M)',
+    git: '⎇ merge/test-tagging [!12]', gitShort: '⎇ merge/tes…*', add: '+56', del: '-128',
+    dur: '14m', cost: '$1.18', costSub: '(Today $3.92)',
+    quota: null,
+    cachePct: 95, cacheF: 5,
+    tok: '2.7M', tokSub: '(2.2M↑ 553k↓)',
+    speed: 'TTFT 1.4s · 68t/s (avg 54)', speedShort: '1.4s·68t/s',
+    env: 'rules:2 · hooks:4',
+    footerLeft: '▸▸ bypass permissions on (shift+tab to cycle) · esc to interrupt',
+    footerRight: '291697 tokens'
+  },
+  'agy-sub': {
+    tag: 'Antigravity CLI (agy) · 订阅模式（跨窗口额度同步 + 补齐 tokens/speed/tools）',
+    status: '⚙ WORKING', mode: 'AUTO',
+    model: 'Gemini 4 Neon (XHigh)', modelShort: 'Gemini 4 Neon',
+    ctxPct: 37, ctxF: 4, ctxFrac: '(389k/1M)',
+    git: '⎇ main [!7 ↑43]', gitShort: '⎇ main*', add: '+190', del: '-6',
+    dur: '22m', cost: '', costSub: '',
+    quota: { fam: 'Gemini', q1Pct: 94, q1F: 5, q1R: '(3h53m)', q2Pct: 59, q2F: 3, q2R: '(4d)' },
+    cachePct: 91, cacheF: 5,
+    tok: '1.8M', tokSub: '(1.6M↑ 210k↓)',
+    speed: '62t/s (avg 49)', speedShort: '62t/s',
+    env: 'rules:2',
+    footerLeft: 'agy · 订阅模式（底部输入框无重叠）',
+    footerRight: ''
+  },
+  'agy-api': {
+    tag: 'Antigravity CLI (agy -c) · API/BYOM 模式（零订阅串号 + transcript 补齐上下文与费用）',
+    status: '● READY', mode: 'API',
+    model: 'gemini-4-neon (xhigh)', modelShort: 'gemini-4-neon',
+    ctxPct: 4, ctxF: 1, ctxFrac: '(40.2k/1M)',
+    git: '⎇ merge/test-tagging [!12]', gitShort: '⎇ merge/tes…*', add: '+56', del: '-128',
+    dur: '6m', cost: '$0.09', costSub: '(Today $3.92)',
+    quota: null,
+    cachePct: 92, cacheF: 5,
+    tok: '142k', tokSub: '(138k↑ 4.1k↓)',
+    speed: '71t/s (avg 63)', speedShort: '71t/s',
+    env: 'rules:2',
+    footerLeft: 'agy -c · BYOM 恢复会话（上下文长度自动检出）',
+    footerRight: ''
+  },
+  codex: {
+    tag: 'Codex CLI (MCP UiTree) · <5ms 零超时 + rollout 原生 TTFT/速度/工具',
+    status: '● READY', mode: '',
+    model: 'gpt-6.3-astra (max) [FAST]', modelShort: 'gpt-6.3-astra',
+    ctxPct: 26, ctxF: 3, ctxFrac: '(254.7k/950k)',
+    git: '⎇ main [!4]', gitShort: '⎇ main*', add: '+120', del: '-34',
+    dur: '18m', cost: '$2.45', costSub: '(Today $6.37)',
+    quota: { fam: '', q1Pct: 15, q1F: 1, q1R: '(6d10h)', q2Pct: null },
+    cachePct: 98, cacheF: 5,
+    tok: '20.6M', tokSub: '(20.5M↑ 39k↓)',
+    speed: 'TTFT 0.9s · 84t/s (avg 76)', speedShort: '0.9s·84t/s',
+    env: 'sandbox ON · rules:2',
+    footerLeft: '? for shortcuts · /statusline (Agent HUD MCP)',
+    footerRight: ''
+  },
+  pi: {
+    tag: 'Pi (Companion Daemon) · 内嵌离线包零 404 + 精确流式 TTFT/均速',
+    status: '⚙ WORKING', mode: '',
+    model: 'glm-5.4 (max)', modelShort: 'glm-5.4',
+    ctxPct: 18, ctxF: 2, ctxFrac: '(36.2k/200k)',
+    git: '⎇ feature/hud-v2 [!3]', gitShort: '⎇ feature/h…*', add: '+88', del: '-12',
+    dur: '9m', cost: '$0.31', costSub: '(Today $4.23)',
+    quota: { fam: '', q1Pct: 22, q1F: 1, q1R: '(3h12m)', q2Pct: null },
+    cachePct: 87, cacheF: 4,
+    tok: '410k', tokSub: '(392k↑ 18k↓)',
+    speed: 'TTFT 0.7s · 92t/s (avg 81)', speedShort: '0.7s·92t/s',
+    env: 'rules:2',
+    footerLeft: '/agent-hud init | config | doctor | uninstall',
+    footerRight: ''
+  }
+};
+
+const themes = [
+  {
+    id: 'default', name: 'default（经典平衡 · 全高 █░ + 竖线 │）', rec: true,
+    bg: '#141722', topBg: '#10131c', border: '#2b334b',
+    barF: '█', barE: '░', sep: ' │ ', capsule: false,
+    c: { accent:'#7dcfff', model:'#7aa2f7', ok:'#9ece6a', warn:'#e0af68', crit:'#f7768e', proj:'#73daca', git:'#bb9af7', muted:'#8b95b5', sep:'#454e6b', num:'#eef2ff', barE:'#343b58' }
+  },
+  {
+    id: 'tokyo-night', name: 'tokyo-night（东京夜深蓝 · 全高 █░ + 竖线 │）',
+    bg: '#1a1b26', topBg: '#16161e', border: '#2f3549',
+    barF: '█', barE: '░', sep: ' │ ', capsule: false,
+    c: { accent:'#2ac3de', model:'#7aa2f7', ok:'#9ece6a', warn:'#e0af68', crit:'#f7768e', proj:'#7dcfff', git:'#bb9af7', muted:'#787c99', sep:'#3b4261', num:'#c0caf5', barE:'#3b4261' }
+  },
+  {
+    id: 'catppuccin-mocha', name: 'catppuccin-mocha（莫兰迪暖暗 · 全高 █░ + 竖线 │）',
+    bg: '#1e1e2e', topBg: '#181825', border: '#313244',
+    barF: '█', barE: '░', sep: ' │ ', capsule: false,
+    c: { accent:'#89dceb', model:'#cba6f7', ok:'#a6e3a1', warn:'#f9e2af', crit:'#f38ba8', proj:'#94e2d5', git:'#f5c2e7', muted:'#9399b2', sep:'#45475a', num:'#cdd6f4', barE:'#45475a' }
+  },
+  {
+    id: 'nord', name: 'nord（北欧冷青 · 全高 █░ + 竖线 │）',
+    bg: '#242933', topBg: '#1e222a', border: '#3b4252',
+    barF: '█', barE: '░', sep: ' │ ', capsule: false,
+    c: { accent:'#88c0d0', model:'#81a1c1', ok:'#a3be8c', warn:'#ebcb8b', crit:'#bf616a', proj:'#8fbcbb', git:'#b48ead', muted:'#8891a6', sep:'#4c566a', num:'#eceff4', barE:'#434c5e' }
+  },
+  {
+    id: 'minimal-mono', name: 'minimal-mono（极简灰度仅告警着色 · 全高 █░ + 竖线 │）',
+    bg: '#121316', topBg: '#17191d', border: '#2a2d35',
+    barF: '█', barE: '░', sep: ' │ ', capsule: false,
+    c: { accent:'#d4d8e2', model:'#eceff4', ok:'#9ece6a', warn:'#e0af68', crit:'#f7768e', proj:'#a9b1c3', git:'#939bb0', muted:'#6e7688', sep:'#3a3f4b', num:'#e2e6f0', barE:'#2f333d' }
+  },
+  {
+    id: 'capsule', name: 'capsule（微胶囊徽章 · 全高 █░ + 竖线 │）',
+    bg: '#0f131d', topBg: '#151a27', border: '#263047',
+    barF: '█', barE: '░', sep: ' │ ', capsule: true,
+    c: { accent:'#7dcfff', model:'#9ab8ff', ok:'#9ece6a', warn:'#f2c16b', crit:'#ff7a93', proj:'#73daca', git:'#c9a8ff', muted:'#7c87a6', sep:'#3a4563', num:'#eef2ff', barE:'#2d3752' }
+  }
+];
+
+function bar(t, filled, total, color) {
+  return `<span style="color:${color}">${t.barF.repeat(filled)}</span><span style="color:${t.c.barE}">${t.barE.repeat(total-filled)}</span>`;
+}
+
+function renderTerminal(t, showFooter) {
+  const h = hosts[st.host];
+  const narrow = st.vp === 'narrow';
+  const sep = `<span style="color:${t.c.sep}">${t.sep}</span>`;
+  // Dynamic Row-1 remaining budget simulation (140 wide / 80 narrow minus padL/R=4, minGap=4, and sibling segments)
+  const totalCols = narrow ? 80 : 140;
+  const siblingLen = narrow
+    ? (h.status.length + h.modelShort.length + 18 + h.gitShort.length + h.dur.length + h.cost.length + 16)
+    : (h.status.length + (h.mode ? h.mode.length + 1 : 0) + h.model.length + 28 + h.git.length + h.add.length + h.del.length + h.dur.length + h.cost.length + h.costSub.length + 22);
+  const availPathCols = Math.max(8, totalCols - 4 - 4 - siblingLen);
+  const effMaxCols = Math.min(Number(st.maxLen), availPathCols);
+  const p = formatSmartPath(RAW_DEEP_PATH, st.path, effMaxCols, narrow);
+  const ctxTotal = narrow ? 5 : 10;
+  const ctxFilled = narrow ? Math.max(1, Math.round(h.ctxF / 2)) : h.ctxF;
+
+  const statusHtml = t.capsule
+    ? `<span class="badge-pill" style="background:rgba(125,207,255,0.16);color:${t.c.accent}">${h.status}</span>`
+    : `<span style="color:${t.c.accent};font-weight:700">${h.status}</span>`;
+  const modeHtml = (!narrow && h.mode) ? ` <span style="color:${t.c.muted}">${h.mode}</span>` : '';
+  const modelHtml = t.capsule
+    ? `<span class="badge-pill" style="background:rgba(122,162,247,0.16);color:${t.c.model}">${narrow ? h.modelShort : h.model}</span>`
+    : `<span style="color:${t.c.model};font-weight:700">${narrow ? h.modelShort : h.model}</span>`;
+
+  // Row 1
+  const r1L = [
+    `${statusHtml}${modeHtml}`,
+    modelHtml,
+    `<span style="color:${t.c.muted}">ctx </span>${bar(t, ctxFilled, ctxTotal, t.c.ok)}<span style="color:${t.c.ok}"> ${h.ctxPct}%</span>${narrow ? '' : ` <span style="color:${t.c.muted}">${h.ctxFrac}</span>`}`,
+    `<span style="color:${t.c.proj};text-decoration:underline;text-decoration-style:dotted" title="OSC-8 完整路径: ${RAW_DEEP_PATH}">${p}</span>`,
+    narrow
+      ? `<span style="color:${t.c.git}">${h.gitShort}</span>`
+      : `<span style="color:${t.c.git}">${h.git}</span> <span style="color:${t.c.ok}">${h.add}</span> <span style="color:${t.c.crit}">${h.del}</span>`
+  ].join(sep);
+
+  const r1RParts = [];
+  if (h.dur) r1RParts.push(`<span style="color:${t.c.muted}">${h.dur}</span>`);
+  if (h.cost) r1RParts.push(`<span style="color:${t.c.warn};font-weight:700">${h.cost}</span>${narrow ? '' : ` <span style="color:${t.c.muted}">${h.costSub}</span>`}`);
+  const r1R = r1RParts.join(sep);
+
+  // Row 2
+  const r2LParts = [];
+  if (h.quota) {
+    const q = h.quota;
+    const famPrefix = q.fam ? `<span style="color:${t.c.accent}">${q.fam} </span>` : '';
+    const q1Color = q.q1Pct >= 90 ? t.c.crit : (q.q1Pct >= 60 ? t.c.warn : t.c.ok);
+    const q1Win = q.fam ? '5h ' : (st.host === 'codex' ? '7d ' : '5h ');
+    let qStr = `${famPrefix}<span style="color:${t.c.muted}">${q1Win}</span>${bar(t, q.q1F, 5, q1Color)}<span style="color:${q1Color}"> ${q.q1Pct}%</span>${narrow ? '' : ` <span style="color:${t.c.muted}">${q.q1R}</span>`}`;
+    if (q.q2Pct != null && !narrow) {
+      qStr += `<span style="color:${t.c.sep}"> / </span><span style="color:${t.c.muted}">7d </span>${bar(t, q.q2F, 5, t.c.ok)}<span style="color:${t.c.ok}"> ${q.q2Pct}%</span> <span style="color:${t.c.muted}">${q.q2R}</span>`;
+    }
+    r2LParts.push(qStr);
+  }
+  r2LParts.push(`<span style="color:${t.c.muted}">cache </span>${bar(t, h.cacheF, 5, t.c.ok)}<span style="color:${t.c.ok}"> ${h.cachePct}%</span>`);
+  r2LParts.push(`<span style="color:${t.c.muted}">tok </span><span style="color:${t.c.num};font-weight:700">${h.tok}</span>${narrow ? '' : ` <span style="color:${t.c.muted}">${h.tokSub}</span>`}`);
+  const r2L = r2LParts.join(sep);
+  const r2R = `<span style="color:${t.c.accent}">${narrow ? h.speedShort : h.speed}</span>`;
+
+  // Row 3
+  const r3LParts = [];
+  if (st.state === 'running') {
+    r3LParts.push(`<span style="color:${t.c.accent}">▸ Bash(go test ./...) 1.2s</span>`);
+  } else if (st.state === 'grace5s') {
+    r3LParts.push(`<span style="color:${t.c.ok}">✓ Bash(go test ./...) 1.8s</span> <span style="color:${t.c.muted}">(4s)</span>`);
+  }
+  r3LParts.push(`<span class="counter-btn" onclick="toggleInspect()" style="color:${t.c.muted}" title="点击查看本会话工具/MCP/子代理明细">tools:<span style="color:${t.c.num}">14</span> · mcp:<span style="color:${t.c.num}">2</span> · agents:<span style="color:${t.c.num}">1</span></span>`);
+  const r3L = r3LParts.join(sep);
+  const r3R = narrow ? '' : `<span style="color:${t.c.muted}">${h.env}</span>`;
+
+  const noticeRow = st.state === 'degraded'
+    ? `<div class="hud-row"><span class="hud-left" style="color:${t.c.warn}">⚠ config.jsonc 语法异常，已自动回退上次合法备份（config.undo.jsonc），运行 /agent-hud doctor --fix 修复</span></div>`
+    : '';
+
+  const footerHtml = showFooter
+    ? `<div class="term-footer-hint"><span>${h.footerLeft}</span><span>${h.footerRight}</span></div>`
+    : '';
+
+  return `
+    <div class="term" style="background:${t.bg};border-color:${t.border}">
+      <div class="term-chrome" style="background:${t.topBg}">
+        <span>&gt; 终端输入框底边线（${narrow ? '80 列窄屏' : '140 列宽屏'} · 零折行防遮挡）</span>
+        <span>${t.id} · █░ · │</span>
+      </div>
+      <div class="term-inner ${narrow ? 'w-narrow' : 'w-wide'}">
+        <div class="pad-top"></div>
+        <div class="hud-row"><span class="hud-left">${r1L}</span>${r1R ? `<span class="hud-right">${r1R}</span>` : ''}</div>
+        <div class="hud-row"><span class="hud-left">${r2L}</span><span class="hud-right">${r2R}</span></div>
+        <div class="hud-row"><span class="hud-left">${r3L}</span>${r3R ? `<span class="hud-right">${r3R}</span>` : ''}</div>
+        ${noticeRow}
+      </div>
+      ${footerHtml}
+    </div>
+  `;
+}
+
+function render() {
+  document.getElementById('host-meta-tag').textContent = hosts[st.host].tag;
+  document.getElementById('primary-stage').innerHTML = renderTerminal(themes[0], true);
+  document.getElementById('gallery-stage').innerHTML = themes.slice(1).map(t => `
+    <div class="card" style="margin-bottom:0">
+      <div class="card-head">
+        <h3>${t.name}</h3>
+        <span class="tag">theme.name = "${t.id}"</span>
+      </div>
+      ${renderTerminal(t, false)}
+    </div>
+  `).join('');
+}
+
+function set(k, v) {
+  st[k] = v;
+  document.querySelectorAll(`#${k.toLowerCase()}-pills .pill`).forEach(el => {
+    el.classList.toggle('active', el.dataset.v === v);
+  });
+  render();
+}
+function setPageTheme(mode) {
+  document.documentElement.setAttribute('data-theme', mode);
+  document.querySelectorAll('#page-theme-pills .pill').forEach((el, idx) => {
+    el.classList.toggle('active', (idx === 0 && mode === 'dark') || (idx === 1 && mode === 'light'));
+  });
+}
+function toggleInspect() {
+  document.getElementById('inspect-drawer').classList.toggle('open');
+}
+render();
+</script>
+</body>
+</html>

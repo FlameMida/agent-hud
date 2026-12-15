@@ -2,14 +2,18 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/FlameMida/agent-hud/internal/domain/config"
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
 	"github.com/FlameMida/agent-hud/internal/domain/layout"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
+
+var previewNow = time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
 
 // PreviewService renders deterministic sample states using effective config.jsonc plus CLI overrides.
 type PreviewService struct {
@@ -82,14 +86,16 @@ func (s *PreviewService) Preview(_ context.Context, req port.PreviewRequest) ([]
 	} else {
 		prof, _ = config.PresetProfile("full")
 		if s.cfgStore != nil {
-			if loaded, _, err := s.cfgStore.LoadEffective(req.CWD, ""); err == nil {
+			if loaded, _, err := s.cfgStore.LoadEffective(req.CWD, ""); err == nil ||
+				errors.Is(err, port.ErrConfigRecoveredFromUndo) ||
+				errors.Is(err, port.ErrWorkspaceConfigInvalid) {
 				prof = loaded
 			}
 		}
 	}
 
-	// Apply hostOverrides first so explicit CLI flags (--preset/--icons/--locale) always take precedence.
-	effProf := prof.WithHostOverride(hostID)
+	// Single-entry host resolution first so explicit CLI flags (--preset/--theme/--icons/--locale) always win.
+	effProf := config.ResolveForHost(prof, hostID)
 
 	// Apply explicit CLI preset override (replacing preset rows while preserving theme/locale/metrics).
 	if strings.TrimSpace(req.Preset) != "" {
@@ -100,6 +106,15 @@ func (s *PreviewService) Preview(_ context.Context, req port.PreviewRequest) ([]
 		effProf.Preset = p.Preset
 		effProf.Layout.Rows = p.Layout.Rows
 		effProf.Layout.Narrow = p.Layout.Narrow
+	}
+
+	// Apply explicit CLI theme override (supersedes hostOverrides.<host>.theme.name while keeping explicit color slots).
+	if strings.TrimSpace(req.Theme) != "" {
+		themeName := strings.ToLower(strings.TrimSpace(req.Theme))
+		if _, ok := config.ThemePreset(themeName); !ok {
+			return nil, fmt.Errorf("invalid theme %q (expected one of: %s)", req.Theme, strings.Join(config.ThemeNames(), ", "))
+		}
+		effProf.Theme.Name = themeName
 	}
 
 	if req.Locale != "" {
@@ -133,8 +148,14 @@ func (s *PreviewService) Preview(_ context.Context, req port.PreviewRequest) ([]
 		if state.WidthBudget <= 0 {
 			state.WidthBudget = width
 		}
+		if state.Workspace.HomeDir == "" {
+			state.Workspace.HomeDir = resolveHomeDir(req.Env, true)
+		}
 	} else {
 		state = sampleState(hostID, width)
+	}
+	if !state.NoColor {
+		state.NoColor = resolveNoColor(req.Env)
 	}
 	if len(effProf.CustomSegments) > 0 {
 		clonedCustom := make(map[string]string, len(state.Custom)+len(effProf.CustomSegments))
@@ -244,9 +265,25 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 			},
 		}
 	}
+	speedSample := &hud.SpeedInfo{
+		CurrentTokSec:     68,
+		CurrentProvenance: hud.SpeedProvenanceMeasured,
+		SessionAvgTokSec:  54,
+		SampleCount:       4,
+		TTFTMs:            1200,
+		TTFTProvenance:    hud.SpeedProvenanceMeasured,
+	}
+	switch hostID {
+	case "agy", "codex":
+		speedSample.TTFTMs = 0
+		speedSample.TTFTProvenance = hud.SpeedProvenanceUnavailable
+	case "claude":
+		speedSample.TTFTProvenance = hud.SpeedProvenanceEstimated
+	}
 	return hud.CanonicalState{
 		HostID:      hostID,
 		WidthBudget: width,
+		NowUnixMs:   previewNow.UnixMilli(),
 		Status: hud.AgentStatus{
 			State:     "working",
 			CycleMode: "PLAN",
@@ -265,7 +302,10 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 			HasPct:   true,
 		},
 		Workspace: hud.WorkspaceInfo{
+			CWD:         "/Users/dev/workspace/platform/services/agent-hud",
+			ProjectDir:  "/Users/dev/workspace/platform/services/agent-hud",
 			ProjectName: "agent-hud",
+			HomeDir:     "/Users/dev",
 		},
 		Git: &hud.GitInfo{
 			Branch:     "feat/hexagonal-ddd",
@@ -285,6 +325,7 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 			CacheHot:    true,
 			CacheRatio:  &hud.MetricRatio{UsedPct: 88, HasPct: true},
 		},
+		Speed: speedSample,
 		Cost: &hud.CostInfo{
 			SessionUSD: 0.48,
 			HasSession: true,
@@ -295,8 +336,12 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 		},
 		DurationSec: 840, // 14m
 		Tools: []hud.ToolChip{
-			{Name: "Bash", Target: "go test ./...", Running: true, DurationMs: 1200},
-			{Name: "Read", Target: "builder.go", Running: false, Count: 4},
+			{ID: "preview-bash", Name: "Bash", Target: "go test ./...", Running: true, DurationMs: 1200, StartedAtUnixMs: previewNow.Add(-1200 * time.Millisecond).UnixMilli(), Category: "tool"},
+			{ID: "preview-read", Name: "Read", Target: "builder.go", Running: false, Count: 4, CompletedAtUnixMs: previewNow.Add(-2 * time.Second).UnixMilli(), Category: "tool"},
+		},
+		Activity: &hud.ActivitySummary{
+			ToolsCompleted:  4,
+			AgentsCompleted: 1,
 		},
 		Agents: &hud.AgentCounts{
 			Running: 2,

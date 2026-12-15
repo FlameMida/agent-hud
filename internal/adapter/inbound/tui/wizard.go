@@ -51,14 +51,15 @@ type WizardModel struct {
 	stepIdx int // 0..4
 
 	// Bound form values
-	localeVal     string
-	hudLocaleVal  string
-	presetVal     string
-	valueFmtVal   string
-	barStyleVal   string
-	iconsVal      string
-	currencyVal   string
-	selectedHosts []string
+	globalBaseline config.Profile // inherited existing global baseline (layout/theme/etc.) for live preview parity
+	localeVal      string
+	hudLocaleVal   string
+	presetVal      string
+	valueFmtVal    string
+	barStyleVal    string
+	iconsVal       string
+	currencyVal    string
+	selectedHosts  []string
 
 	// Embedded Huh v2 form + live preview
 	form       *huh.Form
@@ -104,6 +105,14 @@ func NewWizardModel(deps Deps, opts WizardOptions) *WizardModel {
 		iconsVal:      "unicode",
 		currencyVal:   "$",
 		preview:       NewPreviewDock(reduced),
+	}
+
+	// Load existing global profile baseline so live preview inherits global Layout & Theme
+	// consistently with finalizeAndSave's merge behavior.
+	if deps.Config != nil {
+		if ed, err := deps.Config.LoadEditable(opts.CWD, false); err == nil {
+			m.globalBaseline = config.CloneProfile(ed.Profile)
+		}
 	}
 
 	// Inspect all 4 hosts via DoctorUseCase to determine real Detected / Wired / ForeignOwner state.
@@ -276,13 +285,9 @@ func (m *WizardModel) buildHuhFormAtGroup(targetGroup int) {
 		huh.NewGroup(iconsSelect, currencySelect),
 		huh.NewGroup(hostsMulti),
 	).WithShowHelp(false)
-	if m.width > 8 {
-		form = form.WithWidth(m.width - 4)
-	}
-	formH := m.height - 14
-	if formH < 10 {
-		formH = 10
-	}
+	formW := maxInt(1, m.width-2)
+	form = form.WithWidth(formW)
+	formH := maxInt(1, m.height-14)
 	form = form.WithHeight(formH)
 	m.form = form
 	m.formInit = m.form.Init()
@@ -312,24 +317,16 @@ func (m *WizardModel) buildHuhFormAtGroup(targetGroup int) {
 }
 
 func (m *WizardModel) buildDraftProfile() config.Profile {
-	return config.Profile{
-		Schema:    wizardSchemaURL,
-		Preset:    m.presetVal,
-		Locale:    m.localeVal,
-		HUDLocale: m.hudLocaleVal,
-		Metrics: config.MetricsConfig{
-			Default: config.MetricDisplaySpec{
-				ValueFormat: m.valueFmtVal,
-				BarStyle:    m.barStyleVal,
-			},
-		},
-		Theme: config.ThemeSpec{
-			Icons: m.iconsVal,
-		},
-		Cost: config.CostSpec{
-			Currency: m.currencyVal,
-		},
-	}
+	draft := config.CloneProfile(m.globalBaseline)
+	draft.Schema = wizardSchemaURL
+	draft.Preset = m.presetVal
+	draft.Locale = m.localeVal
+	draft.HUDLocale = m.hudLocaleVal
+	draft.Metrics.Default.ValueFormat = m.valueFmtVal
+	draft.Metrics.Default.BarStyle = m.barStyleVal
+	draft.Theme.Icons = m.iconsVal
+	draft.Cost.Currency = m.currencyVal
+	return draft
 }
 
 // SelectedHosts returns a copy of currently selected host IDs in Step 5.
@@ -377,18 +374,14 @@ func (m *WizardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		if msg.Width > 0 {
 			m.width = msg.Width
-			if m.form != nil && m.width > 8 {
-				m.form.WithWidth(m.width - 4)
+			if m.form != nil {
+				m.form.WithWidth(maxInt(1, m.width-2))
 			}
 		}
 		if msg.Height > 0 {
 			m.height = msg.Height
 			if m.form != nil {
-				formH := m.height - 14
-				if formH < 10 {
-					formH = 10
-				}
-				m.form.WithHeight(formH)
+				m.form.WithHeight(maxInt(1, m.height-14))
 			}
 		}
 		return m, nil
@@ -610,7 +603,8 @@ func (m *WizardModel) backupHintForHosts(hosts []string) string {
 	return strings.Join(paths, ", ")
 }
 
-// View renders the 5-step progress strip, live HUD preview, embedded Huh v2 form, and foreign confirm modal.
+// View renders the 5-step progress strip, live HUD preview, embedded Huh v2 form, and foreign
+// confirm modal strictly bounded to the physical terminal viewport (exact H lines, footer at H-1, width <= W).
 func (m *WizardModel) View() tea.View {
 	tr := m.deps.Translator
 	loc := m.resolvedLocale()
@@ -623,99 +617,172 @@ func (m *WizardModel) View() tea.View {
 		h = 36
 	}
 
-	header := m.styles.HeaderBar.Width(w).Render(
-		m.styles.Title.Render(tText(tr, loc, "wizard.title", "agent-hud Setup Wizard")) +
-			"  " + m.styles.BadgeAccent.Render(fmt.Sprintf("%d/5", m.stepIdx+1)) +
-			"  " + m.styles.Muted.Render(tText(tr, loc, "wizard.skip_to_studio", "[g] Config Studio")),
-	)
-
-	// 5-step progress indicator
-	stepKeys := []string{"wizard.step.1", "wizard.step.2", "wizard.step.3", "wizard.step.4", "wizard.step.5"}
-	var stepPills []string
-	for i, k := range stepKeys {
-		lbl := tText(tr, loc, k, fmt.Sprintf("Step %d", i+1))
-		switch {
-		case i < m.stepIdx:
-			stepPills = append(stepPills, m.styles.BadgeSaved.Render("✓ "+lbl))
-		case i == m.stepIdx:
-			stepPills = append(stepPills, m.styles.ChipActive.Render(lbl))
-		default:
-			stepPills = append(stepPills, m.styles.Chip.Render(lbl))
-		}
-	}
-	stepper := wrapChips(stepPills, w-2)
-
-	// Compact single-canvas live HUD preview strip
-	previewStr := m.preview.Render(
-		context.Background(),
-		m.deps.Preview,
-		tr,
-		m.styles,
-		loc,
-		m.buildDraftProfile(),
+	footer := renderSingleLineBar(
+		m.styles.Footer,
+		tText(tr, loc, "wizard.footer", "[↑/↓] Select  [Space] Toggle  [Enter] Next  [g] Config Studio  [Esc] Cancel"),
 		w,
-		24, // compact single-tab preview so wizard form stays spacious
-		true,
+	)
+	if h == 1 {
+		v := tea.NewView(footer)
+		v.AltScreen = true
+		return v
+	}
+
+	header := renderSingleLineBar(
+		m.styles.HeaderBar,
+		m.styles.Title.Render(tText(tr, loc, "wizard.title", "agent-hud Setup Wizard"))+
+			"  "+m.styles.BadgeAccent.Render(fmt.Sprintf("%d/5", m.stepIdx+1))+
+			"  "+m.styles.Muted.Render(tText(tr, loc, "wizard.skip_to_studio", "[g] Config Studio")),
+		w,
 	)
 
-	errLine := ""
+	var bottomChrome []string
 	if m.errMsg != "" {
-		errLine = m.styles.ToastErr.Render(truncateVisible(" "+m.errMsg, w-2))
+		bottomChrome = append(bottomChrome, m.styles.ToastErr.Render(clipLineVisible(" "+m.errMsg, w)))
 	}
-	footer := m.styles.Footer.Width(w).MaxWidth(w).Render(
-		truncateVisible(tText(tr, loc, "wizard.footer", "[↑/↓] Select  [Space] Toggle  [Enter] Next  [g] Config Studio  [Esc] Cancel"), w-2),
-	)
-	bottomBlock := errLine + "\n" + footer
-	bottomH := blockLines(bottomBlock)
-	topH := blockLines(header) + blockLines(stepper) + blockLines(previewStr)
-	bodyH := h - topH - bottomH
-	if bodyH < 4 {
-		bodyH = 4
+	bottomH := 1 + len(bottomChrome)
+
+	// 5-step progress indicator (degrades to single active step badge on <24 cols or tight height).
+	stepKeys := []string{"wizard.step.1", "wizard.step.2", "wizard.step.3", "wizard.step.4", "wizard.step.5"}
+	activeStepIdx := m.stepIdx
+	if activeStepIdx < 0 || activeStepIdx >= len(stepKeys) {
+		activeStepIdx = 0
+	}
+	activeStepLbl := tText(tr, loc, stepKeys[activeStepIdx], fmt.Sprintf("Step %d", activeStepIdx+1)) //nolint:gosec // G602: activeStepIdx is clamped to [0, len(stepKeys)) above
+	var stepper string
+	if w < 24 {
+		stepper = clipLineVisible(m.styles.ChipActive.Render(truncateVisible(activeStepLbl, maxInt(1, w-2))), w)
+	} else {
+		var stepPills []string
+		for i, k := range stepKeys {
+			lbl := tText(tr, loc, k, fmt.Sprintf("Step %d", i+1))
+			switch {
+			case i < m.stepIdx:
+				stepPills = append(stepPills, m.styles.BadgeSaved.Render("✓ "+lbl))
+			case i == m.stepIdx:
+				stepPills = append(stepPills, m.styles.ChipActive.Render(lbl))
+			default:
+				stepPills = append(stepPills, m.styles.Chip.Render(lbl))
+			}
+		}
+		stepper = wrapChips(stepPills, w)
+		if h < 18 && blockLines(stepper) > 1 {
+			stepper = clipLineVisible(m.styles.ChipActive.Render(truncateVisible(activeStepLbl, maxInt(1, w-2))), w)
+		}
 	}
 
-	var parts []string
+	topBlocks := []string{header}
+	if stepper != "" && h >= 4 {
+		topBlocks = append(topBlocks, stepper)
+	}
+	topH := 0
+	for _, blk := range topBlocks {
+		topH += blockLines(blk)
+	}
+	remaining := h - topH - bottomH
+	if remaining < 0 {
+		remaining = 0
+	}
+
+	var body string
 	if m.foreignConfirmOpen {
-		boxW := minInt(w-6, 76)
-		if boxW < 36 {
-			boxW = 36
-		}
-		content := strings.Join([]string{
-			m.styles.ModalTitle.Render("⚠ " + tText(tr, loc, "wizard.foreign_confirm.title", "Confirm Replacing Third-Party Status Line")),
-			"",
+		title := "⚠ " + tText(tr, loc, "wizard.foreign_confirm.title", "Confirm Replacing Third-Party Status Line")
+		bodyLines := []string{
 			fmt.Sprintf("%s: %s", tText(tr, loc, "wizard.foreign_confirm.hosts", "Affected Hosts"), strings.Join(m.pendingForeign, ", ")),
 			fmt.Sprintf("%s: %s", tText(tr, loc, "wizard.foreign_confirm.backup_hint", "Backup Path"), m.backupHintForHosts(m.pendingForeign)),
 			tText(tr, loc, "wizard.foreign_confirm.body", "Selected host(s) already have a third-party statusLine/status_line_provider."),
-			"",
+		}
+		actions := []string{
 			m.styles.Warn.Render(tText(tr, loc, "wizard.foreign_confirm.accept", "[Y] Backup & Replace")),
 			m.styles.ChipActive.Render(tText(tr, loc, "wizard.foreign_confirm.decline", "[N] Keep Untouched")),
 			m.styles.Chip.Render(tText(tr, loc, "wizard.foreign_confirm.back", "[Esc] Back to Step 5")),
-		}, "\n")
-		modalBox := m.styles.ModalBox.Width(boxW).Render(content)
-		if blockLines(modalBox) <= bodyH {
-			parts = []string{header, stepper, previewStr, lipgloss.Place(w, bodyH, lipgloss.Center, lipgloss.Center, modalBox), bottomBlock}
-		} else {
-			availNoPreview := h - blockLines(header) - blockLines(stepper) - bottomH
-			if availNoPreview < blockLines(modalBox) {
-				availNoPreview = blockLines(modalBox)
+		}
+
+		availModalH := remaining
+		if remaining >= 18 && w >= 24 {
+			prevBudget := minInt(remaining-11, 14)
+			if previewStr := m.preview.Render(
+				context.Background(),
+				m.deps.Preview,
+				tr,
+				m.styles,
+				loc,
+				m.buildDraftProfile(),
+				m.opts.Env,
+				w,
+				h,
+				prevBudget,
+				true,
+			); previewStr != "" {
+				pLines := blockLines(previewStr)
+				if remaining-pLines >= 10 {
+					topBlocks = append(topBlocks, previewStr)
+					availModalH = remaining - pLines
+				}
 			}
-			parts = []string{header, stepper, lipgloss.Place(w, availNoPreview, lipgloss.Center, lipgloss.Center, modalBox), bottomBlock}
+		}
+
+		modalBox := renderBoundedModalBox(m.styles, title, bodyLines, actions, 76, w, availModalH)
+		if availModalH > 0 && modalBox != "" {
+			body = lipgloss.Place(w, availModalH, lipgloss.Center, lipgloss.Center, modalBox)
 		}
 	} else {
-		formStr := ""
-		if m.form != nil {
-			formStr = m.form.View()
+		minFormH := 10
+		if remaining < 16 {
+			minFormH = maxInt(3, remaining/2)
 		}
-		if bodyH >= 2 {
-			formStr = "\n" + formStr
+		previewBudget := remaining - minFormH
+		if previewBudget > 18 {
+			previewBudget = 18
 		}
-		if fl := strings.Split(formStr, "\n"); len(fl) > bodyH {
-			formStr = strings.Join(fl[:bodyH], "\n")
+		if previewBudget < 0 {
+			previewBudget = 0
 		}
-		body := lipgloss.Place(w, bodyH, lipgloss.Left, lipgloss.Top, formStr)
-		parts = []string{header, stepper, previewStr, body, bottomBlock}
+
+		previewStr := ""
+		if previewBudget > 0 {
+			previewStr = m.preview.Render(
+				context.Background(),
+				m.deps.Preview,
+				tr,
+				m.styles,
+				loc,
+				m.buildDraftProfile(),
+				m.opts.Env,
+				w,
+				h,
+				previewBudget,
+				true,
+			)
+		}
+		if previewStr != "" {
+			topBlocks = append(topBlocks, previewStr)
+		}
+		bodyH := remaining - blockLines(previewStr)
+		if bodyH < 0 {
+			bodyH = 0
+		}
+
+		if bodyH > 0 {
+			formStr := ""
+			if m.form != nil {
+				formStr = m.form.View()
+			}
+			if bodyH >= 3 && formStr != "" {
+				formStr = "\n" + formStr
+			}
+			fl := strings.Split(formStr, "\n")
+			if len(fl) > bodyH {
+				fl = fl[:bodyH]
+			}
+			for i := range fl {
+				fl[i] = clipLineVisible(fl[i], w)
+			}
+			body = strings.Join(fl, "\n")
+		}
 	}
 
-	v := tea.NewView(strings.Join(parts, "\n"))
+	v := tea.NewView(finalizeViewport(topBlocks, body, bottomChrome, footer, w, h))
 	v.AltScreen = true
 	return v
 }

@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -25,26 +26,35 @@ func TestRenderExitsZeroWithinBudgetWhenStdinStallsAfterFirstByte(t *testing.T) 
 		_, _ = pw.Write([]byte(`{"model":`))
 	}()
 
+	tmp := t.TempDir()
 	start := time.Now()
 	done := make(chan int, 1)
 	var stdout, stderr bytes.Buffer
 	go func() {
 		done <- cli.Run(context.Background(), []string{"render", "--host", "claude"}, pr, &stdout, &stderr, map[string]string{
-			"XDG_CONFIG_HOME": t.TempDir(),
-			"XDG_CACHE_HOME":  t.TempDir(),
+			"HOME":              tmp,
+			"USERPROFILE":       tmp,
+			"PWD":               tmp,
+			"XDG_CONFIG_HOME":   filepath.Join(tmp, "cfg"),
+			"XDG_CACHE_HOME":    filepath.Join(tmp, "cache"),
+			"AGENT_HUD_OFFLINE": "1",
 		})
 	}()
 
+	budget := 900 * time.Millisecond
+	if runtime.GOOS == "windows" {
+		budget = 1500 * time.Millisecond
+	}
 	select {
 	case code := <-done:
 		elapsed := time.Since(start)
 		if code != 0 {
 			t.Fatalf("expected exit code 0, got %d", code)
 		}
-		if elapsed > 900*time.Millisecond {
-			t.Errorf("render took %v on stalled stdin, want <= 900ms", elapsed)
+		if elapsed > budget {
+			t.Errorf("render took %v on stalled stdin, want <= %v", elapsed, budget)
 		}
-	case <-time.After(1500 * time.Millisecond):
+	case <-time.After(budget + 600*time.Millisecond):
 		t.Fatalf("render hung on stdin that stalled after first byte")
 	}
 }

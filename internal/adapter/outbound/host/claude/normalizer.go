@@ -3,6 +3,7 @@ package claude
 import (
 	"encoding/json"
 	"math"
+	"net/url"
 	"path"
 	"path/filepath"
 	"sort"
@@ -11,16 +12,21 @@ import (
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 const defaultWidth = 120
 
 // Normalizer adapts Claude Code stdin JSON and width rules to CanonicalState.
-type Normalizer struct{}
+type Normalizer struct {
+	effortCache *SettingsEffortCache
+}
 
 // NewNormalizer creates a Claude Code host normalizer.
 func NewNormalizer() *Normalizer {
-	return &Normalizer{}
+	return &Normalizer{
+		effortCache: NewSettingsEffortCache(),
+	}
 }
 
 // ID returns the canonical host identifier.
@@ -30,6 +36,7 @@ func (n *Normalizer) ID() string {
 
 // DetectWidth computes the available terminal columns for Claude Code.
 // Formula: COLUMNS - 4 - 2*horizPadding (defaults to 120 when COLUMNS is unset).
+// Known positive widths are never artificially inflated to 20; <= 0 returns -1 sentinel.
 func (n *Normalizer) DetectWidth(_ []byte, env map[string]string, horizPadding int) int {
 	cols := 0
 	if env != nil {
@@ -41,14 +48,14 @@ func (n *Normalizer) DetectWidth(_ []byte, env map[string]string, horizPadding i
 	}
 	if cols <= 0 {
 		w := defaultWidth - 2*horizPadding
-		if w < 20 {
-			return 20
+		if w <= 0 {
+			return -1
 		}
 		return w
 	}
 	w := cols - 4 - 2*horizPadding
-	if w < 20 {
-		return 20
+	if w <= 0 {
+		return -1
 	}
 	return w
 }
@@ -70,6 +77,8 @@ type payload struct {
 		Thinking    string `json:"thinking"`
 		FastMode    bool   `json:"fast_mode"`
 	} `json:"model"`
+	Effort    *effortField   `json:"effort"`
+	Thinking  *thinkingField `json:"thinking"`
 	Workspace struct {
 		CurrentDir string   `json:"current_dir"`
 		ProjectDir string   `json:"project_dir"`
@@ -106,19 +115,106 @@ type payload struct {
 	} `json:"git"`
 }
 
+type effortField struct {
+	Level string
+}
+
+func (e *effortField) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var s string
+	if json.Unmarshal(data, &s) == nil {
+		e.Level = strings.TrimSpace(s)
+		return nil
+	}
+	var obj struct {
+		Level string `json:"level"`
+	}
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return err
+	}
+	e.Level = strings.TrimSpace(obj.Level)
+	return nil
+}
+
+type thinkingField struct {
+	Enabled *bool  `json:"enabled"`
+	Level   string `json:"level"`
+}
+
+type flexibleTime struct {
+	UnixSec int64
+}
+
+func (ft *flexibleTime) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	// Numeric Unix timestamp (seconds or milliseconds).
+	var num float64
+	if json.Unmarshal(data, &num) == nil {
+		sec := int64(num)
+		if sec > 1_000_000_000_000 {
+			sec /= 1000
+		}
+		if sec > 0 {
+			ft.UnixSec = sec
+		}
+		return nil
+	}
+	// RFC3339 / RFC3339Nano / numeric string.
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil
+	}
+	if ts, err := time.ParseInLocation(time.RFC3339Nano, s, time.UTC); err == nil {
+		ft.UnixSec = ts.Unix()
+		return nil
+	}
+	if ts, err := time.ParseInLocation(time.RFC3339, s, time.UTC); err == nil {
+		ft.UnixSec = ts.Unix()
+		return nil
+	}
+	if v, err := strconv.ParseInt(s, 10, 64); err == nil && v > 0 {
+		if v > 1_000_000_000_000 {
+			v /= 1000
+		}
+		ft.UnixSec = v
+	}
+	return nil
+}
+
 type rateLimitBucket struct {
-	UsedPercentage *float64 `json:"used_percentage"`
-	ResetsAt       string   `json:"resets_at"`
-	ResetInSec     int64    `json:"reset_in_sec"`
+	UsedPercentage *float64     `json:"used_percentage"`
+	ResetsAt       flexibleTime `json:"resets_at"`
+	ResetInSec     int64        `json:"reset_in_sec"`
 }
 
 // Normalize parses Claude Code stdin payload into CanonicalState.
 func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.CanonicalState, error) {
+	return n.normalize(rawStdin, env, true)
+}
+
+// NormalizeDiskless parses Claude Code stdin payload strictly in memory without reading ~/.claude/settings.json.
+func (n *Normalizer) NormalizeDiskless(rawStdin []byte, env map[string]string) (hud.CanonicalState, error) {
+	return n.normalize(rawStdin, env, false)
+}
+
+var _ port.DisklessNormalizer = (*Normalizer)(nil)
+
+func (n *Normalizer) normalize(rawStdin []byte, env map[string]string, allowDisk bool) (hud.CanonicalState, error) {
 	state := hud.CanonicalState{
 		HostID:      n.ID(),
 		WidthBudget: n.DetectWidth(rawStdin, env, 0),
 	}
-	if env != nil && env["PWD"] != "" {
+	if env != nil && strings.TrimSpace(env["PWD"]) != "" {
 		state.Workspace.CWD = env["PWD"]
 		state.Workspace.ProjectName = baseName(env["PWD"])
 	}
@@ -131,12 +227,13 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		return state, err
 	}
 
-	// Workspace
-	cwd := p.Workspace.CurrentDir
-	if cwd == "" {
+	// Workspace (preserve raw non-empty CWD including legal trailing spaces).
+	cwd := ""
+	if strings.TrimSpace(p.Workspace.CurrentDir) != "" {
+		cwd = p.Workspace.CurrentDir
+	} else if strings.TrimSpace(p.CWD) != "" {
 		cwd = p.CWD
-	}
-	if cwd == "" && env != nil {
+	} else if env != nil && strings.TrimSpace(env["PWD"]) != "" {
 		cwd = env["PWD"]
 	}
 	state.Workspace = hud.WorkspaceInfo{
@@ -154,7 +251,7 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		VimMode:     shortVimMode(p.Vim.Mode),
 	}
 
-	// Model
+	// Model + 3-state 5-tier effort chain (Tier 1/3/4/5 resolved here; Tier 2 transcript may fill when still Unset).
 	displayName := p.Model.DisplayName
 	if displayName == "" {
 		displayName = p.Model.Name
@@ -162,45 +259,116 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 	if displayName == "" {
 		displayName = p.Model.ID
 	}
+	stdinEffort := ""
+	if p.Effort != nil && p.Effort.Level != "" {
+		stdinEffort = p.Effort.Level
+	} else {
+		stdinEffort = p.Model.Effort
+	}
+	stdinThinking := p.Model.Thinking
+	var thinkingEnabled *bool
+	if p.Thinking != nil {
+		thinkingEnabled = p.Thinking.Enabled
+		if stdinThinking == "" && p.Thinking.Level != "" {
+			stdinThinking = p.Thinking.Level
+		}
+	}
+
+	var settingsCache *SettingsEffortCache
+	if allowDisk && env != nil {
+		settingsCache = n.effortCache
+	}
+	t1State, t1Tok := ResolveEffortChain(stdinEffort, stdinThinking, thinkingEnabled, "", nil, "", nil)
+	effortVal := ""
+	explicitDisabled := false
+	effortSource := ""
+	switch t1State {
+	case hud.EffortDisabled:
+		explicitDisabled = true
+		effortSource = "stdin"
+	case hud.EffortSet:
+		effortVal = t1Tok
+		effortSource = "stdin"
+	default:
+		effState, effTok := ResolveEffortChain(stdinEffort, stdinThinking, thinkingEnabled, "", env, p.Model.ID, settingsCache)
+		switch effState {
+		case hud.EffortDisabled:
+			explicitDisabled = true
+			effortSource = "fallback"
+		case hud.EffortSet:
+			effortVal = effTok
+			effortSource = "fallback"
+		}
+	}
+
 	state.Model = hud.ModelInfo{
-		ID:          p.Model.ID,
-		DisplayName: displayName,
-		Provider:    "anthropic",
-		Effort:      p.Model.Effort,
-		Thinking:    p.Model.Thinking,
-		FastMode:    p.Model.FastMode,
+		ID:                     p.Model.ID,
+		DisplayName:            displayName,
+		Provider:               "anthropic",
+		Effort:                 effortVal,
+		Thinking:               stdinThinking,
+		FastMode:               p.Model.FastMode,
+		ExplicitEffortDisabled: explicitDisabled,
+		EffortSource:           effortSource,
+	}
+
+	// Detect custom third-party ANTHROPIC_BASE_URL gateway -> mark billingMode="api" to isolate official subscription snapshots.
+	if env != nil {
+		if baseURL := strings.TrimSpace(env["ANTHROPIC_BASE_URL"]); baseURL != "" {
+			if gw := extractGatewayHost(baseURL); gw != "" {
+				state.GatewayHost = gw
+			}
+			if !isOfficialAnthropicBaseURL(baseURL) {
+				state.BillingMode = "api"
+			}
+		}
 	}
 
 	// Context window
 	cw := p.ContextWindow
 	var usedTokens int64
+	var hasUsed bool
 	if cw.CurrentUsage != nil {
 		usedTokens = cw.CurrentUsage.InputTokens +
 			cw.CurrentUsage.CacheCreationInputTokens +
 			cw.CurrentUsage.CacheReadInputTokens
+		hasUsed = true
 	}
 	var usedPct float64
 	var hasPct bool
+	pctSource := ""
 	if cw.UsedPercentage != nil {
 		usedPct = clampPct(*cw.UsedPercentage)
 		hasPct = true
+		pctSource = "host"
 	} else if cw.RemainingPercentage != nil {
 		usedPct = clampPct(100 - *cw.RemainingPercentage)
 		hasPct = true
-	} else if cw.ContextWindowSize > 0 && usedTokens > 0 {
+		pctSource = "host"
+	} else if cw.ContextWindowSize > 0 && hasUsed {
 		usedPct = clampPct(float64(usedTokens) * 100 / float64(cw.ContextWindowSize))
 		hasPct = true
+		pctSource = "derived"
 	}
-	if usedTokens == 0 && hasPct && cw.ContextWindowSize > 0 {
+	if !hasUsed && hasPct && cw.ContextWindowSize > 0 {
 		usedTokens = int64(math.Round(usedPct / 100.0 * float64(cw.ContextWindowSize)))
+		hasUsed = true
+	}
+	usedUnknown := !hasUsed && !hasPct && cw.ContextWindowSize > 0
+	limitSource := ""
+	if cw.ContextWindowSize > 0 {
+		limitSource = "host"
 	}
 	state.Context = hud.MetricRatio{
-		Used:     usedTokens,
-		Limit:    cw.ContextWindowSize,
-		HasLimit: cw.ContextWindowSize > 0,
-		UsedPct:  usedPct,
-		HasPct:   hasPct,
-		Unit:     "tokens",
+		Used:        usedTokens,
+		Limit:       cw.ContextWindowSize,
+		HasLimit:    cw.ContextWindowSize > 0,
+		UsedPct:     usedPct,
+		HasPct:      hasPct,
+		UsedUnknown: usedUnknown,
+		Unit:        "tokens",
+		LimitSource: limitSource,
+		PctSource:   pctSource,
 	}
 
 	// Tokens & Cache
@@ -231,6 +399,7 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 
 	// Quotas (rate_limits)
 	if len(p.RateLimits) > 0 {
+		now := time.Now()
 		keys := make([]string, 0, len(p.RateLimits))
 		for k := range p.RateLimits {
 			keys = append(keys, k)
@@ -244,13 +413,19 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 				continue
 			}
 			pct := clampPct(*b.UsedPercentage)
+			resetAtUnix := b.ResetsAt.UnixSec
 			resetSec := b.ResetInSec
-			if resetSec <= 0 && b.ResetsAt != "" {
-				if ts, err := time.Parse(time.RFC3339, b.ResetsAt); err == nil {
-					if d := time.Until(ts); d > 0 {
-						resetSec = int64(d.Seconds())
+			resetSource := ""
+			if resetAtUnix > 0 {
+				resetSource = "absolute"
+				if resetSec <= 0 {
+					if d := resetAtUnix - now.Unix(); d > 0 {
+						resetSec = d
 					}
 				}
+			} else if resetSec > 0 {
+				// Timeless passive relative input: NEVER bake now.Unix()+resetSec into ResetAtUnix.
+				resetSource = "relative"
 			}
 			state.Quotas = append(state.Quotas, hud.QuotaBucket{
 				ID:    normalizeQuotaID(k),
@@ -259,7 +434,9 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 					UsedPct: pct,
 					HasPct:  true,
 				},
-				ResetInSec: resetSec,
+				ResetInSec:  resetSec,
+				ResetAtUnix: resetAtUnix,
+				ResetSource: resetSource,
 			})
 		}
 	}
@@ -311,8 +488,7 @@ func clampPct(v float64) float64 {
 }
 
 func baseName(p string) string {
-	p = strings.TrimSpace(p)
-	if p == "" {
+	if strings.TrimSpace(p) == "" {
 		return ""
 	}
 	b := filepath.Base(p)
@@ -357,4 +533,27 @@ func quotaOrder(k string) string {
 	default:
 		return "2_" + k
 	}
+}
+
+func isOfficialAnthropicBaseURL(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return true
+	}
+	return strings.EqualFold(extractGatewayHost(s), "api.anthropic.com")
+}
+
+func extractGatewayHost(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if !strings.Contains(s, "://") {
+		s = "https://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(u.Hostname()))
 }

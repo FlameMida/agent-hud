@@ -38,7 +38,7 @@ func ensurePrivateSocketDir(dir string) error {
 	return nil
 }
 
-func listenLocal(socketPath string) (net.Listener, func(), error) {
+func listenLocal(socketPath string) (net.Listener, func() error, error) {
 	if err := ensurePrivateSocketDir(filepath.Dir(socketPath)); err != nil {
 		return nil, nil, err
 	}
@@ -56,14 +56,26 @@ func listenLocal(socketPath string) (net.Listener, func(), error) {
 	}
 	ownedInfo, _ := os.Lstat(socketPath)
 
-	cleanup := func() {
+	cleanup := func() error {
 		if ownedInfo != nil {
 			if curInfo, sErr := os.Lstat(socketPath); sErr == nil && os.SameFile(ownedInfo, curInfo) {
-				_ = os.Remove(socketPath)
+				if rmErr := os.Remove(socketPath); rmErr != nil && !os.IsNotExist(rmErr) {
+					return rmErr
+				}
 			}
 		}
+		return nil
 	}
 	return ln, cleanup, nil
+}
+
+func isEndpointMissing(socketPath string, dialErr error) bool {
+	if errors.Is(dialErr, os.ErrNotExist) || errors.Is(dialErr, syscall.ENOENT) {
+		_, err := os.Lstat(socketPath)
+		return os.IsNotExist(err)
+	}
+	_, err := os.Lstat(socketPath)
+	return os.IsNotExist(err)
 }
 
 func dialLocal(ctx context.Context, socketPath string, timeout time.Duration) (net.Conn, error) {

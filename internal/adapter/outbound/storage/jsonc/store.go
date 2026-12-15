@@ -1,15 +1,20 @@
 package jsonc
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tailscale/hujson"
@@ -32,14 +37,104 @@ const (
 `
 )
 
+// LoadStats exposes parse and memory-cache hit counts for diagnostics and tests.
+type LoadStats struct {
+	CacheHits  int64
+	ParseCount int64
+}
+
+type fileFingerprint struct {
+	exists bool
+	size   int64
+	sha256 [32]byte
+}
+
+type readFileSnap struct {
+	fp  fileFingerprint
+	raw []byte
+	err error
+}
+
+type effectiveCacheKey struct {
+	globalPath string
+	undoPath   string
+	wsPath     string
+	globalFP   fileFingerprint
+	undoFP     fileFingerprint
+	wsFP       fileFingerprint
+}
+
+type effectiveCacheEntry struct {
+	profile  config.Profile
+	warnings []config.SecurityWarning
+	err      error
+}
+
+const maxEffectiveCacheEntries = 32
+
 // Store reads and losslessly edits global config.jsonc and workspace .agent-hud.jsonc.
 type Store struct {
-	configDir string
+	configDir      string
+	mu             sync.Mutex
+	cache          map[effectiveCacheKey]effectiveCacheEntry
+	cacheHits      int64
+	parseCount     int64
+	writeFileHook  func(path string, data []byte) error
+	beforeLockHook func(project bool)
 }
 
 // NewStore creates a JSONC config store rooted at configDir.
 func NewStore(configDir string) *Store {
-	return &Store{configDir: configDir}
+	return &Store{
+		configDir: configDir,
+		cache:     make(map[effectiveCacheKey]effectiveCacheEntry),
+	}
+}
+
+// LoadStats returns cumulative LoadEffective parse and cache-hit statistics.
+func (s *Store) LoadStats() LoadStats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return LoadStats{
+		CacheHits:  s.cacheHits,
+		ParseCount: s.parseCount,
+	}
+}
+
+func (s *Store) invalidateCache() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	clear(s.cache)
+}
+
+func readFingerprint(path string) readFileSnap {
+	if strings.TrimSpace(path) == "" {
+		return readFileSnap{}
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return readFileSnap{err: err}
+		}
+		return readFileSnap{err: err}
+	}
+	return readFileSnap{
+		fp: fileFingerprint{
+			exists: true,
+			size:   int64(len(raw)),
+			sha256: sha256.Sum256(raw),
+		},
+		raw: raw,
+	}
+}
+
+func cloneWarnings(in []config.SecurityWarning) []config.SecurityWarning {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]config.SecurityWarning, len(in))
+	copy(out, in)
+	return out
 }
 
 func (s *Store) globalPaths() (cfgPath, undoPath string) {
@@ -66,79 +161,238 @@ func (s *Store) targetPaths(targetProject bool, cwd string) (cfgPath, undoPath s
 }
 
 // LoadEffective reads global config (or overridePath) and merges workspace .agent-hud.jsonc safely.
+// Results are cached in memory keyed by the three-file content SHA-256 fingerprint (global, undo, workspace)
+// to prevent same-second equal-length stale cache hits.
+// - Explicit overridePath != "" missing returns an error wrapping os.ErrNotExist (fail-closed).
+// - Corrupt workspace .agent-hud.jsonc returns (globalEffective, warnings, ErrWorkspaceConfigInvalid).
+// - Corrupt global config.jsonc with valid sibling undo recovers and wraps ErrConfigRecoveredFromUndo.
 func (s *Store) LoadEffective(cwd string, overridePath string) (config.Profile, []config.SecurityWarning, error) {
-	base, _ := config.PresetProfile("full")
-
 	globalPath := overridePath
-	if globalPath == "" && s.configDir != "" {
-		globalPath = filepath.Join(s.configDir, "config.jsonc")
+	undoPath := ""
+	wsPath := ""
+	if overridePath == "" {
+		if s.configDir != "" {
+			globalPath, undoPath = s.globalPaths()
+		}
+		if strings.TrimSpace(cwd) != "" {
+			wsPath = filepath.Join(cwd, ".agent-hud.jsonc")
+		}
 	}
 
+	gSnap := readFingerprint(globalPath)
+	uSnap := readFingerprint(undoPath)
+	wSnap := readFingerprint(wsPath)
+
+	cacheable := (gSnap.err == nil || errors.Is(gSnap.err, os.ErrNotExist)) &&
+		(uSnap.err == nil || errors.Is(uSnap.err, os.ErrNotExist)) &&
+		(wSnap.err == nil || errors.Is(wSnap.err, os.ErrNotExist))
+
+	key := effectiveCacheKey{
+		globalPath: globalPath,
+		undoPath:   undoPath,
+		wsPath:     wsPath,
+		globalFP:   gSnap.fp,
+		undoFP:     uSnap.fp,
+		wsFP:       wSnap.fp,
+	}
+
+	if cacheable {
+		s.mu.Lock()
+		if entry, ok := s.cache[key]; ok {
+			s.cacheHits++
+			s.mu.Unlock()
+			return config.CloneProfile(entry.profile), cloneWarnings(entry.warnings), entry.err
+		}
+		s.mu.Unlock()
+	}
+
+	prof, warnings, loadErr := s.loadEffectiveFromSnaps(globalPath, gSnap, undoPath, uSnap, wsPath, wSnap, overridePath != "")
+
+	s.mu.Lock()
+	s.parseCount++
+	if cacheable {
+		if s.cache == nil {
+			s.cache = make(map[effectiveCacheKey]effectiveCacheEntry)
+		}
+		if len(s.cache) >= maxEffectiveCacheEntries {
+			clear(s.cache)
+		}
+		s.cache[key] = effectiveCacheEntry{
+			profile:  config.CloneProfile(prof),
+			warnings: cloneWarnings(warnings),
+			err:      loadErr,
+		}
+	}
+	s.mu.Unlock()
+
+	return prof, warnings, loadErr
+}
+
+// ConfigDomainDigest computes a pure-disk SHA-256 digest identifying the active configuration
+// domain and raw file contents (immune to same-second mtime collisions).
+func (s *Store) ConfigDomainDigest(cwd string, overridePath string) (domainKey string, fileHash string, valid bool) {
+	if overridePath != "" {
+		clean := filepath.Clean(overridePath)
+		if abs, err := filepath.Abs(clean); err == nil {
+			clean = abs
+		}
+		snap := readFingerprint(clean)
+		if snap.err != nil {
+			return "explicit:" + clean, "", false
+		}
+		return "explicit:" + clean, hex.EncodeToString(snap.fp.sha256[:]), true
+	}
+	globalPath := ""
+	if s.configDir != "" {
+		globalPath, _ = s.globalPaths()
+	}
+	key := "global"
+	wsPath := ""
+	if strings.TrimSpace(cwd) != "" {
+		cleanCWD := filepath.Clean(cwd)
+		key = "ws:" + cleanCWD
+		wsPath = filepath.Join(cleanCWD, ".agent-hud.jsonc")
+	}
+	gSnap := readFingerprint(globalPath)
+	wSnap := readFingerprint(wsPath)
+	if (gSnap.err != nil && !errors.Is(gSnap.err, os.ErrNotExist)) ||
+		(wSnap.err != nil && !errors.Is(wSnap.err, os.ErrNotExist)) {
+		return key, "", false
+	}
+	h := sha256.New()
+	h.Write([]byte("g:"))
+	if gSnap.fp.exists {
+		h.Write(gSnap.raw)
+	}
+	h.Write([]byte("\nw:"))
+	if wSnap.fp.exists {
+		h.Write(wSnap.raw)
+	}
+	return key, hex.EncodeToString(h.Sum(nil)), true
+}
+
+// VerifyCurrentFileHash implements port.PricingPolicyVerifier by re-reading the pure-disk
+// configuration digest for configDomainKey without trusting process-local caches or mtime.
+func (s *Store) VerifyCurrentFileHash(configDomainKey string) (fileHash string, valid bool) {
+	if s == nil {
+		return "", false
+	}
+	switch {
+	case strings.HasPrefix(configDomainKey, "explicit:"):
+		_, h, v := s.ConfigDomainDigest("", strings.TrimPrefix(configDomainKey, "explicit:"))
+		return h, v
+	case strings.HasPrefix(configDomainKey, "ws:"):
+		_, h, v := s.ConfigDomainDigest(strings.TrimPrefix(configDomainKey, "ws:"), "")
+		return h, v
+	default:
+		_, h, v := s.ConfigDomainDigest("", "")
+		return h, v
+	}
+}
+
+var _ port.PricingPolicyVerifier = (*Store)(nil)
+
+func (s *Store) loadEffectiveFromSnaps(globalPath string, gSnap readFileSnap, undoPath string, uSnap readFileSnap, wsPath string, wSnap readFileSnap, isOverride bool) (config.Profile, []config.SecurityWarning, error) {
+	base, _ := config.PresetProfile("full")
 	effective := base
+	var recoveryErr error
+
 	if globalPath != "" {
-		raw, err := os.ReadFile(globalPath)
-		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				return base, nil, fmt.Errorf("read config %s: %w", globalPath, err)
+		if gSnap.err != nil {
+			if errors.Is(gSnap.err, os.ErrNotExist) {
+				if isOverride {
+					// Explicit --config <path> missing MUST fail closed with os.ErrNotExist.
+					return base, nil, fmt.Errorf("read explicit config %s: %w", globalPath, gSnap.err)
+				}
+			} else {
+				origErr := fmt.Errorf("read config %s: %w", globalPath, gSnap.err)
+				if !isOverride {
+					if recProf, ok := tryLoadValidUndoSnap(base, undoPath, uSnap); ok {
+						effective = recProf
+						recoveryErr = fmt.Errorf("%w: %v", port.ErrConfigRecoveredFromUndo, origErr)
+					} else {
+						return base, nil, origErr
+					}
+				} else {
+					return base, nil, origErr
+				}
 			}
 		} else {
-			parsed, _, pErr := parseProfileJSONC(raw)
-			if pErr != nil {
-				return base, nil, fmt.Errorf("parse config %s: %w", globalPath, pErr)
+			parsed, _, pErr := parseProfileJSONC(gSnap.raw)
+			if pErr == nil {
+				pErr = config.ValidateProfile(parsed, false)
 			}
-			effective = applyGlobalProfile(base, parsed)
+			if pErr != nil {
+				origErr := fmt.Errorf("parse config %s: %w", globalPath, pErr)
+				if !isOverride {
+					if recProf, ok := tryLoadValidUndoSnap(base, undoPath, uSnap); ok {
+						effective = recProf
+						recoveryErr = fmt.Errorf("%w: %v", port.ErrConfigRecoveredFromUndo, origErr)
+					} else {
+						return base, nil, origErr
+					}
+				} else {
+					return base, nil, origErr
+				}
+			} else {
+				effective = config.ApplyGlobalProfile(base, parsed)
+			}
 		}
 	}
 
-	if overridePath != "" || strings.TrimSpace(cwd) == "" {
-		return effective, nil, nil
+	if isOverride || wsPath == "" {
+		return effective, nil, recoveryErr
 	}
 
-	wsPath := filepath.Join(cwd, ".agent-hud.jsonc")
-	wsRaw, err := os.ReadFile(wsPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return effective, nil, nil
+	if wSnap.err != nil {
+		if errors.Is(wSnap.err, os.ErrNotExist) {
+			return effective, nil, recoveryErr
 		}
-		return effective, nil, fmt.Errorf("read workspace config %s: %w", wsPath, err)
+		return effective, nil, fmt.Errorf("%w: read workspace config %s: %v", port.ErrWorkspaceConfigInvalid, wsPath, wSnap.err)
 	}
 
-	wsProfile, hasCustomKey, pErr := parseProfileJSONC(wsRaw)
+	wsProfile, hasCustomKey, pErr := parseProfileJSONC(wSnap.raw)
 	if pErr != nil {
-		return effective, nil, fmt.Errorf("parse workspace config %s: %w", wsPath, pErr)
+		return effective, nil, fmt.Errorf("%w: parse workspace config %s: %v", port.ErrWorkspaceConfigInvalid, wsPath, pErr)
 	}
+	// Strip forbidden workspace customSegments first to preserve SecurityWarnings, then directly validate the raw safe overlay.
+	wsSafe := stripWorkspaceCustomSegments(wsProfile)
 	merged, warnings := config.MergeWorkspaceOverlay(effective, wsProfile, hasCustomKey)
 	for i := range warnings {
 		warnings[i].SourcePath = wsPath
 	}
-	return merged, warnings, nil
+	if vErr := config.ValidateProfile(wsSafe, true); vErr != nil {
+		return effective, warnings, fmt.Errorf("%w: validate workspace config %s: %v", port.ErrWorkspaceConfigInvalid, wsPath, vErr)
+	}
+	if vErr := config.ValidateProfile(merged, false); vErr != nil {
+		return effective, warnings, fmt.Errorf("%w: validate merged config %s: %v", port.ErrWorkspaceConfigInvalid, wsPath, vErr)
+	}
+	return merged, warnings, recoveryErr
 }
 
-func applyGlobalProfile(base, loaded config.Profile) config.Profile {
-	// Reuse MergeWorkspaceOverlay for non-custom fields, then copy global CustomSegments explicitly.
-	merged, _ := config.MergeWorkspaceOverlay(base, loaded, false)
-	if len(loaded.CustomSegments) > 0 {
-		merged.CustomSegments = make(map[string]config.CustomSegmentSpec, len(loaded.CustomSegments))
-		for k, v := range loaded.CustomSegments {
-			merged.CustomSegments[k] = v
+func stripWorkspaceCustomSegments(ws config.Profile) config.Profile {
+	cp := config.CloneProfile(ws)
+	cp.CustomSegments = nil
+	for _, ov := range cp.HostOverrides {
+		if ov != nil {
+			ov.CustomSegments = nil
 		}
 	}
-	if len(loaded.HostOverrides) > 0 {
-		for h, ov := range loaded.HostOverrides {
-			if ov != nil && len(ov.CustomSegments) > 0 {
-				if merged.HostOverrides == nil {
-					merged.HostOverrides = make(map[string]*config.Profile)
-				}
-				if merged.HostOverrides[h] == nil {
-					cp := *ov
-					merged.HostOverrides[h] = &cp
-				} else {
-					merged.HostOverrides[h].CustomSegments = ov.CustomSegments
-				}
-			}
-		}
+	return cp
+}
+
+func tryLoadValidUndoSnap(base config.Profile, undoPath string, uSnap readFileSnap) (config.Profile, bool) {
+	if strings.TrimSpace(undoPath) == "" || uSnap.err != nil {
+		return config.Profile{}, false
 	}
-	return merged
+	parsed, _, pErr := parseProfileJSONC(uSnap.raw)
+	if pErr != nil {
+		return config.Profile{}, false
+	}
+	if vErr := config.ValidateProfile(parsed, false); vErr != nil {
+		return config.Profile{}, false
+	}
+	return config.ApplyGlobalProfile(base, parsed), true
 }
 
 func parseProfileJSONC(raw []byte) (config.Profile, bool, error) {
@@ -150,12 +404,260 @@ func parseProfileJSONC(raw []byte) (config.Profile, bool, error) {
 
 	std := v.Clone()
 	std.Standardize()
+	if err := validateAndNormalizeProfileAST(&std, false, ""); err != nil {
+		return config.Profile{}, hasCustom, err
+	}
 
 	var p config.Profile
 	if err := json.Unmarshal(std.Pack(), &p); err != nil {
 		return config.Profile{}, hasCustom, err
 	}
 	return p, hasCustom, nil
+}
+
+func validateAndNormalizeProfileAST(val *hujson.Value, inHostOverride bool, prefix string) error {
+	obj, ok := val.Value.(*hujson.Object)
+	if !ok {
+		if prefix == "" {
+			return fmt.Errorf("config root must be a JSON object")
+		}
+		return fmt.Errorf("%s must be a JSON object", strings.TrimSuffix(prefix, "."))
+	}
+	for i := range obj.Members {
+		nameLit, ok := obj.Members[i].Name.Value.(hujson.Literal)
+		if !ok {
+			continue
+		}
+		key := nameLit.String()
+		mv := &obj.Members[i].Value
+		switch key {
+		case "hostOverrides":
+			if inHostOverride {
+				return fmt.Errorf("nested hostOverrides is not allowed at %shostOverrides", prefix)
+			}
+			hoObj, ok := mv.Value.(*hujson.Object)
+			if !ok {
+				return fmt.Errorf("%shostOverrides must be a JSON object", prefix)
+			}
+			for j := range hoObj.Members {
+				hLit, ok := hoObj.Members[j].Name.Value.(hujson.Literal)
+				if !ok {
+					continue
+				}
+				hostKey := hLit.String()
+				if strings.TrimSpace(hostKey) == "" {
+					return fmt.Errorf("hostOverrides host key cannot be empty")
+				}
+				if err := validateAndNormalizeProfileAST(&hoObj.Members[j].Value, true, "hostOverrides."+hostKey+"."); err != nil {
+					return err
+				}
+			}
+		case "layout":
+			if err := validateLayoutAST(mv, prefix+"layout."); err != nil {
+				return err
+			}
+		case "theme":
+			if err := validateThemeAST(mv, prefix+"theme."); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateLayoutAST(val *hujson.Value, prefix string) error {
+	obj, ok := val.Value.(*hujson.Object)
+	if !ok {
+		return fmt.Errorf("%s must be a JSON object", strings.TrimSuffix(prefix, "."))
+	}
+	for i := range obj.Members {
+		nameLit, ok := obj.Members[i].Name.Value.(hujson.Literal)
+		if !ok {
+			continue
+		}
+		key := nameLit.String()
+		mv := &obj.Members[i].Value
+		switch key {
+		case "narrow":
+			if _, ok := mv.Value.(*hujson.Object); !ok {
+				return fmt.Errorf("%snarrow must be a JSON object", prefix)
+			}
+		case "path":
+			if err := validatePathAST(mv, prefix+"path."); err != nil {
+				return err
+			}
+		case "paddingLeft", "paddingRight", "paddingTop", "rowGap", "minGap":
+			if err := normalizeExactIntLiteral(mv, prefix+key); err != nil {
+				return err
+			}
+		case "alignMode":
+			if err := validateNonEmptyJSONString(mv, prefix+key); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validatePathAST(val *hujson.Value, prefix string) error {
+	obj, ok := val.Value.(*hujson.Object)
+	if !ok {
+		return fmt.Errorf("%s must be a JSON object", strings.TrimSuffix(prefix, "."))
+	}
+	for i := range obj.Members {
+		nameLit, ok := obj.Members[i].Name.Value.(hujson.Literal)
+		if !ok {
+			continue
+		}
+		key := nameLit.String()
+		mv := &obj.Members[i].Value
+		switch key {
+		case "style":
+			if err := validateNonEmptyJSONString(mv, prefix+key); err != nil {
+				return err
+			}
+		case "depth", "maxLength":
+			if err := normalizeExactIntLiteral(mv, prefix+key); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateThemeAST(val *hujson.Value, prefix string) error {
+	obj, ok := val.Value.(*hujson.Object)
+	if !ok {
+		return fmt.Errorf("%s must be a JSON object", strings.TrimSuffix(prefix, "."))
+	}
+	for i := range obj.Members {
+		nameLit, ok := obj.Members[i].Name.Value.(hujson.Literal)
+		if !ok {
+			continue
+		}
+		key := nameLit.String()
+		mv := &obj.Members[i].Value
+		switch key {
+		case "name":
+			if err := validateNonEmptyJSONString(mv, prefix+key); err != nil {
+				return err
+			}
+		case "colors":
+			cObj, ok := mv.Value.(*hujson.Object)
+			if !ok {
+				return fmt.Errorf("%scolors must be a JSON object", prefix)
+			}
+			for j := range cObj.Members {
+				cLit, ok := cObj.Members[j].Name.Value.(hujson.Literal)
+				if !ok {
+					continue
+				}
+				if err := validateJSONString(&cObj.Members[j].Value, prefix+"colors."+cLit.String()); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func validateJSONString(val *hujson.Value, field string) error {
+	lit, ok := val.Value.(hujson.Literal)
+	if !ok || len(lit) == 0 || lit[0] != '"' {
+		return fmt.Errorf("%s must be a JSON string", field)
+	}
+	return nil
+}
+
+func validateNonEmptyJSONString(val *hujson.Value, field string) error {
+	if err := validateJSONString(val, field); err != nil {
+		return err
+	}
+	lit := val.Value.(hujson.Literal)
+	if lit.String() == "" {
+		return fmt.Errorf("%s cannot be empty", field)
+	}
+	return nil
+}
+
+// normalizeExactIntLiteral verifies val is an exact mathematical JSON integer (rejecting null,
+// non-numbers, non-integral decimals like 1.5, and out-of-range integers) and normalizes schema-valid
+// integral literals like 1.0 or 1e0 into plain decimal integer tokens on the standardized decode copy.
+func normalizeExactIntLiteral(val *hujson.Value, field string) error {
+	lit, ok := val.Value.(hujson.Literal)
+	if !ok || len(lit) == 0 {
+		return fmt.Errorf("%s must be a JSON integer", field)
+	}
+	raw := string(lit)
+	if raw == "null" || raw == "true" || raw == "false" || raw[0] == '"' {
+		return fmt.Errorf("%s must be a JSON integer", field)
+	}
+	// Guard big.Rat against pathological exponents before arbitrary-precision parsing.
+	if idx := strings.IndexAny(raw, "eE"); idx >= 0 {
+		mantissa := raw[:idx]
+		exp, err := strconv.ParseInt(raw[idx+1:], 10, 64)
+		if err != nil {
+			return fmt.Errorf("%s has invalid numeric exponent", field)
+		}
+		if exp > 30 || exp < -30 {
+			allZero := true
+			for _, ch := range mantissa {
+				if ch >= '1' && ch <= '9' {
+					allZero = false
+					break
+				}
+			}
+			if allZero {
+				val.Value = hujson.Literal("0")
+				return nil
+			}
+			return fmt.Errorf("%s must be an exact in-range integer", field)
+		}
+	}
+	r, ok := new(big.Rat).SetString(raw)
+	if !ok {
+		return fmt.Errorf("%s must be a valid JSON integer", field)
+	}
+	if !r.IsInt() {
+		return fmt.Errorf("%s must be an integer (got %s)", field, raw)
+	}
+	num := r.Num()
+	if !num.IsInt64() {
+		return fmt.Errorf("%s integer out of range", field)
+	}
+	n := num.Int64()
+	if n < math.MinInt || n > math.MaxInt {
+		return fmt.Errorf("%s integer out of range", field)
+	}
+	val.Value = hujson.Literal(strconv.FormatInt(n, 10))
+	return nil
+}
+
+func (s *Store) acquireConfigLifecycleSharedLock() (func(), error) {
+	lp := paths.LifecycleConfigLockPath(s.configDir)
+	if lp == "" {
+		return func() {}, nil
+	}
+	unlock, acquired, err := paths.TryAcquireSharedLock(lp)
+	if err != nil {
+		return nil, err
+	}
+	if !acquired {
+		return nil, port.ErrUninstallInProgress
+	}
+	return unlock, nil
+}
+
+func (s *Store) writeFile(path string, data []byte) error {
+	s.mu.Lock()
+	hook := s.writeFileHook
+	s.mu.Unlock()
+	if hook != nil {
+		if err := hook(path, data); err != nil {
+			return err
+		}
+	}
+	return writeFileAtomic(path, data)
 }
 
 // Set validates all assignments up front, backs up the prior file for Undo, and updates JSONC in-place
@@ -188,6 +690,12 @@ func (s *Store) Set(targetProject bool, cwd string, kvs map[string]string) error
 		ops = append(ops, validatedOp{ptr: ptr, val: typed})
 	}
 
+	unlock, err := s.acquireWriteLocks(targetProject, cfgPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	origBytes, exists, err := readFileOrEmpty(cfgPath)
 	if err != nil {
 		return err
@@ -208,12 +716,20 @@ func (s *Store) Set(targetProject bool, cwd string, kvs map[string]string) error
 		}
 	}
 
-	if exists {
-		if err := writeFileAtomic(undoPath, origBytes); err != nil {
-			return fmt.Errorf("write undo backup: %w", err)
-		}
+	candidateBytes := doc.Pack()
+	candidate, _, pErr := parseProfileJSONC(candidateBytes)
+	if pErr != nil {
+		return fmt.Errorf("validate candidate config: %w", pErr)
 	}
-	return writeFileAtomic(cfgPath, doc.Pack())
+	if vErr := config.ValidateProfile(candidate, targetProject); vErr != nil {
+		return vErr
+	}
+
+	if err := s.writeWithUndoRollback(cfgPath, undoPath, exists, origBytes, candidateBytes); err != nil {
+		return err
+	}
+	s.invalidateCache()
+	return nil
 }
 
 // Unset removes validated keys from JSONC while preserving surrounding comments.
@@ -234,6 +750,12 @@ func (s *Store) Unset(targetProject bool, cwd string, keys []string) error {
 		}
 		ptrs = append(ptrs, ptr)
 	}
+
+	unlock, err := s.acquireWriteLocks(targetProject, cfgPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	origBytes, exists, err := readFileOrEmpty(cfgPath)
 	if err != nil {
@@ -266,10 +788,20 @@ func (s *Store) Unset(targetProject bool, cwd string, keys []string) error {
 		return nil
 	}
 
-	if err := writeFileAtomic(undoPath, origBytes); err != nil {
-		return fmt.Errorf("write undo backup: %w", err)
+	candidateBytes := doc.Pack()
+	candidate, _, pErr := parseProfileJSONC(candidateBytes)
+	if pErr != nil {
+		return fmt.Errorf("validate candidate config: %w", pErr)
 	}
-	return writeFileAtomic(cfgPath, doc.Pack())
+	if vErr := config.ValidateProfile(candidate, targetProject); vErr != nil {
+		return vErr
+	}
+
+	if err := s.writeWithUndoRollback(cfgPath, undoPath, true, origBytes, candidateBytes); err != nil {
+		return err
+	}
+	s.invalidateCache()
+	return nil
 }
 
 // Undo restores the most recent backup captured prior to the last write.
@@ -278,14 +810,24 @@ func (s *Store) Undo(targetProject bool, cwd string) error {
 	if err != nil {
 		return err
 	}
+	unlock, err := s.acquireWriteLocks(targetProject, cfgPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	backup, err := os.ReadFile(undoPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("no undo backup found at %s", undoPath)
+			return fmt.Errorf("%w at %s", port.ErrNoUndoBackup, undoPath)
 		}
 		return err
 	}
-	return writeFileAtomic(cfgPath, backup)
+	if err := s.writeFile(cfgPath, backup); err != nil {
+		return err
+	}
+	s.invalidateCache()
+	return nil
 }
 
 // Reset backs up the current file and writes a clean default JSONC template.
@@ -294,16 +836,114 @@ func (s *Store) Reset(targetProject bool, cwd string) error {
 	if err != nil {
 		return err
 	}
+	unlock, err := s.acquireWriteLocks(targetProject, cfgPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	origBytes, exists, err := readFileOrEmpty(cfgPath)
 	if err != nil {
 		return err
 	}
-	if exists {
-		if err := writeFileAtomic(undoPath, origBytes); err != nil {
-			return fmt.Errorf("write undo backup: %w", err)
+	if err := s.writeWithUndoRollback(cfgPath, undoPath, exists, origBytes, []byte(defaultConfigTemplate)); err != nil {
+		return err
+	}
+	s.invalidateCache()
+	return nil
+}
+
+// RestoreCorruptFromUndo acquires the global config file lock, verifies that config.jsonc
+// is still invalid and config.undo.jsonc passes syntax & semantic validation, saves a unique
+// 0600 O_EXCL backup of the corrupt original (config.corrupt-<unix>-<rand4>.jsonc), and
+// atomically restores config.undo.jsonc. If config.jsonc is already valid or missing, returns ("", nil).
+func (s *Store) RestoreCorruptFromUndo(now time.Time) (string, error) {
+	if strings.TrimSpace(s.configDir) == "" {
+		return "", fmt.Errorf("config directory is not configured")
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	cfgPath, undoPath := s.globalPaths()
+
+	unlock, err := s.acquireWriteLocks(false, cfgPath)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+
+	corruptRaw, exists, err := readFileOrEmpty(cfgPath)
+	if err != nil {
+		return "", err
+	}
+	if !exists {
+		return "", nil
+	}
+	if parsed, _, pErr := parseProfileJSONC(corruptRaw); pErr == nil {
+		if vErr := config.ValidateProfile(parsed, false); vErr == nil {
+			// Global config is already valid; nothing to restore.
+			return "", nil
 		}
 	}
-	return writeFileAtomic(cfgPath, []byte(defaultConfigTemplate))
+
+	undoRaw, err := os.ReadFile(undoPath)
+	if err != nil {
+		return "", fmt.Errorf("no valid undo backup available at %s: %w", undoPath, err)
+	}
+	undoParsed, _, pErr := parseProfileJSONC(undoRaw)
+	if pErr != nil {
+		return "", fmt.Errorf("undo backup %s is invalid JSONC: %w", undoPath, pErr)
+	}
+	if vErr := config.ValidateProfile(undoParsed, false); vErr != nil {
+		return "", fmt.Errorf("undo backup %s failed semantic validation: %w", undoPath, vErr)
+	}
+
+	backupPath, err := writeUniqueCorruptBackup(s.configDir, now, corruptRaw)
+	if err != nil {
+		return "", fmt.Errorf("backup corrupt config: %w", err)
+	}
+	if err := s.writeFile(cfgPath, undoRaw); err != nil {
+		return "", fmt.Errorf("restore undo config: %w", err)
+	}
+	s.invalidateCache()
+	return backupPath, nil
+}
+
+func writeUniqueCorruptBackup(dir string, now time.Time, data []byte) (string, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	var lastErr error
+	for attempt := 0; attempt < 16; attempt++ {
+		var rnd [2]byte
+		_, _ = rand.Read(rnd[:])
+		name := fmt.Sprintf("config.corrupt-%d-%s.jsonc", now.Unix(), hex.EncodeToString(rnd[:]))
+		path := filepath.Join(dir, name)
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			lastErr = err
+			if errors.Is(err, os.ErrExist) {
+				continue
+			}
+			return "", err
+		}
+		if _, wErr := f.Write(data); wErr != nil {
+			_ = f.Close()
+			_ = os.Remove(path)
+			return "", wErr
+		}
+		if sErr := f.Sync(); sErr != nil {
+			_ = f.Close()
+			_ = os.Remove(path)
+			return "", sErr
+		}
+		if cErr := f.Close(); cErr != nil {
+			_ = os.Remove(path)
+			return "", cErr
+		}
+		return path, nil
+	}
+	return "", fmt.Errorf("failed to allocate unique corrupt backup filename: %w", lastErr)
 }
 
 // SchemaJSON returns the embedded JSON Schema document.
@@ -362,9 +1002,9 @@ func (s *Store) SaveDraft(targetProject bool, cwd string, base, draft config.Pro
 		return "", err
 	}
 
-	unlock, err := paths.AcquireFileLock(cfgPath+".lock", 30*time.Second, 2*time.Second)
+	unlock, err := s.acquireWriteLocks(targetProject, cfgPath)
 	if err != nil {
-		return "", fmt.Errorf("acquire config lock: %w", err)
+		return "", err
 	}
 	defer unlock()
 
@@ -435,15 +1075,75 @@ func (s *Store) SaveDraft(targetProject bool, cwd string, base, draft config.Pro
 		}
 	}
 
-	if exists {
-		if err := writeFileAtomic(undoPath, diskBytes); err != nil {
-			return "", fmt.Errorf("write undo backup: %w", err)
-		}
-	}
-	if err := writeFileAtomic(cfgPath, outBytes); err != nil {
+	if err := s.writeWithUndoRollback(cfgPath, undoPath, exists, diskBytes, outBytes); err != nil {
 		return "", err
 	}
+	s.invalidateCache()
 	return sha256Hex(outBytes), nil
+}
+
+// acquireWriteLocks enforces the fixed total lock order across all config mutations:
+// L3 lifecycle-config.flock (LOCK_SH) -> global config.jsonc.lock -> (when --project) cfgPath+".lock".
+func (s *Store) acquireWriteLocks(targetProject bool, cfgPath string) (func(), error) {
+	unlockLifecycle, err := s.acquireConfigLifecycleSharedLock()
+	if err != nil {
+		return nil, err
+	}
+	var unlockGlobal func()
+	if strings.TrimSpace(s.configDir) != "" {
+		globalCfgPath, _ := s.globalPaths()
+		if !targetProject || filepath.Clean(globalCfgPath) != filepath.Clean(cfgPath) {
+			u, gErr := paths.AcquireFileLock(globalCfgPath+".lock", 30*time.Second, 2*time.Second)
+			if gErr != nil {
+				unlockLifecycle()
+				return nil, fmt.Errorf("acquire global config lock: %w", gErr)
+			}
+			unlockGlobal = u
+		}
+	}
+	var unlockProj func()
+	if targetProject || strings.TrimSpace(s.configDir) == "" {
+		u, pErr := paths.AcquireFileLock(cfgPath+".lock", 30*time.Second, 2*time.Second)
+		if pErr != nil {
+			if unlockGlobal != nil {
+				unlockGlobal()
+			}
+			unlockLifecycle()
+			return nil, fmt.Errorf("acquire project config lock: %w", pErr)
+		}
+		unlockProj = u
+	}
+	return func() {
+		if unlockProj != nil {
+			unlockProj()
+		}
+		if unlockGlobal != nil {
+			unlockGlobal()
+		}
+		unlockLifecycle()
+	}, nil
+}
+
+func (s *Store) writeWithUndoRollback(cfgPath, undoPath string, exists bool, origBytes, newBytes []byte) error {
+	prevUndo, hadPrevUndo, _ := readFileOrEmpty(undoPath)
+	wroteUndo := false
+	if exists {
+		if err := s.writeFile(undoPath, origBytes); err != nil {
+			return fmt.Errorf("write undo backup: %w", err)
+		}
+		wroteUndo = true
+	}
+	if err := s.writeFile(cfgPath, newBytes); err != nil {
+		if wroteUndo {
+			if hadPrevUndo {
+				_ = writeFileAtomic(undoPath, prevUndo)
+			} else {
+				_ = os.Remove(undoPath)
+			}
+		}
+		return err
+	}
+	return nil
 }
 
 func buildFreshJSONC(draft config.Profile) ([]byte, error) {

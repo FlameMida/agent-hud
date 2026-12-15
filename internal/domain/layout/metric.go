@@ -13,6 +13,10 @@ import (
 // FormatMetric formats a ratio/capacity metric along orthogonal valueFormat x barStyle dimensions.
 // When HasLimit is false, fraction/both automatically fall back to percent (or LeftText if no pct).
 func FormatMetric(ratio hud.MetricRatio, spec config.MetricDisplaySpec, narrow bool, asciiIcons bool) MetricNode {
+	return formatMetricEx(ratio, spec, narrow, narrow, asciiIcons)
+}
+
+func formatMetricEx(ratio hud.MetricRatio, spec config.MetricDisplaySpec, compactBars, omitExtra, asciiIcons bool) MetricNode {
 	valFmt := strings.ToLower(strings.TrimSpace(spec.ValueFormat))
 	if valFmt == "" {
 		valFmt = "both"
@@ -24,9 +28,12 @@ func FormatMetric(ratio hud.MetricRatio, spec config.MetricDisplaySpec, narrow b
 
 	pct := ratio.UsedPct
 	hasPct := ratio.HasPct
-	if !hasPct && ratio.HasLimit && ratio.Limit > 0 {
+	if !hasPct && !ratio.UsedUnknown && ratio.HasLimit && ratio.Limit > 0 {
 		pct = float64(ratio.Used) * 100.0 / float64(ratio.Limit)
 		hasPct = true
+	}
+	if ratio.UsedUnknown && !hasPct {
+		pct = 0
 	}
 	if pct < 0 || math.IsNaN(pct) || math.IsInf(pct, 0) {
 		pct = 0
@@ -38,17 +45,20 @@ func FormatMetric(ratio hud.MetricRatio, spec config.MetricDisplaySpec, narrow b
 	var node MetricNode
 	var filledPart, emptyPart string
 
-	// 1. Progress bar dimension (none | bar | blocks)
+	// 1. Progress bar dimension (none | bar | blocks | squares)
 	if barStyle != "none" {
 		cells := spec.BarWidth
 		if cells <= 0 {
 			cells = 10
 		}
-		if narrow {
-			if spec.NarrowBarWidth > 0 {
-				cells = spec.NarrowBarWidth
-			} else {
-				cells = 5
+		if compactBars {
+			narrowCells := spec.NarrowBarWidth
+			if narrowCells <= 0 {
+				narrowCells = 5
+			}
+			// Monotonic shrink: compact/narrow bars never expand wider than wide barWidth.
+			if narrowCells < cells {
+				cells = narrowCells
 			}
 		}
 		filledChar, emptyChar := barGlyphs(barStyle, spec.BarFilled, spec.BarEmpty, asciiIcons)
@@ -65,7 +75,9 @@ func FormatMetric(ratio hud.MetricRatio, spec config.MetricDisplaySpec, narrow b
 	}
 
 	// 2. Numeric value dimension (percent | fraction | both | none)
-	hasFrac := ratio.HasLimit && ratio.Limit > 0
+	hasLimit := ratio.HasLimit && ratio.Limit > 0
+	hasFrac := hasLimit && !ratio.UsedUnknown
+	unknownState := ratio.UsedUnknown && !hasPct
 	pctStr := fmt.Sprintf("%.0f%%", math.Round(pct))
 	fracStr := ""
 	if hasFrac {
@@ -76,7 +88,13 @@ func FormatMetric(ratio hud.MetricRatio, spec config.MetricDisplaySpec, narrow b
 	case "none":
 		// Pure bar without numeric value.
 	case "percent":
-		if hasPct {
+		if unknownState {
+			if ratio.LeftText != "" {
+				node.ValueText = ratio.LeftText
+			} else {
+				node.ValueText = "?"
+			}
+		} else if hasPct {
 			node.ValueText = pctStr
 		} else if ratio.LeftText != "" {
 			node.ValueText = ratio.LeftText
@@ -84,7 +102,13 @@ func FormatMetric(ratio hud.MetricRatio, spec config.MetricDisplaySpec, narrow b
 			node.ValueText = pctStr
 		}
 	case "fraction":
-		if hasFrac {
+		if unknownState {
+			if hasLimit {
+				node.ValueText = "?/" + FormatCompactCount(ratio.Limit)
+			} else {
+				node.ValueText = "?"
+			}
+		} else if hasFrac {
 			node.ValueText = fracStr
 		} else if hasPct {
 			node.ValueText = pctStr
@@ -94,9 +118,14 @@ func FormatMetric(ratio hud.MetricRatio, spec config.MetricDisplaySpec, narrow b
 			node.ValueText = pctStr
 		}
 	case "both":
-		if hasFrac {
+		if unknownState {
+			node.ValueText = "?"
+			if hasLimit && !omitExtra {
+				node.ExtraText = "(?/" + FormatCompactCount(ratio.Limit) + ")"
+			}
+		} else if hasFrac {
 			node.ValueText = pctStr
-			if !narrow {
+			if !omitExtra {
 				node.ExtraText = "(" + fracStr + ")"
 			}
 		} else if hasPct {
@@ -107,7 +136,11 @@ func FormatMetric(ratio hud.MetricRatio, spec config.MetricDisplaySpec, narrow b
 			node.ValueText = pctStr
 		}
 	default:
-		node.ValueText = pctStr
+		if unknownState {
+			node.ValueText = "?"
+		} else {
+			node.ValueText = pctStr
+		}
 	}
 
 	// 3. Build structured spans: filled cells inherit semantic metric role via ApplyRole,

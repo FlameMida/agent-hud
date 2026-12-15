@@ -1,0 +1,487 @@
+package paths
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/FlameMida/agent-hud/internal/port"
+)
+
+const managedBinaryMetadataFile = ".agent-hud-managed.json"
+
+// ManagedBinaryMetadata records provenance for a stable binary installed by agent-hud or ensure-binary scripts.
+type ManagedBinaryMetadata struct {
+	SchemaVersion   int    `json:"schemaVersion"`
+	BinaryName      string `json:"binaryName"`
+	SHA256          string `json:"sha256"`
+	InstalledAtUnix int64  `json:"installedAtUnix"`
+}
+
+// BinaryOption configures a BinaryManager instance.
+type BinaryOption func(*BinaryManager)
+
+// WithExecutablePathFn injects the current executable path resolver for tests.
+func WithExecutablePathFn(fn func() (string, error)) BinaryOption {
+	return func(m *BinaryManager) {
+		m.execPathFn = fn
+	}
+}
+
+// WithGOOS overrides the target OS used for shell guidance and binary naming in tests.
+func WithGOOS(goos string) BinaryOption {
+	return func(m *BinaryManager) {
+		m.goos = goos
+	}
+}
+
+// BinaryManager inspects and atomically installs the managed stable agent-hud binary.
+type BinaryManager struct {
+	execPathFn func() (string, error)
+	goos       string
+}
+
+var _ port.BinaryInstaller = (*BinaryManager)(nil)
+
+// NewBinaryManager constructs a BinaryManager with optional overrides.
+func NewBinaryManager(opts ...BinaryOption) *BinaryManager {
+	m := &BinaryManager{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(m)
+		}
+	}
+	return m
+}
+
+func (m *BinaryManager) effectiveGOOS() string {
+	if m != nil && strings.TrimSpace(m.goos) != "" {
+		return strings.ToLower(strings.TrimSpace(m.goos))
+	}
+	return runtime.GOOS
+}
+
+func (m *BinaryManager) currentExecutablePath() (string, error) {
+	if m != nil && m.execPathFn != nil {
+		return m.execPathFn()
+	}
+	return os.Executable()
+}
+
+func binaryNameForOS(goos string) string {
+	if goos == "windows" {
+		return "agent-hud.exe"
+	}
+	return "agent-hud"
+}
+
+func stableBinaryPathForOS(env map[string]string, goos string) string {
+	dd := DataDir(env)
+	if strings.TrimSpace(dd) == "" {
+		return ""
+	}
+	return filepath.Join(dd, "bin", binaryNameForOS(goos))
+}
+
+func isTestBinaryPath(p string) bool {
+	base := strings.ToLower(filepath.Base(strings.TrimSpace(p)))
+	return strings.HasSuffix(base, ".test") || strings.HasSuffix(base, ".test.exe")
+}
+
+func isExecutableRegularFile(path string, goos string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	fi, err := os.Stat(path)
+	if err != nil || !fi.Mode().IsRegular() {
+		return false
+	}
+	if goos != "windows" && runtime.GOOS != "windows" {
+		return fi.Mode().Perm()&0o111 != 0
+	}
+	return true
+}
+
+func samePathOrFile(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if canonicalPathKey(a) == canonicalPathKey(b) {
+		return true
+	}
+	if fiA, errA := os.Stat(a); errA == nil {
+		if fiB, errB := os.Stat(b); errB == nil && os.SameFile(fiA, fiB) {
+			return true
+		}
+	}
+	if evA, errA := filepath.EvalSymlinks(a); errA == nil {
+		if evB, errB := filepath.EvalSymlinks(b); errB == nil {
+			return canonicalPathKey(evA) == canonicalPathKey(evB)
+		}
+	}
+	return false
+}
+
+func fileSHA256(path string) (string, []byte, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", nil, err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), raw, nil
+}
+
+func detectShellAndGuidance(env map[string]string, goos string, stableDir string, stableDirInPath bool, pathShadowed bool) (string, string) {
+	var shell string
+	if goos == "windows" {
+		shell = "powershell"
+	} else {
+		rawShell := strings.TrimSpace(envVal(env, "SHELL"))
+		base := strings.ToLower(filepath.Base(rawShell))
+		switch base {
+		case "zsh", "bash", "fish":
+			shell = base
+		default:
+			shell = "sh"
+		}
+	}
+	if stableDir == "" || (stableDirInPath && !pathShadowed) {
+		return shell, ""
+	}
+	switch shell {
+	case "powershell":
+		return shell, fmt.Sprintf(`$env:Path = "%s;$env:Path"`, stableDir)
+	case "fish":
+		return shell, fmt.Sprintf(`fish_add_path "%s"`, stableDir)
+	case "zsh":
+		return shell, fmt.Sprintf(`echo 'export PATH="%s:$PATH"' >> ~/.zshrc`, stableDir)
+	case "bash":
+		return shell, fmt.Sprintf(`echo 'export PATH="%s:$PATH"' >> ~/.bashrc`, stableDir)
+	default:
+		return shell, fmt.Sprintf(`export PATH="%s:$PATH"`, stableDir)
+	}
+}
+
+func splitPathEnv(pathEnv string, goos string) []string {
+	if pathEnv == "" {
+		return nil
+	}
+	sep := string(os.PathListSeparator)
+	if goos == "windows" && runtime.GOOS != "windows" && strings.Contains(pathEnv, ";") {
+		sep = ";"
+	}
+	return strings.Split(pathEnv, sep)
+}
+
+// InspectBinary returns read-only status for the current and stable agent-hud binary.
+func (m *BinaryManager) InspectBinary(version string, env map[string]string) port.BinaryStatus {
+	goos := m.effectiveGOOS()
+	binName := binaryNameForOS(goos)
+	curPath, _ := m.currentExecutablePath()
+	stablePath := stableBinaryPathForOS(env, goos)
+	stableExists := isExecutableRegularFile(stablePath, goos)
+	currentIsStable := stableExists && curPath != "" && samePathOrFile(curPath, stablePath)
+
+	needsInstall := !stableExists
+	if stableExists && !currentIsStable && curPath != "" && (m.execPathFn != nil || !isTestBinaryPath(curPath)) {
+		srcSHA, _, err1 := fileSHA256(curPath)
+		dstSHA, _, err2 := fileSHA256(stablePath)
+		if err1 == nil && err2 == nil && srcSHA != dstSHA {
+			needsInstall = true
+		}
+	}
+
+	pathEnv := envVal(env, "PATH")
+	if pathEnv == "" && goos == "windows" {
+		pathEnv = envVal(env, "Path")
+	}
+	var stableDir string
+	if stablePath != "" {
+		stableDir = filepath.Dir(stablePath)
+	}
+	var (
+		inPath          bool
+		pathResolved    string
+		stableDirInPath bool
+	)
+	for _, entry := range splitPathEnv(pathEnv, goos) {
+		if entry == "" {
+			continue
+		}
+		if stableDir != "" && samePathOrFile(entry, stableDir) {
+			stableDirInPath = true
+		}
+		if pathResolved == "" {
+			cand := filepath.Join(entry, binName)
+			if isExecutableRegularFile(cand, goos) {
+				pathResolved = cand
+				inPath = true
+			}
+		}
+	}
+	pathShadowed := inPath && stableDirInPath && stablePath != "" && !samePathOrFile(pathResolved, stablePath)
+	shell, guidance := detectShellAndGuidance(env, goos, stableDir, stableDirInPath, pathShadowed)
+
+	return port.BinaryStatus{
+		Version:         version,
+		CurrentPath:     curPath,
+		StablePath:      stablePath,
+		StableExists:    stableExists,
+		CurrentIsStable: currentIsStable,
+		NeedsInstall:    needsInstall,
+		InPath:          inPath,
+		PathResolved:    pathResolved,
+		StableDirInPath: stableDirInPath,
+		PathShadowed:    pathShadowed,
+		Shell:           shell,
+		PathGuidance:    guidance,
+	}
+}
+
+// AcquireDataSharedLock acquires a transaction-wide shared OS-kernel lock on <DataDir>/lifecycle-data.flock.
+func (m *BinaryManager) AcquireDataSharedLock(env map[string]string) (func(), error) {
+	dd := DataDir(env)
+	if strings.TrimSpace(dd) == "" {
+		return nil, errors.New("data directory is empty")
+	}
+	if IsRepoOverlapDir(dd) {
+		return nil, fmt.Errorf("refusing to lock repository checkout directory %s", dd)
+	}
+	lp := filepath.Join(dd, "lifecycle-data.flock")
+	unlock, acquired, err := TryAcquireSharedLock(lp)
+	if err != nil {
+		return nil, err
+	}
+	if !acquired {
+		return nil, port.ErrUninstallInProgress
+	}
+	return unlock, nil
+}
+
+func readManagedMetadata(metaPath string) (ManagedBinaryMetadata, bool) {
+	raw, err := os.ReadFile(metaPath)
+	if err != nil {
+		return ManagedBinaryMetadata{}, false
+	}
+	var meta ManagedBinaryMetadata
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return ManagedBinaryMetadata{}, false
+	}
+	if meta.SchemaVersion != 1 || meta.BinaryName == "" || meta.SHA256 == "" {
+		return ManagedBinaryMetadata{}, false
+	}
+	return meta, true
+}
+
+func writeManagedMetadataAtomic(binDir string, meta ManagedBinaryMetadata) error {
+	data, err := json.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	tmpPath := filepath.Join(binDir, fmt.Sprintf(".agent-hud.tmp.%d%d", os.Getpid(), time.Now().UnixNano()%1000000))
+	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
+		return err
+	}
+	metaPath := filepath.Join(binDir, managedBinaryMetadataFile)
+	if err := os.Rename(tmpPath, metaPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+// InstallToStable installs or updates the managed stable binary using the interoperable publish protocol:
+// unconditional repo-overlap rejection -> L1a (LOCK_SH) -> L1b (LOCK_SH) -> bin/agent-hud.lock ->
+// atomic sibling copy + SHA-256 verification + atomic .agent-hud-managed.json provenance record.
+func (m *BinaryManager) InstallToStable(ctx context.Context, version string, env map[string]string) (port.BinaryInstallResult, error) {
+	goos := m.effectiveGOOS()
+	st := m.InspectBinary(version, env)
+	res := port.BinaryInstallResult{
+		BinaryStatus: st,
+		SourcePath:   st.CurrentPath,
+		TargetPath:   st.StablePath,
+	}
+
+	if err := ctx.Err(); err != nil {
+		res.Action = "failed"
+		res.Reason = "canceled"
+		return res, err
+	}
+
+	dd := DataDir(env)
+	if strings.TrimSpace(dd) == "" || st.StablePath == "" {
+		res.Action = "failed"
+		res.Reason = "empty_data_dir"
+		return res, errors.New("data directory is empty")
+	}
+	if IsRepoOverlapDir(dd) {
+		res.Action = "failed"
+		res.Reason = "repo_overlap"
+		return res, fmt.Errorf("refusing to install binary into repository checkout directory %s", dd)
+	}
+
+	curPath, err := m.currentExecutablePath()
+	if err != nil || strings.TrimSpace(curPath) == "" {
+		res.Action = "failed"
+		res.Reason = "resolve_executable_failed"
+		if err == nil {
+			err = errors.New("current executable path is empty")
+		}
+		return res, err
+	}
+	res.SourcePath = curPath
+
+	// Default Go .test binary without injected override skips copy silently and keeps stablePath.
+	if m.execPathFn == nil && isTestBinaryPath(curPath) {
+		res.Action = "skipped"
+		res.Reason = "test_binary"
+		res.WiredBinaryPath = st.StablePath
+		return res, nil
+	}
+
+	// Lock order: L1a (data) -> L1b (binary) -> bin/agent-hud.lock.
+	unlockData, err := m.AcquireDataSharedLock(env)
+	if err != nil {
+		res.Action = "failed"
+		if errors.Is(err, port.ErrUninstallInProgress) {
+			res.Reason = "uninstall_in_progress"
+		} else {
+			res.Reason = "lock_error"
+		}
+		return res, err
+	}
+	defer unlockData()
+
+	binLockPath := LifecycleBinaryLockPath(env)
+	unlockBin, binAcquired, err := TryAcquireSharedLock(binLockPath)
+	if err != nil {
+		res.Action = "failed"
+		res.Reason = "lock_error"
+		return res, err
+	}
+	if !binAcquired {
+		res.Action = "failed"
+		res.Reason = "uninstall_in_progress"
+		return res, port.ErrUninstallInProgress
+	}
+	defer unlockBin()
+
+	binDir := filepath.Dir(st.StablePath)
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		res.Action = "failed"
+		res.Reason = "mkdir_failed"
+		return res, err
+	}
+
+	pidLockPath := filepath.Join(binDir, "agent-hud.lock")
+	unlockPID, err := AcquireFileLock(pidLockPath, 30*time.Second, 2*time.Second)
+	if err != nil {
+		res.Action = "failed"
+		res.Reason = "publish_lock_busy"
+		return res, err
+	}
+	defer unlockPID()
+
+	if err := ctx.Err(); err != nil {
+		res.Action = "failed"
+		res.Reason = "canceled"
+		return res, err
+	}
+
+	srcSHA, srcBytes, err := fileSHA256(curPath)
+	if err != nil {
+		res.Action = "failed"
+		res.Reason = "read_source_failed"
+		return res, err
+	}
+
+	binName := binaryNameForOS(goos)
+	metaPath := filepath.Join(binDir, managedBinaryMetadataFile)
+	existedBefore := false
+	if dstSHA, _, dstErr := fileSHA256(st.StablePath); dstErr == nil {
+		existedBefore = true
+		if dstSHA == srcSHA {
+			meta, ok := readManagedMetadata(metaPath)
+			if !ok || meta.SHA256 != srcSHA || meta.BinaryName != binName {
+				if err := writeManagedMetadataAtomic(binDir, ManagedBinaryMetadata{
+					SchemaVersion:   1,
+					BinaryName:      binName,
+					SHA256:          srcSHA,
+					InstalledAtUnix: time.Now().Unix(),
+				}); err != nil {
+					res.Action = "failed"
+					res.Reason = "write_provenance_failed"
+					return res, err
+				}
+			}
+			res.BinaryStatus = m.InspectBinary(version, env)
+			res.Action = "up_to_date"
+			res.WiredBinaryPath = st.StablePath
+			return res, nil
+		}
+	}
+
+	tmpSuffix := ""
+	if goos == "windows" {
+		tmpSuffix = ".exe"
+	}
+	tmpBin := filepath.Join(binDir, fmt.Sprintf(".agent-hud.tmp.%d%d%s", os.Getpid(), time.Now().UnixNano()%1000000, tmpSuffix))
+	perm := os.FileMode(0o755)
+	if err := os.WriteFile(tmpBin, srcBytes, perm); err != nil {
+		res.Action = "failed"
+		res.Reason = "write_temp_failed"
+		return res, err
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(tmpBin, 0o755); err != nil { //nolint:gosec // G302: installed CLI binary requires executable 0755 permissions
+			_ = os.Remove(tmpBin)
+			res.Action = "failed"
+			res.Reason = "chmod_failed"
+			return res, err
+		}
+	}
+	verifySHA, _, err := fileSHA256(tmpBin)
+	if err != nil || verifySHA != srcSHA {
+		_ = os.Remove(tmpBin)
+		res.Action = "failed"
+		res.Reason = "verify_sha_failed"
+		if err == nil {
+			err = errors.New("staged binary SHA-256 verification failed")
+		}
+		return res, err
+	}
+	if err := os.Rename(tmpBin, st.StablePath); err != nil {
+		_ = os.Remove(tmpBin)
+		res.Action = "failed"
+		res.Reason = "rename_failed"
+		return res, err
+	}
+	if err := writeManagedMetadataAtomic(binDir, ManagedBinaryMetadata{
+		SchemaVersion:   1,
+		BinaryName:      binName,
+		SHA256:          srcSHA,
+		InstalledAtUnix: time.Now().Unix(),
+	}); err != nil {
+		res.Action = "failed"
+		res.Reason = "write_provenance_failed"
+		return res, err
+	}
+
+	res.BinaryStatus = m.InspectBinary(version, env)
+	if existedBefore {
+		res.Action = "updated"
+	} else {
+		res.Action = "installed"
+	}
+	res.WiredBinaryPath = st.StablePath
+	return res, nil
+}

@@ -183,3 +183,130 @@ func TestCodexMissingOptionalFieldsAndMalformedJSON(t *testing.T) {
 		t.Fatalf("negative used_tokens must not mark HasPct=true: %+v", negTok.Context)
 	}
 }
+
+func TestCodexBuildQuotaBucketPopulatesResetAtUnixAndGatewayHost(t *testing.T) {
+	now := time.Unix(1770000000, 0).UTC()
+	norm := codex.NewNormalizerWithClock(func() time.Time { return now })
+
+	raw := []byte(`{
+		"account": {
+			"rate_limits": [
+				{
+					"limit_id": "codex",
+					"primary_limit": { "used_percent": 33.5, "window_minutes": 300, "resets_at": 1770003600 }
+				}
+			]
+		},
+		"thread": {
+			"id": "thr-1",
+			"usage": {
+				"context": {
+					"context_window_size": 400000,
+					"used_tokens": 100000,
+					"used_percentage": 25.0
+				}
+			}
+		}
+	}`)
+	env := map[string]string{
+		"OPENAI_BASE_URL": "https://user:secret@relay.example.com:8443/v1/chat?api_key=sk-123",
+	}
+
+	st, err := norm.Normalize(raw, env)
+	if err != nil {
+		t.Fatalf("Normalize: %v", err)
+	}
+	if len(st.Quotas) != 1 {
+		t.Fatalf("expected 1 quota bucket, got %d", len(st.Quotas))
+	}
+	if st.Quotas[0].ResetAtUnix != 1770003600 {
+		t.Fatalf("ResetAtUnix = %d, want 1770003600", st.Quotas[0].ResetAtUnix)
+	}
+	if st.Quotas[0].ResetSource != "absolute" {
+		t.Fatalf("ResetSource = %q, want absolute", st.Quotas[0].ResetSource)
+	}
+	if st.GatewayHost != "relay.example.com" {
+		t.Fatalf("GatewayHost = %q, want relay.example.com (stripped creds/path)", st.GatewayHost)
+	}
+	if st.Context.LimitSource != "host" || st.Context.PctSource != "host" {
+		t.Fatalf("Context sources = (LimitSource=%q, PctSource=%q), want (host, host)", st.Context.LimitSource, st.Context.PctSource)
+	}
+
+	// Limit-only context (neither used_tokens nor used_percentage) -> UsedUnknown=true, HasPct=false.
+	stUnknown, err := norm.Normalize([]byte(`{"thread":{"usage":{"context":{"context_window_size":200000}}}}`), nil)
+	if err != nil {
+		t.Fatalf("Normalize limit-only: %v", err)
+	}
+	if !stUnknown.Context.UsedUnknown || stUnknown.Context.HasPct || stUnknown.Context.Limit != 200000 {
+		t.Fatalf("Codex limit-only context mismatch: %+v", stUnknown.Context)
+	}
+
+	// Explicit used_tokens=0 -> known zero (UsedUnknown=false, HasPct=true, UsedPct=0).
+	stZero, err := norm.Normalize([]byte(`{"thread":{"usage":{"context":{"context_window_size":200000,"used_tokens":0}}}}`), nil)
+	if err != nil {
+		t.Fatalf("Normalize explicit zero: %v", err)
+	}
+	if stZero.Context.UsedUnknown || !stZero.Context.HasPct || stZero.Context.UsedPct != 0 || stZero.Context.Used != 0 {
+		t.Fatalf("Codex explicit zero context mismatch: %+v", stZero.Context)
+	}
+}
+
+func TestCodexDetectWidthAndRawCWD(t *testing.T) {
+	norm := codex.NewNormalizer()
+
+	for _, tc := range []struct {
+		cols string
+		want int
+	}{
+		{"1", 1}, {"2", 2}, {"8", 8}, {"16", 16},
+	} {
+		if got := norm.DetectWidth(nil, map[string]string{"COLUMNS": tc.cols}, 0); got != tc.want {
+			t.Fatalf("DetectWidth(COLUMNS=%s) = %d, want %d", tc.cols, got, tc.want)
+		}
+	}
+	if got := norm.DetectWidth(nil, nil, 0); got != 120 {
+		t.Fatalf("DetectWidth(default) = %d, want 120", got)
+	}
+
+	// All 4 Codex CWD paths must preserve trailing space without TrimSpace.
+	cases := []struct {
+		name string
+		raw  []byte
+		env  map[string]string
+	}{
+		{
+			name: "thread.workspace.cwd",
+			raw:  []byte(`{"thread":{"workspace":{"cwd":"/tmp/repo "}}}`),
+			env:  nil,
+		},
+		{
+			name: "thread without workspace falls back to PWD",
+			raw:  []byte(`{"thread":{"id":"t1"}}`),
+			env:  map[string]string{"PWD": "/tmp/repo "},
+		},
+		{
+			name: "no thread falls back to PWD",
+			raw:  []byte(`{}`),
+			env:  map[string]string{"PWD": "/tmp/repo "},
+		},
+		{
+			name: "malformed JSON falls back to PWD",
+			raw:  []byte(`{"thread": {`),
+			env:  map[string]string{"PWD": "/tmp/repo "},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := norm.Normalize(tc.raw, tc.env)
+			if err != nil {
+				t.Fatalf("Normalize: %v", err)
+			}
+			if st.Workspace.CWD != "/tmp/repo " {
+				t.Fatalf("Workspace.CWD = %q, want %q", st.Workspace.CWD, "/tmp/repo ")
+			}
+			if st.Workspace.ProjectName != "repo " {
+				t.Fatalf("Workspace.ProjectName = %q, want %q", st.Workspace.ProjectName, "repo ")
+			}
+		})
+	}
+}

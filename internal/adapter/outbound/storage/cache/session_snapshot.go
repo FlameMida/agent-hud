@@ -1,25 +1,33 @@
 package cache
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 const (
 	sessionsSubdir          = "sessions"
+	sessionHMACKeyFileName  = ".hmac.key"
+	sessionHMACKeyLen       = 32
 	sessionDedupeWindow     = 5 * time.Second
 	sessionMaxCount         = 20
 	sessionRetentionMaxAge  = 24 * time.Hour
+	sessionInPlacePruneMin  = 60 * time.Second
 	sessionSnapshotSchemaV1 = 1
 )
 
@@ -29,21 +37,48 @@ type storedSessionSnapshot struct {
 }
 
 type sessionHashPayload struct {
-	HostID    string             `json:"hostId"`
-	SessionID string             `json:"sessionId"`
-	CWD       string             `json:"cwd,omitempty"`
-	State     hud.CanonicalState `json:"state"`
+	HostID                 string             `json:"hostId"`
+	SessionID              string             `json:"sessionId"`
+	CWD                    string             `json:"cwd,omitempty"`
+	CWDDigest              string             `json:"cwdDigest,omitempty"`
+	CWDWasRedacted         bool               `json:"cwdWasRedacted,omitempty"`
+	TranscriptPathRedacted bool               `json:"transcriptPathRedacted,omitempty"`
+	NoWorkspace            bool               `json:"noWorkspace,omitempty"`
+	State                  hud.CanonicalState `json:"state"`
 }
 
 // SessionSnapshotStore persists recent render snapshots under <cacheDir>/sessions/
 // with 0600 atomic writes, 5s content-hash dedupe, max 20 sessions, and 24h pruning.
 type SessionSnapshotStore struct {
-	cacheDir string
+	cacheDir  string
+	nowFn     func() time.Time
+	pruneMu   sync.Mutex
+	lastPrune time.Time
+	keyMu     sync.Mutex
+	hmacKey   []byte
 }
 
-// NewSessionSnapshotStore creates a SessionSnapshotStore rooted at cacheDir.
+// NewSessionSnapshotStore creates a SessionSnapshotStore rooted at cacheDir using time.Now.
 func NewSessionSnapshotStore(cacheDir string) *SessionSnapshotStore {
-	return &SessionSnapshotStore{cacheDir: cacheDir}
+	return NewSessionSnapshotStoreWithClock(cacheDir, time.Now)
+}
+
+// NewSessionSnapshotStoreWithClock creates a SessionSnapshotStore with an injectable clock.
+func NewSessionSnapshotStoreWithClock(cacheDir string, nowFn func() time.Time) *SessionSnapshotStore {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &SessionSnapshotStore{
+		cacheDir: cacheDir,
+		nowFn:    nowFn,
+	}
+}
+
+func (s *SessionSnapshotStore) now() time.Time {
+	if s != nil && s.nowFn != nil {
+		return s.nowFn()
+	}
+	return time.Now()
 }
 
 func (s *SessionSnapshotStore) sessionsDir() string {
@@ -65,26 +100,188 @@ func (s *SessionSnapshotStore) snapshotPath(hostID, sessionID string) string {
 	return filepath.Join(s.sessionsDir(), name)
 }
 
+func (s *SessionSnapshotStore) hmacKeyPath() string {
+	return filepath.Join(s.sessionsDir(), sessionHMACKeyFileName)
+}
+
+func (s *SessionSnapshotStore) loadExistingHMACKey() ([]byte, bool) {
+	if s == nil || s.cacheDir == "" {
+		return nil, false
+	}
+	s.keyMu.Lock()
+	defer s.keyMu.Unlock()
+	if len(s.hmacKey) == sessionHMACKeyLen {
+		return s.hmacKey, true
+	}
+	raw, err := os.ReadFile(s.hmacKeyPath())
+	if err != nil || len(raw) != sessionHMACKeyLen {
+		return nil, false
+	}
+	cp := append([]byte(nil), raw...)
+	s.hmacKey = cp
+	return cp, true
+}
+
+func (s *SessionSnapshotStore) loadOrCreateHMACKey() ([]byte, bool) {
+	if s == nil || s.cacheDir == "" {
+		return nil, false
+	}
+	s.keyMu.Lock()
+	defer s.keyMu.Unlock()
+	if len(s.hmacKey) == sessionHMACKeyLen {
+		return s.hmacKey, true
+	}
+	keyPath := s.hmacKeyPath()
+	raw, err := os.ReadFile(keyPath)
+	if err == nil {
+		if len(raw) != sessionHMACKeyLen {
+			return nil, false
+		}
+		cp := append([]byte(nil), raw...)
+		s.hmacKey = cp
+		return cp, true
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, false
+	}
+
+	key := make([]byte, sessionHMACKeyLen)
+	if _, rErr := rand.Read(key); rErr != nil {
+		return nil, false
+	}
+	dir := s.sessionsDir()
+	if mErr := os.MkdirAll(dir, 0o700); mErr != nil {
+		return nil, false
+	}
+
+	tmp, tErr := os.CreateTemp(dir, ".hmac-*.tmp")
+	if tErr != nil {
+		return nil, false
+	}
+	tmpPath := tmp.Name()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if cErr := tmp.Chmod(0o600); cErr != nil {
+		_ = tmp.Close()
+		return nil, false
+	}
+	if _, wErr := tmp.Write(key); wErr != nil {
+		_ = tmp.Close()
+		return nil, false
+	}
+	if cErr := tmp.Close(); cErr != nil {
+		return nil, false
+	}
+
+	if lErr := os.Link(tmpPath, keyPath); lErr != nil {
+		if errors.Is(lErr, os.ErrExist) {
+			if existing, rErr := os.ReadFile(keyPath); rErr == nil && len(existing) == sessionHMACKeyLen {
+				cp := append([]byte(nil), existing...)
+				s.hmacKey = cp
+				return cp, true
+			}
+			return nil, false
+		}
+		// Fallback for filesystems without hardlink support.
+		f, oErr := os.OpenFile(keyPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if oErr != nil {
+			if errors.Is(oErr, os.ErrExist) {
+				if existing, rErr := os.ReadFile(keyPath); rErr == nil && len(existing) == sessionHMACKeyLen {
+					cp := append([]byte(nil), existing...)
+					s.hmacKey = cp
+					return cp, true
+				}
+			}
+			return nil, false
+		}
+		if _, wErr := f.Write(key); wErr != nil {
+			_ = f.Close()
+			_ = os.Remove(keyPath)
+			return nil, false
+		}
+		if cErr := f.Close(); cErr != nil {
+			_ = os.Remove(keyPath)
+			return nil, false
+		}
+	}
+
+	s.hmacKey = key
+	return key, true
+}
+
+func (s *SessionSnapshotStore) computeCWDDigest(absCWD string) string {
+	if strings.TrimSpace(absCWD) == "" {
+		return ""
+	}
+	key, ok := s.loadOrCreateHMACKey()
+	if !ok {
+		return ""
+	}
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(absCWD))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyCWDDigest performs constant-time HMAC-SHA256 verification of absCWD against digest
+// using the local 0600 key stored under <cacheDir>/sessions/. Fails closed when key is absent.
+func (s *SessionSnapshotStore) VerifyCWDDigest(absCWD, digest string) bool {
+	if s == nil || s.cacheDir == "" || strings.TrimSpace(absCWD) == "" || strings.TrimSpace(digest) == "" {
+		return false
+	}
+	wantMAC, err := hex.DecodeString(strings.TrimSpace(digest))
+	if err != nil || len(wantMAC) != sha256.Size {
+		return false
+	}
+	key, ok := s.loadExistingHMACKey()
+	if !ok {
+		return false
+	}
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(absCWD))
+	return hmac.Equal(mac.Sum(nil), wantMAC)
+}
+
+var (
+	_ port.SessionSnapshotStore = (*SessionSnapshotStore)(nil)
+	_ port.SnapshotCWDVerifier  = (*SessionSnapshotStore)(nil)
+)
+
 func computeSnapshotContentHash(snap port.SessionSnapshot) string {
 	b, _ := json.Marshal(sessionHashPayload{
-		HostID:    snap.HostID,
-		SessionID: snap.SessionID,
-		CWD:       snap.CWD,
-		State:     snap.State,
+		HostID:                 snap.HostID,
+		SessionID:              snap.SessionID,
+		CWD:                    snap.CWD,
+		CWDDigest:              snap.CWDDigest,
+		CWDWasRedacted:         snap.CWDWasRedacted,
+		TranscriptPathRedacted: snap.TranscriptPathRedacted,
+		NoWorkspace:            snap.NoWorkspace,
+		State:                  snap.State,
 	})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
 
-// SaveIfChanged persists snap atomically when content changed or >= 5s elapsed, enforcing cap=20 and 24h TTL.
+// SaveIfChanged persists snap atomically when content changed or >= 5s elapsed,
+// redacting sensitive targets before storage and enforcing physical cap=20 immediately on new sessions.
 func (s *SessionSnapshotStore) SaveIfChanged(snap port.SessionSnapshot, now time.Time) error {
 	if s == nil || s.cacheDir == "" {
 		return nil
 	}
+	// Acquire L2 shared lifecycle lock BEFORE cloneAndRedactSessionSnapshot so .hmac.key is not
+	// created on disk when an exclusive uninstall holds lifecycle-cache.flock.
+	unlockL2, acquired, l2Err := tryAcquireCacheSharedLock(s.cacheDir)
+	if l2Err != nil {
+		return l2Err
+	}
+	if !acquired {
+		return nil
+	}
+	defer unlockL2()
+
 	if now.IsZero() {
-		now = time.Now()
+		now = s.now()
 	}
 	nowUTC := now.UTC()
+	snap = cloneAndRedactSessionSnapshot(snap, s.computeCWDDigest)
 	if snap.SchemaVersion <= 0 {
 		snap.SchemaVersion = sessionSnapshotSchemaV1
 	}
@@ -100,7 +297,13 @@ func (s *SessionSnapshotStore) SaveIfChanged(snap port.SessionSnapshot, now time
 	contentHash := computeSnapshotContentHash(snap)
 	path := s.snapshotPath(snap.HostID, snap.SessionID)
 
-	if raw, err := os.ReadFile(path); err == nil {
+	isNewFile := false
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			isNewFile = true
+		}
+	} else {
 		var prev storedSessionSnapshot
 		if json.Unmarshal(raw, &prev) == nil && prev.ContentHash == contentHash {
 			elapsed := nowUTC.Sub(time.Unix(prev.CapturedAtUnix, 0).UTC())
@@ -121,8 +324,20 @@ func (s *SessionSnapshotStore) SaveIfChanged(snap port.SessionSnapshot, now time
 	if err := writeAtomic0600(path, encoded); err != nil {
 		return err
 	}
-	s.prune(nowUTC)
+	s.maybePrune(nowUTC, isNewFile)
 	return nil
+}
+
+func (s *SessionSnapshotStore) maybePrune(nowUTC time.Time, force bool) {
+	s.pruneMu.Lock()
+	shouldRun := force || s.lastPrune.IsZero() || nowUTC.Sub(s.lastPrune) >= sessionInPlacePruneMin
+	if shouldRun {
+		s.lastPrune = nowUTC
+	}
+	s.pruneMu.Unlock()
+	if shouldRun {
+		s.prune(nowUTC)
+	}
 }
 
 // LoadLatest returns the most recent non-expired snapshot matching optional hostFilter and sessionID.
@@ -132,7 +347,7 @@ func (s *SessionSnapshotStore) LoadLatest(hostFilter, sessionID string) (port.Se
 	}
 	hf := strings.ToLower(strings.TrimSpace(hostFilter))
 	sf := strings.TrimSpace(sessionID)
-	nowUTC := time.Now().UTC()
+	nowUTC := s.now().UTC()
 
 	records := s.readAllSorted()
 	for _, rec := range records {
@@ -231,4 +446,173 @@ func (s *SessionSnapshotStore) prune(nowUTC time.Time) {
 		}
 		kept++
 	}
+}
+
+func cloneSessionSnapshot(snap port.SessionSnapshot) port.SessionSnapshot {
+	cp := snap
+	st := snap.State
+	if st.Quotas != nil {
+		st.Quotas = append([]hud.QuotaBucket(nil), st.Quotas...)
+	}
+	if st.Git != nil {
+		g := *st.Git
+		st.Git = &g
+	}
+	if st.Tokens != nil {
+		t := *st.Tokens
+		if t.CacheRatio != nil {
+			cr := *t.CacheRatio
+			t.CacheRatio = &cr
+		}
+		st.Tokens = &t
+	}
+	if st.Cost != nil {
+		c := *st.Cost
+		st.Cost = &c
+	}
+	if st.Speed != nil {
+		sp := *st.Speed
+		st.Speed = &sp
+	}
+	if st.ModelUsage != nil {
+		mu := make(map[string]hud.ModelTokenUsage, len(st.ModelUsage))
+		for k, v := range st.ModelUsage {
+			mu[k] = v
+		}
+		st.ModelUsage = mu
+	}
+	if st.BranchProof != nil {
+		bp := *st.BranchProof
+		if st.BranchProof.RecentAncestorIDs != nil {
+			bp.RecentAncestorIDs = append([]string(nil), st.BranchProof.RecentAncestorIDs...)
+		}
+		st.BranchProof = &bp
+	}
+	if st.Tools != nil {
+		st.Tools = append([]hud.ToolChip(nil), st.Tools...)
+	}
+	if st.Activity != nil {
+		a := *st.Activity
+		if a.TranscriptSeenIDs != nil {
+			a.TranscriptSeenIDs = append([]string(nil), a.TranscriptSeenIDs...)
+		}
+		st.Activity = &a
+	}
+	if st.Agents != nil {
+		a := *st.Agents
+		if a.Roles != nil {
+			a.Roles = append([]string(nil), a.Roles...)
+		}
+		if a.Items != nil {
+			a.Items = append([]hud.AgentItem(nil), a.Items...)
+		}
+		st.Agents = &a
+	}
+	if st.Tasks != nil {
+		t := *st.Tasks
+		if t.Items != nil {
+			t.Items = append([]hud.TaskItem(nil), t.Items...)
+		}
+		st.Tasks = &t
+	}
+	if st.MCP != nil {
+		m := *st.MCP
+		st.MCP = &m
+	}
+	if st.Env != nil {
+		e := *st.Env
+		st.Env = &e
+	}
+	if st.Memory != nil {
+		m := *st.Memory
+		st.Memory = &m
+	}
+	if st.Session != nil {
+		se := *st.Session
+		st.Session = &se
+	}
+	if st.Custom != nil {
+		cm := make(map[string]string, len(st.Custom))
+		for k, v := range st.Custom {
+			cm[k] = v
+		}
+		st.Custom = cm
+	}
+	cp.State = st
+	return cp
+}
+
+func cloneAndRedactSessionSnapshot(snap port.SessionSnapshot, digestFn func(string) string) port.SessionSnapshot {
+	cp := cloneSessionSnapshot(snap)
+
+	origCWD := snap.CWD
+	if strings.TrimSpace(origCWD) == "" && strings.TrimSpace(snap.State.Workspace.CWD) != "" {
+		origCWD = snap.State.Workspace.CWD
+	}
+
+	if cp.NoWorkspace {
+		cp.CWD = ""
+		cp.CWDDigest = ""
+		cp.CWDWasRedacted = false
+		cp.State.Workspace.CWD = ""
+		cp.State.Workspace.ProjectDir = ""
+		cp.State.Workspace.ProjectName = ""
+	} else {
+		redCWD, sensCWD := layout.RedactPathSensitive(cp.CWD)
+		redWsCWD, sensWsCWD := layout.RedactPathSensitive(cp.State.Workspace.CWD)
+		redProjDir, _ := layout.RedactPathSensitive(cp.State.Workspace.ProjectDir)
+		redProjName, _ := layout.RedactPathSensitive(cp.State.Workspace.ProjectName)
+
+		cp.CWD = redCWD
+		cp.State.Workspace.CWD = redWsCWD
+		cp.State.Workspace.ProjectDir = redProjDir
+		cp.State.Workspace.ProjectName = redProjName
+		cp.CWDWasRedacted = snap.CWDWasRedacted || sensCWD || sensWsCWD
+
+		if !snap.CWDWasRedacted && strings.TrimSpace(origCWD) != "" && digestFn != nil {
+			cp.CWDDigest = digestFn(origCWD)
+		}
+	}
+
+	redTP, sensTP := layout.RedactPathSensitive(cp.State.Workspace.TranscriptPath)
+	cp.State.Workspace.TranscriptPath = redTP
+	cp.TranscriptPathRedacted = snap.TranscriptPathRedacted || sensTP
+
+	if len(cp.State.Custom) > 0 {
+		keys := make([]string, 0, len(cp.State.Custom))
+		for k := range cp.State.Custom {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		redCustom := make(map[string]string, len(cp.State.Custom))
+		for _, k := range keys {
+			rk := layout.RedactText(k)
+			rv := layout.RedactText(cp.State.Custom[k])
+			redCustom[rk] = rv
+		}
+		cp.State.Custom = redCustom
+	}
+
+	for i := range cp.State.Tools {
+		cp.State.Tools[i].Name = layout.RedactSensitive(cp.State.Tools[i].Name)
+		cp.State.Tools[i].Target = layout.RedactSensitive(cp.State.Tools[i].Target)
+	}
+	if cp.State.Tasks != nil {
+		for i := range cp.State.Tasks.Items {
+			cp.State.Tasks.Items[i].Text = layout.RedactSensitive(cp.State.Tasks.Items[i].Text)
+		}
+	}
+	if cp.State.Agents != nil {
+		for i := range cp.State.Agents.Roles {
+			cp.State.Agents.Roles[i] = layout.RedactSensitive(cp.State.Agents.Roles[i])
+		}
+		for i := range cp.State.Agents.Items {
+			cp.State.Agents.Items[i].Role = layout.RedactSensitive(cp.State.Agents.Items[i].Role)
+		}
+	}
+	if cp.State.Session != nil {
+		cp.State.Session.Title = layout.RedactSensitive(cp.State.Session.Title)
+		cp.State.Session.AccountEmailHash = ""
+	}
+	return cp
 }

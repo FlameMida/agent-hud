@@ -28,6 +28,8 @@ func MeasureVisibleWidth(s string) int {
 }
 
 // TruncateVisible truncates s at Unicode grapheme boundaries so the result never exceeds maxCols.
+// When ellW >= maxCols (including maxCols == 1), it retains any leading grapheme that fits,
+// or falls back to ellipsis (when ellW <= maxCols) so double-wide leading graphemes never collapse to "".
 func TruncateVisible(s string, maxCols int, ellipsis string) string {
 	if maxCols <= 0 || s == "" {
 		return ""
@@ -37,7 +39,13 @@ func TruncateVisible(s string, maxCols int, ellipsis string) string {
 	}
 	ellW := MeasureVisibleWidth(ellipsis)
 	if ellW >= maxCols {
-		return truncateRaw(s, maxCols)
+		if raw := truncateRaw(s, maxCols); raw != "" {
+			return raw
+		}
+		if ellW <= maxCols {
+			return ellipsis
+		}
+		return ""
 	}
 	return truncateRaw(s, maxCols-ellW) + ellipsis
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,12 +27,17 @@ const (
 )
 
 type codexProviderBackup struct {
-	Host        string `json:"host"`
-	BackedUpAt  string `json:"backedUpAt"`
-	HadPrevious bool   `json:"hadPrevious"`
-	Server      string `json:"server,omitempty"`
-	Tool        string `json:"tool,omitempty"`
-	Literal     string `json:"literal,omitempty"`
+	Host                string `json:"host"`
+	BackedUpAt          string `json:"backedUpAt"`
+	HadPrevious         bool   `json:"hadPrevious"`
+	Server              string `json:"server,omitempty"`
+	Tool                string `json:"tool,omitempty"`
+	Literal             string `json:"literal,omitempty"`
+	PreviousProviderRaw string `json:"previousProviderRaw,omitempty"`
+	ProviderPending     bool   `json:"providerPending,omitempty"`
+	MCPPending          bool   `json:"mcpPending,omitempty"`
+	FeaturePrevious     string `json:"featurePrevious,omitempty"` // "absent" | "false" | "true"
+	ReplacedMCPTableRaw string `json:"replacedMcpTableRaw,omitempty"`
 }
 
 func (s *JSONSettingsStore) codexConfigPath() (string, error) {
@@ -50,22 +56,30 @@ func (s *JSONSettingsStore) codexBackupPath() string {
 }
 
 type codexParsedState struct {
-	hasProvider      bool
-	providerLiteral  string // e.g. "default"
-	providerServer   string
-	providerTool     string
-	providerOurs     bool
-	providerForeign  bool
-	featureEnabled   bool
-	hasMCPServer     bool
-	mcpCommand       string
-	mcpArgs          []string
-	mcpEnabled       bool
-	hasEnabledPlugin bool
+	hasProvider       bool
+	providerLiteral   string // e.g. "default"
+	providerServer    string
+	providerTool      string
+	providerOurs      bool
+	providerForeign   bool
+	providerOwnership OwnershipState
+	featureEnabled    bool
+	featureState      string // "absent" | "false" | "true"
+	hasMCPServer      bool
+	mcpCommand        string
+	mcpArgs           []string
+	mcpHasURL         bool
+	mcpEnabled        bool
+	mcpOwnership      OwnershipState
+	hasEnabledPlugin  bool
 }
 
 func analyzeCodexTOML(raw string) (codexParsedState, error) {
-	var st codexParsedState
+	st := codexParsedState{
+		providerOwnership: OwnershipNone,
+		featureState:      "absent",
+		mcpOwnership:      OwnershipNone,
+	}
 	trimmed := strings.TrimPrefix(raw, utf8BOM)
 	if strings.TrimSpace(trimmed) == "" {
 		return st, nil
@@ -75,10 +89,17 @@ func analyzeCodexTOML(raw string) (codexParsedState, error) {
 		return st, err
 	}
 
-	// 1. Inspect features.tui_extensions_statusline
+	// 1. Inspect features.tui_extensions_statusline (three-state: absent / false / true)
 	if feat, ok := doc["features"].(map[string]any); ok {
-		if b, ok := feat[codexFeatureFlag].(bool); ok && b {
-			st.featureEnabled = true
+		if rawFlag, exists := feat[codexFeatureFlag]; exists {
+			if b, ok := rawFlag.(bool); ok {
+				if b {
+					st.featureEnabled = true
+					st.featureState = "true"
+				} else {
+					st.featureState = "false"
+				}
+			}
 		}
 	}
 
@@ -92,6 +113,7 @@ func analyzeCodexTOML(raw string) (codexParsedState, error) {
 				// "default" is Codex's built-in status line, NOT a third-party conflict.
 				if !strings.EqualFold(st.providerLiteral, "default") && st.providerLiteral != "" {
 					st.providerForeign = true
+					st.providerOwnership = OwnershipForeign
 				}
 			case map[string]any:
 				srv, _ := v["server"].(string)
@@ -100,31 +122,56 @@ func analyzeCodexTOML(raw string) (codexParsedState, error) {
 				st.providerTool = strings.TrimSpace(tool)
 				if st.providerServer == codexMCPServerName && st.providerTool == codexStatuslineTool {
 					st.providerOurs = true
+					st.providerOwnership = OwnershipOwned
 				} else if st.providerServer != "" || st.providerTool != "" {
 					st.providerForeign = true
+					st.providerOwnership = OwnershipForeign
+				} else if len(v) > 0 {
+					st.providerForeign = true
+					st.providerOwnership = OwnershipUnknown
 				}
+			default:
+				st.providerForeign = true
+				st.providerOwnership = OwnershipUnknown
 			}
 		}
 	}
 
 	// 3. Inspect mcp_servers["agent-hud"]
 	if mcps, ok := doc["mcp_servers"].(map[string]any); ok {
-		if ahud, ok := mcps[codexMCPServerName].(map[string]any); ok {
+		if rawEntry, exists := mcps[codexMCPServerName]; exists {
 			st.hasMCPServer = true
-			st.mcpEnabled = true // Codex defaults enabled=true when omitted
-			if cmd, ok := ahud["command"].(string); ok {
-				st.mcpCommand = strings.TrimSpace(cmd)
-			}
-			if rawArgs, ok := ahud["args"].([]any); ok {
-				st.mcpArgs = make([]string, 0, len(rawArgs))
-				for _, a := range rawArgs {
-					if sArg, ok := a.(string); ok {
-						st.mcpArgs = append(st.mcpArgs, sArg)
-					}
+			if ahud, ok := rawEntry.(map[string]any); ok {
+				st.mcpEnabled = true // Codex defaults enabled=true when omitted
+				if u, ok := ahud["url"].(string); ok && strings.TrimSpace(u) != "" {
+					st.mcpHasURL = true
 				}
-			}
-			if en, ok := ahud["enabled"].(bool); ok {
-				st.mcpEnabled = en
+				if cmd, ok := ahud["command"].(string); ok {
+					st.mcpCommand = strings.TrimSpace(cmd)
+				}
+				hasNonStringArg := false
+				if rawArgs, ok := ahud["args"].([]any); ok {
+					st.mcpArgs = make([]string, 0, len(rawArgs))
+					for _, a := range rawArgs {
+						if sArg, ok := a.(string); ok {
+							st.mcpArgs = append(st.mcpArgs, sArg)
+						} else {
+							hasNonStringArg = true
+						}
+					}
+				} else if _, hasArgs := ahud["args"]; hasArgs {
+					hasNonStringArg = true
+				}
+				if en, ok := ahud["enabled"].(bool); ok {
+					st.mcpEnabled = en
+				}
+				if hasNonStringArg {
+					st.mcpOwnership = OwnershipForeign
+				} else {
+					st.mcpOwnership = ClassifyCodexMCPOwnership(true, st.mcpCommand, st.mcpArgs, st.mcpHasURL)
+				}
+			} else {
+				st.mcpOwnership = OwnershipUnknown
 			}
 		}
 	}
@@ -155,6 +202,7 @@ func (s *JSONSettingsStore) inspectCodex() (port.HostWireStatus, error) {
 		Host:         "codex",
 		SettingsPath: sp,
 		Detected:     s.detectHost(sp, hostBinaries("codex")...),
+		Ownership:    string(OwnershipNone),
 	}
 	if _, bErr := os.Stat(s.codexBackupPath()); bErr == nil {
 		st.BackupExists = true
@@ -164,6 +212,8 @@ func (s *JSONSettingsStore) inspectCodex() (port.HostWireStatus, error) {
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			st.StatusMessage = "not wired"
+			st.ConflictDigest = codexConflictDigest("")
+			s.enrichInspectStatus(&st, false)
 			return st, nil
 		}
 		return st, err
@@ -173,26 +223,42 @@ func (s *JSONSettingsStore) inspectCodex() (port.HostWireStatus, error) {
 	if err != nil {
 		return st, fmt.Errorf("parse %s: %w", sp, err)
 	}
+	st.ConflictDigest = codexConflictDigest(string(raw))
 
 	if parsed.mcpCommand != "" {
 		st.Command = parsed.mcpCommand + " mcp"
 	} else if parsed.hasEnabledPlugin {
 		st.Command = "plugin:agent-hud"
 	}
-	st.ForeignOwner = parsed.providerForeign
+	mcpConflict := parsed.mcpOwnership.IsBlockingConflict()
+	provConflict := parsed.providerOwnership.IsBlockingConflict()
+	st.ForeignOwner = provConflict || mcpConflict
 
-	hasWorkingMCP := (parsed.hasMCPServer && parsed.mcpEnabled) || parsed.hasEnabledPlugin
-	st.Wired = parsed.providerOurs && parsed.featureEnabled && hasWorkingMCP
+	switch {
+	case provConflict:
+		st.Ownership = string(parsed.providerOwnership)
+	case mcpConflict:
+		st.Ownership = string(parsed.mcpOwnership)
+	case parsed.providerOurs || parsed.mcpOwnership == OwnershipOwned || parsed.hasEnabledPlugin:
+		st.Ownership = string(OwnershipOwned)
+	default:
+		st.Ownership = string(OwnershipNone)
+	}
+
+	hasWorkingMCP := (parsed.hasMCPServer && parsed.mcpEnabled && parsed.mcpOwnership == OwnershipOwned) || parsed.hasEnabledPlugin
+	st.Wired = parsed.providerOurs && parsed.featureEnabled && hasWorkingMCP && !mcpConflict
 
 	switch {
 	case st.Wired:
 		st.StatusMessage = "wired"
-	case parsed.providerForeign:
+	case provConflict:
 		if parsed.providerLiteral != "" {
 			st.StatusMessage = fmt.Sprintf("foreign status_line_provider configured (%q)", parsed.providerLiteral)
 		} else {
 			st.StatusMessage = fmt.Sprintf("foreign status_line_provider configured (%s/%s)", parsed.providerServer, parsed.providerTool)
 		}
+	case mcpConflict:
+		st.StatusMessage = "foreign [mcp_servers.agent-hud] entry configured"
 	case parsed.hasMCPServer && !parsed.mcpEnabled && !hasWorkingMCP:
 		st.StatusMessage = "mcp_servers.agent-hud is disabled (enabled = false)"
 	case (parsed.providerOurs || hasWorkingMCP) && !parsed.featureEnabled:
@@ -204,10 +270,47 @@ func (s *JSONSettingsStore) inspectCodex() (port.HostWireStatus, error) {
 	default:
 		st.StatusMessage = "not wired"
 	}
+	s.enrichInspectStatus(&st, false)
 	return st, nil
 }
 
+func codexConflictDigest(raw string) string {
+	trimmed := strings.TrimPrefix(raw, utf8BOM)
+	var doc map[string]any
+	if strings.TrimSpace(trimmed) != "" {
+		if _, err := toml.Decode(raw, &doc); err != nil {
+			return computeConflictDigest(map[string]any{"invalid": raw})
+		}
+	}
+	var prov any
+	hasProv := false
+	if tui, ok := doc["tui"].(map[string]any); ok {
+		prov, hasProv = tui["status_line_provider"]
+	}
+	var mcp any
+	hasMCP := false
+	if mcps, ok := doc["mcp_servers"].(map[string]any); ok {
+		mcp, hasMCP = mcps[codexMCPServerName]
+	}
+	return computeConflictDigest(map[string]any{
+		"hasProvider": hasProv,
+		"provider":    prov,
+		"hasMcp":      hasMCP,
+		"mcp":         mcp,
+	})
+}
+
 func (s *JSONSettingsStore) wireCodex(binaryPath string, opts port.WireOptions) (port.WireResult, error) {
+	unlockData, err := s.acquireDataSharedLock()
+	if err != nil {
+		return port.WireResult{}, err
+	}
+	defer unlockData()
+
+	if err := s.checkHostCanonicalCollisions("codex"); err != nil {
+		return port.WireResult{}, err
+	}
+
 	sp, err := s.codexConfigPath()
 	if err != nil {
 		return port.WireResult{}, err
@@ -217,7 +320,7 @@ func (s *JSONSettingsStore) wireCodex(binaryPath string, opts port.WireOptions) 
 		return port.WireResult{}, fmt.Errorf("binary path cannot be empty")
 	}
 
-	realTarget, perm, err := resolveTargetAndPerm(sp)
+	realTarget, perm, err := resolveCanonicalTargetAndPerm(sp)
 	if err != nil {
 		return port.WireResult{}, err
 	}
@@ -228,7 +331,11 @@ func (s *JSONSettingsStore) wireCodex(binaryPath string, opts port.WireOptions) 
 	defer unlock()
 
 	var existing string
+	var origBytes []byte
+	hadOrigFile := false
 	if raw, rErr := os.ReadFile(realTarget); rErr == nil {
+		origBytes = raw
+		hadOrigFile = true
 		existing = string(raw)
 	} else if !errors.Is(rErr, os.ErrNotExist) {
 		return port.WireResult{}, rErr
@@ -239,53 +346,98 @@ func (s *JSONSettingsStore) wireCodex(binaryPath string, opts port.WireOptions) 
 		return port.WireResult{}, fmt.Errorf("parse %s: %w", sp, err)
 	}
 
-	if parsed.providerForeign && !opts.Replace {
+	if opts.RequireConflictDigestMatch {
+		if codexConflictDigest(existing) != opts.ExpectedConflictDigest {
+			return port.WireResult{}, port.ErrForeignStatusLine
+		}
+	}
+
+	mcpConflict := parsed.mcpOwnership.IsBlockingConflict()
+	provConflict := parsed.providerOwnership.IsBlockingConflict()
+	if (provConflict || mcpConflict) && !opts.Replace {
 		return port.WireResult{}, port.ErrForeignStatusLine
 	}
 
+	// Capture verbatim raw provider (including explicit "default", inline parent tables, and unknown values)
+	// and raw foreign [mcp_servers.agent-hud] table before editing.
+	prevProviderRaw := ""
+	if parsed.hasProvider && !parsed.providerOurs {
+		prevProviderRaw = extractCodexProviderRaw(existing)
+	}
+	replacedMCPRaw := ""
+	if mcpConflict {
+		replacedMCPRaw = extractCodexMCPTableRaw(existing)
+	}
+
 	// Compute edited TOML and verify via BurntSushi/toml in memory BEFORE mutating any backup or disk file.
-	updated := applyCodexWireEdits(existing, bin)
+	updated := applyCodexWireEdits(existing, bin, mcpConflict)
 	verified, vErr := analyzeCodexTOML(updated)
 	if vErr != nil {
 		return port.WireResult{}, fmt.Errorf("internal error: edited codex config.toml failed validation: %w", vErr)
 	}
-	if !verified.featureEnabled || !verified.providerOurs || !verified.hasMCPServer || !verified.mcpEnabled || verified.mcpCommand != bin || !slices.Equal(verified.mcpArgs, []string{"mcp"}) {
+	if !verified.featureEnabled || !verified.providerOurs || !verified.hasMCPServer || !verified.mcpEnabled || verified.mcpHasURL || verified.mcpCommand != bin || !slices.Equal(verified.mcpArgs, []string{"mcp"}) {
 		return port.WireResult{}, fmt.Errorf("internal error: edited codex config.toml did not satisfy expected state (%+v)", verified)
 	}
 
-	replaced := false
-	backupPath := ""
+	replaced := provConflict || mcpConflict
+	backupPath := s.codexBackupPath()
 	var prevBackupBytes []byte
 	hadPrevBackup := false
-	if parsed.providerForeign {
-		backupPath = s.codexBackupPath()
-		if oldB, rErr := os.ReadFile(backupPath); rErr == nil {
-			prevBackupBytes = oldB
-			hadPrevBackup = true
-		}
-		if err := writeCodexBackup(backupPath, codexProviderBackup{
-			Host:        "codex",
-			BackedUpAt:  time.Now().UTC().Format(time.RFC3339),
-			HadPrevious: true,
-			Server:      parsed.providerServer,
-			Tool:        parsed.providerTool,
-			Literal:     parsed.providerLiteral,
-		}); err != nil {
-			return port.WireResult{}, fmt.Errorf("backup codex status_line_provider: %w", err)
-		}
-		replaced = true
+	var existingBackup codexProviderBackup
+	if oldB, rErr := os.ReadFile(backupPath); rErr == nil {
+		prevBackupBytes = oldB
+		hadPrevBackup = true
+		_ = json.Unmarshal(oldB, &existingBackup)
 	}
 
-	if err := writeAtomicWithPerm(realTarget, []byte(updated), perm); err != nil {
-		if backupPath != "" {
-			if hadPrevBackup {
-				_ = writeAtomicWithPerm(backupPath, prevBackupBytes, 0o600)
-			} else {
-				_ = os.Remove(backupPath)
-			}
+	nextBackup := existingBackup
+	nextBackup.Host = "codex"
+	nextBackup.BackedUpAt = time.Now().UTC().Format(time.RFC3339)
+	if !hadPrevBackup || nextBackup.FeaturePrevious == "" {
+		nextBackup.FeaturePrevious = parsed.featureState
+	}
+	if parsed.hasProvider && !parsed.providerOurs && !nextBackup.ProviderPending {
+		nextBackup.HadPrevious = true
+		nextBackup.ProviderPending = true
+		nextBackup.PreviousProviderRaw = prevProviderRaw
+		nextBackup.Server = parsed.providerServer
+		nextBackup.Tool = parsed.providerTool
+		nextBackup.Literal = parsed.providerLiteral
+	}
+	if mcpConflict && replacedMCPRaw != "" && !nextBackup.MCPPending {
+		nextBackup.ReplacedMCPTableRaw = replacedMCPRaw
+		nextBackup.MCPPending = true
+	}
+
+	if err := s.writeCodexBackup(backupPath, nextBackup); err != nil {
+		return port.WireResult{}, fmt.Errorf("backup codex status_line_provider: %w", err)
+	}
+
+	if err := s.writeAtomic(realTarget, []byte(updated), perm); err != nil {
+		if hadPrevBackup {
+			_ = writeAtomicWithPerm(backupPath, prevBackupBytes, 0o600)
+		} else {
+			_ = os.Remove(backupPath)
 		}
 		return port.WireResult{}, err
 	}
+
+	if wsErr := s.mergeWireState("codex", func(rec *WireStateRecord) {
+		rec.BinaryPath = bin
+		rec.SettingsPath = sp
+		rec.StatusLineCmd = bin + " mcp"
+		rec.ContentSHA256 = sha256HexBytes([]byte(updated))
+	}); wsErr != nil {
+		rollbackFileBytes(realTarget, hadOrigFile, origBytes, perm)
+		if hadPrevBackup {
+			_ = writeAtomicWithPerm(backupPath, prevBackupBytes, 0o600)
+		} else {
+			_ = os.Remove(backupPath)
+		}
+		return port.WireResult{}, fmt.Errorf("write wire-state for codex: %w", wsErr)
+	}
+
+	skillRes := s.syncManagedSkillLocked("codex", opts.SkipSkill, false)
 
 	return port.WireResult{
 		Host:         "codex",
@@ -293,31 +445,114 @@ func (s *JSONSettingsStore) wireCodex(binaryPath string, opts port.WireOptions) 
 		Command:      bin + " mcp",
 		BackupPath:   backupPath,
 		Replaced:     replaced,
+		SkillPath:    skillRes.Path,
+		SkillStatus:  skillRes.Status,
+		SkillError:   skillRes.Error,
 	}, nil
 }
 
 func (s *JSONSettingsStore) unwireCodex() (port.UnwireResult, error) {
+	unlockData, err := s.acquireDataSharedLock()
+	if err != nil {
+		return port.UnwireResult{}, err
+	}
+	defer unlockData()
+
+	if err := s.checkHostCanonicalCollisions("codex"); err != nil {
+		return port.UnwireResult{}, err
+	}
+	return s.execUnwireCodex(false, nil)
+}
+
+func (s *JSONSettingsStore) unwireCodexForUninstall(opts port.HostUninstallOptions) (port.HostUninstallResult, error) {
+	res := newHostUninstallResult("codex")
+	sp, err := s.codexConfigPath()
+	if err != nil {
+		res.Status = "failed"
+		res.Message = err.Error()
+		return res, err
+	}
+	res.SettingsPath = sp
+	_, _, _, skillFile, _, _ := s.skillPathComponents("codex")
+	if err := s.verifyFrozenTargets("codex", opts.FrozenTargets, sp, "", skillFile); err != nil {
+		res.Status = "failed"
+		res.Message = err.Error()
+		return res, err
+	}
+	if _, err := s.execUnwireCodex(true, &res); err != nil {
+		res.Status = "failed"
+		res.Message = err.Error()
+		return res, err
+	}
+	return res, nil
+}
+
+func (s *JSONSettingsStore) execUnwireCodex(allowPartialForeign bool, uRes *port.HostUninstallResult) (port.UnwireResult, error) {
+	pinned := allowPartialForeign
+	writeFn := s.writeAtomic
+	if pinned {
+		writeFn = s.writeAtomicPinned
+	}
+
 	sp, err := s.codexConfigPath()
 	if err != nil {
 		return port.UnwireResult{}, err
 	}
+	if uRes != nil {
+		uRes.SettingsPath = sp
+	}
 
-	realTarget, perm, err := resolveTargetAndPerm(sp)
+	realTarget, perm, err := resolveCanonicalTargetAndPerm(sp)
 	if err != nil {
 		return port.UnwireResult{}, err
 	}
-	unlock, err := paths.AcquireFileLock(realTarget+".lock", lockStaleAge, 200*time.Millisecond)
+	unlock, locked, err := acquireUnwireLock(realTarget+".lock", pinned)
 	if err != nil {
 		return port.UnwireResult{}, fmt.Errorf("lock %s: %w", realTarget, err)
 	}
 	defer unlock()
 
+	didWork := false
 	raw, err := os.ReadFile(realTarget)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			skillRemoved, skillPath, skillForeign, skillErr := s.removeManagedSkillLocked("codex")
+			if skillErr != nil {
+				return port.UnwireResult{}, skillErr
+			}
+			if skillRemoved {
+				didWork = true
+				if uRes != nil {
+					uRes.RemovedArtifacts = appendUnique(uRes.RemovedArtifacts, skillPath)
+					uRes.AffectedPaths = appendUnique(uRes.AffectedPaths, skillPath)
+				}
+			}
+			if skillForeign && uRes != nil {
+				uRes.PreservedForeignSlots = appendUnique(uRes.PreservedForeignSlots, "skill")
+			}
+			_, hadWS, _ := s.readWireStateReadOnly("codex")
+			if wsErr := s.removeWireState("codex"); wsErr != nil {
+				return port.UnwireResult{}, wsErr
+			}
+			if hadWS {
+				didWork = true
+			}
+			if uRes != nil {
+				switch {
+				case len(uRes.PreservedForeignSlots) > 0:
+					uRes.Status = "partial_foreign_preserved"
+				case didWork:
+					uRes.Status = "done"
+				default:
+					uRes.Status = "skipped"
+				}
+			}
 			return port.UnwireResult{Host: "codex", SettingsPath: sp}, nil
 		}
 		return port.UnwireResult{}, err
+	}
+	if err == nil && !locked {
+		return port.UnwireResult{}, fmt.Errorf("lock %s: target appeared concurrently; retry", realTarget)
 	}
 	existing := string(raw)
 
@@ -326,23 +561,55 @@ func (s *JSONSettingsStore) unwireCodex() (port.UnwireResult, error) {
 		return port.UnwireResult{}, fmt.Errorf("parse %s: %w", sp, err)
 	}
 
-	// Ownership guard MUST execute before restoring any backup or deleting entries.
-	if parsed.providerForeign {
+	provConflict := parsed.providerOwnership.IsBlockingConflict()
+	if provConflict && !allowPartialForeign {
 		return port.UnwireResult{}, port.ErrForeignStatusLine
 	}
+
+	removeProvider := !provConflict
+	if provConflict && uRes != nil {
+		uRes.PreservedForeignSlots = appendUnique(uRes.PreservedForeignSlots, "status_line_provider")
+	}
+	removeMCP := parsed.mcpOwnership == OwnershipOwned
+	if parsed.mcpOwnership.IsBlockingConflict() && uRes != nil {
+		uRes.PreservedForeignSlots = appendUnique(uRes.PreservedForeignSlots, "mcp_servers.agent-hud")
+	}
+
+	var b codexProviderBackup
+	hasBackupFile := false
+	bp := s.codexBackupPath()
+	if bRaw, bErr := os.ReadFile(bp); bErr == nil {
+		if json.Unmarshal(bRaw, &b) == nil {
+			hasBackupFile = true
+		}
+	} else if !errors.Is(bErr, os.ErrNotExist) {
+		return port.UnwireResult{}, bErr
+	}
+
+	provPending := hasBackupFile && (b.ProviderPending || b.HadPrevious)
+	mcpPending := hasBackupFile && (b.MCPPending || strings.TrimSpace(b.ReplacedMCPTableRaw) != "")
 
 	var restoreVal string
 	var restoredCmd string
 	restoredBackup := false
-	bp := s.codexBackupPath()
-	if bRaw, bErr := os.ReadFile(bp); bErr == nil {
-		var b codexProviderBackup
-		if json.Unmarshal(bRaw, &b) == nil && b.HadPrevious {
-			if b.Server != "" || b.Tool != "" {
+	var featureRestore string
+	if removeProvider && hasBackupFile {
+		featureRestore = b.FeaturePrevious
+		if provPending {
+			switch {
+			case strings.TrimSpace(b.PreviousProviderRaw) != "":
+				restoreVal = b.PreviousProviderRaw
+				if b.Server != "" || b.Tool != "" {
+					restoredCmd = b.Server + "/" + b.Tool
+				} else if b.Literal != "" {
+					restoredCmd = b.Literal
+				}
+				restoredBackup = true
+			case b.Server != "" || b.Tool != "":
 				restoreVal = fmt.Sprintf("{ server = %s, tool = %s }", tomlQuote(b.Server), tomlQuote(b.Tool))
 				restoredCmd = b.Server + "/" + b.Tool
 				restoredBackup = true
-			} else if b.Literal != "" {
+			case b.Literal != "":
 				restoreVal = tomlQuote(b.Literal)
 				restoredCmd = b.Literal
 				restoredBackup = true
@@ -350,20 +617,96 @@ func (s *JSONSettingsStore) unwireCodex() (port.UnwireResult, error) {
 		}
 	}
 
-	// Only remove [mcp_servers.agent-hud] when its command explicitly belongs to agent-hud
-	// (never delete a remote HTTP/SSE server entry that has no command field).
-	removeMCP := parsed.hasMCPServer && parsed.mcpCommand != "" && isAgentHUDCommand(parsed.mcpCommand)
-	updated := applyCodexUnwireEdits(existing, restoreVal, removeMCP)
-
-	if _, vErr := analyzeCodexTOML(updated); vErr != nil {
-		return port.UnwireResult{}, fmt.Errorf("internal error: unwired codex config.toml failed validation: %w", vErr)
+	var restoreMCPRaw string
+	if removeMCP && mcpPending {
+		restoreMCPRaw = b.ReplacedMCPTableRaw
+		if strings.TrimSpace(restoreMCPRaw) != "" {
+			restoredBackup = true
+		}
 	}
 
-	if err := writeAtomicWithPerm(realTarget, []byte(updated), perm); err != nil {
+	// Only remove an absent-or-owned provider (never clear explicit user "default" unless restoring backup).
+	effectiveRemoveProvider := parsed.providerOurs || (removeProvider && restoreVal != "")
+	updated := applyCodexUnwireEdits(existing, effectiveRemoveProvider, restoreVal, removeMCP, featureRestore, restoreMCPRaw)
+
+	if err := verifyCodexUnwireSemantics(updated, effectiveRemoveProvider, restoreVal, removeMCP, restoreMCPRaw); err != nil {
 		return port.UnwireResult{}, err
 	}
-	if restoredBackup {
-		_ = os.Remove(bp)
+
+	if updated != existing {
+		if err := writeFn(realTarget, []byte(updated), perm); err != nil {
+			return port.UnwireResult{}, err
+		}
+		didWork = true
+		if uRes != nil {
+			uRes.AffectedPaths = appendUnique(uRes.AffectedPaths, sp)
+		}
+	}
+
+	// Independent consumption of provider vs MCP backup fields.
+	if hasBackupFile {
+		if removeProvider {
+			b.HadPrevious = false
+			b.ProviderPending = false
+			b.PreviousProviderRaw = ""
+			b.Server = ""
+			b.Tool = ""
+			b.Literal = ""
+			b.FeaturePrevious = ""
+		}
+		if removeMCP {
+			b.MCPPending = false
+			b.ReplacedMCPTableRaw = ""
+		}
+		stillPending := b.ProviderPending || b.HadPrevious || b.MCPPending || strings.TrimSpace(b.ReplacedMCPTableRaw) != "" || b.FeaturePrevious != ""
+		if stillPending {
+			if err := s.writeCodexBackup(bp, b); err != nil {
+				return port.UnwireResult{}, err
+			}
+			if uRes != nil {
+				uRes.RemainingBackups = appendUnique(uRes.RemainingBackups, bp)
+			}
+		} else {
+			if err := removePathMaybePinned(bp, pinned); err != nil {
+				return port.UnwireResult{}, err
+			}
+			didWork = true
+		}
+	}
+
+	skillRemoved, skillPath, skillForeign, skillErr := s.removeManagedSkillLocked("codex")
+	if skillErr != nil {
+		return port.UnwireResult{}, skillErr
+	}
+	if skillRemoved {
+		didWork = true
+		if uRes != nil {
+			uRes.RemovedArtifacts = appendUnique(uRes.RemovedArtifacts, skillPath)
+			uRes.AffectedPaths = appendUnique(uRes.AffectedPaths, skillPath)
+		}
+	}
+	if skillForeign && uRes != nil {
+		uRes.PreservedForeignSlots = appendUnique(uRes.PreservedForeignSlots, "skill")
+	}
+
+	_, hadWS, _ := s.readWireStateReadOnly("codex")
+	if wsErr := s.removeWireState("codex"); wsErr != nil {
+		return port.UnwireResult{}, wsErr
+	}
+	if hadWS {
+		didWork = true
+	}
+
+	if uRes != nil {
+		uRes.RestoredBackup = restoredBackup
+		switch {
+		case len(uRes.PreservedForeignSlots) > 0:
+			uRes.Status = "partial_foreign_preserved"
+		case didWork:
+			uRes.Status = "done"
+		default:
+			uRes.Status = "skipped"
+		}
 	}
 
 	return port.UnwireResult{
@@ -374,13 +717,65 @@ func (s *JSONSettingsStore) unwireCodex() (port.UnwireResult, error) {
 	}, nil
 }
 
-func writeCodexBackup(path string, b codexProviderBackup) error {
+func verifyCodexUnwireSemantics(updated string, removedProvider bool, restoreProviderRaw string, removedMCP bool, restoreMCPRaw string) error {
+	trimmed := strings.TrimPrefix(updated, utf8BOM)
+	var doc map[string]any
+	if strings.TrimSpace(trimmed) != "" {
+		if _, err := toml.Decode(updated, &doc); err != nil {
+			return fmt.Errorf("internal error: unwired codex config.toml failed validation: %w", err)
+		}
+	}
+	if removedProvider {
+		var gotProv any
+		hasProv := false
+		if tui, ok := doc["tui"].(map[string]any); ok {
+			gotProv, hasProv = tui["status_line_provider"]
+		}
+		if strings.TrimSpace(restoreProviderRaw) == "" {
+			if hasProv {
+				return fmt.Errorf("internal error: unwired codex config.toml still contains tui.status_line_provider")
+			}
+		} else {
+			if !hasProv {
+				return fmt.Errorf("internal error: unwired codex config.toml lost restored tui.status_line_provider")
+			}
+			var wantProv any
+			rt := strings.TrimSpace(restoreProviderRaw)
+			if isCodexProviderTableBlock(rt) {
+				var tmpDoc map[string]any
+				if _, err := toml.Decode(restoreProviderRaw, &tmpDoc); err == nil {
+					if t, ok := tmpDoc["tui"].(map[string]any); ok {
+						wantProv = t["status_line_provider"]
+					}
+				}
+			} else {
+				var tmpDoc map[string]any
+				if _, err := toml.Decode("v = "+rt+"\n", &tmpDoc); err == nil {
+					wantProv = tmpDoc["v"]
+				}
+			}
+			if wantProv != nil && !reflect.DeepEqual(gotProv, wantProv) {
+				return fmt.Errorf("internal error: restored tui.status_line_provider mismatch: got %#v, want %#v", gotProv, wantProv)
+			}
+		}
+	}
+	if removedMCP && strings.TrimSpace(restoreMCPRaw) == "" {
+		if mcps, ok := doc["mcp_servers"].(map[string]any); ok {
+			if _, exists := mcps[codexMCPServerName]; exists {
+				return fmt.Errorf("internal error: unwired codex config.toml still contains mcp_servers.agent-hud")
+			}
+		}
+	}
+	return nil
+}
+
+func (s *JSONSettingsStore) writeCodexBackup(path string, b codexProviderBackup) error {
 	encoded, err := json.MarshalIndent(b, "", "  ")
 	if err != nil {
 		return err
 	}
 	encoded = append(encoded, '\n')
-	return writeAtomicWithPerm(path, encoded, 0o600)
+	return s.writeAtomic(path, encoded, 0o600)
 }
 
 // ── Lexical-aware surgical TOML editor (100% comment/formatting/multiline-string/BOM preserving) ──
@@ -407,7 +802,104 @@ type tomlLayout struct {
 	assignments []tomlAssignment
 }
 
-func applyCodexWireEdits(src, binPath string) string {
+func extractCodexProviderRaw(src string) string {
+	doc := parseTomlLayout(src)
+	provPath := []string{"tui", "status_line_provider"}
+	var chunks []string
+	for idx, sec := range doc.sections {
+		if !sec.isArray && hasPathPrefix(sec.path, provPath) {
+			end := doc.sectionBodyEnd(idx)
+			chunks = append(chunks, strings.Join(doc.lines[sec.startLine:end+1], "\n"))
+		}
+	}
+	if len(chunks) > 0 {
+		return strings.Join(chunks, "\n\n")
+	}
+	for _, a := range doc.assignments {
+		if equalPath(a.fullPath, provPath) {
+			if a.startLine == a.endLine {
+				if _, eqIdx, ok := parseAssignmentLHS(doc.lines[a.startLine]); ok {
+					return stripTomlTrailingComment(strings.TrimSpace(doc.lines[a.startLine][eqIdx+1:]))
+				}
+			}
+			joined := strings.Join(doc.lines[a.startLine:a.endLine+1], "\n")
+			if _, eqIdx, ok := parseAssignmentLHS(doc.lines[a.startLine]); ok {
+				return strings.TrimSpace(joined[eqIdx+1:])
+			}
+		}
+	}
+	// Check inline parent table assignment (e.g. tui = { status_line_provider = ..., theme = "dark" }).
+	for _, a := range doc.assignments {
+		if len(a.fullPath) < len(provPath) && hasPathPrefix(provPath, a.fullPath) && a.startLine == a.endLine {
+			if val, ok := extractInlineTableKey(doc.lines[a.startLine], provPath[len(a.fullPath):]); ok {
+				return val
+			}
+		}
+	}
+	// Fallback for dotted child assignments like tui.status_line_provider.server = "x".
+	var dotted []string
+	for _, a := range doc.assignments {
+		if len(a.fullPath) > len(provPath) && hasPathPrefix(a.fullPath, provPath) {
+			relKey := formatKeyRelative(provPath, a.fullPath)
+			joined := strings.Join(doc.lines[a.startLine:a.endLine+1], "\n")
+			if _, eqIdx, ok := parseAssignmentLHS(doc.lines[a.startLine]); ok && eqIdx+1 <= len(joined) {
+				rhs := strings.TrimSpace(joined[eqIdx+1:])
+				dotted = append(dotted, relKey+" = "+rhs)
+			} else {
+				dotted = append(dotted, joined)
+			}
+		}
+	}
+	if len(dotted) > 0 {
+		return "[tui.status_line_provider]\n" + strings.Join(dotted, "\n")
+	}
+	return ""
+}
+
+func isCodexProviderTableBlock(raw string) bool {
+	rt := strings.TrimSpace(raw)
+	if !strings.HasPrefix(rt, "[") {
+		return false
+	}
+	// A valid standalone TOML value (such as an array ["a", "b"]) is an inline value, not a table block.
+	var valDoc map[string]any
+	if _, err := toml.Decode("v = "+rt+"\n", &valDoc); err == nil {
+		return false
+	}
+	var tblDoc map[string]any
+	if _, err := toml.Decode(rt+"\n", &tblDoc); err != nil {
+		return false
+	}
+	tui, ok := tblDoc["tui"].(map[string]any)
+	if !ok {
+		return false
+	}
+	_, hasProv := tui["status_line_provider"]
+	return hasProv
+}
+
+func extractCodexMCPTableRaw(src string) string {
+	doc := parseTomlLayout(src)
+	mcpPath := []string{"mcp_servers", codexMCPServerName}
+	var chunks []string
+	for idx, sec := range doc.sections {
+		if !sec.isArray && hasPathPrefix(sec.path, mcpPath) {
+			end := doc.sectionBodyEnd(idx)
+			chunks = append(chunks, strings.Join(doc.lines[sec.startLine:end+1], doc.eol))
+		}
+	}
+	if len(chunks) > 0 {
+		return strings.Join(chunks, doc.eol+doc.eol)
+	}
+	for _, a := range doc.assignments {
+		if hasPathPrefix(a.fullPath, mcpPath) {
+			chunks = append(chunks, strings.Join(doc.lines[a.startLine:a.endLine+1], doc.eol))
+		}
+	}
+	return strings.Join(chunks, doc.eol)
+}
+
+func applyCodexWireEdits(src, binPath string, replaceForeignMCP bool) string {
 	doc := parseTomlLayout(src)
 
 	// 1. Set features.tui_extensions_statusline = true.
@@ -419,9 +911,14 @@ func applyCodexWireEdits(src, binPath string) string {
 	provVal := fmt.Sprintf("{ server = %s, tool = %s }", tomlQuote(codexMCPServerName), tomlQuote(codexStatuslineTool))
 	doc.setKey([]string{"tui"}, "status_line_provider", provVal)
 
-	// 3. Upsert [mcp_servers.agent-hud] (handling quoted [mcp_servers."agent-hud"] and removing dotted conflicts).
+	// 3. Upsert [mcp_servers.agent-hud] (clearing foreign url/keys when replacing a foreign MCP entry).
 	mcpPath := []string{"mcp_servers", codexMCPServerName}
-	doc.deleteAssignmentsOutsideSection(mcpPath)
+	if replaceForeignMCP {
+		doc.deleteSubtable(mcpPath)
+		doc.deleteAssignmentsWithPrefix(mcpPath)
+	} else {
+		doc.deleteAssignmentsOutsideSection(mcpPath)
+	}
 	doc.setKey(mcpPath, "command", tomlQuote(binPath))
 	doc.setKey(mcpPath, "args", `["mcp"]`)
 	// Remove explicit enabled = false so Codex loads the server.
@@ -430,19 +927,77 @@ func applyCodexWireEdits(src, binPath string) string {
 	return doc.render()
 }
 
-func applyCodexUnwireEdits(src, restoreProviderVal string, removeMCP bool) string {
+func applyCodexUnwireEdits(src string, removeProvider bool, restoreProviderRaw string, removeMCP bool, featureRestore, restoreMCPRaw string) string {
 	doc := parseTomlLayout(src)
 
-	doc.deleteSubtable([]string{"tui", "status_line_provider"})
-	doc.deleteAssignmentsWithPrefix([]string{"tui", "status_line_provider"})
-	if restoreProviderVal != "" {
-		doc.setKey([]string{"tui"}, "status_line_provider", restoreProviderVal)
+	if removeProvider {
+		doc.deleteSubtable([]string{"tui", "status_line_provider"})
+		doc.deleteAssignmentsWithPrefix([]string{"tui", "status_line_provider"})
+		rt := strings.TrimSpace(restoreProviderRaw)
+		if rt != "" {
+			if isCodexProviderTableBlock(rt) {
+				norm := strings.ReplaceAll(strings.TrimRight(restoreProviderRaw, "\r\n"), "\r\n", "\n")
+				restoreLines := strings.Split(norm, "\n")
+				if len(doc.lines) > 0 && strings.TrimSpace(doc.lines[len(doc.lines)-1]) != "" {
+					doc.lines = append(doc.lines, "")
+				}
+				doc.lines = append(doc.lines, restoreLines...)
+				doc.rescan()
+			} else {
+				doc.setKey([]string{"tui"}, "status_line_provider", rt)
+			}
+		}
+	}
+
+	switch featureRestore {
+	case "false":
+		doc.setKey([]string{"features"}, codexFeatureFlag, "false")
+	case "absent":
+		doc.deleteKeyExact([]string{"features", codexFeatureFlag})
 	}
 
 	if removeMCP {
 		mcpPath := []string{"mcp_servers", codexMCPServerName}
 		doc.deleteSubtable(mcpPath)
 		doc.deleteAssignmentsWithPrefix(mcpPath)
+		if strings.TrimSpace(restoreMCPRaw) != "" {
+			norm := strings.ReplaceAll(strings.TrimRight(restoreMCPRaw, "\r\n"), "\r\n", "\n")
+			restoreLines := strings.Split(norm, "\n")
+			firstTrim := strings.TrimSpace(norm)
+			if strings.HasPrefix(firstTrim, "[") {
+				if len(doc.lines) > 0 && strings.TrimSpace(doc.lines[len(doc.lines)-1]) != "" {
+					doc.lines = append(doc.lines, "")
+				}
+				doc.lines = append(doc.lines, restoreLines...)
+			} else if strings.HasPrefix(firstTrim, "mcp_servers.") {
+				// Top-level dotted assignment: place before the first table header so it stays at root.
+				insertAt := len(doc.lines)
+				if len(doc.sections) > 0 {
+					insertAt = doc.sections[0].startLine
+				}
+				doc.lines = slices.Insert(doc.lines, insertAt, restoreLines...)
+			} else {
+				// Bare assignment from [mcp_servers] (e.g. `agent-hud = { url = "..." }`).
+				secIdx := -1
+				for i, sec := range doc.sections {
+					if !sec.isArray && slices.Equal(sec.path, []string{"mcp_servers"}) {
+						secIdx = i
+						break
+					}
+				}
+				if secIdx >= 0 {
+					insertAt := doc.sectionBodyEnd(secIdx) + 1
+					doc.lines = slices.Insert(doc.lines, insertAt, restoreLines...)
+				} else {
+					if len(doc.lines) > 0 && strings.TrimSpace(doc.lines[len(doc.lines)-1]) != "" {
+						doc.lines = append(doc.lines, "")
+					}
+					doc.lines = append(doc.lines, "[mcp_servers]")
+					doc.lines = append(doc.lines, restoreLines...)
+				}
+			}
+			doc.rescan()
+		}
 	}
 
 	return doc.render()
@@ -602,11 +1157,26 @@ func (d *tomlLayout) deleteAssignmentsWithPrefix(prefix []string) {
 				break
 			}
 		}
-		if found < 0 {
+		if found >= 0 {
+			a := d.assignments[found]
+			d.deleteLineRange(a.startLine, a.endLine)
+			continue
+		}
+		// Also strip nested keys from single-line inline parent tables (e.g. tui = { status_line_provider = ..., theme = "dark" }).
+		modified := false
+		for _, a := range d.assignments {
+			if len(a.fullPath) < len(prefix) && hasPathPrefix(prefix, a.fullPath) && a.startLine == a.endLine {
+				if updatedLine, ok := deleteInlineTablePrefix(d.lines[a.startLine], prefix[len(a.fullPath):]); ok {
+					d.lines[a.startLine] = updatedLine
+					d.rescan()
+					modified = true
+					break
+				}
+			}
+		}
+		if !modified {
 			return
 		}
-		a := d.assignments[found]
-		d.deleteLineRange(a.startLine, a.endLine)
 	}
 }
 
@@ -636,11 +1206,25 @@ func (d *tomlLayout) deleteKeyExact(fullPath []string) {
 				break
 			}
 		}
-		if found < 0 {
+		if found >= 0 {
+			a := d.assignments[found]
+			d.deleteLineRange(a.startLine, a.endLine)
+			continue
+		}
+		modified := false
+		for _, a := range d.assignments {
+			if len(a.fullPath) < len(fullPath) && hasPathPrefix(fullPath, a.fullPath) && a.startLine == a.endLine {
+				if updatedLine, ok := deleteInlineTablePrefix(d.lines[a.startLine], fullPath[len(a.fullPath):]); ok {
+					d.lines[a.startLine] = updatedLine
+					d.rescan()
+					modified = true
+					break
+				}
+			}
+		}
+		if !modified {
 			return
 		}
-		a := d.assignments[found]
-		d.deleteLineRange(a.startLine, a.endLine)
 	}
 }
 
@@ -723,26 +1307,282 @@ func (d *tomlLayout) setKey(secPath []string, key, valueExpr string) {
 	d.rescan()
 }
 
-// upsertInlineTableKey appends or updates key=valueExpr inside a single-line TOML inline table assignment.
-func upsertInlineTableKey(line, key, valueExpr string) (string, bool) {
-	_, eqIdx, ok := parseAssignmentLHS(line)
+type inlineTableEntry struct {
+	keyPath []string
+	keyRaw  string
+	valRaw  string
+	fullRaw string
+}
+
+func findInlineTableBounds(line string) (openIdx, closeIdx int, ok bool) {
+	_, eqIdx, hasEq := parseAssignmentLHS(line)
+	if !hasEq {
+		return -1, -1, false
+	}
+	i := eqIdx + 1
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	if i >= len(line) || line[i] != '{' {
+		return -1, -1, false
+	}
+	end := scanMatchingClose(line, i, '{', '}')
+	if end < 0 {
+		return -1, -1, false
+	}
+	return i, end, true
+}
+
+func scanMatchingClose(s string, start int, openCh, closeCh byte) int {
+	depth := 0
+	inDQ := false
+	inSQ := false
+	escaped := false
+	for i := start; i < len(s); i++ {
+		ch := s[i]
+		if inDQ {
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inDQ = false
+			}
+			continue
+		}
+		if inSQ {
+			if ch == '\'' {
+				inSQ = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inDQ = true
+			continue
+		}
+		if ch == '\'' {
+			inSQ = true
+			continue
+		}
+		switch ch {
+		case '#':
+			return -1
+		case openCh:
+			depth++
+		case closeCh:
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func parseInlineTableEntries(inner string) ([]inlineTableEntry, bool) {
+	if strings.TrimSpace(inner) == "" {
+		return nil, true
+	}
+	var entries []inlineTableEntry
+	depth := 0
+	inDQ := false
+	inSQ := false
+	escaped := false
+	segStart := 0
+	flush := func(seg string) bool {
+		trimmed := strings.TrimSpace(seg)
+		if trimmed == "" {
+			return false
+		}
+		keys, eqIdx, ok := parseAssignmentLHS(trimmed)
+		if !ok {
+			return false
+		}
+		entries = append(entries, inlineTableEntry{
+			keyPath: keys,
+			keyRaw:  strings.TrimSpace(trimmed[:eqIdx]),
+			valRaw:  strings.TrimSpace(trimmed[eqIdx+1:]),
+			fullRaw: trimmed,
+		})
+		return true
+	}
+	for i := 0; i < len(inner); i++ {
+		ch := inner[i]
+		if inDQ {
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inDQ = false
+			}
+			continue
+		}
+		if inSQ {
+			if ch == '\'' {
+				inSQ = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inDQ = true
+		case '\'':
+			inSQ = true
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+			if depth < 0 {
+				return nil, false
+			}
+		case ',':
+			if depth == 0 {
+				if !flush(inner[segStart:i]) {
+					return nil, false
+				}
+				segStart = i + 1
+			}
+		}
+	}
+	if inDQ || inSQ || depth != 0 {
+		return nil, false
+	}
+	if !flush(inner[segStart:]) {
+		return nil, false
+	}
+	return entries, true
+}
+
+func formatInlineTable(entries []inlineTableEntry) string {
+	if len(entries) == 0 {
+		return "{}"
+	}
+	parts := make([]string, len(entries))
+	for i, e := range entries {
+		parts[i] = e.fullRaw
+	}
+	return "{ " + strings.Join(parts, ", ") + " }"
+}
+
+func extractInlineTableKey(line string, targetPath []string) (string, bool) {
+	openIdx, closeIdx, ok := findInlineTableBounds(line)
 	if !ok {
 		return "", false
 	}
-	rhs := line[eqIdx+1:]
-	openRel := strings.IndexByte(rhs, '{')
-	closeRel := strings.LastIndexByte(rhs, '}')
-	if openRel < 0 || closeRel <= openRel {
+	entries, ok := parseInlineTableEntries(line[openIdx+1 : closeIdx])
+	if !ok {
 		return "", false
 	}
-	openIdx := eqIdx + 1 + openRel
-	closeIdx := eqIdx + 1 + closeRel
-	inner := strings.TrimSpace(line[openIdx+1 : closeIdx])
-	entry := formatTomlKey(key) + " = " + valueExpr
-	if inner == "" {
-		return line[:openIdx+1] + " " + entry + " " + line[closeIdx:], true
+	for _, e := range entries {
+		if equalPath(e.keyPath, targetPath) {
+			return e.valRaw, true
+		}
+		if len(e.keyPath) < len(targetPath) && hasPathPrefix(targetPath, e.keyPath) && strings.HasPrefix(e.valRaw, "{") {
+			if sub, subOK := extractInlineTableKey("x = "+e.valRaw, targetPath[len(e.keyPath):]); subOK {
+				return sub, true
+			}
+		}
 	}
-	return line[:closeIdx] + ", " + entry + " " + line[closeIdx:], true
+	return "", false
+}
+
+// upsertInlineTableKey lexically replaces or appends key=valueExpr inside a single-line TOML inline table
+// without ever emitting duplicate keys, preserving sibling entries and any trailing comment.
+func upsertInlineTableKey(line, key, valueExpr string) (string, bool) {
+	openIdx, closeIdx, ok := findInlineTableBounds(line)
+	if !ok {
+		return "", false
+	}
+	entries, ok := parseInlineTableEntries(line[openIdx+1 : closeIdx])
+	if !ok {
+		return "", false
+	}
+	newEntryRaw := formatTomlKey(key) + " = " + valueExpr
+	replaced := false
+	for i := range entries {
+		if equalPath(entries[i].keyPath, []string{key}) {
+			entries[i].valRaw = valueExpr
+			entries[i].fullRaw = newEntryRaw
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		entries = append(entries, inlineTableEntry{
+			keyPath: []string{key},
+			keyRaw:  formatTomlKey(key),
+			valRaw:  valueExpr,
+			fullRaw: newEntryRaw,
+		})
+	}
+	return line[:openIdx] + formatInlineTable(entries) + line[closeIdx+1:], true
+}
+
+func deleteInlineTablePrefix(line string, prefix []string) (string, bool) {
+	openIdx, closeIdx, ok := findInlineTableBounds(line)
+	if !ok {
+		return "", false
+	}
+	entries, ok := parseInlineTableEntries(line[openIdx+1 : closeIdx])
+	if !ok {
+		return "", false
+	}
+	kept := make([]inlineTableEntry, 0, len(entries))
+	changed := false
+	for _, e := range entries {
+		if hasPathPrefix(e.keyPath, prefix) {
+			changed = true
+			continue
+		}
+		if len(e.keyPath) < len(prefix) && hasPathPrefix(prefix, e.keyPath) && strings.HasPrefix(e.valRaw, "{") {
+			if subLine, subOK := deleteInlineTablePrefix("x = "+e.valRaw, prefix[len(e.keyPath):]); subOK {
+				newVal := strings.TrimPrefix(subLine, "x = ")
+				e.valRaw = newVal
+				e.fullRaw = e.keyRaw + " = " + newVal
+				changed = true
+			}
+		}
+		kept = append(kept, e)
+	}
+	if !changed {
+		return "", false
+	}
+	return line[:openIdx] + formatInlineTable(kept) + line[closeIdx+1:], true
+}
+
+func stripTomlTrailingComment(s string) string {
+	inDQ := false
+	inSQ := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if inDQ {
+			if escaped {
+				escaped = false
+			} else if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inDQ = false
+			}
+			continue
+		}
+		if inSQ {
+			if ch == '\'' {
+				inSQ = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inDQ = true
+		case '\'':
+			inSQ = true
+		case '#':
+			return strings.TrimSpace(s[:i])
+		}
+	}
+	return strings.TrimSpace(s)
 }
 
 func (d *tomlLayout) render() string {
@@ -908,15 +1748,7 @@ func parseTomlBasicString(quoted string) (string, bool) {
 }
 
 func equalPath(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
+	return slices.Equal(a, b)
 }
 
 func hasPathPrefix(full, prefix []string) bool {

@@ -40,6 +40,41 @@ func validateProfileRecursive(p Profile, targetProject bool, inHostOverride bool
 	if p.Layout.HorizontalPadding < 0 || p.Layout.HorizontalPadding > 20 {
 		return fmt.Errorf("%slayout.horizontalPadding must be integer 0..20", prefix)
 	}
+	if p.Layout.PaddingLeft != nil && (*p.Layout.PaddingLeft < 0 || *p.Layout.PaddingLeft > 20) {
+		return fmt.Errorf("%slayout.paddingLeft must be integer 0..20", prefix)
+	}
+	if p.Layout.PaddingRight != nil && (*p.Layout.PaddingRight < 0 || *p.Layout.PaddingRight > 20) {
+		return fmt.Errorf("%slayout.paddingRight must be integer 0..20", prefix)
+	}
+	if p.Layout.PaddingTop != nil && (*p.Layout.PaddingTop < 0 || *p.Layout.PaddingTop > 4) {
+		return fmt.Errorf("%slayout.paddingTop must be integer 0..4", prefix)
+	}
+	if p.Layout.RowGap != nil && (*p.Layout.RowGap < 0 || *p.Layout.RowGap > 2) {
+		return fmt.Errorf("%slayout.rowGap must be integer 0..2", prefix)
+	}
+	if p.Layout.AlignMode != "" {
+		switch p.Layout.AlignMode {
+		case "between", "flow":
+		default:
+			return fmt.Errorf("invalid %slayout.alignMode %q (expected between or flow)", prefix, p.Layout.AlignMode)
+		}
+	}
+	if p.Layout.MinGap != nil && (*p.Layout.MinGap < 1 || *p.Layout.MinGap > 16) {
+		return fmt.Errorf("%slayout.minGap must be integer 1..16", prefix)
+	}
+	if p.Layout.Path.Style != "" {
+		switch p.Layout.Path.Style {
+		case "basename", "tail", "fish", "full":
+		default:
+			return fmt.Errorf("invalid %slayout.path.style %q (expected basename, tail, fish, or full)", prefix, p.Layout.Path.Style)
+		}
+	}
+	if p.Layout.Path.Depth != nil && (*p.Layout.Path.Depth < 1 || *p.Layout.Path.Depth > 10) {
+		return fmt.Errorf("%slayout.path.depth must be integer 1..10", prefix)
+	}
+	if p.Layout.Path.MaxLength != nil && (*p.Layout.Path.MaxLength < 8 || *p.Layout.Path.MaxLength > 120) {
+		return fmt.Errorf("%slayout.path.maxLength must be integer 8..120", prefix)
+	}
 	if p.Layout.Narrow.Breakpoint != 0 && (p.Layout.Narrow.Breakpoint < 40 || p.Layout.Narrow.Breakpoint > 300) {
 		return fmt.Errorf("%slayout.narrow.breakpoint must be integer 40..300", prefix)
 	}
@@ -71,6 +106,11 @@ func validateProfileRecursive(p Profile, targetProject bool, inHostOverride bool
 	}
 
 	// Theme
+	if p.Theme.Name != "" {
+		if _, ok := ThemePreset(p.Theme.Name); !ok {
+			return fmt.Errorf("invalid %stheme.name %q (expected %s)", prefix, p.Theme.Name, strings.Join(ThemeNames(), ", "))
+		}
+	}
 	if p.Theme.Icons != "" {
 		switch p.Theme.Icons {
 		case "nerd", "unicode", "ascii":
@@ -122,6 +162,90 @@ func validateProfileRecursive(p Profile, targetProject bool, inHostOverride bool
 	}
 	if math.IsNaN(p.Cost.FXRateCNY) || math.IsInf(p.Cost.FXRateCNY, 0) || p.Cost.FXRateCNY < 0 {
 		return fmt.Errorf("%scost.fxRateCNY must be > 0", prefix)
+	}
+	if p.Cost.Source != "" {
+		switch p.Cost.Source {
+		case "auto", "catalog", "host":
+		default:
+			return fmt.Errorf("invalid %scost.source %q (expected auto, catalog, or host)", prefix, p.Cost.Source)
+		}
+	}
+
+	// Behavior
+	if p.Behavior.ActivityRetentionSec != nil {
+		v := *p.Behavior.ActivityRetentionSec
+		if v < 0 || v > 60 {
+			return fmt.Errorf("%sbehavior.activityRetentionSec must be integer 0..60", prefix)
+		}
+	}
+
+	// Pricing
+	if p.Pricing.RefreshHours != nil {
+		h := *p.Pricing.RefreshHours
+		if h < 1 || h > 168 {
+			return fmt.Errorf("%spricing.refreshHours must be integer 1..168", prefix)
+		}
+	}
+	if len(p.Pricing.Overrides) > 0 {
+		models := make([]string, 0, len(p.Pricing.Overrides))
+		for m := range p.Pricing.Overrides {
+			models = append(models, m)
+		}
+		sort.Strings(models)
+		for _, m := range models {
+			if strings.TrimSpace(m) == "" {
+				return fmt.Errorf("%spricing.overrides model key cannot be empty", prefix)
+			}
+			ov := p.Pricing.Overrides[m]
+			priceChecks := []struct {
+				name string
+				val  *float64
+			}{
+				{"input", ov.Input},
+				{"output", ov.Output},
+				{"cacheRead", ov.CacheRead},
+				{"cacheWrite5m", ov.CacheWrite5m},
+				{"cacheWrite1h", ov.CacheWrite1h},
+			}
+			for _, pc := range priceChecks {
+				if pc.val != nil {
+					v := *pc.val
+					if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 10000 {
+						return fmt.Errorf("%spricing.overrides.%s.%s must be finite number 0..10000", prefix, m, pc.name)
+					}
+				}
+			}
+			if ov.ContextWindow != nil {
+				w := *ov.ContextWindow
+				if w < 1024 || w > 100_000_000 {
+					return fmt.Errorf("%spricing.overrides.%s.contextWindow must be integer 1024..100000000", prefix, m)
+				}
+			}
+		}
+	}
+	if len(p.Pricing.ChannelMultipliers) > 0 {
+		chans := make([]string, 0, len(p.Pricing.ChannelMultipliers))
+		for c := range p.Pricing.ChannelMultipliers {
+			chans = append(chans, c)
+		}
+		sort.Strings(chans)
+		for _, c := range chans {
+			if strings.TrimSpace(c) == "" {
+				return fmt.Errorf("%spricing.channelMultipliers key cannot be empty", prefix)
+			}
+			v := p.Pricing.ChannelMultipliers[c]
+			if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 100 {
+				return fmt.Errorf("%spricing.channelMultipliers.%s must be finite number 0..100", prefix, c)
+			}
+		}
+	}
+
+	// Quota
+	if p.Quota.AgySyncCooldownSec != nil {
+		c := *p.Quota.AgySyncCooldownSec
+		if c < 60 || c > 120 {
+			return fmt.Errorf("%squota.agySyncCooldownSec must be integer 60..120", prefix)
+		}
 	}
 
 	// CustomSegments
@@ -252,18 +376,12 @@ func ValidateColor(s string) error {
 	return fmt.Errorf("invalid color %q (expected ANSI 16 name, 0-255, or #RRGGBB)", s)
 }
 
-// ValidateAndCoerceSet validates a dot-separated config key and raw string value,
+// ValidateAndCoerceSet validates a dot-separated or RFC 6901 config key and raw string value,
 // returning its RFC 6901 JSON Pointer and strongly-typed JSON value.
 func ValidateAndCoerceSet(dotPath, rawVal string, targetProject bool) (string, any, error) {
-	path := strings.TrimSpace(dotPath)
-	if path == "" {
-		return "", nil, fmt.Errorf("config key path cannot be empty")
-	}
-	parts := strings.Split(path, ".")
-	for _, p := range parts {
-		if p == "" {
-			return "", nil, fmt.Errorf("invalid config path %q", dotPath)
-		}
+	parts, err := ParseConfigPath(dotPath)
+	if err != nil {
+		return "", nil, err
 	}
 
 	// Hard security rule: workspace .agent-hud.jsonc MUST NEVER write customSegments.
@@ -279,17 +397,11 @@ func ValidateAndCoerceSet(dotPath, rawVal string, targetProject bool) (string, a
 	return ptr, val, nil
 }
 
-// ValidateUnsetPath validates a dot-separated key path for deletion.
+// ValidateUnsetPath validates a dot-separated or RFC 6901 key path for deletion.
 func ValidateUnsetPath(dotPath string, targetProject bool) (string, error) {
-	path := strings.TrimSpace(dotPath)
-	if path == "" {
-		return "", fmt.Errorf("config key path cannot be empty")
-	}
-	parts := strings.Split(path, ".")
-	for _, p := range parts {
-		if p == "" {
-			return "", fmt.Errorf("invalid config path %q", dotPath)
-		}
+	parts, err := ParseConfigPath(dotPath)
+	if err != nil {
+		return "", err
 	}
 	if targetProject && isCustomSegmentPath(parts) {
 		return "", fmt.Errorf("security policy: cannot modify %q in workspace project config (--project)", dotPath)
@@ -341,11 +453,18 @@ func isKnownPath(parts []string) bool {
 	case "$schema", "preset", "locale", "hudLocale":
 		return len(parts) == 1
 	case "layout":
-		if len(parts) == 2 && (parts[1] == "rows" || parts[1] == "horizontalPadding") {
-			return true
+		if len(parts) == 2 {
+			switch parts[1] {
+			case "rows", "horizontalPadding", "paddingLeft", "paddingRight", "paddingTop", "rowGap", "alignMode", "minGap", "path":
+				return true
+			}
 		}
 		if len(parts) == 3 && parts[1] == "narrow" &&
 			(parts[2] == "breakpoint" || parts[2] == "rows" || parts[2] == "hideSegments") {
+			return true
+		}
+		if len(parts) == 3 && parts[1] == "path" &&
+			(parts[2] == "style" || parts[2] == "depth" || parts[2] == "maxLength") {
 			return true
 		}
 		return false
@@ -361,7 +480,7 @@ func isKnownPath(parts []string) bool {
 		}
 		return false
 	case "theme":
-		if len(parts) == 2 && (parts[1] == "icons" || parts[1] == "separator") {
+		if len(parts) == 2 && (parts[1] == "name" || parts[1] == "icons" || parts[1] == "separator") {
 			return true
 		}
 		if len(parts) == 3 && parts[1] == "colors" {
@@ -375,7 +494,31 @@ func isKnownPath(parts []string) bool {
 		}
 		return false
 	case "cost":
-		if len(parts) == 2 && (parts[1] == "currency" || parts[1] == "fxRateCNY" || parts[1] == "showDaily" || parts[1] == "showWeekly") {
+		if len(parts) == 2 && (parts[1] == "currency" || parts[1] == "fxRateCNY" || parts[1] == "showDaily" || parts[1] == "showWeekly" || parts[1] == "source") {
+			return true
+		}
+		return false
+	case "behavior":
+		if len(parts) == 2 && (parts[1] == "activityRetentionSec" || parts[1] == "offline") {
+			return true
+		}
+		return false
+	case "pricing":
+		if len(parts) == 2 && (parts[1] == "autoRefresh" || parts[1] == "refreshHours") {
+			return true
+		}
+		if len(parts) == 3 && parts[1] == "overrides" && strings.TrimSpace(parts[2]) != "" {
+			return true
+		}
+		if len(parts) == 4 && parts[1] == "overrides" && strings.TrimSpace(parts[2]) != "" && isPricingOverrideField(parts[3]) {
+			return true
+		}
+		if len(parts) == 3 && parts[1] == "channelMultipliers" && strings.TrimSpace(parts[2]) != "" {
+			return true
+		}
+		return false
+	case "quota":
+		if len(parts) == 2 && (parts[1] == "agyAutoSync" || parts[1] == "agySyncCooldownSec") {
 			return true
 		}
 		return false
@@ -428,19 +571,81 @@ func validatePartsAndCoerce(parts []string, raw string) (any, error) {
 		return raw, nil
 
 	case "layout":
-		if len(parts) == 2 && parts[1] == "horizontalPadding" {
-			n, err := strconv.Atoi(raw)
-			if err != nil || n < 0 || n > 20 {
-				return nil, fmt.Errorf("layout.horizontalPadding must be integer 0..20")
+		if len(parts) == 2 {
+			switch parts[1] {
+			case "horizontalPadding":
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 0 || n > 20 {
+					return nil, fmt.Errorf("layout.horizontalPadding must be integer 0..20")
+				}
+				return n, nil
+			case "paddingLeft":
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 0 || n > 20 {
+					return nil, fmt.Errorf("layout.paddingLeft must be integer 0..20")
+				}
+				return n, nil
+			case "paddingRight":
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 0 || n > 20 {
+					return nil, fmt.Errorf("layout.paddingRight must be integer 0..20")
+				}
+				return n, nil
+			case "paddingTop":
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 0 || n > 4 {
+					return nil, fmt.Errorf("layout.paddingTop must be integer 0..4")
+				}
+				return n, nil
+			case "rowGap":
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 0 || n > 2 {
+					return nil, fmt.Errorf("layout.rowGap must be integer 0..2")
+				}
+				return n, nil
+			case "alignMode":
+				switch raw {
+				case "between", "flow":
+					return raw, nil
+				default:
+					return nil, fmt.Errorf("invalid layout.alignMode %q (expected between or flow)", raw)
+				}
+			case "minGap":
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 1 || n > 16 {
+					return nil, fmt.Errorf("layout.minGap must be integer 1..16")
+				}
+				return n, nil
+			case "rows":
+				var rows []RowSpec
+				if err := json.Unmarshal([]byte(raw), &rows); err != nil {
+					return nil, fmt.Errorf("layout.rows must be valid JSON array of row specs: %w", err)
+				}
+				return rows, nil
 			}
-			return n, nil
 		}
-		if len(parts) == 2 && parts[1] == "rows" {
-			var rows []RowSpec
-			if err := json.Unmarshal([]byte(raw), &rows); err != nil {
-				return nil, fmt.Errorf("layout.rows must be valid JSON array of row specs: %w", err)
+		if len(parts) == 3 && parts[1] == "path" {
+			switch parts[2] {
+			case "style":
+				switch raw {
+				case "basename", "tail", "fish", "full":
+					return raw, nil
+				default:
+					return nil, fmt.Errorf("invalid layout.path.style %q (expected basename, tail, fish, or full)", raw)
+				}
+			case "depth":
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 1 || n > 10 {
+					return nil, fmt.Errorf("layout.path.depth must be integer 1..10")
+				}
+				return n, nil
+			case "maxLength":
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 8 || n > 120 {
+					return nil, fmt.Errorf("layout.path.maxLength must be integer 8..120")
+				}
+				return n, nil
 			}
-			return rows, nil
 		}
 		if len(parts) == 3 && parts[1] == "narrow" {
 			switch parts[2] {
@@ -488,6 +693,12 @@ func validatePartsAndCoerce(parts []string, raw string) (any, error) {
 		}
 
 	case "theme":
+		if len(parts) == 2 && parts[1] == "name" {
+			if _, ok := ThemePreset(raw); !ok {
+				return nil, fmt.Errorf("invalid theme.name %q (expected %s)", raw, strings.Join(ThemeNames(), ", "))
+			}
+			return raw, nil
+		}
 		if len(parts) == 2 && parts[1] == "icons" {
 			switch raw {
 			case "nerd", "unicode", "ascii":
@@ -538,6 +749,90 @@ func validatePartsAndCoerce(parts []string, raw string) (any, error) {
 					return nil, fmt.Errorf("%s must be true or false", strings.Join(parts, "."))
 				}
 				return b, nil
+			case "source":
+				switch raw {
+				case "auto", "catalog", "host":
+					return raw, nil
+				default:
+					return nil, fmt.Errorf("invalid cost.source %q (expected auto, catalog, or host)", raw)
+				}
+			}
+		}
+
+	case "behavior":
+		if len(parts) == 2 {
+			switch parts[1] {
+			case "activityRetentionSec":
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 0 || n > 60 {
+					return nil, fmt.Errorf("behavior.activityRetentionSec must be integer 0..60")
+				}
+				return n, nil
+			case "offline":
+				b, err := strconv.ParseBool(raw)
+				if err != nil {
+					return nil, fmt.Errorf("behavior.offline must be true or false")
+				}
+				return b, nil
+			}
+		}
+
+	case "pricing":
+		if len(parts) == 2 {
+			switch parts[1] {
+			case "autoRefresh":
+				b, err := strconv.ParseBool(raw)
+				if err != nil {
+					return nil, fmt.Errorf("pricing.autoRefresh must be true or false")
+				}
+				return b, nil
+			case "refreshHours":
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 1 || n > 168 {
+					return nil, fmt.Errorf("pricing.refreshHours must be integer 1..168")
+				}
+				return n, nil
+			}
+		}
+		if len(parts) == 4 && parts[1] == "overrides" && strings.TrimSpace(parts[2]) != "" {
+			switch parts[3] {
+			case "input", "output", "cacheRead", "cacheWrite5m", "cacheWrite1h":
+				f, err := strconv.ParseFloat(raw, 64)
+				if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > 10000 {
+					return nil, fmt.Errorf("%s must be finite number 0..10000", strings.Join(parts, "."))
+				}
+				return f, nil
+			case "contextWindow":
+				n, err := strconv.ParseInt(raw, 10, 64)
+				if err != nil || n < 1024 || n > 100_000_000 {
+					return nil, fmt.Errorf("%s must be integer 1024..100000000", strings.Join(parts, "."))
+				}
+				return n, nil
+			}
+		}
+		if len(parts) == 3 && parts[1] == "channelMultipliers" && strings.TrimSpace(parts[2]) != "" {
+			f, err := strconv.ParseFloat(raw, 64)
+			if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > 100 {
+				return nil, fmt.Errorf("%s must be finite number 0..100", strings.Join(parts, "."))
+			}
+			return f, nil
+		}
+
+	case "quota":
+		if len(parts) == 2 {
+			switch parts[1] {
+			case "agyAutoSync":
+				b, err := strconv.ParseBool(raw)
+				if err != nil {
+					return nil, fmt.Errorf("quota.agyAutoSync must be true or false")
+				}
+				return b, nil
+			case "agySyncCooldownSec":
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 60 || n > 120 {
+					return nil, fmt.Errorf("quota.agySyncCooldownSec must be integer 60..120")
+				}
+				return n, nil
 			}
 		}
 

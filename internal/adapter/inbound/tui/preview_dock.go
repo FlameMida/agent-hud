@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 
+	"charm.land/lipgloss/v2"
+
 	"github.com/FlameMida/agent-hud/internal/domain/config"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
@@ -65,12 +67,19 @@ func (d *PreviewDock) ToggleFormat() {
 	}
 }
 
-// CycleCompactTab cycles between Wide 120, Narrow 80, and UiTree tabs in compact-height terminals (<32 rows).
+// CycleCompactTab cycles between Wide 120, Narrow 80, and UiTree tabs and keeps Format in sync.
 func (d *PreviewDock) CycleCompactTab() {
 	d.CompactTab = (d.CompactTab + 1) % 3
+	if d.CompactTab == 2 {
+		d.Format = "uitree"
+	} else {
+		d.Format = "ansi"
+	}
 }
 
-// Render renders the preview dock using PreviewUseCase with zero disk I/O.
+// Render renders the preview dock using PreviewUseCase with zero disk I/O, strictly bounded to
+// (termWidth x maxBoxH). Returns "" when the physical canvas cannot hold a preview box so outer
+// layouts can omit the block cleanly without leaving ghost blank lines.
 func (d PreviewDock) Render(
 	ctx context.Context,
 	previewSvc port.PreviewUseCase,
@@ -78,159 +87,250 @@ func (d PreviewDock) Render(
 	styles ThemeStyles,
 	locale string,
 	draft config.Profile,
-	termWidth, termHeight int,
+	env map[string]string,
+	termWidth, termHeight, maxBoxH int,
 	singleLineCompact bool,
 ) string {
-	if termWidth <= 0 {
-		termWidth = 120
-	}
-	innerW := termWidth - 4
-	if innerW < 40 {
-		innerW = 40
+	if termWidth <= 0 || maxBoxH <= 0 {
+		return ""
 	}
 
 	host := d.Host()
 	compactHeight := singleLineCompact || (termHeight > 0 && termHeight < 32)
 
 	// Top controls header line inside preview dock.
-	var hostPills []string
-	for _, h := range SupportedHosts {
-		if h == host {
-			hostPills = append(hostPills, styles.ChipActive.Render(h))
+	var metaLine string
+	if termWidth < 24 {
+		metaLine = clipLineVisible(styles.Accent.Render(tText(tr, locale, "tui.preview.title", "Live HUD Preview")), termWidth)
+	} else {
+		var hostPills []string
+		for _, h := range SupportedHosts {
+			if h == host {
+				hostPills = append(hostPills, styles.ChipActive.Render(h))
+			} else {
+				hostPills = append(hostPills, styles.Chip.Render(h))
+			}
+		}
+
+		fmtLabel := "ANSI"
+		if d.Format == "uitree" {
+			fmtLabel = "UiTree"
+		}
+		var motionBadge string
+		if d.Animator.ReducedMotion {
+			motionBadge = styles.ChipLocked.Render("⊘ " + tText(tr, locale, "tui.reduced_motion", "Reduced Motion"))
+		} else if d.Animator.Enabled {
+			motionBadge = styles.BadgeAccent.Render(d.Animator.SpinnerGlyph() + " " + tText(tr, locale, "tui.preview.motion_on", "Live Load: ON"))
 		} else {
-			hostPills = append(hostPills, styles.Chip.Render(h))
+			motionBadge = styles.Chip.Render("▶ " + tText(tr, locale, "tui.preview.motion_off", "Live Load: OFF"))
 		}
+
+		var metaTokens []string
+		if singleLineCompact {
+			metaTokens = []string{
+				styles.Accent.Render(tText(tr, locale, "tui.preview.title", "Live HUD Preview")),
+				styles.ChipActive.Render(host),
+			}
+		} else {
+			metaTokens = []string{
+				styles.Accent.Render(tText(tr, locale, "tui.preview.title", "Live HUD Preview")),
+				styles.Muted.Render(tText(tr, locale, "tui.preview.host", "Host")+":") + " " + strings.Join(hostPills, " "),
+				"[f] " + styles.Chip.Render(fmtLabel),
+				"[a] " + motionBadge,
+			}
+		}
+		wrappedMeta := wrapChipLines(metaTokens, termWidth)
+		if maxBoxH <= 6 && len(wrappedMeta) > 1 {
+			wrappedMeta = wrappedMeta[:1]
+		}
+		for i := range wrappedMeta {
+			wrappedMeta[i] = clipLineVisible(wrappedMeta[i], termWidth)
+		}
+		metaLine = strings.Join(wrappedMeta, "\n")
 	}
 
-	fmtLabel := "ANSI"
-	if d.Format == "uitree" {
-		fmtLabel = "UiTree"
-	}
-	var motionBadge string
-	if d.Animator.ReducedMotion {
-		motionBadge = styles.ChipLocked.Render("⊘ " + tText(tr, locale, "tui.reduced_motion", "Reduced Motion"))
-	} else if d.Animator.Enabled {
-		motionBadge = styles.BadgeAccent.Render(d.Animator.SpinnerGlyph() + " " + tText(tr, locale, "tui.preview.motion_on", "Live Load: ON"))
-	} else {
-		motionBadge = styles.Chip.Render("▶ " + tText(tr, locale, "tui.preview.motion_off", "Live Load: OFF"))
+	metaH := blockLines(metaLine)
+	remH := maxBoxH - metaH
+	if remH <= 0 {
+		return ""
 	}
 
-	var metaTokens []string
-	if singleLineCompact {
-		metaTokens = []string{
-			styles.Accent.Render(tText(tr, locale, "tui.preview.title", "Live HUD Preview")),
-			styles.ChipActive.Render(host),
+	renderBox := func(boxStyle lipgloss.Style, boxW, boxMaxH int, targetHost string, reqWidth int, format string) string {
+		if boxW > termWidth {
+			boxW = termWidth
 		}
-	} else {
-		metaTokens = []string{
-			styles.Accent.Render(tText(tr, locale, "tui.preview.title", "Live HUD Preview")),
-			styles.Muted.Render(tText(tr, locale, "tui.preview.host", "Host")+":") + " " + strings.Join(hostPills, " "),
-			"[f] " + styles.Chip.Render(fmtLabel),
-			"[a] " + motionBadge,
+		canvasW := boxW - boxStyle.GetHorizontalFrameSize()
+		maxContentLines := boxMaxH - boxStyle.GetVerticalFrameSize()
+		if canvasW <= 0 || maxContentLines <= 0 || reqWidth <= 0 {
+			return ""
 		}
-	}
-	metaLine := wrapChips(metaTokens, termWidth-2)
 
-	renderCanvas := func(targetHost string, width int, format string) string {
+		var raw string
 		if previewSvc == nil {
-			return styles.Muted.Render("(preview unavailable)")
+			raw = styles.Muted.Render("(preview unavailable)")
+		} else {
+			pCopy := config.CloneProfile(draft)
+			req := port.PreviewRequest{
+				HostID:        targetHost,
+				Width:         reqWidth,
+				Format:        format,
+				DraftProfile:  &pCopy,
+				StateOverride: d.Animator.BuildStateOverride(targetHost, reqWidth),
+				Env:           env,
+			}
+			out, err := previewSvc.Preview(ctx, req)
+			if err != nil {
+				raw = styles.Critical.Render("preview error: " + err.Error())
+			} else {
+				raw = strings.TrimRight(string(out), "\n")
+			}
 		}
-		pCopy := config.CloneProfile(draft)
-		req := port.PreviewRequest{
-			HostID:        targetHost,
-			Width:         width,
-			Format:        format,
-			DraftProfile:  &pCopy,
-			StateOverride: d.Animator.BuildStateOverride(targetHost, width),
-		}
-		out, err := previewSvc.Preview(ctx, req)
-		if err != nil {
-			return styles.Critical.Render("preview error: " + err.Error())
-		}
-		s := strings.TrimRight(string(out), "\n")
+
+		var contentLines []string
 		if format == "uitree" {
-			lines := strings.Split(s, "\n")
-			maxLines := 6
-			if compactHeight {
-				maxLines = 4
+			wrapped := hardWrapPlain(raw, canvasW)
+			capLines := maxContentLines
+			if capLines > 10 && !compactHeight {
+				capLines = 10
 			}
-			if len(lines) > maxLines {
-				lines = append(lines[:maxLines], styles.Muted.Render("... (truncated)"))
+			if len(wrapped) > capLines {
+				if capLines == 1 {
+					wrapped = []string{clipLineVisible(truncateVisible(wrapped[0], canvasW), canvasW)}
+				} else {
+					truncLine := clipLineVisible(styles.Muted.Render(truncateVisible("... (truncated)", canvasW)), canvasW)
+					wrapped = append(wrapped[:capLines-1], truncLine)
+				}
 			}
-			return strings.Join(lines, "\n")
+			contentLines = wrapped
+		} else {
+			rawLines := strings.Split(raw, "\n")
+			if len(rawLines) > maxContentLines {
+				// Preserve configured leading paddingTop blank lines whenever at least one
+				// non-empty HUD row still fits within maxContentLines; only trim excess
+				// leading blanks when the box would otherwise appear completely empty.
+				firstNonEmpty := -1
+				for i, ln := range rawLines {
+					if strings.TrimSpace(stripANSISeq(ln)) != "" {
+						firstNonEmpty = i
+						break
+					}
+				}
+				if firstNonEmpty >= maxContentLines {
+					drop := firstNonEmpty - maxContentLines + 1
+					rawLines = rawLines[drop:]
+				}
+				rawLines = rawLines[:maxContentLines]
+			}
+			contentLines = make([]string, len(rawLines))
+			for i, ln := range rawLines {
+				contentLines[i] = clipLineVisible(ln, canvasW)
+			}
 		}
-		return s
+
+		rendered := boxStyle.Width(boxW).Render(strings.Join(contentLines, "\n"))
+		lines := strings.Split(rendered, "\n")
+		if len(lines) > boxMaxH {
+			lines = lines[:boxMaxH]
+		}
+		for i := range lines {
+			lines[i] = clipLineVisible(lines[i], termWidth)
+		}
+		return strings.Join(lines, "\n")
 	}
 
-	var sections []string
-	sections = append(sections, metaLine)
+	boxW := termWidth
+	narrowBoxW := minInt(termWidth, 80+styles.PreviewNarrow.GetHorizontalFrameSize())
 
-	if singleLineCompact {
-		w := minInt(120, innerW-4)
-		if w < 40 {
-			w = 40
-		}
-		sections = append(sections, styles.PreviewBox.Width(innerW).Render(renderCanvas(host, w, "ansi")))
-	} else if compactHeight {
-		// Auto-collapsed single-tab preview bar for terminals < 32 rows.
+	renderCompactSingleTab := func(availH int) string {
 		tabs := []string{
 			tText(tr, locale, "tui.preview.wide", "Wide 120"),
 			tText(tr, locale, "tui.preview.narrow", "Narrow 80"),
 			tText(tr, locale, "tui.preview.uitree", "UiTree JSON"),
 		}
-		var renderedTabs []string
-		for i, lbl := range tabs {
-			if i == d.CompactTab {
-				renderedTabs = append(renderedTabs, styles.ChipActive.Render(lbl))
-			} else {
-				renderedTabs = append(renderedTabs, styles.Chip.Render(lbl))
+		var tabLine string
+		if termWidth < 24 {
+			activeTab := tabs[0]
+			if d.CompactTab >= 0 && d.CompactTab < len(tabs) {
+				activeTab = tabs[d.CompactTab]
 			}
+			tabLine = clipLineVisible(styles.ChipActive.Render(activeTab)+" [t]", termWidth)
+		} else {
+			var renderedTabs []string
+			for i, lbl := range tabs {
+				if i == d.CompactTab {
+					renderedTabs = append(renderedTabs, styles.ChipActive.Render(lbl))
+				} else {
+					renderedTabs = append(renderedTabs, styles.Chip.Render(lbl))
+				}
+			}
+			tabLine = clipLineVisible(strings.Join(renderedTabs, " ")+"  "+styles.Muted.Render("[t] Tab"), termWidth)
 		}
-		sections = append(sections, strings.Join(renderedTabs, " ")+"  "+styles.Muted.Render("[t] Tab"))
-
+		boxBudget := availH - blockLines(tabLine)
+		var box string
 		switch d.CompactTab {
 		case 1:
-			w := minInt(80, innerW-4)
-			if w < 40 {
-				w = 40
-			}
-			sections = append(sections, styles.PreviewNarrow.Width(minInt(innerW, w+4)).Render(renderCanvas(host, w, "ansi")))
+			box = renderBox(styles.PreviewNarrow, narrowBoxW, boxBudget, host, 80, "ansi")
 		case 2:
-			sections = append(sections, styles.PreviewBox.Width(innerW).Render(renderCanvas("codex", minInt(innerW-4, 120), "uitree")))
+			box = renderBox(styles.PreviewBox, boxW, boxBudget, "codex", 120, "uitree")
 		default:
-			w := minInt(120, innerW-4)
-			if w < 40 {
-				w = 40
-			}
-			sections = append(sections, styles.PreviewBox.Width(innerW).Render(renderCanvas(host, w, "ansi")))
+			box = renderBox(styles.PreviewBox, boxW, boxBudget, host, 120, "ansi")
 		}
-	} else if d.Format == "uitree" {
-		sections = append(sections, styles.Muted.Render(tText(tr, locale, "tui.preview.uitree", "UiTree JSON")+" (codex)"))
-		sections = append(sections, styles.PreviewBox.Width(innerW).Render(renderCanvas("codex", minInt(innerW, 120), "uitree")))
-	} else {
-		wideW := 120
-		if innerW-4 < wideW {
-			wideW = innerW - 4
+		if box == "" {
+			return ""
 		}
-		if wideW < 40 {
-			wideW = 40
-		}
-		narrowW := 80
-		if innerW-4 < narrowW {
-			narrowW = innerW - 4
-		}
-		if narrowW < 40 {
-			narrowW = 40
-		}
-		sections = append(sections,
-			styles.Muted.Render(tText(tr, locale, "tui.preview.wide", "Wide 120")),
-			styles.PreviewBox.Width(innerW).Render(renderCanvas(host, wideW, "ansi")),
-			styles.Muted.Render(tText(tr, locale, "tui.preview.narrow", "Narrow 80")),
-			styles.PreviewNarrow.Width(minInt(innerW, 86)).Render(renderCanvas(host, narrowW, "ansi")),
-		)
+		return strings.Join([]string{metaLine, tabLine, box}, "\n")
 	}
 
-	return strings.Join(sections, "\n")
+	if singleLineCompact {
+		box := renderBox(styles.PreviewBox, boxW, remH, host, 120, "ansi")
+		if box == "" {
+			return ""
+		}
+		return metaLine + "\n" + box
+	}
+
+	if compactHeight {
+		return renderCompactSingleTab(remH)
+	}
+
+	if d.Format == "uitree" {
+		lbl := clipLineVisible(styles.Muted.Render(tText(tr, locale, "tui.preview.uitree", "UiTree JSON")+" (codex)"), termWidth)
+		box := renderBox(styles.PreviewBox, boxW, remH-1, "codex", 120, "uitree")
+		if box == "" {
+			return ""
+		}
+		return strings.Join([]string{metaLine, lbl, box}, "\n")
+	}
+
+	// Dual-width ANSI preview (Wide 120 + Narrow 80). Need room for 2 labels + 2 boxes (>= 2 + 2*(frame+1)).
+	minDualH := 2 + styles.PreviewBox.GetVerticalFrameSize() + 1 + styles.PreviewNarrow.GetVerticalFrameSize() + 1
+	if remH < minDualH {
+		return renderCompactSingleTab(remH)
+	}
+
+	boxesBudget := remH - 2
+	wideBudget := (boxesBudget + 1) / 2
+	wideBox := renderBox(styles.PreviewBox, boxW, wideBudget, host, 120, "ansi")
+	if wideBox == "" {
+		return ""
+	}
+	narrowBudget := boxesBudget - blockLines(wideBox)
+	narrowBox := renderBox(styles.PreviewNarrow, narrowBoxW, narrowBudget, host, 80, "ansi")
+	if narrowBox == "" {
+		return strings.Join([]string{
+			metaLine,
+			clipLineVisible(styles.Muted.Render(tText(tr, locale, "tui.preview.wide", "Wide 120")), termWidth),
+			wideBox,
+		}, "\n")
+	}
+
+	return strings.Join([]string{
+		metaLine,
+		clipLineVisible(styles.Muted.Render(tText(tr, locale, "tui.preview.wide", "Wide 120")), termWidth),
+		wideBox,
+		clipLineVisible(styles.Muted.Render(tText(tr, locale, "tui.preview.narrow", "Narrow 80")), termWidth),
+		narrowBox,
+	}, "\n")
 }
 
 func minInt(a, b int) int {

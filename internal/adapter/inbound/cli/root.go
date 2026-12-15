@@ -12,11 +12,13 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/charmbracelet/x/term"
 
+	agenthud "github.com/FlameMida/agent-hud"
 	"github.com/FlameMida/agent-hud/internal/adapter/inbound/daemon"
 	"github.com/FlameMida/agent-hud/internal/adapter/inbound/mcp"
 	"github.com/FlameMida/agent-hud/internal/adapter/inbound/tui"
@@ -33,11 +35,14 @@ import (
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/codex"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/pi"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/i18n"
+	pricingadapter "github.com/FlameMida/agent-hud/internal/adapter/outbound/pricing"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/cache"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/jsonc"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/settings"
+	syncadapter "github.com/FlameMida/agent-hud/internal/adapter/outbound/sync"
 	"github.com/FlameMida/agent-hud/internal/app"
+	"github.com/FlameMida/agent-hud/internal/domain/config"
 	"github.com/FlameMida/agent-hud/internal/domain/layout"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
@@ -56,19 +61,29 @@ var Version = "1.0.0"
 
 // Deps holds explicitly injected use cases for the CLI inbound adapter.
 type Deps struct {
-	Render      port.RenderUseCase
-	Preview     port.PreviewUseCase
-	Config      port.ConfigUseCase
-	Doctor      port.DoctorUseCase
-	Wire        port.WireUseCase
-	Inspect     port.InspectUseCase
-	Translator  port.Translator
-	ConfigStore port.ConfigStore
-	Ledger      port.LedgerStore
-	IsTTY       func(in io.Reader, out io.Writer) bool
-	RunStudio   func(ctx context.Context, deps tui.Deps, opts tui.StudioOptions, in io.Reader, out io.Writer) (bool, error)
-	RunWizard   func(ctx context.Context, deps tui.Deps, opts tui.WizardOptions, in io.Reader, out io.Writer) (tui.WizardResult, error)
-	RunInspect  func(ctx context.Context, deps tui.Deps, opts tui.InspectOptions, in io.Reader, out io.Writer) error
+	Render            port.RenderUseCase
+	Preview           port.PreviewUseCase
+	Config            port.ConfigUseCase
+	Init              port.InitUseCase
+	Uninstall         port.UninstallUseCase
+	Doctor            port.DoctorUseCase
+	Repair            port.RepairUseCase
+	Wire              port.WireUseCase
+	Inspect           port.InspectUseCase
+	Sync              port.SyncUseCase
+	BinaryInstaller   port.BinaryInstaller
+	Translator        port.Translator
+	ConfigStore       port.ConfigStore
+	Ledger            port.LedgerStore
+	CostState         port.CostStateStore
+	SWRFlusher        port.Flusher
+	QueueFlushers     []port.Flusher
+	Flushers          []port.Flusher
+	PersistenceErrors port.PersistenceErrorRecorder
+	IsTTY             func(in io.Reader, out io.Writer) bool
+	RunStudio         func(ctx context.Context, deps tui.Deps, opts tui.StudioOptions, in io.Reader, out io.Writer) (bool, error)
+	RunWizard         func(ctx context.Context, deps tui.Deps, opts tui.WizardOptions, in io.Reader, out io.Writer) (tui.WizardResult, error)
+	RunInspect        func(ctx context.Context, deps tui.Deps, opts tui.InspectOptions, in io.Reader, out io.Writer) error
 }
 
 // Runner dispatches agent-hud CLI subcommands.
@@ -81,70 +96,32 @@ func NewRunner(deps Deps) *Runner {
 	return &Runner{deps: deps}
 }
 
-// NewDefaultRunner constructs the full hexagonal dependency graph from env (shared by main and tests).
-func NewDefaultRunner(env map[string]string) *Runner {
-	hosts := map[string]port.HostNormalizer{
-		"claude": claude.NewNormalizer(),
-		"agy":    agy.NewNormalizer(),
-		"pi":     pi.NewNormalizer(),
-		"codex":  codex.NewNormalizer(),
-	}
-	cfgDir := paths.ConfigDir(env)
-	cacheDir := paths.CacheDir(env)
-	binPath := paths.StableBinaryPath(env)
-
-	emitter := ansi.NewEmitter()
-	uiEmitter := uitree.NewEmitter()
-	tr, _ := i18n.NewEmbedTranslator(filepath.Join(cfgDir, "locales"))
-	cfgStore := jsonc.NewStore(cfgDir)
-	settingsStore := settings.NewJSONSettingsStore(settings.WithEnv(env))
-	fileCache := cache.NewFileCache(cacheDir)
-	ledger := cache.NewCostLedger(cacheDir)
-	quotaSnap := cache.NewQuotaSnapshotStore(cacheDir, quotaSnapshotTTL)
-	sessionSnap := cache.NewSessionSnapshotStore(cacheDir)
-	builder := layout.NewBuilder(tr)
-
-	collectors := []port.Collector{
-		gitcol.NewCollector(fileCache, gitCmdTimeout),
-		transcript.NewCollector(fileCache),
-		workspace.NewCollector(fileCache),
-		sysmem.NewCollector(fileCache),
-	}
-
-	renderSvc := app.NewRenderService(hosts, cfgStore, collectors, ledger, quotaSnap, builder, emitter, tr)
-	renderSvc.SetCustomSegmentRunner(custom.NewRunner(fileCache))
-	renderSvc.SetNamedEmitter("uitree", uiEmitter)
-	renderSvc.SetSessionSnapshotStore(sessionSnap)
-	previewSvc := app.NewPreviewService(cfgStore, builder, emitter, tr)
-	previewSvc.SetNamedEmitter("uitree", uiEmitter)
-	configSvc := app.NewConfigService(cfgStore)
-	doctorSvc := app.NewDoctorService(Version, cfgStore, renderSvc, settingsStore)
-	doctorSvc.SetDaemonProber(daemonProberFunc(func(ctx context.Context) (port.DaemonCheck, error) {
-		return daemon.Probe(ctx, paths.RuntimeSocketPath(env), 150*time.Millisecond)
-	}))
-	wireSvc := app.NewWireService(settingsStore, binPath)
-	inspectSvc := app.NewInspectService(sessionSnap, collectors, ledger, quotaSnap)
-
-	return NewRunner(Deps{
-		Render:      renderSvc,
-		Preview:     previewSvc,
-		Config:      configSvc,
-		Doctor:      doctorSvc,
-		Wire:        wireSvc,
-		Inspect:     inspectSvc,
-		Translator:  tr,
-		ConfigStore: cfgStore,
-		Ledger:      ledger,
-		IsTTY:       isInteractiveTTY,
-		RunStudio:   tui.RunStudio,
-		RunWizard:   tui.RunWizard,
-		RunInspect:  tui.RunInspect,
-	})
+type renderPipeline struct {
+	cfgStore          *jsonc.Store
+	fileCache         *cache.FileCache
+	ledger            *cache.CostLedger
+	costState         *cache.CostStateStore
+	pricingCatalog    *pricingadapter.CatalogStore
+	costResolver      *app.CostResolver
+	quotaSnap         *cache.QuotaSnapshotStore
+	sessionSnap       port.SessionSnapshotStore
+	hookStore         *cache.HookEventStore
+	collectors        []port.Collector
+	renderSvc         *app.RenderService
+	builder           *layout.Builder
+	emitter           port.TargetEmitter
+	uiEmitter         port.TargetEmitter
+	tr                port.Translator
+	swrFlusher        port.Flusher
+	queueFlushers     []port.Flusher
+	flushers          []port.Flusher
+	persistenceErrors port.PersistenceErrorRecorder
 }
 
-// newFastRenderRunner constructs only the minimal dependency graph needed for hot-path
-// `render`, `daemon`, and `mcp` commands (skipping preview/config/doctor/wire/inspect/settings).
-func newFastRenderRunner(env map[string]string, singleHost string) *Runner {
+// buildRenderPipeline is the unified render assembly shared by NewDefaultRunner and newFastRenderRunner.
+// When longLived is true (daemon/mcp), it performs startup orphan sweeping and mounts SWRCoordinator,
+// AsyncCommitQueue, AsyncSessionSnapshotStore, and non-blocking in-memory CostLedger hot-path updates.
+func buildRenderPipeline(env map[string]string, singleHost string, longLived bool) *renderPipeline {
 	hosts := make(map[string]port.HostNormalizer, 4)
 	switch strings.ToLower(strings.TrimSpace(singleHost)) {
 	case "claude":
@@ -164,6 +141,15 @@ func newFastRenderRunner(env map[string]string, singleHost string) *Runner {
 
 	cfgDir := paths.ConfigDir(env)
 	cacheDir := paths.CacheDir(env)
+	dataDir := paths.DataDir(env)
+
+	if longLived {
+		_ = paths.SweepOrphans(paths.SweepDirs{
+			CacheDir:  cacheDir,
+			DataDir:   dataDir,
+			ConfigDir: cfgDir,
+		}, time.Now())
+	}
 
 	emitter := ansi.NewEmitter()
 	uiEmitter := uitree.NewEmitter()
@@ -171,27 +157,227 @@ func newFastRenderRunner(env map[string]string, singleHost string) *Runner {
 	cfgStore := jsonc.NewStore(cfgDir)
 	fileCache := cache.NewFileCache(cacheDir)
 	ledger := cache.NewCostLedger(cacheDir)
+	ledger.SetPolicyVerifier(cfgStore)
+	costState := cache.NewCostStateStore(cacheDir)
+	pricingCatalog := pricingadapter.NewCatalogStore(cacheDir)
+	costResolver := app.NewCostResolver(pricingCatalog, costState, ledger)
+	costResolver.SetCacheLeaseAcquirer(paths.NewCacheLeaseAcquirer(cacheDir))
 	quotaSnap := cache.NewQuotaSnapshotStore(cacheDir, quotaSnapshotTTL)
-	sessionSnap := cache.NewSessionSnapshotStore(cacheDir)
+	hookStore := cache.NewHookEventStore(cacheDir)
+	diskSessionSnap := cache.NewSessionSnapshotStore(cacheDir)
+	syncTrigger := syncadapter.NewBackgroundTrigger(paths.StableBinaryPath(env), env)
+	var sessionSnap port.SessionSnapshotStore = diskSessionSnap
+	var swrFlusher port.Flusher
+	var queueFlushers []port.Flusher
+	var flushers []port.Flusher
 	builder := layout.NewBuilder(tr)
 
 	collectors := []port.Collector{
 		gitcol.NewCollector(fileCache, gitCmdTimeout),
-		transcript.NewCollector(fileCache),
+		transcript.NewCollector(fileCache, transcript.WithEnv(env)),
 		workspace.NewCollector(fileCache),
 		sysmem.NewCollector(fileCache),
+	}
+
+	stagingFactory := func() port.StagingCacheStore {
+		return cache.NewStagingCacheStore(fileCache)
+	}
+
+	if longLived {
+		persistenceTracker := app.NewPersistenceErrorTracker(64)
+		ledger.SetInMemoryHotPath(true)
+		ledger.SetPersistenceErrorRecorder(persistenceTracker)
+		costResolver.SetPersistenceErrorRecorder(persistenceTracker)
+		asyncSnap := cache.NewAsyncSessionSnapshotStore(diskSessionSnap, time.Now)
+		asyncSnap.SetPersistenceErrorRecorder(persistenceTracker)
+		sessionSnap = asyncSnap
+		swr := app.NewSWRCoordinator(collectors, time.Now)
+		commitQueue := app.NewAsyncCommitQueue(context.Background(), 64)
+		commitQueue.SetPersistenceErrorRecorder(persistenceTracker)
+		swrFlusher = swr
+		// Drain commitQueue BEFORE asyncSnap so commitQueue's saveSnap() is flushed by asyncSnap.
+		queueFlushers = []port.Flusher{commitQueue, asyncSnap}
+
+		renderSvc := app.NewRenderService(hosts, cfgStore, collectors, ledger, quotaSnap, builder, emitter, tr)
+		renderSvc.SetCustomSegmentRunner(custom.NewRunner(fileCache))
+		renderSvc.SetNamedEmitter("uitree", uiEmitter)
+		renderSvc.SetSessionSnapshotStore(sessionSnap)
+		renderSvc.SetHookEventStore(hookStore)
+		renderSvc.SetSWRCoordinator(swr)
+		renderSvc.SetCostResolver(costResolver)
+		renderSvc.SetSyncTrigger(syncTrigger)
+		renderSvc.SetCommitQueue(commitQueue)
+		renderSvc.SetStagingFactory(stagingFactory)
+		renderSvc.SetPersistenceErrorRecorder(persistenceTracker)
+
+		return &renderPipeline{
+			cfgStore:          cfgStore,
+			fileCache:         fileCache,
+			ledger:            ledger,
+			costState:         costState,
+			pricingCatalog:    pricingCatalog,
+			costResolver:      costResolver,
+			quotaSnap:         quotaSnap,
+			sessionSnap:       sessionSnap,
+			hookStore:         hookStore,
+			collectors:        collectors,
+			renderSvc:         renderSvc,
+			builder:           builder,
+			emitter:           emitter,
+			uiEmitter:         uiEmitter,
+			tr:                tr,
+			swrFlusher:        swrFlusher,
+			queueFlushers:     queueFlushers,
+			flushers:          flushers,
+			persistenceErrors: persistenceTracker,
+		}
 	}
 
 	renderSvc := app.NewRenderService(hosts, cfgStore, collectors, ledger, quotaSnap, builder, emitter, tr)
 	renderSvc.SetCustomSegmentRunner(custom.NewRunner(fileCache))
 	renderSvc.SetNamedEmitter("uitree", uiEmitter)
 	renderSvc.SetSessionSnapshotStore(sessionSnap)
+	renderSvc.SetHookEventStore(hookStore)
+	renderSvc.SetCostResolver(costResolver)
+	renderSvc.SetSyncTrigger(syncTrigger)
+	renderSvc.SetStagingFactory(stagingFactory)
+
+	return &renderPipeline{
+		cfgStore:       cfgStore,
+		fileCache:      fileCache,
+		ledger:         ledger,
+		costState:      costState,
+		pricingCatalog: pricingCatalog,
+		costResolver:   costResolver,
+		quotaSnap:      quotaSnap,
+		sessionSnap:    sessionSnap,
+		hookStore:      hookStore,
+		collectors:     collectors,
+		renderSvc:      renderSvc,
+		builder:        builder,
+		emitter:        emitter,
+		uiEmitter:      uiEmitter,
+		tr:             tr,
+		swrFlusher:     swrFlusher,
+		queueFlushers:  queueFlushers,
+		flushers:       flushers,
+	}
+}
+
+// NewDefaultRunner constructs the full hexagonal dependency graph from env (shared by main and tests).
+func NewDefaultRunner(env map[string]string) *Runner {
+	p := buildRenderPipeline(env, "", false)
+	binPath := paths.StableBinaryPath(env)
+	settingsStore := settings.NewJSONSettingsStore(
+		settings.WithEnv(env),
+		settings.WithEmbeddedPiPackage(agenthud.PiPackageFS, Version),
+	)
+
+	previewSvc := app.NewPreviewService(p.cfgStore, p.builder, p.emitter, p.tr)
+	previewSvc.SetNamedEmitter("uitree", p.uiEmitter)
+	configSvc := app.NewConfigService(p.cfgStore)
+	configSvc.SetPreviewUseCase(previewSvc)
+	sockPath := paths.RuntimeSocketPath(env)
+	cacheDir := paths.CacheDir(env)
+	dataDir := paths.DataDir(env)
+	cfgDir := paths.ConfigDir(env)
+
+	binMgr := paths.NewBinaryManager()
+	doctorSvc := app.NewDoctorService(Version, p.cfgStore, p.renderSvc, settingsStore)
+	doctorSvc.SetBinaryInspector(binMgr, env)
+	doctorSvc.SetDaemonProber(daemonProberFunc(func(ctx context.Context) (port.DaemonCheck, error) {
+		return daemon.Probe(ctx, sockPath, 150*time.Millisecond)
+	}))
+	daemonCtrl := daemon.NewController(sockPath, cacheDir)
+	repairSvc := app.NewRepairService(
+		Version,
+		binPath,
+		p.cfgStore,
+		settingsStore,
+		doctorSvc,
+		daemonCtrl,
+		func(now time.Time) app.OrphanSweepReport {
+			sw := paths.SweepOrphans(paths.SweepDirs{
+				CacheDir:  cacheDir,
+				DataDir:   dataDir,
+				ConfigDir: cfgDir,
+			}, now)
+			return app.OrphanSweepReport{
+				RemovedTemp:  sw.RemovedTemp,
+				RemovedLocks: sw.RemovedLocks,
+				Skipped:      sw.Skipped,
+			}
+		},
+	)
+	wireSvc := app.NewWireService(settingsStore, binPath)
+	initSvc := app.NewInitService(Version, binMgr, p.cfgStore, configSvc, settingsStore, doctorSvc)
+	cleaner := paths.NewUninstallCleaner(env)
+	uninstallSvc := app.NewUninstallService(Version, settingsStore, daemonCtrl, cleaner, binMgr)
+
+	roCache := cache.NewReadOnlyCacheStore(p.fileCache)
+	roCollectors := make([]port.Collector, 0, len(p.collectors))
+	for _, col := range p.collectors {
+		if sc, ok := col.(port.CacheScopedCollector); ok {
+			roCollectors = append(roCollectors, sc.WithCacheStore(roCache))
+		} else {
+			roCollectors = append(roCollectors, col)
+		}
+	}
+	inspectSvc := app.NewInspectService(p.sessionSnap, roCollectors, p.ledger, p.quotaSnap)
+	inspectSvc.SetReadOnlyCacheStore(roCache)
+	inspectSvc.SetHookEventStore(p.hookStore)
+	inspectSvc.SetConfigStore(p.cfgStore)
+	inspectSvc.SetTranslator(p.tr)
+	inspectSvc.SetCostResolver(p.costResolver)
+
+	pricingFetcher := pricingadapter.NewFetcher()
+	syncStateStore := syncadapter.NewStateStore(cacheDir)
+	agyFetcher := syncadapter.NewAgyQuotaFetcher(
+		syncadapter.WithCacheDir(cacheDir),
+		syncadapter.WithEnv(env),
+	)
+	syncSvc := app.NewSyncService(p.cfgStore, p.pricingCatalog, pricingFetcher, syncStateStore, p.quotaSnap, agyFetcher, time.Now)
 
 	return NewRunner(Deps{
-		Render:      renderSvc,
-		Translator:  tr,
-		ConfigStore: cfgStore,
-		Ledger:      ledger,
+		Render:          p.renderSvc,
+		Preview:         previewSvc,
+		Config:          configSvc,
+		Init:            initSvc,
+		Uninstall:       uninstallSvc,
+		Doctor:          doctorSvc,
+		Repair:          repairSvc,
+		Wire:            wireSvc,
+		Inspect:         inspectSvc,
+		Sync:            syncSvc,
+		BinaryInstaller: binMgr,
+		Translator:      p.tr,
+		ConfigStore:     p.cfgStore,
+		Ledger:          p.ledger,
+		CostState:       p.costState,
+		SWRFlusher:      p.swrFlusher,
+		QueueFlushers:   p.queueFlushers,
+		Flushers:        p.flushers,
+		IsTTY:           isInteractiveTTY,
+		RunStudio:       tui.RunStudio,
+		RunWizard:       tui.RunWizard,
+		RunInspect:      tui.RunInspect,
+	})
+}
+
+// newFastRenderRunner constructs only the minimal dependency graph needed for hot-path
+// `render`, `daemon`, and `mcp` commands (skipping preview/config/doctor/wire/inspect/settings).
+func newFastRenderRunner(env map[string]string, singleHost string, longLived bool) *Runner {
+	p := buildRenderPipeline(env, singleHost, longLived)
+	return NewRunner(Deps{
+		Render:            p.renderSvc,
+		Translator:        p.tr,
+		ConfigStore:       p.cfgStore,
+		Ledger:            p.ledger,
+		CostState:         p.costState,
+		SWRFlusher:        p.swrFlusher,
+		QueueFlushers:     p.queueFlushers,
+		Flushers:          p.flushers,
+		PersistenceErrors: p.persistenceErrors,
 	})
 }
 
@@ -216,11 +402,15 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 			_, _ = fmt.Fprintf(stdout, "agent-hud %s\n", Version)
 			return 0
 		case "render":
-			return newFastRenderRunner(env, extractHostFlag(args[1:])).Run(ctx, args, stdin, stdout, stderr, env)
+			return newFastRenderRunner(env, extractHostFlag(args[1:]), false).Run(ctx, args, stdin, stdout, stderr, env)
+		case "hook":
+			return runHook(ctx, args[1:], stdin, stdout, env)
 		case "daemon":
-			return newFastRenderRunner(env, "").Run(ctx, args, stdin, stdout, stderr, env)
+			return newFastRenderRunner(env, "", true).Run(ctx, args, stdin, stdout, stderr, env)
 		case "mcp":
-			return newFastRenderRunner(env, "codex").Run(ctx, args, stdin, stdout, stderr, env)
+			return newFastRenderRunner(env, "codex", true).Run(ctx, args, stdin, stdout, stderr, env)
+		case "sync":
+			return NewDefaultRunner(env).Run(ctx, args, stdin, stdout, stderr, env)
 		}
 	}
 	return NewDefaultRunner(env).Run(ctx, args, stdin, stdout, stderr, env)
@@ -229,7 +419,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 // Run executes the parsed command against the configured use cases.
 func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
 	if len(args) == 0 {
-		_, _ = fmt.Fprintln(stderr, "usage: agent-hud <render|preview|setup|config|inspect|-p|wire|unwire|doctor|daemon|mcp> [flags]")
+		_, _ = fmt.Fprintln(stderr, "usage: agent-hud <render|hook|preview|init|setup|config|inspect|-p|sync|wire|unwire|uninstall|doctor|daemon|mcp> [flags]")
 		return 2
 	}
 
@@ -239,20 +429,28 @@ func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		return 0
 	case "render":
 		return r.runRender(ctx, args[1:], stdin, stdout, env)
+	case "hook":
+		return runHook(ctx, args[1:], stdin, stdout, env)
 	case "preview":
 		return r.runPreview(ctx, args[1:], stdout, stderr, env)
+	case "init":
+		return r.runInit(ctx, args[1:], stdout, stderr, env)
 	case "setup":
 		return r.runSetup(ctx, args[1:], stdin, stdout, stderr, env)
 	case "config":
 		return r.runConfig(ctx, args[1:], stdin, stdout, stderr, env)
 	case "inspect", "-p":
 		return r.runInspect(ctx, args[1:], stdin, stdout, stderr, env)
+	case "sync":
+		return r.runSync(ctx, args[1:], stdout, stderr, env)
 	case "doctor":
 		return r.runDoctor(ctx, args[1:], stdout, stderr, env)
 	case "wire":
 		return r.runWire(ctx, args[1:], stdout, stderr, env)
 	case "unwire":
 		return r.runUnwire(ctx, args[1:], stdout, stderr, env)
+	case "uninstall":
+		return r.runUninstall(ctx, args[1:], stdout, stderr, env)
 	case "daemon":
 		return r.runDaemon(ctx, args[1:], stderr, env)
 	case "mcp":
@@ -299,14 +497,16 @@ func (r *Runner) runRender(ctx context.Context, args []string, stdin io.Reader, 
 	if r.deps.Render == nil {
 		return 0
 	}
+	explicitCfg := strings.TrimSpace(*cfgPath)
 	out, err := r.deps.Render.Render(renderCtx, port.RenderRequest{
-		HostID:        *host,
-		RawStdin:      rawStdin,
-		Env:           effEnv,
-		WidthOverride: *width,
-		ConfigPath:    *cfgPath,
-		CWD:           cwd,
-		Format:        *format,
+		HostID:              *host,
+		RawStdin:            rawStdin,
+		Env:                 effEnv,
+		WidthOverride:       *width,
+		ConfigPath:          explicitCfg,
+		IsCLIExplicitConfig: explicitCfg != "",
+		CWD:                 cwd,
+		Format:              *format,
 	})
 	if err == nil && len(out) > 0 && stdout != nil {
 		_, _ = stdout.Write(out)
@@ -320,6 +520,7 @@ func (r *Runner) runPreview(ctx context.Context, args []string, stdout, stderr i
 	host := fs.String("host", "claude", "host identifier (claude|agy|pi|codex)")
 	width := fs.Int("width", 120, "preview width in columns")
 	preset := fs.String("preset", "", "override preset name (full|compact|minimal|zen)")
+	theme := fs.String("theme", "", "override theme name (default|tokyo-night|catppuccin-mocha|nord|minimal-mono|capsule)")
 	locale := fs.String("locale", "", "override locale")
 	hudLocale := fs.String("hud-locale", "", "override HUD short-label locale")
 	icons := fs.String("icons", "", "override icon set (nerd|unicode|ascii)")
@@ -330,6 +531,13 @@ func (r *Runner) runPreview(ctx context.Context, args []string, stdout, stderr i
 	if fs.NArg() > 0 {
 		_, _ = fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
 		return 2
+	}
+	themeVal := strings.ToLower(strings.TrimSpace(*theme))
+	if themeVal != "" {
+		if _, ok := config.ThemePreset(themeVal); !ok {
+			_, _ = fmt.Fprintf(stderr, "invalid --theme %q (expected one of: %s)\n", *theme, strings.Join(config.ThemeNames(), ", "))
+			return 2
+		}
 	}
 	if r.deps.Preview == nil {
 		_, _ = fmt.Fprintln(stderr, "preview service unavailable")
@@ -344,6 +552,7 @@ func (r *Runner) runPreview(ctx context.Context, args []string, stdout, stderr i
 		HostID:    *host,
 		Width:     *width,
 		Preset:    *preset,
+		Theme:     themeVal,
 		Locale:    *locale,
 		HUDLocale: *hudLocale,
 		Icons:     *icons,
@@ -448,7 +657,7 @@ func (r *Runner) runSetup(ctx context.Context, args []string, stdin io.Reader, s
 		return 2
 	}
 	if !r.checkTTY(stdin, stdout) {
-		_, _ = fmt.Fprintln(stderr, "agent-hud setup requires an interactive TTY; use 'agent-hud config set ...' and 'agent-hud wire --host <h>' in non-interactive environments.")
+		_, _ = fmt.Fprintln(stderr, "agent-hud setup requires an interactive TTY; use 'agent-hud init --detect/--apply' or 'agent-hud config inspect/apply' in non-interactive environments.")
 		return 2
 	}
 	cwd := ""
@@ -460,7 +669,11 @@ func (r *Runner) runSetup(ctx context.Context, args []string, stdin io.Reader, s
 
 func (r *Runner) runConfig(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
 	if r.deps.Config == nil {
-		_, _ = fmt.Fprintln(stderr, "config service unavailable")
+		if hasJSONFlag(args) {
+			writeJSONError(stdout, "unavailable", "config service unavailable")
+		} else if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, "config service unavailable")
+		}
 		return 1
 	}
 	cwd := ""
@@ -488,7 +701,7 @@ func (r *Runner) runConfig(ctx context.Context, args []string, stdin io.Reader, 
 			return 2
 		}
 		if !r.checkTTY(stdin, stdout) {
-			_, _ = fmt.Fprintln(stderr, "interactive 'agent-hud config' requires a TTY; use 'agent-hud config <get|set|unset|undo|reset|schema>' in scripts.")
+			_, _ = fmt.Fprintln(stderr, "interactive 'agent-hud config' requires a TTY; use 'agent-hud config inspect/apply' or 'agent-hud init --detect/--apply' in scripts.")
 			return 2
 		}
 		if wizard {
@@ -506,6 +719,21 @@ func (r *Runner) runConfig(ctx context.Context, args []string, stdin io.Reader, 
 	}
 
 	sub := args[0]
+	switch sub {
+	case "inspect":
+		return r.runConfigInspect(args[1:], stdout, stderr, env)
+	case "apply":
+		return r.runConfigApply(args[1:], stdin, stdout, stderr, env)
+	case "themes":
+		return r.runConfigThemes(args[1:], stdout, stderr)
+	case "preview":
+		return r.runConfigPreview(ctx, args[1:], stdout, stderr, env)
+	case "undo":
+		return r.runConfigUndoReset("undo", args[1:], stdout, stderr, env)
+	case "reset":
+		return r.runConfigUndoReset("reset", args[1:], stdout, stderr, env)
+	}
+
 	var rest []string
 	project := false
 	for _, arg := range args[1:] {
@@ -540,36 +768,24 @@ func (r *Runner) runConfig(ctx context.Context, args []string, stdin io.Reader, 
 
 	case "set":
 		if err := r.deps.Config.Set(cwd, project, rest); err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
+			if stderr != nil {
+				_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
+			}
+			if errors.Is(err, port.ErrUninstallInProgress) {
+				return 1
+			}
 			return 2
 		}
 		return 0
 
 	case "unset":
 		if err := r.deps.Config.Unset(cwd, project, rest); err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 2
-		}
-		return 0
-
-	case "undo":
-		if len(rest) > 0 {
-			_, _ = fmt.Fprintln(stderr, "usage: agent-hud config undo [--project]")
-			return 2
-		}
-		if err := r.deps.Config.Undo(cwd, project); err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 2
-		}
-		return 0
-
-	case "reset":
-		if len(rest) > 0 {
-			_, _ = fmt.Fprintln(stderr, "usage: agent-hud config reset [--project]")
-			return 2
-		}
-		if err := r.deps.Config.Reset(cwd, project); err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
+			if stderr != nil {
+				_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
+			}
+			if errors.Is(err, port.ErrUninstallInProgress) {
+				return 1
+			}
 			return 2
 		}
 		return 0
@@ -668,9 +884,25 @@ func (r *Runner) runInspect(ctx context.Context, args []string, stdin io.Reader,
 			_, _ = fmt.Fprintln(stderr, err.Error())
 			return 1
 		}
-		loc := r.resolveConfiguredLocale(cwd, env)
+		loc := strings.TrimSpace(rep.EffectiveLocale)
+		if loc == "" {
+			loc = r.resolveConfiguredLocale("", env)
+		}
 		_, _ = fmt.Fprint(stdout, tui.FormatInspectPlain(rep, r.deps.Translator, loc))
 		return 0
+	}
+
+	loc := ""
+	if rep, err := r.deps.Inspect.Inspect(ctx, port.InspectRequest{
+		HostID:    h,
+		SessionID: strings.TrimSpace(*session),
+		CWD:       cwd,
+		Env:       env,
+	}); err == nil {
+		loc = strings.TrimSpace(rep.EffectiveLocale)
+	}
+	if loc == "" {
+		loc = r.resolveConfiguredLocale("", env)
 	}
 
 	inspFn := r.deps.RunInspect
@@ -681,7 +913,7 @@ func (r *Runner) runInspect(ctx context.Context, args []string, stdin io.Reader,
 		CWD:           cwd,
 		Host:          h,
 		SessionID:     strings.TrimSpace(*session),
-		Locale:        r.resolveConfiguredLocale(cwd, env),
+		Locale:        loc,
 		Env:           env,
 		ReducedMotion: tui.IsReducedMotion(env),
 	}, stdin, stdout); err != nil {
@@ -705,30 +937,100 @@ func (r *Runner) resolveConfiguredLocale(cwd string, env map[string]string) stri
 }
 
 func (r *Runner) runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer, env map[string]string) int {
-	if r.deps.Doctor == nil {
-		_, _ = fmt.Fprintln(stderr, "doctor service unavailable")
-		return 1
-	}
+	wantJSON := hasJSONFlag(args)
+
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	if wantJSON {
+		fs.SetOutput(io.Discard)
+	} else {
+		fs.SetOutput(stderr)
+	}
 	host := fs.String("host", "all", "host filter (claude|agy|pi|codex|all)")
+	cwdFlag := fs.String("cwd", "", "workspace working directory")
 	asJSON := fs.Bool("json", false, "output report as JSON")
+	fix := fs.Bool("fix", false, "run safe idempotent runtime repairs with post-condition verification")
 	if err := fs.Parse(args); err != nil {
+		if wantJSON {
+			writeJSONError(stdout, "invalid_args", err.Error())
+		}
 		return 2
 	}
 	if fs.NArg() > 0 {
-		_, _ = fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		msg := fmt.Sprintf("unexpected arguments: %v", fs.Args())
+		if *asJSON || wantJSON {
+			writeJSONError(stdout, "invalid_args", msg)
+		} else if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, layout.RedactText(msg))
+		}
 		return 2
 	}
 
+	cwdExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "cwd" {
+			cwdExplicit = true
+		}
+	})
 	cwd := ""
-	if env != nil {
+	if cwdExplicit {
+		if strings.TrimSpace(*cwdFlag) != "" {
+			cwd = *cwdFlag
+		}
+	} else if env != nil && strings.TrimSpace(env["PWD"]) != "" {
 		cwd = env["PWD"]
+	}
+
+	if *fix {
+		if r.deps.Repair == nil {
+			if *asJSON {
+				writeJSONError(stdout, "unavailable", "repair service unavailable")
+			} else if stderr != nil {
+				_, _ = fmt.Fprintln(stderr, "repair service unavailable")
+			}
+			return 1
+		}
+		rep, err := r.deps.Repair.Repair(ctx, *host, cwd)
+		if err != nil {
+			if *asJSON {
+				writeJSONError(stdout, "invalid_args", err.Error())
+			} else if stderr != nil {
+				_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
+			}
+			return 2
+		}
+		if *asJSON {
+			enc, _ := json.MarshalIndent(rep, "", "  ")
+			_, _ = fmt.Fprintln(stdout, string(enc))
+		} else {
+			r.printRepairReport(rep, cwd, stdout, env)
+		}
+		for _, a := range rep.Actions {
+			if a.Status == "failed" {
+				return 1
+			}
+		}
+		if !rep.OK {
+			return 1
+		}
+		return 0
+	}
+
+	if r.deps.Doctor == nil {
+		if *asJSON {
+			writeJSONError(stdout, "unavailable", "doctor service unavailable")
+		} else if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, "doctor service unavailable")
+		}
+		return 1
 	}
 
 	report, err := r.deps.Doctor.Diagnose(ctx, *host, cwd)
 	if err != nil {
-		_, _ = fmt.Fprintln(stderr, err.Error())
+		if *asJSON {
+			writeJSONError(stdout, "invalid_args", err.Error())
+		} else if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
+		}
 		return 2
 	}
 
@@ -751,6 +1053,13 @@ func (r *Runner) runDoctor(ctx context.Context, args []string, stdout, stderr io
 			}
 		}
 		_, _ = fmt.Fprintf(stdout, "%s (%s)\n", title, report.BinaryVersion)
+		if report.Binary != nil {
+			_, _ = fmt.Fprintf(stdout, "  binary: stable=%s exists=%v in_path=%v shadowed=%v\n",
+				report.Binary.StablePath, report.Binary.StableExists, report.Binary.InPath, report.Binary.PathShadowed)
+			if report.Binary.PathGuidance != "" {
+				_, _ = fmt.Fprintf(stdout, "  ! path_guidance: %s\n", report.Binary.PathGuidance)
+			}
+		}
 		_, _ = fmt.Fprintf(stdout, "  config_valid: %v\n", report.ConfigValid)
 		if report.ConfigError != "" {
 			_, _ = fmt.Fprintf(stdout, "  config_error: %s\n", report.ConfigError)
@@ -786,6 +1095,40 @@ func (r *Runner) runDoctor(ctx context.Context, args []string, stdout, stderr io
 	return 0
 }
 
+func (r *Runner) printRepairReport(rep port.RepairReport, cwd string, stdout io.Writer, env map[string]string) {
+	loc := r.resolveConfiguredLocale(cwd, env)
+	title := "agent-hud doctor"
+	if r.deps.Translator != nil {
+		title = r.deps.Translator.Text(loc, "doctor.title", nil)
+	}
+	_, _ = fmt.Fprintf(stdout, "%s --fix (%s)\n", title, rep.PostReport.BinaryVersion)
+
+	fixedCount, skippedCount, failedCount := 0, 0, 0
+	for _, a := range rep.Actions {
+		switch a.Status {
+		case "fixed":
+			fixedCount++
+		case "skipped":
+			skippedCount++
+		case "failed":
+			failedCount++
+		}
+		_, _ = fmt.Fprintf(stdout, "  [%s] %s: %s\n", a.Status, a.ID, a.Message)
+	}
+
+	summary := fmt.Sprintf("Repair complete: %d fixed, %d skipped, %d failed.", fixedCount, skippedCount, failedCount)
+	if r.deps.Translator != nil {
+		if localized := r.deps.Translator.Text(loc, "doctor.fix_summary", map[string]any{
+			"Fixed":   fixedCount,
+			"Skipped": skippedCount,
+			"Failed":  failedCount,
+		}); localized != "" && localized != "doctor.fix_summary" {
+			summary = localized
+		}
+	}
+	_, _ = fmt.Fprintln(stdout, summary)
+}
+
 func (r *Runner) runWire(ctx context.Context, args []string, stdout, stderr io.Writer, env map[string]string) int {
 	if r.deps.Wire == nil {
 		_, _ = fmt.Fprintln(stderr, "wire service unavailable")
@@ -796,11 +1139,12 @@ func (r *Runner) runWire(ctx context.Context, args []string, stdout, stderr io.W
 	host := fs.String("host", "", "host identifier (claude|agy|pi|codex)")
 	replace := fs.Bool("replace", false, "back up and replace existing third-party statusLine")
 	pkgDir := fs.String("package-dir", "", "local package path or source for pi wiring")
+	noSkill := fs.Bool("no-skill", false, "skip installing or updating the managed SKILL.md for this host")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if fs.NArg() > 0 || strings.TrimSpace(*host) == "" {
-		_, _ = fmt.Fprintln(stderr, "usage: agent-hud wire --host <claude|agy|pi|codex> [--package-dir <path>] [--replace]")
+		_, _ = fmt.Fprintln(stderr, "usage: agent-hud wire --host <claude|agy|pi|codex> [--package-dir <path>] [--replace] [--no-skill]")
 		return 2
 	}
 
@@ -813,6 +1157,7 @@ func (r *Runner) runWire(ctx context.Context, args []string, stdout, stderr io.W
 		Replace:    *replace,
 		PackageDir: *pkgDir,
 		CWD:        cwd,
+		SkipSkill:  *noSkill,
 	})
 	if err != nil {
 		if errors.Is(err, port.ErrForeignStatusLine) {
@@ -824,11 +1169,20 @@ func (r *Runner) runWire(ctx context.Context, args []string, stdout, stderr io.W
 			}
 			return 3
 		}
+		if errors.Is(err, port.ErrUninstallInProgress) {
+			if stderr != nil {
+				_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
+			}
+			return 1
+		}
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 2
 	}
 
 	_, _ = fmt.Fprintf(stdout, "wired %s (%s) -> %s\n", res.Host, res.SettingsPath, res.Command)
+	if res.SkillStatus == "error" {
+		_, _ = fmt.Fprintf(stderr, "warning: managed skill sync failed for %s: %s\n", res.Host, layout.RedactText(res.SkillError))
+	}
 	return 0
 }
 
@@ -853,6 +1207,12 @@ func (r *Runner) runUnwire(ctx context.Context, args []string, stdout, stderr io
 		if errors.Is(err, port.ErrForeignStatusLine) {
 			_, _ = fmt.Fprintln(stderr, err.Error())
 			return 3
+		}
+		if errors.Is(err, port.ErrUninstallInProgress) {
+			if stderr != nil {
+				_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
+			}
+			return 1
 		}
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 2
@@ -897,14 +1257,32 @@ func (r *Runner) runDaemon(ctx context.Context, args []string, stderr io.Writer,
 	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	rawStopPeriodicFlush := startLedgerPeriodicFlush(sigCtx, r.deps.Ledger, 30*time.Second)
+	var stopPeriodicOnce sync.Once
+	stopPeriodicFlush := func() {
+		stopPeriodicOnce.Do(rawStopPeriodicFlush)
+	}
+	defer stopPeriodicFlush()
+
+	queueFlushers := append([]port.Flusher(nil), r.deps.QueueFlushers...)
+	if len(r.deps.Flushers) > 0 {
+		queueFlushers = append(queueFlushers, r.deps.Flushers...)
+	}
+
 	srv := daemon.NewServer(daemon.ServerConfig{
-		SocketPath:  resolvedSock,
-		CacheDir:    paths.CacheDir(env),
-		IdleTimeout: idleDur,
-		Version:     Version,
-		Render:      r.deps.Render,
-		Ledger:      r.deps.Ledger,
-		Env:         env,
+		SocketPath:        resolvedSock,
+		CacheDir:          paths.CacheDir(env),
+		DataDir:           paths.DataDir(env),
+		IdleTimeout:       idleDur,
+		Version:           Version,
+		Render:            r.deps.Render,
+		Ledger:            r.deps.Ledger,
+		CostState:         r.deps.CostState,
+		SWRFlusher:        r.deps.SWRFlusher,
+		QueueFlushers:     queueFlushers,
+		PersistenceErrors: r.deps.PersistenceErrors,
+		StopPeriodicFlush: stopPeriodicFlush,
+		Env:               env,
 	})
 	if err := srv.Run(sigCtx); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
@@ -927,17 +1305,34 @@ func (r *Runner) runMCP(ctx context.Context, args []string, stdin io.Reader, std
 	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	stopPeriodicFlush := startLedgerPeriodicFlush(sigCtx, r.deps.Ledger, 30*time.Second)
+	defer stopPeriodicFlush()
+
 	srv := mcp.NewServer(mcp.Options{
-		Version: Version,
-		Render:  r.deps.Render,
-		Ledger:  r.deps.Ledger,
-		BaseEnv: env,
+		Version:       Version,
+		Render:        r.deps.Render,
+		Ledger:        r.deps.Ledger,
+		SWRFlusher:    r.deps.SWRFlusher,
+		QueueFlushers: r.deps.QueueFlushers,
+		Flushers:      r.deps.Flushers,
+		BaseEnv:       env,
 	})
 	if err := srv.Serve(sigCtx, stdin, stdout); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
 	return 0
+}
+
+type periodicLedgerFlusher interface {
+	StartPeriodicFlush(ctx context.Context, interval time.Duration) func()
+}
+
+func startLedgerPeriodicFlush(ctx context.Context, ledger port.LedgerStore, interval time.Duration) func() {
+	if p, ok := ledger.(periodicLedgerFlusher); ok {
+		return p.StartPeriodicFlush(ctx, interval)
+	}
+	return func() {}
 }
 
 type daemonProberFunc func(ctx context.Context) (port.DaemonCheck, error)

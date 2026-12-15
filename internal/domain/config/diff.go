@@ -36,6 +36,15 @@ func diffProfileAt(prefix string, base, draft Profile, inHostOverride bool, out 
 		}
 	}
 	diffInt(prefix+"/layout/horizontalPadding", base.Layout.HorizontalPadding, draft.Layout.HorizontalPadding, out)
+	diffOptInt(prefix+"/layout/paddingLeft", base.Layout.PaddingLeft, draft.Layout.PaddingLeft, out)
+	diffOptInt(prefix+"/layout/paddingRight", base.Layout.PaddingRight, draft.Layout.PaddingRight, out)
+	diffOptInt(prefix+"/layout/paddingTop", base.Layout.PaddingTop, draft.Layout.PaddingTop, out)
+	diffOptInt(prefix+"/layout/rowGap", base.Layout.RowGap, draft.Layout.RowGap, out)
+	diffString(prefix+"/layout/alignMode", base.Layout.AlignMode, draft.Layout.AlignMode, out)
+	diffOptInt(prefix+"/layout/minGap", base.Layout.MinGap, draft.Layout.MinGap, out)
+	diffString(prefix+"/layout/path/style", base.Layout.Path.Style, draft.Layout.Path.Style, out)
+	diffOptInt(prefix+"/layout/path/depth", base.Layout.Path.Depth, draft.Layout.Path.Depth, out)
+	diffOptInt(prefix+"/layout/path/maxLength", base.Layout.Path.MaxLength, draft.Layout.Path.MaxLength, out)
 	diffInt(prefix+"/layout/narrow/breakpoint", base.Layout.Narrow.Breakpoint, draft.Layout.Narrow.Breakpoint, out)
 	if !rowsEqual(base.Layout.Narrow.Rows, draft.Layout.Narrow.Rows) {
 		if len(draft.Layout.Narrow.Rows) == 0 {
@@ -75,6 +84,7 @@ func diffProfileAt(prefix string, base, draft Profile, inHostOverride bool, out 
 	}
 
 	// Theme
+	diffString(prefix+"/theme/name", base.Theme.Name, draft.Theme.Name, out)
 	diffString(prefix+"/theme/icons", base.Theme.Icons, draft.Theme.Icons, out)
 	diffString(prefix+"/theme/separator", base.Theme.Separator, draft.Theme.Separator, out)
 	diffString(prefix+"/theme/colors/ok", base.Theme.Colors.OK, draft.Theme.Colors.OK, out)
@@ -101,6 +111,56 @@ func diffProfileAt(prefix string, base, draft Profile, inHostOverride bool, out 
 	diffFloat(prefix+"/cost/fxRateCNY", base.Cost.FXRateCNY, draft.Cost.FXRateCNY, out)
 	diffBoolPtr(prefix+"/cost/showDaily", base.Cost.ShowDaily, draft.Cost.ShowDaily, out)
 	diffBoolPtr(prefix+"/cost/showWeekly", base.Cost.ShowWeekly, draft.Cost.ShowWeekly, out)
+	diffString(prefix+"/cost/source", base.Cost.Source, draft.Cost.Source, out)
+
+	// Behavior
+	diffOptInt(prefix+"/behavior/activityRetentionSec", base.Behavior.ActivityRetentionSec, draft.Behavior.ActivityRetentionSec, out)
+	diffBoolPtr(prefix+"/behavior/offline", base.Behavior.Offline, draft.Behavior.Offline, out)
+
+	// Pricing
+	diffBoolPtr(prefix+"/pricing/autoRefresh", base.Pricing.AutoRefresh, draft.Pricing.AutoRefresh, out)
+	diffOptInt(prefix+"/pricing/refreshHours", base.Pricing.RefreshHours, draft.Pricing.RefreshHours, out)
+	ovKeys := sortedUnionKeys(base.Pricing.Overrides, draft.Pricing.Overrides)
+	for _, model := range ovKeys {
+		bOv, bOK := base.Pricing.Overrides[model]
+		dOv, dOK := draft.Pricing.Overrides[model]
+		dEmpty := !dOK || isEmptyPricingOverride(dOv)
+		ptr := prefix + "/pricing/overrides/" + escapePointerToken(model)
+		if dEmpty {
+			if bOK {
+				*out = append(*out, PatchOp{Remove: true, Pointer: ptr})
+			}
+			continue
+		}
+		if !bOK {
+			bOv = PricingOverrideSpec{}
+		}
+		diffOptFloat64(ptr+"/input", bOv.Input, dOv.Input, out)
+		diffOptFloat64(ptr+"/output", bOv.Output, dOv.Output, out)
+		diffOptFloat64(ptr+"/cacheRead", bOv.CacheRead, dOv.CacheRead, out)
+		diffOptFloat64(ptr+"/cacheWrite5m", bOv.CacheWrite5m, dOv.CacheWrite5m, out)
+		diffOptFloat64(ptr+"/cacheWrite1h", bOv.CacheWrite1h, dOv.CacheWrite1h, out)
+		diffOptInt64(ptr+"/contextWindow", bOv.ContextWindow, dOv.ContextWindow, out)
+	}
+	cmKeys := sortedUnionKeys(base.Pricing.ChannelMultipliers, draft.Pricing.ChannelMultipliers)
+	for _, ch := range cmKeys {
+		bVal, bOK := base.Pricing.ChannelMultipliers[ch]
+		dVal, dOK := draft.Pricing.ChannelMultipliers[ch]
+		ptr := prefix + "/pricing/channelMultipliers/" + escapePointerToken(ch)
+		if !dOK {
+			if bOK {
+				*out = append(*out, PatchOp{Remove: true, Pointer: ptr})
+			}
+			continue
+		}
+		if !bOK || bVal != dVal {
+			*out = append(*out, PatchOp{Pointer: ptr, Value: dVal})
+		}
+	}
+
+	// Quota
+	diffBoolPtr(prefix+"/quota/agyAutoSync", base.Quota.AgyAutoSync, draft.Quota.AgyAutoSync, out)
+	diffOptInt(prefix+"/quota/agySyncCooldownSec", base.Quota.AgySyncCooldownSec, draft.Quota.AgySyncCooldownSec, out)
 
 	// CustomSegments
 	csKeys := sortedUnionKeys(base.CustomSegments, draft.CustomSegments)
@@ -200,6 +260,39 @@ func diffBoolPtr(ptr string, base, draft *bool, out *[]PatchOp) {
 	*out = append(*out, PatchOp{Pointer: ptr, Value: *draft})
 }
 
+func diffOptInt(ptr string, base, draft *int, out *[]PatchOp) {
+	if (base == nil && draft == nil) || (base != nil && draft != nil && *base == *draft) {
+		return
+	}
+	if draft == nil {
+		*out = append(*out, PatchOp{Remove: true, Pointer: ptr})
+		return
+	}
+	*out = append(*out, PatchOp{Pointer: ptr, Value: *draft})
+}
+
+func diffOptInt64(ptr string, base, draft *int64, out *[]PatchOp) {
+	if (base == nil && draft == nil) || (base != nil && draft != nil && *base == *draft) {
+		return
+	}
+	if draft == nil {
+		*out = append(*out, PatchOp{Remove: true, Pointer: ptr})
+		return
+	}
+	*out = append(*out, PatchOp{Pointer: ptr, Value: *draft})
+}
+
+func diffOptFloat64(ptr string, base, draft *float64, out *[]PatchOp) {
+	if (base == nil && draft == nil) || (base != nil && draft != nil && *base == *draft) {
+		return
+	}
+	if draft == nil {
+		*out = append(*out, PatchOp{Remove: true, Pointer: ptr})
+		return
+	}
+	*out = append(*out, PatchOp{Pointer: ptr, Value: *draft})
+}
+
 func rowsEqual(a, b []RowSpec) bool {
 	if len(a) != len(b) {
 		return false
@@ -244,11 +337,19 @@ func isEmptyCustomSegment(c CustomSegmentSpec) bool {
 	return c.Command == "" && c.TimeoutMs == 0 && c.CacheTTLMs == 0 && c.Label == ""
 }
 
+func isEmptyPricingOverride(o PricingOverrideSpec) bool {
+	return o.Input == nil && o.Output == nil && o.CacheRead == nil &&
+		o.CacheWrite5m == nil && o.CacheWrite1h == nil && o.ContextWindow == nil
+}
+
 func isEmptyProfile(p Profile) bool {
 	if p.Schema != "" || p.Preset != "" || p.Locale != "" || p.HUDLocale != "" {
 		return false
 	}
 	if len(p.Layout.Rows) > 0 || p.Layout.HorizontalPadding != 0 ||
+		p.Layout.PaddingLeft != nil || p.Layout.PaddingRight != nil || p.Layout.PaddingTop != nil ||
+		p.Layout.RowGap != nil || p.Layout.AlignMode != "" || p.Layout.MinGap != nil ||
+		p.Layout.Path.Style != "" || p.Layout.Path.Depth != nil || p.Layout.Path.MaxLength != nil ||
 		p.Layout.Narrow.Breakpoint != 0 || len(p.Layout.Narrow.Rows) > 0 || p.Layout.Narrow.HideSegments != nil {
 		return false
 	}
@@ -260,10 +361,26 @@ func isEmptyProfile(p Profile) bool {
 			return false
 		}
 	}
-	if p.Theme != (ThemeSpec{}) || p.Thresholds != (ThresholdsSpec{}) {
+	// Compare serialized theme fields only, ignoring json:"-" runtime markers.
+	if p.Theme.Name != "" || p.Theme.Icons != "" || p.Theme.Separator != "" || p.Theme.Colors != (ColorPalette{}) ||
+		p.Thresholds != (ThresholdsSpec{}) {
 		return false
 	}
-	if p.Cost.Currency != "" || p.Cost.FXRateCNY != 0 || p.Cost.ShowDaily != nil || p.Cost.ShowWeekly != nil {
+	if p.Cost.Currency != "" || p.Cost.FXRateCNY != 0 || p.Cost.ShowDaily != nil || p.Cost.ShowWeekly != nil || p.Cost.Source != "" {
+		return false
+	}
+	if p.Behavior.ActivityRetentionSec != nil || p.Behavior.Offline != nil {
+		return false
+	}
+	if p.Pricing.AutoRefresh != nil || p.Pricing.RefreshHours != nil || len(p.Pricing.ChannelMultipliers) > 0 {
+		return false
+	}
+	for _, ov := range p.Pricing.Overrides {
+		if !isEmptyPricingOverride(ov) {
+			return false
+		}
+	}
+	if p.Quota.AgyAutoSync != nil || p.Quota.AgySyncCooldownSec != nil {
 		return false
 	}
 	for _, seg := range p.CustomSegments {

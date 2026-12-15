@@ -2,22 +2,30 @@ package app
 
 import (
 	"context"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/FlameMida/agent-hud/internal/domain/config"
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 // InspectService implements port.InspectUseCase by loading recent render snapshots,
-// supplementing narrow-skipped local probes, and aggregating local cost/quota caches.
+// supplementing narrow-skipped local probes strictly read-only, evaluating shared speed/cost
+// telemetry, and redacting all external DTOs.
 type InspectService struct {
-	sessionSnap port.SessionSnapshotStore
-	collectors  []port.Collector
-	ledger      port.LedgerStore
-	quotaSnap   port.QuotaSnapshotStore
-	nowFn       func() time.Time
+	sessionSnap  port.SessionSnapshotStore
+	collectors   []port.Collector
+	ledger       port.LedgerStore
+	quotaSnap    port.QuotaSnapshotStore
+	hookStore    port.HookEventStore
+	cfgStore     port.ConfigStore
+	costResolver *CostResolver
+	roCache      port.ReadOnlyCacheStore
+	tr           port.Translator
+	nowFn        func() time.Time
 }
 
 // NewInspectService constructs an InspectService.
@@ -36,7 +44,39 @@ func NewInspectService(
 	}
 }
 
-// ListSessions returns cached recent sessions sorted newest first.
+// SetHookEventStore configures optional lightweight per-session CC/Agy hook sidecar reads.
+func (s *InspectService) SetHookEventStore(store port.HookEventStore) {
+	s.hookStore = store
+}
+
+// SetConfigStore configures read-only effective config loading for telemetry/pricing evaluation.
+func (s *InspectService) SetConfigStore(store port.ConfigStore) {
+	s.cfgStore = store
+}
+
+// SetCostResolver configures the shared tiered pricing and context-window resolver.
+func (s *InspectService) SetCostResolver(r *CostResolver) {
+	s.costResolver = r
+}
+
+// SetReadOnlyCacheStore enforces strictly zero-disk-write collector supplementation.
+func (s *InspectService) SetReadOnlyCacheStore(ro port.ReadOnlyCacheStore) {
+	s.roCache = ro
+}
+
+// SetTranslator configures locale resolution for InspectReport.EffectiveLocale.
+func (s *InspectService) SetTranslator(tr port.Translator) {
+	s.tr = tr
+}
+
+// SetNowFn overrides the clock source (primarily for deterministic testing).
+func (s *InspectService) SetNowFn(fn func() time.Time) {
+	if fn != nil {
+		s.nowFn = fn
+	}
+}
+
+// ListSessions returns cached recent sessions sorted newest first, defensively redacted.
 func (s *InspectService) ListSessions(_ context.Context) ([]port.SessionSummary, error) {
 	if s.sessionSnap == nil {
 		return nil, nil
@@ -62,18 +102,22 @@ func (s *InspectService) ListSessions(_ context.Context) ([]port.SessionSummary,
 			AgeSec:         age,
 		})
 	}
-	return out, nil
+	return RedactSessionSummaries(out), nil
 }
 
-// Inspect returns full unclipped session details or an empty-fallback live workspace probe.
+// Inspect returns full unclipped session details or an empty-fallback live workspace probe,
+// performing strictly zero disk writes and full external DTO redaction.
 func (s *InspectService) Inspect(ctx context.Context, req port.InspectRequest) (port.InspectReport, error) {
 	now := s.nowFn().UTC()
 	sessions, _ := s.ListSessions(ctx)
 
-	cwd := strings.TrimSpace(req.CWD)
-	if cwd == "" && req.Env != nil {
-		cwd = strings.TrimSpace(req.Env["PWD"])
+	rawCallerCWD := ""
+	if strings.TrimSpace(req.CWD) != "" {
+		rawCallerCWD = req.CWD
+	} else if req.Env != nil && strings.TrimSpace(req.Env["PWD"]) != "" {
+		rawCallerCWD = req.Env["PWD"]
 	}
+	callerAbsCWD, callerHasAbs := resolveAbsCWD(rawCallerCWD)
 
 	report := port.InspectReport{
 		Sessions: sessions,
@@ -86,18 +130,78 @@ func (s *InspectService) Inspect(ctx context.Context, req port.InspectRequest) (
 	}
 
 	if found {
-		state := snap.State
+		state := cloneCanonicalState(snap.State)
+		state.NowUnixMs = now.UnixMilli()
 		if state.HostID == "" {
 			state.HostID = snap.HostID
 		}
-		if state.Workspace.CWD == "" {
-			if snap.CWD != "" {
-				state.Workspace.CWD = snap.CWD
-			} else {
-				state.Workspace.CWD = cwd
+		if state.Workspace.SessionID == "" && snap.SessionID != "" {
+			state.Workspace.SessionID = snap.SessionID
+		}
+
+		// Determine verified directory identity (fail-closed for NoWorkspace, redacted-unverified,
+		// or legacy relative-path snapshots — NEVER borrow caller directory or trust "***").
+		allowDirOps := false
+		dirCWD := ""
+		switch {
+		case snap.NoWorkspace:
+			allowDirOps = false
+		case snap.CWDWasRedacted:
+			if snap.CWDDigest != "" && callerHasAbs {
+				if verifier, ok := s.sessionSnap.(port.SnapshotCWDVerifier); ok && verifier.VerifyCWDDigest(callerAbsCWD, snap.CWDDigest) {
+					allowDirOps = true
+					dirCWD = callerAbsCWD
+				}
+			}
+		default:
+			snapCWD := snap.CWD
+			if strings.TrimSpace(snapCWD) == "" {
+				snapCWD = snap.State.Workspace.CWD
+			}
+			if strings.TrimSpace(snapCWD) != "" && filepath.IsAbs(snapCWD) {
+				allowDirOps = true
+				dirCWD = snapCWD
 			}
 		}
-		s.supplementState(ctx, &state)
+
+		origDisplayCWD := snap.CWD
+		if origDisplayCWD == "" {
+			origDisplayCWD = state.Workspace.CWD
+		}
+		origDisplayWsCWD := state.Workspace.CWD
+		origDisplayTranscript := state.Workspace.TranscriptPath
+
+		// Prepare in-memory probe state with strict isolation boundaries.
+		if allowDirOps {
+			state.Workspace.CWD = dirCWD
+		} else {
+			state.Workspace.CWD = ""
+		}
+		if snap.TranscriptPathRedacted {
+			state.Workspace.TranscriptPath = ""
+		}
+
+		roCols := s.readOnlyCollectorsFiltered(allowDirOps, snap.TranscriptPathRedacted)
+		s.supplementState(ctx, &state, roCols)
+		if s.hookStore != nil && state.HostID != "" && strings.TrimSpace(state.Workspace.SessionID) != "" {
+			if hs, ok := s.hookStore.LoadFresh(state.HostID, state.Workspace.SessionID, now); ok {
+				mergeHookActivity(&state, &hs)
+			}
+		}
+		configCWD := ""
+		if allowDirOps {
+			configCWD = dirCWD
+		}
+		report.EffectiveLocale = s.evaluateTelemetry(&state, roCols, configCWD, snap.TranscriptPathRedacted, req.Env, now)
+
+		// Restore display paths (never leak unredacted caller path if snapshot was redacted).
+		if snap.CWDWasRedacted || !allowDirOps {
+			state.Workspace.CWD = origDisplayWsCWD
+		}
+		if snap.TranscriptPathRedacted {
+			state.Workspace.TranscriptPath = origDisplayTranscript
+		}
+
 		age := now.Unix() - snap.CapturedAtUnix
 		if age < 0 {
 			age = 0
@@ -107,22 +211,29 @@ func (s *InspectService) Inspect(ctx context.Context, req port.InspectRequest) (
 		report.AgeSec = age
 		report.HostID = snap.HostID
 		report.SessionID = snap.SessionID
-		report.CWD = state.Workspace.CWD
+		report.CWD = origDisplayCWD
 		report.State = state
 	} else {
+		effCWD := rawCallerCWD
+		if callerHasAbs {
+			effCWD = callerAbsCWD
+		}
 		state := hud.CanonicalState{
-			HostID: strings.ToLower(strings.TrimSpace(req.HostID)),
+			HostID:    strings.ToLower(strings.TrimSpace(req.HostID)),
+			NowUnixMs: now.UnixMilli(),
 			Workspace: hud.WorkspaceInfo{
-				CWD: cwd,
+				CWD: effCWD,
 			},
 		}
-		if cwd != "" {
-			state.Workspace.ProjectName = filepath.Base(cwd)
+		if strings.TrimSpace(effCWD) != "" {
+			state.Workspace.ProjectName = filepath.Base(effCWD)
 		}
-		s.supplementState(ctx, &state)
+		roCols := s.readOnlyCollectorsFiltered(strings.TrimSpace(effCWD) != "", false)
+		s.supplementState(ctx, &state, roCols)
+		report.EffectiveLocale = s.evaluateTelemetry(&state, roCols, effCWD, false, req.Env, now)
 		report.FallbackEmpty = true
 		report.HostID = state.HostID
-		report.CWD = cwd
+		report.CWD = effCWD
 		report.State = state
 	}
 
@@ -138,20 +249,162 @@ func (s *InspectService) Inspect(ctx context.Context, req port.InspectRequest) (
 		report.Quotas = s.quotaSnap.ListAll(now)
 	}
 
+	// Redact ALL external DTO fields strictly AFTER internal telemetry/pricing evaluation.
+	RedactExternalDTO(&report)
 	return report, nil
 }
 
-func (s *InspectService) supplementState(ctx context.Context, state *hud.CanonicalState) {
-	if len(s.collectors) == 0 || state == nil {
-		return
+func (s *InspectService) readOnlyCollectorsFiltered(allowDirOps, transcriptRedacted bool) []port.Collector {
+	if len(s.collectors) == 0 {
+		return nil
 	}
-	var active []port.Collector
+	out := make([]port.Collector, 0, len(s.collectors))
 	for _, c := range s.collectors {
-		if c != nil {
-			active = append(active, c)
+		if c == nil {
+			continue
+		}
+		name := strings.ToLower(strings.TrimSpace(c.Name()))
+		if !allowDirOps && (name == "git" || name == "workspace" || name == "custom") {
+			continue
+		}
+		if transcriptRedacted && name == "transcript" {
+			continue
+		}
+		if s.roCache != nil {
+			if sc, ok := c.(port.CacheScopedCollector); ok {
+				out = append(out, sc.WithCacheStore(s.roCache))
+				continue
+			}
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+func (s *InspectService) resolveLocaleTag(configured string, env map[string]string) string {
+	if s.tr != nil {
+		if env != nil && strings.TrimSpace(env["AGENT_HUD_LOCALE"]) != "" {
+			return s.tr.ResolveLocale(env["AGENT_HUD_LOCALE"], env)
+		}
+		return s.tr.ResolveLocale(configured, env)
+	}
+	// Pure fallback when InspectService was constructed without a Translator.
+	cand := strings.TrimSpace(configured)
+	if env != nil && strings.TrimSpace(env["AGENT_HUD_LOCALE"]) != "" {
+		cand = strings.TrimSpace(env["AGENT_HUD_LOCALE"])
+	}
+	if cand == "" || strings.EqualFold(cand, "auto") {
+		if env != nil {
+			for _, k := range []string{"AGENT_HUD_LOCALE", "LC_ALL", "LC_MESSAGES", "LANG"} {
+				if v := strings.TrimSpace(env[k]); v != "" {
+					cand = v
+					break
+				}
+			}
 		}
 	}
-	if len(active) == 0 {
+	if cand == "" || strings.EqualFold(cand, "auto") {
+		return "en"
+	}
+	if idx := strings.IndexAny(cand, ".@"); idx >= 0 {
+		cand = cand[:idx]
+	}
+	cand = strings.ReplaceAll(cand, "_", "-")
+	switch strings.ToLower(cand) {
+	case "c", "posix", "en", "en-us", "en-gb":
+		return "en"
+	case "zh", "zh-cn", "zh-sg", "zh-hans":
+		return "zh-CN"
+	case "zh-tw", "zh-hk", "zh-mo", "zh-hant":
+		return "zh-TW"
+	case "ja", "ja-jp":
+		return "ja"
+	case "ko", "ko-kr":
+		return "ko"
+	default:
+		return cand
+	}
+}
+
+func (s *InspectService) evaluateTelemetry(
+	state *hud.CanonicalState,
+	cols []port.Collector,
+	configCWD string,
+	transcriptRedacted bool,
+	env map[string]string,
+	now time.Time,
+) string {
+	if state == nil {
+		return s.resolveLocaleTag("en", env)
+	}
+	// Restore non-persisted GatewayHost read-only from persisted CostState.BoundChannelHost or allowlisted env URLs
+	// so channelMultipliers pricing matches Render 100% (cleared immediately afterward by RedactExternalDTO).
+	if strings.TrimSpace(state.GatewayHost) == "" {
+		if s.costResolver != nil {
+			if bh := s.costResolver.BoundChannelHost(state.HostID, state.Workspace.SessionID); bh != "" {
+				state.GatewayHost = bh
+			}
+		}
+		if strings.TrimSpace(state.GatewayHost) == "" && len(env) > 0 {
+			state.GatewayHost = extractInspectGatewayHost(env)
+		}
+	}
+	prof, _ := config.PresetProfile("full")
+	var cfgDomainKey, cfgFileHash string
+	if s.cfgStore != nil {
+		if loaded, _, err := s.cfgStore.LoadEffective(configCWD, ""); err == nil || loaded.Preset != "" {
+			prof = loaded
+		}
+		if digester, ok := s.cfgStore.(configDomainDigester); ok {
+			if dk, fh, valid := digester.ConfigDomainDigest(configCWD, ""); valid {
+				cfgDomainKey, cfgFileHash = dk, fh
+			}
+		}
+	}
+	effProfile := config.ResolveForHost(prof, state.HostID)
+	effLocale := ""
+	if s.cfgStore != nil {
+		effLocale = s.resolveLocaleTag(effProfile.Locale, env)
+	}
+
+	var agySteps []hud.AgyStepObservation
+	if !transcriptRedacted && strings.EqualFold(strings.TrimSpace(state.HostID), "agy") && strings.TrimSpace(state.Workspace.TranscriptPath) != "" {
+		for _, c := range cols {
+			if sp, ok := c.(agyStepProvider); ok {
+				if steps := sp.LoadAgySteps(state.Workspace.TranscriptPath); len(steps) > 0 {
+					agySteps = steps
+					break
+				}
+			}
+		}
+	}
+
+	_ = EvaluateTelemetryReadOnly(state, effProfile, TelemetryReadOnlyDeps{
+		CostResolver:    s.costResolver,
+		QuotaSnap:       s.quotaSnap,
+		HookStore:       s.hookStore,
+		AgySteps:        agySteps,
+		ConfigDomainKey: cfgDomainKey,
+		ConfigFileHash:  cfgFileHash,
+	}, now)
+	return effLocale
+}
+
+func extractInspectGatewayHost(env map[string]string) string {
+	for _, key := range []string{"ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "AGY_BASE_URL", "GEMINI_BASE_URL", "GOOGLE_GEMINI_BASE_URL"} {
+		raw := strings.TrimSpace(env[key])
+		if raw == "" {
+			continue
+		}
+		if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
+			return strings.ToLower(strings.TrimSpace(u.Hostname()))
+		}
+	}
+	return ""
+}
+
+func (s *InspectService) supplementState(ctx context.Context, state *hud.CanonicalState, active []port.Collector) {
+	if len(active) == 0 || state == nil {
 		return
 	}
 

@@ -1,5 +1,12 @@
 import { resolveAgentHudBinary } from "./binary.ts";
 import { DaemonClient, type DaemonClientOptions, type DaemonClientStatus, type RenderResult } from "./client.ts";
+import {
+  AGENT_HUD_USAGE,
+  createLifecycleCommandHandler,
+  defaultExecCli,
+  getAgentHudArgumentCompletions,
+  type ExecCliFn,
+} from "./commands.ts";
 import { PiSessionState } from "./state.ts";
 
 export type SurfaceMode = "footer" | "below" | "above" | "off";
@@ -10,48 +17,106 @@ export interface ExtensionClientLike {
     width: number;
     cwd: string;
     payload: Record<string, unknown>;
+    offline?: boolean;
+    gatewayHost?: string;
   }): Promise<RenderResult | null>;
   disconnect(): void;
   resume?(): void;
   reconnect?(): void;
   prewarm?(sessionId: string): void;
+  getLastSessionRevision?(sessionId?: string): {
+    sessionStateRevision: number;
+    sessionSourceGen: number;
+    sessionLeafEntryId: string;
+  } | null;
   isConnected(): boolean;
   getStatus(): DaemonClientStatus;
 }
 
 export interface ExtensionDeps {
   truncateToWidth?: (text: string, maxWidth: number, ellipsis?: string, pad?: boolean) => string;
+  visibleWidth?: (text: string) => number;
   clientFactory?: (opts: DaemonClientOptions) => ExtensionClientLike;
   resolveBinary?: (env?: NodeJS.ProcessEnv) => string | null;
+  execCli?: ExecCliFn;
   env?: NodeJS.ProcessEnv;
 }
 
-const OFFLINE_BINARY_HINT = "agent-hud: binary not found — run /agent-hud or scripts/ensure-binary.sh";
+const OFFLINE_BINARY_HINT = "agent-hud: binary not found — install agent-hud to ~/.local/share/agent-hud/bin/agent-hud or PATH, then run /agent-hud reload";
 const NORMAL_DEBOUNCE_MS = 16;
 const STREAM_THROTTLE_MS = 150;
 const WIDGET_KEY = "agent-hud";
 
 // Strip non-SGR control escapes (CSI cursor/clear, OSC-52, DCS/APC, raw CR/LF) while keeping SGR colors.
 const NON_SGR_ESCAPE_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-ln-z]|\x1b[PX^_][\s\S]*?\x1b\\/g;
+// Strip ALL ANSI terminal escape sequences (SGR + CSI + OSC + DCS/APC) for visibility and plain re-truncation.
+const ALL_ANSI_ESCAPE_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[PX^_][\s\S]*?\x1b\\/g;
+
+const graphemeSegmenter =
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null;
+
+function splitGraphemes(text: string): string[] {
+  if (graphemeSegmenter) {
+    const out: string[] = [];
+    for (const { segment } of graphemeSegmenter.segment(text)) {
+      out.push(segment);
+    }
+    return out;
+  }
+  return Array.from(text);
+}
+
+function stripTerminalEscapes(raw: string): string {
+  return raw.replace(ALL_ANSI_ESCAPE_RE, "");
+}
+
+export function hasVisibleText(raw: string): boolean {
+  const plain = stripTerminalEscapes(raw)
+    .replace(/[\x00-\x1f\x7f]/g, "")
+    .trim();
+  return plain.length > 0;
+}
+
+function graphemeWidth(seg: string): number {
+  if (!seg) return 0;
+  const cp = seg.codePointAt(0) ?? 0;
+  if (cp < 0x20 || (cp >= 0x7f && cp < 0xa0)) return 0;
+  if (seg.includes("\uFE0F") || seg.includes("\u200D")) return 2;
+  if (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    (cp >= 0x2e80 && cp <= 0xa4cf) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f300 && cp <= 0x1faff)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+function fallbackVisibleWidth(text: string): number {
+  const plain = stripTerminalEscapes(text);
+  let w = 0;
+  for (const seg of splitGraphemes(plain)) {
+    w += graphemeWidth(seg);
+  }
+  return w;
+}
 
 function fallbackTruncateToWidth(text: string, maxWidth: number): string {
   if (maxWidth <= 0) return "";
-  const clean = text.replace(/\x1b\[[0-9;]*m/g, "");
+  const clean = stripTerminalEscapes(text);
   let out = "";
   let w = 0;
-  for (const ch of clean) {
-    const cp = ch.codePointAt(0) ?? 0;
-    const cw =
-      (cp >= 0x1100 && cp <= 0x115f) ||
-      (cp >= 0x2e80 && cp <= 0xa4cf) ||
-      (cp >= 0xac00 && cp <= 0xd7a3) ||
-      (cp >= 0xf900 && cp <= 0xfaff) ||
-      (cp >= 0xff00 && cp <= 0xff60) ||
-      (cp >= 0x1f300 && cp <= 0x1faff)
-        ? 2
-        : 1;
+  for (const seg of splitGraphemes(clean)) {
+    const cw = graphemeWidth(seg);
     if (w + cw > maxWidth) break;
-    out += ch;
+    out += seg;
     w += cw;
   }
   return out;
@@ -79,15 +144,30 @@ function sanitizeSingleLine(raw: string): string {
  */
 export function createAgentHudExtension(deps: ExtensionDeps = {}) {
   const truncate = deps.truncateToWidth ?? fallbackTruncateToWidth;
+  const measureWidth = deps.visibleWidth ?? fallbackVisibleWidth;
   const env = deps.env ?? process.env;
   const resolveBin = deps.resolveBinary ?? ((e?: NodeJS.ProcessEnv) => resolveAgentHudBinary(e));
+  const execCli = deps.execCli ?? defaultExecCli;
   const createClient =
     deps.clientFactory ?? ((opts: DaemonClientOptions) => new DaemonClient(opts));
 
   function safeTruncate(line: string, width: number): string {
     if (width <= 0) return "";
     const noNewline = line.replace(/[\r\n]+/g, " ");
-    return truncate(noNewline, width, "");
+    const truncated = truncate(noNewline, width, "");
+    // Final host visibleWidth re-check guard: if segmented SGR across a grapheme cluster
+    // caused truncateToWidth to exceed width, strip all escapes and re-truncate plain graphemes.
+    if (measureWidth(truncated) <= width) {
+      return truncated;
+    }
+    const plain = stripTerminalEscapes(noNewline).replace(/[\x00-\x1f\x7f]/g, "");
+    let acc = "";
+    for (const seg of splitGraphemes(plain)) {
+      const next = acc + seg;
+      if (measureWidth(next) > width) break;
+      acc = next;
+    }
+    return acc;
   }
 
   return function agentHudPiExtension(pi: any): void {
@@ -98,24 +178,150 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
     let client: ExtensionClientLike | null = null;
     let activeTui: any = null;
     let activeFooterData: any = null;
+    let latestCtx: any = null;
 
     let cachedLines: string[] = [];
+    let cachedSurface: SurfaceMode | null = null;
+    let cachedHudNormalHeight: number | undefined = undefined;
+    let cachedHudHasNotice = false;
+
     let lastWidth =
       process.stdout?.isTTY && typeof process.stdout.columns === "number" && process.stdout.columns > 0
         ? process.stdout.columns
         : 120;
+    let lastHeight = 0;
+    let lastSurface: SurfaceMode = surface;
+    let lastHasExtStatus = false;
+    let layoutGeneration = 0;
+
     let renderTimer: ReturnType<typeof setTimeout> | undefined;
+    let expiryTimer: ReturnType<typeof setTimeout> | undefined;
     let inFlight = false;
     let dirty = false;
     let isTuiActive = false;
     let initialRenderPending = false;
     let hasSettledRender = false;
+    let hasValidEmptyFrame = false;
+    let sessionGeneration = 0;
+    let uninstalling = false;
+
+    function detectTerminalHeight(): number {
+      const tuiRows = activeTui?.terminal?.rows;
+      if (typeof tuiRows === "number" && Number.isFinite(tuiRows) && tuiRows > 0) {
+        return Math.floor(tuiRows);
+      }
+      if (process.stdout?.isTTY && typeof process.stdout.rows === "number" && process.stdout.rows > 0) {
+        return Math.floor(process.stdout.rows);
+      }
+      const envLines = Number.parseInt((env.LINES ?? "").trim(), 10);
+      if (Number.isFinite(envLines) && envLines > 0) {
+        return envLines;
+      }
+      return 0;
+    }
+
+    function extractVisibleExtensionStatus(footerData: any): { hasVisible: boolean; line: string } {
+      if (surface !== "footer" || !footerData?.getExtensionStatuses) {
+        return { hasVisible: false, line: "" };
+      }
+      const statusMap: ReadonlyMap<string, string> | undefined = footerData.getExtensionStatuses();
+      if (!statusMap || statusMap.size === 0) {
+        return { hasVisible: false, line: "" };
+      }
+      const parts: string[] = [];
+      for (const rawVal of statusMap.values()) {
+        const cleaned = sanitizeSingleLine(String(rawVal ?? ""));
+        if (cleaned && hasVisibleText(cleaned)) {
+          parts.push(cleaned);
+        }
+      }
+      if (parts.length === 0) {
+        return { hasVisible: false, line: "" };
+      }
+      return { hasVisible: true, line: parts.join(" · ") };
+    }
+
+    function capCachedLinesForSync(lines: string[], height: number, curSurface: SurfaceMode, extRows: number): string[] {
+      if (lines.length === 0) return [];
+      let syncTargetMax = Number.POSITIVE_INFINITY;
+      if (height > 0) {
+        const reserved = curSurface === "footer" ? 6 : 8;
+        const hardMax =
+          height >= 20
+            ? Math.max(1, height - reserved)
+            : Math.max(1, Math.min(Math.max(1, height - reserved), Math.max(1, Math.floor(height / 4))));
+        syncTargetMax = Math.min(syncTargetMax, hardMax);
+      }
+      if (
+        typeof cachedHudNormalHeight === "number" &&
+        cachedHudNormalHeight > 0 &&
+        cachedSurface === curSurface &&
+        (extRows > 0 || cachedHudHasNotice)
+      ) {
+        const stableMax = Math.max(cachedHudNormalHeight, extRows + 1);
+        syncTargetMax = Math.min(syncTargetMax, stableMax);
+      }
+      if (!Number.isFinite(syncTargetMax)) {
+        return lines;
+      }
+      const syncHudCap = Math.max(0, syncTargetMax - extRows);
+      if (lines.length <= syncHudCap) {
+        return lines;
+      }
+      if (syncHudCap === 0) {
+        return [];
+      }
+
+      const work = [...lines];
+      // 1. Strip leading paddingTop blank lines first.
+      while (work.length > syncHudCap && work.length > 0 && !hasVisibleText(work[0]!)) {
+        work.shift();
+      }
+      // 2. Strip internal rowGap blank lines next.
+      for (let i = work.length - 1; i >= 0 && work.length > syncHudCap; i--) {
+        if (!hasVisibleText(work[i]!)) {
+          work.splice(i, 1);
+        }
+      }
+      if (work.length <= syncHudCap) {
+        return work;
+      }
+      // 3. Truncate body rows while keeping trailing Notice when syncHudCap >= 2 && cachedHudHasNotice.
+      if (syncHudCap === 1) {
+        return [work[0]!];
+      }
+      if (syncHudCap >= 2 && cachedHudHasNotice && work.length >= 2) {
+        return [...work.slice(0, syncHudCap - 1), work[work.length - 1]!];
+      }
+      return work.slice(0, syncHudCap);
+    }
 
     function clearTimer(): void {
       if (renderTimer !== undefined) {
         clearTimeout(renderTimer);
         renderTimer = undefined;
       }
+    }
+
+    function clearExpiryTimer(): void {
+      if (expiryTimer !== undefined) {
+        clearTimeout(expiryTimer);
+        expiryTimer = undefined;
+      }
+    }
+
+    function scheduleExpiryRedraw(nextExpiryUnixMs: number, gen: number): void {
+      clearExpiryTimer();
+      if (!nextExpiryUnixMs || nextExpiryUnixMs <= 0 || uninstalling || !isTuiActive || surface === "off") {
+        return;
+      }
+      const delayMs = Math.max(10, nextExpiryUnixMs - Date.now() + 20);
+      expiryTimer = setTimeout(() => {
+        expiryTimer = undefined;
+        if (gen !== sessionGeneration || uninstalling || !isTuiActive || surface === "off") return;
+        scheduleRender(0);
+      }, delayMs);
+      expiryTimer.unref?.();
     }
 
     function resolveBinaryOnce(): string | null {
@@ -127,7 +333,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
     }
 
     function ensureClient(): ExtensionClientLike | null {
-      if (surface === "off" || !isTuiActive) return null;
+      if (uninstalling || surface === "off" || !isTuiActive) return null;
       if (!binaryPath) return null;
       if (!client) {
         client = createClient({ binaryPath, env });
@@ -137,6 +343,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
 
     function disconnectClient(): void {
       clearTimer();
+      clearExpiryTimer();
       dirty = false;
       if (client) {
         client.disconnect();
@@ -144,7 +351,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
     }
 
     function scheduleRender(delayMs = NORMAL_DEBOUNCE_MS): void {
-      if (!isTuiActive || surface === "off" || !binaryPath) return;
+      if (uninstalling || !isTuiActive || surface === "off" || !binaryPath) return;
 
       if (inFlight) {
         dirty = true;
@@ -161,7 +368,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
     }
 
     async function dispatchRender(): Promise<void> {
-      if (!isTuiActive || surface === "off" || !binaryPath) return;
+      if (uninstalling || !isTuiActive || surface === "off" || !binaryPath) return;
       const c = ensureClient();
       if (!c) return;
 
@@ -172,32 +379,83 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
       inFlight = true;
       dirty = false;
 
+      const reqGen = sessionGeneration;
+      const reqLayoutGen = layoutGeneration;
+      const reqSurface = surface;
       const reqWidth = lastWidth > 0 ? lastWidth : 120;
-      const gitBranch = activeFooterData?.getGitBranch?.() ?? null;
-      const payload = state.toPayload(reqWidth, gitBranch);
+      const reqHeight = detectTerminalHeight();
+      const extStatus = extractVisibleExtensionStatus(activeFooterData);
+      lastHeight = reqHeight;
+      lastSurface = reqSurface;
+      lastHasExtStatus = extStatus.hasVisible;
 
+      const helloRev = c.getLastSessionRevision?.(state.sessionId);
+      if (helloRev) {
+        state.syncDaemonSessionRevision(
+          helloRev.sessionStateRevision,
+          helloRev.sessionSourceGen,
+          helloRev.sessionLeafEntryId,
+          latestCtx,
+        );
+      }
+      const gitBranch = activeFooterData?.getGitBranch?.() ?? null;
+      const payload = state.toPayload(reqWidth, gitBranch, {
+        surface: reqSurface,
+        terminalHeight: reqHeight,
+        hasExtensionStatus: extStatus.hasVisible,
+      });
+
+      let supersededByLayoutGen = false;
       try {
         const res = await c.render({
           sessionId: state.sessionId,
           width: reqWidth,
           cwd: state.cwd,
           payload,
+          gatewayHost: state.gatewayHost || undefined,
         });
+        // Drop late responses from a previous session, stale layout quad generation, reload, or /agent-hud off.
+        if (uninstalling || reqGen !== sessionGeneration || !isTuiActive || surface === "off") {
+          return;
+        }
+        if (reqLayoutGen !== layoutGeneration) {
+          supersededByLayoutGen = true;
+          dirty = true;
+          return;
+        }
         initialRenderPending = false;
         hasSettledRender = true;
-        if (res && res.ok && res.lines.length > 0) {
+        if (res && res.ok) {
+          if (typeof res.sessionStateRevision === "number" && res.sessionStateRevision > 0) {
+            state.syncDaemonSessionRevision(
+              res.sessionStateRevision,
+              res.sessionSourceGen ?? 0,
+              res.sessionLeafEntryId ?? "",
+              latestCtx,
+            );
+          }
           cachedLines = res.lines;
+          cachedSurface = reqSurface;
+          cachedHudNormalHeight = typeof res.hudNormalHeight === "number" ? res.hudNormalHeight : undefined;
+          cachedHudHasNotice = Boolean(res.hudHasNotice);
+          hasValidEmptyFrame = res.lines.length === 0;
+          scheduleExpiryRedraw(res.nextActivityExpiryUnixMs ?? 0, reqGen);
           activeTui?.requestRender?.();
         } else if (cachedLines.length === 0) {
+          hasValidEmptyFrame = false;
           // Trigger repaint so offline modelLabel fallback appears cleanly if initial render failed.
           activeTui?.requestRender?.();
         }
       } finally {
-        initialRenderPending = false;
-        inFlight = false;
-        if (dirty && isTuiActive && surface !== "off") {
-          dirty = false;
-          scheduleRender(NORMAL_DEBOUNCE_MS);
+        if (reqGen === sessionGeneration) {
+          if (!supersededByLayoutGen || !isTuiActive || surface === "off") {
+            initialRenderPending = false;
+          }
+          inFlight = false;
+          if (dirty && !uninstalling && isTuiActive && surface !== "off") {
+            dirty = false;
+            scheduleRender(NORMAL_DEBOUNCE_MS);
+          }
         }
       }
     }
@@ -208,35 +466,39 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
         lastWidth = width;
         return [safeTruncate(OFFLINE_BINARY_HINT, width)];
       }
-      if (width !== lastWidth) {
+      const curHeight = detectTerminalHeight();
+      const extStatus = extractVisibleExtensionStatus(footerData);
+      const extRows = extStatus.hasVisible ? 1 : 0;
+
+      if (
+        width !== lastWidth ||
+        curHeight !== lastHeight ||
+        surface !== lastSurface ||
+        extStatus.hasVisible !== lastHasExtStatus
+      ) {
         lastWidth = width;
+        lastHeight = curHeight;
+        lastSurface = surface;
+        lastHasExtStatus = extStatus.hasVisible;
+        layoutGeneration++;
         scheduleRender(NORMAL_DEBOUNCE_MS);
       }
 
+      const cappedHudLines = capCachedLinesForSync(cachedLines, curHeight, surface, extRows);
       const out: string[] = [];
-      for (const line of cachedLines) {
+      for (const line of cappedHudLines) {
         out.push(safeTruncate(line, width));
       }
 
-      // In footer mode, pass through third-party extension setStatus entries on one sanitized clamped line.
-      if (surface === "footer" && footerData?.getExtensionStatuses) {
-        const statusMap: ReadonlyMap<string, string> | undefined = footerData.getExtensionStatuses();
-        if (statusMap && statusMap.size > 0) {
-          const parts: string[] = [];
-          for (const rawVal of statusMap.values()) {
-            const cleaned = sanitizeSingleLine(String(rawVal ?? ""));
-            if (cleaned) parts.push(cleaned);
-          }
-          if (parts.length > 0) {
-            out.push(safeTruncate(parts.join(" · "), width));
-          }
-        }
+      // Independently append visible third-party extension setStatus line (SGR-only blank statuses ignored).
+      if (extStatus.hasVisible) {
+        out.push(safeTruncate(extStatus.line, width));
       }
 
       if (out.length === 0) {
         // Avoid flashing a 1-line placeholder while the initial multi-row daemon render is in-flight;
-        // once the first response arrives, all rows paint atomically together in one frame.
-        if (initialRenderPending && !hasSettledRender) {
+        // also honor a valid empty frame ({ok:true, lines:[]}) by keeping rendered lines empty.
+        if ((initialRenderPending && !hasSettledRender) || hasValidEmptyFrame) {
           return [];
         }
         const modelLabel = state.model.displayName || state.model.id || "agent-hud";
@@ -247,8 +509,14 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
 
     function mountSurface(ctx: any): void {
       if (!ctx?.ui || ctx.mode !== "tui") return;
+      if (uninstalling && surface !== "off") return;
 
       if (surface === "off") {
+        sessionGeneration++;
+        inFlight = false;
+        dirty = false;
+        initialRenderPending = false;
+        hasValidEmptyFrame = false;
         disconnectClient();
         activeFooterData = null;
         activeTui = null;
@@ -322,10 +590,86 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
       }
     }
 
-    // ── Slash command: /agent-hud [footer|below|above|off|status|reload] ──
+    function performReload(ctx: any): void {
+      if (uninstalling) return;
+      sessionGeneration++;
+      layoutGeneration++;
+      cachedLines = [];
+      cachedSurface = null;
+      cachedHudNormalHeight = undefined;
+      cachedHudHasNotice = false;
+      hasValidEmptyFrame = false;
+      inFlight = false;
+      disconnectClient();
+      client = null;
+      binaryResolved = false;
+      binaryPath = null;
+      if (ctx?.mode === "tui") {
+        isTuiActive = true;
+        state.hydrateFromContext(ctx, pi);
+        mountSurface(ctx);
+      }
+    }
+
+    function applySurfaceMode(next: SurfaceMode, ctx: any): void {
+      if (uninstalling) return;
+      surface = next;
+      layoutGeneration++;
+      if (ctx?.mode === "tui") {
+        isTuiActive = true;
+        mountSurface(ctx);
+      }
+      ctx?.ui?.notify?.(`agent-hud surface set to ${surface}`, "info");
+    }
+
+    function beginUninstall(ctx: any): boolean {
+      if (uninstalling) return false;
+      uninstalling = true;
+      surface = "off";
+      sessionGeneration++;
+      layoutGeneration++;
+      cachedLines = [];
+      cachedSurface = null;
+      cachedHudNormalHeight = undefined;
+      cachedHudHasNotice = false;
+      hasValidEmptyFrame = false;
+      inFlight = false;
+      dirty = false;
+      initialRenderPending = false;
+      disconnectClient();
+      client = null;
+      activeFooterData = null;
+      activeTui = null;
+      ctx?.ui?.setWidget?.(WIDGET_KEY, undefined);
+      ctx?.ui?.setFooter?.(undefined);
+      return true;
+    }
+
+    function endUninstall(): void {
+      uninstalling = false;
+    }
+
+    const lifecycleHandler = createLifecycleCommandHandler({
+      env,
+      resolveBinary: () => resolveBin(env),
+      execCli,
+      getSurface: () => surface,
+      setSurface: applySurfaceMode,
+      reloadHud: performReload,
+      isUninstalling: () => uninstalling,
+      beginUninstall,
+      endUninstall,
+    });
+
+    // ── Slash command: /agent-hud [init|config|doctor|uninstall|sync|footer|below|above|off|status|reload] ──
     pi.registerCommand?.("agent-hud", {
-      description: "Control agent-hud surface (footer|below|above|off|status|reload)",
+      description: "Manage agent-hud lifecycle and surface (init|config|doctor|uninstall|sync|footer|below|above|off|status|reload)",
+      getArgumentCompletions: getAgentHudArgumentCompletions,
       handler: async (rawArgs: string, ctx: any) => {
+        if (uninstalling) {
+          ctx?.ui?.notify?.("agent-hud uninstall is in progress; please wait until it finishes.", "warning");
+          return;
+        }
         const arg = (rawArgs ?? "").trim().toLowerCase();
         if (arg === "status") {
           const st = client?.getStatus();
@@ -336,43 +680,55 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
           return;
         }
         if (arg === "reload") {
-          disconnectClient();
-          client = null;
-          binaryResolved = false;
-          binaryPath = null;
-          if (ctx?.mode === "tui") {
-            isTuiActive = true;
-            state.hydrateFromContext(ctx, pi);
-            mountSurface(ctx);
-          }
+          performReload(ctx);
           ctx?.ui?.notify?.("agent-hud reloaded", "info");
           return;
         }
         if (arg === "footer" || arg === "below" || arg === "above" || arg === "off") {
-          surface = arg;
-          if (ctx?.mode === "tui") {
-            isTuiActive = true;
-            mountSurface(ctx);
-          }
-          ctx?.ui?.notify?.(`agent-hud surface set to ${surface}`, "info");
+          applySurfaceMode(arg, ctx);
           return;
         }
-        ctx?.ui?.notify?.("Usage: /agent-hud <footer|below|above|off|status|reload>", "info");
+        if (arg === "" || arg === "init" || arg === "config" || arg === "doctor" || arg === "sync" || arg === "uninstall") {
+          await lifecycleHandler(arg, ctx);
+          return;
+        }
+        ctx?.ui?.notify?.(AGENT_HUD_USAGE, "info");
       },
     });
 
     // ── Lifecycle Events (NOTE: intentionally NEVER subscribes to mcp_servers_change) ──
     pi.on("session_start", (_event: any, ctx: any) => {
+      sessionGeneration++;
+      layoutGeneration++;
+      cachedLines = [];
+      cachedSurface = null;
+      cachedHudNormalHeight = undefined;
+      cachedHudHasNotice = false;
+      hasValidEmptyFrame = false;
+      inFlight = false;
+      clearTimer();
+      clearExpiryTimer();
+      if (uninstalling) {
+        surface = "off";
+        isTuiActive = false;
+        return;
+      }
       if (ctx?.mode !== "tui") {
         isTuiActive = false;
         return;
       }
       isTuiActive = true;
+      latestCtx = ctx;
       state.resetForSession(ctx, pi);
       mountSurface(ctx);
     });
 
     pi.on("session_shutdown", () => {
+      sessionGeneration++;
+      inFlight = false;
+      dirty = false;
+      initialRenderPending = false;
+      hasValidEmptyFrame = false;
       isTuiActive = false;
       disconnectClient();
     });
@@ -385,6 +741,10 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
 
     pi.on("session_tree", (_event: any, ctx: any) => {
       if (!isTuiActive) return;
+      sessionGeneration++;
+      inFlight = false;
+      clearTimer();
+      latestCtx = ctx;
       state.hydrateFromContext(ctx, pi);
       scheduleRender(NORMAL_DEBOUNCE_MS);
     });
@@ -422,7 +782,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
 
     pi.on("after_provider_response", (event: any) => {
       if (!isTuiActive) return;
-      state.onProviderResponse(Number(event?.status ?? 0), event?.headers ?? {});
+      state.onProviderResponse(Number(event?.status ?? 0), event?.headers ?? {}, event?.url ?? event?.gatewayHost);
       scheduleRender(NORMAL_DEBOUNCE_MS);
     });
 
@@ -436,6 +796,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
 
     pi.on("agent_end", (_event: any, ctx: any) => {
       if (!isTuiActive) return;
+      state.onAgentEnd();
       state.refreshUsageFromBranch(ctx);
       state.refreshContextUsage(ctx);
       scheduleRender(NORMAL_DEBOUNCE_MS);
@@ -451,6 +812,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
 
     pi.on("turn_start", (_event: any, ctx: any) => {
       if (!isTuiActive) return;
+      state.onTurnStart();
       state.refreshMcpReadOnly(pi);
       state.refreshContextUsage(ctx);
       scheduleRender(NORMAL_DEBOUNCE_MS);
@@ -471,7 +833,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
 
     pi.on("message_update", (event: any) => {
       if (!isTuiActive) return;
-      if (state.onMessageUpdate(event?.message?.role, event?.assistantMessageEvent)) {
+      if (state.onMessageUpdate(event?.message?.role, event?.assistantMessageEvent, event?.message)) {
         scheduleRender(STREAM_THROTTLE_MS);
       }
     });

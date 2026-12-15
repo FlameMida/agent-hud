@@ -9,8 +9,18 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="${AGENT_HUD_REPO_ROOT:-$(dirname -- "$SCRIPT_DIR")}"
 VERSION="${AGENT_HUD_VERSION:-1.0.0}"
 DATA_DIR="${AGENT_HUD_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/agent-hud}"
+if [ -z "$DATA_DIR" ]; then
+  echo "agent-hud: refusing to install binary — data directory is empty" >&2
+  exit 1
+fi
+if [ -e "${DATA_DIR}/.git" ] || [ -e "${DATA_DIR}/go.mod" ] || [ -e "${DATA_DIR}/Makefile" ]; then
+  echo "agent-hud: refusing to install binary into repository checkout directory (${DATA_DIR})" >&2
+  exit 1
+fi
 BIN_DIR="${DATA_DIR}/bin"
 TARGET_BIN="${BIN_DIR}/agent-hud"
+LOCK_FILE="${BIN_DIR}/agent-hud.lock"
+META_FILE="${BIN_DIR}/.agent-hud-managed.json"
 FORCE="${AGENT_HUD_FORCE:-0}"
 
 DEFAULT_MIRRORS="https://gh-proxy.com https://ghfast.top"
@@ -287,12 +297,69 @@ mkdir -p "$BIN_DIR"
 chmod 700 "$DATA_DIR" "$BIN_DIR" 2>/dev/null || true
 
 TMP_BIN="${BIN_DIR}/.agent-hud.tmp.$$"
+TMP_META="${BIN_DIR}/.agent-hud.meta.$$"
 TMP_DL="${BIN_DIR}/.agent-hud.dl.$$"
 TMP_EXTRACT="${BIN_DIR}/.agent-hud.extract.$$"
+LOCK_HELD=0
 cleanup() {
-  rm -rf "$TMP_BIN" "$TMP_DL" "$TMP_EXTRACT"
+  rm -rf "$TMP_BIN" "$TMP_META" "$TMP_DL" "$TMP_EXTRACT"
+  if [ "${LOCK_HELD:-0}" = "1" ]; then
+    cur_lock="$(cat "$LOCK_FILE" 2>/dev/null || true)"
+    if [ "$cur_lock" = "pid=$$" ]; then
+      rm -f "$LOCK_FILE"
+    fi
+    LOCK_HELD=0
+  fi
 }
 trap cleanup EXIT INT TERM
+
+acquire_publish_lock() {
+  attempt=0
+  max_attempts=5
+  while [ "$attempt" -lt "$max_attempts" ]; do
+    attempt=$((attempt + 1))
+    if (set -C; printf 'pid=%s\n' "$$" > "$LOCK_FILE") 2>/dev/null; then
+      LOCK_HELD=1
+      return 0
+    fi
+    if [ -f "$LOCK_FILE" ] && [ ! -L "$LOCK_FILE" ]; then
+      raw_tok="$(tr -d ' \t\r\n' < "$LOCK_FILE" 2>/dev/null || true)"
+      pid_part="${raw_tok#pid=}"
+      pid_part="${pid_part%%-*}"
+      if is_nonneg_int "$pid_part" && [ "$pid_part" -gt 0 ]; then
+        if ! kill -0 "$pid_part" 2>/dev/null && ! ps -p "$pid_part" >/dev/null 2>&1; then
+          cur_tok="$(tr -d ' \t\r\n' < "$LOCK_FILE" 2>/dev/null || true)"
+          if [ "$cur_tok" = "$raw_tok" ]; then
+            rm -f "$LOCK_FILE"
+            continue
+          fi
+        fi
+      fi
+    fi
+    if [ "$attempt" -lt "$max_attempts" ]; then
+      sleep 0.1 2>/dev/null || sleep 1
+    fi
+  done
+  echo "agent-hud: another binary install/uninstall holds ${LOCK_FILE}" >&2
+  return 1
+}
+
+publish_binary() {
+  src="$1"
+  acquire_publish_lock || return 1
+  chmod 700 "$src"
+  final_sha="$(sha256_file "$src" | tr 'A-F' 'a-f')" || return 1
+  if [ -z "$final_sha" ]; then
+    echo "agent-hud: failed to compute SHA-256 before publish" >&2
+    return 1
+  fi
+  now_unix="$(date +%s)"
+  mv -f "$src" "$TARGET_BIN"
+  printf '{"schemaVersion":1,"binaryName":"agent-hud","sha256":"%s","installedAtUnix":%s}\n' "$final_sha" "$now_unix" > "$TMP_META"
+  chmod 600 "$TMP_META"
+  mv -f "$TMP_META" "$META_FILE"
+  return 0
+}
 
 EXPECTED_BIN_SHA="${AGENT_HUD_EXPECTED_SHA256:-$(lookup_builtin_sha256 "$VERSION" "$OS" "$ARCH")}"
 EXPECTED_ARCHIVE_SHA="${AGENT_HUD_EXPECTED_ARCHIVE_SHA256:-$(lookup_builtin_archive_sha256 "$VERSION" "$OS" "$ARCH")}"
@@ -305,8 +372,9 @@ if [ -z "${AGENT_HUD_DOWNLOAD_URL:-}" ] && [ -z "${AGENT_HUD_DOWNLOAD_URLS:-}" ]
     if [ -n "$EXPECTED_BIN_SHA" ] && ! verify_sha256_required "$TMP_BIN" "$EXPECTED_BIN_SHA" "$NPM_CAND"; then
       exit 1
     fi
-    chmod 700 "$TMP_BIN"
-    mv -f "$TMP_BIN" "$TARGET_BIN"
+    if ! publish_binary "$TMP_BIN"; then
+      exit 1
+    fi
     printf '%s\n' "$TARGET_BIN"
     exit 0
   fi
@@ -378,8 +446,9 @@ for url in $CANDIDATE_URLS; do
     ver_rc=0
     verify_and_stage_download "$url" "$TMP_DL" || ver_rc=$?
     if [ "$ver_rc" -eq 0 ]; then
-      chmod 700 "$TMP_BIN"
-      mv -f "$TMP_BIN" "$TARGET_BIN"
+      if ! publish_binary "$TMP_BIN"; then
+        exit 1
+      fi
       printf '%s\n' "$TARGET_BIN"
       exit 0
     elif [ "$ver_rc" -eq 3 ]; then
@@ -415,8 +484,9 @@ if command -v go >/dev/null 2>&1 && [ -f "${REPO_ROOT}/go.mod" ] && [ -d "${REPO
       -ldflags "-s -w -X github.com/FlameMida/agent-hud/internal/adapter/inbound/cli.Version=${VERSION}" \
       -o "$TMP_BIN" ./cmd/agent-hud
   )
-  chmod 700 "$TMP_BIN"
-  mv -f "$TMP_BIN" "$TARGET_BIN"
+  if ! publish_binary "$TMP_BIN"; then
+    exit 1
+  fi
   printf '%s\n' "$TARGET_BIN"
   exit 0
 fi

@@ -434,3 +434,286 @@ test("首次渲染期间原子等待不闪烁单行占位，响应到达后一�
   assert.match(fallbackLines[0], /Sonnet 4/);
   await hostFail.emit("session_shutdown", { reason: "quit" });
 });
+
+test("Phase 3: height sync capping, SGR visibleWidth guard, blank SGR setStatus, and empty frame clear", async () => {
+  // 1. Height 24 -> 8 (IPC delayed/failed): sync render immediately strips paddingTop and caps <= 2 lines.
+  {
+    let reqCount = 0;
+    const host = makeMockPiHost("tui");
+    let termRows = 24;
+    const tui = {
+      terminal: {
+        get rows() {
+          return termRows;
+        },
+      },
+      requestRender() {},
+    };
+    host.ctx.ui.setFooter = (factory: any) => {
+      (host as any)._f = factory
+        ? factory(tui, {}, {
+            getGitBranch: () => "main",
+            getExtensionStatuses: () => host.extStatuses,
+            onBranchChange: () => () => {},
+          })
+        : undefined;
+    };
+
+    const client = {
+      async render(req: any) {
+        reqCount++;
+        if (reqCount === 1) {
+          return {
+            ok: true,
+            width: req.width,
+            elapsedMs: 1,
+            lines: ["", "Row0", "Row1", "Row2"],
+            hudNormalHeight: 4,
+            hudHasNotice: false,
+          };
+        }
+        return await new Promise(() => {});
+      },
+      disconnect() {},
+      isConnected: () => true,
+      getStatus: () => ({ connected: true, socketPath: "/tmp/s", version: "2.0.0", pid: 1, binaryMissing: false }),
+    };
+
+    const ext = createAgentHudExtension({
+      truncateToWidth: testTruncateToWidth,
+      visibleWidth,
+      clientFactory: () => client,
+      resolveBinary: () => "/bin/agent-hud",
+    });
+    ext(host.pi);
+    await host.emit("session_start", { reason: "startup" });
+    await new Promise((r) => setTimeout(r, 30));
+    const footer = (host as any)._f;
+    assert.equal(footer.render(120).length, 4);
+
+    // Sudden height drop 24 -> 8 while IPC is stalled: sync render MUST immediately cap <= 2 lines and strip leading blank!
+    termRows = 8;
+    const shrunk: string[] = footer.render(120);
+    assert.ok(shrunk.length <= 2, `height 24->8 sync lines must be <= 2, got ${shrunk.length}: ${JSON.stringify(shrunk)}`);
+    assert.notEqual(shrunk[0], "", "leading paddingTop blank line must be stripped first");
+    await host.emit("session_shutdown", { reason: "quit" });
+  }
+
+  // 2. Height 8 -> 24 with extRows=1: Scenario A (hudNormalHeight=2 -> syncHudCap=1) vs Scenario B (hudNormalHeight=3 -> syncHudCap=2)
+  //    vs legacy daemon omitting hudNormalHeight (falls back to hard cap).
+  for (const scenario of [
+    { name: "hudNormalHeight=2 -> cap=1", hudNormalHeight: 2, wantHudLines: ["R0"] },
+    { name: "hudNormalHeight=3 -> cap=2", hudNormalHeight: 3, wantHudLines: ["R0", "R1"] },
+    { name: "legacy missing hudNormalHeight -> hard cap", hudNormalHeight: undefined, wantHudLines: ["R0", "R1"] },
+  ]) {
+    let termRows = 8;
+    let firstDone = false;
+    const host = makeMockPiHost("tui");
+    const tui = {
+      terminal: {
+        get rows() {
+          return termRows;
+        },
+      },
+      requestRender() {},
+    };
+    host.ctx.ui.setFooter = (factory: any) => {
+      (host as any)._f = factory
+        ? factory(tui, {}, {
+            getGitBranch: () => "main",
+            getExtensionStatuses: () => host.extStatuses,
+            onBranchChange: () => () => {},
+          })
+        : undefined;
+    };
+    const client = {
+      async render(req: any) {
+        if (!firstDone) {
+          firstDone = true;
+          const res: any = { ok: true, width: req.width, elapsedMs: 1, lines: ["R0", "R1"] };
+          if (scenario.hudNormalHeight !== undefined) {
+            res.hudNormalHeight = scenario.hudNormalHeight;
+            res.hudHasNotice = false;
+          }
+          return res;
+        }
+        return await new Promise(() => {});
+      },
+      disconnect() {},
+      isConnected: () => true,
+      getStatus: () => ({ connected: true, socketPath: "/tmp/s", version: "2.0.0", pid: 1, binaryMissing: false }),
+    };
+    const ext = createAgentHudExtension({
+      truncateToWidth: testTruncateToWidth,
+      visibleWidth,
+      clientFactory: () => client,
+      resolveBinary: () => "/bin/agent-hud",
+    });
+    ext(host.pi);
+    await host.emit("session_start", { reason: "startup" });
+    await new Promise((r) => setTimeout(r, 30));
+    const footer = (host as any)._f;
+
+    termRows = 24;
+    host.extStatuses.set("ext", "EXT_VISIBLE");
+    const out: string[] = footer.render(120);
+    assert.deepEqual(out, [...scenario.wantHudLines, "EXT_VISIBLE"], scenario.name);
+    await host.emit("session_shutdown", { reason: "quit" });
+  }
+
+  // 3. Width shrink 10 -> 9 with segmented SGR cross-grapheme text (● READY + ⚠ + \x1b[0m\uFE0FZ)
+  //    on BOTH HUD line and third-party setStatus: host visibleWidth guard strips escapes & re-truncates strictly <= 9.
+  {
+    const graphemeHostVisibleWidth = (line: string): number => {
+      const plain = line.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
+      const seg = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+      let w = 0;
+      for (const { segment } of seg.segment(plain)) {
+        if (segment.includes("\uFE0F")) {
+          w += 2;
+        } else {
+          w += charWidth(segment.codePointAt(0) ?? 0);
+        }
+      }
+      return w;
+    };
+    const buggyHostTruncate = (line: string, maxWidth: number): string => {
+      if (maxWidth === 9 && line.includes("\uFE0F")) {
+        return line; // simulates segmented SGR cross-grapheme overrun (10 > 9)
+      }
+      return testTruncateToWidth(line, maxWidth, "");
+    };
+
+    const sgrSplitLine = "● READY\x1b[33m⚠\x1b[0m\uFE0FZ";
+    const host = makeMockPiHost("tui");
+    host.extStatuses.set("sgr", sgrSplitLine);
+
+    const client = {
+      async render(req: any) {
+        return { ok: true, width: req.width, elapsedMs: 1, lines: [sgrSplitLine] };
+      },
+      disconnect() {},
+      isConnected: () => true,
+      getStatus: () => ({ connected: true, socketPath: "/tmp/s", version: "2.0.0", pid: 1, binaryMissing: false }),
+    };
+    const ext = createAgentHudExtension({
+      truncateToWidth: buggyHostTruncate,
+      visibleWidth: graphemeHostVisibleWidth,
+      clientFactory: () => client,
+      resolveBinary: () => "/bin/agent-hud",
+    });
+    ext(host.pi);
+    await host.emit("session_start", { reason: "startup" });
+    await new Promise((r) => setTimeout(r, 30));
+    const footer = host.getFooter().instance;
+    const lines9: string[] = footer.render(9);
+    assert.equal(lines9.length, 2, "expected HUD line + setStatus line");
+    for (const l of lines9) {
+      const w = graphemeHostVisibleWidth(l);
+      assert.ok(w <= 9, `visibleWidth guard failed: width=${w} > 9 for ${JSON.stringify(l)}`);
+    }
+    await host.emit("session_shutdown", { reason: "quit" });
+  }
+
+  // 4 & 5. SGR color-only blank setStatus is ignored (neither rendered nor sets has_extension_status),
+  //        and {ok:true, lines:[]} clears HUD while preserving independent visible setStatus.
+  {
+    const seenPayloads: any[] = [];
+    let returnEmpty = false;
+    const host = makeMockPiHost("tui");
+    host.extStatuses.set("blank", "\x1b[32m   \x1b[0m");
+
+    const client = {
+      async render(req: any) {
+        seenPayloads.push(req.payload);
+        return {
+          ok: true,
+          width: req.width,
+          elapsedMs: 1,
+          lines: returnEmpty ? [] : ["HUD_ROW_0"],
+        };
+      },
+      disconnect() {},
+      isConnected: () => true,
+      getStatus: () => ({ connected: true, socketPath: "/tmp/s", version: "2.0.0", pid: 1, binaryMissing: false }),
+    };
+
+    const ext = createAgentHudExtension({
+      truncateToWidth: testTruncateToWidth,
+      visibleWidth,
+      clientFactory: () => client,
+      resolveBinary: () => "/bin/agent-hud",
+    });
+    ext(host.pi);
+    await host.emit("session_start", { reason: "startup" });
+    await new Promise((r) => setTimeout(r, 30));
+    const footer = host.getFooter().instance;
+    const linesWithBlankExt: string[] = footer.render(100);
+    assert.deepEqual(linesWithBlankExt, ["HUD_ROW_0"], "SGR color-only blank setStatus must NOT be rendered");
+    assert.equal(seenPayloads[0]?.has_extension_status, false, "SGR blank setStatus must NOT set has_extension_status=true");
+
+    returnEmpty = true;
+    host.extStatuses.set("real", "\x1b[36mLIVE_STATUS\x1b[0m");
+    footer.render(100);
+    await new Promise((r) => setTimeout(r, 40));
+    const linesEmptyHudWithExt: string[] = footer.render(100);
+    assert.equal(linesEmptyHudWithExt.length, 1, "{ok:true, lines:[]} clears HUD while preserving visible setStatus");
+    assert.match(linesEmptyHudWithExt[0]!, /LIVE_STATUS/);
+    assert.equal(seenPayloads.at(-1)?.has_extension_status, true, "visible setStatus must report has_extension_status=true");
+    await host.emit("session_shutdown", { reason: "quit" });
+  }
+
+  // 5. Initial render superseded mid-flight by layoutGeneration bump must NOT flash modelLabel fallback before retry lands.
+  {
+    let reqCount = 0;
+    let resolveFirst!: (val: any) => void;
+    let resolveSecond!: (val: any) => void;
+    const host = makeMockPiHost("tui");
+    const client = {
+      async render() {
+        reqCount++;
+        if (reqCount === 1) {
+          return await new Promise((r) => {
+            resolveFirst = r;
+          });
+        }
+        return await new Promise((r) => {
+          resolveSecond = r;
+        });
+      },
+      disconnect() {},
+      isConnected: () => true,
+      getStatus: () => ({ connected: true, socketPath: "/tmp/s", version: "2.0.0", pid: 1, binaryMissing: false }),
+    };
+
+    const ext = createAgentHudExtension({
+      truncateToWidth: testTruncateToWidth,
+      visibleWidth,
+      clientFactory: () => client,
+      resolveBinary: () => "/bin/agent-hud",
+    });
+    ext(host.pi);
+    await host.emit("session_start", { reason: "startup" });
+    await new Promise((r) => setTimeout(r, 15));
+    const footer = host.getFooter().instance;
+    // Trigger width change while first IPC render is in flight (bumps layoutGeneration).
+    assert.deepEqual(footer.render(100), [], "initial pending render returns [] before first settle");
+    assert.deepEqual(footer.render(90), [], "layoutGeneration bump while first render in flight keeps []");
+
+    // Resolve stale first response -> must be discarded AND keep initialRenderPending=true (no modelLabel flash).
+    resolveFirst({ ok: true, width: 100, elapsedMs: 1, lines: ["STALE_100"] });
+    await new Promise((r) => setTimeout(r, 5));
+    assert.deepEqual(
+      footer.render(90),
+      [],
+      "superseded initial render must NOT flash modelLabel fallback before rescheduled render lands",
+    );
+
+    // Wait for rescheduled render to start and resolve it.
+    await new Promise((r) => setTimeout(r, 40));
+    resolveSecond({ ok: true, width: 90, elapsedMs: 1, lines: ["FRESH_90"] });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(footer.render(90), ["FRESH_90"]);
+    await host.emit("session_shutdown", { reason: "quit" });
+  }
+});

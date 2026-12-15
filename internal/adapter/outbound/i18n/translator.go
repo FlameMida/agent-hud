@@ -10,24 +10,64 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 //go:embed locales/*.json
 var embeddedLocales embed.FS
 
+type catalogSnapshot struct {
+	catalogs map[string]map[string]string
+	loaded   map[string]bool
+}
+
+func cloneCatalogSnapshot(src *catalogSnapshot) *catalogSnapshot {
+	if src == nil {
+		return &catalogSnapshot{
+			catalogs: make(map[string]map[string]string, 2),
+			loaded:   make(map[string]bool, 2),
+		}
+	}
+	cats := make(map[string]map[string]string, len(src.catalogs)+1)
+	for k, v := range src.catalogs {
+		cats[k] = v
+	}
+	loaded := make(map[string]bool, len(src.loaded)+1)
+	for k, v := range src.loaded {
+		loaded[k] = v
+	}
+	return &catalogSnapshot{
+		catalogs: cats,
+		loaded:   loaded,
+	}
+}
+
 // EmbedTranslator serves embedded 5-language catalogs with optional external JSON overrides.
-// Catalog JSON files are parsed lazily per requested locale to keep one-shot render startup sub-millisecond.
+// Catalog JSON files are parsed lazily per requested locale outside any mutex and published
+// via atomic.Pointer immutable snapshots so lock-free MemoryOnlyView reads never block or hit disk.
 type EmbedTranslator struct {
-	mu            sync.RWMutex
-	catalogs      map[string]map[string]string
-	loaded        map[string]bool
+	mu            sync.Mutex
+	snap          atomic.Pointer[catalogSnapshot]
+	embSnap       atomic.Pointer[catalogSnapshot]
 	embeddedFiles map[string]string
 	customFiles   map[string]string
+	readFile      func(string) ([]byte, error)
 }
 
 // NewEmbedTranslator creates a translator backed by embedded en/zh-CN/zh-TW/ja/ko catalogs
 // and overlays any *.json files found under customLocalesDir.
 func NewEmbedTranslator(customLocalesDir string) (*EmbedTranslator, error) {
+	return NewEmbedTranslatorWithReadFile(customLocalesDir, os.ReadFile)
+}
+
+// NewEmbedTranslatorWithReadFile creates a translator with a custom external pack reader (useful for tests).
+func NewEmbedTranslatorWithReadFile(customLocalesDir string, readFile func(string) ([]byte, error)) (*EmbedTranslator, error) {
+	if readFile == nil {
+		readFile = os.ReadFile
+	}
 	entries, err := fs.ReadDir(embeddedLocales, "locales")
 	if err != nil {
 		return nil, fmt.Errorf("read embedded locales: %w", err)
@@ -59,33 +99,25 @@ func NewEmbedTranslator(customLocalesDir string) (*EmbedTranslator, error) {
 		}
 	}
 
-	return &EmbedTranslator{
-		catalogs:      make(map[string]map[string]string, 2),
-		loaded:        make(map[string]bool, 2),
+	tr := &EmbedTranslator{
 		embeddedFiles: embeddedFiles,
 		customFiles:   customFiles,
-	}, nil
+		readFile:      readFile,
+	}
+	tr.snap.Store(cloneCatalogSnapshot(nil))
+	tr.embSnap.Store(cloneCatalogSnapshot(nil))
+	return tr, nil
 }
 
 func (t *EmbedTranslator) ensureCatalogLoaded(tag string) map[string]string {
 	if tag == "" {
 		return nil
 	}
-	t.mu.RLock()
-	if t.loaded[tag] {
-		cat := t.catalogs[tag]
-		t.mu.RUnlock()
-		return cat
+	if s := t.snap.Load(); s != nil && s.loaded[tag] {
+		return s.catalogs[tag]
 	}
-	t.mu.RUnlock()
 
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.loaded[tag] {
-		return t.catalogs[tag]
-	}
-	t.loaded[tag] = true
-
+	// Read embedded and optional external custom pack OUTSIDE any lock.
 	var merged map[string]string
 	if embPath, ok := t.embeddedFiles[tag]; ok {
 		if raw, err := embeddedLocales.ReadFile(embPath); err == nil {
@@ -95,7 +127,7 @@ func (t *EmbedTranslator) ensureCatalogLoaded(tag string) map[string]string {
 		}
 	}
 	if customPath, ok := t.customFiles[tag]; ok {
-		if raw, err := os.ReadFile(customPath); err == nil {
+		if raw, err := t.readFile(customPath); err == nil {
 			if msgs, pErr := parseLocaleJSON(raw); pErr == nil {
 				if merged == nil {
 					merged = msgs
@@ -107,10 +139,100 @@ func (t *EmbedTranslator) ensureCatalogLoaded(tag string) map[string]string {
 			}
 		}
 	}
-	if merged != nil {
-		t.catalogs[tag] = merged
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	cur := t.snap.Load()
+	if cur != nil && cur.loaded[tag] {
+		return cur.catalogs[tag]
 	}
+	next := cloneCatalogSnapshot(cur)
+	next.loaded[tag] = true
+	if merged != nil {
+		next.catalogs[tag] = merged
+	}
+	t.snap.Store(next)
 	return merged
+}
+
+// MemoryOnlyView returns a pure in-memory, lock-free layout.Translator backed by the published
+// atomic snapshot and in-memory embed.FS. It never waits on EmbedTranslator.mu and never performs os.ReadFile.
+func (t *EmbedTranslator) MemoryOnlyView() layout.Translator {
+	return memoryOnlyTranslatorView{parent: t}
+}
+
+var _ port.MemoryOnlyTranslator = (*EmbedTranslator)(nil)
+
+type memoryOnlyTranslatorView struct {
+	parent *EmbedTranslator
+}
+
+func (v memoryOnlyTranslatorView) Text(locale, key string, data map[string]any) string {
+	tmpl := v.lookup(locale, key)
+	return interpolate(tmpl, data)
+}
+
+func (v memoryOnlyTranslatorView) HUD(locale, hudLocale, key string, data map[string]any) string {
+	eff := strings.TrimSpace(hudLocale)
+	if eff == "" || strings.EqualFold(eff, "inherit") {
+		eff = locale
+	}
+	return v.Text(eff, key, data)
+}
+
+func (v memoryOnlyTranslatorView) ResolveLocale(configured string, env map[string]string) string {
+	return v.parent.ResolveLocale(configured, env)
+}
+
+func (v memoryOnlyTranslatorView) lookup(locale, key string) string {
+	if v.parent == nil {
+		return key
+	}
+	tag := canonicalizeTag(locale)
+	for _, cand := range fallbackChain(tag) {
+		if cat := v.ensureMemoryCatalog(cand); cat != nil {
+			if val, exists := cat[key]; exists && val != "" {
+				return val
+			}
+		}
+	}
+	return key
+}
+
+func (v memoryOnlyTranslatorView) ensureMemoryCatalog(tag string) map[string]string {
+	if tag == "" || v.parent == nil {
+		return nil
+	}
+	if s := v.parent.snap.Load(); s != nil && s.loaded[tag] {
+		return s.catalogs[tag]
+	}
+	if es := v.parent.embSnap.Load(); es != nil && es.loaded[tag] {
+		return es.catalogs[tag]
+	}
+	embPath, ok := v.parent.embeddedFiles[tag]
+	if !ok {
+		return nil
+	}
+	var msgs map[string]string
+	if raw, err := embeddedLocales.ReadFile(embPath); err == nil {
+		if parsed, pErr := parseLocaleJSON(raw); pErr == nil {
+			msgs = parsed
+		}
+	}
+	for {
+		cur := v.parent.embSnap.Load()
+		if cur != nil && cur.loaded[tag] {
+			return cur.catalogs[tag]
+		}
+		next := cloneCatalogSnapshot(cur)
+		next.loaded[tag] = true
+		if msgs != nil {
+			next.catalogs[tag] = msgs
+		}
+		if v.parent.embSnap.CompareAndSwap(cur, next) {
+			return msgs
+		}
+	}
 }
 
 func parseLocaleJSON(raw []byte) (map[string]string, error) {
