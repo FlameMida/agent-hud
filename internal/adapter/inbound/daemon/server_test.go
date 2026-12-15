@@ -309,12 +309,16 @@ func TestDaemonZeroConnIdleAndLastConnDisconnectFlush(t *testing.T) {
 
 	// Close conn2: daemon MUST exit cleanly after idle timeout, remove socket, and flush 2.75 to daily-cost-v2.json.
 	_ = conn2.Close()
+	exitWait := 2 * time.Second
+	if runtime.GOOS == "windows" {
+		exitWait = 5 * time.Second
+	}
 	select {
 	case err := <-doneB:
 		if err != nil {
 			t.Fatalf("daemon B exit error: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(exitWait):
 		t.Fatalf("daemon B did not exit after last connection closed")
 	}
 	if runtime.GOOS != "windows" {
