@@ -620,7 +620,7 @@
   - `cli/json_error.go`：从 `cli/sync.go` 迁入 `hasJSONFlag(args []string) bool` 并新增 `writeJSONError(stdout io.Writer, code, msg string)`
   - `app.DoctorService.SetBinaryInspector(inspector port.BinaryInspector, env map[string]string)`
 
-- [ ] **步骤 1：写入可编译契约桩与失败测试**
+- [x] **步骤 1：写入可编译契约桩与失败测试**
   - 在 `internal/port/{inbound,outbound}.go` 写入上述精确端口与完整 JSON tag DTO；在 `internal/domain/layout/redact.go`、`paths/{paths,flock_unix,flock_windows,binary}.go`、`app/lifecycle_redact.go`、`app/doctor_service.go` 写入最小可编译方法桩；将 `cli/sync.go:15-22` 的 `hasJSONFlag` 迁入 `cli/json_error.go` 并补 `writeJSONError` 桩（避免同名函数重定义），确保测试编译通过并命中目标断言失败（**有效红**）。
   - 编写测试：
     - `internal/adapter/outbound/storage/paths/binary_test.go`：
@@ -631,24 +631,24 @@
     - `internal/adapter/inbound/cli/doctor_binary_cli_test.go`：
       - `TestDoctorAndDoctorFixJSONRedactionExplicitBooleansAndErrorEnvelope`：隔离运行 `doctor --host all --json` 断言 `binary`、显式布尔键（`foreignOwner`/`hooksWired`/`wireStatePresent`/`wireStateDrift`）；隔离运行 `doctor --fix --json`（注入带敏感令牌/邮箱的修复失败消息与 Pi 包路径），断言原始 JSON 输出（含外层 `actions[].message`）零凭据泄露；运行 `doctor --bad-flag --json` 断言退出码 `2`、stdout 单行 JSON `{"ok":false,"errorCode":"invalid_args",...}` 且 stderr 为空。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/app ./internal/adapter/outbound/storage/paths ./internal/adapter/inbound/cli -run "TestInspectBinary|TestInstallToStable|TestLifecycleOutputRedaction|TestDoctorAndDoctorFixJSON"`
   预期：编译通过，全部新增测试在目标断言处失败（**有效红**，零编译/导入错误）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 实现 `layout.MaskSecretsPreserveWhitespace`；实现 `paths.TryAcquireSharedLock`（Unix/Windows）、`AcquireDataExclusiveLease`、公开 `ProbePIDLiveness`、`IsRepoOverlapDir`、四锁路径助手（含 `LifecycleBinaryLockPath`）及 `AcquireFileLock` token 写错处理；更新 `scripts/ensure-binary.{sh,ps1}` 全部 3 条发布分支实现同一可互操作协议（拒源码仓重叠、强制 `<DataDir>/bin/agent-hud.lock` + Windows 共享锁、原子写出 `.agent-hud-managed.json`）。
   - 实现 `app/lifecycle_redact.go`（`RedactProfileForOutput` 对格式敏感字段使用 `MaskSecretsPreserveWhitespace`、`RedactDoctorReport`/`RedactRepairReport` 等全部报告投影统一归一化 `nil` 切片为非 `nil` 空切片 `[]`）。
   - 实现 `paths/binary.go` 中 `BinaryManager`（含 `AcquireDataSharedLock`、`L1a → L1b → bin/agent-hud.lock` 事务持有、无条件 `IsRepoOverlapDir` 拒绝与 `.agent-hud-managed.json` 原子写入）。
   - 实现 `cli/json_error.go`，让 `cli/sync.go` 复用；在 `app/doctor_service.go` 接入 `SetBinaryInspector`、空 `SecurityWarnings` 初始化与 `RedactDoctorReport`；在 `app/repair_service.go` 返回前经 `RedactRepairReport` 投影；在 `cli/root.go` 装配 `BinaryManager`、为 `runDoctor` 增加 `--cwd`、预扫描 `--json` 错误信封与文本模式二进制/`PATH` 展示。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/domain/layout ./internal/app ./internal/adapter/outbound/storage/paths ./internal/adapter/inbound/cli ./internal -run "TestInspectBinary|TestInstallToStable|TestLifecycleOutputRedaction|TestDoctorAndDoctorFixJSON|TestDoctor|TestCLIDoctorFixJSONExitCodes|TestRepair|TestSync|TestASTArchitectureBoundaries" && go vet ./...`
   预期：全部目标测试（含既有 `TestCLIDoctorFixJSONExitCodes` 与架构边界门禁）全绿，`go vet` 零告警。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T01): freeze lifecycle ports/DTOs, 4-lock shared flocks, whitespace-safe redaction, and interoperable binary manager"`
 
-红转绿记录：[执行时填写]
+红转绿记录：先行红绿 | `TestInspectBinaryPathShadowingShellGuidanceAndSharedFlock`, `TestInstallToStableAtomicCopyProvenanceRepoOverlapBootstrapAndTestBinarySkip`, `TestLifecycleOutputRedactionWhitespacePreservationDTOAndRepairMasking`, `TestDoctorAndDoctorFixJSONRedactionExplicitBooleansAndErrorEnvelope` | 红：3 包编译通过，0 passed / 8 failed（`NeedsInstall=false`、shadowing/lock 失败、`MaskSecretsPreserveWhitespace` 透传泄密、`doctor` 缺 `--cwd`） | 绿：58 passed in 5 packages（`-race`）+ `go vet ./...` + `GOOS=windows GOARCH=amd64 go vet ./internal/adapter/outbound/storage/paths/...` + `sh -n scripts/ensure-binary.sh` 全绿
 
 ---
 
@@ -998,4 +998,5 @@
 
 - **工作区与分支**：复用隔离工作区 `/Users/maverick/workspace/agent-hud/.worktrees/feature/hud-v2-overhaul`，分支 `feature/hud-v2-overhaul`（起点提交 `8226def`），保留既有未跟踪的 `#1`/`#2`/`#3` `acceptance/` 目录不动。
 - **收尾预先决定**：做完再问。
-- **偏差与任务外发现**：（执行过程中持续记录）
+- **偏差与任务外发现**：
+  - T01（小偏差）：`paths.parseLockPID` 增加可选 `pid=` 前缀剥离以与 `scripts/ensure-binary.{sh,ps1}` 写入的 `pid=<PID>` 锁令牌精确互操作；`ProbePIDLiveness` 直接在 `paths.go` 转发已有包内变量 `pidProbeFn`（无需改动 `lock_unix.go`/`lock_windows.go`）。

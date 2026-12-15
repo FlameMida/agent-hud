@@ -140,11 +140,11 @@ func (s *RepairService) Repair(ctx context.Context, hostFilter string, cwd strin
 		}
 	}
 
-	return port.RepairReport{
+	return RedactRepairReport(port.RepairReport{
 		OK:         !hasFailed && postReport.OK,
 		Actions:    actions,
 		PostReport: postReport,
-	}, nil
+	}), nil
 }
 
 func (s *RepairService) repairOrphans(now time.Time) port.RepairAction {

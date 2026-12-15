@@ -268,6 +268,7 @@ func NewDefaultRunner(env map[string]string) *Runner {
 	cfgDir := paths.ConfigDir(env)
 
 	doctorSvc := app.NewDoctorService(Version, p.cfgStore, p.renderSvc, settingsStore)
+	doctorSvc.SetBinaryInspector(paths.NewBinaryManager(), env)
 	doctorSvc.SetDaemonProber(daemonProberFunc(func(ctx context.Context) (port.DaemonCheck, error) {
 		return daemon.Probe(ctx, sockPath, 150*time.Millisecond)
 	}))
@@ -902,32 +903,65 @@ func (r *Runner) resolveConfiguredLocale(cwd string, env map[string]string) stri
 }
 
 func (r *Runner) runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer, env map[string]string) int {
+	wantJSON := hasJSONFlag(args)
+
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	if wantJSON {
+		fs.SetOutput(io.Discard)
+	} else {
+		fs.SetOutput(stderr)
+	}
 	host := fs.String("host", "all", "host filter (claude|agy|pi|codex|all)")
+	cwdFlag := fs.String("cwd", "", "workspace working directory")
 	asJSON := fs.Bool("json", false, "output report as JSON")
 	fix := fs.Bool("fix", false, "run safe idempotent runtime repairs with post-condition verification")
 	if err := fs.Parse(args); err != nil {
+		if wantJSON {
+			writeJSONError(stdout, "invalid_args", err.Error())
+		}
 		return 2
 	}
 	if fs.NArg() > 0 {
-		_, _ = fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		msg := fmt.Sprintf("unexpected arguments: %v", fs.Args())
+		if *asJSON || wantJSON {
+			writeJSONError(stdout, "invalid_args", msg)
+		} else if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, msg)
+		}
 		return 2
 	}
 
+	cwdExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "cwd" {
+			cwdExplicit = true
+		}
+	})
 	cwd := ""
-	if env != nil {
+	if cwdExplicit {
+		if strings.TrimSpace(*cwdFlag) != "" {
+			cwd = *cwdFlag
+		}
+	} else if env != nil && strings.TrimSpace(env["PWD"]) != "" {
 		cwd = env["PWD"]
 	}
 
 	if *fix {
 		if r.deps.Repair == nil {
-			_, _ = fmt.Fprintln(stderr, "repair service unavailable")
+			if *asJSON {
+				writeJSONError(stdout, "unavailable", "repair service unavailable")
+			} else if stderr != nil {
+				_, _ = fmt.Fprintln(stderr, "repair service unavailable")
+			}
 			return 1
 		}
 		rep, err := r.deps.Repair.Repair(ctx, *host, cwd)
 		if err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
+			if *asJSON {
+				writeJSONError(stdout, "invalid_args", err.Error())
+			} else if stderr != nil {
+				_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
+			}
 			return 2
 		}
 		if *asJSON {
@@ -948,13 +982,21 @@ func (r *Runner) runDoctor(ctx context.Context, args []string, stdout, stderr io
 	}
 
 	if r.deps.Doctor == nil {
-		_, _ = fmt.Fprintln(stderr, "doctor service unavailable")
+		if *asJSON {
+			writeJSONError(stdout, "unavailable", "doctor service unavailable")
+		} else if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, "doctor service unavailable")
+		}
 		return 1
 	}
 
 	report, err := r.deps.Doctor.Diagnose(ctx, *host, cwd)
 	if err != nil {
-		_, _ = fmt.Fprintln(stderr, err.Error())
+		if *asJSON {
+			writeJSONError(stdout, "invalid_args", err.Error())
+		} else if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
+		}
 		return 2
 	}
 
@@ -977,6 +1019,13 @@ func (r *Runner) runDoctor(ctx context.Context, args []string, stdout, stderr io
 			}
 		}
 		_, _ = fmt.Fprintf(stdout, "%s (%s)\n", title, report.BinaryVersion)
+		if report.Binary != nil {
+			_, _ = fmt.Fprintf(stdout, "  binary: stable=%s exists=%v in_path=%v shadowed=%v\n",
+				report.Binary.StablePath, report.Binary.StableExists, report.Binary.InPath, report.Binary.PathShadowed)
+			if report.Binary.PathGuidance != "" {
+				_, _ = fmt.Fprintf(stdout, "  ! path_guidance: %s\n", report.Binary.PathGuidance)
+			}
+		}
 		_, _ = fmt.Fprintf(stdout, "  config_valid: %v\n", report.ConfigValid)
 		if report.ConfigError != "" {
 			_, _ = fmt.Fprintf(stdout, "  config_error: %s\n", report.ConfigError)

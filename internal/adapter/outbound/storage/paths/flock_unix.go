@@ -41,3 +41,34 @@ func TryAcquireFileLock(lockPath string) (unlock func(), acquired bool, err erro
 		})
 	}, true, nil
 }
+
+// TryAcquireSharedLock attempts a non-blocking OS-kernel shared lock on lockPath via flock(2).
+// Multiple shared holders coexist concurrently while mutually excluding TryAcquireFileLock (LOCK_EX).
+// The lock file is intentionally never unlinked on release.
+func TryAcquireSharedLock(lockPath string) (unlock func(), acquired bool, err error) {
+	if lockPath == "" {
+		return nil, false, os.ErrInvalid
+	}
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
+		return nil, false, err
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+			_ = f.Close()
+		})
+	}, true, nil
+}

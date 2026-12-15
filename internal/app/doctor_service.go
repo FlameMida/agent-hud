@@ -17,6 +17,8 @@ type DoctorService struct {
 	renderSvc     port.RenderUseCase
 	settingsStore port.HostSettingsStore
 	daemonProber  port.DaemonProber
+	binInspector  port.BinaryInspector
+	binEnv        map[string]string
 }
 
 // NewDoctorService constructs a DoctorService consuming port.HostSettingsStore directly.
@@ -32,6 +34,12 @@ func NewDoctorService(version string, cfgStore port.ConfigStore, renderSvc port.
 // SetDaemonProber injects a read-only companion daemon prober.
 func (s *DoctorService) SetDaemonProber(p port.DaemonProber) {
 	s.daemonProber = p
+}
+
+// SetBinaryInspector injects a read-only binary status inspector and environment map.
+func (s *DoctorService) SetBinaryInspector(inspector port.BinaryInspector, env map[string]string) {
+	s.binInspector = inspector
+	s.binEnv = env
 }
 
 // Diagnose runs diagnostic checks for the given hostFilter ("claude", "agy", "pi", "codex", or "all") and workspace cwd.
@@ -53,7 +61,12 @@ func (s *DoctorService) Diagnose(ctx context.Context, hostFilter string, cwd str
 
 	report := port.DoctorReport{
 		BinaryVersion: s.version,
+		Hosts:         make([]port.HostCheck, 0, len(hostsToCheck)),
 		ConfigValid:   true,
+	}
+	if s.binInspector != nil {
+		bs := s.binInspector.InspectBinary(s.version, s.binEnv)
+		report.Binary = &bs
 	}
 
 	// 1. Validate configuration & capture any workspace security warnings.
@@ -88,16 +101,21 @@ func (s *DoctorService) Diagnose(ctx context.Context, hostFilter string, cwd str
 				}
 			}
 			report.Hosts = append(report.Hosts, port.HostCheck{
-				Host:          st.Host,
-				Detected:      st.Detected,
-				Wired:         st.Wired,
-				SettingsPath:  st.SettingsPath,
-				Command:       layout.RedactSensitive(st.Command),
-				ForeignOwner:  st.ForeignOwner,
-				Ownership:     st.Ownership,
-				HooksWired:    st.HooksWired,
-				HooksPath:     st.HooksPath,
-				StatusMessage: msg,
+				Host:             st.Host,
+				Detected:         st.Detected,
+				Wired:            st.Wired,
+				SettingsPath:     st.SettingsPath,
+				Command:          layout.RedactSensitive(st.Command),
+				ForeignOwner:     st.ForeignOwner,
+				Ownership:        st.Ownership,
+				HooksWired:       st.HooksWired,
+				HooksPath:        st.HooksPath,
+				SkillPath:        st.SkillPath,
+				SkillStatus:      st.SkillStatus,
+				SkillError:       st.SkillError,
+				WireStatePresent: st.WireStatePresent,
+				WireStateDrift:   st.WireStateDrift,
+				StatusMessage:    msg,
 			})
 		} else {
 			report.Hosts = append(report.Hosts, port.HostCheck{
@@ -161,7 +179,7 @@ func (s *DoctorService) Diagnose(ctx context.Context, hostFilter string, cwd str
 	}
 
 	report.OK = report.ConfigValid && report.SmokeRenderOK
-	return report, nil
+	return RedactDoctorReport(report), nil
 }
 
 func smokePayloadForHost(host, cwd string) []byte {

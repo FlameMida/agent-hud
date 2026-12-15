@@ -8,7 +8,10 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 // LockLiveness classifies the liveness of a lock file's owning process.
@@ -62,6 +65,7 @@ func parseLockPID(token string) (int, bool) {
 	if trimmed == "" {
 		return 0, false
 	}
+	trimmed = strings.TrimPrefix(trimmed, "pid=")
 	pidPart := trimmed
 	if idx := strings.IndexByte(trimmed, '-'); idx >= 0 {
 		pidPart = trimmed[:idx]
@@ -210,9 +214,16 @@ func AcquireFileLock(lockPath string, staleAge, waitBudget time.Duration) (func(
 	for {
 		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err == nil {
-			_, _ = f.WriteString(token)
+			if _, wErr := f.WriteString(token); wErr != nil {
+				_ = f.Close()
+				_ = os.Remove(lockPath)
+				return nil, wErr
+			}
 			fi, _ := f.Stat()
-			_ = f.Close()
+			if cErr := f.Close(); cErr != nil {
+				_ = os.Remove(lockPath)
+				return nil, cErr
+			}
 			return func() {
 				_, _ = removeLockIfUnchanged(lockPath, token, fi)
 			}, nil
@@ -269,4 +280,101 @@ func SanitizeKeyToken(s string) string {
 		return "default"
 	}
 	return b.String()
+}
+
+// ProbePIDLiveness returns the three-state liveness of the given process ID.
+func ProbePIDLiveness(pid int) LockLiveness {
+	return pidProbeFn(pid)
+}
+
+// IsRepoOverlapDir reports whether dir looks like a repository checkout root containing
+// .git, go.mod, or Makefile so source repo bin/agent-hud is unconditionally protected.
+func IsRepoOverlapDir(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	for _, marker := range []string{".git", "go.mod", "Makefile"} {
+		if _, err := os.Lstat(filepath.Join(dir, marker)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// LifecycleDataLockPath returns <DataDir>/lifecycle-data.flock, or "" if DataDir is empty.
+func LifecycleDataLockPath(env map[string]string) string {
+	dd := DataDir(env)
+	if strings.TrimSpace(dd) == "" {
+		return ""
+	}
+	return filepath.Join(dd, "lifecycle-data.flock")
+}
+
+// LifecycleBinaryLockPath returns <DataDir>/bin/lifecycle-binary.flock, or "" if DataDir is empty.
+func LifecycleBinaryLockPath(env map[string]string) string {
+	dd := DataDir(env)
+	if strings.TrimSpace(dd) == "" {
+		return ""
+	}
+	return filepath.Join(dd, "bin", "lifecycle-binary.flock")
+}
+
+// LifecycleCacheLockPath returns <CacheDir>/lifecycle-cache.flock, or "" if cacheDir is empty.
+func LifecycleCacheLockPath(cacheDir string) string {
+	if strings.TrimSpace(cacheDir) == "" {
+		return ""
+	}
+	return filepath.Join(cacheDir, "lifecycle-cache.flock")
+}
+
+// LifecycleConfigLockPath returns <ConfigDir>/lifecycle-config.flock, or "" if configDir is empty.
+func LifecycleConfigLockPath(configDir string) string {
+	if strings.TrimSpace(configDir) == "" {
+		return ""
+	}
+	return filepath.Join(configDir, "lifecycle-config.flock")
+}
+
+type dataExclusiveLease struct {
+	dataDir string
+	unlock  func()
+	once    sync.Once
+}
+
+func (l *dataExclusiveLease) Release() {
+	if l == nil {
+		return
+	}
+	l.once.Do(func() {
+		if l.unlock != nil {
+			l.unlock()
+		}
+	})
+}
+
+func (l *dataExclusiveLease) DataDir() string {
+	if l == nil {
+		return ""
+	}
+	return l.dataDir
+}
+
+// AcquireDataExclusiveLease acquires a non-blocking exclusive OS-kernel lock on <DataDir>/lifecycle-data.flock.
+func AcquireDataExclusiveLease(env map[string]string) (port.DataExclusiveLease, error) {
+	dd := DataDir(env)
+	if strings.TrimSpace(dd) == "" {
+		return nil, errors.New("data directory is empty")
+	}
+	lockPath := filepath.Join(dd, "lifecycle-data.flock")
+	unlock, acquired, err := TryAcquireFileLock(lockPath)
+	if err != nil {
+		return nil, err
+	}
+	if !acquired {
+		return nil, port.ErrUninstallInProgress
+	}
+	return &dataExclusiveLease{
+		dataDir: dd,
+		unlock:  unlock,
+	}, nil
 }

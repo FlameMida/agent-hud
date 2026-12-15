@@ -147,17 +147,23 @@ type SessionSnapshotStore interface {
 
 // HostWireStatus summarizes the current statusLine wiring state of a host settings file.
 type HostWireStatus struct {
-	Host          string `json:"host"`
-	Detected      bool   `json:"detected"`
-	SettingsPath  string `json:"settingsPath"`
-	Wired         bool   `json:"wired"`
-	ForeignOwner  bool   `json:"foreignOwner"`
-	Ownership     string `json:"ownership,omitempty"`
-	HooksWired    bool   `json:"hooksWired,omitempty"`
-	HooksPath     string `json:"hooksPath,omitempty"`
-	Command       string `json:"command,omitempty"`
-	BackupExists  bool   `json:"backupExists"`
-	StatusMessage string `json:"statusMessage,omitempty"`
+	Host             string `json:"host"`
+	Detected         bool   `json:"detected"`
+	SettingsPath     string `json:"settingsPath"`
+	Wired            bool   `json:"wired"`
+	ForeignOwner     bool   `json:"foreignOwner"`
+	Ownership        string `json:"ownership,omitempty"`
+	HooksWired       bool   `json:"hooksWired"`
+	HooksPath        string `json:"hooksPath,omitempty"`
+	SkillPath        string `json:"skillPath,omitempty"`
+	SkillStatus      string `json:"skillStatus,omitempty"`
+	SkillError       string `json:"skillError,omitempty"`
+	WireStatePresent bool   `json:"wireStatePresent"`
+	WireStateDrift   bool   `json:"wireStateDrift"`
+	Command          string `json:"command,omitempty"`
+	BackupExists     bool   `json:"backupExists"`
+	StatusMessage    string `json:"statusMessage,omitempty"`
+	ConflictDigest   string `json:"-"`
 }
 
 // DaemonProber performs read-only companion daemon health probes without starting a daemon.
@@ -165,13 +171,15 @@ type DaemonProber interface {
 	Probe(ctx context.Context) (DaemonCheck, error)
 }
 
-// DaemonShutdownResult describes the outcome of a version-arbitrated, OS-peer-verified daemon shutdown check.
+// DaemonShutdownResult describes the outcome of a daemon shutdown check or unconditional uninstall shutdown.
 type DaemonShutdownResult struct {
-	Action        string `json:"action"` // "shutdown" | "removed_stale_socket" | "skipped" | "failed"
+	Action        string `json:"action"` // "shutdown" | "removed_stale_socket" | "not_running" | "skipped" | "failed"
 	RunningBefore bool   `json:"runningBefore"`
 	DaemonVersion string `json:"daemonVersion,omitempty"`
 	PID           int    `json:"pid,omitempty"`
 	Method        string `json:"method,omitempty"` // "ipc_shutdown" | "verified_pid" | "stale_socket" | ""
+	Reason        string `json:"reason,omitempty"`
+	RequestID     string `json:"requestId,omitempty"`
 	Message       string `json:"message,omitempty"`
 }
 
@@ -468,4 +476,184 @@ type InvocationMatchCandidate struct {
 type InvocationMatchHookStore interface {
 	HookEventStore
 	CommitMatchedInvocations(hostID, sessionID string, candidates []InvocationMatchCandidate, latestObservedInvNum int, now time.Time) (HookSessionState, error)
+}
+
+// BinaryInspector inspects current/stable binary location, PATH shadowing, and shell guidance without writing to disk.
+type BinaryInspector interface {
+	InspectBinary(version string, env map[string]string) BinaryStatus
+}
+
+// BinaryInstaller installs/updates the managed stable binary and manages data-domain shared lifecycle leases.
+type BinaryInstaller interface {
+	BinaryInspector
+	InstallToStable(ctx context.Context, version string, env map[string]string) (BinaryInstallResult, error)
+	AcquireDataSharedLock(env map[string]string) (func(), error)
+}
+
+// DataExclusiveLease represents an active OS-kernel exclusive lock over <DataDir>/lifecycle-data.flock.
+type DataExclusiveLease interface {
+	Release()
+	DataDir() string
+}
+
+// CacheLeaseAcquirer acquires a non-blocking shared lifecycle lock over <CacheDir>/lifecycle-cache.flock.
+type CacheLeaseAcquirer interface {
+	TryAcquireCacheSharedLease() (unlock func(), acquired bool, err error)
+}
+
+// PersistenceErrorRecorder tracks bounded service-lifetime persistence failures for daemon shutdown verification.
+type PersistenceErrorRecorder interface {
+	RecordPersistenceError(stage string, err error)
+	SnapshotErrors() []string
+	HasErrors() bool
+}
+
+// ConfigPatchStore is an optional non-breaking extension of ConfigStore supporting atomic combined patches.
+type ConfigPatchStore interface {
+	ApplyPatch(req ConfigPatchRequest) (ConfigPatchResult, error)
+	HasUndo(targetProject bool, cwd string) bool
+	LoadRawSparse(targetProject bool, cwd string) (map[string]any, error)
+}
+
+// WireStateInfo summarizes persisted host wiring ownership, skill state, and drift diagnostics.
+type WireStateInfo struct {
+	Present         bool   `json:"present"`
+	Drift           bool   `json:"drift"`
+	HooksInstalled  bool   `json:"hooksInstalled"`
+	SkillManaged    bool   `json:"skillManaged"`
+	SkillOptOut     bool   `json:"skillOptOut"`
+	BinaryPath      string `json:"binaryPath,omitempty"`
+	SettingsPath    string `json:"settingsPath,omitempty"`
+	StatusLineCmd   string `json:"statusLineCmd,omitempty"`
+	HooksPath       string `json:"hooksPath,omitempty"`
+	PiPackageSource string `json:"piPackageSource,omitempty"`
+	SkillPath       string `json:"skillPath,omitempty"`
+	SkillSHA256     string `json:"skillSha256,omitempty"`
+	SkillLastStatus string `json:"skillLastStatus,omitempty"`
+	SkillLastError  string `json:"skillLastError,omitempty"`
+	WiredAtUnix     int64  `json:"wiredAtUnix,omitempty"`
+}
+
+// SkillSyncResult describes the outcome of synchronizing a host's managed SKILL.md copy.
+type SkillSyncResult struct {
+	Host    string `json:"host"`
+	Path    string `json:"path,omitempty"`
+	Status  string `json:"status"`
+	Error   string `json:"error,omitempty"`
+	Updated bool   `json:"updated"`
+}
+
+// HostUninstallOptions passes caller-held exclusive data lease and frozen targets into host unwiring.
+type HostUninstallOptions struct {
+	DataLease               DataExclusiveLease
+	FrozenTargets           *UninstallJournalTargets
+	PiRestoreAction         string
+	ExpectedRestoredDigests []string
+	DeferBackupRemoval      bool
+}
+
+// HostUninstallResult records the outcome of uninstall-mode host unwiring.
+type HostUninstallResult struct {
+	Host                  string   `json:"host"`
+	Status                string   `json:"status"` // "done"|"skipped"|"partial_foreign_preserved"|"failed"
+	SettingsPath          string   `json:"settingsPath,omitempty"`
+	Message               string   `json:"message,omitempty"`
+	RestoredBackup        bool     `json:"restoredBackup"`
+	PreservedForeignSlots []string `json:"preservedForeignSlots"`
+	RemovedArtifacts      []string `json:"removedArtifacts"`
+	RemainingBackups      []string `json:"remainingBackups"`
+	AffectedPaths         []string `json:"affectedPaths"`
+}
+
+// UninstallHostStore extends host settings inspection and unwiring for recoverable uninstall and skill repair.
+type UninstallHostStore interface {
+	InspectHostDependencies(host string) (HostDependencySnapshot, error)
+	InspectWireState(host string) (WireStateInfo, error)
+	UnwireForUninstall(host string, opts HostUninstallOptions) (HostUninstallResult, error)
+	FinalizeHostUninstall(host string, lease DataExclusiveLease) error
+	EnsureManagedSkillOnly(host string) (SkillSyncResult, error)
+}
+
+// DaemonTargetInfo identifies a probed daemon instance before sending an uninstall shutdown IPC request.
+type DaemonTargetInfo struct {
+	Running        bool   `json:"running"`
+	Stale          bool   `json:"stale"`
+	PID            int    `json:"pid,omitempty"`
+	InstanceID     string `json:"instanceId,omitempty"`
+	Version        string `json:"version,omitempty"`
+	HasShutdownCap bool   `json:"hasShutdownCap"`
+}
+
+// DaemonShutdownReceipt is the atomic per-request flush receipt written by daemon.Server before releasing locks.
+type DaemonShutdownReceipt struct {
+	InstanceID        string   `json:"instanceId"`
+	PID               int      `json:"pid"`
+	RequestID         string   `json:"requestId"`
+	OK                bool     `json:"ok"`
+	TimedOut          bool     `json:"timedOut"`
+	Panicked          bool     `json:"panicked"`
+	ConnDrainTimedOut bool     `json:"connDrainTimedOut"`
+	CleanupSockErr    string   `json:"cleanupSockErr,omitempty"`
+	StageErrors       []string `json:"stageErrors"`
+	PersistenceErrors []string `json:"persistenceErrors"`
+	CompletedAtUnixMs int64    `json:"completedAtUnixMs"`
+}
+
+// DaemonShutdownController implements unconditional flush-verified daemon shutdown for explicit uninstall.
+type DaemonShutdownController interface {
+	Shutdown(ctx context.Context, requestID string, onBeforeIPC func(DaemonTargetInfo) error) (DaemonShutdownResult, error)
+	InspectLastShutdownReceipt(requestID string, expectedInstanceID string) (DaemonShutdownReceipt, bool, error)
+	RemoveShutdownReceipt(requestID string) error
+	IsPIDDead(pid int) bool
+}
+
+// PurgeTargetInventory summarizes read-only purge candidate directories and preserved custom files.
+type PurgeTargetInventory struct {
+	CacheDir                 string   `json:"cacheDir"`
+	ConfigDir                string   `json:"configDir"`
+	DataDir                  string   `json:"dataDir"`
+	PiPackageDir             string   `json:"piPackageDir"`
+	StableBinaryPath         string   `json:"stableBinaryPath"`
+	WorkspaceConfigPath      string   `json:"workspaceConfigPath,omitempty"`
+	CacheExists              bool     `json:"cacheExists"`
+	ConfigExists             bool     `json:"configExists"`
+	PiPackageExists          bool     `json:"piPackageExists"`
+	StableBinaryExists       bool     `json:"stableBinaryExists"`
+	WorkspaceConfigExists    bool     `json:"workspaceConfigExists"`
+	HasCustomLocales         bool     `json:"hasCustomLocales"`
+	HasUnrelatedConfigCopies bool     `json:"hasUnrelatedConfigCopies"`
+	DirsOverlap              bool     `json:"dirsOverlap"`
+	ExternalPathBinaries     []string `json:"externalPathBinaries"`
+	CustomConfigFiles        []string `json:"customConfigFiles"`
+}
+
+// PurgeOptions configures one Phase B whitelisted purge operation.
+type PurgeOptions struct {
+	DataLease         DataExclusiveLease
+	FrozenTargets     *UninstallJournalTargets
+	PreserveBackups   bool
+	PreserveWireState bool
+	ProtectedPaths    []string
+}
+
+// PurgeStepResult records the outcome of one Phase B whitelisted purge target.
+type PurgeStepResult struct {
+	Target          string   `json:"target"`
+	Status          string   `json:"status"` // "done"|"skipped"|"manual_required"|"failed"
+	Message         string   `json:"message,omitempty"`
+	RemovedPaths    []string `json:"removedPaths"`
+	PreservedPaths  []string `json:"preservedPaths"`
+	ManualFollowups []string `json:"manualFollowups"`
+}
+
+// UninstallFileCleaner manages exclusive four-lock lifecycle barriers, uninstall journals, and whitelisted purges.
+type UninstallFileCleaner interface {
+	AcquireDataExclusiveLock() (DataExclusiveLease, error)
+	AcquirePurgeDomainLocks(needBinaryExclusive, needCacheExclusive, needConfigExclusive bool) (func(), error)
+	ResolveBaseTargets() UninstallJournalTargets
+	LoadJournal() (UninstallJournal, bool, error)
+	SaveJournal(UninstallJournal) error
+	RemoveJournal() error
+	InspectPurgeTargets(cwd string) PurgeTargetInventory
+	PurgeTarget(target string, opts PurgeOptions) PurgeStepResult
 }

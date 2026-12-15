@@ -12,28 +12,6 @@ import (
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
-func hasJSONFlag(args []string) bool {
-	for _, a := range args {
-		if a == "--json" || a == "-json" || a == "--json=true" || a == "-json=true" {
-			return true
-		}
-	}
-	return false
-}
-
-func writeSyncJSONError(stdout io.Writer, code, msg string) {
-	if stdout == nil {
-		return
-	}
-	payload := map[string]any{
-		"ok":        false,
-		"errorCode": code,
-		"error":     layout.RedactText(msg),
-	}
-	enc, _ := json.Marshal(payload)
-	_, _ = fmt.Fprintln(stdout, string(enc))
-}
-
 func redactSyncReport(rep port.SyncReport) port.SyncReport {
 	rep.Pricing.Source = layout.RedactText(rep.Pricing.Source)
 	rep.Pricing.Reason = layout.RedactText(rep.Pricing.Reason)
@@ -65,14 +43,14 @@ func (r *Runner) runSync(ctx context.Context, args []string, stdout, stderr io.W
 
 	if err := fs.Parse(args); err != nil {
 		if wantJSON {
-			writeSyncJSONError(stdout, "invalid_args", err.Error())
+			writeJSONError(stdout, "invalid_args", err.Error())
 		}
 		return 2
 	}
 	if fs.NArg() > 0 {
 		msg := fmt.Sprintf("unexpected arguments: %v", fs.Args())
 		if *asJSON || wantJSON {
-			writeSyncJSONError(stdout, "invalid_args", msg)
+			writeJSONError(stdout, "invalid_args", msg)
 		} else if stderr != nil {
 			_, _ = fmt.Fprintln(stderr, msg)
 		}
@@ -80,7 +58,7 @@ func (r *Runner) runSync(ctx context.Context, args []string, stdout, stderr io.W
 	}
 	if r.deps.Sync == nil {
 		if *asJSON {
-			writeSyncJSONError(stdout, "unavailable", "sync service unavailable")
+			writeJSONError(stdout, "unavailable", "sync service unavailable")
 		} else if stderr != nil {
 			_, _ = fmt.Fprintln(stderr, "sync service unavailable")
 		}
@@ -121,7 +99,7 @@ func (r *Runner) runSync(ctx context.Context, args []string, stdout, stderr io.W
 			msg = err.Error()
 		}
 		if *asJSON {
-			writeSyncJSONError(stdout, "invalid_args", msg)
+			writeJSONError(stdout, "invalid_args", msg)
 		} else if stderr != nil {
 			_, _ = fmt.Fprintln(stderr, layout.RedactText(msg))
 		}

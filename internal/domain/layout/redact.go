@@ -3,6 +3,7 @@ package layout
 import (
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 const redactMaxCols = 48
@@ -73,4 +74,188 @@ func RedactPathSensitive(raw string) (display string, sensitive bool) {
 	redacted = reEmail.ReplaceAllString(redacted, "***")
 	redacted = reAgyScope.ReplaceAllString(redacted, "agy-***")
 	return redacted, redacted != sanitized
+}
+
+type sgrMarker struct {
+	offset int
+	seq    string
+}
+
+// MaskSecretsPreserveWhitespace strips non-SGR control/escape sequences and masks sensitive
+// credentials, tokens, URL query secrets, email addresses, and internal agy-<12hex> scopes
+// while preserving leading/trailing whitespace, consecutive spaces, and valid SGR sequences.
+func MaskSecretsPreserveWhitespace(s string) string {
+	if s == "" {
+		return ""
+	}
+	plain, sgrs := sanitizeKeepSGR(s)
+	if plain == "" && len(sgrs) == 0 {
+		return ""
+	}
+
+	replaceFull := func(re *regexp.Regexp, repl string) {
+		plain, sgrs = applyMaskPreserveSGR(plain, sgrs, re, func(m []int) (int, int, string) {
+			return m[0], m[1], repl
+		})
+	}
+	replaceGroup2 := func(re *regexp.Regexp, repl string) {
+		plain, sgrs = applyMaskPreserveSGR(plain, sgrs, re, func(m []int) (int, int, string) {
+			if len(m) >= 6 && m[4] >= 0 && m[5] >= 0 {
+				return m[4], m[5], repl
+			}
+			return m[0], m[1], repl
+		})
+	}
+
+	replaceFull(reBearerAuth, "***")
+	replaceFull(reJWTToken, "***")
+	replaceFull(reAPIKeys, "***")
+	replaceGroup2(reQueryKey, "***")
+	replaceGroup2(reFlagSecret, "***")
+	replaceFull(reEmail, "***")
+	replaceFull(reAgyScope, "agy-***")
+
+	return reassembleSGR(plain, sgrs)
+}
+
+func sanitizeKeepSGR(s string) (string, []sgrMarker) {
+	var b strings.Builder
+	b.Grow(len(s))
+	var sgrs []sgrMarker
+
+	for i := 0; i < len(s); {
+		ch := s[i]
+		if ch == 0x1b {
+			if end, ok := match7BitSGR(s, i); ok {
+				sgrs = append(sgrs, sgrMarker{offset: b.Len(), seq: s[i:end]})
+				i = end
+				continue
+			}
+			i = skip7BitEscape(s, i)
+			continue
+		}
+		if ch < 0x20 || ch == 0x7f {
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			i++
+			continue
+		}
+		if r >= 0x80 && r <= 0x9f {
+			switch r {
+			case 0x9b:
+				i = skipCSIParams(s, i+size)
+			case 0x9d:
+				i = skipStringTerminated(s, i+size, true)
+			case 0x90, 0x98, 0x9e, 0x9f:
+				i = skipStringTerminated(s, i+size, false)
+			default:
+				i += size
+			}
+			continue
+		}
+		if isBiDiControl(r) || r == 0x2028 || r == 0x2029 {
+			i += size
+			continue
+		}
+		b.WriteRune(r)
+		i += size
+	}
+	return b.String(), sgrs
+}
+
+func match7BitSGR(s string, start int) (int, bool) {
+	if start+2 >= len(s) || s[start] != 0x1b || s[start+1] != '[' {
+		return 0, false
+	}
+	i := start + 2
+	for i < len(s) {
+		c := s[i]
+		if (c >= '0' && c <= '9') || c == ';' || c == ':' {
+			i++
+			continue
+		}
+		if c == 'm' {
+			return i + 1, true
+		}
+		return 0, false
+	}
+	return 0, false
+}
+
+func applyMaskPreserveSGR(plain string, sgrs []sgrMarker, re *regexp.Regexp, spanFn func([]int) (int, int, string)) (string, []sgrMarker) {
+	matches := re.FindAllStringSubmatchIndex(plain, -1)
+	if len(matches) == 0 {
+		return plain, sgrs
+	}
+
+	var out strings.Builder
+	out.Grow(len(plain))
+	newSGRs := make([]sgrMarker, 0, len(sgrs))
+
+	plainPos := 0
+	sgrIdx := 0
+	for _, m := range matches {
+		start, end, repl := spanFn(m)
+		if start < plainPos || end < start || end > len(plain) {
+			continue
+		}
+		for sgrIdx < len(sgrs) && sgrs[sgrIdx].offset <= start {
+			newSGRs = append(newSGRs, sgrMarker{
+				offset: out.Len() + (sgrs[sgrIdx].offset - plainPos),
+				seq:    sgrs[sgrIdx].seq,
+			})
+			sgrIdx++
+		}
+		out.WriteString(plain[plainPos:start])
+		out.WriteString(repl)
+		// Any SGR sequences strictly inside the masked span are emitted right after the mask
+		// so terminal styling state stays balanced without splitting the secret.
+		for sgrIdx < len(sgrs) && sgrs[sgrIdx].offset < end {
+			newSGRs = append(newSGRs, sgrMarker{
+				offset: out.Len(),
+				seq:    sgrs[sgrIdx].seq,
+			})
+			sgrIdx++
+		}
+		plainPos = end
+	}
+	for sgrIdx < len(sgrs) {
+		newSGRs = append(newSGRs, sgrMarker{
+			offset: out.Len() + (sgrs[sgrIdx].offset - plainPos),
+			seq:    sgrs[sgrIdx].seq,
+		})
+		sgrIdx++
+	}
+	out.WriteString(plain[plainPos:])
+	return out.String(), newSGRs
+}
+
+func reassembleSGR(plain string, sgrs []sgrMarker) string {
+	if len(sgrs) == 0 {
+		return plain
+	}
+	var out strings.Builder
+	extra := 0
+	for _, m := range sgrs {
+		extra += len(m.seq)
+	}
+	out.Grow(len(plain) + extra)
+	pos := 0
+	for _, m := range sgrs {
+		off := m.offset
+		if off < pos {
+			off = pos
+		}
+		if off > len(plain) {
+			off = len(plain)
+		}
+		out.WriteString(plain[pos:off])
+		out.WriteString(m.seq)
+		pos = off
+	}
+	out.WriteString(plain[pos:])
+	return out.String()
 }

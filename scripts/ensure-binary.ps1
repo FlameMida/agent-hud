@@ -13,8 +13,18 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = if ($env:AGENT_HUD_REPO_ROOT) { $env:AGENT_HUD_REPO_ROOT } else { Split-Path -Parent $ScriptDir }
 $Version = if ($env:AGENT_HUD_VERSION) { $env:AGENT_HUD_VERSION } else { "1.0.0" }
 $DataDir = if ($env:AGENT_HUD_DATA_DIR) { $env:AGENT_HUD_DATA_DIR } else { Join-Path $env:LOCALAPPDATA "agent-hud\data" }
+if ([string]::IsNullOrWhiteSpace($DataDir)) {
+    throw "agent-hud: refusing to install binary — data directory is empty"
+}
+if ((Test-Path (Join-Path $DataDir ".git")) -or (Test-Path (Join-Path $DataDir "go.mod")) -or (Test-Path (Join-Path $DataDir "Makefile"))) {
+    throw "agent-hud: refusing to install binary into repository checkout directory ($DataDir)"
+}
 $BinDir = Join-Path $DataDir "bin"
 $TargetBin = Join-Path $BinDir "agent-hud.exe"
+$LockFile = Join-Path $BinDir "agent-hud.lock"
+$MetaFile = Join-Path $BinDir ".agent-hud-managed.json"
+$DataFlockFile = Join-Path $DataDir "lifecycle-data.flock"
+$BinFlockFile = Join-Path $BinDir "lifecycle-binary.flock"
 
 $DefaultMirrors = "https://gh-proxy.com https://ghfast.top"
 $Mirrors = if ($null -ne $env:AGENT_HUD_MIRRORS) { $env:AGENT_HUD_MIRRORS } else { $DefaultMirrors }
@@ -51,7 +61,44 @@ $ExpectedArchiveSha = if ($env:AGENT_HUD_EXPECTED_ARCHIVE_SHA256) { $env:AGENT_H
 
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 $TmpBin = Join-Path $BinDir ".agent-hud.tmp.$PID.exe"
+$TmpMeta = Join-Path $BinDir ".agent-hud.tmp.${PID}1"
 $TmpDl = Join-Path $BinDir ".agent-hud.dl.$PID"
+$script:DataFlockStream = $null
+$script:BinFlockStream = $null
+$script:PidLockHeld = $false
+
+function Acquire-PublishLocks {
+    $script:DataFlockStream = [System.IO.File]::Open($DataFlockFile, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    $script:BinFlockStream = [System.IO.File]::Open($BinFlockFile, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    for ($attempt = 1; $attempt -le 10; $attempt++) {
+        try {
+            $fs = [System.IO.File]::Open($LockFile, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+            try {
+                $bytes = [System.Text.Encoding]::UTF8.GetBytes("pid=$PID`n")
+                $fs.Write($bytes, 0, $bytes.Length)
+            } finally {
+                $fs.Dispose()
+            }
+            $script:PidLockHeld = $true
+            return
+        } catch {
+            if ($attempt -lt 10) {
+                Start-Sleep -Milliseconds 100
+            }
+        }
+    }
+    throw "agent-hud: another binary install/uninstall holds $LockFile"
+}
+
+function Publish-Binary([string]$SourceTmp) {
+    Acquire-PublishLocks
+    $finalSha = (Get-FileHash -Path $SourceTmp -Algorithm SHA256).Hash.ToLowerInvariant()
+    $nowUnix = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    Move-Item -Force $SourceTmp $TargetBin
+    $metaJson = "{`"schemaVersion`":1,`"binaryName`":`"agent-hud.exe`",`"sha256`":`"$finalSha`",`"installedAtUnix`":$nowUnix}`n"
+    [System.IO.File]::WriteAllText($TmpMeta, $metaJson, (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -Force $TmpMeta $MetaFile
+}
 
 function Test-Sha256Match([string]$FilePath, [string]$Expected, [string]$Label) {
     if ([string]::IsNullOrWhiteSpace($Expected)) {
@@ -170,7 +217,7 @@ try {
                 $npmRes = Test-Sha256Match $TmpBin $ExpectedBinSha $NpmCand
                 if ($npmRes -ne "ok") { throw "agent-hud: SHA-256 verification failed for $NpmCand" }
             }
-            Move-Item -Force $TmpBin $TargetBin
+            Publish-Binary $TmpBin
             Write-Output $TargetBin
             exit 0
         }
@@ -205,7 +252,7 @@ try {
         if (Invoke-DownloadWithRetries $Url $TmpDl) {
             $verRes = Invoke-VerifyAndStage $Url $TmpDl
             if ($verRes -eq "ok") {
-                Move-Item -Force $TmpBin $TargetBin
+                Publish-Binary $TmpBin
                 Write-Output $TargetBin
                 exit 0
             } elseif ($verRes -eq "missing") {
@@ -231,12 +278,30 @@ try {
         } finally {
             Pop-Location
         }
-        Move-Item -Force $TmpBin $TargetBin
+        Publish-Binary $TmpBin
         Write-Output $TargetBin
         exit 0
     }
 
     throw "agent-hud: failed to download from all candidate sources and local go build fallback unavailable"
 } finally {
-    Remove-Item -Force -ErrorAction SilentlyContinue $TmpBin, $TmpDl
+    Remove-Item -Force -ErrorAction SilentlyContinue $TmpBin, $TmpMeta, $TmpDl
+    if ($script:PidLockHeld) {
+        try {
+            $cur = (Get-Content -Raw -ErrorAction SilentlyContinue $LockFile)
+            if ($null -ne $cur -and $cur.Trim() -eq "pid=$PID") {
+                Remove-Item -Force -ErrorAction SilentlyContinue $LockFile
+            }
+        } catch {
+        }
+        $script:PidLockHeld = $false
+    }
+    if ($null -ne $script:BinFlockStream) {
+        $script:BinFlockStream.Dispose()
+        $script:BinFlockStream = $null
+    }
+    if ($null -ne $script:DataFlockStream) {
+        $script:DataFlockStream.Dispose()
+        $script:DataFlockStream = $null
+    }
 }
