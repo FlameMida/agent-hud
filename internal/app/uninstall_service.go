@@ -1,0 +1,1111 @@
+package app
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/FlameMida/agent-hud/internal/port"
+)
+
+var canonicalUninstallHosts = []string{"claude", "agy", "pi", "codex"}
+
+// UninstallService implements read-only uninstall planning and recoverable two-phase,
+// four-lock mutually exclusive uninstallation.
+type UninstallService struct {
+	version        string
+	hostStore      port.UninstallHostStore
+	daemonCtrl     port.DaemonShutdownController
+	cleaner        port.UninstallFileCleaner
+	binInspector   port.BinaryInspector
+	beforeLockHook func()
+}
+
+var _ port.UninstallUseCase = (*UninstallService)(nil)
+
+// NewUninstallService constructs an UninstallService wired to its outbound ports.
+func NewUninstallService(
+	version string,
+	hostStore port.UninstallHostStore,
+	daemonCtrl port.DaemonShutdownController,
+	cleaner port.UninstallFileCleaner,
+	binInspector port.BinaryInspector,
+) *UninstallService {
+	return &UninstallService{
+		version:      version,
+		hostStore:    hostStore,
+		daemonCtrl:   daemonCtrl,
+		cleaner:      cleaner,
+		binInspector: binInspector,
+	}
+}
+
+// SetBeforeLockHook installs an optional test hook invoked after unlocked pre-checks
+// and immediately before acquiring the exclusive data lifecycle lock.
+func (s *UninstallService) SetBeforeLockHook(fn func()) {
+	s.beforeLockHook = fn
+}
+
+// Plan returns a strictly read-only, lock-free uninstall execution preview.
+func (s *UninstallService) Plan(_ context.Context, req port.UninstallRequest) (port.UninstallPlan, error) {
+	if s.hostStore == nil || s.cleaner == nil {
+		return port.UninstallPlan{}, errors.New("uninstall service dependencies unavailable")
+	}
+	hosts, err := normalizeUninstallHosts(req.Hosts, req.HostsExplicit)
+	if err != nil {
+		return port.UninstallPlan{}, err
+	}
+
+	plan := port.UninstallPlan{
+		BlockingReasons: []string{},
+		Dependencies:    []port.HostDependencySnapshot{},
+		Steps:           []port.UninstallStepPlan{},
+		ManualFollowups: []string{},
+	}
+
+	journal, hasJournal, jErr := s.cleaner.LoadJournal()
+	if jErr != nil {
+		plan.BlockingReasons = append(plan.BlockingReasons, fmt.Sprintf("corrupt uninstall journal: %v", jErr))
+	} else if hasJournal {
+		plan.HasUnfinishedJournal = true
+		jCopy := journal
+		plan.JournalSummary = &jCopy
+	}
+
+	eff := port.UninstallJournalRequest{
+		Hosts:          hosts,
+		PurgeCache:     req.PurgeCache,
+		PurgeConfig:    req.PurgeConfig,
+		PurgePiPackage: req.PurgePiPackage,
+		PurgeBinary:    req.PurgeBinary,
+		PurgeAll:       req.PurgeAll,
+	}
+	if hasJournal && req.Resume {
+		eff = journal.Request
+	}
+	plan.RequiresConfirmPurge = hasAnyPurge(eff) || (hasJournal && hasAnyPurge(journal.Request))
+
+	depsByHost, depList := s.inspectAllHosts()
+	plan.Dependencies = depList
+
+	inv := s.cleaner.InspectPurgeTargets(req.CWD)
+	baseTargets := s.cleaner.ResolveBaseTargets()
+
+	if !hasJournal || req.Resume {
+		plan.BlockingReasons = append(plan.BlockingReasons, checkUnselectedDependencies(eff, depsByHost)...)
+	}
+
+	for _, h := range eff.Hosts {
+		dep := depsByHost[h]
+		sp := port.UninstallStepPlan{
+			ID:              "host." + h,
+			Phase:           "phase_a",
+			Target:          h,
+			Action:          "unwire",
+			Reversible:      true,
+			BackupAvailable: dep.BackupAvailable,
+			AffectedPaths:   append([]string{}, dep.ActiveArtifacts...),
+		}
+		if dep.PrimarySlotOwnership == "foreign" {
+			sp.ForeignWarning = fmt.Sprintf("%s primary slot is owned by another tool and will be preserved", h)
+		}
+		if !dep.ProbeComplete {
+			sp.ManualNote = dep.ProbeError
+		}
+		plan.Steps = append(plan.Steps, sp)
+	}
+	if s.daemonCtrl != nil {
+		var sockPaths []string
+		if baseTargets.SocketPath != "" {
+			sockPaths = []string{baseTargets.SocketPath}
+		} else {
+			sockPaths = []string{}
+		}
+		plan.Steps = append(plan.Steps, port.UninstallStepPlan{
+			ID:            "daemon.shutdown",
+			Phase:         "phase_a",
+			Target:        "daemon",
+			Action:        "shutdown",
+			Reversible:    true,
+			AffectedPaths: sockPaths,
+		})
+	}
+	for _, pt := range plannedPurgeTargets(eff) {
+		var affected []string
+		switch pt {
+		case "cache":
+			if inv.CacheDir != "" {
+				affected = []string{inv.CacheDir}
+			}
+		case "pi_package":
+			if inv.PiPackageDir != "" {
+				affected = []string{inv.PiPackageDir}
+			}
+		case "config":
+			if inv.ConfigDir != "" {
+				affected = []string{inv.ConfigDir}
+			}
+		case "data_residuals":
+			if inv.DataDir != "" {
+				affected = []string{filepath.Join(inv.DataDir, "wire-state"), filepath.Join(inv.DataDir, "backups")}
+			}
+		case "binary":
+			if inv.StableBinaryPath != "" {
+				affected = []string{inv.StableBinaryPath}
+			}
+		}
+		if affected == nil {
+			affected = []string{}
+		}
+		plan.Steps = append(plan.Steps, port.UninstallStepPlan{
+			ID:            "purge." + pt,
+			Phase:         "phase_b",
+			Target:        pt,
+			Action:        "purge",
+			Reversible:    false,
+			AffectedPaths: affected,
+		})
+	}
+
+	plan.ManualFollowups = s.collectManualFollowups(req.Env, inv, depsByHost, nil)
+	plan.OK = len(plan.BlockingReasons) == 0
+	return RedactUninstallPlan(plan), nil
+}
+
+// Apply executes unlocked pre-checks in exact spec order, then acquires the exclusive data
+// lifecycle lock, re-verifies state, and executes Phase A and Phase B with journal checkpoints.
+func (s *UninstallService) Apply(ctx context.Context, req port.UninstallRequest) (port.UninstallReport, int, error) {
+	failReport := func(code, msg string, exitCode int, runID string, resumed bool, journalPath string, steps []port.UninstallStepResult, followups []string) (port.UninstallReport, int, error) {
+		if steps == nil {
+			steps = []port.UninstallStepResult{}
+		}
+		if followups == nil {
+			followups = []string{}
+		}
+		rep := port.UninstallReport{
+			OK:              false,
+			ErrorCode:       code,
+			Error:           msg,
+			RunID:           runID,
+			Resumed:         resumed,
+			JournalPath:     journalPath,
+			Steps:           steps,
+			ManualFollowups: followups,
+		}
+		return RedactUninstallReport(rep), exitCode, errors.New(msg)
+	}
+
+	if s.hostStore == nil || s.cleaner == nil {
+		return failReport("unavailable", "uninstall service dependencies unavailable", 1, "", req.Resume, "", nil, nil)
+	}
+
+	// Pre-check (1): validate arguments.
+	expectedRunID := strings.TrimSpace(req.ExpectedRunID)
+	if !req.Resume && expectedRunID != "" {
+		return failReport("invalid_args", "--expected-run-id requires --resume", 2, "", false, "", nil, nil)
+	}
+	reqHosts, err := normalizeUninstallHosts(req.Hosts, req.HostsExplicit)
+	if err != nil {
+		return failReport("invalid_args", err.Error(), 2, "", req.Resume, "", nil, nil)
+	}
+
+	// Pre-check (2)-(5): pure read-only, unlocked.
+	pre, code, exitCode, pErr := s.runPreCheck(req, reqHosts, expectedRunID, "")
+	if pErr != nil {
+		return failReport(code, pErr.Error(), exitCode, pre.runID, req.Resume, "", nil, nil)
+	}
+
+	if s.beforeLockHook != nil {
+		s.beforeLockHook()
+	}
+
+	// Acquire L1a exclusive data lease covering Phase A + Phase B.
+	lease, lErr := s.cleaner.AcquireDataExclusiveLock()
+	if lErr != nil {
+		errCode := "lock_error"
+		if errors.Is(lErr, port.ErrUninstallInProgress) {
+			errCode = "uninstall_in_progress"
+		}
+		return failReport(errCode, lErr.Error(), 1, pre.runID, req.Resume, "", nil, nil)
+	}
+	defer lease.Release()
+
+	// In-lock re-verification (same RunID, expectedRunID, request, canonical targets, dependencies).
+	mustRunID := ""
+	if req.Resume {
+		mustRunID = pre.journal.RunID
+	}
+	locked, code, exitCode, pErr := s.runPreCheck(req, reqHosts, expectedRunID, mustRunID)
+	if pErr != nil {
+		return failReport(code, pErr.Error(), exitCode, locked.runID, req.Resume, "", nil, nil)
+	}
+
+	nowUnix := func() int64 { return time.Now().Unix() }
+	journalPath := ""
+	if locked.targets.DataDir != "" {
+		journalPath = filepath.Join(locked.targets.DataDir, "uninstall-journal.json")
+	}
+
+	var journal port.UninstallJournal
+	if req.Resume {
+		journal = locked.journal
+	} else {
+		runID, rErr := generateRandomHex(16)
+		if rErr != nil {
+			return failReport("internal_error", fmt.Sprintf("generate run id: %v", rErr), 1, "", false, "", nil, nil)
+		}
+		ts := nowUnix()
+		eff := locked.eff
+		eff.ResolvedTargets = locked.targets
+		journal = port.UninstallJournal{
+			SchemaVersion: 1,
+			RunID:         runID,
+			StartedAtUnix: ts,
+			UpdatedAtUnix: ts,
+			Request:       eff,
+			Steps:         buildInitialJournalSteps(eff, s.daemonCtrl != nil),
+		}
+		if sErr := s.cleaner.SaveJournal(journal); sErr != nil {
+			return failReport("journal_write_failed", fmt.Sprintf("save uninstall journal: %v", sErr), 1, runID, false, journalPath, nil, nil)
+		}
+	}
+
+	saveJournal := func() error {
+		journal.UpdatedAtUnix = nowUnix()
+		return s.cleaner.SaveJournal(journal)
+	}
+	markRemainingBlocked := func(startIdx int, reason string) {
+		ts := nowUnix()
+		for i := startIdx; i < len(journal.Steps); i++ {
+			st := &journal.Steps[i]
+			if st.Status == "pending" || st.Status == "" {
+				st.Status = "blocked_by_prior_failure"
+				if st.Message == "" {
+					st.Message = reason
+				}
+				st.UpdatedAtUnix = ts
+			}
+		}
+	}
+	markPhaseBBlocked := func(reason string) {
+		ts := nowUnix()
+		for i := range journal.Steps {
+			st := &journal.Steps[i]
+			if st.Phase == "phase_b" && (st.Status == "pending" || st.Status == "" || st.Status == "failed") {
+				st.Status = "blocked_by_prior_failure"
+				st.Message = reason
+				st.UpdatedAtUnix = ts
+			}
+		}
+	}
+
+	eff := journal.Request
+	frozenTargets := journal.Request.ResolvedTargets
+	phaseAFailed := false
+	daemonFlushUnverified := false
+	phaseAErrMsg := ""
+	preservedHostBackups := false
+	var receiptsToRemove []string
+	var manualFollowups []string
+	manualActionRequired := false
+
+	// Phase A: best-effort host unwiring for all selected hosts.
+	for i := range journal.Steps {
+		step := &journal.Steps[i]
+		if step.Phase != "phase_a" || !strings.HasPrefix(step.ID, "host.") {
+			continue
+		}
+		h := step.Target
+		dep, depErr := s.hostStore.InspectHostDependencies(h)
+		if depErr != nil {
+			dep = port.HostDependencySnapshot{Host: h, ProbeComplete: false, ProbeError: depErr.Error()}
+		}
+
+		if req.Resume && isHostTerminalSuccess(step.Status) {
+			if !hostNeedsReunwire(dep, *step) {
+				if step.Status == "partial_foreign_preserved" && dep.BackupAvailable && h != "pi" {
+					preservedHostBackups = true
+				}
+				continue
+			}
+		}
+
+		// Persist Pi restore multiset before the first unwire attempt; never overwrite on resume.
+		if h == "pi" && step.PiRestoreAction == "" && dep.PiRestoreAction != "" {
+			step.PiRestoreAction = dep.PiRestoreAction
+			step.ExpectedRestoredSources = append([]string{}, dep.PendingRestoreDigests...)
+		}
+		step.Status = "in_progress"
+		step.UpdatedAtUnix = nowUnix()
+		if sErr := saveJournal(); sErr != nil {
+			markRemainingBlocked(i+1, "journal write failed")
+			return failReport("journal_write_failed", sErr.Error(), 1, journal.RunID, req.Resume, journalPath, journalStepsToResults(journal.Steps), manualFollowups)
+		}
+
+		uRes, uErr := s.hostStore.UnwireForUninstall(h, port.HostUninstallOptions{
+			DataLease:               lease,
+			FrozenTargets:           &frozenTargets,
+			PiRestoreAction:         step.PiRestoreAction,
+			ExpectedRestoredDigests: step.ExpectedRestoredSources,
+			DeferBackupRemoval:      true,
+		})
+		if uErr != nil || uRes.Status == "failed" {
+			step.Status = "failed"
+			if uErr != nil {
+				step.Message = uErr.Error()
+			} else {
+				step.Message = uRes.Message
+			}
+			phaseAFailed = true
+			if phaseAErrMsg == "" {
+				phaseAErrMsg = fmt.Sprintf("%s failed: %s", step.ID, step.Message)
+			}
+		} else {
+			if uRes.Status != "" {
+				step.Status = uRes.Status
+			} else {
+				step.Status = "done"
+			}
+			step.Message = uRes.Message
+		}
+		step.RestoredBackup = uRes.RestoredBackup
+		step.AffectedPaths = append([]string{}, uRes.AffectedPaths...)
+		if h != "pi" && len(uRes.RemainingBackups) > 0 {
+			preservedHostBackups = true
+		}
+		if h != "pi" && step.Status == "partial_foreign_preserved" {
+			afterDep, _ := s.hostStore.InspectHostDependencies(h)
+			if afterDep.BackupAvailable {
+				preservedHostBackups = true
+			}
+		}
+		step.UpdatedAtUnix = nowUnix()
+		if sErr := saveJournal(); sErr != nil {
+			markRemainingBlocked(i+1, "journal write failed")
+			return failReport("journal_write_failed", sErr.Error(), 1, journal.RunID, req.Resume, journalPath, journalStepsToResults(journal.Steps), manualFollowups)
+		}
+	}
+
+	// Phase A: unconditional flush-verified daemon shutdown with pre-IPC latch.
+	for i := range journal.Steps {
+		step := &journal.Steps[i]
+		if step.ID != "daemon.shutdown" || s.daemonCtrl == nil {
+			continue
+		}
+
+		if step.UnresolvedFlushFailure {
+			resolved, rid, errMsg := s.resolveLatchedDaemonStep(ctx, step)
+			if rid != "" {
+				receiptsToRemove = appendUniqueStr(receiptsToRemove, rid)
+			}
+			if !resolved {
+				step.Status = "failed"
+				step.Message = errMsg
+				step.UpdatedAtUnix = nowUnix()
+				daemonFlushUnverified = true
+				phaseAFailed = true
+				phaseAErrMsg = errMsg
+				_ = saveJournal()
+				continue
+			}
+			step.UnresolvedFlushFailure = false
+			step.Status = "done"
+			step.Message = "verified isolated shutdown receipt for prior daemon instance"
+			step.UpdatedAtUnix = nowUnix()
+			if sErr := saveJournal(); sErr != nil {
+				markRemainingBlocked(i+1, "journal write failed")
+				return failReport("journal_write_failed", sErr.Error(), 1, journal.RunID, req.Resume, journalPath, journalStepsToResults(journal.Steps), manualFollowups)
+			}
+			if !hasAnyPurge(eff) {
+				continue
+			}
+			// If purging, ensure no newer replacement daemon is currently running.
+		} else if step.ShutdownRequestID != "" {
+			receiptsToRemove = appendUniqueStr(receiptsToRemove, step.ShutdownRequestID)
+		}
+
+		reqID, rErr := generateRandomHex(16)
+		if rErr != nil {
+			step.Status = "failed"
+			step.Message = rErr.Error()
+			phaseAFailed = true
+			phaseAErrMsg = rErr.Error()
+			_ = saveJournal()
+			continue
+		}
+		latched := false
+		onBeforeIPC := func(info port.DaemonTargetInfo) error {
+			if info.PID <= 0 || strings.TrimSpace(info.InstanceID) == "" {
+				return errors.New("daemon target missing pid or instanceId")
+			}
+			step.Status = "in_progress"
+			step.ShutdownRequestID = reqID
+			step.DaemonInstanceID = info.InstanceID
+			step.DaemonInstancePID = info.PID
+			step.UnresolvedFlushFailure = true
+			step.UpdatedAtUnix = nowUnix()
+			if sErr := saveJournal(); sErr != nil {
+				return sErr
+			}
+			latched = true
+			return nil
+		}
+
+		dRes, dErr := s.daemonCtrl.Shutdown(ctx, reqID, onBeforeIPC)
+		if dErr == nil && dRes.Action == "shutdown" {
+			step.UnresolvedFlushFailure = false
+			step.Status = "done"
+			step.Message = dRes.Message
+			receiptsToRemove = appendUniqueStr(receiptsToRemove, reqID)
+		} else if !latched && dErr == nil && (dRes.Action == "not_running" || dRes.Action == "removed_stale_socket") {
+			if dRes.Action == "removed_stale_socket" {
+				step.Status = "done"
+				step.Message = dRes.Message
+			} else if step.Status != "done" {
+				step.Status = "skipped"
+				step.Message = dRes.Message
+			}
+		} else {
+			step.Status = "failed"
+			switch {
+			case dRes.Reason != "":
+				step.Message = dRes.Reason
+			case dErr != nil:
+				step.Message = dErr.Error()
+			default:
+				step.Message = dRes.Message
+			}
+			if latched || dRes.Reason == "legacy_v1_no_flush_receipt" || dRes.Reason == "flush_unverified" {
+				daemonFlushUnverified = true
+			}
+			phaseAFailed = true
+			phaseAErrMsg = fmt.Sprintf("daemon.shutdown failed: %s", step.Message)
+		}
+		step.UpdatedAtUnix = nowUnix()
+		if sErr := saveJournal(); sErr != nil {
+			markRemainingBlocked(i+1, "journal write failed")
+			return failReport("journal_write_failed", sErr.Error(), 1, journal.RunID, req.Resume, journalPath, journalStepsToResults(journal.Steps), manualFollowups)
+		}
+	}
+
+	if phaseAFailed {
+		markPhaseBBlocked("blocked by Phase A failure")
+		_ = saveJournal()
+		errCode := "partial_failure"
+		if daemonFlushUnverified {
+			errCode = "daemon_flush_unverified"
+		}
+		return failReport(errCode, phaseAErrMsg, 1, journal.RunID, req.Resume, journalPath, journalStepsToResults(journal.Steps), manualFollowups)
+	}
+
+	// Re-inspect all 4 hosts after Phase A (e.g. Pi may have restored a custom package referencing managed binary).
+	postDeps, _ := s.inspectAllHosts()
+	if hasAnyPurge(eff) {
+		if reasons := checkAllDependenciesForPurge(eff, postDeps); len(reasons) > 0 {
+			msg := strings.Join(reasons, "; ")
+			markPhaseBBlocked(msg)
+			_ = saveJournal()
+			return failReport("active_hosts_depend_on_target", msg, 1, journal.RunID, req.Resume, journalPath, journalStepsToResults(journal.Steps), manualFollowups)
+		}
+
+		// Acquire Phase B exclusive domain locks strictly in L1b -> L2 -> L3 order.
+		needBinary := eff.PurgeBinary || eff.PurgeAll
+		needCache := eff.PurgeCache || eff.PurgeBinary || eff.PurgePiPackage || eff.PurgeAll
+		needConfig := eff.PurgeConfig || eff.PurgeAll
+		unlockDomains, dLockErr := s.cleaner.AcquirePurgeDomainLocks(needBinary, needCache, needConfig)
+		if dLockErr != nil {
+			markPhaseBBlocked(dLockErr.Error())
+			_ = saveJournal()
+			errCode := "lock_error"
+			if errors.Is(dLockErr, port.ErrUninstallInProgress) {
+				errCode = "uninstall_in_progress"
+			}
+			return failReport(errCode, dLockErr.Error(), 1, journal.RunID, req.Resume, journalPath, journalStepsToResults(journal.Steps), manualFollowups)
+		}
+		defer unlockDomains()
+
+		// Protect deferred pi-wire.json and verified shutdown receipts until finalization succeeds.
+		var protectedPaths []string
+		if frozenTargets.DataDir != "" {
+			protectedPaths = append(protectedPaths, filepath.Join(frozenTargets.DataDir, "backups", "pi-wire.json"))
+		}
+		if frozenTargets.CacheDir != "" {
+			for _, rid := range receiptsToRemove {
+				protectedPaths = append(protectedPaths, filepath.Join(frozenTargets.CacheDir, "daemon-shutdown-receipt-"+rid+".json"))
+			}
+		}
+
+		for i := range journal.Steps {
+			step := &journal.Steps[i]
+			if step.Phase != "phase_b" {
+				continue
+			}
+			if req.Resume && (step.Status == "done" || step.Status == "skipped") {
+				continue
+			}
+			step.Status = "in_progress"
+			step.UpdatedAtUnix = nowUnix()
+			if sErr := saveJournal(); sErr != nil {
+				markRemainingBlocked(i+1, "journal write failed")
+				return failReport("journal_write_failed", sErr.Error(), 1, journal.RunID, req.Resume, journalPath, journalStepsToResults(journal.Steps), manualFollowups)
+			}
+
+			pRes := s.cleaner.PurgeTarget(step.Target, port.PurgeOptions{
+				DataLease:       lease,
+				FrozenTargets:   &frozenTargets,
+				PreserveBackups: preservedHostBackups,
+				ProtectedPaths:  protectedPaths,
+			})
+			step.Status = pRes.Status
+			step.Message = pRes.Message
+			step.AffectedPaths = append([]string{}, pRes.RemovedPaths...)
+			step.UpdatedAtUnix = nowUnix()
+			manualFollowups = append(manualFollowups, pRes.ManualFollowups...)
+
+			if pRes.Status == "manual_required" {
+				manualActionRequired = true
+			}
+			if pRes.Status == "failed" {
+				markRemainingBlocked(i+1, fmt.Sprintf("blocked by %s failure", step.ID))
+				_ = saveJournal()
+				return failReport("partial_failure", fmt.Sprintf("%s failed: %s", step.ID, pRes.Message), 1, journal.RunID, req.Resume, journalPath, journalStepsToResults(journal.Steps), manualFollowups)
+			}
+			if sErr := saveJournal(); sErr != nil {
+				markRemainingBlocked(i+1, "journal write failed")
+				return failReport("journal_write_failed", sErr.Error(), 1, journal.RunID, req.Resume, journalPath, journalStepsToResults(journal.Steps), manualFollowups)
+			}
+		}
+	}
+
+	// Finalize: remove deferred host backups (e.g. pi-wire.json), remove isolated receipts, then remove journal.
+	for _, h := range eff.Hosts {
+		if fErr := s.hostStore.FinalizeHostUninstall(h, lease); fErr != nil {
+			return failReport("finalize_failed", fmt.Sprintf("finalize %s: %v", h, fErr), 1, journal.RunID, req.Resume, journalPath, journalStepsToResults(journal.Steps), manualFollowups)
+		}
+	}
+	if eff.PurgeAll && !preservedHostBackups {
+		// Remove now-empty backups directory after deferred pi-wire.json is removed.
+		_ = s.cleaner.PurgeTarget("data_residuals", port.PurgeOptions{
+			DataLease:         lease,
+			FrozenTargets:     &frozenTargets,
+			PreserveBackups:   false,
+			PreserveWireState: true,
+		})
+	}
+	if s.daemonCtrl != nil {
+		for _, rid := range receiptsToRemove {
+			_ = s.daemonCtrl.RemoveShutdownReceipt(rid)
+		}
+	}
+	if rErr := s.cleaner.RemoveJournal(); rErr != nil {
+		return failReport("journal_remove_failed", fmt.Sprintf("remove uninstall journal: %v", rErr), 1, journal.RunID, req.Resume, journalPath, journalStepsToResults(journal.Steps), manualFollowups)
+	}
+
+	inv := s.cleaner.InspectPurgeTargets(req.CWD)
+	manualFollowups = s.collectManualFollowups(req.Env, inv, postDeps, manualFollowups)
+
+	rep := port.UninstallReport{
+		OK:                   true,
+		RunID:                journal.RunID,
+		Resumed:              req.Resume,
+		JournalPath:          journalPath,
+		ManualActionRequired: manualActionRequired,
+		Steps:                journalStepsToResults(journal.Steps),
+		ManualFollowups:      manualFollowups,
+	}
+	return RedactUninstallReport(rep), 0, nil
+}
+
+type uninstallPreCheck struct {
+	journal port.UninstallJournal
+	runID   string
+	eff     port.UninstallJournalRequest
+	targets port.UninstallJournalTargets
+	deps    map[string]port.HostDependencySnapshot
+}
+
+func (s *UninstallService) runPreCheck(
+	req port.UninstallRequest,
+	reqHosts []string,
+	expectedRunID string,
+	mustRunID string,
+) (uninstallPreCheck, string, int, error) {
+	var out uninstallPreCheck
+
+	// (2) Read-only LoadJournal & determine effective request.
+	journal, hasJournal, jErr := s.cleaner.LoadJournal()
+	if jErr != nil {
+		return out, "journal_error", 1, fmt.Errorf("load uninstall journal: %w", jErr)
+	}
+	if hasJournal {
+		out.journal = journal
+		out.runID = journal.RunID
+	}
+
+	if req.Resume {
+		if !hasJournal {
+			return out, "no_uninstall_journal", 2, errors.New("no unfinished uninstall journal found to resume")
+		}
+		if expectedRunID != "" && journal.RunID != expectedRunID {
+			return out, "resume_run_id_mismatch", 2, fmt.Errorf("journal runId %q does not match --expected-run-id %q", journal.RunID, expectedRunID)
+		}
+		if mustRunID != "" && journal.RunID != mustRunID {
+			return out, "resume_run_id_mismatch", 2, fmt.Errorf("journal runId changed concurrently from %q to %q", mustRunID, journal.RunID)
+		}
+		if req.HostsExplicit {
+			jHosts, err := normalizeUninstallHosts(journal.Request.Hosts, true)
+			if err != nil || !slices.Equal(reqHosts, jHosts) {
+				return out, "resume_plan_mismatch", 2, errors.New("--hosts does not match the unfinished uninstall journal")
+			}
+		}
+		if req.PurgeExplicit {
+			if req.PurgeCache != journal.Request.PurgeCache ||
+				req.PurgeConfig != journal.Request.PurgeConfig ||
+				req.PurgePiPackage != journal.Request.PurgePiPackage ||
+				req.PurgeBinary != journal.Request.PurgeBinary ||
+				req.PurgeAll != journal.Request.PurgeAll {
+				return out, "resume_plan_mismatch", 2, errors.New("purge flags do not match the unfinished uninstall journal")
+			}
+		}
+		out.eff = journal.Request
+	} else {
+		if hasJournal {
+			return out, "unfinished_uninstall_journal", 2, fmt.Errorf("unfinished uninstall journal %q exists; pass --resume to continue", journal.RunID)
+		}
+		out.eff = port.UninstallJournalRequest{
+			Hosts:          reqHosts,
+			PurgeCache:     req.PurgeCache,
+			PurgeConfig:    req.PurgeConfig,
+			PurgePiPackage: req.PurgePiPackage,
+			PurgeBinary:    req.PurgeBinary,
+			PurgeAll:       req.PurgeAll,
+		}
+	}
+
+	// (3) Verify --confirm-purge against effective request.
+	if hasAnyPurge(out.eff) && !req.ConfirmPurge {
+		return out, "purge_confirmation_required", 2, errors.New("purge options require explicit --confirm-purge")
+	}
+
+	// (4) Assemble canonical resolvedTargets & verify resume_target_drift.
+	depsByHost, _ := s.inspectAllHosts()
+	out.deps = depsByHost
+	targets := s.cleaner.ResolveBaseTargets()
+	for _, h := range out.eff.Hosts {
+		dep := depsByHost[h]
+		targets.HostSettings[h] = dep.SettingsPath
+		targets.ResolvedHostSettingsTargets[h] = dep.ResolvedSettingsTarget
+		targets.HostHooks[h] = dep.HooksPath
+		targets.ResolvedHostHooksTargets[h] = dep.ResolvedHooksTarget
+		targets.HostSkills[h] = dep.SkillPath
+	}
+	out.targets = targets
+
+	if req.Resume {
+		if drift := diffUninstallTargets(out.eff.Hosts, journal.Request.ResolvedTargets, targets); drift != "" {
+			return out, "resume_target_drift", 2, fmt.Errorf("uninstall target drifted before resume: %s", drift)
+		}
+	} else if hasAnyPurge(out.eff) && targets.DataDir == "" {
+		return out, "invalid_args", 2, errors.New("cannot resolve canonical data directory")
+	}
+
+	// (5) Cross-host dependency check against unselected hosts.
+	if reasons := checkUnselectedDependencies(out.eff, depsByHost); len(reasons) > 0 {
+		return out, "active_hosts_depend_on_target", 2, errors.New(strings.Join(reasons, "; "))
+	}
+
+	return out, "", 0, nil
+}
+
+func (s *UninstallService) resolveLatchedDaemonStep(ctx context.Context, step *port.UninstallJournalStep) (resolved bool, receiptID string, errMsg string) {
+	reqID := strings.TrimSpace(step.ShutdownRequestID)
+	instID := strings.TrimSpace(step.DaemonInstanceID)
+	pid := step.DaemonInstancePID
+	if reqID == "" || instID == "" {
+		return false, "", "daemon_flush_unverified: missing latched requestId or instanceId"
+	}
+
+	receipt, found, rErr := s.daemonCtrl.InspectLastShutdownReceipt(reqID, instID)
+	pidDead := pid <= 0 || s.daemonCtrl.IsPIDDead(pid)
+	if rErr == nil && found && isVerifiedShutdownReceipt(receipt, reqID, instID, pid) && pidDead {
+		return true, reqID, ""
+	}
+	if pidDead {
+		return false, "", fmt.Sprintf("daemon_flush_unverified: prior daemon instance %s (pid=%d) exited without a verified flush receipt for request %s", instID, pid, reqID)
+	}
+
+	// Original PID may still be alive; allow retry ONLY if hello matches exact InstanceID and PID.
+	dRes, dErr := s.daemonCtrl.Shutdown(ctx, reqID, func(info port.DaemonTargetInfo) error {
+		if info.InstanceID != instID || (pid > 0 && info.PID != pid) {
+			return fmt.Errorf("daemon_flush_unverified: active daemon instance %s (pid=%d) does not match latched instance %s (pid=%d)", info.InstanceID, info.PID, instID, pid)
+		}
+		return nil
+	})
+	if dErr == nil && dRes.Action == "shutdown" {
+		receipt2, found2, rErr2 := s.daemonCtrl.InspectLastShutdownReceipt(reqID, instID)
+		if rErr2 == nil && found2 && isVerifiedShutdownReceipt(receipt2, reqID, instID, pid) && (pid <= 0 || s.daemonCtrl.IsPIDDead(pid)) {
+			return true, reqID, ""
+		}
+	}
+	if dErr != nil {
+		return false, "", dErr.Error()
+	}
+	return false, "", fmt.Sprintf("daemon_flush_unverified: unable to verify flush receipt for latched daemon instance %s (action=%s reason=%s)", instID, dRes.Action, dRes.Reason)
+}
+
+func isVerifiedShutdownReceipt(r port.DaemonShutdownReceipt, reqID, instID string, pid int) bool {
+	if !r.OK || r.TimedOut || r.Panicked || r.ConnDrainTimedOut || r.CleanupSockErr != "" {
+		return false
+	}
+	if len(r.StageErrors) > 0 || len(r.PersistenceErrors) > 0 {
+		return false
+	}
+	if r.RequestID != reqID || r.InstanceID != instID {
+		return false
+	}
+	if pid > 0 && r.PID != pid {
+		return false
+	}
+	return true
+}
+
+func (s *UninstallService) inspectAllHosts() (map[string]port.HostDependencySnapshot, []port.HostDependencySnapshot) {
+	byHost := make(map[string]port.HostDependencySnapshot, len(canonicalUninstallHosts))
+	list := make([]port.HostDependencySnapshot, 0, len(canonicalUninstallHosts))
+	for _, h := range canonicalUninstallHosts {
+		dep, err := s.hostStore.InspectHostDependencies(h)
+		if err != nil {
+			dep = port.HostDependencySnapshot{
+				Host:                   h,
+				ProbeComplete:          false,
+				ProbeError:             err.Error(),
+				PrimarySlotOwnership:   "unknown",
+				BoundBinaryPaths:       []string{},
+				ActiveArtifacts:        []string{},
+				PendingRestoreDigests:  []string{},
+				ObservedPackageDigests: []string{},
+			}
+		}
+		byHost[h] = dep
+		list = append(list, dep)
+	}
+	return byHost, list
+}
+
+func (s *UninstallService) collectManualFollowups(
+	env map[string]string,
+	inv port.PurgeTargetInventory,
+	deps map[string]port.HostDependencySnapshot,
+	existing []string,
+) []string {
+	out := append([]string{}, existing...)
+	if inv.WorkspaceConfigExists {
+		out = appendUniqueStr(out, fmt.Sprintf("Workspace config is not removed automatically: %s", inv.WorkspaceConfigPath))
+	}
+	if inv.HasCustomLocales && inv.ConfigDir != "" {
+		out = appendUniqueStr(out, fmt.Sprintf("Custom locales directory is preserved: %s", filepath.Join(inv.ConfigDir, "locales")))
+	}
+	if inv.HasUnrelatedConfigCopies {
+		out = appendUniqueStr(out, fmt.Sprintf("Custom files in config directory are preserved (%d file(s))", len(inv.CustomConfigFiles)))
+	}
+	for _, ext := range inv.ExternalPathBinaries {
+		out = appendUniqueStr(out, fmt.Sprintf("External binary on PATH is not removed automatically: %s", ext))
+	}
+	if inv.DirsOverlap {
+		out = appendUniqueStr(out, "Configured XDG directories overlap or nest; only whitelisted agent-hud files are removed")
+	}
+	if dep, ok := deps["codex"]; ok && dep.PluginEnabled {
+		out = appendUniqueStr(out, "Codex plugin agent-hud is enabled; disable it inside Codex if you no longer use agent-hud")
+	}
+	if s.binInspector != nil {
+		st := s.binInspector.InspectBinary(s.version, env)
+		if st.PathShadowed && st.PathResolved != "" {
+			out = appendUniqueStr(out, fmt.Sprintf("Another agent-hud binary shadows the managed path: %s", st.PathResolved))
+		}
+	}
+	if out == nil {
+		return []string{}
+	}
+	return out
+}
+
+func normalizeUninstallHosts(hosts []string, explicit bool) ([]string, error) {
+	if !explicit {
+		return append([]string{}, canonicalUninstallHosts...), nil
+	}
+	if len(hosts) == 0 {
+		return nil, errors.New("--hosts must specify at least one host")
+	}
+	selected := make(map[string]bool, len(hosts))
+	for _, raw := range hosts {
+		h := strings.ToLower(strings.TrimSpace(raw))
+		if h == "all" {
+			return append([]string{}, canonicalUninstallHosts...), nil
+		}
+		if !slices.Contains(canonicalUninstallHosts, h) {
+			return nil, fmt.Errorf("unsupported host %q (expected all|claude|agy|pi|codex)", raw)
+		}
+		selected[h] = true
+	}
+	out := make([]string, 0, len(selected))
+	for _, h := range canonicalUninstallHosts {
+		if selected[h] {
+			out = append(out, h)
+		}
+	}
+	return out, nil
+}
+
+func hasAnyPurge(eff port.UninstallJournalRequest) bool {
+	return eff.PurgeCache || eff.PurgeConfig || eff.PurgePiPackage || eff.PurgeBinary || eff.PurgeAll
+}
+
+func plannedPurgeTargets(eff port.UninstallJournalRequest) []string {
+	var out []string
+	if eff.PurgeCache || eff.PurgeAll {
+		out = append(out, "cache")
+	}
+	if eff.PurgePiPackage || eff.PurgeAll {
+		out = append(out, "pi_package")
+	}
+	if eff.PurgeConfig || eff.PurgeAll {
+		out = append(out, "config")
+	}
+	if eff.PurgeAll {
+		out = append(out, "data_residuals")
+	}
+	if eff.PurgeBinary || eff.PurgeAll {
+		out = append(out, "binary")
+	}
+	return out
+}
+
+func buildInitialJournalSteps(eff port.UninstallJournalRequest, includeDaemon bool) []port.UninstallJournalStep {
+	steps := make([]port.UninstallJournalStep, 0, len(eff.Hosts)+6)
+	for _, h := range eff.Hosts {
+		steps = append(steps, port.UninstallJournalStep{
+			ID:                      "host." + h,
+			Phase:                   "phase_a",
+			Target:                  h,
+			Status:                  "pending",
+			AffectedPaths:           []string{},
+			ExpectedRestoredSources: []string{},
+		})
+	}
+	if includeDaemon {
+		steps = append(steps, port.UninstallJournalStep{
+			ID:                      "daemon.shutdown",
+			Phase:                   "phase_a",
+			Target:                  "daemon",
+			Status:                  "pending",
+			AffectedPaths:           []string{},
+			ExpectedRestoredSources: []string{},
+		})
+	}
+	for _, pt := range plannedPurgeTargets(eff) {
+		steps = append(steps, port.UninstallJournalStep{
+			ID:                      "purge." + pt,
+			Phase:                   "phase_b",
+			Target:                  pt,
+			Status:                  "pending",
+			AffectedPaths:           []string{},
+			ExpectedRestoredSources: []string{},
+		})
+	}
+	return steps
+}
+
+func journalStepsToResults(steps []port.UninstallJournalStep) []port.UninstallStepResult {
+	out := make([]port.UninstallStepResult, 0, len(steps))
+	for _, st := range steps {
+		ap := append([]string{}, st.AffectedPaths...)
+		if ap == nil {
+			ap = []string{}
+		}
+		out = append(out, port.UninstallStepResult{
+			ID:             st.ID,
+			Phase:          st.Phase,
+			Target:         st.Target,
+			Status:         st.Status,
+			Message:        st.Message,
+			RestoredBackup: st.RestoredBackup,
+			AffectedPaths:  ap,
+		})
+	}
+	return out
+}
+
+func checkUnselectedDependencies(eff port.UninstallJournalRequest, deps map[string]port.HostDependencySnapshot) []string {
+	if !hasAnyPurge(eff) {
+		return nil
+	}
+	selected := make(map[string]bool, len(eff.Hosts))
+	for _, h := range eff.Hosts {
+		selected[h] = true
+	}
+	var reasons []string
+	needBinary := eff.PurgeBinary || eff.PurgeAll
+	needPiPkg := eff.PurgePiPackage || eff.PurgeAll
+	needConfig := eff.PurgeConfig || eff.PurgeAll
+
+	for _, h := range canonicalUninstallHosts {
+		if selected[h] {
+			continue
+		}
+		dep := deps[h]
+		if !dep.ProbeComplete && (needBinary || needPiPkg || needConfig) {
+			reasons = append(reasons, fmt.Sprintf("host %s dependency probe incomplete: %s", h, dep.ProbeError))
+			continue
+		}
+		if needBinary && (dep.ReferencesManagedBinary || dep.ReferencesCurrentBinary) {
+			reasons = append(reasons, fmt.Sprintf("unselected host %s still depends on the managed binary", h))
+		}
+		if needPiPkg && dep.ReferencesManagedPiPackage {
+			reasons = append(reasons, fmt.Sprintf("unselected host %s still depends on the managed pi-package", h))
+		}
+		if (needConfig || eff.PurgeAll) && hostActivelyWired(dep) {
+			reasons = append(reasons, fmt.Sprintf("unselected host %s is still actively configured for agent-hud", h))
+		}
+	}
+	return reasons
+}
+
+func checkAllDependenciesForPurge(eff port.UninstallJournalRequest, deps map[string]port.HostDependencySnapshot) []string {
+	var reasons []string
+	needBinary := eff.PurgeBinary || eff.PurgeAll
+	needPiPkg := eff.PurgePiPackage || eff.PurgeAll
+	for _, h := range canonicalUninstallHosts {
+		dep := deps[h]
+		if !dep.ProbeComplete && (needBinary || needPiPkg) {
+			reasons = append(reasons, fmt.Sprintf("host %s dependency probe incomplete after Phase A: %s", h, dep.ProbeError))
+			continue
+		}
+		if needBinary && (dep.ReferencesManagedBinary || dep.ReferencesCurrentBinary) {
+			reasons = append(reasons, fmt.Sprintf("host %s still depends on the managed binary after Phase A", h))
+		}
+		if needPiPkg && dep.ReferencesManagedPiPackage {
+			reasons = append(reasons, fmt.Sprintf("host %s still depends on the managed pi-package after Phase A", h))
+		}
+	}
+	return reasons
+}
+
+func hostActivelyWired(dep port.HostDependencySnapshot) bool {
+	return dep.PrimarySlotOwnership == "owned" ||
+		dep.HooksOwned ||
+		dep.MCPOwned ||
+		dep.PluginEnabled ||
+		dep.ReferencesManagedBinary ||
+		dep.ReferencesCurrentBinary ||
+		dep.ReferencesManagedPiPackage
+}
+
+func isHostTerminalSuccess(status string) bool {
+	return status == "done" || status == "skipped" || status == "partial_foreign_preserved"
+}
+
+func hostNeedsReunwire(dep port.HostDependencySnapshot, step port.UninstallJournalStep) bool {
+	if dep.PrimarySlotOwnership == "owned" || dep.HooksOwned || dep.MCPOwned ||
+		dep.SkillStatus == "managed_current" || dep.SkillStatus == "managed_outdated" ||
+		dep.ReferencesManagedPiPackage {
+		return true
+	}
+	if dep.Host == "pi" && step.PiRestoreAction == "replaced_source" && len(step.ExpectedRestoredSources) > 0 {
+		if !multisetContains(dep.ObservedPackageDigests, step.ExpectedRestoredSources) {
+			return true
+		}
+	}
+	return false
+}
+
+func multisetContains(observed, expected []string) bool {
+	counts := make(map[string]int, len(observed))
+	for _, d := range observed {
+		counts[d]++
+	}
+	for _, d := range expected {
+		if counts[d] <= 0 {
+			return false
+		}
+		counts[d]--
+	}
+	return true
+}
+
+func diffUninstallTargets(hosts []string, want, got port.UninstallJournalTargets) string {
+	check := func(label, a, b string) string {
+		if !sameTargetPath(a, b) {
+			return fmt.Sprintf("%s changed (%q -> %q)", label, a, b)
+		}
+		return ""
+	}
+	if d := check("configDir", want.ConfigDir, got.ConfigDir); d != "" {
+		return d
+	}
+	if d := check("cacheDir", want.CacheDir, got.CacheDir); d != "" {
+		return d
+	}
+	if d := check("dataDir", want.DataDir, got.DataDir); d != "" {
+		return d
+	}
+	if d := check("stableBinaryPath", want.StableBinaryPath, got.StableBinaryPath); d != "" {
+		return d
+	}
+	if d := check("socketPath", want.SocketPath, got.SocketPath); d != "" {
+		return d
+	}
+	if d := check("piPackageDir", want.PiPackageDir, got.PiPackageDir); d != "" {
+		return d
+	}
+	for _, h := range hosts {
+		if d := check(h+".resolvedSettingsTarget", want.ResolvedHostSettingsTargets[h], got.ResolvedHostSettingsTargets[h]); d != "" {
+			return d
+		}
+		if d := check(h+".resolvedHooksTarget", want.ResolvedHostHooksTargets[h], got.ResolvedHostHooksTargets[h]); d != "" {
+			return d
+		}
+		if want.HostSkills[h] != "" || got.HostSkills[h] != "" {
+			if d := check(h+".hostSkill", want.HostSkills[h], got.HostSkills[h]); d != "" {
+				return d
+			}
+		}
+	}
+	return ""
+}
+
+func sameTargetPath(a, b string) bool {
+	if a == "" && b == "" {
+		return true
+	}
+	if a == "" || b == "" {
+		return false
+	}
+	ca := filepath.Clean(a)
+	cb := filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
+func generateRandomHex(numBytes int) (string, error) {
+	buf := make([]byte, numBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+func appendUniqueStr(slice []string, val string) []string {
+	if val == "" || slices.Contains(slice, val) {
+		return slice
+	}
+	return append(slice, val)
+}

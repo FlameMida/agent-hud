@@ -65,6 +65,7 @@ type Deps struct {
 	Preview       port.PreviewUseCase
 	Config          port.ConfigUseCase
 	Init            port.InitUseCase
+	Uninstall       port.UninstallUseCase
 	Doctor          port.DoctorUseCase
 	Repair          port.RepairUseCase
 	Wire            port.WireUseCase
@@ -310,6 +311,8 @@ func NewDefaultRunner(env map[string]string) *Runner {
 	)
 	wireSvc := app.NewWireService(settingsStore, binPath)
 	initSvc := app.NewInitService(Version, binMgr, p.cfgStore, configSvc, settingsStore, doctorSvc)
+	cleaner := paths.NewUninstallCleaner(env)
+	uninstallSvc := app.NewUninstallService(Version, settingsStore, daemonCtrl, cleaner, binMgr)
 
 	roCache := cache.NewReadOnlyCacheStore(p.fileCache)
 	roCollectors := make([]port.Collector, 0, len(p.collectors))
@@ -340,6 +343,7 @@ func NewDefaultRunner(env map[string]string) *Runner {
 		Preview:       previewSvc,
 		Config:          configSvc,
 		Init:            initSvc,
+		Uninstall:       uninstallSvc,
 		Doctor:          doctorSvc,
 		Repair:          repairSvc,
 		Wire:            wireSvc,
@@ -415,7 +419,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 // Run executes the parsed command against the configured use cases.
 func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
 	if len(args) == 0 {
-		_, _ = fmt.Fprintln(stderr, "usage: agent-hud <render|hook|preview|init|setup|config|inspect|-p|sync|wire|unwire|doctor|daemon|mcp> [flags]")
+		_, _ = fmt.Fprintln(stderr, "usage: agent-hud <render|hook|preview|init|setup|config|inspect|-p|sync|wire|unwire|uninstall|doctor|daemon|mcp> [flags]")
 		return 2
 	}
 
@@ -445,6 +449,8 @@ func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		return r.runWire(ctx, args[1:], stdout, stderr, env)
 	case "unwire":
 		return r.runUnwire(ctx, args[1:], stdout, stderr, env)
+	case "uninstall":
+		return r.runUninstall(ctx, args[1:], stdout, stderr, env)
 	case "daemon":
 		return r.runDaemon(ctx, args[1:], stderr, env)
 	case "mcp":

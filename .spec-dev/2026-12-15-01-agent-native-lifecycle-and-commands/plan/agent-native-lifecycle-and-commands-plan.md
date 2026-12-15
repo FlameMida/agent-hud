@@ -881,7 +881,7 @@
   - `app.NewUninstallService(version string, hostStore port.UninstallHostStore, daemonCtrl port.DaemonShutdownController, cleaner port.UninstallFileCleaner, binInspector port.BinaryInspector) *UninstallService`（加 `var _ port.UninstallUseCase = (*UninstallService)(nil)`；从 `req.Env` 透传环境至 `binInspector`）
   - CLI `agent-hud uninstall --plan|--apply [--hosts all|<h1,h2>] [--purge-cache] [--purge-config] [--purge-pi-package] [--purge-binary] [--purge all] [--confirm-purge] [--resume [--expected-run-id <id>]] [--cwd <dir>] [--json]`
 
-- [ ] **步骤 1：写入可编译桩与失败测试**
+- [x] **步骤 1：写入可编译桩与失败测试**
   - 先新建 `internal/app/uninstall_service.go`、`internal/adapter/inbound/cli/uninstall_cmd.go` 最小可编译桩并在 `cli/root.go` 注册 `uninstall` 路由（恒输出 `{"ok":false,"errorCode":"not_implemented"}` 并返回退出码 `1`），确保所有测试（含期望退出码 `2` 的负例）断言具体 `errorCode`、JSON 键与磁盘零写入从而命中真实**有效红**。
   - 编写 `internal/adapter/inbound/cli/uninstall_cli_test.go`（1:1 映射 Spec 全部 4 个 Scenario + `--expected-run-id`、按请求隔离收据防覆盖、异 `CacheDir` 活跃 MCP 阻断、`[A, unrelated, B, A]` Pi 中途重绑恢复与后续清扫/重装保留）：
     - `TestCLIUninstallPlanReadOnlyDependenciesCodexPluginAndWorkspaceNotice`：Scenario 1（Claude 已接线、Codex 启用 `plugins."agent-hud@..."` 且主槽位第三方、Pi 本地包隐式依赖、`cwd` 有 `.agent-hud.jsonc` → `--plan --purge all --json` 退 `0`，原始 `map[string]any` 断言 `requiresConfirmPurge=true`、`hasUnfinishedJournal=false`、`dependencies` 显式含 `resolvedHooksTarget`/`pluginEnabled=true`/`referencesManagedBinary=true`/`pendingRestoreDigests=[]`、`manualFollowups` 含工作区提醒，磁盘零目录/零锁/零日志）。
@@ -889,22 +889,22 @@
     - `TestCLIUninstallApplyPreservesForeignPrimarySlotsAndPartialBackups`：Scenario 3（使用真实 `JSONSettingsStore` 与真实 `UninstallCleaner` 持真实 `DataExclusiveLease` 零自冲突执行：Agy 第三方 `statusLine`+`"orca-status"`+自有 Hook；Codex 第三方 provider+`tui_extensions_statusline=true`+自有 MCP+含 `PreviousProviderRaw` 双字段 `codex-statusline.json` → 退 `0`，两宿主均 `partial_foreign_preserved`，第三方项、`tui_extensions_statusline=true` 与未消费 provider 备份字段均完好保留）。
     - `TestCLIUninstallApplyResumeRunIDGuardReceiptIsolationCrossCacheMCPAndPreservation`：Scenario 4（全部故障注入优先采用跨平台 `settings.WithWriteAtomicHook` 使 Windows CI 与 root 全量执行，另附 POSIX `chmod` 保护子测试）：(1) Claude 注入写错 + Agy 已接线 + `config.mybackup.jsonc` + `daily-cost-notes.json.bak` + `quota-notes.json` + `backups/pi-statusline.json` + `pi-package/user-extra.txt` + `sync-state/.stub-12345678/user-extra` + `locales/custom.json` + 外部二进制 → 首次退 `1` `partial_failure`，Agy `done`、Claude `failed`、Phase B 全 `blocked_by_prior_failure`；(2) 无日志 `--resume` 退 `2` `no_uninstall_journal`；(3) 未完成日志不传 `--resume` 退 `2` `unfinished_uninstall_journal`；(4) **`--expected-run-id` 防替换**：传旧 `runId` 面对被替换为不同 `runId` 的新日志，预检与锁内复核均退 `2` `resume_run_id_mismatch` 零写盘；(5) 传冲突 `--hosts` 退 `2` `resume_plan_mismatch`；(6) 首次仅 `--hosts claude` 失败后恢复时省略 `--hosts` 正确继承部分宿主请求；(7) 切换 `XDG_CONFIG_HOME`、改变宿主 `settings.json` symlink 或独立改变 Agy `hooks.json` symlink 目标后 `--resume` 均退 `2` `resume_target_drift`；(8) 继承含 purge 日志但不传 `--confirm-purge` 退 `2` `purge_confirmation_required`；(9) **发前锁存、替换实例阻断与按请求收据防覆盖**：(9a) Daemon A 刷盘失败后无 Daemon 运行，`--resume` 拒绝 `not_running` 返 `daemon_flush_unverified` 退 `1`；(9b) 外部拉起替换 Daemon B（`InstanceID=B`）时，`--resume` 拒绝用 B 的收据消除 A 的未解决失败，返 `daemon_flush_unverified` 退 `1`；(9c) **Daemon A 成功写出 `daemon-shutdown-receipt-r1.json` 但卸载崩溃，随后替换 Daemon B 启停退出（写 `daemon-last-shutdown.json` / `daemon-shutdown-receipt-r2.json`），再次 `--resume` 因 `r1` 隔离收据完好且 `p1` 已死合法恢复放行**；(10) 恢复原环境、解除 Claude 故障且期间重新接线 Agy 后 `--apply --resume --expected-run-id <runId> --confirm-purge --json` 退 `0`，重检再次解绑 Agy、解绑 Claude、精准清理且保全部用户文件/`backups/pi-statusline.json`/`pi-package/user-extra.txt`/`.stub-12345678/user-extra`/`*.flock`、最终清日志与收据——并紧接着运行 `SweepOrphans` 与 `EnsureEmbeddedPiPackage` 验证上述保留用户文件全链路存活；(11) **Pi `[A, unrelated, B, A]` 留存备份恢复**：首次卸载 `host.pi` 恢复后 `host.claude` 失败，外部对 Pi 运行普通 `wire`（含显式 `--package-dir`），再次 `--resume` 完整恢复 `[A, unrelated, B, A]` 零丢失，最终 `FinalizeHostUninstall` 清掉 `backups/pi-wire.json`；(12) **共享 `DataDir` 但不同 `XDG_CACHE_HOME`（`/cache1` vs `/cache2`）下真实活跃 `mcp.Server` 持 `bin/lifecycle-binary.flock` 阻断纯 `--purge-binary --confirm-purge` 退 `1`**、XDG 重合、以及 Windows 确认运行占用/源码仓重叠/缺归属/摘要失配返 `manual_required` 退出 `0` 而普通权限错返 `failed` 退出 `1`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/inbound/cli -run "TestCLIUninstall"`
   预期：编译通过，全部测试因收到 `not_implemented` 未命中目标 `errorCode`/结果失败（**有效红**）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 实现 `internal/app/uninstall_service.go`：`Plan` 严格零锁零写盘；`Apply` 按上述 5 步无锁只读预检（含 `--expected-run-id` 校验）→ 持 `lease, err := cleaner.AcquireDataExclusiveLock()` 锁内复核同一 `RunID`（含 `--expected-run-id`）/请求/规范目标/依赖 → 写检查点执行 Phase A（向 `UnwireForUninstall` 传 `DataLease: lease`、`DeferBackupRemoval: true`、`FrozenTargets` 与 Pi 保护多重集；对 `daemon.shutdown` 传 `onBeforeIPC` 发前落盘 `status="in_progress"` + `ShutdownRequestID` + `DaemonInstanceID` + `DaemonInstancePID` + `UnresolvedFlushFailure=true`，`--resume` 通过 `InspectLastShutdownReceipt(shutdownRequestId, daemonInstanceId)` + `daemonCtrl.IsPIDDead(pid)` 仅放行匹配原实例的隔离收据或原实例重试）→ Phase A 零失败且依赖重检通过后按 `needBinaryExclusive`/`needCacheExclusive`/`needConfigExclusive` 取 `AcquirePurgeDomainLocks`（`L1b → L2 → L3`）顺序执行 Phase B → 全部完成后调用 `FinalizeHostUninstall` + `RemoveShutdownReceipt` 再调用 `RemoveJournal` 并经 `RedactUninstallReport` 投影。
   - 实现 `internal/adapter/inbound/cli/uninstall_cmd.go`（含 `--expected-run-id` 解析）并在 `cli/root.go` 完成装配。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/app ./internal/adapter/inbound/cli ./internal -run "TestCLIUninstall|TestASTArchitectureBoundaries" && go vet ./...`
   预期：全部卸载测试与架构测试全绿，`go vet` 零告警。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T06): implement 4-lock UninstallService with --expected-run-id, isolated receipt resume, and Pi finalize"`
 
-红转绿记录：[执行时填写]
+红转绿记录：先行红绿 | `TestCLIUninstallPlanReadOnlyDependenciesCodexPluginAndWorkspaceNotice`, `TestCLIUninstallApplyBlocksPreChecksCodexPluginAndPiZeroLockZeroWrite`, `TestCLIUninstallApplyPreservesForeignPrimarySlotsAndPartialBackups`, `TestCLIUninstallApplyResumeRunIDGuardReceiptIsolationCrossCacheMCPAndPreservation`（含预检与锁内 `--expected-run-id`、Daemon 9a/9b/9c 隔离收据、Pi `[A, unrelated, B, A]` 重绑恢复与收尾、异 `CacheDir` 活跃 MCP、Phase B 失败级联阻断、XDG 重合、源码仓重叠、Windows 占用与 POSIX `chmod` 只读子测试） | 红：编译通过，0 passed / 16 failed（全部命中 `not_implemented` 桩响应） | 绿：18 passed in 3 packages（`-race`，含全部 4 组 `TestCLIUninstall` 及子测试与 `TestASTArchitectureBoundaries`）+ `go vet ./...` 零告警
 
 ---
 
