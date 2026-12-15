@@ -62,13 +62,15 @@ var Version = "1.0.0"
 type Deps struct {
 	Render        port.RenderUseCase
 	Preview       port.PreviewUseCase
-	Config        port.ConfigUseCase
-	Doctor        port.DoctorUseCase
-	Repair        port.RepairUseCase
-	Wire          port.WireUseCase
-	Inspect       port.InspectUseCase
-	Sync          port.SyncUseCase
-	Translator    port.Translator
+	Config          port.ConfigUseCase
+	Init            port.InitUseCase
+	Doctor          port.DoctorUseCase
+	Repair          port.RepairUseCase
+	Wire            port.WireUseCase
+	Inspect         port.InspectUseCase
+	Sync            port.SyncUseCase
+	BinaryInstaller port.BinaryInstaller
+	Translator      port.Translator
 	ConfigStore   port.ConfigStore
 	Ledger        port.LedgerStore
 	CostState     port.CostStateStore
@@ -268,8 +270,9 @@ func NewDefaultRunner(env map[string]string) *Runner {
 	dataDir := paths.DataDir(env)
 	cfgDir := paths.ConfigDir(env)
 
+	binMgr := paths.NewBinaryManager()
 	doctorSvc := app.NewDoctorService(Version, p.cfgStore, p.renderSvc, settingsStore)
-	doctorSvc.SetBinaryInspector(paths.NewBinaryManager(), env)
+	doctorSvc.SetBinaryInspector(binMgr, env)
 	doctorSvc.SetDaemonProber(daemonProberFunc(func(ctx context.Context) (port.DaemonCheck, error) {
 		return daemon.Probe(ctx, sockPath, 150*time.Millisecond)
 	}))
@@ -295,6 +298,7 @@ func NewDefaultRunner(env map[string]string) *Runner {
 		},
 	)
 	wireSvc := app.NewWireService(settingsStore, binPath)
+	initSvc := app.NewInitService(Version, binMgr, p.cfgStore, configSvc, settingsStore, doctorSvc)
 
 	roCache := cache.NewReadOnlyCacheStore(p.fileCache)
 	roCollectors := make([]port.Collector, 0, len(p.collectors))
@@ -323,13 +327,15 @@ func NewDefaultRunner(env map[string]string) *Runner {
 	return NewRunner(Deps{
 		Render:        p.renderSvc,
 		Preview:       previewSvc,
-		Config:        configSvc,
-		Doctor:        doctorSvc,
-		Repair:        repairSvc,
-		Wire:          wireSvc,
-		Inspect:       inspectSvc,
-		Sync:          syncSvc,
-		Translator:    p.tr,
+		Config:          configSvc,
+		Init:            initSvc,
+		Doctor:          doctorSvc,
+		Repair:          repairSvc,
+		Wire:            wireSvc,
+		Inspect:         inspectSvc,
+		Sync:            syncSvc,
+		BinaryInstaller: binMgr,
+		Translator:      p.tr,
 		ConfigStore:   p.cfgStore,
 		Ledger:        p.ledger,
 		CostState:     p.costState,
@@ -397,7 +403,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 // Run executes the parsed command against the configured use cases.
 func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
 	if len(args) == 0 {
-		_, _ = fmt.Fprintln(stderr, "usage: agent-hud <render|hook|preview|setup|config|inspect|-p|sync|wire|unwire|doctor|daemon|mcp> [flags]")
+		_, _ = fmt.Fprintln(stderr, "usage: agent-hud <render|hook|preview|init|setup|config|inspect|-p|sync|wire|unwire|doctor|daemon|mcp> [flags]")
 		return 2
 	}
 
@@ -411,6 +417,8 @@ func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		return runHook(ctx, args[1:], stdin, stdout, env)
 	case "preview":
 		return r.runPreview(ctx, args[1:], stdout, stderr, env)
+	case "init":
+		return r.runInit(ctx, args[1:], stdout, stderr, env)
 	case "setup":
 		return r.runSetup(ctx, args[1:], stdin, stdout, stderr, env)
 	case "config":

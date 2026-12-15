@@ -774,7 +774,7 @@
   - `app.NewInitService(version string, binInstaller port.BinaryInstaller, cfgStore port.ConfigStore, cfgLifecycle port.ConfigLifecycleUseCase, settingsStore port.HostSettingsStore, doctorSvc port.DoctorUseCase) *InitService`（加 `var _ port.InitUseCase = (*InitService)(nil)`；从 `req.Env` 透传环境至 `binInstaller`）
   - CLI `agent-hud init --detect|--apply [flags] [--json]`
 
-- [ ] **步骤 1：写入可编译桩与失败测试**
+- [x] **步骤 1：写入可编译桩与失败测试**
   - 先新建 `internal/app/init_service.go`、`internal/adapter/inbound/cli/init_cmd.go` 最小可编译桩并在 `cli/root.go` 注册 `init` 路由（恒输出 `{"ok":false,"errorCode":"not_implemented"}` 并返回退出码 `1`），确保所有测试（含期望退出码 `2`/`3` 的负例）均断言具体 `errorCode`、JSON 键与磁盘结果从而命中真实**有效红**。
   - 编写 `internal/adapter/inbound/cli/init_cli_test.go`（1:1 映射 Spec 全部 6 个 Scenario + 事务级数据租约测试，二进制源通过 `paths.NewBinaryManager(paths.WithExecutablePathFn(...))` + `cli.Deps` 注入）：
     - `TestCLIInitDetectReadOnlyBinaryShadowingAndPathGuidance`：Scenario 1（校验原始 `map[string]any` 扁平键、显式布尔、`rawSha256`、6 主题、推荐选择与磁盘零创建/零锁）。
@@ -784,22 +784,22 @@
     - `TestCLIInitApplyNoInstallBinaryFallbackAndReleaseFilenameRejection`：Scenario 5（场景 A `/custom/bin/agent-hud` 退 `0`；场景 B `/downloads/agent-hud-darwin-arm64` 退 `2` `errorCode="validation_error"` 零写盘）。
     - `TestCLIInitInvalidFlagsExplicitSHAAllSlotTamperAndTransactionWideDataLease`：Scenario 6（(a) 缺/同传 `--detect`/`--apply`、`--replace-hosts` 含非目标宿主、非法 `--theme`、损坏配置均退 `2` 校验 `errorCode` 与单行 JSON 错误信封；(b) 省略 `--expected-sha256` 且有配置写时预检后并发修改触发 `config_conflict` 退 `1`，以及无配置标志但显式传过期 `--expected-sha256` 亦触发 `config_conflict` 退 `1`；(c) 分别测试预检授权 `--replace-hosts` 后 Agy Hooks、Codex provider/远程 MCP、未知非空对象发生篡改（`ConflictDigest` 变化）触发 `foreign_conflict` 退 `3` 不覆写且后续宿主 `status="not_executed"`；(d) 排他持有 `lifecycle-data.flock` 触发 `uninstall_in_progress` 退 `1` 零写盘——含 `--no-install-binary` 路径亦立被拦截；(e) **事务级共享租约验证**：在 `InstallToStable` 完成后、宿主 `WireWithOptions` 执行前（经测试 hook 停顿），并发尝试 `paths.AcquireDataExclusiveLease(env)`，断言被 `InitService` 持有的事务级 `LOCK_SH` 立即阻断，防止卸载趁隙删掉刚安装的二进制）。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/inbound/cli -run "TestCLIInit"`
   预期：编译通过，全部 6 组测试因收到 `not_implemented` 而未命中预期 `errorCode`/退出码/结果失败（**有效红**）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 实现 `internal/app/init_service.go`：`Detect` 严格零锁只读；`Apply` 先做零锁只读预检（直接调未脱敏 `settingsStore.Inspect` 捕获各授权宿主全槽位 `ConflictDigest`、捕获 `preCheckConfigSHA`、核验显式 `--expected-sha256` 与 `--no-install-binary` 路径文件名、显式目标未授权第三方退 `3`），预检通过后即调用 `binInstaller.AcquireDataSharedLock(req.Env)` 获取并 `defer` 贯穿整个写事务的 `lifecycle-data.flock`（`LOCK_SH`）租约（冲突返 `uninstall_in_progress` 退 `1`；覆盖 `--no-install-binary`），随后分步执行 `InstallToStable` → 全局配置（需要写盘时始终传 `CheckSHA256: true, ExpectedSHA256: preCheckConfigSHA`；已存在且 `!ExplicitConfigFlags` 时跳过记 `unchanged`）→ 逐宿主 `WireWithOptions`（`--replace-hosts` 传 `ExpectedConflictDigest` + `RequireConflictDigestMatch: true`，失败或冲突时标记剩余宿主 `status="not_executed"`）→ 释放共享租约后只读 `DoctorUseCase.Diagnose`，返回前经 `RedactInitApplyReport` 投影并初始化全部空切片为 `[]`。
   - 实现 `internal/adapter/inbound/cli/init_cmd.go` 并在 `cli/root.go` 完成装配。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/app ./internal/adapter/inbound/cli ./internal -run "TestCLIInit|TestASTArchitectureBoundaries" && go vet ./...`
   预期：全部 `TestCLIInit` 与架构测试全绿，`go vet` 零告警。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T04): implement InitService with transaction-wide data lease, ConflictDigest pre-check, and headless init CLI"`
 
-红转绿记录：[执行时填写]
+红转绿记录：先行红绿 | `TestCLIInitDetectReadOnlyBinaryShadowingAndPathGuidance`, `TestCLIInitApplyExplicitForeignConflictZeroWriteExit3`, `TestCLIInitApplyDefaultDetectedSkipsForeign`, `TestCLIInitApplyInstallsBinaryProvenanceMergesConfigAndSyncsSkill`, `TestCLIInitApplyNoInstallBinaryFallbackAndReleaseFilenameRejection`, `TestCLIInitInvalidFlagsExplicitSHAAllSlotTamperAndTransactionWideDataLease` | 红：编译通过，0 passed / 6 failed（全部命中 `not_implemented` 桩响应） | 绿：12 passed in 3 packages（`-race`，含 6 组 `TestCLIInit` 及子用例与 `TestASTArchitectureBoundaries`）+ `go vet ./...` 零告警
 
 ---
 
