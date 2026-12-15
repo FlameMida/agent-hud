@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,7 +26,22 @@ const (
 	shutdownExitWait      = 2 * time.Second
 )
 
-var errPeerCredUnsupported = errors.New("OS peer credential or argv verification unsupported on this platform")
+var (
+	errPeerCredUnsupported   = errors.New("OS peer credential or argv verification unsupported on this platform")
+	reValidShutdownRequestID = regexp.MustCompile(`^[0-9a-fA-F]{16,64}$`)
+)
+
+func isValidShutdownRequestID(reqID string) bool {
+	return reValidShutdownRequestID.MatchString(strings.TrimSpace(reqID))
+}
+
+func receiptPathForRequest(lockDir, reqID string) string {
+	norm := strings.ToLower(strings.TrimSpace(reqID))
+	if isValidShutdownRequestID(norm) {
+		return filepath.Join(lockDir, "daemon-shutdown-receipt-"+norm+".json")
+	}
+	return filepath.Join(lockDir, "daemon-last-shutdown.json")
+}
 
 type peerCredentials struct {
 	PID     int
@@ -50,7 +67,425 @@ func (c *Controller) ShutdownIfOutdated(ctx context.Context, expectedVersion str
 	return ShutdownIfOutdated(ctx, c.socketPath, c.cacheDir, expectedVersion)
 }
 
-var _ port.DaemonController = (*Controller)(nil)
+var (
+	_ port.DaemonController         = (*Controller)(nil)
+	_ port.DaemonShutdownController = (*Controller)(nil)
+)
+
+func (c *Controller) effectiveLockDir() string {
+	if d := strings.TrimSpace(c.cacheDir); d != "" {
+		return d
+	}
+	return filepath.Dir(strings.TrimSpace(c.socketPath))
+}
+
+// Shutdown executes an unconditional, flush-verified daemon shutdown strictly for explicit uninstall.
+// Lock order: L2 lifecycle-cache.flock (LOCK_SH) -> daemon-upgrade.lock (never daemon-start.lock),
+// both released before returning so Phase B can acquire L2 LOCK_EX without self-conflict.
+func (c *Controller) Shutdown(ctx context.Context, requestID string, onBeforeIPC func(port.DaemonTargetInfo) error) (port.DaemonShutdownResult, error) {
+	sock := strings.TrimSpace(c.socketPath)
+	if sock == "" {
+		return port.DaemonShutdownResult{Action: "not_running", Message: "empty daemon socket path"}, nil
+	}
+	reqID := strings.ToLower(strings.TrimSpace(requestID))
+	if !isValidShutdownRequestID(reqID) {
+		return port.DaemonShutdownResult{
+			Action:  "failed",
+			Reason:  "invalid_request_id",
+			Message: fmt.Sprintf("invalid shutdown requestId %q (expected 16-64 hex chars)", requestID),
+		}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	lockDir := c.effectiveLockDir()
+	cacheLockPath := paths.LifecycleCacheLockPath(lockDir)
+	if cacheLockPath != "" {
+		unlockL2, acq, lErr := paths.TryAcquireSharedLock(cacheLockPath)
+		if lErr != nil {
+			return port.DaemonShutdownResult{
+				Action:  "failed",
+				Reason:  "lock_error",
+				Message: fmt.Sprintf("acquire lifecycle-cache.flock: %v", lErr),
+			}, nil
+		}
+		if !acq {
+			return port.DaemonShutdownResult{
+				Action:  "failed",
+				Reason:  "uninstall_in_progress",
+				Message: port.ErrUninstallInProgress.Error(),
+			}, nil
+		}
+		defer unlockL2()
+	}
+
+	upgradeLockPath := filepath.Join(lockDir, "daemon-upgrade.lock")
+	unlockUpgrade, lockErr := paths.AcquireFileLock(upgradeLockPath, upgradeLockStaleAge, upgradeLockWaitBudget)
+	if lockErr != nil {
+		return port.DaemonShutdownResult{
+			Action:  "failed",
+			Reason:  "lock_error",
+			Message: fmt.Sprintf("acquire daemon-upgrade.lock: %v", lockErr),
+		}, nil
+	}
+	defer unlockUpgrade()
+
+	liveLockPath := filepath.Join(lockDir, "daemon-live.lock")
+	isLiveLockAlive := func() bool {
+		if _, err := os.Lstat(liveLockPath); os.IsNotExist(err) {
+			return false
+		}
+		live, _, _ := paths.CheckLockLiveness(liveLockPath)
+		return live == paths.LockAlive
+	}
+
+	conn, dialErr := dialLocal(ctx, sock, 250*time.Millisecond)
+	if dialErr != nil {
+		if isStaleSocketPath(sock, dialErr) {
+			if isLiveLockAlive() {
+				return port.DaemonShutdownResult{
+					Action:  "failed",
+					Reason:  "daemon_live_lock_active",
+					Message: "stale socket detected while daemon-live.lock is still alive",
+				}, nil
+			}
+			if rmErr := removeStaleSocketPath(sock); rmErr != nil {
+				return port.DaemonShutdownResult{
+					Action:  "failed",
+					Reason:  "remove_stale_socket_failed",
+					Method:  "stale_socket",
+					Message: fmt.Sprintf("remove stale socket: %v", rmErr),
+				}, nil
+			}
+			return port.DaemonShutdownResult{
+				Action:  "removed_stale_socket",
+				Method:  "stale_socket",
+				Message: "removed stale daemon socket",
+			}, nil
+		}
+		if isEndpointMissing(sock, dialErr) {
+			if isLiveLockAlive() {
+				return port.DaemonShutdownResult{
+					Action:  "failed",
+					Reason:  "daemon_live_lock_active",
+					Message: "daemon socket missing while daemon-live.lock is still alive",
+				}, nil
+			}
+			return port.DaemonShutdownResult{
+				Action:  "not_running",
+				Message: "companion daemon not running",
+			}, nil
+		}
+		return port.DaemonShutdownResult{
+			Action:  "failed",
+			Reason:  "dial_failed",
+			Message: fmt.Sprintf("dial daemon endpoint: %v", dialErr),
+		}, nil
+	}
+	defer func() { _ = conn.Close() }()
+
+	reader := bufio.NewReaderSize(conn, 16*1024)
+	_ = conn.SetDeadline(time.Now().Add(shutdownIOTimeout))
+	helloReq, _ := json.Marshal(Request{
+		ID:        "sd-hello",
+		RequestID: reqID,
+		Type:      "hello",
+		Protocol:  ProtocolVersion,
+		Host:      "cli",
+		ClientPID: os.Getpid(),
+	})
+	if _, err := conn.Write(append(helloReq, '\n')); err != nil {
+		return port.DaemonShutdownResult{
+			Action:        "failed",
+			RunningBefore: true,
+			Reason:        "hello_write_failed",
+			Message:       fmt.Sprintf("write hello: %v", err),
+		}, nil
+	}
+	helloLine, oversized, rErr := readBoundedLine(reader, 64*1024)
+	if rErr != nil || oversized {
+		return port.DaemonShutdownResult{
+			Action:        "failed",
+			RunningBefore: true,
+			Reason:        "hello_read_failed",
+			Message:       fmt.Sprintf("read hello_ok: %v", rErr),
+		}, nil
+	}
+	var hello HelloResponse
+	if err := json.Unmarshal(helloLine, &hello); err != nil || hello.Type != "hello_ok" || hello.Protocol != ProtocolVersion {
+		return port.DaemonShutdownResult{
+			Action:        "failed",
+			RunningBefore: true,
+			Reason:        "invalid_hello",
+			Message:       "invalid hello_ok response from endpoint",
+		}, nil
+	}
+
+	hasShutdownCap := slices.Contains(hello.Capabilities, "shutdown")
+	if !hasShutdownCap || strings.TrimSpace(hello.InstanceID) == "" {
+		return port.DaemonShutdownResult{
+			Action:        "failed",
+			RunningBefore: true,
+			DaemonVersion: hello.Version,
+			PID:           hello.PID,
+			Reason:        "legacy_v1_no_flush_receipt",
+			Message:       "daemon lacks flush-verified shutdown capability or instanceId; stop it manually",
+		}, nil
+	}
+
+	peerPID := hello.PID
+	if creds, credErr := inspectPeerCredentials(conn); credErr == nil {
+		if !creds.SameUID || creds.PID <= 0 || creds.PID != hello.PID {
+			return port.DaemonShutdownResult{
+				Action:        "failed",
+				RunningBefore: true,
+				DaemonVersion: hello.Version,
+				PID:           hello.PID,
+				Reason:        "peer_credential_mismatch",
+				Message:       fmt.Sprintf("OS peer credential mismatch (helloPID=%d peerPID=%d sameUID=%v)", hello.PID, creds.PID, creds.SameUID),
+			}, nil
+		}
+		peerPID = creds.PID
+	} else if !errors.Is(credErr, errPeerCredUnsupported) {
+		return port.DaemonShutdownResult{
+			Action:        "failed",
+			RunningBefore: true,
+			DaemonVersion: hello.Version,
+			PID:           hello.PID,
+			Reason:        "peer_credential_error",
+			Message:       fmt.Sprintf("inspect peer credentials: %v", credErr),
+		}, nil
+	}
+	if peerPID <= 0 {
+		return port.DaemonShutdownResult{
+			Action:        "failed",
+			RunningBefore: true,
+			DaemonVersion: hello.Version,
+			Reason:        "invalid_peer_pid",
+			Message:       "daemon returned non-positive PID",
+		}, nil
+	}
+
+	// Latch pending shutdown step in the uninstall journal strictly BEFORE sending IPC shutdown.
+	if onBeforeIPC != nil {
+		target := port.DaemonTargetInfo{
+			Running:        true,
+			PID:            peerPID,
+			InstanceID:     hello.InstanceID,
+			Version:        hello.Version,
+			HasShutdownCap: true,
+		}
+		if cbErr := onBeforeIPC(target); cbErr != nil {
+			return port.DaemonShutdownResult{
+				Action:        "failed",
+				RunningBefore: true,
+				DaemonVersion: hello.Version,
+				PID:           peerPID,
+				Reason:        "before_ipc_aborted",
+				RequestID:     reqID,
+				Message:       cbErr.Error(),
+			}, cbErr
+		}
+	}
+
+	_ = conn.SetDeadline(time.Now().Add(shutdownIOTimeout))
+	sdReq, _ := json.Marshal(Request{ID: reqID, RequestID: reqID, Type: "shutdown"})
+	if _, err := conn.Write(append(sdReq, '\n')); err != nil {
+		return port.DaemonShutdownResult{
+			Action:        "failed",
+			RunningBefore: true,
+			DaemonVersion: hello.Version,
+			PID:           peerPID,
+			Method:        "ipc_shutdown",
+			Reason:        "shutdown_ipc_failed",
+			RequestID:     reqID,
+			Message:       fmt.Sprintf("write shutdown request: %v", err),
+		}, nil
+	}
+	sdLine, sdOversized, sdErr := readBoundedLine(reader, 64*1024)
+	if sdErr != nil || sdOversized {
+		return port.DaemonShutdownResult{
+			Action:        "failed",
+			RunningBefore: true,
+			DaemonVersion: hello.Version,
+			PID:           peerPID,
+			Method:        "ipc_shutdown",
+			Reason:        "shutdown_ipc_failed",
+			RequestID:     reqID,
+			Message:       fmt.Sprintf("read shutdown ACK: %v", sdErr),
+		}, nil
+	}
+	var ack struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(sdLine, &ack) != nil || ack.Type != "ok" {
+		return port.DaemonShutdownResult{
+			Action:        "failed",
+			RunningBefore: true,
+			DaemonVersion: hello.Version,
+			PID:           peerPID,
+			Method:        "ipc_shutdown",
+			Reason:        "shutdown_ipc_rejected",
+			RequestID:     reqID,
+			Message:       fmt.Sprintf("unexpected shutdown reply type %q", ack.Type),
+		}, nil
+	}
+	_ = conn.Close()
+
+	// Wait for all 4 exit conditions: endpoint missing, daemon-live.lock dead/absent,
+	// PID dead (when peerPID != os.Getpid()), and matching per-request shutdown receipt written.
+	deadline := time.Now().Add(3 * time.Second)
+	var receipt port.DaemonShutdownReceipt
+	var hasReceipt bool
+	endpointGone := false
+	liveGone := false
+	pidGone := false
+
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			break
+		}
+		if runtime.GOOS == "windows" {
+			c2, dErr := dialLocal(ctx, sock, 50*time.Millisecond)
+			if c2 != nil {
+				_ = c2.Close()
+				endpointGone = false
+			} else {
+				endpointGone = isEndpointMissing(sock, dErr)
+			}
+		} else {
+			_, sErr := os.Lstat(sock)
+			endpointGone = os.IsNotExist(sErr)
+		}
+		liveGone = !isLiveLockAlive()
+		if _, sErr := os.Lstat(liveLockPath); sErr == nil {
+			live, _, _ := paths.CheckLockLiveness(liveLockPath)
+			liveGone = live == paths.LockDead
+		}
+		pidGone = peerPID == os.Getpid() || paths.ProbePIDLiveness(peerPID) == paths.LockDead
+
+		rec, ok, _ := c.InspectLastShutdownReceipt(reqID, hello.InstanceID)
+		if ok {
+			receipt = rec
+			hasReceipt = true
+		}
+		if endpointGone && liveGone && pidGone && hasReceipt {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	if !hasReceipt {
+		return port.DaemonShutdownResult{
+			Action:        "failed",
+			RunningBefore: true,
+			DaemonVersion: hello.Version,
+			PID:           peerPID,
+			Method:        "ipc_shutdown",
+			Reason:        "daemon_flush_unverified",
+			RequestID:     reqID,
+			Message:       "daemon shutdown receipt missing or did not match instanceId/requestId",
+		}, nil
+	}
+	if receipt.PID != peerPID {
+		return port.DaemonShutdownResult{
+			Action:        "failed",
+			RunningBefore: true,
+			DaemonVersion: hello.Version,
+			PID:           peerPID,
+			Method:        "ipc_shutdown",
+			Reason:        "daemon_flush_unverified",
+			RequestID:     reqID,
+			Message:       fmt.Sprintf("shutdown receipt PID %d did not match peer PID %d", receipt.PID, peerPID),
+		}, nil
+	}
+	if !receipt.OK || receipt.TimedOut || receipt.Panicked || receipt.ConnDrainTimedOut || receipt.CleanupSockErr != "" || len(receipt.PersistenceErrors) > 0 {
+		return port.DaemonShutdownResult{
+			Action:        "failed",
+			RunningBefore: true,
+			DaemonVersion: hello.Version,
+			PID:           peerPID,
+			Method:        "ipc_shutdown",
+			Reason:        "daemon_flush_unverified",
+			RequestID:     reqID,
+			Message:       fmt.Sprintf("daemon reported shutdown/flush failure (timedOut=%v panicked=%v drainTimedOut=%v cleanupErr=%q stageErrors=%v persistenceErrors=%v)", receipt.TimedOut, receipt.Panicked, receipt.ConnDrainTimedOut, receipt.CleanupSockErr, receipt.StageErrors, receipt.PersistenceErrors),
+		}, nil
+	}
+	if !endpointGone || !liveGone || !pidGone {
+		return port.DaemonShutdownResult{
+			Action:        "failed",
+			RunningBefore: true,
+			DaemonVersion: hello.Version,
+			PID:           peerPID,
+			Method:        "ipc_shutdown",
+			Reason:        "daemon_exit_timeout",
+			RequestID:     reqID,
+			Message:       fmt.Sprintf("daemon exit incomplete (endpointGone=%v liveGone=%v pidGone=%v)", endpointGone, liveGone, pidGone),
+		}, nil
+	}
+
+	return port.DaemonShutdownResult{
+		Action:        "shutdown",
+		RunningBefore: true,
+		DaemonVersion: hello.Version,
+		PID:           peerPID,
+		Method:        "ipc_shutdown",
+		RequestID:     reqID,
+		Message:       fmt.Sprintf("gracefully shut down daemon %s with verified flush receipt", hello.Version),
+	}, nil
+}
+
+// InspectLastShutdownReceipt loads and validates the per-request isolated shutdown receipt (read-only).
+func (c *Controller) InspectLastShutdownReceipt(requestID, expectedInstanceID string) (port.DaemonShutdownReceipt, bool, error) {
+	reqID := strings.ToLower(strings.TrimSpace(requestID))
+	p := receiptPathForRequest(c.effectiveLockDir(), reqID)
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return port.DaemonShutdownReceipt{}, false, nil
+		}
+		return port.DaemonShutdownReceipt{}, false, err
+	}
+	var rec port.DaemonShutdownReceipt
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return port.DaemonShutdownReceipt{}, false, err
+	}
+	if rec.StageErrors == nil {
+		rec.StageErrors = []string{}
+	}
+	if rec.PersistenceErrors == nil {
+		rec.PersistenceErrors = []string{}
+	}
+	if reqID != "" && !strings.EqualFold(rec.RequestID, reqID) {
+		return port.DaemonShutdownReceipt{}, false, nil
+	}
+	if expectedInstanceID != "" && rec.InstanceID != expectedInstanceID {
+		return port.DaemonShutdownReceipt{}, false, nil
+	}
+	return rec, true, nil
+}
+
+// RemoveShutdownReceipt deletes the per-request isolated shutdown receipt file if present.
+func (c *Controller) RemoveShutdownReceipt(requestID string) error {
+	reqID := strings.ToLower(strings.TrimSpace(requestID))
+	if !isValidShutdownRequestID(reqID) {
+		return nil
+	}
+	p := receiptPathForRequest(c.effectiveLockDir(), reqID)
+	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// IsPIDDead reports whether the given OS process ID is confirmed dead.
+func (c *Controller) IsPIDDead(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	return paths.ProbePIDLiveness(pid) == paths.LockDead
+}
 
 // ShutdownIfOutdated coordinates daemon-upgrade.lock (never locking daemon-start.lock to prevent
 // startup deadlocks), verifies strict semver ordering (never letting an older client kill a newer
@@ -68,6 +503,24 @@ func ShutdownIfOutdated(ctx context.Context, socketPath, cacheDir, expectedVersi
 	lockDir := strings.TrimSpace(cacheDir)
 	if lockDir == "" {
 		lockDir = filepath.Dir(sock)
+	}
+	if cacheLockPath := paths.LifecycleCacheLockPath(lockDir); cacheLockPath != "" {
+		unlockL2, acq, lErr := paths.TryAcquireSharedLock(cacheLockPath)
+		if lErr != nil {
+			return port.DaemonShutdownResult{
+				Action:  "failed",
+				Reason:  "lock_error",
+				Message: fmt.Sprintf("acquire lifecycle-cache.flock: %v", lErr),
+			}, nil
+		}
+		if !acq {
+			return port.DaemonShutdownResult{
+				Action:  "failed",
+				Reason:  "uninstall_in_progress",
+				Message: port.ErrUninstallInProgress.Error(),
+			}, nil
+		}
+		defer unlockL2()
 	}
 	upgradeLockPath := filepath.Join(lockDir, "daemon-upgrade.lock")
 	unlockUpgrade, lockErr := paths.AcquireFileLock(upgradeLockPath, upgradeLockStaleAge, upgradeLockWaitBudget)

@@ -1,11 +1,18 @@
 package app_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"math"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/cache"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
 	"github.com/FlameMida/agent-hud/internal/app"
 	"github.com/FlameMida/agent-hud/internal/domain/config"
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
@@ -402,4 +409,111 @@ func TestCostResolverAntiRetroactiveDecoupledWindowAndPiAncestryRules(t *testing
 			t.Fatalf("expected empty PendingLedgerCommits after ack, got ok=%v pending=%+v", ok, loaded.PendingLedgerCommits)
 		}
 	})
+}
+
+type failingCostStateStore struct {
+	port.CostStateStore
+	saveErr error
+	onSave  func()
+}
+
+func (f *failingCostStateStore) Save(state port.CostState, now time.Time) error {
+	if f.onSave != nil {
+		f.onSave()
+	}
+	if f.saveErr != nil {
+		return f.saveErr
+	}
+	return f.CostStateStore.Save(state, now)
+}
+
+func TestCostResolverCompoundCommitHoldsCacheLeaseAndRecordsInlineSaveAckErrors(t *testing.T) {
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+
+	// 1. Exclusive L2 lock skips entire compound commit without writing disk.
+	dir := t.TempDir()
+	csStore := cache.NewCostStateStore(dir)
+	ledger := cache.NewCostLedger(dir)
+	tracker := app.NewPersistenceErrorTracker(16)
+	resolver := app.NewCostResolver(&stubCatalogStore{}, csStore, ledger)
+	resolver.SetCacheLeaseAcquirer(paths.NewCacheLeaseAcquirer(dir))
+	resolver.SetPersistenceErrorRecorder(tracker)
+
+	unlockEx, acq, err := paths.TryAcquireFileLock(paths.LifecycleCacheLockPath(dir))
+	if err != nil || !acq {
+		t.Fatalf("acquire exclusive L2: acq=%v err=%v", acq, err)
+	}
+	cand := app.CostEvalCandidate{
+		HostID:       "claude",
+		SessionID:    "sess-locked",
+		ShouldCommit: true,
+		NextCostState: &port.CostState{
+			HostID:    "claude",
+			SessionID: "sess-locked",
+			SourceGen: 1,
+		},
+		PendingOutboxToApply: []port.LedgerOutboxCommit{{
+			CommitID:  "c1",
+			SessionID: "claude:sess-locked",
+			UTCDay:    "2026-12-15",
+			TotalNano: 100_000_000,
+			TrustTier: 1,
+			SourceGen: 1,
+		}},
+	}
+	if _, _, err := resolver.CommitCandidate(cand, now); err != nil {
+		t.Fatalf("locked CommitCandidate should degrade cleanly, got %v", err)
+	}
+	if _, ok := csStore.Load("claude", "sess-locked"); ok {
+		t.Fatalf("CostState was written while L2 exclusive lock was held")
+	}
+	unlockEx()
+
+	// 2. Compound commit holds a SINGLE outer L2 shared lease across Save (exclusive L2 blocked during Save).
+	probeBlocked := false
+	wrapCS := &failingCostStateStore{
+		CostStateStore: csStore,
+		onSave: func() {
+			u, got, _ := paths.TryAcquireFileLock(paths.LifecycleCacheLockPath(dir))
+			if got {
+				u()
+			}
+			probeBlocked = !got
+		},
+	}
+	resolver2 := app.NewCostResolver(&stubCatalogStore{}, wrapCS, ledger)
+	resolver2.SetCacheLeaseAcquirer(paths.NewCacheLeaseAcquirer(dir))
+	resolver2.SetPersistenceErrorRecorder(tracker)
+	if _, _, err := resolver2.CommitCandidate(cand, now); err != nil {
+		t.Fatalf("CommitCandidate failed: %v", err)
+	}
+	if !probeBlocked {
+		t.Fatalf("CommitCandidate did not hold outer L2 shared lease during Save")
+	}
+
+	// 3. Save error is returned and recorded in PersistenceErrorRecorder.
+	wrapCS.saveErr = errors.New("disk write error")
+	if _, _, err := resolver2.CommitCandidate(cand, now); err == nil {
+		t.Fatalf("expected Save error propagated")
+	}
+	if !tracker.HasErrors() || !strings.Contains(strings.Join(tracker.SnapshotErrors(), ";"), "disk write error") {
+		t.Fatalf("expected Save error recorded, got %v", tracker.SnapshotErrors())
+	}
+
+	// 4. AckOutbox on corrupt JSON and non-ENOENT directory returns error (never swallows) and records it.
+	sum := sha256.Sum256([]byte("sess-locked"))
+	csPath := filepath.Join(dir, "cost-state", "claude-"+hex.EncodeToString(sum[:])[:12]+".json")
+	if err := os.WriteFile(csPath, []byte("{corrupt-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := csStore.AckOutbox("claude", "sess-locked", []string{"c1"}, now); err == nil {
+		t.Fatalf("AckOutbox must return error on corrupt JSON")
+	}
+	_ = os.Remove(csPath)
+	if err := os.Mkdir(csPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := csStore.AckOutbox("claude", "sess-locked", []string{"c1"}, now); err == nil {
+		t.Fatalf("AckOutbox must return error on non-ENOENT read error (directory)")
+	}
 }

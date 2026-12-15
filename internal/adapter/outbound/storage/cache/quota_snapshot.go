@@ -141,6 +141,15 @@ func (s *QuotaSnapshotStore) SaveArbitrated(scopeKey string, obs []hud.QuotaObse
 	if s == nil || s.cacheDir == "" || scopeKey == "" {
 		return nil, nil
 	}
+	unlockL2, acquired, l2Err := tryAcquireCacheSharedLock(s.cacheDir)
+	if l2Err != nil {
+		return nil, l2Err
+	}
+	if !acquired {
+		return nil, nil
+	}
+	defer unlockL2()
+
 	if now.IsZero() {
 		now = time.Now()
 	}

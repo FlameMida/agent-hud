@@ -220,3 +220,40 @@ func TestSyncAgyAuthFailuresBackoffAndExplicitConfigDeletedFailClosed(t *testing
 		}
 	})
 }
+
+type stubSyncStateStore struct {
+	tryLockErr error
+	acquired   bool
+}
+
+func (s stubSyncStateStore) TryLock(string) (func(), bool, error) {
+	return func() {}, s.acquired, s.tryLockErr
+}
+func (s stubSyncStateStore) LoadState(string) (port.SyncState, bool) { return port.SyncState{}, false }
+func (s stubSyncStateStore) SaveState(string, port.SyncState) error  { return nil }
+
+func TestSyncServiceMapsErrUninstallInProgressIndependentlyFromAlreadyRunning(t *testing.T) {
+	tmp := t.TempDir()
+	cfgStore := jsonc.NewStore(filepath.Join(tmp, "cfg"))
+	catStore := pricingadapter.NewCatalogStore(filepath.Join(tmp, "cache"))
+	quotaStore := cache.NewQuotaSnapshotStore(filepath.Join(tmp, "cache"), 5*time.Minute)
+	fetcher := &mockAgyFetcher{installed: true}
+
+	svcUninstall := app.NewSyncService(cfgStore, catStore, pricingadapter.NewFetcher(), stubSyncStateStore{tryLockErr: port.ErrUninstallInProgress}, quotaStore, fetcher, time.Now)
+	rep, code, err := svcUninstall.Sync(context.Background(), port.SyncRequest{Target: "all", Force: true})
+	if err != nil || code != 1 || rep.OK {
+		t.Fatalf("expected exit=1 ok=false, got code=%d rep=%+v err=%v", code, rep, err)
+	}
+	if rep.Pricing.Status != "failed" || rep.Pricing.Reason != "uninstall_in_progress" || rep.Pricing.Error != "uninstall_in_progress" {
+		t.Fatalf("pricing mismatch: %+v", rep.Pricing)
+	}
+	if rep.Quota.Status != "failed" || rep.Quota.Reason != "uninstall_in_progress" || rep.Quota.Error != "uninstall_in_progress" {
+		t.Fatalf("quota mismatch: %+v", rep.Quota)
+	}
+
+	svcBusy := app.NewSyncService(cfgStore, catStore, pricingadapter.NewFetcher(), stubSyncStateStore{acquired: false}, quotaStore, fetcher, time.Now)
+	repBusy, codeBusy, _ := svcBusy.Sync(context.Background(), port.SyncRequest{Target: "all", Force: true})
+	if codeBusy != 0 || repBusy.Pricing.Reason != "already_running" || repBusy.Quota.Reason != "already_running" {
+		t.Fatalf("expected already_running skipped exit=0, got code=%d rep=%+v", codeBusy, repBusy)
+	}
+}

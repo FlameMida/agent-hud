@@ -191,6 +191,9 @@ func (s *SyncService) syncPricing(ctx context.Context, req port.SyncRequest, pro
 		var lockErr error
 		unlock, acq, lockErr = s.stateStore.TryLock("pricing.flock")
 		if lockErr != nil {
+			if errors.Is(lockErr, port.ErrUninstallInProgress) {
+				return port.SyncPricingReport{Status: "failed", Reason: "uninstall_in_progress", Error: "uninstall_in_progress"}, false
+			}
 			return port.SyncPricingReport{Status: "failed", Reason: "lock_error", Error: "lock_error"}, false
 		}
 		if !acq {
@@ -325,6 +328,9 @@ func (s *SyncService) syncAgyQuota(ctx context.Context, req port.SyncRequest, sc
 		var lockErr error
 		unlock, acq, lockErr = s.stateStore.TryLock("quota-agy.flock")
 		if lockErr != nil {
+			if errors.Is(lockErr, port.ErrUninstallInProgress) {
+				return port.SyncQuotaReport{Status: "failed", Host: "agy", Reason: "uninstall_in_progress", Error: "uninstall_in_progress"}, false
+			}
 			return port.SyncQuotaReport{Status: "failed", Host: "agy", Reason: "lock_error", Error: "lock_error"}, false
 		}
 		if !acq {

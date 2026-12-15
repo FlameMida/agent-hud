@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
 	"github.com/FlameMida/agent-hud/internal/app"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
@@ -109,6 +110,31 @@ func NewServer(opts Options) *Server {
 // Serve runs the NDJSON JSON-RPC 2.0 loop until stdin EOF, context cancellation, or write error,
 // strictly writing only JSON-RPC response lines to w and executing bounded shutdown flushing.
 func (s *Server) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
+	// Hold L1b (binary) -> L2 (cache) shared lifecycle locks across the full server lifetime
+	// including bounded shutdown flushing, so a running MCP server using a different XDG_CACHE_HOME
+	// still blocks --purge-binary. Defers release L2 then L1b strictly AFTER s.shutdown().
+	if s.opts.BaseEnv != nil {
+		if binLock := paths.LifecycleBinaryLockPath(s.opts.BaseEnv); binLock != "" {
+			unlockBin, acq, err := paths.TryAcquireSharedLock(binLock)
+			if err != nil {
+				return err
+			}
+			if !acq {
+				return port.ErrUninstallInProgress
+			}
+			defer unlockBin()
+		}
+		if cacheLock := paths.LifecycleCacheLockPath(paths.CacheDir(s.opts.BaseEnv)); cacheLock != "" {
+			unlockCache, acq, err := paths.TryAcquireSharedLock(cacheLock)
+			if err != nil {
+				return err
+			}
+			if !acq {
+				return port.ErrUninstallInProgress
+			}
+			defer unlockCache()
+		}
+	}
 	defer s.shutdown()
 
 	if r == nil || w == nil {

@@ -36,6 +36,8 @@ type AsyncSessionSnapshotStore struct {
 	entries   map[string]*asyncSessionEntry
 	inflight  int
 	drainedCh chan struct{}
+	recorder  port.PersistenceErrorRecorder
+	firstErr  error
 }
 
 // NewAsyncSessionSnapshotStore creates an asynchronous single-writer wrapper over inner.
@@ -47,6 +49,31 @@ func NewAsyncSessionSnapshotStore(inner port.SessionSnapshotStore, nowFn func() 
 		inner:   inner,
 		nowFn:   nowFn,
 		entries: make(map[string]*asyncSessionEntry),
+	}
+}
+
+// SetPersistenceErrorRecorder attaches a service-lifetime persistence error tracker.
+func (a *AsyncSessionSnapshotStore) SetPersistenceErrorRecorder(rec port.PersistenceErrorRecorder) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	a.recorder = rec
+	a.mu.Unlock()
+}
+
+func (a *AsyncSessionSnapshotStore) recordError(err error) {
+	if a == nil || err == nil {
+		return
+	}
+	a.mu.Lock()
+	if a.firstErr == nil {
+		a.firstErr = err
+	}
+	rec := a.recorder
+	a.mu.Unlock()
+	if rec != nil {
+		rec.RecordPersistenceError("async_session_snapshot", err)
 	}
 }
 
@@ -142,7 +169,9 @@ func (a *AsyncSessionSnapshotStore) drainKey(key string, ent *asyncSessionEntry)
 		ent.hasPending = false
 		a.mu.Unlock()
 
-		_ = a.inner.SaveIfChanged(snap, ts)
+		if sErr := a.inner.SaveIfChanged(snap, ts); sErr != nil {
+			a.recordError(sErr)
+		}
 	}
 }
 
@@ -171,14 +200,19 @@ func (a *AsyncSessionSnapshotStore) FlushContext(ctx context.Context) error {
 	}
 	a.mu.Lock()
 	ch := a.drainedCh
+	errNow := a.firstErr
 	a.mu.Unlock()
 	if ch == nil {
-		return nil
+		return errNow
 	}
 	select {
 	case <-ch:
-		return nil
+		a.mu.Lock()
+		err := a.firstErr
+		a.mu.Unlock()
+		return err
 	case <-ctx.Done():
+		a.recordError(ctx.Err())
 		return ctx.Err()
 	}
 }

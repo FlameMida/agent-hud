@@ -38,12 +38,14 @@ const (
 // with 0600 atomic writes, 50ms per-session locking, tombstone out-of-order protection,
 // and bounded 50-file / 24h retention.
 type HookEventStore struct {
+	cacheDir string
 	hooksDir string
 }
 
 // NewHookEventStore creates a HookEventStore rooted at <cacheDir>/hooks.
 func NewHookEventStore(cacheDir string) *HookEventStore {
 	return &HookEventStore{
+		cacheDir: cacheDir,
 		hooksDir: filepath.Join(cacheDir, "hooks"),
 	}
 }
@@ -61,6 +63,15 @@ func (s *HookEventStore) Apply(event port.HookEvent, now time.Time) error {
 	if s == nil || strings.TrimSpace(s.hooksDir) == "" {
 		return nil
 	}
+	unlockL2, acquired, l2Err := tryAcquireCacheSharedLock(s.cacheDir)
+	if l2Err != nil {
+		return l2Err
+	}
+	if !acquired {
+		return nil
+	}
+	defer unlockL2()
+
 	host := strings.ToLower(strings.TrimSpace(event.HostID))
 	sid := strings.TrimSpace(event.SessionID)
 	if host == "" || sid == "" {
@@ -188,6 +199,15 @@ func (s *HookEventStore) CommitMatchedInvocations(
 	if s == nil || strings.TrimSpace(s.hooksDir) == "" {
 		return port.HookSessionState{}, nil
 	}
+	unlockL2, acquired, l2Err := tryAcquireCacheSharedLock(s.cacheDir)
+	if l2Err != nil {
+		return port.HookSessionState{}, l2Err
+	}
+	if !acquired {
+		return port.HookSessionState{}, nil
+	}
+	defer unlockL2()
+
 	host := strings.ToLower(strings.TrimSpace(hostID))
 	sid := strings.TrimSpace(sessionID)
 	if host == "" || sid == "" {

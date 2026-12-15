@@ -86,8 +86,9 @@ type RenderService struct {
 	swr              *SWRCoordinator
 	costResolver     *CostResolver
 	syncTrigger      port.BackgroundSyncTrigger
-	commitQueue      port.AsyncCommitQueue
-	stagingFactory   func() port.StagingCacheStore
+	commitQueue       port.AsyncCommitQueue
+	stagingFactory    func() port.StagingCacheStore
+	persistenceErrors port.PersistenceErrorRecorder
 	builder          *layout.Builder
 	emitter          port.TargetEmitter
 	namedEmitters    map[string]port.TargetEmitter
@@ -122,6 +123,19 @@ func NewRenderService(
 		emitter:    emitter,
 		tr:         tr,
 		nowFn:      time.Now,
+	}
+}
+
+// SetPersistenceErrorRecorder attaches a service-lifetime persistence error tracker.
+func (s *RenderService) SetPersistenceErrorRecorder(r port.PersistenceErrorRecorder) {
+	if s != nil {
+		s.persistenceErrors = r
+	}
+}
+
+func (s *RenderService) recordPersistenceError(stage string, err error) {
+	if s != nil && s.persistenceErrors != nil && err != nil {
+		s.persistenceErrors.RecordPersistenceError(stage, err)
 	}
 }
 
@@ -975,7 +989,9 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 			cands := append([]port.InvocationMatchCandidate(nil), evalRes.AgyMatchedSpeed...)
 			latestInv := evalRes.AgyLatestInvNum
 			commitSpeed := func() {
-				_, _ = imStore.CommitMatchedInvocations("agy", sid, cands, latestInv, now)
+				if _, cErr := imStore.CommitMatchedInvocations("agy", sid, cands, latestInv, now); cErr != nil {
+					s.recordPersistenceError("hook_store.commit_matched_invocations", cErr)
+				}
 			}
 			if deferCommit {
 				deferredCommits = append(deferredCommits, commitSpeed)
@@ -990,13 +1006,17 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 		if !skipWrites && evalRes.CostCandidate.ShouldCommit && !evalRes.CostCandidate.RejectedByAncestry {
 			candCopy := evalRes.CostCandidate
 			commitCost := func() {
-				_, _, _ = s.costResolver.CommitCandidate(candCopy, now)
+				if _, _, cErr := s.costResolver.CommitCandidate(candCopy, now); cErr != nil {
+					s.recordPersistenceError("cost_resolver.commit_candidate", cErr)
+				}
 			}
 			if deferCommit {
 				deferredCommits = append(deferredCommits, commitCost)
 			} else {
 				todayUSD, weekUSD, cErr := s.costResolver.CommitCandidate(candCopy, now)
-				if cErr == nil && state.Cost != nil {
+				if cErr != nil {
+					s.recordPersistenceError("cost_resolver.commit_candidate", cErr)
+				} else if state.Cost != nil {
 					state.Cost.TodayUSD = todayUSD
 					state.Cost.HasToday = true
 					state.Cost.WeekUSD = weekUSD
@@ -1033,13 +1053,17 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 				state.Cost.WeekUSD = weekUSD
 				state.Cost.HasWeek = true
 				deferredCommits = append(deferredCommits, func() {
-					_, _, _ = s.ledger.RecordAndSummarize(ledgerKey, sessionUSD, now)
+					if _, _, lErr := s.ledger.RecordAndSummarize(ledgerKey, sessionUSD, now); lErr != nil {
+						s.recordPersistenceError("ledger.record", lErr)
+					}
 				})
 			} else if todayUSD, weekUSD, err := s.ledger.RecordAndSummarize(ledgerKey, sessionUSD, now); err == nil {
 				state.Cost.TodayUSD = todayUSD
 				state.Cost.HasToday = true
 				state.Cost.WeekUSD = weekUSD
 				state.Cost.HasWeek = true
+			} else {
+				s.recordPersistenceError("ledger.record", err)
 			}
 		}
 	}
@@ -1127,10 +1151,14 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 		}
 		saveSnap := func() {
 			if seqStore, ok := s.sessionSnap.(sequencedSessionSnapshotStore); ok && intakeSnapSeq > 0 {
-				_ = seqStore.SaveWithSeq(intakeSnapSeq, snap, now)
+				if sErr := seqStore.SaveWithSeq(intakeSnapSeq, snap, now); sErr != nil {
+					s.recordPersistenceError("session_snapshot.save", sErr)
+				}
 				return
 			}
-			_ = s.sessionSnap.SaveIfChanged(snap, now)
+			if sErr := s.sessionSnap.SaveIfChanged(snap, now); sErr != nil {
+				s.recordPersistenceError("session_snapshot.save", sErr)
+			}
 		}
 		if deferCommit {
 			deferredCommits = append(deferredCommits, saveSnap)
@@ -1307,7 +1335,9 @@ func (s *RenderService) applyQuotaAccessMatrix(
 							return
 						}
 					}
-					_, _ = arbStore.SaveArbitrated(scopeKey, obsCopy, nowUTC)
+					if _, qErr := arbStore.SaveArbitrated(scopeKey, obsCopy, nowUTC); qErr != nil {
+						s.recordPersistenceError("quota_snapshot.save_arbitrated", qErr)
+					}
 				}
 				if deferCommit {
 					return commit, scopeKey

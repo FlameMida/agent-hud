@@ -95,6 +95,15 @@ func (s *CatalogStore) Save(cat domainpricing.Catalog) error {
 	}
 
 	p := s.catalogPath()
+	unlockL2, acquired, l2Err := paths.TryAcquireSharedLock(paths.LifecycleCacheLockPath(s.cacheDir))
+	if l2Err != nil {
+		return l2Err
+	}
+	if !acquired {
+		return nil
+	}
+	defer unlockL2()
+
 	unlock, err := paths.AcquireFileLock(p+".lock", pricingLockStaleAge, pricingLockWait)
 	if err != nil {
 		return err

@@ -266,6 +266,17 @@ func (s *SessionSnapshotStore) SaveIfChanged(snap port.SessionSnapshot, now time
 	if s == nil || s.cacheDir == "" {
 		return nil
 	}
+	// Acquire L2 shared lifecycle lock BEFORE cloneAndRedactSessionSnapshot so .hmac.key is not
+	// created on disk when an exclusive uninstall holds lifecycle-cache.flock.
+	unlockL2, acquired, l2Err := tryAcquireCacheSharedLock(s.cacheDir)
+	if l2Err != nil {
+		return l2Err
+	}
+	if !acquired {
+		return nil
+	}
+	defer unlockL2()
+
 	if now.IsZero() {
 		now = s.now()
 	}

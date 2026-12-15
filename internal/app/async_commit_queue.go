@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	"github.com/FlameMida/agent-hud/internal/port"
@@ -25,6 +26,8 @@ type AsyncCommitQueue struct {
 	doneCh   chan struct{}
 	svcCtx   context.Context
 	cancelFn context.CancelFunc
+	recorder port.PersistenceErrorRecorder
+	firstErr error
 }
 
 // NewAsyncCommitQueue creates and starts an AsyncCommitQueue bound to the parent service ctx.
@@ -46,17 +49,47 @@ func NewAsyncCommitQueue(parentCtx context.Context, capacity int) *AsyncCommitQu
 	return q
 }
 
+// SetPersistenceErrorRecorder attaches a service-lifetime persistence error tracker.
+func (q *AsyncCommitQueue) SetPersistenceErrorRecorder(rec port.PersistenceErrorRecorder) {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	q.recorder = rec
+	q.mu.Unlock()
+}
+
+func (q *AsyncCommitQueue) recordFailure(err error) {
+	if q == nil || err == nil {
+		return
+	}
+	q.mu.Lock()
+	if q.firstErr == nil {
+		q.firstErr = err
+	}
+	rec := q.recorder
+	q.mu.Unlock()
+	if rec != nil {
+		rec.RecordPersistenceError("async_commit_queue", err)
+	}
+}
+
 func (q *AsyncCommitQueue) worker() {
 	defer close(q.doneCh)
 	for job := range q.ch {
 		if q.svcCtx.Err() != nil {
+			q.recordFailure(fmt.Errorf("job %q skipped: %w", job.key, q.svcCtx.Err()))
 			return
 		}
 		if job.fn == nil {
 			continue
 		}
 		func() {
-			defer func() { _ = recover() }()
+			defer func() {
+				if r := recover(); r != nil {
+					q.recordFailure(fmt.Errorf("job %q panicked: %v", job.key, r))
+				}
+			}()
 			job.fn(q.svcCtx)
 		}()
 	}
@@ -69,14 +102,32 @@ func (q *AsyncCommitQueue) Enqueue(key string, fn func(ctx context.Context)) boo
 		return false
 	}
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	if q.closed {
+		err := fmt.Errorf("queue closed; rejected job %q", key)
+		if q.firstErr == nil {
+			q.firstErr = err
+		}
+		rec := q.recorder
+		q.mu.Unlock()
+		if rec != nil {
+			rec.RecordPersistenceError("async_commit_queue", err)
+		}
 		return false
 	}
 	select {
 	case q.ch <- asyncCommitJob{key: key, fn: fn}:
+		q.mu.Unlock()
 		return true
 	default:
+		err := fmt.Errorf("queue full; rejected job %q", key)
+		if q.firstErr == nil {
+			q.firstErr = err
+		}
+		rec := q.recorder
+		q.mu.Unlock()
+		if rec != nil {
+			rec.RecordPersistenceError("async_commit_queue", err)
+		}
 		return false
 	}
 }
@@ -96,14 +147,21 @@ func (q *AsyncCommitQueue) FlushContext(ctx context.Context) error {
 	if ctx == nil {
 		<-q.doneCh
 		q.cancelFn()
-		return nil
+		q.mu.Lock()
+		err := q.firstErr
+		q.mu.Unlock()
+		return err
 	}
 	select {
 	case <-q.doneCh:
 		q.cancelFn()
-		return nil
+		q.mu.Lock()
+		err := q.firstErr
+		q.mu.Unlock()
+		return err
 	case <-ctx.Done():
 		q.cancelFn()
+		q.recordFailure(ctx.Err())
 		return ctx.Err()
 	}
 }

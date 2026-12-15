@@ -55,6 +55,8 @@ type CostResolver struct {
 	catalogStore port.PricingCatalogStore
 	costState    port.CostStateStore
 	ledger       port.LedgerStore
+	cacheLease   port.CacheLeaseAcquirer
+	recorder     port.PersistenceErrorRecorder
 }
 
 // NewCostResolver constructs a CostResolver from port dependencies.
@@ -63,6 +65,26 @@ func NewCostResolver(catalogStore port.PricingCatalogStore, costState port.CostS
 		catalogStore: catalogStore,
 		costState:    costState,
 		ledger:       ledger,
+	}
+}
+
+// SetCacheLeaseAcquirer configures the outer cache-domain shared lease acquirer for CommitCandidate.
+func (r *CostResolver) SetCacheLeaseAcquirer(a port.CacheLeaseAcquirer) {
+	if r != nil {
+		r.cacheLease = a
+	}
+}
+
+// SetPersistenceErrorRecorder attaches a service-lifetime persistence error tracker.
+func (r *CostResolver) SetPersistenceErrorRecorder(rec port.PersistenceErrorRecorder) {
+	if r != nil {
+		r.recorder = rec
+	}
+}
+
+func (r *CostResolver) recordPersistenceError(stage string, err error) {
+	if r != nil && r.recorder != nil && err != nil {
+		r.recorder.RecordPersistenceError(stage, err)
 	}
 }
 
@@ -456,9 +478,24 @@ func (r *CostResolver) CommitCandidate(cand CostEvalCandidate, now time.Time) (t
 		return cand.TodayUSD, cand.WeekUSD, nil
 	}
 
+	// Acquire a single outer L2 shared cache lease spanning Save -> ApplyOutboxBatch -> AckOutbox.
+	// On exclusive uninstall contention, degrade non-blockingly in 0ms without writing disk.
+	if r.cacheLease != nil {
+		unlock, acquired, lErr := r.cacheLease.TryAcquireCacheSharedLease()
+		if lErr != nil {
+			r.recordPersistenceError("cost_resolver.lease", lErr)
+			return cand.TodayUSD, cand.WeekUSD, lErr
+		}
+		if !acquired {
+			return cand.TodayUSD, cand.WeekUSD, nil
+		}
+		defer unlock()
+	}
+
 	// 1. Atomically persist CostState with its causal PendingLedgerCommits Outbox FIRST.
 	if r.costState != nil && cand.NextCostState != nil {
 		if sErr := r.costState.Save(*cand.NextCostState, nowUTC); sErr != nil {
+			r.recordPersistenceError("cost_state.save", sErr)
 			return cand.TodayUSD, cand.WeekUSD, sErr
 		}
 	}
@@ -468,15 +505,23 @@ func (r *CostResolver) CommitCandidate(cand CostEvalCandidate, now time.Time) (t
 		if vLedger, ok := r.ledger.(port.VersionedLedgerStore); ok && len(cand.PendingOutboxToApply) > 0 {
 			acked, tUSD, wUSD, aErr := vLedger.ApplyOutboxBatch(cand.PendingOutboxToApply, nowUTC)
 			if aErr != nil {
+				r.recordPersistenceError("cost_ledger.apply_outbox", aErr)
 				return tUSD, wUSD, aErr
 			}
 			if r.costState != nil && len(acked) > 0 {
-				_ = r.costState.AckOutbox(cand.HostID, cand.SessionID, acked, nowUTC)
+				if ackErr := r.costState.AckOutbox(cand.HostID, cand.SessionID, acked, nowUTC); ackErr != nil {
+					r.recordPersistenceError("cost_state.ack_outbox", ackErr)
+					return tUSD, wUSD, ackErr
+				}
 			}
 			return tUSD, wUSD, nil
 		}
 		if cand.HasSession && cand.SessionID != "" {
-			return r.ledger.RecordAndSummarize(ledgerSessionKey(cand.HostID, cand.SessionID), cand.SessionUSD, nowUTC)
+			tUSD, wUSD, lErr := r.ledger.RecordAndSummarize(ledgerSessionKey(cand.HostID, cand.SessionID), cand.SessionUSD, nowUTC)
+			if lErr != nil {
+				r.recordPersistenceError("cost_ledger.record", lErr)
+			}
+			return tUSD, wUSD, lErr
 		}
 		t, w, _ := r.ledger.Summarize(nowUTC)
 		return t, w, nil

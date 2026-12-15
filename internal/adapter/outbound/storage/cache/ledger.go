@@ -3,6 +3,7 @@ package cache
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"path/filepath"
 	"sync"
@@ -37,6 +38,7 @@ type CostLedger struct {
 	flushMu            sync.Mutex // serializes disk flush Phase 2 without holding l.mu on hot paths
 	inMemoryHotPath    bool
 	policyVerifier     port.PricingPolicyVerifier
+	recorder           port.PersistenceErrorRecorder
 	mem                *ledgerV2Payload
 	pendingCommits     []pendingCommitEntry
 	nextPendingSeq     uint64
@@ -56,6 +58,16 @@ func NewCostLedger(cacheDir string) *CostLedger {
 		cacheDir:      cacheDir,
 		writeThrottle: ledgerWriteWindow,
 	}
+}
+
+// SetPersistenceErrorRecorder attaches a service-lifetime persistence error tracker.
+func (l *CostLedger) SetPersistenceErrorRecorder(rec port.PersistenceErrorRecorder) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	l.recorder = rec
+	l.mu.Unlock()
 }
 
 // SetInMemoryHotPath configures long-lived MCP/Daemon mode where updates apply in memory
@@ -487,7 +499,23 @@ func (l *CostLedger) flushReturningSummary(ctx context.Context, now time.Time, l
 		hook()
 	}
 
-	// Phase 2: Acquire file lock, load disk, replay snapPending, atomic write (no l.mu held!).
+	// Phase 2: Acquire L2 shared lifecycle lock (0ms non-blocking degrade on uninstall)
+	// then file lock, load disk, replay snapPending, atomic write (no l.mu held!).
+	unlockL2, acquired, l2Err := tryAcquireCacheSharedLock(l.cacheDir)
+	if l2Err != nil {
+		return 0, 0, l2Err
+	}
+	if !acquired {
+		l.mu.Lock()
+		var tNano, wNano int64
+		if l.mem != nil {
+			tNano, wNano = summarizeDaysV2(l.mem.Days, now.UTC())
+		}
+		l.mu.Unlock()
+		return NanoToUSD(tNano), NanoToUSD(wNano), nil
+	}
+	defer unlockL2()
+
 	ledgerPath := filepath.Join(l.cacheDir, ledgerV2FileName)
 	unlock, err := paths.AcquireFileLock(ledgerPath+".lock", ledgerLockStaleAge, lockWait)
 	if err != nil {
@@ -610,7 +638,14 @@ func (l *CostLedger) StartPeriodicFlush(ctx context.Context, interval time.Durat
 			case <-flushCtx.Done():
 				return
 			case <-ticker.C:
-				_ = l.FlushWithContext(flushCtx, time.Now())
+				if fErr := l.FlushWithContext(flushCtx, time.Now()); fErr != nil && !errors.Is(fErr, context.Canceled) {
+					l.mu.Lock()
+					rec := l.recorder
+					l.mu.Unlock()
+					if rec != nil {
+						rec.RecordPersistenceError("cost_ledger.periodic_flush", fErr)
+					}
+				}
 			}
 		}
 	}()

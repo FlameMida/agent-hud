@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -74,9 +75,10 @@ type Deps struct {
 	ConfigStore   port.ConfigStore
 	Ledger        port.LedgerStore
 	CostState     port.CostStateStore
-	SWRFlusher    port.Flusher
-	QueueFlushers []port.Flusher
-	Flushers      []port.Flusher
+	SWRFlusher        port.Flusher
+	QueueFlushers     []port.Flusher
+	Flushers          []port.Flusher
+	PersistenceErrors port.PersistenceErrorRecorder
 	IsTTY         func(in io.Reader, out io.Writer) bool
 	RunStudio     func(ctx context.Context, deps tui.Deps, opts tui.StudioOptions, in io.Reader, out io.Writer) (bool, error)
 	RunWizard     func(ctx context.Context, deps tui.Deps, opts tui.WizardOptions, in io.Reader, out io.Writer) (tui.WizardResult, error)
@@ -109,9 +111,10 @@ type renderPipeline struct {
 	emitter        port.TargetEmitter
 	uiEmitter      port.TargetEmitter
 	tr             port.Translator
-	swrFlusher     port.Flusher
-	queueFlushers  []port.Flusher
-	flushers       []port.Flusher
+	swrFlusher        port.Flusher
+	queueFlushers     []port.Flusher
+	flushers          []port.Flusher
+	persistenceErrors port.PersistenceErrorRecorder
 }
 
 // buildRenderPipeline is the unified render assembly shared by NewDefaultRunner and newFastRenderRunner.
@@ -157,6 +160,7 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 	costState := cache.NewCostStateStore(cacheDir)
 	pricingCatalog := pricingadapter.NewCatalogStore(cacheDir)
 	costResolver := app.NewCostResolver(pricingCatalog, costState, ledger)
+	costResolver.SetCacheLeaseAcquirer(paths.NewCacheLeaseAcquirer(cacheDir))
 	quotaSnap := cache.NewQuotaSnapshotStore(cacheDir, quotaSnapshotTTL)
 	hookStore := cache.NewHookEventStore(cacheDir)
 	diskSessionSnap := cache.NewSessionSnapshotStore(cacheDir)
@@ -179,11 +183,16 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 	}
 
 	if longLived {
+		persistenceTracker := app.NewPersistenceErrorTracker(64)
 		ledger.SetInMemoryHotPath(true)
+		ledger.SetPersistenceErrorRecorder(persistenceTracker)
+		costResolver.SetPersistenceErrorRecorder(persistenceTracker)
 		asyncSnap := cache.NewAsyncSessionSnapshotStore(diskSessionSnap, time.Now)
+		asyncSnap.SetPersistenceErrorRecorder(persistenceTracker)
 		sessionSnap = asyncSnap
 		swr := app.NewSWRCoordinator(collectors, time.Now)
 		commitQueue := app.NewAsyncCommitQueue(context.Background(), 64)
+		commitQueue.SetPersistenceErrorRecorder(persistenceTracker)
 		swrFlusher = swr
 		// Drain commitQueue BEFORE asyncSnap so commitQueue's saveSnap() is flushed by asyncSnap.
 		queueFlushers = []port.Flusher{commitQueue, asyncSnap}
@@ -198,26 +207,28 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 		renderSvc.SetSyncTrigger(syncTrigger)
 		renderSvc.SetCommitQueue(commitQueue)
 		renderSvc.SetStagingFactory(stagingFactory)
+		renderSvc.SetPersistenceErrorRecorder(persistenceTracker)
 
 		return &renderPipeline{
-			cfgStore:       cfgStore,
-			fileCache:      fileCache,
-			ledger:         ledger,
-			costState:      costState,
-			pricingCatalog: pricingCatalog,
-			costResolver:   costResolver,
-			quotaSnap:      quotaSnap,
-			sessionSnap:    sessionSnap,
-			hookStore:      hookStore,
-			collectors:     collectors,
-			renderSvc:      renderSvc,
-			builder:        builder,
-			emitter:        emitter,
-			uiEmitter:      uiEmitter,
-			tr:             tr,
-			swrFlusher:     swrFlusher,
-			queueFlushers:  queueFlushers,
-			flushers:       flushers,
+			cfgStore:          cfgStore,
+			fileCache:         fileCache,
+			ledger:            ledger,
+			costState:         costState,
+			pricingCatalog:    pricingCatalog,
+			costResolver:      costResolver,
+			quotaSnap:         quotaSnap,
+			sessionSnap:       sessionSnap,
+			hookStore:         hookStore,
+			collectors:        collectors,
+			renderSvc:         renderSvc,
+			builder:           builder,
+			emitter:           emitter,
+			uiEmitter:         uiEmitter,
+			tr:                tr,
+			swrFlusher:        swrFlusher,
+			queueFlushers:     queueFlushers,
+			flushers:          flushers,
+			persistenceErrors: persistenceTracker,
 		}
 	}
 
@@ -359,9 +370,10 @@ func newFastRenderRunner(env map[string]string, singleHost string, longLived boo
 		ConfigStore:   p.cfgStore,
 		Ledger:        p.ledger,
 		CostState:     p.costState,
-		SWRFlusher:    p.swrFlusher,
-		QueueFlushers: p.queueFlushers,
-		Flushers:      p.flushers,
+		SWRFlusher:        p.swrFlusher,
+		QueueFlushers:     p.queueFlushers,
+		Flushers:          p.flushers,
+		PersistenceErrors: p.persistenceErrors,
 	})
 }
 
@@ -1221,7 +1233,11 @@ func (r *Runner) runDaemon(ctx context.Context, args []string, stderr io.Writer,
 	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	stopPeriodicFlush := startLedgerPeriodicFlush(sigCtx, r.deps.Ledger, 30*time.Second)
+	rawStopPeriodicFlush := startLedgerPeriodicFlush(sigCtx, r.deps.Ledger, 30*time.Second)
+	var stopPeriodicOnce sync.Once
+	stopPeriodicFlush := func() {
+		stopPeriodicOnce.Do(rawStopPeriodicFlush)
+	}
 	defer stopPeriodicFlush()
 
 	queueFlushers := append([]port.Flusher(nil), r.deps.QueueFlushers...)
@@ -1230,16 +1246,19 @@ func (r *Runner) runDaemon(ctx context.Context, args []string, stderr io.Writer,
 	}
 
 	srv := daemon.NewServer(daemon.ServerConfig{
-		SocketPath:    resolvedSock,
-		CacheDir:      paths.CacheDir(env),
-		IdleTimeout:   idleDur,
-		Version:       Version,
-		Render:        r.deps.Render,
-		Ledger:        r.deps.Ledger,
-		CostState:     r.deps.CostState,
-		SWRFlusher:    r.deps.SWRFlusher,
-		QueueFlushers: queueFlushers,
-		Env:           env,
+		SocketPath:        resolvedSock,
+		CacheDir:          paths.CacheDir(env),
+		DataDir:           paths.DataDir(env),
+		IdleTimeout:       idleDur,
+		Version:           Version,
+		Render:            r.deps.Render,
+		Ledger:            r.deps.Ledger,
+		CostState:         r.deps.CostState,
+		SWRFlusher:        r.deps.SWRFlusher,
+		QueueFlushers:     queueFlushers,
+		PersistenceErrors: r.deps.PersistenceErrors,
+		StopPeriodicFlush: stopPeriodicFlush,
+		Env:               env,
 	})
 	if err := srv.Run(sigCtx); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())

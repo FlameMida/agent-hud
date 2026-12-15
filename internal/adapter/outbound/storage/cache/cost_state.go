@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -73,6 +74,15 @@ func (s *CostStateStore) Save(state port.CostState, now time.Time) error {
 	if s == nil || s.cacheDir == "" || strings.TrimSpace(state.SessionID) == "" {
 		return nil
 	}
+	unlockL2, acquired, l2Err := tryAcquireCacheSharedLock(s.cacheDir)
+	if l2Err != nil {
+		return l2Err
+	}
+	if !acquired {
+		return nil
+	}
+	defer unlockL2()
+
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -102,6 +112,15 @@ func (s *CostStateStore) AppendOutbox(hostID, sessionID string, entry port.Ledge
 	if s == nil || s.cacheDir == "" || strings.TrimSpace(sessionID) == "" || strings.TrimSpace(entry.CommitID) == "" {
 		return nil
 	}
+	unlockL2, acquired, l2Err := tryAcquireCacheSharedLock(s.cacheDir)
+	if l2Err != nil {
+		return l2Err
+	}
+	if !acquired {
+		return nil
+	}
+	defer unlockL2()
+
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -159,6 +178,15 @@ func (s *CostStateStore) AckOutbox(hostID, sessionID string, ackedCommitIDs []st
 	if s == nil || s.cacheDir == "" || strings.TrimSpace(sessionID) == "" || len(ackedCommitIDs) == 0 {
 		return nil
 	}
+	unlockL2, acquired, l2Err := tryAcquireCacheSharedLock(s.cacheDir)
+	if l2Err != nil {
+		return l2Err
+	}
+	if !acquired {
+		return nil
+	}
+	defer unlockL2()
+
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -171,11 +199,14 @@ func (s *CostStateStore) AckOutbox(hostID, sessionID string, ackedCommitIDs []st
 
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		return nil
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
 	}
 	var st port.CostState
 	if err := json.Unmarshal(raw, &st); err != nil {
-		return nil
+		return err
 	}
 	if len(st.PendingLedgerCommits) == 0 {
 		return nil
@@ -210,6 +241,15 @@ func (s *CostStateStore) Prune(now time.Time) error {
 	if s == nil || s.cacheDir == "" {
 		return nil
 	}
+	unlockL2, acquired, l2Err := tryAcquireCacheSharedLock(s.cacheDir)
+	if l2Err != nil {
+		return l2Err
+	}
+	if !acquired {
+		return nil
+	}
+	defer unlockL2()
+
 	if now.IsZero() {
 		now = time.Now()
 	}

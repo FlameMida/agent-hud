@@ -27,17 +27,34 @@ func (s *StateStore) dir() string {
 	return filepath.Join(s.cacheDir, syncStateSubdir)
 }
 
-// TryLock acquires a non-blocking OS-kernel exclusive flock on <cacheDir>/sync-state/<lockName>.
+// TryLock acquires lifecycle-cache.flock (LOCK_SH) followed by a non-blocking OS-kernel exclusive
+// flock on <cacheDir>/sync-state/<lockName>. Returns port.ErrUninstallInProgress when L2 is held exclusively.
 func (s *StateStore) TryLock(lockName string) (func(), bool, error) {
 	if s == nil || s.cacheDir == "" {
 		return func() {}, true, nil
 	}
+	unlockL2, l2Acq, l2Err := paths.TryAcquireSharedLock(paths.LifecycleCacheLockPath(s.cacheDir))
+	if l2Err != nil {
+		return nil, false, l2Err
+	}
+	if !l2Acq {
+		return nil, false, port.ErrUninstallInProgress
+	}
+
 	name := strings.TrimSpace(lockName)
 	if !strings.HasSuffix(name, ".flock") {
 		name += ".flock"
 	}
 	base := filepath.Base(name)
-	return paths.TryAcquireFileLock(filepath.Join(s.dir(), base))
+	unlockInner, acq, err := paths.TryAcquireFileLock(filepath.Join(s.dir(), base))
+	if err != nil || !acq {
+		unlockL2()
+		return nil, acq, err
+	}
+	return func() {
+		unlockInner()
+		unlockL2()
+	}, true, nil
 }
 
 func (s *StateStore) statePath(stateKey string) string {

@@ -18,6 +18,7 @@ const (
 // Request is an inbound NDJSON request envelope.
 type Request struct {
 	ID          string            `json:"id,omitempty"`
+	RequestID   string            `json:"requestId,omitempty"`
 	Type        string            `json:"type"`
 	Protocol    int               `json:"protocol,omitempty"`
 	Host        string            `json:"host,omitempty"`
@@ -39,6 +40,7 @@ type HelloResponse struct {
 	Protocol             int      `json:"protocol"`
 	Version              string   `json:"version"`
 	PID                  int      `json:"pid"`
+	InstanceID           string   `json:"instanceId,omitempty"`
 	Capabilities         []string `json:"capabilities"`
 	SessionStateRevision uint64   `json:"sessionStateRevision,omitempty"`
 	SessionSourceGen     uint64   `json:"sessionSourceGen,omitempty"`
