@@ -95,19 +95,19 @@ func (s *Server) Run(ctx context.Context) error {
 	if s.cfg.IdleTimeout <= 0 {
 		return fmt.Errorf("idle timeout must be > 0 (got %v)", s.cfg.IdleTimeout)
 	}
-	sockPath := strings.TrimSpace(s.cfg.SocketPath)
-	if sockPath == "" {
+	sockPath := s.cfg.SocketPath
+	if strings.TrimSpace(sockPath) == "" {
 		sockPath = paths.RuntimeSocketPath(s.cfg.Env)
 	}
-	if sockPath == "" {
+	if strings.TrimSpace(sockPath) == "" {
 		return errors.New("cannot resolve daemon socket path")
 	}
 
-	dataDir := strings.TrimSpace(s.cfg.DataDir)
-	if dataDir == "" && s.cfg.Env != nil {
-		dataDir = strings.TrimSpace(paths.DataDir(s.cfg.Env))
+	dataDir := s.cfg.DataDir
+	if strings.TrimSpace(dataDir) == "" && s.cfg.Env != nil {
+		dataDir = paths.DataDir(s.cfg.Env)
 	}
-	if dataDir != "" {
+	if strings.TrimSpace(dataDir) != "" {
 		binLockPath := filepath.Join(dataDir, "bin", "lifecycle-binary.flock")
 		unlockBin, acq, bErr := paths.TryAcquireSharedLock(binLockPath)
 		if bErr != nil {
@@ -119,8 +119,8 @@ func (s *Server) Run(ctx context.Context) error {
 		defer unlockBin()
 	}
 
-	lockDir := strings.TrimSpace(s.cfg.CacheDir)
-	if lockDir == "" {
+	lockDir := s.cfg.CacheDir
+	if strings.TrimSpace(lockDir) == "" {
 		lockDir = filepath.Dir(sockPath)
 	}
 	cacheLockPath := paths.LifecycleCacheLockPath(lockDir)

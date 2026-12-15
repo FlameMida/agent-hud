@@ -38,7 +38,7 @@ var (
 	reWireStateJSONLock = regexp.MustCompile(`^(claude|agy|pi|codex)\.json\.lock$`)
 	reSettingsTmp       = regexp.MustCompile(`^\.agent-hud-settings-[0-9a-fA-F]+$`)
 	reBackupFile        = regexp.MustCompile(`^((claude|agy|codex)-statusline|agy-hooks|pi-wire)\.json$`)
-	reBootstrapStage    = regexp.MustCompile(`^\.agent-hud\.(tmp|dl|extract)\.[0-9]+(\.exe)?$`)
+	reBootstrapStage    = regexp.MustCompile(`^\.agent-hud\.(tmp|dl|extract|meta)\.[0-9]+(\.exe)?$`)
 )
 
 // UninstallCleanerOption configures UninstallCleaner for deterministic cross-platform testing.
@@ -314,7 +314,7 @@ func (c *UninstallCleaner) RemoveJournal() error {
 		}
 		return err
 	}
-	return RemoveFilePinned(canonData, uninstallJournalFile)
+	return RemoveRegularFilePinned(canonData, uninstallJournalFile)
 }
 
 // InspectPurgeTargets returns a read-only inventory of purge targets and preserved user files.
@@ -1090,37 +1090,35 @@ func (c *UninstallCleaner) purgeBinary(
 		return res
 	}
 
-	// Check active bin/agent-hud.lock and bootstrap staging files (.tmp/.dl/.extract, incl. .exe).
+	// Check and acquire bin/agent-hud.lock so POSIX ensure-binary.sh cannot race with purge.binary.
 	now := time.Now()
 	lockPath := filepath.Join(binDir, "agent-hud.lock")
-	hasDeadLock := false
-	var lockToken string
-	var lockFI os.FileInfo
 	if _, lErr := os.Lstat(lockPath); lErr == nil {
-		liv, tok, _, lfi := checkLockLivenessAt(lockPath, now)
+		liv, _, _, _ := checkLockLivenessAt(lockPath, now)
 		if liv != LockDead {
 			res.Status = "failed"
 			res.Message = "active or unverifiable bin/agent-hud.lock"
 			return res
 		}
-		hasDeadLock = true
-		lockToken = tok
-		lockFI = lfi
 	} else if !errors.Is(lErr, os.ErrNotExist) {
 		res.Status = "failed"
 		res.Message = lErr.Error()
 		return res
 	}
-
-	if entries, rdErr := os.ReadDir(binDir); rdErr == nil {
-		for _, ent := range entries {
-			if reBootstrapStage.MatchString(ent.Name()) {
-				res.Status = "failed"
-				res.Message = fmt.Sprintf("active bootstrap staging file: %s", ent.Name())
-				return res
-			}
+	unlockBinLock, lockErr := AcquireFileLock(lockPath, 30*time.Second, 200*time.Millisecond)
+	if lockErr != nil {
+		res.Status = "failed"
+		res.Message = fmt.Sprintf("active or unverifiable bin/agent-hud.lock: %v", lockErr)
+		return res
+	}
+	binLockReleased := false
+	releaseBinLock := func() {
+		if !binLockReleased {
+			binLockReleased = true
+			unlockBinLock()
 		}
 	}
+	defer releaseBinLock()
 
 	// Conservative 4-state provenance decision:
 	// 1. Repository checkout overlap is unconditionally manual_required.
@@ -1140,23 +1138,78 @@ func (c *UninstallCleaner) purgeBinary(
 		return res
 	}
 
+	// Re-verify binary entry and check active bootstrap staging files via the pinned root handle (fail closed).
+	pbfi, pbErr := root.Lstat(binName)
+	if pbErr != nil {
+		_ = root.Close()
+		if errors.Is(pbErr, os.ErrNotExist) {
+			res.Status = "skipped"
+			res.Message = "stable binary does not exist"
+			return res
+		}
+		res.Status = "failed"
+		res.Message = pbErr.Error()
+		return res
+	}
+	if pbfi.Mode()&os.ModeSymlink != 0 || !pbfi.Mode().IsRegular() {
+		_ = root.Close()
+		res.Status = "failed"
+		res.Message = "refusing to delete non-regular or symlink stable binary"
+		return res
+	}
+	entries, rdErr := ReadPinnedDirEntries(root)
+	if rdErr != nil {
+		_ = root.Close()
+		res.Status = "failed"
+		res.Message = fmt.Sprintf("read bin directory: %v", rdErr)
+		return res
+	}
+	for _, ent := range entries {
+		if reBootstrapStage.MatchString(ent.Name()) {
+			_ = root.Close()
+			res.Status = "failed"
+			res.Message = fmt.Sprintf("active bootstrap staging file: %s", ent.Name())
+			return res
+		}
+	}
+
 	// 2. Missing, symlinked, corrupt, or SHA-mismatched provenance metadata -> manual_required.
+	//    Unexpected permission/I/O read errors -> failed.
 	metaPath := filepath.Join(binDir, managedBinaryMetadataFile)
 	provenanceOK := false
-	if mfi, mErr := root.Lstat(managedBinaryMetadataFile); mErr == nil &&
-		mfi.Mode()&os.ModeSymlink == 0 && mfi.Mode().IsRegular() {
-		if rawMeta, rErr := root.ReadFile(managedBinaryMetadataFile); rErr == nil {
-			var meta ManagedBinaryMetadata
-			if json.Unmarshal(rawMeta, &meta) == nil &&
-				meta.SchemaVersion == 1 &&
-				meta.BinaryName == binName &&
-				strings.TrimSpace(meta.SHA256) != "" {
-				if rawBinBytes, bErr := root.ReadFile(binName); bErr == nil {
-					sum := sha256.Sum256(rawBinBytes)
-					if strings.EqualFold(strings.TrimSpace(meta.SHA256), hex.EncodeToString(sum[:])) {
-						provenanceOK = true
-					}
-				}
+	mfi, mErr := root.Lstat(managedBinaryMetadataFile)
+	if mErr != nil && !errors.Is(mErr, os.ErrNotExist) {
+		_ = root.Close()
+		res.Status = "failed"
+		res.Message = fmt.Sprintf("stat %s: %v", managedBinaryMetadataFile, mErr)
+		res.PreservedPaths = append(res.PreservedPaths, binPath)
+		return res
+	}
+	if mErr == nil && mfi.Mode()&os.ModeSymlink == 0 && mfi.Mode().IsRegular() {
+		rawMeta, rErr := root.ReadFile(managedBinaryMetadataFile)
+		if rErr != nil {
+			_ = root.Close()
+			res.Status = "failed"
+			res.Message = fmt.Sprintf("read %s: %v", managedBinaryMetadataFile, rErr)
+			res.PreservedPaths = append(res.PreservedPaths, binPath)
+			return res
+		}
+		var meta ManagedBinaryMetadata
+		if json.Unmarshal(rawMeta, &meta) == nil &&
+			meta.SchemaVersion == 1 &&
+			meta.BinaryName == binName &&
+			strings.TrimSpace(meta.SHA256) != "" {
+			rawBinBytes, bErr := root.ReadFile(binName)
+			if bErr != nil {
+				_ = root.Close()
+				res.Status = "failed"
+				res.Message = fmt.Sprintf("read stable binary: %v", bErr)
+				res.PreservedPaths = append(res.PreservedPaths, binPath)
+				return res
+			}
+			sum := sha256.Sum256(rawBinBytes)
+			if strings.EqualFold(strings.TrimSpace(meta.SHA256), hex.EncodeToString(sum[:])) {
+				provenanceOK = true
 			}
 		}
 	}
@@ -1179,7 +1232,7 @@ func (c *UninstallCleaner) purgeBinary(
 	}
 	if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 		_ = root.Close()
-		if c.isRunningExeLocked(rmErr) {
+		if c.isRunningExeLocked(rmErr, binPath) {
 			res.Status = "manual_required"
 			res.Message = "stable binary is locked by a running process"
 			res.PreservedPaths = append(res.PreservedPaths, binPath)
@@ -1206,19 +1259,14 @@ func (c *UninstallCleaner) purgeBinary(
 		res.PreservedPaths = append(res.PreservedPaths, flockPath)
 	}
 	_ = root.Close()
-
-	if hasDeadLock && !isPathProtected(lockPath, protected) {
-		if removed, dErr := removeLockIfUnchanged(lockPath, lockToken, lockFI); dErr == nil && removed {
-			res.RemovedPaths = append(res.RemovedPaths, lockPath)
-		}
-	}
+	releaseBinLock()
 	removeDirIfEmpty(binDir, domainKeys, protected)
 
 	res.Status = "done"
 	return res
 }
 
-func (c *UninstallCleaner) isRunningExeLocked(err error) bool {
+func (c *UninstallCleaner) isRunningExeLocked(err error, binPath string) bool {
 	if c != nil && c.runningExeLocked != nil {
 		return c.runningExeLocked(err)
 	}
@@ -1228,7 +1276,18 @@ func (c *UninstallCleaner) isRunningExeLocked(err error) bool {
 	var errno syscall.Errno
 	if errors.As(err, &errno) {
 		// ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33).
-		return errno == 32 || errno == 33
+		if errno == 32 || errno == 33 {
+			return true
+		}
+		// Go's (*os.Root).Remove uses NtSetInformationFile(FileDispositionInformationEx), which
+		// maps STATUS_CANNOT_DELETE on a mapped running executable to ERROR_ACCESS_DENIED (5).
+		// Classify errno 5 as running-exe-locked only when confirmed to be the current executable
+		// so generic ACL permission errors still fail closed.
+		if errno == 5 && binPath != "" {
+			if exe, eErr := os.Executable(); eErr == nil && samePathOrFile(exe, binPath) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -1280,7 +1339,7 @@ func cleanWhitelistedDir(
 	}
 	defer func() { _ = root.Close() }()
 
-	entries, err := os.ReadDir(dir)
+	entries, err := ReadPinnedDirEntries(root)
 	if err != nil {
 		return err
 	}
@@ -1383,7 +1442,15 @@ func pathsOverlapOrNest(a, b string) bool {
 		return true
 	}
 	sep := string(filepath.Separator)
-	return strings.HasPrefix(ka, kb+sep) || strings.HasPrefix(kb, ka+sep)
+	prefixA := ka
+	if !strings.HasSuffix(prefixA, sep) {
+		prefixA += sep
+	}
+	prefixB := kb
+	if !strings.HasSuffix(prefixB, sep) {
+		prefixB += sep
+	}
+	return strings.HasPrefix(ka, prefixB) || strings.HasPrefix(kb, prefixA)
 }
 
 func buildProtectedSet(paths []string) map[string]struct{} {

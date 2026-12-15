@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, delimiter } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,11 +11,25 @@ import { defaultExecCli } from "../commands.ts";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, "../../..");
 
-test("E2E: 14-variable isolated real binary wire -> doctor -> uninstall preserves trailing-space cwd verbatim", async () => {
+function hasLockOrJournal(dir: string): boolean {
+  if (!existsSync(dir)) return false;
+  for (const ent of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, ent.name);
+    if (ent.isDirectory()) {
+      if (hasLockOrJournal(full)) return true;
+    } else if (ent.name.endsWith(".flock") || ent.name.endsWith(".lock") || ent.name === "uninstall-journal.json") {
+      return true;
+    }
+  }
+  return false;
+}
+
+test("E2E: 14-variable isolated real binary wire -> doctor -> uninstall preserves trailing-space cwd verbatim", {
+  skip: process.platform === "win32" ? "Win32 strips trailing spaces from directory names" : false,
+}, async () => {
   const root = mkdtempSync(join(tmpdir(), "ahe2e-"));
   try {
-    const ext = process.platform === "win32" ? ".exe" : "";
-    const builtBin = join(root, `agent-hud${ext}`);
+    const builtBin = join(root, "agent-hud");
     execFileSync("go", ["build", "-o", builtBin, "./cmd/agent-hud"], { cwd: repoRoot, stdio: "pipe" });
 
     // Create BOTH `ws` (no trailing space) and `ws ` (with trailing space).
@@ -28,7 +42,7 @@ test("E2E: 14-variable isolated real binary wire -> doctor -> uninstall preserve
     writeFileSync(join(wsSpace, "package.json"), pkgManifest);
     writeFileSync(join(wsSpace, ".agent-hud.jsonc"), JSON.stringify({ theme: { name: "nord" } }));
 
-    // Full 14-variable isolation (no leakage to user's real HOME/XDG/host directories).
+    // Full 14-variable isolation (inheritEnv: false blocks host USERPROFILE/LOCALAPPDATA/AGY_*/AGENT_HUD_* leakage).
     const env: NodeJS.ProcessEnv = {
       HOME: root,
       XDG_CONFIG_HOME: join(root, "cfg"),
@@ -48,7 +62,7 @@ test("E2E: 14-variable isolated real binary wire -> doctor -> uninstall preserve
     };
 
     // 1. config inspect with trailing-space cwd resolves wsSpace's .agent-hud.jsonc (not wsNoSpace).
-    const cfgRes = await defaultExecCli(builtBin, ["config", "inspect", "--project", "--cwd", wsSpace, "--json"], { cwd: wsSpace, env });
+    const cfgRes = await defaultExecCli(builtBin, ["config", "inspect", "--project", "--cwd", wsSpace, "--json"], { cwd: wsSpace, env, inheritEnv: false });
     assert.equal(cfgRes.exitCode, 0, `config inspect failed: ${cfgRes.stderr} ${cfgRes.stdout}`);
     const cfgJson = JSON.parse(cfgRes.stdout);
     assert.equal(cfgJson.effectiveProfile?.theme?.name, "nord");
@@ -58,30 +72,38 @@ test("E2E: 14-variable isolated real binary wire -> doctor -> uninstall preserve
     mkdirSync(env.PI_CODING_AGENT_DIR!, { recursive: true });
     writeFileSync(piSettingsPath, JSON.stringify({ packages: ["npm:unrelated"] }));
 
-    const wireRes = await defaultExecCli(builtBin, ["wire", "--host", "pi", "--package-dir", wsSpace], { cwd: wsSpace, env });
+    const wireRes = await defaultExecCli(builtBin, ["wire", "--host", "pi", "--package-dir", wsSpace], { cwd: wsSpace, env, inheritEnv: false });
     assert.equal(wireRes.exitCode, 0, `wire pi failed: ${wireRes.stderr}`);
     const wiredDoc = JSON.parse(readFileSync(piSettingsPath, "utf8"));
     assert.ok(wiredDoc.packages.includes(wsSpace), `expected exact wsSpace entry, got ${JSON.stringify(wiredDoc.packages)}`);
-    assert.equal(wiredDoc.packages.includes(wsNoSpace), false, `must not confuse wsSpace with wsNoSpace`);
+    assert.equal(wiredDoc.packages.includes(wsNoSpace), false, "must not confuse wsSpace with wsNoSpace");
 
     // 3. Doctor reports Pi wired cleanly and preserves exact trailing-space source (never wsNoSpace).
-    const docRes = await defaultExecCli(builtBin, ["doctor", "--host", "pi", "--cwd", wsSpace, "--json"], { cwd: wsSpace, env });
+    const docRes = await defaultExecCli(builtBin, ["doctor", "--host", "pi", "--cwd", wsSpace, "--json"], { cwd: wsSpace, env, inheritEnv: false });
     assert.equal(docRes.exitCode, 0, `doctor failed: ${docRes.stderr} ${docRes.stdout}`);
     const docJson = JSON.parse(docRes.stdout);
     const piHost = docJson.hosts?.find((h: any) => h.host === "pi");
     assert.ok(piHost?.wired, `expected pi wired: ${docRes.stdout}`);
+    assert.equal(piHost.command, wsSpace, `doctor trimmed trailing-space Pi command: ${JSON.stringify(piHost.command)}`);
 
-    // 4. Uninstall --plan is read-only & detects workspace config in wsSpace; --apply --purge all succeeds.
-    const planRes = await defaultExecCli(builtBin, ["uninstall", "--plan", "--purge", "all", "--cwd", wsSpace, "--json"], { cwd: wsSpace, env });
+    // 4. Uninstall --plan is read-only (zero new locks/journals) & detects workspace config in wsSpace.
+    const cacheDir = join(root, "cache", "agent-hud");
+    const cfgDir = join(root, "cfg", "agent-hud");
+    assert.equal(hasLockOrJournal(cacheDir), false);
+    const planRes = await defaultExecCli(builtBin, ["uninstall", "--plan", "--purge", "all", "--cwd", wsSpace, "--json"], { cwd: wsSpace, env, inheritEnv: false });
     assert.equal(planRes.exitCode, 0, `uninstall plan failed: ${planRes.stderr} ${planRes.stdout}`);
+    assert.equal(existsSync(join(root, "data", "agent-hud", "uninstall-journal.json")), false, "--plan must not create journal");
+    assert.equal(hasLockOrJournal(cacheDir), false, "--plan must not create cache locks");
+    assert.equal(hasLockOrJournal(cfgDir), false, "--plan must not create config locks");
     const planJson = JSON.parse(planRes.stdout);
     assert.equal(planJson.requiresConfirmPurge, true);
     assert.ok(
-      (planJson.manualFollowups ?? []).some((m: string) => m.includes("ws /.agent-hud.jsonc")),
+      (planJson.manualFollowups ?? []).some((m: string) => m.includes(join("ws ", ".agent-hud.jsonc"))),
       `expected trailing-space workspace config in manualFollowups: ${JSON.stringify(planJson.manualFollowups)}`,
     );
 
-    const applyRes = await defaultExecCli(builtBin, ["uninstall", "--apply", "--hosts", "pi", "--purge-cache", "--confirm-purge", "--cwd", wsSpace, "--json"], { cwd: wsSpace, env });
+    // 5. Uninstall --apply --hosts pi --purge-cache --confirm-purge unwires wsSpace and preserves unrelated/ws dirs.
+    const applyRes = await defaultExecCli(builtBin, ["uninstall", "--apply", "--hosts", "pi", "--purge-cache", "--confirm-purge", "--cwd", wsSpace, "--json"], { cwd: wsSpace, env, inheritEnv: false });
     assert.equal(applyRes.exitCode, 0, `uninstall apply failed: ${applyRes.stderr} ${applyRes.stdout}`);
     const afterPi = JSON.parse(readFileSync(piSettingsPath, "utf8"));
     assert.ok(afterPi.packages.includes("npm:unrelated"), "unrelated Pi package must remain");

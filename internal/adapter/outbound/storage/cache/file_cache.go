@@ -124,7 +124,7 @@ func (c *FileCache) pruneOlderThanLocked(maxAge time.Duration) error {
 			effMaxAge = transcriptMaxAge
 		}
 		cutoff := now.Add(-effMaxAge)
-		if entries, rdErr := os.ReadDir(bucketDir); rdErr == nil {
+		if entries, rdErr := paths.ReadPinnedDirEntries(bRoot); rdErr == nil {
 			for _, ent := range entries {
 				name := ent.Name()
 				if ent.IsDir() || strings.HasSuffix(name, ".flock") || !reCacheEntryHexJSON.MatchString(name) {

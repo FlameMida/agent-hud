@@ -73,18 +73,18 @@ var (
 )
 
 func (c *Controller) effectiveLockDir() string {
-	if d := strings.TrimSpace(c.cacheDir); d != "" {
-		return d
+	if strings.TrimSpace(c.cacheDir) != "" {
+		return c.cacheDir
 	}
-	return filepath.Dir(strings.TrimSpace(c.socketPath))
+	return filepath.Dir(c.socketPath)
 }
 
 // Shutdown executes an unconditional, flush-verified daemon shutdown strictly for explicit uninstall.
 // Lock order: L2 lifecycle-cache.flock (LOCK_SH) -> daemon-upgrade.lock (never daemon-start.lock),
 // both released before returning so Phase B can acquire L2 LOCK_EX without self-conflict.
 func (c *Controller) Shutdown(ctx context.Context, requestID string, onBeforeIPC func(port.DaemonTargetInfo) error) (port.DaemonShutdownResult, error) {
-	sock := strings.TrimSpace(c.socketPath)
-	if sock == "" {
+	sock := c.socketPath
+	if strings.TrimSpace(sock) == "" {
 		return port.DaemonShutdownResult{Action: "not_running", Message: "empty daemon socket path"}, nil
 	}
 	reqID := strings.ToLower(strings.TrimSpace(requestID))
@@ -137,7 +137,7 @@ func (c *Controller) Shutdown(ctx context.Context, requestID string, onBeforeIPC
 			return false
 		}
 		live, _, _ := paths.CheckLockLiveness(liveLockPath)
-		return live == paths.LockAlive
+		return live == paths.LockAlive || live == paths.LockUnknown
 	}
 
 	conn, dialErr := dialLocal(ctx, sock, 250*time.Millisecond)
@@ -400,7 +400,7 @@ func (c *Controller) Shutdown(ctx context.Context, requestID string, onBeforeIPC
 			Message:       fmt.Sprintf("shutdown receipt PID %d did not match peer PID %d", receipt.PID, peerPID),
 		}, nil
 	}
-	if !receipt.OK || receipt.TimedOut || receipt.Panicked || receipt.ConnDrainTimedOut || receipt.CleanupSockErr != "" || len(receipt.PersistenceErrors) > 0 {
+	if !receipt.OK || receipt.TimedOut || receipt.Panicked || receipt.ConnDrainTimedOut || receipt.CleanupSockErr != "" || len(receipt.StageErrors) > 0 || len(receipt.PersistenceErrors) > 0 {
 		return port.DaemonShutdownResult{
 			Action:        "failed",
 			RunningBefore: true,

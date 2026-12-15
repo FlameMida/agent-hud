@@ -376,3 +376,19 @@ func TestUninstallCleanerDistinguishesWindowsRunningLockFromGenericPermissionErr
 		t.Fatalf("generic perm error: got %+v, want failed", r)
 	}
 }
+
+func TestPlan4ReviewSweeperTrailingSpaceRoot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("trailing-space directory test is POSIX-only")
+	}
+	root := t.TempDir()
+	cacheSpace := filepath.Join(root, "cache ")
+	stale := filepath.Join(cacheSpace, ".tmp-42")
+	writeTestFile(t, stale, "x")
+	old := time.Now().Add(-5 * time.Minute)
+	_ = os.Chtimes(stale, old, old)
+	rep := paths.SweepOrphans(paths.SweepDirs{CacheDir: cacheSpace}, time.Now())
+	if rep.RemovedTemp != 1 {
+		t.Fatalf("expected stale tmp removed in trailing-space cache dir, got %+v", rep)
+	}
+}

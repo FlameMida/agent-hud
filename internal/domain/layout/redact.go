@@ -134,6 +134,11 @@ func sanitizeKeepSGR(s string) (string, []sgrMarker) {
 			i = skip7BitEscape(s, i)
 			continue
 		}
+		if ch == '\t' || ch == '\r' || ch == '\n' {
+			b.WriteByte(' ')
+			i++
+			continue
+		}
 		if ch < 0x20 || ch == 0x7f {
 			i++
 			continue

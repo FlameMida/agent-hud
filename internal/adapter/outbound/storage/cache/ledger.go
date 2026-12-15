@@ -267,11 +267,18 @@ func (l *CostLedger) ApplyOutboxBatch(commits []port.LedgerOutboxCommit, now tim
 	}
 	todayNano, weekNano := summarizeDaysV2(l.mem.Days, now.UTC())
 	dirty := l.dirty
+	targetVer := l.memVersion
 	l.mu.Unlock()
 
 	if !inMem && (dirty || anyCritical) {
 		if fToday, fWeek, fErr := l.flushReturningSummary(context.Background(), now, 150*time.Millisecond); fErr == nil {
-			return appliedIDs, fToday, fWeek, nil
+			l.mu.Lock()
+			persisted := l.flushedVersion >= targetVer
+			l.mu.Unlock()
+			if persisted {
+				return appliedIDs, fToday, fWeek, nil
+			}
+			return persistedPrefix, fToday, fWeek, nil
 		} else if isFutureSchemaErr(fErr) {
 			return nil, 0, 0, fErr
 		}

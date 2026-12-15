@@ -146,3 +146,31 @@ func TestAllDirectCacheWritersAndPrunersRespectExclusiveLifecycleCacheFlockAndPr
 		t.Fatalf("ledger did not persist after unlock: %v", err)
 	}
 }
+
+func TestPlan4ReviewLedgerApplyOutboxBatchDoesNotAckWhenL2SkippedFlush(t *testing.T) {
+	cacheDir := t.TempDir()
+	unlockEx, acq, err := paths.TryAcquireFileLock(paths.LifecycleCacheLockPath(cacheDir))
+	if err != nil || !acq {
+		t.Fatalf("lock L2 EX: %v %v", acq, err)
+	}
+	defer unlockEx()
+
+	ledger := cache.NewCostLedger(cacheDir)
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	acked, _, _, err := ledger.ApplyOutboxBatch([]port.LedgerOutboxCommit{
+		{
+			CommitID:   "c1",
+			SessionID:  "s1",
+			UTCDay:     "2026-12-15",
+			TotalNano:  1_000_000,
+			TrustTier:  2,
+			ForceFlush: true,
+		},
+	}, now)
+	if err != nil {
+		t.Fatalf("ApplyOutboxBatch err=%v", err)
+	}
+	if len(acked) != 0 {
+		t.Fatalf("ApplyOutboxBatch prematurely acked %v while L2 EX skipped flush", acked)
+	}
+}

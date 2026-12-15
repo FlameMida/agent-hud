@@ -695,7 +695,7 @@ func (s *JSONSettingsStore) execUnwireClaudeAgy(
 			hooksOut, mErr := json.MarshalIndent(agyHooksDoc, "", "  ")
 			if mErr != nil {
 				if wroteSettings {
-					rbErr := rollbackFileBytesErr(realTarget, settingsExists, rawSettings, perm)
+					rbErr := rollbackFileBytesMaybePinned(realTarget, settingsExists, rawSettings, perm, pinned)
 					return port.UnwireResult{}, errors.Join(mErr, rbErr)
 				}
 				return port.UnwireResult{}, mErr
@@ -704,7 +704,7 @@ func (s *JSONSettingsStore) execUnwireClaudeAgy(
 			if wErr := writeFn(realHooks, hooksOut, hooksPerm); wErr != nil {
 				// Stage-2 commit failed: roll back settings.json atomically and preserve backups & wire-state.
 				if wroteSettings {
-					if rbErr := rollbackFileBytesErr(realTarget, settingsExists, rawSettings, perm); rbErr != nil {
+					if rbErr := rollbackFileBytesMaybePinned(realTarget, settingsExists, rawSettings, perm, pinned); rbErr != nil {
 						return port.UnwireResult{}, fmt.Errorf("write %s: %w (rollback %s failed: %v)", hp, wErr, sp, rbErr)
 					}
 				}
@@ -719,11 +719,15 @@ func (s *JSONSettingsStore) execUnwireClaudeAgy(
 	}
 
 	// Remove consumed backups only after both config writes succeed.
+	var bkRmErr error
 	if restoredBackup {
-		_ = removePathMaybePinned(bp, pinned)
+		bkRmErr = errors.Join(bkRmErr, removePathMaybePinned(bp, pinned))
 	}
 	if restoredHooks {
-		_ = removePathMaybePinned(hbPath, pinned)
+		bkRmErr = errors.Join(bkRmErr, removePathMaybePinned(hbPath, pinned))
+	}
+	if bkRmErr != nil {
+		return port.UnwireResult{}, bkRmErr
 	}
 
 	skillRemoved, skillPath, skillForeign, skillErr := s.removeManagedSkillLocked(h)
@@ -953,4 +957,14 @@ func writeAtomicWithPerm(path string, data []byte, perm os.FileMode) error {
 	}
 	cleanup = false
 	return nil
+}
+
+func rollbackFileBytesMaybePinned(realTarget string, existed bool, origBytes []byte, perm os.FileMode, pinned bool) error {
+	if !pinned {
+		return rollbackFileBytesErr(realTarget, existed, origBytes, perm)
+	}
+	if existed {
+		return paths.WriteFilePinned(filepath.Dir(realTarget), filepath.Base(realTarget), origBytes, perm)
+	}
+	return paths.RemoveRegularFilePinned(filepath.Dir(realTarget), filepath.Base(realTarget))
 }

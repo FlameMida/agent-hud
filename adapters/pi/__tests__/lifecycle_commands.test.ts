@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { createAgentHudExtension, type ExtensionClientLike } from "../extension.ts";
-import { AGENT_HUD_SUBCOMMANDS, type ExecCliOptions, type ExecCliResult } from "../commands.ts";
+import { AGENT_HUD_SUBCOMMANDS, defaultExecCli, type ExecCliOptions, type ExecCliResult } from "../commands.ts";
 
 interface CliCall {
   binary: string;
@@ -465,4 +465,36 @@ test("Pi /agent-hud degrades gracefully without hasUI or missing binary while pr
   await hFull.run("reload");
   await hFull.run("off");
   assert.equal(hFull.isFooterMounted(), false);
+});
+
+test("Plan4 review: host theme override uses canonical backend theme names and defaultExecCli does not leak raw argv into stderr", async () => {
+  const h = makeHarness({
+    selectQueue: [
+      "5. Scope & Overrides",
+      "Set host theme override",
+      "codex",
+      undefined,
+      "Cancel",
+    ],
+    execCli: async (_bin, args) => {
+      if (args[1] === "inspect") {
+        return { exitCode: 0, stdout: JSON.stringify({ ok: true, valid: true, rawSha256: "sha-1" }), stderr: "" };
+      }
+      // Force fallback list when themes command fails.
+      return { exitCode: 1, stdout: "", stderr: "" };
+    },
+  });
+  await h.run("config");
+  const themePrompt = h.selectPrompts.find((p) => p.title.includes("Theme override for codex"));
+  assert.ok(themePrompt, "expected theme override prompt");
+  assert.ok(themePrompt.items.includes("catppuccin-mocha"), `missing catppuccin-mocha: ${themePrompt.items}`);
+  assert.ok(themePrompt.items.includes("minimal-mono"), `missing minimal-mono: ${themePrompt.items}`);
+  assert.equal(themePrompt.items.includes("catppuccin"), false, "must not list invalid theme 'catppuccin'");
+  assert.equal(themePrompt.items.includes("minimal"), false, "must not list invalid theme 'minimal'");
+
+  // defaultExecCli must NOT leak raw CLI args (err.message) into stderr when child exits non-zero with empty stderr.
+  const secretArg = "--token=sk-supersecret99999";
+  const res = await defaultExecCli(process.execPath, ["-e", "process.exit(2)", "--", secretArg]);
+  assert.equal(res.exitCode, 2);
+  assert.equal(res.stderr.includes(secretArg), false, `stderr leaked raw argv: ${res.stderr}`);
 });

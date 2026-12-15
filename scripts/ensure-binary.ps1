@@ -12,7 +12,7 @@ try {
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = if ($env:AGENT_HUD_REPO_ROOT) { $env:AGENT_HUD_REPO_ROOT } else { Split-Path -Parent $ScriptDir }
 $Version = if ($env:AGENT_HUD_VERSION) { $env:AGENT_HUD_VERSION } else { "1.0.0" }
-$DataDir = if ($env:AGENT_HUD_DATA_DIR) { $env:AGENT_HUD_DATA_DIR } else { Join-Path $env:LOCALAPPDATA "agent-hud\data" }
+$DataDir = if ($env:AGENT_HUD_DATA_DIR) { $env:AGENT_HUD_DATA_DIR } elseif ($env:XDG_DATA_HOME) { Join-Path $env:XDG_DATA_HOME "agent-hud" } else { Join-Path $env:LOCALAPPDATA "agent-hud\data" }
 if ([string]::IsNullOrWhiteSpace($DataDir)) {
     throw "agent-hud: refusing to install binary — data directory is empty"
 }
@@ -61,7 +61,7 @@ $ExpectedArchiveSha = if ($env:AGENT_HUD_EXPECTED_ARCHIVE_SHA256) { $env:AGENT_H
 
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 $TmpBin = Join-Path $BinDir ".agent-hud.tmp.$PID.exe"
-$TmpMeta = Join-Path $BinDir ".agent-hud.tmp.${PID}1"
+$TmpMeta = Join-Path $BinDir ".agent-hud.meta.$PID"
 $TmpDl = Join-Path $BinDir ".agent-hud.dl.$PID"
 $script:DataFlockStream = $null
 $script:BinFlockStream = $null
@@ -82,6 +82,27 @@ function Acquire-PublishLocks {
             $script:PidLockHeld = $true
             return
         } catch {
+            if (Test-Path -LiteralPath $LockFile) {
+                try {
+                    $item = Get-Item -LiteralPath $LockFile -ErrorAction Stop
+                    if (-not ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+                        $rawTok = ([System.IO.File]::ReadAllText($LockFile)).Trim()
+                        $pidPart = ($rawTok -replace '^pid=', '').Split('-')[0]
+                        $ownerPid = 0
+                        if ([int]::TryParse($pidPart, [ref]$ownerPid) -and $ownerPid -gt 0) {
+                            $alive = Get-Process -Id $ownerPid -ErrorAction SilentlyContinue
+                            if ($null -eq $alive) {
+                                $curTok = ([System.IO.File]::ReadAllText($LockFile)).Trim()
+                                if ($curTok -eq $rawTok) {
+                                    Remove-Item -LiteralPath $LockFile -Force -ErrorAction SilentlyContinue
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                } catch {
+                }
+            }
             if ($attempt -lt 10) {
                 Start-Sleep -Milliseconds 100
             }

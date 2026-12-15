@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 export interface ExecCliOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
+  inheritEnv?: boolean;
   timeoutMs?: number;
 }
 
@@ -62,7 +63,7 @@ const DEFAULT_CLI_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_BUFFER = 4 * 1024 * 1024;
 const CWD_ALLOWED_CONFIG_SUBS = new Set(["inspect", "apply", "preview", "undo", "reset"]);
 const CWD_ALLOWED_ROOT_SUBS = new Set(["init", "doctor", "sync", "uninstall"]);
-const FALLBACK_THEMES = ["default", "nord", "tokyo-night", "capsule", "minimal", "catppuccin"];
+const FALLBACK_THEMES = ["default", "tokyo-night", "catppuccin-mocha", "nord", "minimal-mono", "capsule"];
 const LOCALES = ["auto", "en", "zh-CN", "zh-TW", "ja", "ko"];
 
 export function getAgentHudArgumentCompletions(prefix: string): SubcommandSpec[] {
@@ -77,7 +78,8 @@ export function defaultExecCli(
   opts?: ExecCliOptions,
 ): Promise<ExecCliResult> {
   return new Promise((resolve) => {
-    const childEnv: NodeJS.ProcessEnv = { ...process.env, ...opts?.env };
+    const childEnv: NodeJS.ProcessEnv =
+      opts?.inheritEnv === false ? { ...opts?.env } : { ...process.env, ...opts?.env };
     const hasCwd = typeof opts?.cwd === "string" && opts.cwd.length > 0;
     if (hasCwd) {
       // Preserve trailing spaces verbatim; never trim opts.cwd.
@@ -99,11 +101,20 @@ export function defaultExecCli(
           resolve({ exitCode: 0, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
           return;
         }
-        const code = typeof (err as any).code === "number" ? (err as any).code : 1;
+        const rawCode = (err as any).code;
+        const code = typeof rawCode === "number" ? rawCode : 1;
+        // Never fall back to err.message because Node's execFile error includes the full binary path and raw CLI args.
+        const rawStderr = String(stderr ?? "");
+        const safeStderr =
+          rawStderr !== ""
+            ? rawStderr
+            : typeof rawCode === "string" && rawCode !== ""
+              ? `spawn failed (${rawCode})`
+              : "";
         resolve({
           exitCode: code,
           stdout: String(stdout ?? ""),
-          stderr: String(stderr ?? "") || err.message,
+          stderr: safeStderr,
         });
       },
     );
@@ -191,6 +202,18 @@ function requireBinary(hooks: LifecycleCommandHooks, ctx: any): string | null {
     return null;
   }
   return bin;
+}
+
+async function loadThemeNames(hooks: LifecycleCommandHooks, bin: string, ctx: any): Promise<string[]> {
+  // `config themes` does NOT accept --cwd (enforced by supportsCwdFlag).
+  const tOut = await runJsonCli(hooks, bin, ["config", "themes"], ctx);
+  if (tOut.res.exitCode === 0 && Array.isArray(tOut.data?.themes) && tOut.data.themes.length > 0) {
+    const names = tOut.data.themes
+      .map((t: any) => (typeof t === "string" ? t : String(t?.name ?? "")))
+      .filter(Boolean);
+    if (names.length > 0) return names;
+  }
+  return [...FALLBACK_THEMES];
 }
 
 function formatPurgeSummary(jReq: any): string {
@@ -327,14 +350,7 @@ async function handleConfig(hooks: LifecycleCommandHooks, ctx: any): Promise<voi
           pendingUnset.delete("preset");
         }
       } else if (sub === "Theme") {
-        // `config themes` does NOT accept --cwd (enforced by supportsCwdFlag).
-        const tOut = await runJsonCli(hooks, bin, ["config", "themes"], ctx);
-        let names = FALLBACK_THEMES;
-        if (tOut.res.exitCode === 0 && Array.isArray(tOut.data?.themes) && tOut.data.themes.length > 0) {
-          names = tOut.data.themes
-            .map((t: any) => (typeof t === "string" ? t : String(t?.name ?? "")))
-            .filter(Boolean);
-        }
+        const names = await loadThemeNames(hooks, bin, ctx);
         const val = await selectDialog(ctx, "Select theme", names);
         if (val) {
           pendingSet["theme.name"] = val;
@@ -451,7 +467,8 @@ async function handleConfig(hooks: LifecycleCommandHooks, ctx: any): Promise<voi
       } else if (sub === "Set host theme override") {
         const host = await selectDialog(ctx, "Select host", ["claude", "agy", "pi", "codex"]);
         if (host) {
-          const theme = await selectDialog(ctx, `Theme override for ${host}`, FALLBACK_THEMES);
+          const names = await loadThemeNames(hooks, bin, ctx);
+          const theme = await selectDialog(ctx, `Theme override for ${host}`, names);
           if (theme) {
             const key = `hostOverrides.${host}.theme.name`;
             pendingSet[key] = theme;
@@ -583,11 +600,18 @@ async function handleDoctor(hooks: LifecycleCommandHooks, ctx: any): Promise<voi
     const fix = await confirmDialog(ctx, "Run doctor --fix?", "Attempt safe automatic repairs?");
     if (!fix) return;
     const rep = await runJsonCli(hooks, bin, ["doctor", "--fix"], ctx);
-    notify(
-      ctx,
-      `agent-hud doctor --fix: ${rep.res.exitCode === 0 ? "completed" : rep.data?.error ?? rep.res.stderr}`,
-      rep.res.exitCode === 0 ? "info" : "warning",
-    );
+    let summary = "completed";
+    if (rep.res.exitCode !== 0) {
+      const actions: any[] = Array.isArray(rep.data?.actions) ? rep.data.actions : [];
+      const failed = actions
+        .filter((a) => a?.status === "failed")
+        .map((a) => `${a.id ?? "action"}: ${a.message ?? "failed"}`);
+      summary =
+        failed.length > 0
+          ? failed.join("; ")
+          : rep.data?.error ?? (rep.res.stderr || `exit code ${rep.res.exitCode}`);
+    }
+    notify(ctx, `agent-hud doctor --fix: ${summary}`, rep.res.exitCode === 0 ? "info" : "warning");
     if (hooks.getSurface() !== "off") {
       hooks.reloadHud(ctx);
     }
@@ -606,9 +630,20 @@ async function handleSync(hooks: LifecycleCommandHooks, ctx: any): Promise<void>
     }
     return;
   }
+  const syncParts: string[] = [];
+  if (out.data?.pricing?.status === "failed") {
+    syncParts.push(`pricing=${out.data.pricing.error || out.data.pricing.reason || "failed"}`);
+  }
+  if (out.data?.quota?.status === "failed") {
+    syncParts.push(`quota=${out.data.quota.error || out.data.quota.reason || "failed"}`);
+  }
+  const syncDetail =
+    syncParts.length > 0
+      ? syncParts.join(", ")
+      : out.data?.error ?? (out.res.stderr || `exit code ${out.res.exitCode}`);
   notify(
     ctx,
-    `agent-hud sync failed (${out.data?.errorCode ?? out.res.exitCode}): ${out.data?.error ?? out.res.stderr}`,
+    `agent-hud sync failed (${out.data?.errorCode ?? out.res.exitCode}): ${syncDetail}`,
     "warning",
   );
 }

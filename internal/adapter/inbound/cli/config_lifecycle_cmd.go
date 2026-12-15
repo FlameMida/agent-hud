@@ -9,6 +9,7 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"os"
 	"strconv"
 	"strings"
 
@@ -82,7 +83,7 @@ func (r *Runner) runConfigInspect(args []string, stdout, stderr io.Writer, env m
 		if *asJSON || wantJSON {
 			writeJSONError(stdout, "invalid_args", msg)
 		} else if stderr != nil {
-			_, _ = fmt.Fprintln(stderr, msg)
+			_, _ = fmt.Fprintln(stderr, layout.RedactText(msg))
 		}
 		return 2
 	}
@@ -103,19 +104,26 @@ func (r *Runner) runConfigInspect(args []string, stdout, stderr io.Writer, env m
 		if *asJSON {
 			if rep.ErrorCode != "" {
 				enc, _ := json.MarshalIndent(rep, "", "  ")
-				_, _ = fmt.Fprintln(stdout, string(enc))
+				if stdout != nil {
+					_, _ = fmt.Fprintln(stdout, string(enc))
+				}
 			} else {
 				writeJSONError(stdout, "corrupt_config", err.Error())
 			}
 		} else if stderr != nil {
 			_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
 		}
+		if rep.ErrorCode == "runtime_error" {
+			return 1
+		}
 		return 2
 	}
 
 	if *asJSON {
 		enc, _ := json.MarshalIndent(rep, "", "  ")
-		_, _ = fmt.Fprintln(stdout, string(enc))
+		if stdout != nil {
+			_, _ = fmt.Fprintln(stdout, string(enc))
+		}
 		return 0
 	}
 	if stdout != nil {
@@ -156,7 +164,7 @@ func (r *Runner) runConfigApply(args []string, stdin io.Reader, stdout, stderr i
 		if *asJSON || wantJSON {
 			writeJSONError(stdout, "invalid_args", msg)
 		} else if stderr != nil {
-			_, _ = fmt.Fprintln(stderr, msg)
+			_, _ = fmt.Fprintln(stderr, layout.RedactText(msg))
 		}
 		return 2
 	}
@@ -188,7 +196,7 @@ func (r *Runner) runConfigApply(args []string, stdin io.Reader, stdout, stderr i
 		if *asJSON {
 			writeJSONError(stdout, "invalid_args", msg)
 		} else if stderr != nil {
-			_, _ = fmt.Fprintln(stderr, msg)
+			_, _ = fmt.Fprintln(stderr, layout.RedactText(msg))
 		}
 		return 2
 	}
@@ -197,7 +205,7 @@ func (r *Runner) runConfigApply(args []string, stdin io.Reader, stdout, stderr i
 		if *asJSON {
 			writeJSONError(stdout, "invalid_args", msg)
 		} else if stderr != nil {
-			_, _ = fmt.Fprintln(stderr, msg)
+			_, _ = fmt.Fprintln(stderr, layout.RedactText(msg))
 		}
 		return 2
 	}
@@ -261,7 +269,7 @@ func (r *Runner) runConfigApply(args []string, stdin io.Reader, stdout, stderr i
 				if *asJSON {
 					writeJSONError(stdout, "invalid_args", rErr.Error())
 				} else if stderr != nil {
-					_, _ = fmt.Fprintln(stderr, rErr.Error())
+					_, _ = fmt.Fprintln(stderr, layout.RedactText(rErr.Error()))
 				}
 				return 2
 			}
@@ -276,6 +284,15 @@ func (r *Runner) runConfigApply(args []string, stdin io.Reader, stdout, stderr i
 			}
 			rawPatch = b
 		} else {
+			if len(*patchJSON) > maxPatchStdinBytes {
+				msg := fmt.Sprintf("--patch-json exceeds maximum allowed size of %d bytes", maxPatchStdinBytes)
+				if *asJSON {
+					writeJSONError(stdout, "validation_error", msg)
+				} else if stderr != nil {
+					_, _ = fmt.Fprintln(stderr, layout.RedactText(msg))
+				}
+				return 2
+			}
 			rawPatch = []byte(*patchJSON)
 		}
 
@@ -323,7 +340,9 @@ func (r *Runner) runConfigApply(args []string, stdin io.Reader, stdout, stderr i
 
 	if *asJSON {
 		enc, _ := json.MarshalIndent(res, "", "  ")
-		_, _ = fmt.Fprintln(stdout, string(enc))
+		if stdout != nil {
+			_, _ = fmt.Fprintln(stdout, string(enc))
+		}
 		return 0
 	}
 	if stdout != nil {
@@ -341,9 +360,20 @@ func classifyConfigError(err error) (exitCode int, errCode string) {
 	case errors.Is(err, port.ErrNoUndoBackup):
 		return 2, "no_undo_backup"
 	default:
+		if errors.Is(err, os.ErrPermission) {
+			return 1, "runtime_error"
+		}
 		low := strings.ToLower(err.Error())
 		if strings.Contains(low, "parse ") {
 			return 2, "corrupt_config"
+		}
+		if strings.Contains(low, "cwd is required") {
+			return 2, "invalid_args"
+		}
+		if strings.Contains(low, "acquire ") || strings.Contains(low, "write undo backup") ||
+			strings.Contains(low, "permission denied") || strings.Contains(low, "i/o error") ||
+			strings.Contains(low, "read-only file system") {
+			return 1, "runtime_error"
 		}
 		return 2, "validation_error"
 	}
@@ -370,7 +400,7 @@ func (r *Runner) runConfigThemes(args []string, stdout, stderr io.Writer) int {
 		if *asJSON || wantJSON {
 			writeJSONError(stdout, "invalid_args", msg)
 		} else if stderr != nil {
-			_, _ = fmt.Fprintln(stderr, msg)
+			_, _ = fmt.Fprintln(stderr, layout.RedactText(msg))
 		}
 		return 2
 	}
@@ -388,7 +418,9 @@ func (r *Runner) runConfigThemes(args []string, stdout, stderr io.Writer) int {
 	rep := lc.Themes()
 	if *asJSON {
 		enc, _ := json.MarshalIndent(rep, "", "  ")
-		_, _ = fmt.Fprintln(stdout, string(enc))
+		if stdout != nil {
+			_, _ = fmt.Fprintln(stdout, string(enc))
+		}
 		return 0
 	}
 	if stdout != nil {
@@ -435,7 +467,7 @@ func (r *Runner) runConfigPreview(ctx context.Context, args []string, stdout, st
 		if *asJSON || wantJSON {
 			writeJSONError(stdout, "invalid_args", msg)
 		} else if stderr != nil {
-			_, _ = fmt.Fprintln(stderr, msg)
+			_, _ = fmt.Fprintln(stderr, layout.RedactText(msg))
 		}
 		return 2
 	}
@@ -495,7 +527,9 @@ func (r *Runner) runConfigPreview(ctx context.Context, args []string, stdout, st
 
 	if *asJSON {
 		enc, _ := json.MarshalIndent(rep, "", "  ")
-		_, _ = fmt.Fprintln(stdout, string(enc))
+		if stdout != nil {
+			_, _ = fmt.Fprintln(stdout, string(enc))
+		}
 		return 0
 	}
 	if stdout != nil && rep.Output != "" {
@@ -527,7 +561,7 @@ func (r *Runner) runConfigUndoReset(action string, args []string, stdout, stderr
 		if *asJSON || wantJSON {
 			writeJSONError(stdout, "invalid_args", msg)
 		} else if stderr != nil {
-			_, _ = fmt.Fprintln(stderr, msg)
+			_, _ = fmt.Fprintln(stderr, layout.RedactText(msg))
 		}
 		return 2
 	}
@@ -557,7 +591,11 @@ func (r *Runner) runConfigUndoReset(action string, args []string, stdout, stderr
 	if *project {
 		scope = "project"
 	}
-	ed, _ := r.deps.Config.LoadEditable(cwd, *project)
+	ed, loadErr := r.deps.Config.LoadEditable(cwd, *project)
+	if loadErr != nil {
+		writeJSONError(stdout, "runtime_error", loadErr.Error())
+		return 1
+	}
 	undoAvail := false
 	if ps, ok := r.deps.ConfigStore.(port.ConfigPatchStore); ok {
 		undoAvail = ps.HasUndo(*project, cwd)
@@ -572,7 +610,9 @@ func (r *Runner) runConfigUndoReset(action string, args []string, stdout, stderr
 		UndoAvailable: undoAvail,
 	}
 	enc, _ := json.MarshalIndent(rep, "", "  ")
-	_, _ = fmt.Fprintln(stdout, string(enc))
+	if stdout != nil {
+		_, _ = fmt.Fprintln(stdout, string(enc))
+	}
 	return 0
 }
 

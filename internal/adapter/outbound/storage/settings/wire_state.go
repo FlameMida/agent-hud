@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -125,25 +126,32 @@ func (s *JSONSettingsStore) removeWireState(host string) error {
 	if p == "" {
 		return nil
 	}
-	if _, err := os.Lstat(p); err != nil {
+	fi, err := os.Lstat(p)
+	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to remove symlink wire-state %q", p)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("refusing to remove non-regular wire-state %q", p)
 	}
 	unlock, err := s.acquireWireStateLock(h)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	canon, err := paths.ResolveCanonicalTarget(p)
+	canonParent, err := paths.ResolveCanonicalTarget(filepath.Dir(p))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		return err
 	}
-	return paths.RemoveFilePinned(filepath.Dir(canon), filepath.Base(canon))
+	return paths.RemoveRegularFilePinned(canonParent, filepath.Base(p))
 }
 
 // computeWireStateDrift evaluates the 5-rule semantic drift matrix against live disk inspection.

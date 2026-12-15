@@ -133,7 +133,7 @@ func SweepOrphans(dirs SweepDirs, now time.Time) SweepReport {
 		}
 	}
 
-	protectedReceipts := loadActiveJournalReceipts(dataCanon)
+	var protectedReceipts map[string]struct{}
 
 	for _, entry := range ordered {
 		unlock, ok := tryAcquireSweepDomainLocks(entry.mask, dataCanon, cacheCanon, configCanon)
@@ -145,6 +145,10 @@ func SweepOrphans(dirs SweepDirs, now time.Time) SweepReport {
 		isDataRoot := dataCanon != "" && canonicalPathKey(entry.canonDir) == canonicalPathKey(dataCanon)
 		isCacheRoot := cacheCanon != "" && canonicalPathKey(entry.canonDir) == canonicalPathKey(cacheCanon)
 		isConfigRoot := configCanon != "" && canonicalPathKey(entry.canonDir) == canonicalPathKey(configCanon)
+
+		if isDataRoot {
+			protectedReceipts = loadActiveJournalReceipts(dataCanon)
+		}
 
 		var rootRule sweepRule
 		if isCacheRoot {
@@ -284,11 +288,10 @@ func loadActiveJournalReceipts(dataCanon string) map[string]struct{} {
 }
 
 func isSafeManagedRoot(dir string) bool {
-	trimmed := strings.TrimSpace(dir)
-	if trimmed == "" || !filepath.IsAbs(trimmed) {
+	if strings.TrimSpace(dir) == "" || !filepath.IsAbs(dir) {
 		return false
 	}
-	return isRealDir(filepath.Clean(trimmed))
+	return isRealDir(filepath.Clean(dir))
 }
 
 func isRealDir(path string) bool {
@@ -349,7 +352,7 @@ func cleanStubDirLeaves(stubDir string) (removed []string, preserved []string, d
 		return nil, nil, false, openErr
 	}
 
-	entries, rdErr := os.ReadDir(stubDir)
+	entries, rdErr := ReadPinnedDirEntries(root)
 	if rdErr != nil {
 		_ = root.Close()
 		return nil, nil, false, rdErr
@@ -395,7 +398,7 @@ func sweepSingleDir(dir string, rule sweepRule, now time.Time, protectedReceipts
 	}
 	defer func() { _ = root.Close() }()
 
-	entries, err := os.ReadDir(dir)
+	entries, err := ReadPinnedDirEntries(root)
 	if err != nil {
 		return
 	}

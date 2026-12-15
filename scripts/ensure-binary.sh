@@ -297,7 +297,7 @@ mkdir -p "$BIN_DIR"
 chmod 700 "$DATA_DIR" "$BIN_DIR" 2>/dev/null || true
 
 TMP_BIN="${BIN_DIR}/.agent-hud.tmp.$$"
-TMP_META="${BIN_DIR}/.agent-hud.tmp.${$}1"
+TMP_META="${BIN_DIR}/.agent-hud.meta.$$"
 TMP_DL="${BIN_DIR}/.agent-hud.dl.$$"
 TMP_EXTRACT="${BIN_DIR}/.agent-hud.extract.$$"
 LOCK_HELD=0

@@ -154,9 +154,32 @@ func WriteFilePinned(canonicalParent, baseName string, data []byte, perm os.File
 	return nil
 }
 
-// RemoveFilePinned removes baseName inside canonicalParent via an identity-pinned os.Root.
-// Missing parent or target returns nil.
+// ReadPinnedDirEntries reads directory entries directly from an identity-pinned os.Root handle.
+func ReadPinnedDirEntries(root *os.Root) ([]os.DirEntry, error) {
+	if root == nil {
+		return nil, os.ErrInvalid
+	}
+	f, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return f.ReadDir(-1)
+}
+
+// RemoveFilePinned removes a non-symlink file or empty directory baseName inside canonicalParent
+// via an identity-pinned os.Root. Missing parent or target returns nil; symlinks fail closed.
 func RemoveFilePinned(canonicalParent, baseName string) error {
+	return removeEntryPinned(canonicalParent, baseName, false)
+}
+
+// RemoveRegularFilePinned removes a non-symlink regular file baseName inside canonicalParent
+// via an identity-pinned os.Root. Missing parent or target returns nil; symlinks and non-regular files fail closed.
+func RemoveRegularFilePinned(canonicalParent, baseName string) error {
+	return removeEntryPinned(canonicalParent, baseName, true)
+}
+
+func removeEntryPinned(canonicalParent, baseName string, regularOnly bool) error {
 	if strings.TrimSpace(baseName) == "" || baseName == "." || baseName == ".." || strings.ContainsAny(baseName, `/\`) {
 		return fmt.Errorf("invalid target filename %q", baseName)
 	}
@@ -169,6 +192,19 @@ func RemoveFilePinned(canonicalParent, baseName string) error {
 	}
 	defer func() { _ = root.Close() }()
 
+	fi, lErr := root.Lstat(baseName)
+	if lErr != nil {
+		if errors.Is(lErr, os.ErrNotExist) {
+			return nil
+		}
+		return lErr
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to remove symlink %q", baseName)
+	}
+	if regularOnly && !fi.Mode().IsRegular() {
+		return fmt.Errorf("refusing to remove non-regular file %q", baseName)
+	}
 	if err := root.Remove(baseName); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -330,12 +366,17 @@ func CleanManifestOwnedDir(dir string) (removed, preserved []string, err error) 
 		}
 	}
 
+	remEntries, rdErr := ReadPinnedDirEntries(root)
+	isEmpty := rdErr == nil && len(remEntries) == 0
 	_ = root.Close()
 
 	// Remove the directory itself only when confirmed empty (os.Remove never deletes non-empty dirs).
-	if entries, rdErr := os.ReadDir(dir); rdErr == nil && len(entries) == 0 {
+	if isEmpty {
 		if rmErr := os.Remove(dir); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) && err == nil {
-			err = rmErr
+			// Ignore race where another file was concurrently added (os.Remove keeps non-empty dir).
+			if cur, cErr := os.ReadDir(dir); cErr == nil && len(cur) == 0 {
+				err = rmErr
+			}
 		}
 	}
 	sort.Strings(removed)

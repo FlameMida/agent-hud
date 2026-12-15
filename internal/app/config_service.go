@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 
@@ -189,13 +190,20 @@ func (s *ConfigService) Inspect(cwd string, project bool) (port.ConfigInspectRep
 
 	ed, err := s.store.LoadEditable(project, cwd)
 	if err != nil {
+		errCode := "corrupt_config"
+		low := strings.ToLower(err.Error())
+		if project && strings.Contains(low, "cwd is required") {
+			errCode = "invalid_args"
+		} else if errors.Is(err, os.ErrPermission) {
+			errCode = "runtime_error"
+		}
 		return port.ConfigInspectReport{
 			OK:               false,
 			Scope:            scope,
 			Path:             redactPathStr(ed.Path),
 			Exists:           ed.Exists,
 			Valid:            false,
-			ErrorCode:        "corrupt_config",
+			ErrorCode:        errCode,
 			Error:            layout.RedactText(err.Error()),
 			RawSHA256:        ed.RawSHA256,
 			HasUndo:          hasUndo,
@@ -251,7 +259,7 @@ func (s *ConfigService) Inspect(cwd string, project bool) (port.ConfigInspectRep
 
 	hostKeys := make([]string, 0, len(ed.Profile.HostOverrides))
 	for k := range ed.Profile.HostOverrides {
-		hostKeys = append(hostKeys, k)
+		hostKeys = append(hostKeys, layout.RedactText(k))
 	}
 	sort.Strings(hostKeys)
 
@@ -285,8 +293,8 @@ func (s *ConfigService) Apply(req port.ConfigPatchRequest) (port.ConfigPatchResu
 		return port.ConfigPatchResult{}, err
 	}
 	res.Path = redactPathStr(res.Path)
-	res.ChangedKeys = copyStringSliceNonNil(res.ChangedKeys)
-	res.RemovedKeys = copyStringSliceNonNil(res.RemovedKeys)
+	res.ChangedKeys = redactStringSliceText(res.ChangedKeys)
+	res.RemovedKeys = redactStringSliceText(res.RemovedKeys)
 	if res.EffectiveProfile != nil {
 		rp := RedactProfileForOutput(*res.EffectiveProfile)
 		res.EffectiveProfile = &rp

@@ -432,6 +432,9 @@ func (s *InitService) Apply(ctx context.Context, req port.InitApplyRequest) (por
 		if errors.Is(lockErr, port.ErrUninstallInProgress) {
 			return fail("uninstall_in_progress", 1, lockErr, rep)
 		}
+		if strings.Contains(lockErr.Error(), "repository checkout") {
+			return fail("repo_overlap", 1, lockErr, rep)
+		}
 		return fail("lock_error", 1, lockErr, rep)
 	}
 	released := false

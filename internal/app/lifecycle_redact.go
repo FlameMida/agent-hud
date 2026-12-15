@@ -70,35 +70,74 @@ func redactMetricDisplay(spec config.MetricDisplaySpec) config.MetricDisplaySpec
 func RedactProfileForOutput(p config.Profile) config.Profile {
 	out := config.CloneProfile(p)
 	out.Schema = redactPathStr(out.Schema)
+	out.Locale = layout.RedactText(out.Locale)
+	out.HUDLocale = layout.RedactText(out.HUDLocale)
 	out.Theme.Separator = layout.MaskSecretsPreserveWhitespace(out.Theme.Separator)
+	out.Layout.Rows = redactRowSpecs(out.Layout.Rows)
+	out.Layout.Narrow.Rows = redactRowSpecs(out.Layout.Narrow.Rows)
+	if len(out.Layout.Narrow.HideSegments) > 0 {
+		out.Layout.Narrow.HideSegments = redactStringSliceText(out.Layout.Narrow.HideSegments)
+	}
 	out.Metrics.Default = redactMetricDisplay(out.Metrics.Default)
 	if len(out.Metrics.Modules) > 0 {
 		mods := make(map[string]config.MetricDisplaySpec, len(out.Metrics.Modules))
 		for k, v := range out.Metrics.Modules {
-			mods[k] = redactMetricDisplay(v)
+			mods[layout.RedactText(k)] = redactMetricDisplay(v)
 		}
 		out.Metrics.Modules = mods
+	}
+	if len(out.Pricing.Overrides) > 0 {
+		ovs := make(map[string]config.PricingOverrideSpec, len(out.Pricing.Overrides))
+		for k, v := range out.Pricing.Overrides {
+			ovs[layout.RedactText(k)] = v
+		}
+		out.Pricing.Overrides = ovs
+	}
+	if len(out.Pricing.ChannelMultipliers) > 0 {
+		cms := make(map[string]float64, len(out.Pricing.ChannelMultipliers))
+		for k, v := range out.Pricing.ChannelMultipliers {
+			cms[layout.RedactText(k)] = v
+		}
+		out.Pricing.ChannelMultipliers = cms
 	}
 	if len(out.CustomSegments) > 0 {
 		segs := make(map[string]config.CustomSegmentSpec, len(out.CustomSegments))
 		for k, seg := range out.CustomSegments {
 			seg.Command = layout.RedactText(seg.Command)
 			seg.Label = layout.MaskSecretsPreserveWhitespace(seg.Label)
-			segs[k] = seg
+			segs[layout.RedactText(k)] = seg
 		}
 		out.CustomSegments = segs
 	}
 	if len(out.HostOverrides) > 0 {
 		ovs := make(map[string]*config.Profile, len(out.HostOverrides))
 		for k, ov := range out.HostOverrides {
+			rk := layout.RedactText(k)
 			if ov == nil {
-				ovs[k] = nil
+				ovs[rk] = nil
 				continue
 			}
 			c := RedactProfileForOutput(*ov)
-			ovs[k] = &c
+			ovs[rk] = &c
 		}
 		out.HostOverrides = ovs
+	}
+	return out
+}
+
+func redactRowSpecs(rows []config.RowSpec) []config.RowSpec {
+	if len(rows) == 0 {
+		return rows
+	}
+	out := make([]config.RowSpec, len(rows))
+	for i, r := range rows {
+		if len(r.Left) > 0 {
+			r.Left = redactStringSliceText(r.Left)
+		}
+		if len(r.Right) > 0 {
+			r.Right = redactStringSliceText(r.Right)
+		}
+		out[i] = r
 	}
 	return out
 }
@@ -125,7 +164,7 @@ func redactRawValue(key string, v any) any {
 	case map[string]any:
 		out := make(map[string]any, len(val))
 		for k, child := range val {
-			out[k] = redactRawValue(k, child)
+			out[layout.RedactText(k)] = redactRawValue(k, child)
 		}
 		return out
 	case []any:
@@ -146,7 +185,7 @@ func RedactRawMapForOutput(m map[string]any) map[string]any {
 	}
 	out := make(map[string]any, len(m))
 	for k, v := range m {
-		out[k] = redactRawValue(k, v)
+		out[layout.RedactText(k)] = redactRawValue(k, v)
 	}
 	return out
 }
@@ -247,6 +286,7 @@ func RedactInitDetectReport(r port.InitDetectReport) port.InitDetectReport {
 	out.Binary = RedactBinaryStatus(r.Binary)
 	out.Config.GlobalPath = redactPathStr(r.Config.GlobalPath)
 	out.Config.GlobalError = layout.RedactText(r.Config.GlobalError)
+	out.Config.EffectiveLocale = layout.RedactText(r.Config.EffectiveLocale)
 	if len(r.Hosts) == 0 {
 		out.Hosts = []port.InitHostCheck{}
 	} else {

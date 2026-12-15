@@ -1004,3 +1004,22 @@
   - T05（小偏差）：`paths.SweepOrphans` 在 `sync-state/` 保留 `.stub-*` 前缀匹配但改为归属叶清理（仅删普通非符号链接 `open`/`xdg-open` 并仅在为空时删目录），以在不修改既有已提交断言 `sweeper_test.go:271`（`.stub-abc`）的前提下满足安全叶清理要求；Windows 运行中二进制占用默认谓词直接在 `paths/uninstall_cleaner.go` 以 `runtime.GOOS == "windows"` + `syscall.Errno(32|33)` 实现，无需新增额外平台文件。
   - T06（小偏差）：`app.UninstallService` 增加可选测试钩子 `SetBeforeLockHook(func())`，用于无竞态抖动地覆盖「无锁预检后、持 `L1a LOCK_EX` 前日志 `runId` 被并发替换」的锁内复核路径。
   - T08（任务外发现）：`claude plugin validate .` 与 `agy plugin validate . --strict` 均报既有可选图标/logo 缺失提示（`ICON_MISSING` / `no logo`），均通过校验且不在本计划范围。
+  - 收尾审查（双视角只读独立审查 `8226def...HEAD`，工作区零篡改）：先写复现测试（Go 6 包 0 passed + TS 0 passed）后修复全部成立的 7 项高危与 10 项中危及 2 项顺带低危（`--patch-json` 256 KiB 上限、`onBeforeIPC` 写错还原 `*step`）：
+    - `B-H1`：备份/`wire-state`/`FinalizeHostUninstall` 删除改为仅规范化父目录 + 拒绝 symlink + `paths.RemoveRegularFilePinned`；
+    - `A-F1/B-M8`：Codex `PreviousProviderRaw` 增 `isCodexProviderTableBlock` 区分 TOML 数组与表头，点分键回退使用 `formatKeyRelative` 剥离前缀；
+    - `A-F2`：`--hosts <子集> --purge all` 基于全部 4 宿主 `postDeps` 保护未选中宿主保留备份并保留未选中宿主 `wire-state`；
+    - `A-F3/B-H3`：Pi `FALLBACK_THEMES` 对齐 6 个规范主题名，宿主题覆写复用 `config themes` 动态拉取；
+    - `A-F4/B-H2`：`hostNeedsReunwire` 修正枚举为 `installed_managed`/`outdated_managed`，补充 `!ProbeComplete` 与非 `replaced_source` Pi `InspectWireState` 检查；
+    - `B-H4`：`paths.ReadPinnedDirEntries` 消除 `OpenPinnedRoot` 后路径 `os.ReadDir`；`purgeBinary` 实际获取 `bin/agent-hud.lock`、钉住句柄后复核 `root.Lstat(binName)` 与 fail-closed 暂存扫描、区分权限/I/O 读错（`failed`）与归属缺失/失配（`manual_required`）；
+    - `B-H5`：`sanitizeKeepSGR` 将 `\t/\r/\n` 转空格防粘连绕过；`RedactProfileForOutput`/`RedactRawMapForOutput`/`RedactInitDetectReport`/`ConfigService` 补齐 `Locale`/`HUDLocale`/`Layout.Rows`/map key/`HostOverrideKeys`/`ChangedKeys`/`RemovedKeys` 脱敏；Pi `defaultExecCli` 不再回填 `err.message` 并提取 `RepairReport`/`SyncReport` 脱敏摘要；
+    - `B-M1`：Windows `errno == 5` 仅在确认 `os.Executable()` 与 `binPath` 同文件时判 `manual_required`；
+    - `B-M2`：`ensure-binary.{sh,ps1}` 改 `TMP_META` 为 `.agent-hud.meta.<PID>`（同步更新 `reBootstrapStage`），`ps1` 补 `XDG_DATA_HOME` 与 stale-PID 锁清理；
+    - `B-M3`：`defaultExecCli` 增 `inheritEnv?: boolean`，`lifecycle_commands_e2e.test.ts` 设 `inheritEnv: false`、Windows 跳过尾随空格用例、补齐 `piHost.command` 与 `--plan` 零锁断言；
+    - `A-F6/B-M4`：`jsonc.Store.{Set,Unset,Undo,Reset,SaveDraft,RestoreCorruptFromUndo}` 统一复用 `acquireWriteLocks`（`L3 → config.jsonc.lock → .agent-hud.jsonc.lock`）与 `writeWithUndoRollback`；
+    - `B-M5/A-F13`：Windows `Path` 大小写回退、未落盘路径大小写无关比较与 Pi `ReferencesManagedPiPackage` 规范路径比较；
+    - `A-F8/B-M6`：`skills_settings.go` 全面上报 `wire-state` 写错，`json_settings.go` 回滚改用 `rollbackFileBytesMaybePinned` 并上报备份删除错，`checkHostCanonicalCollisions` 对齐 Skill 真实锁 `<skillsRoot>/agent-hud.lock`；
+    - `A-F7/B-M7/A-F12`：CLI `stdout == nil` 判空、`stderr` 脱敏、`--patch-json` 256 KiB 上限、`classifyConfigError` 区分运行期错退 `1`、`runConfigUndoReset` 处理 `LoadEditable` 错误、`Config == nil` 支持 JSON 错误信封、`config set/unset` 遇 `ErrUninstallInProgress` 退 `1`、Phase A 后依赖失败返 `partial_failure` 退 `1`；
+    - `A-F9`：`CostLedger.ApplyOutboxBatch` 核验 `flushedVersion >= targetVer` 后方确认 `appliedIDs`；
+    - `A-F5/B-M9/A-F11`：`--resume` 解锁旧 Daemon 锁存后在无 `--purge` 时仍关停替换实例 B、同实例重试轮换新 `requestId`、`pid <= 0` fail-closed、`onBeforeIPC` 写错还原 `*step`；
+    - `A-F10`：`runPreCheck` 校验本次需清理的全部非 `DataDir` 目标非空，`BinaryManager.AcquireDataSharedLock` 先拒源码仓重叠；
+    - `B-M10`：`sweeper.go` 保留尾随空格并移 `loadActiveJournalReceipts` 入 `L1a` 锁内、`daemon/{server,shutdown}.go` 保留尾随空格、`pathsOverlapOrNest` 修正根目录边界、`daemon/shutdown.go` 统一 `LockUnknown` 与 `StageErrors` 检查。

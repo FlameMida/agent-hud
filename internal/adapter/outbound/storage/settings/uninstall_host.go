@@ -43,7 +43,7 @@ func (s *JSONSettingsStore) validateDataLease(lease port.DataExclusiveLease) err
 	expCanon, err1 := paths.ResolveCanonicalTarget(expected)
 	gotCanon, err2 := paths.ResolveCanonicalTarget(got)
 	if err1 != nil || err2 != nil {
-		if filepath.Clean(expected) != filepath.Clean(got) {
+		if !sameCanonicalPath(expected, got) {
 			return fmt.Errorf("exclusive data lease directory mismatch: got %q, want %q", got, expected)
 		}
 		return nil
@@ -78,6 +78,7 @@ func (s *JSONSettingsStore) checkHostCanonicalCollisions(host string) error {
 	type namedPath struct {
 		label    string
 		path     string
+		lockPath string
 		optional bool
 	}
 	var items []namedPath
@@ -121,10 +122,15 @@ func (s *JSONSettingsStore) checkHostCanonicalCollisions(host string) error {
 	}
 
 	if h != "pi" {
-		if _, _, _, skillFile, supported, err := s.skillPathComponents(h); err == nil && supported && strings.TrimSpace(skillFile) != "" {
+		if _, skillsRoot, _, skillFile, supported, err := s.skillPathComponents(h); err == nil && supported && strings.TrimSpace(skillFile) != "" {
 			// A symlinked/broken skill is conservatively preserved without locking or modifying it,
 			// so only check collisions when its canonical target resolves cleanly.
-			items = append(items, namedPath{label: "skill", path: skillFile, optional: true})
+			// Match the actual skill lock acquired by syncManagedSkillLocked (<skillsRoot>/agent-hud.lock).
+			lockP := filepath.Join(skillsRoot, "agent-hud.lock")
+			if canonSR, srErr := paths.ResolveCanonicalTarget(skillsRoot); srErr == nil {
+				lockP = filepath.Join(canonSR, "agent-hud.lock")
+			}
+			items = append(items, namedPath{label: "skill", path: skillFile, lockPath: lockP, optional: true})
 		}
 	}
 	if ws := s.wireStatePath(h); strings.TrimSpace(ws) != "" {
@@ -146,9 +152,13 @@ func (s *JSONSettingsStore) checkHostCanonicalCollisions(host string) error {
 			return fmt.Errorf("canonical path collision for %s between %s and %s (%s)", h, prev, it.label, canon)
 		}
 		seen[key] = it.label
-		lockKey := canonicalCompareKey(canon + ".lock")
+		actualLock := canon + ".lock"
+		if it.lockPath != "" {
+			actualLock = it.lockPath
+		}
+		lockKey := canonicalCompareKey(actualLock)
 		if prev, dup := seenLocks[lockKey]; dup {
-			return fmt.Errorf("canonical lock path collision for %s between %s and %s (%s)", h, prev, it.label, canon+".lock")
+			return fmt.Errorf("canonical lock path collision for %s between %s and %s (%s)", h, prev, it.label, actualLock)
 		}
 		seenLocks[lockKey] = it.label
 	}
@@ -486,7 +496,15 @@ func (s *JSONSettingsStore) InspectHostDependencies(host string) (port.HostDepen
 							// depends on the managed/stable agent-hud binary.
 							snap.ReferencesManagedBinary = true
 							if managedDir != "" && !isRemotePiSource(src) {
-								if filepath.Clean(resolveLocalPiPath(src, settingsDir, home)) == managedDir {
+								resolvedLocal := filepath.Clean(resolveLocalPiPath(src, settingsDir, home))
+								resolvedManaged := managedDir
+								if cl, err := paths.ResolveCanonicalTarget(resolvedLocal); err == nil {
+									resolvedLocal = cl
+								}
+								if cm, err := paths.ResolveCanonicalTarget(resolvedManaged); err == nil {
+									resolvedManaged = cm
+								}
+								if sameCanonicalPath(resolvedLocal, resolvedManaged) {
 									snap.ReferencesManagedPiPackage = true
 								}
 							}
@@ -547,6 +565,9 @@ func (s *JSONSettingsStore) classifyBinaryReference(cmdToken string) (refManaged
 
 func (s *JSONSettingsStore) lookupBinaryInPath(name string) (string, bool) {
 	pathEnv := s.envVal("PATH")
+	if pathEnv == "" && runtime.GOOS == "windows" {
+		pathEnv = s.envVal("Path")
+	}
 	if strings.TrimSpace(pathEnv) == "" || strings.TrimSpace(name) == "" {
 		return "", false
 	}
@@ -731,14 +752,27 @@ func (s *JSONSettingsStore) FinalizeHostUninstall(host string, lease port.DataEx
 	if strings.TrimSpace(p) == "" {
 		return nil
 	}
-	canon, err := paths.ResolveCanonicalTarget(p)
+	fi, lErr := os.Lstat(p)
+	if lErr != nil {
+		if errors.Is(lErr, os.ErrNotExist) {
+			return nil
+		}
+		return lErr
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to remove symlink backup %q", p)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("refusing to remove non-regular backup %q", p)
+	}
+	canonParent, err := paths.ResolveCanonicalTarget(filepath.Dir(p))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		return err
 	}
-	return paths.RemoveFilePinned(filepath.Dir(canon), filepath.Base(canon))
+	return paths.RemoveRegularFilePinned(canonParent, filepath.Base(p))
 }
 
 func (s *JSONSettingsStore) unwireClaudeAgyForUninstall(h string, opts port.HostUninstallOptions) (port.HostUninstallResult, error) {

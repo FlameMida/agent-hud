@@ -738,7 +738,7 @@ func verifyCodexUnwireSemantics(updated string, removedProvider bool, restorePro
 			}
 			var wantProv any
 			rt := strings.TrimSpace(restoreProviderRaw)
-			if strings.HasPrefix(rt, "[") {
+			if isCodexProviderTableBlock(rt) {
 				var tmpDoc map[string]any
 				if _, err := toml.Decode(restoreProviderRaw, &tmpDoc); err == nil {
 					if t, ok := tmpDoc["tui"].(map[string]any); ok {
@@ -836,14 +836,43 @@ func extractCodexProviderRaw(src string) string {
 	// Fallback for dotted child assignments like tui.status_line_provider.server = "x".
 	var dotted []string
 	for _, a := range doc.assignments {
-		if hasPathPrefix(a.fullPath, provPath) {
-			dotted = append(dotted, strings.Join(doc.lines[a.startLine:a.endLine+1], "\n"))
+		if len(a.fullPath) > len(provPath) && hasPathPrefix(a.fullPath, provPath) {
+			relKey := formatKeyRelative(provPath, a.fullPath)
+			joined := strings.Join(doc.lines[a.startLine:a.endLine+1], "\n")
+			if _, eqIdx, ok := parseAssignmentLHS(doc.lines[a.startLine]); ok && eqIdx+1 <= len(joined) {
+				rhs := strings.TrimSpace(joined[eqIdx+1:])
+				dotted = append(dotted, relKey+" = "+rhs)
+			} else {
+				dotted = append(dotted, joined)
+			}
 		}
 	}
 	if len(dotted) > 0 {
 		return "[tui.status_line_provider]\n" + strings.Join(dotted, "\n")
 	}
 	return ""
+}
+
+func isCodexProviderTableBlock(raw string) bool {
+	rt := strings.TrimSpace(raw)
+	if !strings.HasPrefix(rt, "[") {
+		return false
+	}
+	// A valid standalone TOML value (such as an array ["a", "b"]) is an inline value, not a table block.
+	var valDoc map[string]any
+	if _, err := toml.Decode("v = "+rt+"\n", &valDoc); err == nil {
+		return false
+	}
+	var tblDoc map[string]any
+	if _, err := toml.Decode(rt+"\n", &tblDoc); err != nil {
+		return false
+	}
+	tui, ok := tblDoc["tui"].(map[string]any)
+	if !ok {
+		return false
+	}
+	_, hasProv := tui["status_line_provider"]
+	return hasProv
 }
 
 func extractCodexMCPTableRaw(src string) string {
@@ -903,7 +932,7 @@ func applyCodexUnwireEdits(src string, removeProvider bool, restoreProviderRaw s
 		doc.deleteAssignmentsWithPrefix([]string{"tui", "status_line_provider"})
 		rt := strings.TrimSpace(restoreProviderRaw)
 		if rt != "" {
-			if strings.HasPrefix(rt, "[") {
+			if isCodexProviderTableBlock(rt) {
 				norm := strings.ReplaceAll(strings.TrimRight(restoreProviderRaw, "\r\n"), "\r\n", "\n")
 				restoreLines := strings.Split(norm, "\n")
 				if len(doc.lines) > 0 && strings.TrimSpace(doc.lines[len(doc.lines)-1]) != "" {

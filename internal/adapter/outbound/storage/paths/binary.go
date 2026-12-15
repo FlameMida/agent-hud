@@ -114,7 +114,7 @@ func samePathOrFile(a, b string) bool {
 	if a == "" || b == "" {
 		return false
 	}
-	if filepath.Clean(a) == filepath.Clean(b) {
+	if canonicalPathKey(a) == canonicalPathKey(b) {
 		return true
 	}
 	if fiA, errA := os.Stat(a); errA == nil {
@@ -124,7 +124,7 @@ func samePathOrFile(a, b string) bool {
 	}
 	if evA, errA := filepath.EvalSymlinks(a); errA == nil {
 		if evB, errB := filepath.EvalSymlinks(b); errB == nil {
-			return filepath.Clean(evA) == filepath.Clean(evB)
+			return canonicalPathKey(evA) == canonicalPathKey(evB)
 		}
 	}
 	return false
@@ -248,10 +248,14 @@ func (m *BinaryManager) InspectBinary(version string, env map[string]string) por
 
 // AcquireDataSharedLock acquires a transaction-wide shared OS-kernel lock on <DataDir>/lifecycle-data.flock.
 func (m *BinaryManager) AcquireDataSharedLock(env map[string]string) (func(), error) {
-	lp := LifecycleDataLockPath(env)
-	if lp == "" {
+	dd := DataDir(env)
+	if strings.TrimSpace(dd) == "" {
 		return nil, errors.New("data directory is empty")
 	}
+	if IsRepoOverlapDir(dd) {
+		return nil, fmt.Errorf("refusing to lock repository checkout directory %s", dd)
+	}
+	lp := filepath.Join(dd, "lifecycle-data.flock")
 	unlock, acquired, err := TryAcquireSharedLock(lp)
 	if err != nil {
 		return nil, err

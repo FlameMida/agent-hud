@@ -669,7 +669,11 @@ func (r *Runner) runSetup(ctx context.Context, args []string, stdin io.Reader, s
 
 func (r *Runner) runConfig(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
 	if r.deps.Config == nil {
-		_, _ = fmt.Fprintln(stderr, "config service unavailable")
+		if hasJSONFlag(args) {
+			writeJSONError(stdout, "unavailable", "config service unavailable")
+		} else if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, "config service unavailable")
+		}
 		return 1
 	}
 	cwd := ""
@@ -764,14 +768,24 @@ func (r *Runner) runConfig(ctx context.Context, args []string, stdin io.Reader, 
 
 	case "set":
 		if err := r.deps.Config.Set(cwd, project, rest); err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
+			if stderr != nil {
+				_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
+			}
+			if errors.Is(err, port.ErrUninstallInProgress) {
+				return 1
+			}
 			return 2
 		}
 		return 0
 
 	case "unset":
 		if err := r.deps.Config.Unset(cwd, project, rest); err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
+			if stderr != nil {
+				_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
+			}
+			if errors.Is(err, port.ErrUninstallInProgress) {
+				return 1
+			}
 			return 2
 		}
 		return 0
@@ -946,7 +960,7 @@ func (r *Runner) runDoctor(ctx context.Context, args []string, stdout, stderr io
 		if *asJSON || wantJSON {
 			writeJSONError(stdout, "invalid_args", msg)
 		} else if stderr != nil {
-			_, _ = fmt.Fprintln(stderr, msg)
+			_, _ = fmt.Fprintln(stderr, layout.RedactText(msg))
 		}
 		return 2
 	}
@@ -1156,7 +1170,9 @@ func (r *Runner) runWire(ctx context.Context, args []string, stdout, stderr io.W
 			return 3
 		}
 		if errors.Is(err, port.ErrUninstallInProgress) {
-			_, _ = fmt.Fprintln(stderr, err.Error())
+			if stderr != nil {
+				_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
+			}
 			return 1
 		}
 		_, _ = fmt.Fprintln(stderr, err.Error())
@@ -1193,7 +1209,9 @@ func (r *Runner) runUnwire(ctx context.Context, args []string, stdout, stderr io
 			return 3
 		}
 		if errors.Is(err, port.ErrUninstallInProgress) {
-			_, _ = fmt.Fprintln(stderr, err.Error())
+			if stderr != nil {
+				_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
+			}
 			return 1
 		}
 		_, _ = fmt.Fprintln(stderr, err.Error())

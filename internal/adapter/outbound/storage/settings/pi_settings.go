@@ -762,20 +762,33 @@ func removePathMaybePinned(p string, pinned bool) error {
 	if strings.TrimSpace(p) == "" {
 		return nil
 	}
+	fi, lErr := os.Lstat(p)
+	if lErr != nil {
+		if errors.Is(lErr, os.ErrNotExist) {
+			return nil
+		}
+		return lErr
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to remove symlink %q", p)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("refusing to remove non-regular file %q", p)
+	}
 	if !pinned {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		return nil
 	}
-	canon, err := paths.ResolveCanonicalTarget(p)
+	canonParent, err := paths.ResolveCanonicalTarget(filepath.Dir(p))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
 		return err
 	}
-	return paths.RemoveFilePinned(filepath.Dir(canon), filepath.Base(canon))
+	return paths.RemoveRegularFilePinned(canonParent, filepath.Base(p))
 }
 
 func (s *JSONSettingsStore) resolvePiPackageSource(binaryPath string, opts port.WireOptions) (string, error) {

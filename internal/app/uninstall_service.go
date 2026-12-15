@@ -329,7 +329,13 @@ func (s *UninstallService) Apply(ctx context.Context, req port.UninstallRequest)
 		}
 
 		if req.Resume && isHostTerminalSuccess(step.Status) {
-			if !hostNeedsReunwire(dep, *step) {
+			needs := hostNeedsReunwire(dep, *step)
+			if !needs && h == "pi" && step.PiRestoreAction != "replaced_source" {
+				if ws, wsErr := s.hostStore.InspectWireState("pi"); wsErr != nil || ws.Present {
+					needs = true
+				}
+			}
+			if !needs {
 				if step.Status == "partial_foreign_preserved" && dep.BackupAvailable && h != "pi" {
 					preservedHostBackups = true
 				}
@@ -401,7 +407,7 @@ func (s *UninstallService) Apply(ctx context.Context, req port.UninstallRequest)
 		}
 
 		if step.UnresolvedFlushFailure {
-			resolved, rid, errMsg := s.resolveLatchedDaemonStep(ctx, step)
+			resolved, rid, errMsg := s.resolveLatchedDaemonStep(ctx, step, saveJournal)
 			if rid != "" {
 				receiptsToRemove = appendUniqueStr(receiptsToRemove, rid)
 			}
@@ -423,10 +429,8 @@ func (s *UninstallService) Apply(ctx context.Context, req port.UninstallRequest)
 				markRemainingBlocked(i+1, "journal write failed")
 				return failReport("journal_write_failed", sErr.Error(), 1, journal.RunID, req.Resume, journalPath, journalStepsToResults(journal.Steps), manualFollowups)
 			}
-			if !hasAnyPurge(eff) {
-				continue
-			}
-			// If purging, ensure no newer replacement daemon is currently running.
+			// Always fall through to ensure no newer replacement daemon B is currently running
+			// (even when !hasAnyPurge); if none is running, step.Status remains "done".
 		} else if step.ShutdownRequestID != "" {
 			receiptsToRemove = appendUniqueStr(receiptsToRemove, step.ShutdownRequestID)
 		}
@@ -441,10 +445,12 @@ func (s *UninstallService) Apply(ctx context.Context, req port.UninstallRequest)
 			continue
 		}
 		latched := false
+		var latchSaveErr error
 		onBeforeIPC := func(info port.DaemonTargetInfo) error {
 			if info.PID <= 0 || strings.TrimSpace(info.InstanceID) == "" {
 				return errors.New("daemon target missing pid or instanceId")
 			}
+			prev := *step
 			step.Status = "in_progress"
 			step.ShutdownRequestID = reqID
 			step.DaemonInstanceID = info.InstanceID
@@ -452,6 +458,8 @@ func (s *UninstallService) Apply(ctx context.Context, req port.UninstallRequest)
 			step.UnresolvedFlushFailure = true
 			step.UpdatedAtUnix = nowUnix()
 			if sErr := saveJournal(); sErr != nil {
+				*step = prev
+				latchSaveErr = sErr
 				return sErr
 			}
 			latched = true
@@ -459,6 +467,10 @@ func (s *UninstallService) Apply(ctx context.Context, req port.UninstallRequest)
 		}
 
 		dRes, dErr := s.daemonCtrl.Shutdown(ctx, reqID, onBeforeIPC)
+		if latchSaveErr != nil && !latched {
+			markRemainingBlocked(i+1, "journal write failed")
+			return failReport("journal_write_failed", latchSaveErr.Error(), 1, journal.RunID, req.Resume, journalPath, journalStepsToResults(journal.Steps), manualFollowups)
+		}
 		if dErr == nil && dRes.Action == "shutdown" {
 			step.UnresolvedFlushFailure = false
 			step.Status = "done"
@@ -507,12 +519,23 @@ func (s *UninstallService) Apply(ctx context.Context, req port.UninstallRequest)
 
 	// Re-inspect all 4 hosts after Phase A (e.g. Pi may have restored a custom package referencing managed binary).
 	postDeps, _ := s.inspectAllHosts()
+	// Protect preserved backups across ALL 4 hosts (including unselected hosts during --hosts <subset> --purge all).
+	for _, h := range canonicalUninstallHosts {
+		dep := postDeps[h]
+		if !dep.BackupAvailable {
+			continue
+		}
+		if h != "pi" || !slices.Contains(eff.Hosts, "pi") {
+			preservedHostBackups = true
+		}
+	}
+	preserveWireState := len(eff.Hosts) < len(canonicalUninstallHosts)
 	if hasAnyPurge(eff) {
 		if reasons := checkAllDependenciesForPurge(eff, postDeps); len(reasons) > 0 {
 			msg := strings.Join(reasons, "; ")
 			markPhaseBBlocked(msg)
 			_ = saveJournal()
-			return failReport("active_hosts_depend_on_target", msg, 1, journal.RunID, req.Resume, journalPath, journalStepsToResults(journal.Steps), manualFollowups)
+			return failReport("partial_failure", "active_hosts_depend_on_target: "+msg, 1, journal.RunID, req.Resume, journalPath, journalStepsToResults(journal.Steps), manualFollowups)
 		}
 
 		// Acquire Phase B exclusive domain locks strictly in L1b -> L2 -> L3 order.
@@ -558,10 +581,11 @@ func (s *UninstallService) Apply(ctx context.Context, req port.UninstallRequest)
 			}
 
 			pRes := s.cleaner.PurgeTarget(step.Target, port.PurgeOptions{
-				DataLease:       lease,
-				FrozenTargets:   &frozenTargets,
-				PreserveBackups: preservedHostBackups,
-				ProtectedPaths:  protectedPaths,
+				DataLease:         lease,
+				FrozenTargets:     &frozenTargets,
+				PreserveBackups:   preservedHostBackups,
+				PreserveWireState: preserveWireState,
+				ProtectedPaths:    protectedPaths,
 			})
 			step.Status = pRes.Status
 			step.Message = pRes.Message
@@ -712,8 +736,22 @@ func (s *UninstallService) runPreCheck(
 		if drift := diffUninstallTargets(out.eff.Hosts, journal.Request.ResolvedTargets, targets); drift != "" {
 			return out, "resume_target_drift", 2, fmt.Errorf("uninstall target drifted before resume: %s", drift)
 		}
-	} else if hasAnyPurge(out.eff) && targets.DataDir == "" {
-		return out, "invalid_args", 2, errors.New("cannot resolve canonical data directory")
+	} else if hasAnyPurge(out.eff) {
+		if targets.DataDir == "" {
+			return out, "invalid_args", 2, errors.New("cannot resolve canonical data directory")
+		}
+		if (out.eff.PurgeCache || out.eff.PurgeAll) && targets.CacheDir == "" {
+			return out, "invalid_args", 2, errors.New("cannot resolve canonical cache directory")
+		}
+		if (out.eff.PurgeConfig || out.eff.PurgeAll) && targets.ConfigDir == "" {
+			return out, "invalid_args", 2, errors.New("cannot resolve canonical config directory")
+		}
+		if (out.eff.PurgePiPackage || out.eff.PurgeAll) && targets.PiPackageDir == "" {
+			return out, "invalid_args", 2, errors.New("cannot resolve canonical pi-package directory")
+		}
+		if (out.eff.PurgeBinary || out.eff.PurgeAll) && targets.StableBinaryPath == "" {
+			return out, "invalid_args", 2, errors.New("cannot resolve canonical stable binary path")
+		}
 	}
 
 	// (5) Cross-host dependency check against unselected hosts.
@@ -724,16 +762,16 @@ func (s *UninstallService) runPreCheck(
 	return out, "", 0, nil
 }
 
-func (s *UninstallService) resolveLatchedDaemonStep(ctx context.Context, step *port.UninstallJournalStep) (resolved bool, receiptID string, errMsg string) {
+func (s *UninstallService) resolveLatchedDaemonStep(ctx context.Context, step *port.UninstallJournalStep, saveJournal func() error) (resolved bool, receiptID string, errMsg string) {
 	reqID := strings.TrimSpace(step.ShutdownRequestID)
 	instID := strings.TrimSpace(step.DaemonInstanceID)
 	pid := step.DaemonInstancePID
-	if reqID == "" || instID == "" {
-		return false, "", "daemon_flush_unverified: missing latched requestId or instanceId"
+	if reqID == "" || instID == "" || pid <= 0 {
+		return false, "", "daemon_flush_unverified: missing or invalid latched requestId, instanceId, or pid"
 	}
 
 	receipt, found, rErr := s.daemonCtrl.InspectLastShutdownReceipt(reqID, instID)
-	pidDead := pid <= 0 || s.daemonCtrl.IsPIDDead(pid)
+	pidDead := s.daemonCtrl.IsPIDDead(pid)
 	if rErr == nil && found && isVerifiedShutdownReceipt(receipt, reqID, instID, pid) && pidDead {
 		return true, reqID, ""
 	}
@@ -741,17 +779,30 @@ func (s *UninstallService) resolveLatchedDaemonStep(ctx context.Context, step *p
 		return false, "", fmt.Sprintf("daemon_flush_unverified: prior daemon instance %s (pid=%d) exited without a verified flush receipt for request %s", instID, pid, reqID)
 	}
 
-	// Original PID may still be alive; allow retry ONLY if hello matches exact InstanceID and PID.
-	dRes, dErr := s.daemonCtrl.Shutdown(ctx, reqID, func(info port.DaemonTargetInfo) error {
-		if info.InstanceID != instID || (pid > 0 && info.PID != pid) {
+	// Original PID may still be alive; allow retry ONLY with a fresh requestId when hello matches exact InstanceID and PID.
+	retryReqID, genErr := generateRandomHex(16)
+	if genErr != nil {
+		return false, "", fmt.Sprintf("daemon_flush_unverified: generate retry requestId: %v", genErr)
+	}
+	dRes, dErr := s.daemonCtrl.Shutdown(ctx, retryReqID, func(info port.DaemonTargetInfo) error {
+		if info.InstanceID != instID || info.PID != pid {
 			return fmt.Errorf("daemon_flush_unverified: active daemon instance %s (pid=%d) does not match latched instance %s (pid=%d)", info.InstanceID, info.PID, instID, pid)
+		}
+		prev := *step
+		step.ShutdownRequestID = retryReqID
+		step.UpdatedAtUnix = time.Now().Unix()
+		if saveJournal != nil {
+			if sErr := saveJournal(); sErr != nil {
+				*step = prev
+				return sErr
+			}
 		}
 		return nil
 	})
 	if dErr == nil && dRes.Action == "shutdown" {
-		receipt2, found2, rErr2 := s.daemonCtrl.InspectLastShutdownReceipt(reqID, instID)
-		if rErr2 == nil && found2 && isVerifiedShutdownReceipt(receipt2, reqID, instID, pid) && (pid <= 0 || s.daemonCtrl.IsPIDDead(pid)) {
-			return true, reqID, ""
+		receipt2, found2, rErr2 := s.daemonCtrl.InspectLastShutdownReceipt(retryReqID, instID)
+		if rErr2 == nil && found2 && isVerifiedShutdownReceipt(receipt2, retryReqID, instID, pid) && s.daemonCtrl.IsPIDDead(pid) {
+			return true, retryReqID, ""
 		}
 	}
 	if dErr != nil {
@@ -761,16 +812,13 @@ func (s *UninstallService) resolveLatchedDaemonStep(ctx context.Context, step *p
 }
 
 func isVerifiedShutdownReceipt(r port.DaemonShutdownReceipt, reqID, instID string, pid int) bool {
-	if !r.OK || r.TimedOut || r.Panicked || r.ConnDrainTimedOut || r.CleanupSockErr != "" {
+	if pid <= 0 || !r.OK || r.TimedOut || r.Panicked || r.ConnDrainTimedOut || r.CleanupSockErr != "" {
 		return false
 	}
 	if len(r.StageErrors) > 0 || len(r.PersistenceErrors) > 0 {
 		return false
 	}
-	if r.RequestID != reqID || r.InstanceID != instID {
-		return false
-	}
-	if pid > 0 && r.PID != pid {
+	if r.RequestID != reqID || r.InstanceID != instID || r.PID != pid {
 		return false
 	}
 	return true
@@ -1012,8 +1060,11 @@ func isHostTerminalSuccess(status string) bool {
 }
 
 func hostNeedsReunwire(dep port.HostDependencySnapshot, step port.UninstallJournalStep) bool {
+	if !dep.ProbeComplete {
+		return true
+	}
 	if dep.PrimarySlotOwnership == "owned" || dep.HooksOwned || dep.MCPOwned ||
-		dep.SkillStatus == "managed_current" || dep.SkillStatus == "managed_outdated" ||
+		dep.SkillStatus == "installed_managed" || dep.SkillStatus == "outdated_managed" ||
 		dep.ReferencesManagedPiPackage {
 		return true
 	}

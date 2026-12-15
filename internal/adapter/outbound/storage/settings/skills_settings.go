@@ -155,7 +155,7 @@ func (s *JSONSettingsStore) classifySkillReadOnly(host string, rec WireStateReco
 		return skillFile, "error", cErr.Error()
 	}
 	liveSHA := sha256HexBytes(raw)
-	if !(hasRec && rec.SkillManaged && rec.SkillPath == resolved && rec.SkillSHA256 == liveSHA) {
+	if !(hasRec && rec.SkillManaged && sameCanonicalPath(rec.SkillPath, resolved) && rec.SkillSHA256 == liveSHA) {
 		return skillFile, "foreign_preserved", ""
 	}
 	_, embSHA, eErr := s.embeddedSkillBytes()
@@ -189,11 +189,13 @@ func (s *JSONSettingsStore) syncManagedSkillLocked(host string, skipSkill, respe
 	}
 
 	if skipSkill {
-		_ = recordSkillStatus(func(rec *WireStateRecord) {
+		if wsErr := recordSkillStatus(func(rec *WireStateRecord) {
 			rec.SkillOptOut = true
 			rec.SkillLastStatus = "skipped_opt_out"
 			rec.SkillLastError = ""
-		})
+		}); wsErr != nil {
+			return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: fmt.Sprintf("persist wire-state opt-out: %v", wsErr)}
+		}
 		return port.SkillSyncResult{Host: h, Path: skillFile, Status: "skipped_opt_out"}
 	}
 
@@ -205,47 +207,60 @@ func (s *JSONSettingsStore) syncManagedSkillLocked(host string, skipSkill, respe
 
 	unsafe, uErr := skillChainHasUnsafeEntry(chain, skillFile)
 	if uErr != nil {
-		_ = recordSkillStatus(func(rec *WireStateRecord) {
+		errMsg := uErr.Error()
+		if wsErr := recordSkillStatus(func(rec *WireStateRecord) {
 			rec.SkillOptOut = false
 			rec.SkillLastStatus = "error"
 			rec.SkillLastError = uErr.Error()
-		})
-		return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: uErr.Error()}
+		}); wsErr != nil {
+			errMsg = fmt.Sprintf("%s (wire-state: %v)", errMsg, wsErr)
+		}
+		return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: errMsg}
 	}
 	if unsafe {
-		_ = recordSkillStatus(func(rec *WireStateRecord) {
+		if wsErr := recordSkillStatus(func(rec *WireStateRecord) {
 			rec.SkillOptOut = false
 			rec.SkillLastStatus = "foreign_preserved"
 			rec.SkillLastError = ""
-		})
+		}); wsErr != nil {
+			return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: fmt.Sprintf("persist wire-state foreign skill: %v", wsErr)}
+		}
 		return port.SkillSyncResult{Host: h, Path: skillFile, Status: "foreign_preserved"}
 	}
 
 	if mkErr := os.MkdirAll(skillsRoot, 0o700); mkErr != nil {
-		_ = recordSkillStatus(func(rec *WireStateRecord) {
+		errMsg := mkErr.Error()
+		if wsErr := recordSkillStatus(func(rec *WireStateRecord) {
 			rec.SkillOptOut = false
 			rec.SkillLastStatus = "error"
 			rec.SkillLastError = mkErr.Error()
-		})
-		return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: mkErr.Error()}
+		}); wsErr != nil {
+			errMsg = fmt.Sprintf("%s (wire-state: %v)", errMsg, wsErr)
+		}
+		return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: errMsg}
 	}
 
 	// Re-verify parent chain after MkdirAll and acquire skill directory lock.
 	unsafe, uErr = skillChainHasUnsafeEntry(chain, skillFile)
 	if uErr != nil || unsafe {
 		if uErr != nil {
-			_ = recordSkillStatus(func(rec *WireStateRecord) {
+			errMsg := uErr.Error()
+			if wsErr := recordSkillStatus(func(rec *WireStateRecord) {
 				rec.SkillOptOut = false
 				rec.SkillLastStatus = "error"
 				rec.SkillLastError = uErr.Error()
-			})
-			return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: uErr.Error()}
+			}); wsErr != nil {
+				errMsg = fmt.Sprintf("%s (wire-state: %v)", errMsg, wsErr)
+			}
+			return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: errMsg}
 		}
-		_ = recordSkillStatus(func(rec *WireStateRecord) {
+		if wsErr := recordSkillStatus(func(rec *WireStateRecord) {
 			rec.SkillOptOut = false
 			rec.SkillLastStatus = "foreign_preserved"
 			rec.SkillLastError = ""
-		})
+		}); wsErr != nil {
+			return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: fmt.Sprintf("persist wire-state foreign skill: %v", wsErr)}
+		}
 		return port.SkillSyncResult{Host: h, Path: skillFile, Status: "foreign_preserved"}
 	}
 
@@ -255,12 +270,15 @@ func (s *JSONSettingsStore) syncManagedSkillLocked(host string, skipSkill, respe
 	}
 	unlockSkill, lErr := paths.AcquireFileLock(filepath.Join(canonSkillsRoot, "agent-hud.lock"), lockStaleAge, 200*time.Millisecond)
 	if lErr != nil {
-		_ = recordSkillStatus(func(rec *WireStateRecord) {
+		errMsg := lErr.Error()
+		if wsErr := recordSkillStatus(func(rec *WireStateRecord) {
 			rec.SkillOptOut = false
 			rec.SkillLastStatus = "error"
 			rec.SkillLastError = lErr.Error()
-		})
-		return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: lErr.Error()}
+		}); wsErr != nil {
+			errMsg = fmt.Sprintf("%s (wire-state: %v)", errMsg, wsErr)
+		}
+		return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: errMsg}
 	}
 	defer unlockSkill()
 
@@ -281,53 +299,35 @@ func (s *JSONSettingsStore) syncManagedSkillLocked(host string, skipSkill, respe
 
 	unsafe, uErr = skillChainHasUnsafeEntry(chain, skillFile)
 	if uErr != nil {
-		rec.SkillOptOut = false
-		rec.SkillLastStatus = "error"
-		rec.SkillLastError = uErr.Error()
-		_ = s.writeWireStateUnlocked(rec)
-		return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: uErr.Error()}
+		return s.persistSkillError(&rec, h, skillFile, uErr)
 	}
 	if unsafe {
-		rec.SkillOptOut = false
-		rec.SkillLastStatus = "foreign_preserved"
-		rec.SkillLastError = ""
-		_ = s.writeWireStateUnlocked(rec)
-		return port.SkillSyncResult{Host: h, Path: skillFile, Status: "foreign_preserved"}
+		return s.persistSkillForeign(&rec, h, skillFile)
 	}
 
 	embBytes, embSHA, eErr := s.embeddedSkillBytes()
 	if eErr != nil {
-		rec.SkillOptOut = false
-		rec.SkillLastStatus = "error"
-		rec.SkillLastError = eErr.Error()
-		_ = s.writeWireStateUnlocked(rec)
-		return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: eErr.Error()}
+		return s.persistSkillError(&rec, h, skillFile, eErr)
 	}
 
 	_, statErr := os.Lstat(skillFile)
 	if statErr == nil {
 		raw, rfErr := os.ReadFile(skillFile)
 		if rfErr != nil {
-			rec.SkillOptOut = false
-			rec.SkillLastStatus = "error"
-			rec.SkillLastError = rfErr.Error()
-			_ = s.writeWireStateUnlocked(rec)
-			return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: rfErr.Error()}
+			return s.persistSkillError(&rec, h, skillFile, rfErr)
 		}
 		resolvedSkill, rcErr := paths.ResolveCanonicalTarget(skillFile)
 		if rcErr != nil {
-			rec.SkillOptOut = false
-			rec.SkillLastStatus = "error"
-			rec.SkillLastError = rcErr.Error()
-			_ = s.writeWireStateUnlocked(rec)
-			return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: rcErr.Error()}
+			return s.persistSkillError(&rec, h, skillFile, rcErr)
 		}
 		liveSHA := sha256HexBytes(raw)
-		if !(hasRec && rec.SkillManaged && rec.SkillPath == resolvedSkill && rec.SkillSHA256 == liveSHA) {
+		if !(hasRec && rec.SkillManaged && sameCanonicalPath(rec.SkillPath, resolvedSkill) && rec.SkillSHA256 == liveSHA) {
 			rec.SkillOptOut = false
 			rec.SkillLastStatus = "foreign_preserved"
 			rec.SkillLastError = ""
-			_ = s.writeWireStateUnlocked(rec)
+			if wsErr := s.writeWireStateUnlocked(rec); wsErr != nil {
+				return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: fmt.Sprintf("persist wire-state foreign skill: %v", wsErr)}
+			}
 			return port.SkillSyncResult{Host: h, Path: skillFile, Status: "foreign_preserved"}
 		}
 		if liveSHA == embSHA {
@@ -335,7 +335,9 @@ func (s *JSONSettingsStore) syncManagedSkillLocked(host string, skipSkill, respe
 				rec.SkillOptOut = false
 				rec.SkillLastStatus = "installed_managed"
 				rec.SkillLastError = ""
-				_ = s.writeWireStateUnlocked(rec)
+				if wsErr := s.writeWireStateUnlocked(rec); wsErr != nil {
+					return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: fmt.Sprintf("persist wire-state skill status: %v", wsErr)}
+				}
 			}
 			return port.SkillSyncResult{Host: h, Path: skillFile, Status: "installed_managed"}
 		}
@@ -347,10 +349,12 @@ func (s *JSONSettingsStore) syncManagedSkillLocked(host string, skipSkill, respe
 			rec.SkillOptOut = false
 			rec.SkillLastStatus = "error"
 			rec.SkillLastError = wErr.Error()
-			_ = s.writeWireStateUnlocked(rec)
-			return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: wErr.Error()}
+			errMsg := wErr.Error()
+			if wsErr := s.writeWireStateUnlocked(rec); wsErr != nil {
+				errMsg = fmt.Sprintf("%s (wire-state: %v)", errMsg, wsErr)
+			}
+			return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: errMsg}
 		}
-		prevRec := rec
 		rec.SkillManaged = true
 		rec.SkillPath = resolvedSkill
 		rec.SkillSHA256 = embSHA
@@ -360,50 +364,33 @@ func (s *JSONSettingsStore) syncManagedSkillLocked(host string, skipSkill, respe
 		if wsErr := s.writeWireStateUnlocked(rec); wsErr != nil {
 			// Roll back SKILL.md to previous exact bytes so file and wire-state stay in sync.
 			_ = paths.WriteFilePinned(canonSkillDir, "SKILL.md", raw, 0o600)
-			_ = prevRec
 			return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: fmt.Sprintf("commit wire-state after skill upgrade: %v", wsErr)}
 		}
 		return port.SkillSyncResult{Host: h, Path: skillFile, Status: "installed_managed", Updated: true}
 	}
 	if !errors.Is(statErr, os.ErrNotExist) {
-		rec.SkillOptOut = false
-		rec.SkillLastStatus = "error"
-		rec.SkillLastError = statErr.Error()
-		_ = s.writeWireStateUnlocked(rec)
-		return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: statErr.Error()}
+		return s.persistSkillError(&rec, h, skillFile, statErr)
 	}
 
 	// Fresh installation: create agent-hud subdir through pinned skillsRoot.
 	root, openErr := paths.OpenPinnedRoot(canonSkillsRoot)
 	if openErr != nil {
 		rec.SkillManaged = false
-		rec.SkillOptOut = false
-		rec.SkillLastStatus = "error"
-		rec.SkillLastError = openErr.Error()
-		_ = s.writeWireStateUnlocked(rec)
-		return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: openErr.Error()}
+		return s.persistSkillError(&rec, h, skillFile, openErr)
 	}
 	mkErr := root.Mkdir("agent-hud", 0o700)
 	_ = root.Close()
 	if mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
 		rec.SkillManaged = false
-		rec.SkillOptOut = false
-		rec.SkillLastStatus = "error"
-		rec.SkillLastError = mkErr.Error()
-		_ = s.writeWireStateUnlocked(rec)
-		return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: mkErr.Error()}
+		return s.persistSkillError(&rec, h, skillFile, mkErr)
 	}
 
 	unsafe, uErr = skillChainHasUnsafeEntry(chain, skillFile)
 	if uErr != nil || unsafe {
 		if uErr != nil {
-			return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: uErr.Error()}
+			return s.persistSkillError(&rec, h, skillFile, uErr)
 		}
-		rec.SkillOptOut = false
-		rec.SkillLastStatus = "foreign_preserved"
-		rec.SkillLastError = ""
-		_ = s.writeWireStateUnlocked(rec)
-		return port.SkillSyncResult{Host: h, Path: skillFile, Status: "foreign_preserved"}
+		return s.persistSkillForeign(&rec, h, skillFile)
 	}
 
 	canonSkillDir, dErr := paths.ResolveCanonicalTarget(skillDir)
@@ -411,14 +398,14 @@ func (s *JSONSettingsStore) syncManagedSkillLocked(host string, skipSkill, respe
 		return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: dErr.Error()}
 	}
 	if wErr := s.writeAtomicPinnedWithLabel(skillFile, canonSkillDir, "SKILL.md", embBytes, 0o600); wErr != nil {
-		if !rec.SkillManaged {
-			rec.SkillManaged = false
-		}
 		rec.SkillOptOut = false
 		rec.SkillLastStatus = "error"
 		rec.SkillLastError = wErr.Error()
-		_ = s.writeWireStateUnlocked(rec)
-		return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: wErr.Error()}
+		errMsg := wErr.Error()
+		if wsErr := s.writeWireStateUnlocked(rec); wsErr != nil {
+			errMsg = fmt.Sprintf("%s (wire-state: %v)", errMsg, wsErr)
+		}
+		return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: errMsg}
 	}
 	resolvedSkill := filepath.Join(canonSkillDir, "SKILL.md")
 	rec.SkillManaged = true
@@ -429,11 +416,32 @@ func (s *JSONSettingsStore) syncManagedSkillLocked(host string, skipSkill, respe
 	rec.SkillLastError = ""
 	if wsErr := s.writeWireStateUnlocked(rec); wsErr != nil {
 		// Roll back newly created SKILL.md and empty agent-hud directory.
-		_ = paths.RemoveFilePinned(canonSkillDir, "SKILL.md")
+		_ = paths.RemoveRegularFilePinned(canonSkillDir, "SKILL.md")
 		_ = paths.RemoveFilePinned(canonSkillsRoot, "agent-hud")
 		return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: fmt.Sprintf("commit wire-state after skill install: %v", wsErr)}
 	}
 	return port.SkillSyncResult{Host: h, Path: skillFile, Status: "installed_managed", Updated: true}
+}
+
+func (s *JSONSettingsStore) persistSkillError(rec *WireStateRecord, host, skillFile string, cause error) port.SkillSyncResult {
+	rec.SkillOptOut = false
+	rec.SkillLastStatus = "error"
+	rec.SkillLastError = cause.Error()
+	msg := cause.Error()
+	if wsErr := s.writeWireStateUnlocked(*rec); wsErr != nil {
+		msg = fmt.Sprintf("%s (wire-state: %v)", msg, wsErr)
+	}
+	return port.SkillSyncResult{Host: host, Path: skillFile, Status: "error", Error: msg}
+}
+
+func (s *JSONSettingsStore) persistSkillForeign(rec *WireStateRecord, host, skillFile string) port.SkillSyncResult {
+	rec.SkillOptOut = false
+	rec.SkillLastStatus = "foreign_preserved"
+	rec.SkillLastError = ""
+	if wsErr := s.writeWireStateUnlocked(*rec); wsErr != nil {
+		return port.SkillSyncResult{Host: host, Path: skillFile, Status: "error", Error: fmt.Sprintf("persist wire-state foreign skill: %v", wsErr)}
+	}
+	return port.SkillSyncResult{Host: host, Path: skillFile, Status: "foreign_preserved"}
 }
 
 // removeManagedSkillLocked removes SKILL.md only when it is a verified, non-symlink regular file
@@ -503,10 +511,10 @@ func (s *JSONSettingsStore) removeManagedSkillLocked(host string) (removed bool,
 	if rcErr != nil {
 		return false, "", false, rcErr
 	}
-	if rec.SkillPath != resolvedSkill || rec.SkillSHA256 != sha256HexBytes(raw) {
+	if !sameCanonicalPath(rec.SkillPath, resolvedSkill) || rec.SkillSHA256 != sha256HexBytes(raw) {
 		return false, "", true, nil
 	}
-	if rmErr := paths.RemoveFilePinned(filepath.Dir(resolvedSkill), "SKILL.md"); rmErr != nil {
+	if rmErr := paths.RemoveRegularFilePinned(filepath.Dir(resolvedSkill), "SKILL.md"); rmErr != nil {
 		return false, "", false, rmErr
 	}
 	// Remove agent-hud directory only if now empty.

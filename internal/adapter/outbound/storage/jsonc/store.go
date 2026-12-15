@@ -690,15 +690,9 @@ func (s *Store) Set(targetProject bool, cwd string, kvs map[string]string) error
 		ops = append(ops, validatedOp{ptr: ptr, val: typed})
 	}
 
-	unlockLifecycle, err := s.acquireConfigLifecycleSharedLock()
+	unlock, err := s.acquireWriteLocks(targetProject, cfgPath)
 	if err != nil {
 		return err
-	}
-	defer unlockLifecycle()
-
-	unlock, err := paths.AcquireFileLock(cfgPath+".lock", 30*time.Second, 2*time.Second)
-	if err != nil {
-		return fmt.Errorf("acquire config lock: %w", err)
 	}
 	defer unlock()
 
@@ -731,12 +725,7 @@ func (s *Store) Set(targetProject bool, cwd string, kvs map[string]string) error
 		return vErr
 	}
 
-	if exists {
-		if err := s.writeFile(undoPath, origBytes); err != nil {
-			return fmt.Errorf("write undo backup: %w", err)
-		}
-	}
-	if err := s.writeFile(cfgPath, candidateBytes); err != nil {
+	if err := s.writeWithUndoRollback(cfgPath, undoPath, exists, origBytes, candidateBytes); err != nil {
 		return err
 	}
 	s.invalidateCache()
@@ -762,15 +751,9 @@ func (s *Store) Unset(targetProject bool, cwd string, keys []string) error {
 		ptrs = append(ptrs, ptr)
 	}
 
-	unlockLifecycle, err := s.acquireConfigLifecycleSharedLock()
+	unlock, err := s.acquireWriteLocks(targetProject, cfgPath)
 	if err != nil {
 		return err
-	}
-	defer unlockLifecycle()
-
-	unlock, err := paths.AcquireFileLock(cfgPath+".lock", 30*time.Second, 2*time.Second)
-	if err != nil {
-		return fmt.Errorf("acquire config lock: %w", err)
 	}
 	defer unlock()
 
@@ -814,10 +797,7 @@ func (s *Store) Unset(targetProject bool, cwd string, keys []string) error {
 		return vErr
 	}
 
-	if err := s.writeFile(undoPath, origBytes); err != nil {
-		return fmt.Errorf("write undo backup: %w", err)
-	}
-	if err := s.writeFile(cfgPath, candidateBytes); err != nil {
+	if err := s.writeWithUndoRollback(cfgPath, undoPath, true, origBytes, candidateBytes); err != nil {
 		return err
 	}
 	s.invalidateCache()
@@ -830,15 +810,9 @@ func (s *Store) Undo(targetProject bool, cwd string) error {
 	if err != nil {
 		return err
 	}
-	unlockLifecycle, err := s.acquireConfigLifecycleSharedLock()
+	unlock, err := s.acquireWriteLocks(targetProject, cfgPath)
 	if err != nil {
 		return err
-	}
-	defer unlockLifecycle()
-
-	unlock, err := paths.AcquireFileLock(cfgPath+".lock", 30*time.Second, 2*time.Second)
-	if err != nil {
-		return fmt.Errorf("acquire config lock: %w", err)
 	}
 	defer unlock()
 
@@ -862,15 +836,9 @@ func (s *Store) Reset(targetProject bool, cwd string) error {
 	if err != nil {
 		return err
 	}
-	unlockLifecycle, err := s.acquireConfigLifecycleSharedLock()
+	unlock, err := s.acquireWriteLocks(targetProject, cfgPath)
 	if err != nil {
 		return err
-	}
-	defer unlockLifecycle()
-
-	unlock, err := paths.AcquireFileLock(cfgPath+".lock", 30*time.Second, 2*time.Second)
-	if err != nil {
-		return fmt.Errorf("acquire config lock: %w", err)
 	}
 	defer unlock()
 
@@ -878,12 +846,7 @@ func (s *Store) Reset(targetProject bool, cwd string) error {
 	if err != nil {
 		return err
 	}
-	if exists {
-		if err := s.writeFile(undoPath, origBytes); err != nil {
-			return fmt.Errorf("write undo backup: %w", err)
-		}
-	}
-	if err := s.writeFile(cfgPath, []byte(defaultConfigTemplate)); err != nil {
+	if err := s.writeWithUndoRollback(cfgPath, undoPath, exists, origBytes, []byte(defaultConfigTemplate)); err != nil {
 		return err
 	}
 	s.invalidateCache()
@@ -903,15 +866,9 @@ func (s *Store) RestoreCorruptFromUndo(now time.Time) (string, error) {
 	}
 	cfgPath, undoPath := s.globalPaths()
 
-	unlockLifecycle, err := s.acquireConfigLifecycleSharedLock()
+	unlock, err := s.acquireWriteLocks(false, cfgPath)
 	if err != nil {
 		return "", err
-	}
-	defer unlockLifecycle()
-
-	unlock, err := paths.AcquireFileLock(cfgPath+".lock", 30*time.Second, 2*time.Second)
-	if err != nil {
-		return "", fmt.Errorf("acquire config lock: %w", err)
 	}
 	defer unlock()
 
@@ -1045,15 +1002,9 @@ func (s *Store) SaveDraft(targetProject bool, cwd string, base, draft config.Pro
 		return "", err
 	}
 
-	unlockLifecycle, err := s.acquireConfigLifecycleSharedLock()
+	unlock, err := s.acquireWriteLocks(targetProject, cfgPath)
 	if err != nil {
 		return "", err
-	}
-	defer unlockLifecycle()
-
-	unlock, err := paths.AcquireFileLock(cfgPath+".lock", 30*time.Second, 2*time.Second)
-	if err != nil {
-		return "", fmt.Errorf("acquire config lock: %w", err)
 	}
 	defer unlock()
 
@@ -1124,16 +1075,75 @@ func (s *Store) SaveDraft(targetProject bool, cwd string, base, draft config.Pro
 		}
 	}
 
-	if exists {
-		if err := s.writeFile(undoPath, diskBytes); err != nil {
-			return "", fmt.Errorf("write undo backup: %w", err)
-		}
-	}
-	if err := s.writeFile(cfgPath, outBytes); err != nil {
+	if err := s.writeWithUndoRollback(cfgPath, undoPath, exists, diskBytes, outBytes); err != nil {
 		return "", err
 	}
 	s.invalidateCache()
 	return sha256Hex(outBytes), nil
+}
+
+// acquireWriteLocks enforces the fixed total lock order across all config mutations:
+// L3 lifecycle-config.flock (LOCK_SH) -> global config.jsonc.lock -> (when --project) cfgPath+".lock".
+func (s *Store) acquireWriteLocks(targetProject bool, cfgPath string) (func(), error) {
+	unlockLifecycle, err := s.acquireConfigLifecycleSharedLock()
+	if err != nil {
+		return nil, err
+	}
+	var unlockGlobal func()
+	if strings.TrimSpace(s.configDir) != "" {
+		globalCfgPath, _ := s.globalPaths()
+		if !targetProject || filepath.Clean(globalCfgPath) != filepath.Clean(cfgPath) {
+			u, gErr := paths.AcquireFileLock(globalCfgPath+".lock", 30*time.Second, 2*time.Second)
+			if gErr != nil {
+				unlockLifecycle()
+				return nil, fmt.Errorf("acquire global config lock: %w", gErr)
+			}
+			unlockGlobal = u
+		}
+	}
+	var unlockProj func()
+	if targetProject || strings.TrimSpace(s.configDir) == "" {
+		u, pErr := paths.AcquireFileLock(cfgPath+".lock", 30*time.Second, 2*time.Second)
+		if pErr != nil {
+			if unlockGlobal != nil {
+				unlockGlobal()
+			}
+			unlockLifecycle()
+			return nil, fmt.Errorf("acquire project config lock: %w", pErr)
+		}
+		unlockProj = u
+	}
+	return func() {
+		if unlockProj != nil {
+			unlockProj()
+		}
+		if unlockGlobal != nil {
+			unlockGlobal()
+		}
+		unlockLifecycle()
+	}, nil
+}
+
+func (s *Store) writeWithUndoRollback(cfgPath, undoPath string, exists bool, origBytes, newBytes []byte) error {
+	prevUndo, hadPrevUndo, _ := readFileOrEmpty(undoPath)
+	wroteUndo := false
+	if exists {
+		if err := s.writeFile(undoPath, origBytes); err != nil {
+			return fmt.Errorf("write undo backup: %w", err)
+		}
+		wroteUndo = true
+	}
+	if err := s.writeFile(cfgPath, newBytes); err != nil {
+		if wroteUndo {
+			if hadPrevUndo {
+				_ = writeFileAtomic(undoPath, prevUndo)
+			} else {
+				_ = os.Remove(undoPath)
+			}
+		}
+		return err
+	}
+	return nil
 }
 
 func buildFreshJSONC(draft config.Profile) ([]byte, error) {
