@@ -195,8 +195,16 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 		commitQueue := app.NewAsyncCommitQueue(context.Background(), 64)
 		commitQueue.SetPersistenceErrorRecorder(persistenceTracker)
 		swrFlusher = swr
-		// Drain commitQueue BEFORE asyncSnap so commitQueue's saveSnap() is flushed by asyncSnap.
-		queueFlushers = []port.Flusher{commitQueue, asyncSnap}
+		// Drain commitQueue BEFORE closing asyncSnap so commitQueue's saveSnap() is flushed;
+		// always invoke asyncSnap.Close even if commitQueue timed out so no late drainKey can spawn.
+		queueFlushers = []port.Flusher{app.FlusherFunc(func(ctx context.Context) error {
+			err1 := commitQueue.FlushContext(ctx)
+			err2 := asyncSnap.Close(ctx)
+			if err1 != nil {
+				return err1
+			}
+			return err2
+		})}
 
 		renderSvc := app.NewRenderService(hosts, cfgStore, collectors, ledger, quotaSnap, builder, emitter, tr)
 		renderSvc.SetCustomSegmentRunner(custom.NewRunner(fileCache))
@@ -1266,15 +1274,18 @@ func (r *Runner) runDaemon(ctx context.Context, args []string, stderr io.Writer,
 	sockPath := fs.String("socket", "", "IPC socket or Windows named pipe path")
 	idleRaw := fs.String("idle-timeout", defaultIdle, "idle shutdown duration after last client disconnects (must be > 0)")
 	if err := fs.Parse(args); err != nil {
+		r.closeLongLivedDeps()
 		return 2
 	}
 	if fs.NArg() > 0 {
+		r.closeLongLivedDeps()
 		_, _ = fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
 		return 2
 	}
 
 	idleDur, err := time.ParseDuration(strings.TrimSpace(*idleRaw))
 	if err != nil || idleDur <= 0 {
+		r.closeLongLivedDeps()
 		_, _ = fmt.Fprintf(stderr, "invalid --idle-timeout %q (must be a positive duration like 15s)\n", *idleRaw)
 		return 2
 	}
@@ -1325,9 +1336,11 @@ func (r *Runner) runMCP(ctx context.Context, args []string, stdin io.Reader, std
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	if err := fs.Parse(args); err != nil {
+		r.closeLongLivedDeps()
 		return 2
 	}
 	if fs.NArg() > 0 {
+		r.closeLongLivedDeps()
 		_, _ = fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
 		return 2
 	}
@@ -1352,6 +1365,24 @@ func (r *Runner) runMCP(ctx context.Context, args []string, stdin io.Reader, std
 		return 1
 	}
 	return 0
+}
+
+func (r *Runner) closeLongLivedDeps() {
+	drainCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if r.deps.SWRFlusher != nil {
+		_ = r.deps.SWRFlusher.FlushContext(drainCtx)
+	}
+	for _, f := range r.deps.QueueFlushers {
+		if f != nil {
+			_ = f.FlushContext(drainCtx)
+		}
+	}
+	for _, f := range r.deps.Flushers {
+		if f != nil {
+			_ = f.FlushContext(drainCtx)
+		}
+	}
 }
 
 type periodicLedgerFlusher interface {

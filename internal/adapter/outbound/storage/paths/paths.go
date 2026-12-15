@@ -214,6 +214,25 @@ func AcquireFileLock(lockPath string, staleAge, waitBudget time.Duration) (func(
 	deadline := time.Now().Add(waitBudget)
 	attemptedBreak := false
 	var lastLivenessCheck time.Time
+	retrySleep := time.Millisecond
+
+	sleepBounded := func() {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return
+		}
+		d := retrySleep
+		if d > rem {
+			d = rem
+		}
+		time.Sleep(d)
+		if retrySleep < 5*time.Millisecond {
+			retrySleep *= 2
+			if retrySleep > 5*time.Millisecond {
+				retrySleep = 5 * time.Millisecond
+			}
+		}
+	}
 
 	for {
 		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
@@ -234,7 +253,7 @@ func AcquireFileLock(lockPath string, staleAge, waitBudget time.Duration) (func(
 		}
 		if !errors.Is(err, os.ErrExist) {
 			if isTransientLockCreateErr(err) && time.Now().Before(deadline) {
-				time.Sleep(5 * time.Millisecond)
+				sleepBounded()
 				continue
 			}
 			return nil, err
@@ -274,7 +293,7 @@ func AcquireFileLock(lockPath string, staleAge, waitBudget time.Duration) (func(
 		if time.Now().After(deadline) {
 			return nil, err
 		}
-		time.Sleep(5 * time.Millisecond)
+		sleepBounded()
 	}
 }
 

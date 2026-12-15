@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -345,6 +346,47 @@ func TestQuotaV2BridgeExpirySixStepTTLAnd65OverflowAndLegacyV1(t *testing.T) {
 		all := store.ListAll(now)
 		if len(all) != 1 || all[0].ScopeKey != "provider-anthropic" || all[0].ObservedAtUnix != 1700000050 {
 			t.Fatalf("ListAll dedup failed: got %+v", all)
+		}
+	})
+
+	t.Run("high contention same-scope concurrent SaveArbitrated avoids lockfile starvation", func(t *testing.T) {
+		dir := t.TempDir()
+		now := time.Unix(1700000500, 0).UTC()
+		store := cache.NewQuotaSnapshotStore(dir, 5*time.Minute)
+
+		const workers = 16
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for i := 0; i < workers; i++ {
+			pct := float64(10 + i*5)
+			obsAt := now.Unix() - int64(workers-i)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, err := store.SaveArbitrated("provider-anthropic", []hud.QuotaObservation{{
+					BucketID:       "5h",
+					Label:          "5h",
+					SourceKind:     hud.QuotaSourceExplicit,
+					ObservedAtUnix: obsAt,
+					SavedAtUnix:    now.Unix(),
+					ResetSource:    "absolute",
+					ResetAtUnix:    now.Unix() + 3600,
+					UsedPct:        pct,
+					HasPct:         true,
+				}}, now)
+				if err != nil {
+					t.Errorf("concurrent SaveArbitrated failed: %v", err)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		got, ok := store.LoadFresh("provider-anthropic", now)
+		wantPct := float64(10 + (workers-1)*5)
+		if !ok || len(got) != 1 || got[0].Ratio.UsedPct != wantPct {
+			t.Fatalf("expected deterministic winning %.1f%%, got ok=%v buckets=%+v", wantPct, ok, got)
 		}
 	})
 }

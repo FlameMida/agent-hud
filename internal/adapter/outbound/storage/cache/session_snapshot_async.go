@@ -225,14 +225,26 @@ func (a *AsyncSessionSnapshotStore) Close(ctx context.Context) error {
 	a.mu.Lock()
 	a.closed = true
 	ch := a.drainedCh
+	errNow := a.firstErr
 	a.mu.Unlock()
 	if ch == nil {
-		return nil
+		return errNow
+	}
+	if ctx == nil {
+		<-ch
+		a.mu.Lock()
+		err := a.firstErr
+		a.mu.Unlock()
+		return err
 	}
 	select {
 	case <-ch:
-		return nil
+		a.mu.Lock()
+		err := a.firstErr
+		a.mu.Unlock()
+		return err
 	case <-ctx.Done():
+		a.recordError(ctx.Err())
 		return ctx.Err()
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
@@ -29,6 +30,7 @@ const (
 // Pi branch ancestry revision, BoundChannelHost, and causal FIFO ledger Outbox.
 type CostStateStore struct {
 	cacheDir string
+	locks    [32]sync.Mutex
 }
 
 // NewCostStateStore constructs a CostStateStore rooted under <cacheDir>/cost-state/.
@@ -87,6 +89,9 @@ func (s *CostStateStore) Save(state port.CostState, now time.Time) error {
 		now = time.Now()
 	}
 	path := s.stateFile(state.HostID, state.SessionID)
+	mu := stripeMutex(&s.locks, path)
+	mu.Lock()
+	defer mu.Unlock()
 	unlock, err := paths.AcquireFileLock(path+".lock", costStateLockStaleAge, costStateLockWait)
 	if err != nil {
 		return err
@@ -125,6 +130,9 @@ func (s *CostStateStore) AppendOutbox(hostID, sessionID string, entry port.Ledge
 		now = time.Now()
 	}
 	path := s.stateFile(hostID, sessionID)
+	mu := stripeMutex(&s.locks, path)
+	mu.Lock()
+	defer mu.Unlock()
 	unlock, err := paths.AcquireFileLock(path+".lock", costStateLockStaleAge, costStateLockWait)
 	if err != nil {
 		return err
@@ -191,6 +199,9 @@ func (s *CostStateStore) AckOutbox(hostID, sessionID string, ackedCommitIDs []st
 		now = time.Now()
 	}
 	path := s.stateFile(hostID, sessionID)
+	mu := stripeMutex(&s.locks, path)
+	mu.Lock()
+	defer mu.Unlock()
 	unlock, err := paths.AcquireFileLock(path+".lock", costStateLockStaleAge, costStateLockWait)
 	if err != nil {
 		return err

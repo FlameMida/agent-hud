@@ -575,7 +575,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 	}
 	scopeKey := makeProfileScopeKey(hostID, rawCWD, req.ConfigPath)
 
-	var deferredCommits []func()
+	var deferredCommits []func(context.Context)
 
 	// 2. Load effective config; decouple visual display profile from fail-closed EffectiveNetworkPolicy.
 	profile, _ := config.PresetProfile("full")
@@ -591,7 +591,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 			cp := config.CloneProfile(loaded)
 			if deferCommit {
 				sk := scopeKey
-				deferredCommits = append(deferredCommits, func() {
+				deferredCommits = append(deferredCommits, func(context.Context) {
 					s.storeLastKnownProfile(sk, cp)
 				})
 			} else {
@@ -853,8 +853,11 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 	// Stage commit of StagingCacheStore first inside deferredCommits (runs ONLY if PrepareRender wins!).
 	if staging != nil {
 		stSnap := staging
-		deferredCommits = append(deferredCommits, func() {
-			commitCtx, cCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		deferredCommits = append(deferredCommits, func(baseCtx context.Context) {
+			if baseCtx == nil {
+				baseCtx = context.Background()
+			}
+			commitCtx, cCancel := context.WithTimeout(baseCtx, 250*time.Millisecond)
 			defer cCancel()
 			_ = stSnap.Commit(commitCtx)
 		})
@@ -862,8 +865,11 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 	// Deferred SWR background refreshes run ONLY on Commit().
 	if len(deferredSWRRefreshes) > 0 {
 		refreshes := deferredSWRRefreshes
-		deferredCommits = append(deferredCommits, func() {
+		deferredCommits = append(deferredCommits, func(baseCtx context.Context) {
 			for _, fn := range refreshes {
+				if baseCtx != nil && baseCtx.Err() != nil {
+					return
+				}
 				fn()
 			}
 		})
@@ -877,8 +883,11 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 		cwdSnap := effectiveDir
 		specsSnap := effProfile.CustomSegments
 		runner := s.customRunner
-		deferredCommits = append(deferredCommits, func() {
-			bgCtx, cCancel := context.WithTimeout(context.Background(), collectorBudget)
+		deferredCommits = append(deferredCommits, func(baseCtx context.Context) {
+			if baseCtx == nil {
+				baseCtx = context.Background()
+			}
+			bgCtx, cCancel := context.WithTimeout(baseCtx, collectorBudget)
 			defer cCancel()
 			_ = runner.Run(bgCtx, cwdSnap, specsSnap, missedActive)
 		})
@@ -979,7 +988,8 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 		agyVerifier,
 	)
 	if quotaCommit != nil {
-		deferredCommits = append(deferredCommits, quotaCommit)
+		qc := quotaCommit
+		deferredCommits = append(deferredCommits, func(context.Context) { qc() })
 	}
 
 	// 8. Commit Agy matched speed invocations (if any).
@@ -994,7 +1004,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 				}
 			}
 			if deferCommit {
-				deferredCommits = append(deferredCommits, commitSpeed)
+				deferredCommits = append(deferredCommits, func(context.Context) { commitSpeed() })
 			} else {
 				commitSpeed()
 			}
@@ -1011,7 +1021,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 				}
 			}
 			if deferCommit {
-				deferredCommits = append(deferredCommits, commitCost)
+				deferredCommits = append(deferredCommits, func(context.Context) { commitCost() })
 			} else {
 				todayUSD, weekUSD, cErr := s.costResolver.CommitCandidate(candCopy, now)
 				if cErr != nil {
@@ -1052,7 +1062,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 				state.Cost.HasToday = true
 				state.Cost.WeekUSD = weekUSD
 				state.Cost.HasWeek = true
-				deferredCommits = append(deferredCommits, func() {
+				deferredCommits = append(deferredCommits, func(context.Context) {
 					if _, _, lErr := s.ledger.RecordAndSummarize(ledgerKey, sessionUSD, now); lErr != nil {
 						s.recordPersistenceError("ledger.record", lErr)
 					}
@@ -1084,7 +1094,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 				}
 				triggerPricing := func() { _ = s.syncTrigger.Trigger(pReq) }
 				if deferCommit {
-					deferredCommits = append(deferredCommits, triggerPricing)
+					deferredCommits = append(deferredCommits, func(context.Context) { triggerPricing() })
 				} else {
 					triggerPricing()
 				}
@@ -1116,7 +1126,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 				_ = s.syncTrigger.Trigger(qReq)
 			}
 			if deferCommit {
-				deferredCommits = append(deferredCommits, triggerQuota)
+				deferredCommits = append(deferredCommits, func(context.Context) { triggerQuota() })
 			} else {
 				triggerQuota()
 			}
@@ -1161,7 +1171,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 			}
 		}
 		if deferCommit {
-			deferredCommits = append(deferredCommits, saveSnap)
+			deferredCommits = append(deferredCommits, func(context.Context) { saveSnap() })
 		} else {
 			saveSnap()
 		}
@@ -1201,18 +1211,19 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 		if len(deferredCommits) == 0 {
 			return
 		}
-		runAll := func() {
+		runAll := func(commitCtx context.Context) {
 			for _, fn := range deferredCommits {
-				fn()
+				if commitCtx != nil && commitCtx.Err() != nil {
+					return
+				}
+				fn(commitCtx)
 			}
 		}
 		if s.commitQueue != nil {
-			s.commitQueue.Enqueue(commitKey, func(_ context.Context) {
-				runAll()
-			})
+			s.commitQueue.Enqueue(commitKey, runAll)
 			return
 		}
-		runAll()
+		runAll(context.Background())
 	}
 
 	prep := port.PreparedRender{

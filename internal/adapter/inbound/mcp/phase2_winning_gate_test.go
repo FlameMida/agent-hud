@@ -143,25 +143,50 @@ func TestMCPWinningGateRejectsExactDeadlineAndDualFullLockStillExitsUnder500ms(t
 		srv := mcp.NewServer(mcp.Options{
 			Version:       "2.0.0",
 			Render:        svc,
+			RenderTimeout: 2 * time.Second,
 			Ledger:        ledger,
 			QueueFlushers: []port.Flusher{commitQueue, asyncSnap},
 			BaseEnv:       map[string]string{"HOME": tmp, "PWD": tmp},
 		})
 
-		var reqs strings.Builder
-		reqs.WriteString(makeCodexReadReq(1, "thr-single-lock", tmp, "GPT-5.4", 0.40) + "\n")
-		reqs.WriteString(makeCodexReadReq(2, "thr-single-lock", tmp, "GPT-5.4", 1.25) + "\n")
+		inR, inW := io.Pipe()
+		outR, outW := io.Pipe()
+		serveDone := make(chan error, 1)
+		go func() {
+			err := srv.Serve(context.Background(), inR, outW)
+			_ = outW.Close()
+			serveDone <- err
+		}()
 
+		br := bufio.NewReader(outR)
 		var stdout bytes.Buffer
-		start := time.Now()
-		if err := srv.Serve(context.Background(), strings.NewReader(reqs.String()), &stdout); err != nil {
+		for _, reqLine := range []string{
+			makeCodexReadReq(1, "thr-single-lock", tmp, "GPT-5.4", 0.40) + "\n",
+			makeCodexReadReq(2, "thr-single-lock", tmp, "GPT-5.4", 1.25) + "\n",
+		} {
+			if _, wErr := io.WriteString(inW, reqLine); wErr != nil {
+				unlockLedger()
+				t.Fatalf("write req: %v", wErr)
+			}
+			line, rErr := br.ReadBytes('\n')
+			if rErr != nil {
+				unlockLedger()
+				t.Fatalf("read resp: %v", rErr)
+			}
+			stdout.Write(line)
+		}
+
+		eofStart := time.Now()
+		_ = inW.Close()
+		if err := <-serveDone; err != nil {
 			unlockLedger()
 			t.Fatalf("Serve failed: %v", err)
 		}
-		elapsed := time.Since(start)
+		elapsed := time.Since(eofStart)
+		_ = outR.Close()
 		if elapsed > 500*time.Millisecond {
 			unlockLedger()
-			t.Fatalf("single-lock Serve + EOF shutdown took %v, want <= 500ms", elapsed)
+			t.Fatalf("single-lock EOF shutdown took %v, want <= 500ms", elapsed)
 		}
 
 		resps := decodeLines(t, stdout.Bytes())

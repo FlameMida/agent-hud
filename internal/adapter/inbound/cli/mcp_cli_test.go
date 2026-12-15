@@ -14,11 +14,12 @@ import (
 func TestCLIMCPSubcommandSmokeAndBadArgs(t *testing.T) {
 	tmp := t.TempDir()
 	env := map[string]string{
-		"HOME":            tmp,
-		"XDG_CONFIG_HOME": tmp + "/cfg",
-		"XDG_CACHE_HOME":  tmp + "/cache",
-		"XDG_DATA_HOME":   tmp + "/data",
-		"PWD":             tmp,
+		"HOME":              tmp,
+		"XDG_CONFIG_HOME":   tmp + "/cfg",
+		"XDG_CACHE_HOME":    tmp + "/cache",
+		"XDG_DATA_HOME":     tmp + "/data",
+		"PWD":               tmp,
+		"AGENT_HUD_OFFLINE": "1",
 	}
 
 	// 1. Valid MCP stdio session via `agent-hud mcp`.

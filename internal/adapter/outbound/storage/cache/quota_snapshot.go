@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
@@ -52,6 +54,13 @@ type quotaSnapshotV2 struct {
 type QuotaSnapshotStore struct {
 	cacheDir string
 	ttl      time.Duration
+	locks    [32]sync.Mutex
+}
+
+func stripeMutex(locks *[32]sync.Mutex, key string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key))
+	return &locks[h.Sum32()%uint32(len(locks))]
 }
 
 // NewQuotaSnapshotStore creates a local quota snapshot store with the given freshness TTL.
@@ -167,6 +176,9 @@ func (s *QuotaSnapshotStore) SaveArbitrated(scopeKey string, obs []hud.QuotaObse
 	ttlSec := s.ttlSec()
 
 	filePath := s.v2File(scopeKey)
+	mu := stripeMutex(&s.locks, filePath)
+	mu.Lock()
+	defer mu.Unlock()
 	unlock, lockErr := paths.AcquireFileLock(filePath+".lock", quotaLockStaleAge, effectiveQuotaLockWaitBudget())
 	if lockErr != nil {
 		return nil, lockErr
