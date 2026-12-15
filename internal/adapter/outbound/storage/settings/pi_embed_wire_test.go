@@ -52,6 +52,7 @@ func TestPiWireStandaloneBinaryExtractsEmbeddedPackageOffline(t *testing.T) {
 		"adapters/pi/client.ts",
 		"adapters/pi/state.ts",
 		"adapters/pi/binary.ts",
+		"adapters/pi/commands.ts",
 		"skills/agent-hud/SKILL.md",
 		".manifest.json",
 	} {

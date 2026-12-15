@@ -59,6 +59,7 @@ func TestRootPiEmbedPackageOnlyDeclaresEmbeddedAssets(t *testing.T) {
 		"adapters/pi/client.ts",
 		"adapters/pi/state.ts",
 		"adapters/pi/binary.ts",
+		"adapters/pi/commands.ts",
 		"skills/agent-hud/SKILL.md",
 	}
 	for _, rel := range requiredFiles {
@@ -70,7 +71,7 @@ func TestRootPiEmbedPackageOnlyDeclaresEmbeddedAssets(t *testing.T) {
 		if len(data) == 0 {
 			t.Errorf("PiPackageFS file %q is empty", rel)
 		}
-		if rel == "skills/agent-hud/SKILL.md" || rel == "adapters/pi/extension.ts" {
+		if rel == "skills/agent-hud/SKILL.md" || rel == "adapters/pi/extension.ts" || rel == "adapters/pi/commands.ts" {
 			text := string(data)
 			if strings.Contains(text, "pi install npm:agent-hud") {
 				t.Errorf("embedded %s still contains legacy 'pi install npm:agent-hud'", rel)

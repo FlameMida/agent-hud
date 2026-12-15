@@ -924,7 +924,7 @@
   - `adapters/pi/commands.ts`：`AGENT_HUD_SUBCOMMANDS`（11 项）、`defaultExecCli`（`node:child_process.execFile`，无 shell 注入，同步 `env.PWD = opts.cwd`）、`createLifecycleCommandHandler(hooks)`
   - `pi_embed.go`、`pi_embed_arch_test.go`、`pi_embed_wire_test.go` 同步纳入 `adapters/pi/commands.ts`
 
-- [ ] **步骤 1：写入可编译桩与失败测试**
+- [x] **步骤 1：写入可编译桩与失败测试**
   - 先新建最小可导入桩 `adapters/pi/commands.ts`（导出空 `AGENT_HUD_SUBCOMMANDS`、`defaultExecCli` 与空操作 `createLifecycleCommandHandler`），确保 TS 测试导入成功并命中真实行为断言失败（**有效红**）。
   - 编写 `adapters/pi/__tests__/lifecycle_commands.test.ts`（纯快速隔离 mock 测试，无 `go build`）：
     - `Pi /agent-hud config applies via 5-category ctx.ui menu with synced cwd/PWD, cancels cleanly, and re-confirms on config_conflict`：Scenario 1（验证全部 5 大高频分组、进程 `PWD=/stale/dir` 与 `ctx.cwd="/real/ws "` 同步、`config themes --json` 不传 `--cwd`、取消零写盘、`config_conflict` 绝不自动重提交）。
@@ -933,25 +933,25 @@
   - 同步创建独立 `adapters/pi/__tests__/lifecycle_commands_e2e.test.ts`（14 变量全隔离真实二进制 E2E：`HOME`/`XDG_CONFIG_HOME`/`XDG_CACHE_HOME`/`XDG_DATA_HOME`/`CLAUDE_CONFIG_DIR`/`ANTIGRAVITY_CLI_CONFIG_DIR`/`ANTIGRAVITY_HOOKS_PATH`/`ANTIGRAVITY_SKILLS_DIR`/`CODEX_HOME`/`PI_CODING_AGENT_DIR`/`AGENT_HUD_SOCKET`/`AGENT_HUD_BIN`/`AGENT_HUD_PACKAGE_DIR=""`/`PATH` + **同时创建 `ws` 与带尾随空格 `ws ` 双目录，贯穿 `wire → Inspect/doctor → uninstall` 全链路验证 Go 端相对包路径解析、记录读取、匹配与恢复均精确定位 `ws ` 而非 `ws`**；本文件在收尾 E2E 门授权后执行，不在任务内 TDD 循环编译运行）。
   - 更新 `pi_embed_arch_test.go`（`requiredFiles` + 违禁词检查）与 `internal/adapter/outbound/storage/settings/pi_embed_wire_test.go`（在 `TestPiWireStandaloneBinaryExtractsEmbeddedPackageOffline` 断言提取目录存在 `adapters/pi/commands.ts`）。
 
-- [ ] **步骤 2：确认有效红**（两条命令独立执行，不以 `&&` 串联）
+- [x] **步骤 2：确认有效红**（两条命令独立执行，不以 `&&` 串联）
   运行 1：`node --test adapters/pi/__tests__/lifecycle_commands.test.ts`
   预期 1：TS 测试成功导入桩文件并在目标行为断言处失败（**有效红**）。
   运行 2：`go test -race -count=1 . ./internal/adapter/outbound/storage/settings -run "TestRootPiEmbedPackageOnlyDeclaresEmbeddedAssets|TestPiEmbedded|TestPiWireStandaloneBinaryExtractsEmbeddedPackageOffline"`
   预期 2：Go 根包内嵌与提取门禁因 `PiPackageFS` 缺 `adapters/pi/commands.ts` 在断言处失败（**有效红**）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 实现 `adapters/pi/commands.ts`：`AGENT_HUD_SUBCOMMANDS`、`defaultExecCli`（始终同步 `env.PWD = cwd`、无 shell 注入；按命令白名单传 `--cwd`，绝不对 `config themes` 传 `--cwd`）、无参菜单、`init` / `config`（5 大高频分组 + 预览 + 取消零写盘 + `config_conflict` 手动重确认）/ `doctor` / `sync` / `uninstall`（支持 `hasUnfinishedJournal` → `--resume --expected-run-id <runId>` 完整交互恢复与 `resume_run_id_mismatch`/`resume_target_drift`/`daemon_flush_unverified` 停机提示；新卸载明确区分 Phase A 与 Phase A+B，二次确认取消零调用，执行期 `beginUninstall()` 独占门禁，失败指引再跑 `/agent-hud uninstall` 或 `/agent-hud footer|below|above`）。
   - 更新 `adapters/pi/extension.ts`：添加 `ExtensionDeps.execCli`、`uninstalling` 独占状态门禁、挂载 `getArgumentCompletions` 与 `createLifecycleCommandHandler`。
   - 更新 `pi_embed.go` `//go:embed` 追加 `adapters/pi/commands.ts`。
 
-- [ ] **步骤 4：确认绿并跑快检**（仅跑目标单元测试与内嵌门禁，遵守 TDD 门禁不跑重型全量/E2E）
+- [x] **步骤 4：确认绿并跑快检**（仅跑目标单元测试与内嵌门禁，遵守 TDD 门禁不跑重型全量/E2E）
   运行：`node --test adapters/pi/__tests__/lifecycle_commands.test.ts adapters/pi/__tests__/extension_ui.test.ts && go test -race -count=1 . ./internal/adapter/outbound/storage/settings -run "TestRootPiEmbedPackageOnlyDeclaresEmbeddedAssets|TestPiEmbedded|TestPiWireStandaloneBinaryExtractsEmbeddedPackageOffline" && go vet ./...`
   预期：目标 TS 测试、根包内嵌与离线提取门禁及 `go vet` 全绿。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T07): add Pi native ctx.ui lifecycle commands with unfinished-journal resume, guard, and embed sync"`
 
-红转绿记录：[执行时填写]
+红转绿记录：先行红绿 | `lifecycle_commands.test.ts`（3 组）、`TestRootPiEmbedPackageOnlyDeclaresEmbeddedAssets`、`TestPiWireStandaloneBinaryExtractsEmbeddedPackageOffline` | 红：两条命令独立执行——TS 0 pass / 3 fail（命中 `applyAttempt`、`expected uninstall --apply to start`、`AGENT_HUD_SUBCOMMANDS.length`）；Go 1 passed / 2 failed（`PiPackageFS` 与提取目录均缺 `adapters/pi/commands.ts`） | 绿：TS 8 pass / 0 fail（含 `extension_ui.test.ts`）+ Go 3 passed in 2 packages（`-race`）+ `go vet ./...` 零告警（`lifecycle_commands_e2e.test.ts` 已创建，留待收尾询问门授权运行）
 
 ---
 

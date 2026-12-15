@@ -1,5 +1,12 @@
 import { resolveAgentHudBinary } from "./binary.ts";
 import { DaemonClient, type DaemonClientOptions, type DaemonClientStatus, type RenderResult } from "./client.ts";
+import {
+  AGENT_HUD_USAGE,
+  createLifecycleCommandHandler,
+  defaultExecCli,
+  getAgentHudArgumentCompletions,
+  type ExecCliFn,
+} from "./commands.ts";
 import { PiSessionState } from "./state.ts";
 
 export type SurfaceMode = "footer" | "below" | "above" | "off";
@@ -31,6 +38,7 @@ export interface ExtensionDeps {
   visibleWidth?: (text: string) => number;
   clientFactory?: (opts: DaemonClientOptions) => ExtensionClientLike;
   resolveBinary?: (env?: NodeJS.ProcessEnv) => string | null;
+  execCli?: ExecCliFn;
   env?: NodeJS.ProcessEnv;
 }
 
@@ -139,6 +147,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
   const measureWidth = deps.visibleWidth ?? fallbackVisibleWidth;
   const env = deps.env ?? process.env;
   const resolveBin = deps.resolveBinary ?? ((e?: NodeJS.ProcessEnv) => resolveAgentHudBinary(e));
+  const execCli = deps.execCli ?? defaultExecCli;
   const createClient =
     deps.clientFactory ?? ((opts: DaemonClientOptions) => new DaemonClient(opts));
 
@@ -194,6 +203,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
     let hasSettledRender = false;
     let hasValidEmptyFrame = false;
     let sessionGeneration = 0;
+    let uninstalling = false;
 
     function detectTerminalHeight(): number {
       const tuiRows = activeTui?.terminal?.rows;
@@ -302,13 +312,13 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
 
     function scheduleExpiryRedraw(nextExpiryUnixMs: number, gen: number): void {
       clearExpiryTimer();
-      if (!nextExpiryUnixMs || nextExpiryUnixMs <= 0 || !isTuiActive || surface === "off") {
+      if (!nextExpiryUnixMs || nextExpiryUnixMs <= 0 || uninstalling || !isTuiActive || surface === "off") {
         return;
       }
       const delayMs = Math.max(10, nextExpiryUnixMs - Date.now() + 20);
       expiryTimer = setTimeout(() => {
         expiryTimer = undefined;
-        if (gen !== sessionGeneration || !isTuiActive || surface === "off") return;
+        if (gen !== sessionGeneration || uninstalling || !isTuiActive || surface === "off") return;
         scheduleRender(0);
       }, delayMs);
       expiryTimer.unref?.();
@@ -323,7 +333,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
     }
 
     function ensureClient(): ExtensionClientLike | null {
-      if (surface === "off" || !isTuiActive) return null;
+      if (uninstalling || surface === "off" || !isTuiActive) return null;
       if (!binaryPath) return null;
       if (!client) {
         client = createClient({ binaryPath, env });
@@ -341,7 +351,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
     }
 
     function scheduleRender(delayMs = NORMAL_DEBOUNCE_MS): void {
-      if (!isTuiActive || surface === "off" || !binaryPath) return;
+      if (uninstalling || !isTuiActive || surface === "off" || !binaryPath) return;
 
       if (inFlight) {
         dirty = true;
@@ -358,7 +368,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
     }
 
     async function dispatchRender(): Promise<void> {
-      if (!isTuiActive || surface === "off" || !binaryPath) return;
+      if (uninstalling || !isTuiActive || surface === "off" || !binaryPath) return;
       const c = ensureClient();
       if (!c) return;
 
@@ -405,7 +415,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
           gatewayHost: state.gatewayHost || undefined,
         });
         // Drop late responses from a previous session, stale layout quad generation, reload, or /agent-hud off.
-        if (reqGen !== sessionGeneration || !isTuiActive || surface === "off") {
+        if (uninstalling || reqGen !== sessionGeneration || !isTuiActive || surface === "off") {
           return;
         }
         if (reqLayoutGen !== layoutGeneration) {
@@ -442,7 +452,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
             initialRenderPending = false;
           }
           inFlight = false;
-          if (dirty && isTuiActive && surface !== "off") {
+          if (dirty && !uninstalling && isTuiActive && surface !== "off") {
             dirty = false;
             scheduleRender(NORMAL_DEBOUNCE_MS);
           }
@@ -499,6 +509,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
 
     function mountSurface(ctx: any): void {
       if (!ctx?.ui || ctx.mode !== "tui") return;
+      if (uninstalling && surface !== "off") return;
 
       if (surface === "off") {
         sessionGeneration++;
@@ -579,10 +590,86 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
       }
     }
 
-    // ── Slash command: /agent-hud [footer|below|above|off|status|reload] ──
+    function performReload(ctx: any): void {
+      if (uninstalling) return;
+      sessionGeneration++;
+      layoutGeneration++;
+      cachedLines = [];
+      cachedSurface = null;
+      cachedHudNormalHeight = undefined;
+      cachedHudHasNotice = false;
+      hasValidEmptyFrame = false;
+      inFlight = false;
+      disconnectClient();
+      client = null;
+      binaryResolved = false;
+      binaryPath = null;
+      if (ctx?.mode === "tui") {
+        isTuiActive = true;
+        state.hydrateFromContext(ctx, pi);
+        mountSurface(ctx);
+      }
+    }
+
+    function applySurfaceMode(next: SurfaceMode, ctx: any): void {
+      if (uninstalling) return;
+      surface = next;
+      layoutGeneration++;
+      if (ctx?.mode === "tui") {
+        isTuiActive = true;
+        mountSurface(ctx);
+      }
+      ctx?.ui?.notify?.(`agent-hud surface set to ${surface}`, "info");
+    }
+
+    function beginUninstall(ctx: any): boolean {
+      if (uninstalling) return false;
+      uninstalling = true;
+      surface = "off";
+      sessionGeneration++;
+      layoutGeneration++;
+      cachedLines = [];
+      cachedSurface = null;
+      cachedHudNormalHeight = undefined;
+      cachedHudHasNotice = false;
+      hasValidEmptyFrame = false;
+      inFlight = false;
+      dirty = false;
+      initialRenderPending = false;
+      disconnectClient();
+      client = null;
+      activeFooterData = null;
+      activeTui = null;
+      ctx?.ui?.setWidget?.(WIDGET_KEY, undefined);
+      ctx?.ui?.setFooter?.(undefined);
+      return true;
+    }
+
+    function endUninstall(): void {
+      uninstalling = false;
+    }
+
+    const lifecycleHandler = createLifecycleCommandHandler({
+      env,
+      resolveBinary: () => resolveBin(env),
+      execCli,
+      getSurface: () => surface,
+      setSurface: applySurfaceMode,
+      reloadHud: performReload,
+      isUninstalling: () => uninstalling,
+      beginUninstall,
+      endUninstall,
+    });
+
+    // ── Slash command: /agent-hud [init|config|doctor|uninstall|sync|footer|below|above|off|status|reload] ──
     pi.registerCommand?.("agent-hud", {
-      description: "Control agent-hud surface (footer|below|above|off|status|reload)",
+      description: "Manage agent-hud lifecycle and surface (init|config|doctor|uninstall|sync|footer|below|above|off|status|reload)",
+      getArgumentCompletions: getAgentHudArgumentCompletions,
       handler: async (rawArgs: string, ctx: any) => {
+        if (uninstalling) {
+          ctx?.ui?.notify?.("agent-hud uninstall is in progress; please wait until it finishes.", "warning");
+          return;
+        }
         const arg = (rawArgs ?? "").trim().toLowerCase();
         if (arg === "status") {
           const st = client?.getStatus();
@@ -593,37 +680,19 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
           return;
         }
         if (arg === "reload") {
-          sessionGeneration++;
-          layoutGeneration++;
-          cachedLines = [];
-          cachedSurface = null;
-          cachedHudNormalHeight = undefined;
-          cachedHudHasNotice = false;
-          hasValidEmptyFrame = false;
-          inFlight = false;
-          disconnectClient();
-          client = null;
-          binaryResolved = false;
-          binaryPath = null;
-          if (ctx?.mode === "tui") {
-            isTuiActive = true;
-            state.hydrateFromContext(ctx, pi);
-            mountSurface(ctx);
-          }
+          performReload(ctx);
           ctx?.ui?.notify?.("agent-hud reloaded", "info");
           return;
         }
         if (arg === "footer" || arg === "below" || arg === "above" || arg === "off") {
-          surface = arg;
-          layoutGeneration++;
-          if (ctx?.mode === "tui") {
-            isTuiActive = true;
-            mountSurface(ctx);
-          }
-          ctx?.ui?.notify?.(`agent-hud surface set to ${surface}`, "info");
+          applySurfaceMode(arg, ctx);
           return;
         }
-        ctx?.ui?.notify?.("Usage: /agent-hud <footer|below|above|off|status|reload>", "info");
+        if (arg === "" || arg === "init" || arg === "config" || arg === "doctor" || arg === "sync" || arg === "uninstall") {
+          await lifecycleHandler(arg, ctx);
+          return;
+        }
+        ctx?.ui?.notify?.(AGENT_HUD_USAGE, "info");
       },
     });
 
@@ -639,6 +708,11 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
       inFlight = false;
       clearTimer();
       clearExpiryTimer();
+      if (uninstalling) {
+        surface = "off";
+        isTuiActive = false;
+        return;
+      }
       if (ctx?.mode !== "tui") {
         isTuiActive = false;
         return;
