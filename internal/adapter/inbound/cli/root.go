@@ -1099,11 +1099,12 @@ func (r *Runner) runWire(ctx context.Context, args []string, stdout, stderr io.W
 	host := fs.String("host", "", "host identifier (claude|agy|pi|codex)")
 	replace := fs.Bool("replace", false, "back up and replace existing third-party statusLine")
 	pkgDir := fs.String("package-dir", "", "local package path or source for pi wiring")
+	noSkill := fs.Bool("no-skill", false, "skip installing or updating the managed SKILL.md for this host")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if fs.NArg() > 0 || strings.TrimSpace(*host) == "" {
-		_, _ = fmt.Fprintln(stderr, "usage: agent-hud wire --host <claude|agy|pi|codex> [--package-dir <path>] [--replace]")
+		_, _ = fmt.Fprintln(stderr, "usage: agent-hud wire --host <claude|agy|pi|codex> [--package-dir <path>] [--replace] [--no-skill]")
 		return 2
 	}
 
@@ -1116,6 +1117,7 @@ func (r *Runner) runWire(ctx context.Context, args []string, stdout, stderr io.W
 		Replace:    *replace,
 		PackageDir: *pkgDir,
 		CWD:        cwd,
+		SkipSkill:  *noSkill,
 	})
 	if err != nil {
 		if errors.Is(err, port.ErrForeignStatusLine) {
@@ -1127,11 +1129,18 @@ func (r *Runner) runWire(ctx context.Context, args []string, stdout, stderr io.W
 			}
 			return 3
 		}
+		if errors.Is(err, port.ErrUninstallInProgress) {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 2
 	}
 
 	_, _ = fmt.Fprintf(stdout, "wired %s (%s) -> %s\n", res.Host, res.SettingsPath, res.Command)
+	if res.SkillStatus == "error" {
+		_, _ = fmt.Fprintf(stderr, "warning: managed skill sync failed for %s: %s\n", res.Host, layout.RedactText(res.SkillError))
+	}
 	return 0
 }
 
@@ -1156,6 +1165,10 @@ func (r *Runner) runUnwire(ctx context.Context, args []string, stdout, stderr io
 		if errors.Is(err, port.ErrForeignStatusLine) {
 			_, _ = fmt.Fprintln(stderr, err.Error())
 			return 3
+		}
+		if errors.Is(err, port.ErrUninstallInProgress) {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
 		}
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 2

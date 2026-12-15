@@ -605,3 +605,152 @@ func TestRepairServiceIdempotentPostConditionsAndProtectsForeignOwners(t *testin
 		}
 	})
 }
+
+func TestDoctorAllFiveSemanticDriftRulesAndIndependentSkillRepair(t *testing.T) {
+	ctx := context.Background()
+	env, _, _, _, wsDir, doctorSvc, repairSvc := newTestDoctorAndRepairHarness(t, "1.0.0", "")
+	tmp := env["HOME"]
+	env["CLAUDE_CONFIG_DIR"] = filepath.Join(tmp, "claude")
+	env["ANTIGRAVITY_CLI_CONFIG_DIR"] = filepath.Join(tmp, "agy")
+	env["ANTIGRAVITY_SKILLS_DIR"] = filepath.Join(tmp, "agy-skills")
+
+	// Rebuild doctorSvc/repairSvc with explicit env dirs already mapped into the shared env map,
+	// and construct a dedicated settingsStore pointing at the same env.
+	store := settings.NewJSONSettingsStore(
+		settings.WithEnv(env),
+		settings.WithEmbeddedPiPackage(agenthud.PiPackageFS, "1.0.0"),
+	)
+	doctorSvc.SetBinaryInspector(paths.NewBinaryManager(), env)
+
+	customAgyBin := "/custom/bin/agent-hud"
+	claudeBin := "/usr/local/bin/agent-hud"
+
+	if _, err := store.WireWithOptions("claude", claudeBin, port.WireOptions{}); err != nil {
+		t.Fatalf("wire claude: %v", err)
+	}
+	if _, err := store.WireWithOptions("agy", customAgyBin, port.WireOptions{}); err != nil {
+		t.Fatalf("wire agy: %v", err)
+	}
+	if _, err := store.WireWithOptions("codex", claudeBin, port.WireOptions{}); err != nil {
+		t.Fatalf("wire codex: %v", err)
+	}
+	if _, err := store.WireWithOptions("pi", claudeBin, port.WireOptions{}); err != nil {
+		t.Fatalf("wire pi: %v", err)
+	}
+
+	hostCheck := func(host string) port.HostCheck {
+		t.Helper()
+		rep, err := doctorSvc.Diagnose(ctx, host, wsDir)
+		if err != nil {
+			t.Fatalf("Diagnose(%s): %v", host, err)
+		}
+		if len(rep.Hosts) != 1 {
+			t.Fatalf("Diagnose(%s) hosts len=%d", host, len(rep.Hosts))
+		}
+		return rep.Hosts[0]
+	}
+
+	// Negative 1: unrelated field edit keeps wireStateDrift == false.
+	claudeSP := filepath.Join(env["CLAUDE_CONFIG_DIR"], "settings.json")
+	cRaw, _ := os.ReadFile(claudeSP)
+	var cDoc map[string]any
+	_ = json.Unmarshal(cRaw, &cDoc)
+	cDoc["model"] = "claude-sonnet-4"
+	cOut, _ := json.MarshalIndent(cDoc, "", "  ")
+	_ = os.WriteFile(claudeSP, cOut, 0o600)
+	if hc := hostCheck("claude"); !hc.WireStatePresent || hc.WireStateDrift {
+		t.Fatalf("unrelated edit triggered drift: %+v", hc)
+	}
+
+	// Negative 2: --no-skill keeps wireStateDrift == false even if skill is removed.
+	if _, err := store.WireWithOptions("claude", claudeBin, port.WireOptions{SkipSkill: true}); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(filepath.Join(env["CLAUDE_CONFIG_DIR"], "skills", "agent-hud", "SKILL.md"))
+	if hc := hostCheck("claude"); hc.SkillStatus != "skipped_opt_out" || hc.WireStateDrift {
+		t.Fatalf("opt-out triggered drift: %+v", hc)
+	}
+	// Restore claude skill opt-in for subsequent rule checks.
+	if _, err := store.WireWithOptions("claude", claudeBin, port.WireOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rule 3 positive: managed SKILL.md modified externally -> drift == true.
+	codexSkill := filepath.Join(env["CODEX_HOME"], "skills", "agent-hud", "SKILL.md")
+	if err := os.WriteFile(codexSkill, []byte("# externally edited\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if hc := hostCheck("codex"); !hc.WireStateDrift || hc.SkillStatus != "foreign_preserved" {
+		t.Fatalf("rule 3 (skill externally modified) expected drift=true foreign_preserved, got %+v", hc)
+	}
+
+	// Rule 2 positive: hooks removed while wire-state recorded hooksInstalled=true -> drift == true.
+	_ = os.Remove(env["ANTIGRAVITY_HOOKS_PATH"])
+	_ = os.Remove(filepath.Join(env["ANTIGRAVITY_SKILLS_DIR"], "agent-hud", "SKILL.md"))
+	if hc := hostCheck("agy"); !hc.WireStateDrift || hc.SkillStatus != "missing" {
+		t.Fatalf("rule 2 (missing hooks/skill) expected drift=true skill=missing, got %+v", hc)
+	}
+
+	// Rule 4 positive: statusLine command binary path changed (still owned) -> drift == true.
+	cRaw2, _ := os.ReadFile(claudeSP)
+	_ = os.WriteFile(claudeSP, []byte(strings.ReplaceAll(string(cRaw2), claudeBin, "/opt/other/agent-hud")), 0o600)
+	if hc := hostCheck("claude"); !hc.WireStateDrift {
+		t.Fatalf("rule 4 (command changed) expected drift=true, got %+v", hc)
+	}
+
+	// Rule 1 positive: primary slot overwritten by foreign owner -> drift == true.
+	_ = os.WriteFile(claudeSP, []byte(`{"statusLine":{"type":"command","command":"other-hud"}}`), 0o600)
+	if hc := hostCheck("claude"); !hc.WireStateDrift {
+		t.Fatalf("rule 1 (foreign slot) expected drift=true, got %+v", hc)
+	}
+
+	// Rule 5 positive: Pi package source removed -> drift == true.
+	piSP := filepath.Join(env["PI_CODING_AGENT_DIR"], "settings.json")
+	_ = os.WriteFile(piSP, []byte(`{"packages":[]}`), 0o600)
+	if hc := hostCheck("pi"); !hc.WireStateDrift {
+		t.Fatalf("rule 5 (pi source removed) expected drift=true, got %+v", hc)
+	}
+
+	// Full diagnose JSON check: explicit binary.inPath=false & pathGuidance!="", zero lock creation on isolated env.
+	env["PATH"] = "/usr/bin:/bin"
+	repAll, err := doctorSvc.Diagnose(ctx, "all", wsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !repAll.OK || repAll.Binary == nil || repAll.Binary.InPath || repAll.Binary.PathGuidance == "" {
+		t.Fatalf("unexpected binary status in doctor report: %+v", repAll.Binary)
+	}
+	rawJSON, _ := json.Marshal(repAll)
+	if !strings.Contains(string(rawJSON), `"inPath":false`) {
+		t.Fatalf("expected explicit inPath:false in raw JSON: %s", string(rawJSON))
+	}
+
+	// Independent Agy hooks + skill repair via RepairService, preserving /custom/bin/agent-hud, then idempotent second run.
+	rep1, err := repairSvc.Repair(ctx, "agy", wsDir)
+	if err != nil {
+		t.Fatalf("Repair(agy) #1: %v", err)
+	}
+	if a, ok := findRepairAction(rep1.Actions, "host.agy.hooks"); !ok || a.Status != "fixed" {
+		t.Fatalf("expected host.agy.hooks=fixed, got %+v", rep1.Actions)
+	}
+	if a, ok := findRepairAction(rep1.Actions, "host.agy.skill"); !ok || a.Status != "fixed" {
+		t.Fatalf("expected host.agy.skill=fixed, got %+v", rep1.Actions)
+	}
+	hooksBytes, _ := os.ReadFile(env["ANTIGRAVITY_HOOKS_PATH"])
+	if !strings.Contains(string(hooksBytes), customAgyBin) {
+		t.Fatalf("expected Agy hooks repair to preserve %s, got:\n%s", customAgyBin, string(hooksBytes))
+	}
+	if len(rep1.PostReport.Hosts) != 1 || rep1.PostReport.Hosts[0].SkillStatus != "installed_managed" || rep1.PostReport.Hosts[0].WireStateDrift {
+		t.Fatalf("unexpected Agy post-repair host state: %+v", rep1.PostReport.Hosts)
+	}
+
+	rep2, err := repairSvc.Repair(ctx, "agy", wsDir)
+	if err != nil {
+		t.Fatalf("Repair(agy) #2: %v", err)
+	}
+	for _, a := range rep2.Actions {
+		if a.Status != "skipped" {
+			t.Fatalf("second Repair(agy) action %s = %q, want skipped (%+v)", a.ID, a.Status, rep2.Actions)
+		}
+	}
+}

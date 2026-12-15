@@ -387,11 +387,21 @@ func (s *JSONSettingsStore) EnsureHooksOnly(host, binaryPath string) error {
 		return fmt.Errorf("binary path cannot be empty")
 	}
 
+	unlockData, err := s.acquireDataSharedLock()
+	if err != nil {
+		return err
+	}
+	defer unlockData()
+
+	if err := s.checkHostCanonicalCollisions(h); err != nil {
+		return err
+	}
+
 	sp, err := s.settingsPath(h)
 	if err != nil {
 		return err
 	}
-	realSettings, perm, err := resolveTargetAndPerm(sp)
+	realSettings, perm, err := resolveCanonicalTargetAndPerm(sp)
 	if err != nil {
 		return err
 	}
@@ -423,19 +433,17 @@ func (s *JSONSettingsStore) EnsureHooksOnly(host, binaryPath string) error {
 			return err
 		}
 		outBytes = append(outBytes, '\n')
-		if err := writeAtomicWithPerm(realSettings, outBytes, perm); err != nil {
+		if err := s.writeAtomic(realSettings, outBytes, perm); err != nil {
 			return err
 		}
-		_ = s.writeWireState(WireStateRecord{
-			Host:           "claude",
-			BinaryPath:     binaryPath,
-			SettingsPath:   sp,
-			StatusLineCmd:  slCmd,
-			HooksPath:      sp,
-			HooksInstalled: true,
-			ContentSHA256:  sha256HexBytes(outBytes),
+		return s.mergeWireState("claude", func(rec *WireStateRecord) {
+			rec.BinaryPath = binaryPath
+			rec.SettingsPath = sp
+			rec.StatusLineCmd = slCmd
+			rec.HooksPath = sp
+			rec.HooksInstalled = true
+			rec.ContentSHA256 = sha256HexBytes(outBytes)
 		})
-		return nil
 	}
 
 	// Agy: write top-level "agent-hud" key in ~/.gemini/config/hooks.json only if none or owned.
@@ -443,7 +451,7 @@ func (s *JSONSettingsStore) EnsureHooksOnly(host, binaryPath string) error {
 	if err != nil {
 		return err
 	}
-	realHooks, hooksPerm, err := resolveTargetAndPerm(hooksPath)
+	realHooks, hooksPerm, err := resolveCanonicalTargetAndPerm(hooksPath)
 	if err != nil {
 		return err
 	}
@@ -478,36 +486,40 @@ func (s *JSONSettingsStore) EnsureHooksOnly(host, binaryPath string) error {
 		return err
 	}
 	hooksOut = append(hooksOut, '\n')
-	if err := writeAtomicWithPerm(realHooks, hooksOut, hooksPerm); err != nil {
+	if err := s.writeAtomic(realHooks, hooksOut, hooksPerm); err != nil {
 		return err
 	}
-	_ = s.writeWireState(WireStateRecord{
-		Host:           "agy",
-		BinaryPath:     binaryPath,
-		SettingsPath:   sp,
-		StatusLineCmd:  slCmd,
-		HooksPath:      hooksPath,
-		HooksInstalled: true,
-		ContentSHA256:  sha256HexBytes(raw, hooksOut),
+	return s.mergeWireState("agy", func(rec *WireStateRecord) {
+		rec.BinaryPath = binaryPath
+		rec.SettingsPath = sp
+		rec.StatusLineCmd = slCmd
+		rec.HooksPath = hooksPath
+		rec.HooksInstalled = true
+		rec.ContentSHA256 = sha256HexBytes(raw, hooksOut)
 	})
-	return nil
 }
 
-func writeAgyHooksBackup(path string, b agyHooksBackup) error {
+func (s *JSONSettingsStore) writeAgyHooksBackup(path string, b agyHooksBackup) error {
 	encoded, err := json.MarshalIndent(b, "", "  ")
 	if err != nil {
 		return err
 	}
 	encoded = append(encoded, '\n')
-	return writeAtomicWithPerm(path, encoded, 0o600)
+	return s.writeAtomic(path, encoded, 0o600)
 }
 
 func rollbackFileBytes(targetPath string, hadOriginal bool, origBytes []byte, perm os.FileMode) {
+	_ = rollbackFileBytesErr(targetPath, hadOriginal, origBytes, perm)
+}
+
+func rollbackFileBytesErr(targetPath string, hadOriginal bool, origBytes []byte, perm os.FileMode) error {
 	if hadOriginal {
-		_ = writeAtomicWithPerm(targetPath, origBytes, perm)
-	} else {
-		_ = os.Remove(targetPath)
+		return writeAtomicWithPerm(targetPath, origBytes, perm)
 	}
+	if err := os.Remove(targetPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
 }
 
 func currentTimeRFC3339() string {

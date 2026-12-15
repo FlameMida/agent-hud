@@ -724,7 +724,7 @@
   - `app.RepairService`：独立 action ID `host.<h>.skill` + 后检校验 + 宿主已绑路径优先 + `RedactRepairReport`
   - CLI：`agent-hud wire --host <h> [--package-dir <path>] [--replace] [--no-skill]`（stderr 输出脱敏非致命 Skill 告警）
 
-- [ ] **步骤 1：写入可编译桩与失败测试**
+- [x] **步骤 1：写入可编译桩与失败测试**
   - 先在 `settings/wire_state.go`（新增 6 字段）、`settings/pi_settings.go`（`piOriginalEntry` 与 `piWireRecord` 新字段）、`settings/codex_settings.go`（真实结构体 `codexProviderBackup` 新增 `PreviousProviderRaw`/`ProviderPending`/`MCPPending`）、`settings/skills_settings.go`、`settings/uninstall_host.go` 及 `settings/json_settings.go`（`WithWriteAtomicHook`）写入最小可编译声明与方法桩，并将调用 `cli.NewRunner(deps).Run(...)` 的测试单独置于 `internal/adapter/inbound/cli/wire_skill_cli_test.go`（零测试导入环），确保测试编译通过并命中目标断言失败（**有效红**）。
   - 编写测试：
     - `internal/adapter/outbound/storage/settings/skill_and_uninstall_test.go`：
@@ -738,24 +738,24 @@
     - `internal/app/repair_service_test.go`：
       - `TestDoctorAllFiveSemanticDriftRulesAndIndependentSkillRepair`：MODIFIED `doctor [--fix]` Scenario（逐条独立验证 5 条 `WireStateDrift` 规则的正反例——含修改无关字段 `false`、`--no-skill` `false`、主槽位失配 `true`、缺 Hooks `true`、受管 Skill 被外改 `true`、命令变更 `true`、Pi 源移除 `true`；验证 Agy 自定义有效路径 `/custom/bin/agent-hud` 经首次 `doctor --fix` 同时产生 `host.agy.hooks=="fixed"` 与 `host.agy.skill=="fixed"`、二次全 `skipped`）。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/outbound/storage/settings ./internal/adapter/inbound/cli ./internal/app -run "TestManagedSkill|TestAgyUnwireStage2WriteFailure|TestCodexWireReplaceUninstall|TestInspectHostDependencies|TestCLIWireSkillWriteFailure|TestDoctorAllFiveSemanticDriftRules"`
   预期：编译通过（零循环依赖），全部新增测试在目标断言处失败（**有效红**）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 更新 `wire_state.go`（6 字段、无锁 `readWireStateReadOnly`、锁控 `mergeWireState`、`removeWireState` 返错、5 规则 `computeWireStateDrift`）。
   - 实现 `skills_settings.go`（锁序 + 规范碰撞检测 + `os.OpenRoot`/`root.Stat(".")`/`os.SameFile` + 三态分类 + 新建/升级写 `wire-state` 失败回滚 `SKILL.md` + `EnsureManagedSkillOnly`）。
   - 实现 `uninstall_host.go`（区分缺失叶与断链 symlink 的 `resolveCanonicalTarget`、规范路径碰撞拒绝、`InspectHostDependencies` 含 Codex 插件/Pi 隐式依赖及独立 `ResolvedSettingsTarget`/`ResolvedHooksTarget`、`UnwireForUninstall(host, opts)` 校验 `opts.DataLease` 绝不重取 `LOCK_SH`、经 `os.OpenRoot` + `os.SameFile` 钉住目录句柄提交、支持 `DeferBackupRemoval` 与 Pi 幂等多重集及未满足计数 fail-closed、`FinalizeHostUninstall(host, lease)`、Agy 双文件读后提交与回滚）。
   - 更新 `json_settings.go`、`hooks_settings.go`、`codex_settings.go`（真实结构体 `codexProviderBackup` + `PreviousProviderRaw` + 独立消费 + `removeProvider bool` + 行内父表嵌套提取/替换/删除及 `BurntSushi/toml` 语义校验）、`pi_settings.go`（全链路保尾随空格本地路径、先写 `pi-wire.json` 再写 `settings.json`、保留并存非受管用户源、无条件首次动作/快照继承、幂等多重集恢复）、`pi_extract.go`（`lifecycle-data.flock` `LOCK_SH` + 归属叶清理替代 `os.RemoveAll`）、`app/doctor_service.go`、`app/repair_service.go`（独立 `host.<h>.skill` + `RedactRepairReport`）、`cli/root.go`（`wire --no-skill` + stderr 告警）。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/adapter/outbound/storage/settings ./internal/adapter/inbound/cli ./internal/app -run "TestManagedSkill|TestAgyUnwireStage2WriteFailure|TestCodexWireReplaceUninstall|TestInspectHostDependencies|TestCLIWireSkillWriteFailure|TestDoctorAllFiveSemanticDriftRules|TestThreeStateOwnership|TestClaudeAndAgyHooks|TestReview|TestCodex|TestPi|TestDoctor|TestRepairService|TestCLIDoctorFixJSONExitCodes" && go vet ./...`
   预期：全部目标与受影响测试全绿，`go vet` 零告警。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T03): add canonical alias guard, Pi deferred backup multiset replay, OpenRoot pinning, and manifest leaf extract"`
 
-红转绿记录：[执行时填写]
+红转绿记录：先行红绿 | `TestManagedSkillProtectsSymlinkParentSymlinkAndUnregisteredSameContent`, `TestManagedSkillOptOutNoDriftUpgradeRollbackAndPiRecoveryStateMachine`, `TestAgyUnwireStage2WriteFailureCanonicalAliasCollisionAndRollback`, `TestCodexWireReplaceUninstallFullProviderRoundTripAndInlineParentTable`, `TestInspectHostDependenciesSnapshotPiCodexPluginAndCanonicalHooks`, `TestCLIWireSkillWriteFailureKeepsPrimaryWireAndWarnsStderr`, `TestDoctorAllFiveSemanticDriftRulesAndIndependentSkillRepair` | 红：3 包编译通过零循环依赖，15 failed（1 passed 为既有 `absent_provider` 子用例），全部新用例命中目标断言 | 绿：85 passed in 3 packages（`-race`，含既有 `TestThreeStateOwnership`/`TestClaudeAndAgyHooks`/`TestReview`/`TestCodex`/`TestPi`/`TestDoctor`/`TestRepairService`/`TestCLIDoctorFixJSONExitCodes`）+ `TestASTArchitectureBoundaries` 通过 + `go vet ./...` 与 `GOOS=windows GOARCH=amd64 go vet` 零告警
 
 ---
 

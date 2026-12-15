@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 const (
@@ -29,16 +30,28 @@ type piPackageManifest struct {
 }
 
 // EnsureEmbeddedPiPackage verifies or stages-and-swaps the embedded offline Pi extension package
-// into <dataDir>/pi-package/ under an exclusive file lock. Returns updated=false with zero disk
-// writes when the existing installation matches binaryVersion and every embedded file's SHA-256.
+// into <dataDir>/pi-package/ under lifecycle-data.flock (LOCK_SH) and an exclusive file lock.
+// Returns updated=false with zero disk writes when the existing installation matches binaryVersion
+// and every embedded file's SHA-256. Any unlisted user files inside pi-package/ are preserved via
+// manifest-owned leaf cleanup instead of recursive os.RemoveAll.
 func EnsureEmbeddedPiPackage(dataDir string, fsys fs.FS, version string) (pkgDir string, updated bool, err error) {
-	dataDir = strings.TrimSpace(dataDir)
-	if dataDir == "" {
+	if strings.TrimSpace(dataDir) == "" {
 		return "", false, fmt.Errorf("cannot extract embedded Pi package: empty data directory")
 	}
 	if fsys == nil {
 		return "", false, fmt.Errorf("cannot extract embedded Pi package: no embedded package FS configured")
 	}
+
+	dataLockPath := filepath.Join(dataDir, "lifecycle-data.flock")
+	unlockData, acquired, lockErr := paths.TryAcquireSharedLock(dataLockPath)
+	if lockErr != nil {
+		return "", false, fmt.Errorf("acquire data lifecycle lock %s: %w", dataLockPath, lockErr)
+	}
+	if !acquired {
+		return "", false, port.ErrUninstallInProgress
+	}
+	defer unlockData()
+
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return "", false, fmt.Errorf("create data dir %s: %w", dataDir, err)
 	}
@@ -72,7 +85,7 @@ func EnsureEmbeddedPiPackage(dataDir string, fsys fs.FS, version string) (pkgDir
 
 	// Fast path: intact directory with matching version and per-file SHA-256 digests -> zero writes.
 	if verifyPiPackageDir(pkgDir, version, expectedDigests) {
-		_ = os.RemoveAll(prevDir)
+		cleanupPrevPiPackageDir(prevDir, pkgDir, expectedDigests)
 		return pkgDir, false, nil
 	}
 
@@ -82,10 +95,17 @@ func EnsureEmbeddedPiPackage(dataDir string, fsys fs.FS, version string) (pkgDir
 		return "", false, fmt.Errorf("create stage dir: %w", err)
 	}
 	stageCleanup := true
+	manifestWritten := false
+	var writtenStageFiles []string
 	defer func() {
-		if stageCleanup {
-			_ = os.RemoveAll(stageDir)
+		if !stageCleanup {
+			return
 		}
+		if manifestWritten {
+			_, _, _ = paths.CleanManifestOwnedDir(stageDir)
+			return
+		}
+		removeTrackedStageFiles(stageDir, writtenStageFiles)
 	}()
 
 	relPaths := make([]string, 0, len(expectedFiles))
@@ -102,6 +122,7 @@ func EnsureEmbeddedPiPackage(dataDir string, fsys fs.FS, version string) (pkgDir
 		if err := os.WriteFile(dst, expectedFiles[rel], 0o644); err != nil {
 			return "", false, fmt.Errorf("write staged %s: %w", rel, err)
 		}
+		writtenStageFiles = append(writtenStageFiles, rel)
 	}
 
 	manifestBytes, err := json.MarshalIndent(piPackageManifest{
@@ -115,16 +136,23 @@ func EnsureEmbeddedPiPackage(dataDir string, fsys fs.FS, version string) (pkgDir
 	if err := os.WriteFile(filepath.Join(stageDir, piManifestFile), manifestBytes, 0o600); err != nil {
 		return "", false, fmt.Errorf("write staged manifest: %w", err)
 	}
+	manifestWritten = true
 
 	if !verifyPiPackageDir(stageDir, version, expectedDigests) {
 		return "", false, fmt.Errorf("staged Pi package failed SHA-256 verification")
 	}
 
-	// Swap safely via pi-package.prev so an in-use directory failure leaves the previous install intact.
-	_ = os.RemoveAll(prevDir)
+	// Clean any leftover pi-package.prev without deleting unlisted user files.
+	cleanupPrevPiPackageDir(prevDir, "", expectedDigests)
+	swapPrevDir := prevDir
+	if _, prevErr := os.Lstat(prevDir); prevErr == nil {
+		// Leftover preserved user files remain in prevDir; choose a fresh backup dir for this swap.
+		swapPrevDir = filepath.Join(dataDir, fmt.Sprintf("%s.prev-%d", piPackageDirName, time.Now().UnixNano()))
+	}
+
 	hadExisting := false
 	if _, statErr := os.Stat(pkgDir); statErr == nil {
-		if err := os.Rename(pkgDir, prevDir); err != nil {
+		if err := os.Rename(pkgDir, swapPrevDir); err != nil {
 			return "", false, fmt.Errorf("backup existing pi-package before swap: %w", err)
 		}
 		hadExisting = true
@@ -132,13 +160,101 @@ func EnsureEmbeddedPiPackage(dataDir string, fsys fs.FS, version string) (pkgDir
 
 	if err := os.Rename(stageDir, pkgDir); err != nil {
 		if hadExisting {
-			_ = os.Rename(prevDir, pkgDir)
+			_ = os.Rename(swapPrevDir, pkgDir)
 		}
 		return "", false, fmt.Errorf("activate staged pi-package: %w", err)
 	}
 	stageCleanup = false
-	_ = os.RemoveAll(prevDir)
+	if hadExisting {
+		cleanupPrevPiPackageDir(swapPrevDir, pkgDir, expectedDigests)
+	}
 	return pkgDir, true, nil
+}
+
+// cleanupPrevPiPackageDir removes only manifest-verified leaves from prevDir via the shared
+// CleanManifestOwnedDir helper. For superseded embedded package assets that were just replaced
+// during repair (e.g. a corrupted embedded file listed in expectedDigests), it removes those
+// non-symlink regular leaves while relocating any non-colliding unlisted user files into activePkgDir.
+func cleanupPrevPiPackageDir(prevDir, activePkgDir string, expectedDigests map[string]string) {
+	_, preserved, _ := paths.CleanManifestOwnedDir(prevDir)
+	if len(preserved) == 0 {
+		return
+	}
+	root, openErr := paths.OpenPinnedRoot(prevDir)
+	if openErr != nil {
+		return
+	}
+	for _, src := range preserved {
+		rel, err := filepath.Rel(prevDir, src)
+		if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+			continue
+		}
+		slashRel := filepath.ToSlash(rel)
+		fi, err := root.Lstat(slashRel)
+		if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			continue
+		}
+		if slashRel == piManifestFile {
+			continue
+		}
+		if activePkgDir != "" {
+			if _, isEmbedded := expectedDigests[slashRel]; isEmbedded && paths.IsSafeManifestRelPath(slashRel) {
+				_ = root.Remove(slashRel)
+				continue
+			}
+			dst := filepath.Join(activePkgDir, rel)
+			if _, err := os.Lstat(dst); err == nil {
+				continue
+			}
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				continue
+			}
+			_ = os.Rename(src, dst)
+		}
+	}
+	// Remove .manifest.json only if no other embedded file listed in it remains.
+	if mfi, err := root.Lstat(piManifestFile); err == nil && mfi.Mode()&os.ModeSymlink == 0 && mfi.Mode().IsRegular() && activePkgDir != "" {
+		hasRemainingEmbedded := false
+		for rel := range expectedDigests {
+			if _, sErr := root.Lstat(rel); sErr == nil {
+				hasRemainingEmbedded = true
+				break
+			}
+		}
+		if !hasRemainingEmbedded {
+			_ = root.Remove(piManifestFile)
+		}
+	}
+	_ = root.Close()
+	removeEmptyTree(prevDir)
+}
+
+func removeTrackedStageFiles(stageDir string, relFiles []string) {
+	for _, rel := range relFiles {
+		_ = os.Remove(filepath.Join(stageDir, filepath.FromSlash(rel)))
+	}
+	removeEmptyTree(stageDir)
+}
+
+func removeEmptyTree(dir string) {
+	var dirs []string
+	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			dirs = append(dirs, p)
+		}
+		return nil
+	})
+	sort.Slice(dirs, func(i, j int) bool {
+		return len(dirs[i]) > len(dirs[j])
+	})
+	for _, d := range dirs {
+		if entries, err := os.ReadDir(d); err == nil && len(entries) == 0 {
+			_ = os.Remove(d)
+		}
+	}
 }
 
 // VerifyEmbeddedPiPackage performs a read-only check verifying pkgDir matches the embedded FS

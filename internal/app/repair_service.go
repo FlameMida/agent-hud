@@ -27,6 +27,10 @@ type hooksOnlyEnsurer interface {
 	EnsureHooksOnly(host, binaryPath string) error
 }
 
+type managedSkillEnsurer interface {
+	EnsureManagedSkillOnly(host string) (port.SkillSyncResult, error)
+}
+
 // RepairService executes safe, idempotent self-heal actions with per-action post-condition verification.
 // It never implies --replace, never overwrites foreign/unknown third-party host configurations,
 // never auto-wires unselected hosts, and never spawns an idle companion daemon.
@@ -107,7 +111,7 @@ func (s *RepairService) Repair(ctx context.Context, hostFilter string, cwd strin
 
 	// 3. --host-scoped repairs for already-owned or legacy-owned host bindings only.
 	for _, h := range hostsToCheck {
-		actions = append(actions, s.repairHost(h, cwd))
+		actions = append(actions, s.repairHost(h, cwd)...)
 	}
 
 	// 4. Companion daemon stale socket cleanup or version-arbitrated safe shutdown (never spawns idle daemon).
@@ -227,25 +231,25 @@ func (s *RepairService) repairGlobalConfig(cwd string, now time.Time) port.Repai
 	}
 }
 
-func (s *RepairService) repairHost(host string, cwd string) port.RepairAction {
+func (s *RepairService) repairHost(host string, cwd string) []port.RepairAction {
 	if s.settingsStore == nil {
-		return port.RepairAction{
+		return []port.RepairAction{{
 			ID:      "host." + host,
 			Target:  host,
 			Status:  "skipped",
 			Message: "host settings store not configured",
-		}
+		}}
 	}
 
 	// Always re-inspect live disk state (never rely solely on wire-state records).
 	st, err := s.settingsStore.Inspect(host)
 	if err != nil {
-		return port.RepairAction{
+		return []port.RepairAction{{
 			ID:      "host." + host,
 			Target:  host,
 			Status:  "failed",
 			Message: fmt.Sprintf("inspect %s settings: %v", host, err),
-		}
+		}}
 	}
 
 	// Strictly protect foreign and unknown non-empty third-party configurations (doctor --fix never implies --replace).
@@ -254,22 +258,22 @@ func (s *RepairService) repairHost(host string, cwd string) port.RepairAction {
 		if owner == "" {
 			owner = "foreign"
 		}
-		return port.RepairAction{
+		return []port.RepairAction{{
 			ID:      "host." + host,
 			Target:  host,
 			Status:  "skipped",
 			Message: fmt.Sprintf("protected %s configuration (%s); doctor --fix never replaces third-party owners", host, owner),
-		}
+		}}
 	}
 
 	// Never auto-wire unselected/unwired hosts.
 	if st.Ownership != "owned" {
-		return port.RepairAction{
+		return []port.RepairAction{{
 			ID:      "host." + host,
 			Target:  host,
 			Status:  "skipped",
 			Message: fmt.Sprintf("%s is not wired; doctor --fix does not auto-wire unselected hosts", host),
-		}
+		}}
 	}
 
 	switch host {
@@ -280,77 +284,208 @@ func (s *RepairService) repairHost(host string, cwd string) port.RepairAction {
 			strings.Contains(lowerMsg, "corrupted") ||
 			strings.Contains(lowerMsg, "missing")
 		if !needsRepair {
-			return port.RepairAction{
+			return []port.RepairAction{{
 				ID:      "host.pi",
 				Target:  "pi",
 				Status:  "skipped",
 				Message: "pi extension wiring and embedded package are healthy",
-			}
+			}}
 		}
 		res, wErr := s.settingsStore.WireWithOptions("pi", s.binaryPath, port.WireOptions{
 			Replace: false,
 			CWD:     cwd,
 		})
 		if wErr != nil {
-			return port.RepairAction{
+			return []port.RepairAction{{
 				ID:      "host.pi",
 				Target:  "pi",
 				Status:  "failed",
 				Message: wErr.Error(),
-			}
+			}}
 		}
-		return port.RepairAction{
+		return []port.RepairAction{{
 			ID:      "host.pi",
 			Target:  "pi",
 			Status:  "fixed",
 			Message: fmt.Sprintf("migrated and verified pi extension package (%s)", res.Command),
-		}
+		}}
 
 	case "claude", "agy":
+		out := make([]port.RepairAction, 0, 2)
 		if st.Wired && !st.HooksWired {
 			ensurer, ok := s.settingsStore.(hooksOnlyEnsurer)
 			if !ok {
-				return port.RepairAction{
+				out = append(out, port.RepairAction{
 					ID:      "host." + host + ".hooks",
 					Target:  host,
 					Status:  "failed",
 					Message: "settings store does not support hooks-only repair",
+				})
+			} else {
+				targetBin := s.preferredBinaryForHost(st.Command)
+				if hErr := ensurer.EnsureHooksOnly(host, targetBin); hErr != nil {
+					out = append(out, port.RepairAction{
+						ID:      "host." + host + ".hooks",
+						Target:  host,
+						Status:  "failed",
+						Message: hErr.Error(),
+					})
+				} else {
+					out = append(out, port.RepairAction{
+						ID:      "host." + host + ".hooks",
+						Target:  host,
+						Status:  "fixed",
+						Message: fmt.Sprintf("installed missing official hooks for %s", host),
+					})
 				}
 			}
-			if hErr := ensurer.EnsureHooksOnly(host, s.binaryPath); hErr != nil {
-				return port.RepairAction{
-					ID:      "host." + host + ".hooks",
-					Target:  host,
-					Status:  "failed",
-					Message: hErr.Error(),
-				}
-			}
-			return port.RepairAction{
-				ID:      "host." + host + ".hooks",
+		} else {
+			out = append(out, port.RepairAction{
+				ID:      "host." + host,
 				Target:  host,
-				Status:  "fixed",
-				Message: fmt.Sprintf("installed missing official hooks for %s", host),
-			}
+				Status:  "skipped",
+				Message: fmt.Sprintf("%s statusLine and hooks are healthy", host),
+			})
 		}
-		return port.RepairAction{
-			ID:      "host." + host,
-			Target:  host,
-			Status:  "skipped",
-			Message: fmt.Sprintf("%s statusLine and hooks are healthy", host),
+		if skillAct, ok := s.repairHostSkill(host, st); ok {
+			out = append(out, skillAct)
 		}
+		return out
 
 	default:
 		msg := fmt.Sprintf("%s wiring is healthy", host)
 		if !st.Wired && st.StatusMessage != "" {
 			msg = st.StatusMessage
 		}
-		return port.RepairAction{
+		out := []port.RepairAction{{
 			ID:      "host." + host,
 			Target:  host,
 			Status:  "skipped",
 			Message: msg,
+		}}
+		if host == "codex" {
+			if skillAct, ok := s.repairHostSkill(host, st); ok {
+				out = append(out, skillAct)
+			}
+		}
+		return out
+	}
+}
+
+func (s *RepairService) repairHostSkill(host string, st port.HostWireStatus) (port.RepairAction, bool) {
+	if !st.Wired {
+		return port.RepairAction{}, false
+	}
+	switch st.SkillStatus {
+	case "missing", "outdated_managed":
+		ensurer, ok := s.settingsStore.(managedSkillEnsurer)
+		if !ok {
+			return port.RepairAction{
+				ID:      "host." + host + ".skill",
+				Target:  host,
+				Status:  "failed",
+				Message: "settings store does not support managed skill repair",
+			}, true
+		}
+		res, err := ensurer.EnsureManagedSkillOnly(host)
+		if err != nil {
+			return port.RepairAction{
+				ID:      "host." + host + ".skill",
+				Target:  host,
+				Status:  "failed",
+				Message: err.Error(),
+			}, true
+		}
+		if res.Updated {
+			return port.RepairAction{
+				ID:      "host." + host + ".skill",
+				Target:  host,
+				Status:  "fixed",
+				Message: fmt.Sprintf("synchronized managed SKILL.md for %s", host),
+			}, true
+		}
+		return port.RepairAction{
+			ID:      "host." + host + ".skill",
+			Target:  host,
+			Status:  "skipped",
+			Message: fmt.Sprintf("managed SKILL.md for %s (%s)", host, res.Status),
+		}, true
+	case "foreign_preserved", "skipped_opt_out":
+		return port.RepairAction{
+			ID:      "host." + host + ".skill",
+			Target:  host,
+			Status:  "skipped",
+			Message: fmt.Sprintf("skipped managed SKILL.md for %s (%s)", host, st.SkillStatus),
+		}, true
+	default:
+		return port.RepairAction{}, false
+	}
+}
+
+func (s *RepairService) preferredBinaryForHost(statusLineCmd string) string {
+	tok := firstCommandToken(statusLineCmd)
+	if tok != "" {
+		trimmed := strings.TrimRight(tok, `/\`)
+		base := trimmed
+		if idx := strings.LastIndexAny(trimmed, `/\`); idx >= 0 {
+			base = trimmed[idx+1:]
+		}
+		low := strings.ToLower(base)
+		if low == "agent-hud" || low == "agent-hud.exe" {
+			return tok
 		}
 	}
+	return s.binaryPath
+}
+
+func firstCommandToken(cmd string) string {
+	cmd = strings.TrimSpace(cmd)
+	if cmd == "" {
+		return ""
+	}
+	var b strings.Builder
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(cmd); i++ {
+		ch := cmd[i]
+		if inSingle {
+			if ch == '\'' {
+				inSingle = false
+			} else {
+				b.WriteByte(ch)
+			}
+			continue
+		}
+		if inDouble {
+			if ch == '"' {
+				inDouble = false
+			} else if ch == '\\' && i+1 < len(cmd) && (cmd[i+1] == '"' || cmd[i+1] == '\\') {
+				i++
+				b.WriteByte(cmd[i])
+			} else {
+				b.WriteByte(ch)
+			}
+			continue
+		}
+		switch ch {
+		case ' ', '\t', '\r', '\n':
+			return b.String()
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '\\':
+			if i+1 < len(cmd) && (cmd[i+1] == '\'' || cmd[i+1] == '"' || cmd[i+1] == ' ') {
+				i++
+				b.WriteByte(cmd[i])
+			} else {
+				b.WriteByte(ch)
+			}
+		default:
+			b.WriteByte(ch)
+		}
+	}
+	return b.String()
 }
 
 func (s *RepairService) repairDaemon(ctx context.Context) port.RepairAction {
@@ -383,7 +518,7 @@ func (s *RepairService) repairDaemon(ctx context.Context) port.RepairAction {
 			Status:  "fixed",
 			Message: msg,
 		}
-	case "skipped":
+	case "skipped", "not_running":
 		if msg == "" {
 			msg = "no companion daemon action needed"
 		}
@@ -435,6 +570,12 @@ func verifyPostConditions(actions []port.RepairAction, post port.DoctorReport) {
 			if !ok || !hc.Wired || !hc.HooksWired {
 				a.Status = "failed"
 				a.Message = fmt.Sprintf("%s (post-check failed: wired=%v hooksWired=%v)", a.Message, hc.Wired, hc.HooksWired)
+			}
+		case "host.claude.skill", "host.agy.skill", "host.codex.skill":
+			hc, ok := hostByID[a.Target]
+			if !ok || hc.SkillStatus != "installed_managed" {
+				a.Status = "failed"
+				a.Message = fmt.Sprintf("%s (post-check failed: skillStatus=%s)", a.Message, hc.SkillStatus)
 			}
 		case "daemon.recycle":
 			if post.Daemon != nil && (post.Daemon.StaleSocket || post.Daemon.VersionMismatch) {
