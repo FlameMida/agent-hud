@@ -142,7 +142,11 @@ func TestDaemonConcurrentStartupConvergesToSingleInstance(t *testing.T) {
 
 	// 4 losers must exit quickly with nil error while 1 winner stays alive.
 	exitedEarly := 0
-	timeout := time.After(1500 * time.Millisecond)
+	waitLimit := 1500 * time.Millisecond
+	if runtime.GOOS == "windows" {
+		waitLimit = 3 * time.Second
+	}
+	timeout := time.After(waitLimit)
 	for exitedEarly < n-1 {
 		select {
 		case err := <-errCh:

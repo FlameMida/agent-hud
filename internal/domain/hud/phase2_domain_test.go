@@ -231,10 +231,10 @@ func TestProjectQuotaBucketLossless64PermutationsAnd65Overflow(t *testing.T) {
 	})
 
 	t.Run("QuotaBucketOrder deterministic ordering", func(t *testing.T) {
-		if !(hud.QuotaBucketOrder("5h") < hud.QuotaBucketOrder("7d")) {
+		if hud.QuotaBucketOrder("5h") >= hud.QuotaBucketOrder("7d") {
 			t.Fatalf("expected 5h before 7d")
 		}
-		if !(hud.QuotaBucketOrder("req") < hud.QuotaBucketOrder("tok")) {
+		if hud.QuotaBucketOrder("req") >= hud.QuotaBucketOrder("tok") {
 			t.Fatalf("expected req before tok")
 		}
 	})

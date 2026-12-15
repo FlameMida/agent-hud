@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/port"
@@ -197,6 +198,8 @@ func StableBinaryPath(env map[string]string) string {
 	return filepath.Join(dd, "bin", binName)
 }
 
+var lockTokenSeq atomic.Uint64
+
 // AcquireFileLock acquires an exclusive lock file with bounded deadline, three-state PID+token
 // liveness protection (never breaking live locks even past staleAge), single-attempt stale/dead
 // cleanup with SameFile+token re-verification, and token-checked release.
@@ -207,9 +210,10 @@ func AcquireFileLock(lockPath string, staleAge, waitBudget time.Duration) (func(
 	if waitBudget <= 0 {
 		waitBudget = 150 * time.Millisecond
 	}
-	token := fmt.Sprintf("%d-%d\n", os.Getpid(), time.Now().UnixNano())
+	token := fmt.Sprintf("%d-%d-%d\n", os.Getpid(), time.Now().UnixNano(), lockTokenSeq.Add(1))
 	deadline := time.Now().Add(waitBudget)
 	attemptedBreak := false
+	var lastLivenessCheck time.Time
 
 	for {
 		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
@@ -237,8 +241,11 @@ func AcquireFileLock(lockPath string, staleAge, waitBudget time.Duration) (func(
 		}
 
 		// Inspect lock ownership using three-state liveness before breaking.
-		if !attemptedBreak {
-			liveness, existingToken, age, fi := checkLockLivenessAt(lockPath, time.Now())
+		// Check immediately on first contention, then throttle re-checks to avoid repeated
+		// handle open/read/OpenProcess churn (which amplifies Windows DELETE_PENDING races).
+		if !attemptedBreak && (lastLivenessCheck.IsZero() || time.Since(lastLivenessCheck) >= 25*time.Millisecond) {
+			lastLivenessCheck = time.Now()
+			liveness, existingToken, age, fi := checkLockLivenessAt(lockPath, lastLivenessCheck)
 			shouldBreak := false
 			switch liveness {
 			case LockDead:

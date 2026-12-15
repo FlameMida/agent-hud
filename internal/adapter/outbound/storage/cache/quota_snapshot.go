@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -20,6 +21,15 @@ const (
 	quotaLockWaitBudget  = 150 * time.Millisecond
 	quotaSchemaVersionV2 = 2
 )
+
+func effectiveQuotaLockWaitBudget() time.Duration {
+	if runtime.GOOS == "windows" {
+		// Accommodate Windows timer granularity (~15.6ms) and NTFS atomic write overhead under
+		// concurrent same-scope saves while keeping POSIX strictly at 150ms.
+		return 500 * time.Millisecond
+	}
+	return quotaLockWaitBudget
+}
 
 // legacyHostQuotaSnapshot matches v1 quota-snapshot-<scope>.json for read-only migration.
 type legacyHostQuotaSnapshot struct {
@@ -157,7 +167,7 @@ func (s *QuotaSnapshotStore) SaveArbitrated(scopeKey string, obs []hud.QuotaObse
 	ttlSec := s.ttlSec()
 
 	filePath := s.v2File(scopeKey)
-	unlock, lockErr := paths.AcquireFileLock(filePath+".lock", quotaLockStaleAge, quotaLockWaitBudget)
+	unlock, lockErr := paths.AcquireFileLock(filePath+".lock", quotaLockStaleAge, effectiveQuotaLockWaitBudget())
 	if lockErr != nil {
 		return nil, lockErr
 	}
