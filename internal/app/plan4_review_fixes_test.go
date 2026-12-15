@@ -66,4 +66,26 @@ func TestPlan4ReviewRedactControlCharGlueMapKeysAndLocale(t *testing.T) {
 	if strings.Contains(det.Config.EffectiveLocale, "sk-detloc222222") {
 		t.Fatalf("InitDetectReport.Config.EffectiveLocale leaked: %q", det.Config.EffectiveLocale)
 	}
+
+	longPiPath := "/var/folders/gb/6mr3jmcs06dcbxm5c85pdyyw0000gp/T/ahe2e-123456/ws "
+	secretPiPath := "/var/folders/gb/6mr3jmcs06dcbxm5c85pdyyw0000gp/\x1b[31malice@example.com\x1b[0m/sk-pisecret999/ws "
+	docRep := app.RedactDoctorReport(port.DoctorReport{
+		Hosts: []port.HostCheck{
+			{Host: "pi", Command: longPiPath},
+			{Host: "pi", Command: secretPiPath},
+			{Host: "claude", Command: "  /usr/local/bin/agent-hud --token=sk-ccsecret123  "},
+		},
+	})
+	if docRep.Hosts[0].Command != longPiPath {
+		t.Fatalf("RedactDoctorReport altered clean >48-col Pi command: got %q, want %q", docRep.Hosts[0].Command, longPiPath)
+	}
+	if strings.Contains(docRep.Hosts[1].Command, "alice@example.com") || strings.Contains(docRep.Hosts[1].Command, "sk-pisecret999") || strings.Contains(docRep.Hosts[1].Command, "\x1b") {
+		t.Fatalf("RedactDoctorReport leaked secret or SGR in Pi command: %q", docRep.Hosts[1].Command)
+	}
+	if !strings.HasSuffix(docRep.Hosts[1].Command, "/ws ") {
+		t.Fatalf("RedactDoctorReport trimmed trailing space in Pi command: %q", docRep.Hosts[1].Command)
+	}
+	if strings.Contains(docRep.Hosts[2].Command, "sk-ccsecret123") || docRep.Hosts[2].Command != "/usr/local/bin/agent-hud --token=***" {
+		t.Fatalf("RedactDoctorReport unexpected claude command: %q", docRep.Hosts[2].Command)
+	}
 }

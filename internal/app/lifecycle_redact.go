@@ -212,7 +212,11 @@ func redactBinaryInstallResult(r port.BinaryInstallResult) port.BinaryInstallRes
 
 func redactHostCheck(h port.HostCheck) port.HostCheck {
 	h.SettingsPath = redactPathStr(h.SettingsPath)
-	h.Command = layout.RedactText(h.Command)
+	if h.Host == "pi" {
+		h.Command = redactPathStr(h.Command)
+	} else {
+		h.Command = layout.RedactText(h.Command)
+	}
 	h.HooksPath = redactPathStr(h.HooksPath)
 	h.SkillPath = redactPathStr(h.SkillPath)
 	h.SkillError = layout.RedactText(h.SkillError)

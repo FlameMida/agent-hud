@@ -104,9 +104,6 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 
 	dataDir := s.cfg.DataDir
-	if strings.TrimSpace(dataDir) == "" && s.cfg.Env != nil {
-		dataDir = paths.DataDir(s.cfg.Env)
-	}
 	if strings.TrimSpace(dataDir) != "" {
 		binLockPath := filepath.Join(dataDir, "bin", "lifecycle-binary.flock")
 		unlockBin, acq, bErr := paths.TryAcquireSharedLock(binLockPath)
@@ -147,8 +144,16 @@ func (s *Server) Run(ctx context.Context) error {
 		unlock()
 		return nil
 	}
+	liveLockPath := filepath.Join(lockDir, "daemon-live.lock")
+	unlockLive, liveErr := paths.AcquireFileLock(liveLockPath, 24*time.Hour, defaultStartupLockWait)
+	if liveErr != nil {
+		unlock()
+		return fmt.Errorf("acquire daemon-live.lock: %w", liveErr)
+	}
+
 	if probeRes.StaleSocket {
 		if rmErr := removeStaleSocketPath(sockPath); rmErr != nil {
+			unlockLive()
 			unlock()
 			return fmt.Errorf("clean stale socket %s: %w", sockPath, rmErr)
 		}
@@ -156,6 +161,7 @@ func (s *Server) Run(ctx context.Context) error {
 
 	ln, cleanupSock, err := listenLocal(sockPath)
 	if err != nil {
+		unlockLive()
 		// One last race check in case another instance finished binding just before our listen.
 		if retryRes, _ := Probe(ctx, sockPath, defaultProbeTimeout); retryRes.Running {
 			unlock()
@@ -163,15 +169,6 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 		unlock()
 		return fmt.Errorf("listen %s: %w", sockPath, err)
-	}
-
-	liveLockPath := filepath.Join(lockDir, "daemon-live.lock")
-	unlockLive, liveErr := paths.AcquireFileLock(liveLockPath, 24*time.Hour, defaultStartupLockWait)
-	if liveErr != nil {
-		_ = ln.Close()
-		_ = cleanupSock()
-		unlock()
-		return fmt.Errorf("acquire daemon-live.lock: %w", liveErr)
 	}
 	defer unlockLive()
 
