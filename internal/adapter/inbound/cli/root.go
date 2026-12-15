@@ -262,6 +262,7 @@ func NewDefaultRunner(env map[string]string) *Runner {
 	previewSvc := app.NewPreviewService(p.cfgStore, p.builder, p.emitter, p.tr)
 	previewSvc.SetNamedEmitter("uitree", p.uiEmitter)
 	configSvc := app.NewConfigService(p.cfgStore)
+	configSvc.SetPreviewUseCase(previewSvc)
 	sockPath := paths.RuntimeSocketPath(env)
 	cacheDir := paths.CacheDir(env)
 	dataDir := paths.DataDir(env)
@@ -630,7 +631,7 @@ func (r *Runner) runSetup(ctx context.Context, args []string, stdin io.Reader, s
 		return 2
 	}
 	if !r.checkTTY(stdin, stdout) {
-		_, _ = fmt.Fprintln(stderr, "agent-hud setup requires an interactive TTY; use 'agent-hud config set ...' and 'agent-hud wire --host <h>' in non-interactive environments.")
+		_, _ = fmt.Fprintln(stderr, "agent-hud setup requires an interactive TTY; use 'agent-hud init --detect/--apply' or 'agent-hud config inspect/apply' in non-interactive environments.")
 		return 2
 	}
 	cwd := ""
@@ -670,7 +671,7 @@ func (r *Runner) runConfig(ctx context.Context, args []string, stdin io.Reader, 
 			return 2
 		}
 		if !r.checkTTY(stdin, stdout) {
-			_, _ = fmt.Fprintln(stderr, "interactive 'agent-hud config' requires a TTY; use 'agent-hud config <get|set|unset|undo|reset|schema>' in scripts.")
+			_, _ = fmt.Fprintln(stderr, "interactive 'agent-hud config' requires a TTY; use 'agent-hud config inspect/apply' or 'agent-hud init --detect/--apply' in scripts.")
 			return 2
 		}
 		if wizard {
@@ -688,6 +689,21 @@ func (r *Runner) runConfig(ctx context.Context, args []string, stdin io.Reader, 
 	}
 
 	sub := args[0]
+	switch sub {
+	case "inspect":
+		return r.runConfigInspect(args[1:], stdout, stderr, env)
+	case "apply":
+		return r.runConfigApply(args[1:], stdin, stdout, stderr, env)
+	case "themes":
+		return r.runConfigThemes(args[1:], stdout, stderr)
+	case "preview":
+		return r.runConfigPreview(ctx, args[1:], stdout, stderr, env)
+	case "undo":
+		return r.runConfigUndoReset("undo", args[1:], stdout, stderr, env)
+	case "reset":
+		return r.runConfigUndoReset("reset", args[1:], stdout, stderr, env)
+	}
+
 	var rest []string
 	project := false
 	for _, arg := range args[1:] {
@@ -729,28 +745,6 @@ func (r *Runner) runConfig(ctx context.Context, args []string, stdin io.Reader, 
 
 	case "unset":
 		if err := r.deps.Config.Unset(cwd, project, rest); err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 2
-		}
-		return 0
-
-	case "undo":
-		if len(rest) > 0 {
-			_, _ = fmt.Fprintln(stderr, "usage: agent-hud config undo [--project]")
-			return 2
-		}
-		if err := r.deps.Config.Undo(cwd, project); err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 2
-		}
-		return 0
-
-	case "reset":
-		if len(rest) > 0 {
-			_, _ = fmt.Fprintln(stderr, "usage: agent-hud config reset [--project]")
-			return 2
-		}
-		if err := r.deps.Config.Reset(cwd, project); err != nil {
 			_, _ = fmt.Fprintln(stderr, err.Error())
 			return 2
 		}

@@ -669,7 +669,7 @@
   - `app.ConfigService.SetPreviewUseCase(p port.PreviewUseCase)` 及实现 `port.ConfigLifecycleUseCase`
   - CLI `agent-hud config inspect|apply|themes|preview` 与 `undo|reset [--project] [--cwd <dir>] [--json]`（成功返回 `ConfigMutationReport`）
 
-- [ ] **步骤 1：写入可编译桩与失败测试**
+- [x] **步骤 1：写入可编译桩与失败测试**
   - 先在 `jsonc/patch.go`、`app/config_service.go` 写入最小可编译方法桩，并在 `cli/config_lifecycle_cmd.go` + `cli/root.go` 注册返回 `{"ok":false,"errorCode":"not_implemented"}`（退出码 `1`）的子命令入口桩，确保测试编译通过并命中目标断言失败（**有效红**）。
   - 编写测试：
     - `internal/adapter/outbound/storage/jsonc/patch_test.go`：
@@ -682,24 +682,24 @@
       - `TestCLIConfigThemesAndPreviewPreservesSeparatorWhitespaceANSIAndMasksExternalLocale`：Scenario 4（全局设 `locale="zh-CN"`、`theme.separator=" | "`、启用带敏感令牌的自定义段，并在 `<ConfigDir>/locales/zh-CN.json` 写入带敏感令牌的自定义翻译：(a) `config themes --json` 返 6 套主题与合法 `colors`；(b) `config preview --project --host claude --format ansi --set theme.name=tokyo-night --width 120 --json` 退 `0`，验证 `output` 含真实 `\x1b[` SGR、**保留 `" | "` 两侧空格**与可见列宽对齐、彻底清除配置与外部语言包中的凭据、`plainLines` 无 SGR 且保对齐；(c) `config preview --project --host codex --format uitree` 退 `0`，验证保留 `zh-CN` 基线、`output` 为合法 `UiTree` JSON、`plainLines` 为真实 HUD 可读文本；(d) 合法空帧 `"null"` 时 `plainLines` 序列化为 `[]`；磁盘零修改）。
       - `TestCLINonTTYSetupConfigPreservedWithHeadlessInspect`：MODIFIED Scenario（非 TTY `setup`/`config`/`config --wizard` 均退 `2` 零写盘，提示含 `init`/`config inspect`；`config inspect --json` 退 `0`）。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/outbound/storage/jsonc ./internal/adapter/inbound/cli -run "TestApplyPatch|TestCLIConfig|TestCLINonTTYSetupConfigPreserved"`
   预期：编译通过，全部新增测试在目标断言（含 `errorCode` 与返回字段）处失败（**有效红**）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 在 `internal/adapter/outbound/storage/jsonc/store.go` 为所有写操作及 `RestoreCorruptFromUndo` 接入 `<ConfigDir>/lifecycle-config.flock`（`LOCK_SH`）事务持有（冲突返 `port.ErrUninstallInProgress`），让 `Undo` 包装 `port.ErrNoUndoBackup`。
   - 在 `internal/adapter/outbound/storage/jsonc/patch.go` 实现 `ApplyPatch`、`HasUndo`、`LoadRawSparse`（`--project` 正式提交按 `lifecycle-config.flock → config.jsonc.lock → .agent-hud.jsonc.lock` 总序持锁，锁内读最新对照层先独立对全局候选执行 4 宿主 `ResolveForHost` 校验、再做合并后 4 宿主 `ResolveForHost` 校验，写盘失败回滚 `.undo.jsonc`）。
   - 在 `internal/app/config_service.go` 实现 `Inspect`/`Apply`/`Themes`/`PreviewDraft`（`PreviewDraft` 先对安全合并候选配置执行保空白 `RedactProfileForOutput` 再渲染，再对渲染结果执行 SGR 感知保空白脱敏覆盖外部 `locales/`；`uitree` 同源渲染 ANSI 并剥离 SGR/OSC-8 生成 `PlainLines`，空帧返 `[]string{}`）。
   - 在 `internal/adapter/inbound/cli/config_lifecycle_cmd.go` 实现 `hujson.Parse` 原生补丁扫描、按目标类型值转换与精确 `256 KiB` stdin 限制、`flag.Visit` 判定 `--expected-sha256`；更新 `cli/root.go` 挂载子命令、`undo`/`reset --json` 输出 `ConfigMutationReport`、装配 `configSvc.SetPreviewUseCase(previewSvc)` 并更新非 TTY 提示。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 ./internal/adapter/outbound/storage/jsonc ./internal/app ./internal/adapter/inbound/cli -run "TestApplyPatch|TestCLIConfig|TestCLINonTTYSetupConfigPreserved|TestCLISetupConfig|TestCLIInspect|TestConfigService" && go vet ./...`
   预期：全部目标测试全绿，`go vet` 零告警。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T02): add cross-scope locked JSONC patch engine, whitespace-safe preview, and headless config CLI"`
 
-红转绿记录：[执行时填写]
+红转绿记录：先行红绿 | `TestApplyPatchAtomicSetUnsetOptimisticLockCrossScopeConcurrencyAndUndoSafety`, `TestApplyPatchRejectsProjectCustomSegmentsAliasesValidParentChildAndDryRunZeroWrite`, `TestCLIConfigApplyAtomicOptimisticLockCrossHostRedactionAndConflict`, `TestCLIConfigApplyNativeJSONCoercionStdinExactBoundsAndInvalidCases`, `TestCLIConfigInspectCorruptAndUndoResetJSONReports`, `TestCLIConfigThemesAndPreviewPreservesSeparatorWhitespaceANSIAndMasksExternalLocale`, `TestCLINonTTYSetupConfigPreservedWithHeadlessInspect` | 红：2 包编译通过，21 failed（`not implemented` 桩响应与非 TTY 旧提示） | 绿：36 passed in 3 packages（`-race`，含既有 `TestCLISetupConfig`/`TestCLIInspect`/`TestConfigService`）+ `go vet ./...` 零告警
 
 ---
 
