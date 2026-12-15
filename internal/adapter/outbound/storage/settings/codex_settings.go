@@ -506,7 +506,7 @@ func (s *JSONSettingsStore) execUnwireCodex(allowPartialForeign bool, uRes *port
 	if err != nil {
 		return port.UnwireResult{}, err
 	}
-	unlock, err := paths.AcquireFileLock(realTarget+".lock", lockStaleAge, 200*time.Millisecond)
+	unlock, locked, err := acquireUnwireLock(realTarget+".lock", pinned)
 	if err != nil {
 		return port.UnwireResult{}, fmt.Errorf("lock %s: %w", realTarget, err)
 	}
@@ -550,6 +550,9 @@ func (s *JSONSettingsStore) execUnwireCodex(allowPartialForeign bool, uRes *port
 			return port.UnwireResult{Host: "codex", SettingsPath: sp}, nil
 		}
 		return port.UnwireResult{}, err
+	}
+	if err == nil && !locked {
+		return port.UnwireResult{}, fmt.Errorf("lock %s: target appeared concurrently; retry", realTarget)
 	}
 	existing := string(raw)
 

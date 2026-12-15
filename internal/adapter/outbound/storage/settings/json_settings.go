@@ -545,7 +545,7 @@ func (s *JSONSettingsStore) Unwire(host string) (port.UnwireResult, error) {
 		defer unlockHooks()
 	}
 
-	return s.execUnwireClaudeAgy(h, sp, realTarget, perm, hp, realHooks, hooksPerm, false, nil)
+	return s.execUnwireClaudeAgy(h, sp, realTarget, perm, hp, realHooks, hooksPerm, false, true, true, nil)
 }
 
 func (s *JSONSettingsStore) execUnwireClaudeAgy(
@@ -554,6 +554,7 @@ func (s *JSONSettingsStore) execUnwireClaudeAgy(
 	hp, realHooks string,
 	hooksPerm os.FileMode,
 	allowPartialForeign bool,
+	settingsLocked, hooksLocked bool,
 	uRes *port.HostUninstallResult,
 ) (port.UnwireResult, error) {
 	pinned := allowPartialForeign
@@ -567,6 +568,9 @@ func (s *JSONSettingsStore) execUnwireClaudeAgy(
 	settingsExists := rErr == nil
 	if rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
 		return port.UnwireResult{}, rErr
+	}
+	if settingsExists && !settingsLocked {
+		return port.UnwireResult{}, fmt.Errorf("lock %s: target appeared concurrently; retry", realTarget)
 	}
 
 	var doc map[string]json.RawMessage
@@ -600,6 +604,9 @@ func (s *JSONSettingsStore) execUnwireClaudeAgy(
 		rawH, hrErr := os.ReadFile(realHooks)
 		if hrErr != nil && !errors.Is(hrErr, os.ErrNotExist) {
 			return port.UnwireResult{}, fmt.Errorf("read %s: %w", hp, hrErr)
+		}
+		if hrErr == nil && !hooksLocked {
+			return port.UnwireResult{}, fmt.Errorf("lock %s: target appeared concurrently; retry", realHooks)
 		}
 		if hrErr == nil && len(strings.TrimSpace(string(rawH))) > 0 {
 			parsedH, pErr := parseSettingsObject(rawH)

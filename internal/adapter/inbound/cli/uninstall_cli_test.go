@@ -863,16 +863,24 @@ func TestCLIUninstallApplyResumeRunIDGuardReceiptIsolationCrossCacheMCPAndPreser
 		go func() {
 			doneCh <- srv.Serve(ctx, pr, io.Discard)
 		}()
-		// Wait deterministically until MCP holds L1b bin/lifecycle-binary.flock.
-		binLock := paths.LifecycleBinaryLockPath(env1)
-		deadline := time.Now().Add(2 * time.Second)
-		for time.Now().Before(deadline) {
-			u, acq, _ := paths.TryAcquireFileLock(binLock)
-			if !acq {
-				break
+		// Wait deterministically without grabbing LOCK_EX (which would race against Serve's 0ms LOCK_SH):
+		// Serve acquires L1b/L2 before spawning its stdin reader, and io.Pipe.Write unblocks only once read.
+		readyCh := make(chan error, 1)
+		go func() {
+			_, wErr := pw.Write([]byte("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"))
+			readyCh <- wErr
+		}()
+		select {
+		case wErr := <-readyCh:
+			if wErr != nil {
+				t.Fatalf("write MCP readiness probe: %v", wErr)
 			}
-			u()
-			time.Sleep(5 * time.Millisecond)
+		case sErr := <-doneCh:
+			t.Fatalf("MCP server exited before becoming ready: %v", sErr)
+		case <-time.After(2 * time.Second):
+			cancel()
+			_ = pw.Close()
+			t.Fatalf("timed out waiting for MCP server to read readiness probe")
 		}
 		r1 := cli.NewDefaultRunner(env1)
 		c, out, _ := uRunCLI(r1, env1, "uninstall", "--apply", "--purge-binary", "--confirm-purge", "--json")

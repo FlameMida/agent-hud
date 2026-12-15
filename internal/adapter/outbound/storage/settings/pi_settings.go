@@ -531,7 +531,7 @@ func (s *JSONSettingsStore) execUnwirePi(opts *port.HostUninstallOptions, pinned
 		res.Message = err.Error()
 		return res, err
 	}
-	unlock, err := paths.AcquireFileLock(realTarget+".lock", lockStaleAge, 200*time.Millisecond)
+	unlock, locked, err := acquireUnwireLock(realTarget+".lock", pinned)
 	if err != nil {
 		err = fmt.Errorf("lock %s: %w", realTarget, err)
 		res.Status = "failed"
@@ -594,6 +594,12 @@ func (s *JSONSettingsStore) execUnwirePi(opts *port.HostUninstallOptions, pinned
 		return res, rErr
 	}
 
+	if rErr == nil && !locked {
+		cErr := fmt.Errorf("lock %s: target appeared concurrently; retry", realTarget)
+		res.Status = "failed"
+		res.Message = cErr.Error()
+		return res, cErr
+	}
 	doc, err := parseSettingsObject(raw)
 	if err != nil {
 		err = fmt.Errorf("parse %s: %w", sp, err)

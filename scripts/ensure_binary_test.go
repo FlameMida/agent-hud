@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -220,8 +221,27 @@ func TestEnsureBinarySHA256VerificationAndSourceBuildFallback(t *testing.T) {
 		if rErr != nil {
 			t.Fatalf("readdir bin: %v", rErr)
 		}
-		if len(entries) != 1 || entries[0].Name() != "agent-hud" {
-			t.Errorf("expected only agent-hud in bin dir, got %d entries", len(entries))
+		var names []string
+		for _, ent := range entries {
+			names = append(names, ent.Name())
+		}
+		if len(names) != 2 || names[0] != ".agent-hud-managed.json" || names[1] != "agent-hud" {
+			t.Errorf("expected only [.agent-hud-managed.json agent-hud] in bin dir, got %v", names)
+		}
+		metaBytes, mErr := os.ReadFile(filepath.Join(dataDir, "bin", ".agent-hud-managed.json"))
+		if mErr != nil {
+			t.Fatalf("read .agent-hud-managed.json: %v", mErr)
+		}
+		var meta struct {
+			SchemaVersion int    `json:"schemaVersion"`
+			BinaryName    string `json:"binaryName"`
+			SHA256        string `json:"sha256"`
+		}
+		if uErr := json.Unmarshal(metaBytes, &meta); uErr != nil {
+			t.Fatalf("unmarshal .agent-hud-managed.json: %v (%s)", uErr, string(metaBytes))
+		}
+		if meta.SchemaVersion != 1 || meta.BinaryName != "agent-hud" || meta.SHA256 != goodSHA {
+			t.Errorf("unexpected .agent-hud-managed.json = %+v, want schemaVersion=1 binaryName=agent-hud sha256=%s", meta, goodSHA)
 		}
 	})
 

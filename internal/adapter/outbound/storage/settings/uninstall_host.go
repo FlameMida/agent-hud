@@ -775,6 +775,34 @@ func (s *JSONSettingsStore) FinalizeHostUninstall(host string, lease port.DataEx
 	return paths.RemoveRegularFilePinned(canonParent, filepath.Base(p))
 }
 
+// acquireFileLockIfParentExists acquires lockPath only when its parent directory already exists,
+// preventing uninstall from creating empty directories for uninstalled hosts while failing closed
+// on non-ENOENT stat errors (such as EACCES or ENOTDIR).
+func acquireFileLockIfParentExists(lockPath string, staleAge, waitBudget time.Duration) (func(), bool, error) {
+	if _, err := os.Lstat(filepath.Dir(lockPath)); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return func() {}, false, nil
+		}
+		return nil, false, err
+	}
+	unlock, err := paths.AcquireFileLock(lockPath, staleAge, waitBudget)
+	if err != nil {
+		return nil, false, err
+	}
+	return unlock, true, nil
+}
+
+func acquireUnwireLock(lockPath string, skipMissingParent bool) (func(), bool, error) {
+	if skipMissingParent {
+		return acquireFileLockIfParentExists(lockPath, lockStaleAge, 200*time.Millisecond)
+	}
+	unlock, err := paths.AcquireFileLock(lockPath, lockStaleAge, 200*time.Millisecond)
+	if err != nil {
+		return nil, false, err
+	}
+	return unlock, true, nil
+}
+
 func (s *JSONSettingsStore) unwireClaudeAgyForUninstall(h string, opts port.HostUninstallOptions) (port.HostUninstallResult, error) {
 	res := newHostUninstallResult(h)
 	sp, err := s.settingsPath(h)
@@ -807,7 +835,7 @@ func (s *JSONSettingsStore) unwireClaudeAgyForUninstall(h string, opts port.Host
 		res.Message = err.Error()
 		return res, err
 	}
-	unlock, err := paths.AcquireFileLock(realTarget+".lock", lockStaleAge, 200*time.Millisecond)
+	unlock, settingsLocked, err := acquireFileLockIfParentExists(realTarget+".lock", lockStaleAge, 200*time.Millisecond)
 	if err != nil {
 		err = fmt.Errorf("lock %s: %w", realTarget, err)
 		res.Status = "failed"
@@ -818,6 +846,7 @@ func (s *JSONSettingsStore) unwireClaudeAgyForUninstall(h string, opts port.Host
 
 	var realHooks string
 	var hooksPerm os.FileMode
+	hooksLocked := true
 	if h == "agy" {
 		realHooks, hooksPerm, err = resolveCanonicalTargetAndPerm(hp)
 		if err != nil {
@@ -825,17 +854,18 @@ func (s *JSONSettingsStore) unwireClaudeAgyForUninstall(h string, opts port.Host
 			res.Message = err.Error()
 			return res, err
 		}
-		unlockHooks, lErr := paths.AcquireFileLock(realHooks+".lock", lockStaleAge, 200*time.Millisecond)
+		unlockHooks, lLocked, lErr := acquireFileLockIfParentExists(realHooks+".lock", lockStaleAge, 200*time.Millisecond)
 		if lErr != nil {
 			lErr = fmt.Errorf("lock %s: %w", realHooks, lErr)
 			res.Status = "failed"
 			res.Message = lErr.Error()
 			return res, lErr
 		}
+		hooksLocked = lLocked
 		defer unlockHooks()
 	}
 
-	_, err = s.execUnwireClaudeAgy(h, sp, realTarget, perm, hp, realHooks, hooksPerm, true, &res)
+	_, err = s.execUnwireClaudeAgy(h, sp, realTarget, perm, hp, realHooks, hooksPerm, true, settingsLocked, hooksLocked, &res)
 	if err != nil {
 		res.Status = "failed"
 		res.Message = err.Error()

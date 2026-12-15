@@ -151,3 +151,72 @@ func TestPlan4ReviewNoSkillWireStateWriteErrorReported(t *testing.T) {
 		t.Fatalf("expected SkillStatus=error when --no-skill wire-state write fails, got %+v", res)
 	}
 }
+
+func TestPlan4ReviewUnwireForUninstallDoesNotCreateMissingHostDirs(t *testing.T) {
+	env, tmp := isolatedSettingsEnv(t)
+	store := settings.NewJSONSettingsStore(settings.WithEnv(env))
+	lease, err := paths.AcquireDataExclusiveLease(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+
+	// Seed an orphan wire-state/claude.json with no claude dir: it must still be removed without creating claude/.
+	wsDir := filepath.Join(paths.DataDir(env), "wire-state")
+	if err := os.MkdirAll(wsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	orphanWS := filepath.Join(wsDir, "claude.json")
+	if err := os.WriteFile(orphanWS, []byte(`{"host":"claude"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, h := range []string{"claude", "agy", "codex", "pi"} {
+		res, uErr := store.UnwireForUninstall(h, port.HostUninstallOptions{DataLease: lease})
+		if uErr != nil {
+			t.Fatalf("UnwireForUninstall(%s) unexpected err: %v", h, uErr)
+		}
+		if h != "claude" && res.Status != "skipped" {
+			t.Fatalf("UnwireForUninstall(%s) status = %q, want skipped", h, res.Status)
+		}
+	}
+	if _, err := os.Lstat(orphanWS); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected orphan wire-state/claude.json to be removed, err=%v", err)
+	}
+	for _, dir := range []string{
+		env["CLAUDE_CONFIG_DIR"],
+		env["ANTIGRAVITY_CLI_CONFIG_DIR"],
+		filepath.Dir(env["ANTIGRAVITY_HOOKS_PATH"]),
+		env["ANTIGRAVITY_SKILLS_DIR"],
+		env["CODEX_HOME"],
+		env["PI_CODING_AGENT_DIR"],
+	} {
+		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("UnwireForUninstall created missing host dir %s (err=%v)", dir, err)
+		}
+	}
+
+	// Non-ENOENT parent stat error (e.g. untraversable grandparent on POSIX) must fail closed.
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		lockedParent := filepath.Join(tmp, "no-traverse")
+		if err := os.MkdirAll(lockedParent, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(lockedParent, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(lockedParent, 0o700) }()
+
+		env2, _ := isolatedSettingsEnv(t)
+		env2["CLAUDE_CONFIG_DIR"] = filepath.Join(lockedParent, "claude")
+		lease2, err := paths.AcquireDataExclusiveLease(env2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lease2.Release()
+		store2 := settings.NewJSONSettingsStore(settings.WithEnv(env2))
+		if _, err := store2.UnwireForUninstall("claude", port.HostUninstallOptions{DataLease: lease2}); err == nil {
+			t.Fatalf("expected UnwireForUninstall to fail closed when parent stat hits EACCES")
+		}
+	}
+}
