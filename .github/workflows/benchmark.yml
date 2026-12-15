@@ -72,19 +72,20 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
           cache: true
 
       - name: Install benchstat
         shell: bash
-        run: go install golang.org/x/perf/cmd/benchstat@latest
+        # Pinned to golang.org/x/perf commit 4febdb08 (v0.0.0-20261117185222-4febdb082b2c) for reproducible installs.
+        run: go install golang.org/x/perf/cmd/benchstat@4febdb082b2ce2a0f9f6f496698aa5a2273279b8
 
       - name: Resolve paired comparison parameters
         id: params
@@ -257,7 +258,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload raw benchmark artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bench-${{ matrix.label }}
           path: |
