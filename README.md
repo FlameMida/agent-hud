@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="./assets/readme/en/hero.svg" width="100%" alt="agent-hud — One modular statusline engine and TUI studio for Claude Code, Antigravity CLI, Pi, and Codex CLI.">
+  <img src="./assets/readme/en/hero.svg" width="100%" alt="agent-hud — Different coding agents. One statusline. A modular terminal HUD with extensible host adapters.">
 </p>
 
 **`agent-hud`** gives every terminal AI coding agent you use the same fast, modular, customizable HUD statusline—powered by a **single zero-dependency static Go binary** (`~7.4 MB`, `CGO_ENABLED=0`, 6 platforms) with **zero synchronous network calls on the render hot path**, **toggleable background async pricing/quota sync** (`behavior.offline` / `AGENT_HUD_OFFLINE`), and **zero extra LLM tokens**.
@@ -13,7 +13,7 @@ Instead of maintaining separate statusline scripts for **Claude Code**, **Antigr
 ---
 
 <p align="center">
-  <img src="./assets/readme/en/section-01.svg" width="100%" alt="01 — Live Launch Showcase (full preset) across all 4 agents, Config Studio, and Session Inspector.">
+  <img src="./assets/readme/en/section-01.svg" width="100%" alt="01 — Live previews of the full preset across coding agents, Config Studio and Session Inspector.">
 </p>
 
 All captures below are real launches of `agent-hud` running the default **`full`** preset inside iTerm2 across every supported Agent CLI.
@@ -158,7 +158,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 </p>
 
 <p align="center">
-  <img src="./assets/readme/en/architecture.svg" width="100%" alt="Hexagonal architecture diagram showing 4 Agent CLI hosts flowing through Host Normalizers, Lazy Collectors, LayoutIR, and ANSI/UiTree emitters into Interactive TUI and lossless JSONC storage.">
+  <img src="./assets/readme/en/architecture.svg" width="100%" alt="Host adapters feed the shared rendering core. Concurrent collectors and LayoutIR produce ANSI Truecolor or Codex UiTree JSON.">
 </p>
 
 ### Core Capabilities

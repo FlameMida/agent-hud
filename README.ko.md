@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="./assets/readme/ko/hero.svg" width="100%" alt="agent-hud — Claude Code, Antigravity CLI, Pi, Codex CLI를 하나로 통합하는 모듈형 상태줄 엔진 & TUI 스튜디오.">
+  <img src="./assets/readme/ko/hero.svg" width="100%" alt="agent-hud — 어떤 코딩 에이전트든, 하나의 터미널 상태 표시줄로. 호스트 어댑터를 추가할 수 있습니다.">
 </p>
 
 **`agent-hud`** 는 여러 터미널 AI 코딩 에이전트에 일관되고 빠른 모듈형 HUD 상태줄을 제공하는 **단일 제로-의존성 정적 Go 바이너리**(`~7.4 MB`, `CGO_ENABLED=0`, 6개 플랫폼 지원)입니다. **렌더 핫패스 동기 네트워크 호출 0회**(백그라운드 비동기 가격 카탈로그/할당량 새로고침 기본 활성화, `behavior.offline` 또는 `AGENT_HUD_OFFLINE`으로 원클릭 오프라인 전환), **추가 LLM 토큰 소모 0**으로 동작합니다.
@@ -13,7 +13,7 @@
 ---
 
 <p align="center">
-  <img src="./assets/readme/ko/section-01.svg" width="100%" alt="01 — 실제 실행 화면 (full 프리셋): 지원 Agent 4종 실기기 캡처, Config Studio, 세션 인스펙터.">
+  <img src="./assets/readme/ko/section-01.svg" width="100%" alt="01 — 여러 호스트에서 실행한 full 프리셋, 설정 스튜디오, 세션 인스펙터 화면.">
 </p>
 
 아래 스크린샷은 모두 iTerm2에서 기본 **`full`** 프리셋으로 실제 실행한 지원 Agent CLI 4종과 TUI 도구 화면입니다.
@@ -158,7 +158,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 </p>
 
 <p align="center">
-  <img src="./assets/readme/ko/architecture.svg" width="100%" alt="4개의 Agent CLI 호스트가 공용 Go 렌더링 코어(Normalizers, Lazy Collectors, LayoutIR, ANSI/UiTree Emitters)와 대화형 TUI 및 무손실 JSONC 스토리지로 연결되는 헥사고날 아키텍처 다이어그램.">
+  <img src="./assets/readme/ko/architecture.svg" width="100%" alt="호스트 어댑터가 공용 렌더링 코어에 데이터를 전달합니다. 동시 수집과 2D LayoutIR을 거쳐 ANSI Truecolor 또는 Codex UiTree JSON을 출력합니다.">
 </p>
 
 ### 주요 기능 요약

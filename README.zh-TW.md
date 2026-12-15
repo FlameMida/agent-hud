@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="./assets/readme/zh-TW/hero.svg" width="100%" alt="agent-hud — 一套引擎統一驅動 Claude Code、Antigravity CLI、Pi 與 Codex CLI 的模組化終端狀態列與 TUI 設定工作室。">
+  <img src="./assets/readme/zh-TW/hero.svg" width="100%" alt="agent-hud — 不同的程式設計助手，同一套終端機狀態列。可擴充宿主配接器。">
 </p>
 
 **`agent-hud`** 為你常用的終端 AI 程式設計助手提供統一、極速、高度可自訂的模組化 HUD 狀態列——採用**單檔零外部相依靜態 Go 執行檔**（約 `7.4 MB`，`CGO_ENABLED=0`，涵蓋 6 大平台），**算繪熱路徑零同步網路**（背景非同步價格目錄／配額重新整理預設開啟，可透過 `behavior.offline` 或 `AGENT_HUD_OFFLINE` 一鍵離線關閉）、**零額外重新整理 Token 消耗**。
@@ -13,7 +13,7 @@
 ---
 
 <p align="center">
-  <img src="./assets/readme/zh-TW/section-01.svg" width="100%" alt="01 — 實際啟動效果展示（full 預設），涵蓋 4 大 Agent 實機截圖、Config Studio 與詳情檢視器。">
+  <img src="./assets/readme/zh-TW/section-01.svg" width="100%" alt="01 — 多宿主演示，包含 full 預設的實機截圖、設定工作室和工作階段檢視器。">
 </p>
 
 以下皆為本機 iTerm2 實機啟動 **`full`** 預設版面的真實截圖，涵蓋目前支援的全部 4 個 Agent CLI 及互動式 TUI 工具。
@@ -158,7 +158,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 </p>
 
 <p align="center">
-  <img src="./assets/readme/zh-TW/architecture.svg" width="100%" alt="agent-hud 六邊形架構圖：4 大 Agent CLI 宿主透過 3 種傳輸模式接入共享 Go 渲染核心，輸出至 ANSI／UiTree 並共用互動式 TUI 與無損 JSONC 儲存。">
+  <img src="./assets/readme/zh-TW/architecture.svg" width="100%" alt="宿主配接器連接共用算繪核心，經過並行收集與二維版面配置後，輸出 ANSI 全彩或 Codex UiTree JSON。">
 </p>
 
 ### 核心功能一覽

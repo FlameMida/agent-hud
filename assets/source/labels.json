@@ -1,0 +1,222 @@
+{
+  "en": {
+    "tagline": "Different coding agents. One statusline.",
+    "sections": [
+      [
+        "Multi-host showcase",
+        "Multi-host live previews · Config Studio · Session Inspector"
+      ],
+      [
+        "Installation & setup",
+        "Host integration · agent-hud setup"
+      ],
+      [
+        "Features & architecture",
+        "Module registry · rendering pipeline"
+      ],
+      [
+        "Acknowledgements",
+        "Upstream projects · open-source libraries"
+      ],
+      [
+        "Contributing",
+        "Issues · translations · host adapters"
+      ]
+    ],
+    "architecture": "Rendering architecture",
+    "presets": "Preset layouts",
+    "features": [
+      "Single Go binary",
+      "No cloud polling",
+      "Extensible adapters"
+    ],
+    "adapters": "Host adapters",
+    "custom": "Custom adapter",
+    "core": "Rendering core",
+    "collectors": "Concurrent collectors",
+    "output": "Output",
+    "emitters": "Emitters",
+    "layout": "Default module layout",
+    "narrow": "Below 100 columns",
+    "hide_full": "full hides environment and session.",
+    "hide_compact": "compact hides environment and session when added.",
+    "left": "Left",
+    "right": "Right"
+  },
+  "zh-CN": {
+    "tagline": "不同的编程助手，同一套终端状态栏。",
+    "sections": [
+      [
+        "多宿主演示",
+        "多宿主实机效果 · 配置工作室 · 会话检查器"
+      ],
+      [
+        "安装与配置",
+        "宿主集成 · agent-hud setup"
+      ],
+      [
+        "功能与架构",
+        "模块注册表 · 渲染流程"
+      ],
+      [
+        "致谢",
+        "上游项目 · 开源库"
+      ],
+      [
+        "参与贡献",
+        "问题反馈 · 翻译 · 宿主适配器"
+      ]
+    ],
+    "architecture": "渲染架构",
+    "presets": "预设布局",
+    "features": [
+      "单个 Go 二进制文件",
+      "无需云端轮询",
+      "可扩展适配器"
+    ],
+    "adapters": "宿主适配器",
+    "custom": "扩展新宿主",
+    "core": "渲染内核",
+    "collectors": "并发采集器",
+    "output": "输出",
+    "emitters": "输出编码器",
+    "layout": "默认模块位置",
+    "narrow": "少于 100 列时",
+    "hide_full": "full 隐藏环境和会话。",
+    "hide_compact": "compact 隐藏手动添加的环境和会话。",
+    "left": "左侧",
+    "right": "右侧"
+  },
+  "zh-TW": {
+    "tagline": "不同的程式設計助手，同一套終端機狀態列。",
+    "sections": [
+      [
+        "多宿主演示",
+        "多宿主實機效果 · 設定工作室 · 工作階段檢視器"
+      ],
+      [
+        "安裝與設定",
+        "宿主整合 · agent-hud setup"
+      ],
+      [
+        "功能與架構",
+        "模組登錄表 · 算繪流程"
+      ],
+      [
+        "致謝",
+        "上游專案 · 開放原始碼函式庫"
+      ],
+      [
+        "參與貢獻",
+        "問題回報 · 翻譯 · 宿主配接器"
+      ]
+    ],
+    "architecture": "算繪架構",
+    "presets": "預設版面配置",
+    "features": [
+      "單一 Go 執行檔",
+      "無需雲端輪詢",
+      "可擴充配接器"
+    ],
+    "adapters": "宿主配接器",
+    "custom": "擴充新宿主",
+    "core": "算繪核心",
+    "collectors": "並行收集器",
+    "output": "輸出",
+    "emitters": "輸出編碼器",
+    "layout": "預設模組位置",
+    "narrow": "少於 100 欄時",
+    "hide_full": "full 隱藏環境與工作階段。",
+    "hide_compact": "compact 隱藏手動加入的環境與工作階段。",
+    "left": "左側",
+    "right": "右側"
+  },
+  "ja": {
+    "tagline": "どのエージェントにも、同じステータスラインを。",
+    "sections": [
+      [
+        "マルチホストの実行例",
+        "マルチホスト実行画面 · 設定スタジオ · セッション検査"
+      ],
+      [
+        "インストールと設定",
+        "ホスト連携 · agent-hud setup"
+      ],
+      [
+        "機能とアーキテクチャ",
+        "モジュールレジストリ · 描画パイプライン"
+      ],
+      [
+        "謝辞",
+        "上流プロジェクト · オープンソースライブラリ"
+      ],
+      [
+        "コントリビューション",
+        "課題報告 · 翻訳 · ホストアダプター"
+      ]
+    ],
+    "architecture": "描画アーキテクチャ",
+    "presets": "プリセットのレイアウト",
+    "features": [
+      "単一の Go バイナリ",
+      "クラウドポーリング不要",
+      "拡張可能なアダプター"
+    ],
+    "adapters": "ホストアダプター",
+    "custom": "ホストを追加",
+    "core": "描画コア",
+    "collectors": "並列コレクター",
+    "output": "出力",
+    "emitters": "エミッター",
+    "layout": "既定のモジュール配置",
+    "narrow": "100 桁未満",
+    "hide_full": "full は環境・セッションを非表示。",
+    "hide_compact": "compact は追加した環境・セッションを非表示。",
+    "left": "左側",
+    "right": "右側"
+  },
+  "ko": {
+    "tagline": "어떤 코딩 에이전트든, 하나의 터미널 상태 표시줄로.",
+    "sections": [
+      [
+        "멀티 호스트 미리보기",
+        "멀티 호스트 실행 화면 · 설정 스튜디오 · 세션 검사기"
+      ],
+      [
+        "설치 및 설정",
+        "호스트 통합 · agent-hud setup"
+      ],
+      [
+        "기능 및 아키텍처",
+        "모듈 레지스트리 · 렌더링 파이프라인"
+      ],
+      [
+        "감사의 말",
+        "업스트림 프로젝트 · 오픈 소스 라이브러리"
+      ],
+      [
+        "기여하기",
+        "이슈 제보 · 번역 · 호스트 어댑터"
+      ]
+    ],
+    "architecture": "렌더링 아키텍처",
+    "presets": "프리셋 레이아웃",
+    "features": [
+      "단일 Go 바이너리",
+      "클라우드 폴링 없음",
+      "확장형 어댑터"
+    ],
+    "adapters": "호스트 어댑터",
+    "custom": "호스트 추가",
+    "core": "렌더링 코어",
+    "collectors": "동시 수집기",
+    "output": "출력",
+    "emitters": "출력 인코더",
+    "layout": "기본 모듈 배치",
+    "narrow": "100열 미만",
+    "hide_full": "full은 환경과 세션을 숨깁니다.",
+    "hide_compact": "compact는 별도로 추가한 환경과 세션을 숨깁니다.",
+    "left": "왼쪽",
+    "right": "오른쪽"
+  }
+}

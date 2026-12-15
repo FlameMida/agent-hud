@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="./assets/readme/ja/hero.svg" width="100%" alt="agent-hud — Claude Code・Antigravity CLI・Pi・Codex CLI を一つの設定で統合するモジュール式 HUD と TUI スタジオ。">
+  <img src="./assets/readme/ja/hero.svg" width="100%" alt="agent-hud — どのエージェントにも、同じステータスラインを。ホストアダプターを追加できます。">
 </p>
 
 **`agent-hud`** は、複数のターミナル向け AI コーディングエージェントに共通の高速・モジュール式 HUD ステータスラインを提供する **単一ゼロ依存・静的 Go バイナリ**（約 `7.4 MB`、`CGO_ENABLED=0`、6 プラットフォーム対応）です。**描画ホットパスは同期ネットワーク通信ゼロ**（バックグラウンド非同期の価格カタログ／クォータ更新は既定で有効、`behavior.offline` または `AGENT_HUD_OFFLINE` でワンタッチ無効化）・**追加 LLM トークン消費ゼロ** で動作します。
@@ -13,7 +13,7 @@
 ---
 
 <p align="center">
-  <img src="./assets/readme/ja/section-01.svg" width="100%" alt="01 — 実機起動ショーケース（full プリセット）：全 4 エージェント実機画面・Config Studio・セッションインスペクタ。">
+  <img src="./assets/readme/ja/section-01.svg" width="100%" alt="01 — 複数のホストでの full プリセットの実行例、設定スタジオ、セッションインスペクター。">
 </p>
 
 以下はすべて iTerm2 上でデフォルトの **`full`** プリセットを実機起動したスクリーンショットです。対応する全 4 エージェントと TUI ツールを収録しています。
@@ -158,7 +158,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 </p>
 
 <p align="center">
-  <img src="./assets/readme/ja/architecture.svg" width="100%" alt="4 つの Agent CLI ホストが共通の Go レンダリングコア（Normalizers・Lazy Collectors・LayoutIR・ANSI/UiTree Emitters）および TUI・JSONC ストレージと連携するヘキサゴナルアーキテクチャ図。">
+  <img src="./assets/readme/ja/architecture.svg" width="100%" alt="ホストアダプターから共通の描画コアにデータを渡し、並列収集と 2D LayoutIR を経て ANSI Truecolor または Codex UiTree JSON を出力します。">
 </p>
 
 ### 主な機能

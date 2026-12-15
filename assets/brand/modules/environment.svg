@@ -1,5 +1,14 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="24" height="24" viewBox="0 0 24 24" class="agent-hud-module" xml:lang="en" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="24" height="24" viewBox="0 0 24 24" xml:lang="en" role="img" aria-labelledby="title desc">
 <title id="title">environment</title>
-<desc id="desc">agent-hud · environment module.</desc>
-<style>svg.agent-hud-module:root{color:#111827}@media (prefers-color-scheme:dark){svg.agent-hud-module:root{color:#F8F7F2}}</style><g transform="translate(0.1 -0.1) scale(0.8)" aria-label="environment"><path d="M3 4.2h18v13.6H3Z M8 21h8 M7 8.6l2.4 2.4-2.4 2.4 M12.5 13.6h3.7" fill="none" stroke="currentColor" stroke-width="2.02" stroke-linecap="round" stroke-linejoin="round"/></g><g transform="translate(14.1 15.3) scale(0.1484)" aria-label="Terminal Dock"><path fill="currentColor" d="M18 9H46C56.5 9 61 13.5 61 24V40C61 50.5 56.5 55 46 55H18C7.5 55 3 50.5 3 40V24C3 13.5 7.5 9 18 9Z M18 15C11.5 15 9 17.5 9 24V40C9 46.5 11.5 49 18 49H46C52.5 49 55 46.5 55 40V24C55 17.5 52.5 15 46 15Z" fill-rule="evenodd"/><path fill="currentColor" d="M13 36H29V43H13Z"/><path fill="currentColor" d="M33 36H41V43H33Z M45 36H51V43H45Z"/></g>
+<desc id="desc">agent-hud · environment module</desc>
+<defs>
+
+</defs>
+<style>@media (prefers-color-scheme: dark){.hud-light{display:none}.hud-dark{display:inline}}</style>
+<g class="hud-light">
+<g transform="translate(0.000 0.000) scale(1.000000)"><rect x="1" y="2" width="22" height="17" rx="4" fill="#251C4A"/><rect x="7.5" y="20" width="9" height="2.5" rx="1.25" fill="#251C4A"/><path d="M6 7L9.5 10.5L6 14M12 14H17.5" fill="none" stroke="#F9F7FF" stroke-width="2.05" stroke-linecap="round" stroke-linejoin="round"/></g>
+</g>
+<g class="hud-dark" display="none">
+<g transform="translate(0.000 0.000) scale(1.000000)"><rect x="1" y="2" width="22" height="17" rx="4" fill="#F7F3FF"/><rect x="7.5" y="20" width="9" height="2.5" rx="1.25" fill="#F7F3FF"/><path d="M6 7L9.5 10.5L6 14M12 14H17.5" fill="none" stroke="#271D48" stroke-width="2.05" stroke-linecap="round" stroke-linejoin="round"/></g>
+</g>
 </svg>
