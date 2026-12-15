@@ -23,3 +23,7 @@ func probePIDLiveness(pid int) LockLiveness {
 	}
 	return LockUnknown
 }
+
+func isTransientLockCreateErr(_ error) bool {
+	return false
+}

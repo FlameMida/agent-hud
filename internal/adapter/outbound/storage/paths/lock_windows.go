@@ -35,3 +35,12 @@ func probePIDLiveness(pid int) LockLiveness {
 	}
 	return LockDead
 }
+
+// isTransientLockCreateErr reports Win32 errors that occur transiently when racing
+// O_CREATE|O_EXCL against a concurrent lock unlink/read (e.g. STATUS_DELETE_PENDING
+// surfaces as ERROR_ACCESS_DENIED until the reader closes its handle).
+func isTransientLockCreateErr(err error) bool {
+	return errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
+		errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
+		errors.Is(err, windows.ERROR_LOCK_VIOLATION)
+}

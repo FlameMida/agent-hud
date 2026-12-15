@@ -321,7 +321,7 @@ func (s *JSONSettingsStore) syncManagedSkillLocked(host string, skipSkill, respe
 			return s.persistSkillError(&rec, h, skillFile, rcErr)
 		}
 		liveSHA := sha256HexBytes(raw)
-		if !(hasRec && rec.SkillManaged && sameCanonicalPath(rec.SkillPath, resolvedSkill) && rec.SkillSHA256 == liveSHA) {
+		if !hasRec || !rec.SkillManaged || !sameCanonicalPath(rec.SkillPath, resolvedSkill) || rec.SkillSHA256 != liveSHA {
 			rec.SkillOptOut = false
 			rec.SkillLastStatus = "foreign_preserved"
 			rec.SkillLastError = ""

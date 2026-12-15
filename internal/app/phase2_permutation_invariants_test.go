@@ -65,7 +65,9 @@ func TestCrossHostQuotaSharingAndAgyAccountIsolationRandomPermutationsRace(t *te
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					_, _ = quotaSnap.SaveArbitrated("provider-anthropic", []hud.QuotaObservation{ob}, now)
+					if _, sErr := quotaSnap.SaveArbitrated("provider-anthropic", []hud.QuotaObservation{ob}, now); sErr != nil {
+						t.Errorf("trial %d SaveArbitrated(%s) failed: %v", trial, ob.BucketID, sErr)
+					}
 				}()
 			}
 			wg.Wait()

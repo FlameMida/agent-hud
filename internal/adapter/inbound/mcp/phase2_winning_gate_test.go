@@ -1,11 +1,13 @@
 package mcp_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -315,21 +317,38 @@ func TestMCPWinningGateRejectsExactDeadlineAndDualFullLockStillExitsUnder500ms(t
 			t.Fatalf("unexpected UiTree under dual lock: %s", txt)
 		}
 
-		// Now run Serve with 3 more polls + EOF shutdown under dual full lock -> MUST exit <= 500ms!
-		var reqs strings.Builder
+		// Now run Serve with 3 more polls, then close stdin and measure EOF shutdown under dual full lock -> MUST exit <= 500ms!
+		inR, inW := io.Pipe()
+		outR, outW := io.Pipe()
+		serveDone := make(chan error, 1)
+		go func() {
+			err := srv.Serve(context.Background(), inR, outW)
+			_ = outW.Close()
+			serveDone <- err
+		}()
+		br := bufio.NewReader(outR)
+		var respLines bytes.Buffer
 		for i := 2; i <= 4; i++ {
-			reqs.WriteString(makeCodexReadReq(i, "thr-dual-lock", tmp, "GPT-5.4", float64(i)*0.50) + "\n")
+			if _, wErr := io.WriteString(inW, makeCodexReadReq(i, "thr-dual-lock", tmp, "GPT-5.4", float64(i)*0.50)+"\n"); wErr != nil {
+				t.Fatalf("write req %d: %v", i, wErr)
+			}
+			line, rErr := br.ReadBytes('\n')
+			if rErr != nil {
+				t.Fatalf("read resp %d: %v", i, rErr)
+			}
+			respLines.Write(line)
 		}
-		var stdout bytes.Buffer
 		eofStart := time.Now()
-		if err := srv.Serve(context.Background(), strings.NewReader(reqs.String()), &stdout); err != nil {
+		_ = inW.Close()
+		if err := <-serveDone; err != nil {
 			t.Fatalf("Serve failed under dual lock: %v", err)
 		}
 		eofElapsed := time.Since(eofStart)
+		_ = outR.Close()
 		if eofElapsed > 500*time.Millisecond {
 			t.Fatalf("dual full lock EOF shutdown took %v, want <= 500ms", eofElapsed)
 		}
-		if resps := decodeLines(t, stdout.Bytes()); len(resps) != 3 {
+		if resps := decodeLines(t, respLines.Bytes()); len(resps) != 3 {
 			t.Fatalf("got %d responses, want 3", len(resps))
 		}
 	})

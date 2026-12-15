@@ -191,7 +191,7 @@ func (m *BinaryManager) InspectBinary(version string, env map[string]string) por
 	currentIsStable := stableExists && curPath != "" && samePathOrFile(curPath, stablePath)
 
 	needsInstall := !stableExists
-	if stableExists && !currentIsStable && curPath != "" && !(m.execPathFn == nil && isTestBinaryPath(curPath)) {
+	if stableExists && !currentIsStable && curPath != "" && (m.execPathFn != nil || !isTestBinaryPath(curPath)) {
 		srcSHA, _, err1 := fileSHA256(curPath)
 		dstSHA, _, err2 := fileSHA256(stablePath)
 		if err1 == nil && err2 == nil && srcSHA != dstSHA {

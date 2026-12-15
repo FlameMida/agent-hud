@@ -229,6 +229,10 @@ func AcquireFileLock(lockPath string, staleAge, waitBudget time.Duration) (func(
 			}, nil
 		}
 		if !errors.Is(err, os.ErrExist) {
+			if isTransientLockCreateErr(err) && time.Now().Before(deadline) {
+				time.Sleep(5 * time.Millisecond)
+				continue
+			}
 			return nil, err
 		}
 

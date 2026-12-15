@@ -325,7 +325,7 @@ func isWindowsDriveRelative(p string) bool {
 		return false
 	}
 	c := p[0]
-	if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+	if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') {
 		return false
 	}
 	if len(p) == 2 {
