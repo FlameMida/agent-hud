@@ -5,13 +5,13 @@
     "url": "https://github.com/FlameMida/agent-hud"
   },
   "metadata": {
-    "description": "Official marketplace for agent-hud, the zero-dependency Go modular HUD statusline engine."
+    "description": "Official marketplace for agent-hud, the zero-dependency Go modular HUD statusline engine for Claude Code, Antigravity CLI, Pi, and Codex CLI."
   },
   "plugins": [
     {
       "name": "agent-hud",
       "source": "./",
-      "description": "Zero-dependency Go multi-host HUD statusline engine for Claude Code and Antigravity CLI."
+      "description": "Zero-dependency Go multi-host HUD statusline engine for Claude Code, Antigravity CLI, Pi, and Codex CLI."
     }
   ]
 }

@@ -30,8 +30,9 @@
     ],
     "websiteURL": "https://github.com/FlameMida/agent-hud",
     "defaultPrompt": [
-      "/agent-hud",
-      "/agent-hud preview --host codex"
+      "/agent-hud init",
+      "/agent-hud config",
+      "/agent-hud doctor"
     ]
   }
 }

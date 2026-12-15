@@ -969,28 +969,28 @@
   - 单源 `skills/agent-hud/SKILL.md`（被 `pi_embed.go`、受管 Skill 同步、Pi 包与三端插件清单共同消费）
   - 更新后的四端插件清单与全量静态门禁断言（含 `scripts/bump-version.py --verify-sync`）
 
-- [ ] **步骤 1：写失败测试**（已有资产契约测试，直接针对既有文件命中有效红）
+- [x] **步骤 1：写失败测试**（已有资产契约测试，直接针对既有文件命中有效红）
   - 在 `internal/adapter/inbound/cli/codex_manifest_test.go` 新增 `TestUnifiedSkillAndPluginManifestsV2LifecycleParity`：
     - 断言 `skills/agent-hud/SKILL.md` 包含统一无头子命令契约（`init --detect --json`、`init --apply`、`config inspect --json`、`config apply`、`config themes --json`、`config preview`、`config undo --json`、`config reset --json`、`doctor --fix --json`、`sync --json`、`uninstall --plan --json`、`uninstall --apply`、`--resume`、`--expected-run-id`、`hasUnfinishedJournal`、`resume_run_id_mismatch`、`resume_target_drift`、`daemon_flush_unverified`、`--confirm-purge`、`--replace-hosts`）与 5 大高频配置分组，继续保留既有必需锚点（`--host codex`、`/statusline`、`agent-hud mcp`），严禁包含 `pi install npm:agent-hud` 与 `scripts/ensure-binary.sh`；
     - 断言 `.antigravity-plugin/plugin.json` 的 `suggestedPrompts` 与 `.codex-plugin/plugin.json` 的 **`interface.defaultPrompt`** 指向 v2 `/agent-hud init` / `/agent-hud config` / `/agent-hud doctor`（不含过时 `/agent-hud setup`），同时断言 `.codex-plugin/plugin.json` 的 `skills == "./skills/"` 与 `mcpServers == "./.mcp.codex.json"` 保持不变；
     - 断言 `.claude-plugin/plugin.json` 与 `.claude-plugin/marketplace.json` 合法 JSON 且描述覆盖全部四宿主（Claude Code / Antigravity / Pi / Codex）。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`go test -race -count=1 ./internal/adapter/inbound/cli -run TestUnifiedSkillAndPluginManifestsV2LifecycleParity`
   预期：编译通过，断言失败（旧 `SKILL.md` 缺 v2 无头引擎与 `--resume` 指令，`.antigravity-plugin/plugin.json` 含 `/agent-hud setup`，`.codex-plugin/plugin.json` `interface.defaultPrompt` 未含 v2 入口 — **有效红**）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 重写 `skills/agent-hud/SKILL.md`：按 `/agent-hud [init|config|doctor|uninstall|sync]` 编写清晰路由、宿主原生多选问答流程、无头 `--json` 命令对照表、5 大高频配置分组（Preset/主题/图标、布局/间距/路径、语言/指标/货币、定价/配额/行为、作用域/单宿主覆写/恢复）、第三方冲突与配置冲突重确认、未完成卸载 `hasUnfinishedJournal` → `--resume --expected-run-id <runId>` 恢复与 `resume_run_id_mismatch`/`resume_target_drift`/`daemon_flush_unverified` 停机指引、两步卸载二次确认护栏、独立终端 `agent-hud config` TUI 与 `PATH` 指引、Pi 11 子命令与 Codex `/statusline` + `agent-hud mcp` 指南。
   - 更新 `.claude-plugin/plugin.json`、`.claude-plugin/marketplace.json`、`.antigravity-plugin/plugin.json`（`suggestedPrompts`）与 `.codex-plugin/plugin.json`（`interface.defaultPrompt`），版本号保持与其他清单一致，不动 `package.json` 的零运行依赖与可选 peerDependencies。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：`go test -race -count=1 . ./internal ./internal/adapter/outbound/storage/settings ./internal/adapter/inbound/cli ./internal/adapter/outbound/i18n -run "TestRootPiEmbed|TestPiWireStandaloneBinaryExtractsEmbeddedPackageOffline|TestASTArchitectureBoundaries|TestUnifiedSkillAndPluginManifests|TestCodex|TestFiveLanguage|TestFiveLocale" && node --test adapters/pi/__tests__/state_and_manifest.test.ts && python3 scripts/bump-version.py --verify-sync && claude plugin validate . && claude plugin validate .claude-plugin/marketplace.json && agy plugin validate . --strict && go vet ./...`
   预期：全部 Go/TS 门禁、离线提取检查、版本同步检查、官方插件校验与 `go vet` 全绿（随后进入收尾询问门，经用户确认后再执行全量测试、`lifecycle_commands_e2e.test.ts` 与 `make build-all` 六平台发布前构建门禁）。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T08): update unified SKILL.md with resume flow and sync four-host plugin manifests"`
 
-红转绿记录：[执行时填写]
+红转绿记录：先行红绿 | `TestUnifiedSkillAndPluginManifestsV2LifecycleParity`（及既有多端契约/五语/内嵌/提取/架构门禁） | 红：编译通过，0 passed / 1 failed（旧 `SKILL.md` 缺 v2 无头引擎与 `--resume` 契约，`.antigravity-plugin`/`.codex-plugin`/`.claude-plugin` 清单未同步） | 绿：Go 26 passed in 5 packages（`-race`）+ TS `state_and_manifest.test.ts` 2 pass / 0 fail + `bump-version.py --verify-sync`（`1.0.0`）+ `claude plugin validate .` + `claude plugin validate .claude-plugin/marketplace.json` + `agy plugin validate . --strict`（仅既有无图标/logo 提示）+ `go vet ./...` 零告警
 
 ---
 
@@ -1000,3 +1000,7 @@
 - **收尾预先决定**：做完再问。
 - **偏差与任务外发现**：
   - T01（小偏差）：`paths.parseLockPID` 增加可选 `pid=` 前缀剥离以与 `scripts/ensure-binary.{sh,ps1}` 写入的 `pid=<PID>` 锁令牌精确互操作；`ProbePIDLiveness` 直接在 `paths.go` 转发已有包内变量 `pidProbeFn`（无需改动 `lock_unix.go`/`lock_windows.go`）。
+  - T03（小偏差）：新增共享辅助文件 `internal/adapter/outbound/storage/paths/manifest_leaf.go`（`ResolveCanonicalTarget`、`OpenPinnedRoot`、`WriteFilePinned`、`RemoveFilePinned`、`IsSafeManifestRelPath`、`CleanManifestOwnedDir`）供 `settings`、`cache`、`paths` 复用，避免重复实现与导入环。
+  - T05（小偏差）：`paths.SweepOrphans` 在 `sync-state/` 保留 `.stub-*` 前缀匹配但改为归属叶清理（仅删普通非符号链接 `open`/`xdg-open` 并仅在为空时删目录），以在不修改既有已提交断言 `sweeper_test.go:271`（`.stub-abc`）的前提下满足安全叶清理要求；Windows 运行中二进制占用默认谓词直接在 `paths/uninstall_cleaner.go` 以 `runtime.GOOS == "windows"` + `syscall.Errno(32|33)` 实现，无需新增额外平台文件。
+  - T06（小偏差）：`app.UninstallService` 增加可选测试钩子 `SetBeforeLockHook(func())`，用于无竞态抖动地覆盖「无锁预检后、持 `L1a LOCK_EX` 前日志 `runId` 被并发替换」的锁内复核路径。
+  - T08（任务外发现）：`claude plugin validate .` 与 `agy plugin validate . --strict` 均报既有可选图标/logo 缺失提示（`ICON_MISSING` / `no logo`），均通过校验且不在本计划范围。
