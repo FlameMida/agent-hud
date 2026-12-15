@@ -442,7 +442,7 @@ func (m *BinaryManager) InstallToStable(ctx context.Context, version string, env
 		return res, err
 	}
 	if runtime.GOOS != "windows" {
-		if err := os.Chmod(tmpBin, 0o755); err != nil {
+		if err := os.Chmod(tmpBin, 0o755); err != nil { //nolint:gosec // G302: installed CLI binary requires executable 0755 permissions
 			_ = os.Remove(tmpBin)
 			res.Action = "failed"
 			res.Reason = "chmod_failed"

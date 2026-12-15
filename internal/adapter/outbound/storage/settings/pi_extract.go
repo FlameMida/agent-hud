@@ -116,10 +116,10 @@ func EnsureEmbeddedPiPackage(dataDir string, fsys fs.FS, version string) (pkgDir
 
 	for _, rel := range relPaths {
 		dst := filepath.Join(stageDir, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
 			return "", false, fmt.Errorf("mkdir for %s: %w", rel, err)
 		}
-		if err := os.WriteFile(dst, expectedFiles[rel], 0o644); err != nil {
+		if err := os.WriteFile(dst, expectedFiles[rel], 0o600); err != nil {
 			return "", false, fmt.Errorf("write staged %s: %w", rel, err)
 		}
 		writtenStageFiles = append(writtenStageFiles, rel)
@@ -206,7 +206,7 @@ func cleanupPrevPiPackageDir(prevDir, activePkgDir string, expectedDigests map[s
 			if _, err := os.Lstat(dst); err == nil {
 				continue
 			}
-			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
 				continue
 			}
 			_ = os.Rename(src, dst)

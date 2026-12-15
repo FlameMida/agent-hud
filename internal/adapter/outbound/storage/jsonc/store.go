@@ -50,9 +50,9 @@ type fileFingerprint struct {
 }
 
 type readFileSnap struct {
-	fp   fileFingerprint
-	raw  []byte
-	err  error
+	fp  fileFingerprint
+	raw []byte
+	err error
 }
 
 type effectiveCacheKey struct {

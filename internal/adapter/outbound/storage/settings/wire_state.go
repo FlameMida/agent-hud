@@ -90,15 +90,6 @@ func (s *JSONSettingsStore) writeWireStateUnlocked(rec WireStateRecord) error {
 	return s.writeAtomic(p, encoded, 0o600)
 }
 
-func (s *JSONSettingsStore) writeWireState(rec WireStateRecord) error {
-	unlock, err := s.acquireWireStateLock(rec.Host)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	return s.writeWireStateUnlocked(rec)
-}
-
 // mergeWireState locks <DataDir>/wire-state/<host>.lock, reads any existing record,
 // applies fn to preserve unrelated fields (such as skill ownership/opt-out), and writes atomically.
 func (s *JSONSettingsStore) mergeWireState(host string, fn func(*WireStateRecord)) error {

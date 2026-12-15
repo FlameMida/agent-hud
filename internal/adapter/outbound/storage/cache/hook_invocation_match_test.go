@@ -95,10 +95,10 @@ func TestHookStoreCommitMatchedInvocationsBatch2To66ProtectsZeroAndSealsPermanen
 	// Step-range matching [S_k, S_{k+1}) + open-upper-bound time guard [StartedAtMs-1000, EndedAtMs+5000]
 	// rejects ambiguous multi-step intervals, out-of-window steps, and errored invocations.
 	invWindows := []hud.AgyInvocationWindow{
-		{InvocationNum: 0, InitialNumSteps: 0, StartedAtMs: 10_000, EndedAtMs: 14_000}, // [0, 3) -> step 1 unique match!
-		{InvocationNum: 1, InitialNumSteps: 3, StartedAtMs: 20_000, EndedAtMs: 25_000}, // [3, 6) -> steps 3 & 4 ambiguous -> discard!
+		{InvocationNum: 0, InitialNumSteps: 0, StartedAtMs: 10_000, EndedAtMs: 14_000},                 // [0, 3) -> step 1 unique match!
+		{InvocationNum: 1, InitialNumSteps: 3, StartedAtMs: 20_000, EndedAtMs: 25_000},                 // [3, 6) -> steps 3 & 4 ambiguous -> discard!
 		{InvocationNum: 2, InitialNumSteps: 6, StartedAtMs: 30_000, EndedAtMs: 32_000, HasError: true}, // errored -> discard!
-		{InvocationNum: 3, InitialNumSteps: 8, StartedAtMs: 40_000, EndedAtMs: 44_000}, // open upper bound >= 8 -> time guard [39000, 49000]
+		{InvocationNum: 3, InitialNumSteps: 8, StartedAtMs: 40_000, EndedAtMs: 44_000},                 // open upper bound >= 8 -> time guard [39000, 49000]
 	}
 	steps := []hud.AgyStepObservation{
 		{StepIndex: 1, HasStepIndex: true, OutputTokens: 400, TimestampMs: 13_500},

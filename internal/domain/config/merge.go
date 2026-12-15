@@ -11,9 +11,9 @@ type SecurityWarning struct {
 }
 
 const (
-	blockedCustomCmdReason       = "workspace .agent-hud.jsonc cannot define or override customSegments executable commands"
-	blockedRelaxOfflineReason    = "workspace .agent-hud.jsonc cannot relax global offline mode"
-	blockedRelaxPricingReason    = "workspace .agent-hud.jsonc cannot re-enable globally disabled pricing.autoRefresh"
+	blockedCustomCmdReason        = "workspace .agent-hud.jsonc cannot define or override customSegments executable commands"
+	blockedRelaxOfflineReason     = "workspace .agent-hud.jsonc cannot relax global offline mode"
+	blockedRelaxPricingReason     = "workspace .agent-hud.jsonc cannot re-enable globally disabled pricing.autoRefresh"
 	blockedRelaxAgyAutoSyncReason = "workspace .agent-hud.jsonc cannot re-enable globally disabled quota.agyAutoSync"
 )
 

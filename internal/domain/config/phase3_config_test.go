@@ -230,9 +230,9 @@ func TestLayoutAndPathValidationMergeDiffZeroPreservation(t *testing.T) {
 	}
 	ops := config.DiffProfile(config.Profile{}, draft)
 	wantOps := map[string]any{
-		"/layout/paddingLeft":              0,
-		"/layout/paddingTop":               0,
-		"/layout/rowGap":                   0,
+		"/layout/paddingLeft":                 0,
+		"/layout/paddingTop":                  0,
+		"/layout/rowGap":                      0,
 		"/hostOverrides/pi/layout/paddingTop": 0,
 	}
 	for ptr, wantVal := range wantOps {

@@ -53,13 +53,13 @@ type WizardModel struct {
 	// Bound form values
 	globalBaseline config.Profile // inherited existing global baseline (layout/theme/etc.) for live preview parity
 	localeVal      string
-	hudLocaleVal  string
-	presetVal     string
-	valueFmtVal   string
-	barStyleVal   string
-	iconsVal      string
-	currencyVal   string
-	selectedHosts []string
+	hudLocaleVal   string
+	presetVal      string
+	valueFmtVal    string
+	barStyleVal    string
+	iconsVal       string
+	currencyVal    string
+	selectedHosts  []string
 
 	// Embedded Huh v2 form + live preview
 	form       *huh.Form
@@ -648,7 +648,7 @@ func (m *WizardModel) View() tea.View {
 	if activeStepIdx < 0 || activeStepIdx >= len(stepKeys) {
 		activeStepIdx = 0
 	}
-	activeStepLbl := tText(tr, loc, stepKeys[activeStepIdx], fmt.Sprintf("Step %d", activeStepIdx+1))
+	activeStepLbl := tText(tr, loc, stepKeys[activeStepIdx], fmt.Sprintf("Step %d", activeStepIdx+1)) //nolint:gosec // G602: activeStepIdx is clamped to [0, len(stepKeys)) above
 	var stepper string
 	if w < 24 {
 		stepper = clipLineVisible(m.styles.ChipActive.Render(truncateVisible(activeStepLbl, maxInt(1, w-2))), w)

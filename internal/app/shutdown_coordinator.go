@@ -104,7 +104,7 @@ func RunShutdownCoordinatorWithResult(
 
 	availBefore := func(cLimit, rLimit time.Time) time.Duration {
 		ca := cLimit.Sub(nowFn())
-		ra := rLimit.Sub(time.Now())
+		ra := time.Until(rLimit)
 		if ra < ca {
 			return ra
 		}

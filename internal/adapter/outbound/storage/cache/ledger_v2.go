@@ -217,7 +217,13 @@ func mulDivFloor(a, b, denom int64) int64 {
 		return 0
 	}
 	hi, lo := bits.Mul64(uint64(a), uint64(b))
+	if hi >= uint64(denom) {
+		return math.MaxInt64
+	}
 	q, _ := bits.Div64(hi, lo, uint64(denom))
+	if q > math.MaxInt64 {
+		return math.MaxInt64
+	}
 	return int64(q)
 }
 
@@ -566,7 +572,6 @@ func applyProportionalActiveReduction(p *ledgerV2Payload, sess *sessionRecordV2,
 			add = rem
 		}
 		cutPruned += add
-		rem -= add
 	}
 
 	sess.PrunedHistoricalNano -= cutPruned

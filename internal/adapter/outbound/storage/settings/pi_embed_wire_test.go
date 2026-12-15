@@ -69,7 +69,8 @@ func TestPiWireStandaloneBinaryExtractsEmbeddedPackageOffline(t *testing.T) {
 	if strings.Contains(string(raw), "npm:agent-hud") {
 		t.Fatalf("settings.json unexpectedly contains npm:agent-hud:\n%s", string(raw))
 	}
-	if !strings.Contains(string(raw), wantPkgDir) {
+	encodedWant, _ := json.Marshal(wantPkgDir)
+	if !strings.Contains(string(raw), string(encodedWant)) {
 		t.Fatalf("settings.json missing %q:\n%s", wantPkgDir, string(raw))
 	}
 

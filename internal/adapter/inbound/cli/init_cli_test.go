@@ -205,7 +205,12 @@ func TestCLIInitDetectReadOnlyBinaryShadowingAndPathGuidance(t *testing.T) {
 			t.Fatalf("binary.%s = (%v, exists=%v), want explicit false", k, v, exists)
 		}
 	}
-	if g, _ := binMap["pathGuidance"].(string); !strings.Contains(g, ".zshrc") {
+	g, _ := binMap["pathGuidance"].(string)
+	if runtime.GOOS == "windows" {
+		if !strings.Contains(g, "$env:Path") {
+			t.Fatalf("expected PowerShell pathGuidance, got %q", g)
+		}
+	} else if !strings.Contains(g, ".zshrc") {
 		t.Fatalf("expected zsh pathGuidance, got %q", g)
 	}
 	cfgMap, _ := raw["config"].(map[string]any)

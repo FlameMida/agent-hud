@@ -25,12 +25,11 @@ type stubCatalogStore struct {
 	ok  bool
 }
 
-func (s *stubCatalogStore) Load() (pricing.Catalog, bool)               { return s.cat, s.ok }
-func (s *stubCatalogStore) Save(cat pricing.Catalog) error              { s.cat = cat; s.ok = true; return nil }
-func (s *stubCatalogStore) IsStale(_ time.Time, _ int) bool             { return false }
+func (s *stubCatalogStore) Load() (pricing.Catalog, bool)   { return s.cat, s.ok }
+func (s *stubCatalogStore) Save(cat pricing.Catalog) error  { s.cat = cat; s.ok = true; return nil }
+func (s *stubCatalogStore) IsStale(_ time.Time, _ int) bool { return false }
 
-func f64Ptr(v float64) *float64 { return &v }
-func i64Ptr(v int64) *int64     { return &v }
+func i64Ptr(v int64) *int64 { return &v }
 
 func TestCostResolverAntiRetroactiveDecoupledWindowAndPiAncestryRules(t *testing.T) {
 	t.Run("anti-retroactive 10-dim lock-in after catalog price change", func(t *testing.T) {

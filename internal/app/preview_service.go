@@ -273,10 +273,11 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 		TTFTMs:            1200,
 		TTFTProvenance:    hud.SpeedProvenanceMeasured,
 	}
-	if hostID == "agy" || hostID == "codex" {
+	switch hostID {
+	case "agy", "codex":
 		speedSample.TTFTMs = 0
 		speedSample.TTFTProvenance = hud.SpeedProvenanceUnavailable
-	} else if hostID == "claude" {
+	case "claude":
 		speedSample.TTFTProvenance = hud.SpeedProvenanceEstimated
 	}
 	return hud.CanonicalState{

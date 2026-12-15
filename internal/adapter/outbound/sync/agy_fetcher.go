@@ -238,8 +238,8 @@ func (f *AgyQuotaFetcher) createNoOpBrowserStubDir() (string, func()) {
 	}
 	if runtime.GOOS != "windows" {
 		noop := []byte("#!/bin/sh\nexit 0\n")
-		_ = os.WriteFile(filepath.Join(stubDir, "open"), noop, 0o700)
-		_ = os.WriteFile(filepath.Join(stubDir, "xdg-open"), noop, 0o700)
+		_ = os.WriteFile(filepath.Join(stubDir, "open"), noop, 0o700)     //nolint:gosec // G306: executable PATH stub inside 0700 temp directory
+		_ = os.WriteFile(filepath.Join(stubDir, "xdg-open"), noop, 0o700) //nolint:gosec // G306: executable PATH stub inside 0700 temp directory
 	}
 	return stubDir, func() { _ = os.RemoveAll(stubDir) }
 }

@@ -158,10 +158,10 @@ func TestClaudeAndAgyHooksWiringProtectsExistingHooksAndRollsBackOnFailure(t *te
 	}
 
 	env := map[string]string{
-		"HOME":                      tmp,
-		"CLAUDE_CONFIG_DIR":         claudeDir,
+		"HOME":                       tmp,
+		"CLAUDE_CONFIG_DIR":          claudeDir,
 		"ANTIGRAVITY_CLI_CONFIG_DIR": agyDir,
-		"XDG_DATA_HOME":             dataHome,
+		"XDG_DATA_HOME":              dataHome,
 	}
 	store := settings.NewJSONSettingsStore(settings.WithEnv(env))
 	binPath := filepath.Join(dataHome, "agent-hud", "bin", "agent-hud")

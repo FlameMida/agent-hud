@@ -145,9 +145,9 @@ type payload struct {
 	RateLimitObservedAtMs int64             `json:"rate_limit_observed_at_ms"`
 	GatewayHost           string            `json:"gateway_host"`
 
-	Speed       *piSpeedPayload                   `json:"speed"`
-	ModelUsage  map[string]piModelUsagePayload    `json:"model_usage"`
-	BranchProof *hud.PiBranchProof                `json:"branch_proof"`
+	Speed       *piSpeedPayload                `json:"speed"`
+	ModelUsage  map[string]piModelUsagePayload `json:"model_usage"`
+	BranchProof *hud.PiBranchProof             `json:"branch_proof"`
 }
 
 type piSpeedPayload struct {

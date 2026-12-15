@@ -11,8 +11,8 @@ import (
 )
 
 const (
-	maxJSSafeInt  int64 = (1 << 53) - 1 // 9007199254740991
-	maxLinkHrefBytes    = 8192
+	maxJSSafeInt     int64 = (1 << 53) - 1 // 9007199254740991
+	maxLinkHrefBytes       = 8192
 )
 
 var validUiTreeIconNames = map[string]struct{}{

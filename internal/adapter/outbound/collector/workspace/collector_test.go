@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -15,66 +16,68 @@ import (
 
 func TestWorkspaceTrailingSpaceAndAbsCWDCacheIsolation(t *testing.T) {
 	base := t.TempDir()
-	dirSpace := filepath.Join(base, "repo ")
-	dirNoSpace := filepath.Join(base, "repo")
-	if err := os.MkdirAll(dirSpace, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(dirNoSpace, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	// Trailing-space dir has 1 rule file; non-space dir has 2 rule files.
-	if err := os.WriteFile(filepath.Join(dirSpace, "CLAUDE.md"), []byte("# space\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dirNoSpace, "CLAUDE.md"), []byte("# main1\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dirNoSpace, "AGENTS.md"), []byte("# main2\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	if runtime.GOOS != "windows" {
+		dirSpace := filepath.Join(base, "repo ")
+		dirNoSpace := filepath.Join(base, "repo")
+		if err := os.MkdirAll(dirSpace, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(dirNoSpace, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// Trailing-space dir has 1 rule file; non-space dir has 2 rule files.
+		if err := os.WriteFile(filepath.Join(dirSpace, "CLAUDE.md"), []byte("# space\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dirNoSpace, "CLAUDE.md"), []byte("# main1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dirNoSpace, "AGENTS.md"), []byte("# main2\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 
-	fc := cache.NewFileCache(t.TempDir())
-	col := workspace.NewCollector(fc)
+		fc := cache.NewFileCache(t.TempDir())
+		col := workspace.NewCollector(fc)
 
-	// 1. Cold collection must distinguish "repo " (1 rule) vs "repo" (2 rules).
-	stSpace := hud.CanonicalState{Workspace: hud.WorkspaceInfo{CWD: dirSpace}}
-	if err := col.Collect(context.Background(), &stSpace); err != nil {
-		t.Fatalf("Collect(dirSpace): %v", err)
-	}
-	if stSpace.Env == nil || stSpace.Env.RuleFiles != 1 {
-		t.Fatalf("cold dirSpace RuleFiles = %+v, want 1", stSpace.Env)
-	}
+		// 1. Cold collection must distinguish "repo " (1 rule) vs "repo" (2 rules).
+		stSpace := hud.CanonicalState{Workspace: hud.WorkspaceInfo{CWD: dirSpace}}
+		if err := col.Collect(context.Background(), &stSpace); err != nil {
+			t.Fatalf("Collect(dirSpace): %v", err)
+		}
+		if stSpace.Env == nil || stSpace.Env.RuleFiles != 1 {
+			t.Fatalf("cold dirSpace RuleFiles = %+v, want 1", stSpace.Env)
+		}
 
-	stNoSpace := hud.CanonicalState{Workspace: hud.WorkspaceInfo{CWD: dirNoSpace}}
-	if err := col.Collect(context.Background(), &stNoSpace); err != nil {
-		t.Fatalf("Collect(dirNoSpace): %v", err)
-	}
-	if stNoSpace.Env == nil || stNoSpace.Env.RuleFiles != 2 {
-		t.Fatalf("cold dirNoSpace RuleFiles = %+v, want 2", stNoSpace.Env)
-	}
+		stNoSpace := hud.CanonicalState{Workspace: hud.WorkspaceInfo{CWD: dirNoSpace}}
+		if err := col.Collect(context.Background(), &stNoSpace); err != nil {
+			t.Fatalf("Collect(dirNoSpace): %v", err)
+		}
+		if stNoSpace.Env == nil || stNoSpace.Env.RuleFiles != 2 {
+			t.Fatalf("cold dirNoSpace RuleFiles = %+v, want 2", stNoSpace.Env)
+		}
 
-	// 2. SWR warm hits must also keep "repo " and "repo" strictly isolated.
-	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
-	swr := app.NewSWRCoordinator(nil, func() time.Time { return now })
-	t.Cleanup(func() { _ = swr.Close(context.Background()) })
+		// 2. SWR warm hits must also keep "repo " and "repo" strictly isolated.
+		now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+		swr := app.NewSWRCoordinator(nil, func() time.Time { return now })
+		t.Cleanup(func() { _ = swr.Close(context.Background()) })
 
-	res1, ok := swr.Collect(context.Background(), col, hud.CanonicalState{Workspace: hud.WorkspaceInfo{CWD: dirSpace}}, false)
-	if !ok || res1.Env == nil || res1.Env.RuleFiles != 1 {
-		t.Fatalf("SWR cold dirSpace = ok:%v env:%+v, want 1", ok, res1.Env)
-	}
-	res2, ok := swr.Collect(context.Background(), col, hud.CanonicalState{Workspace: hud.WorkspaceInfo{CWD: dirNoSpace}}, false)
-	if !ok || res2.Env == nil || res2.Env.RuleFiles != 2 {
-		t.Fatalf("SWR cold dirNoSpace = ok:%v env:%+v, want 2", ok, res2.Env)
-	}
-	// Warm hit check for both.
-	res1Warm, ok := swr.Collect(context.Background(), col, hud.CanonicalState{Workspace: hud.WorkspaceInfo{CWD: dirSpace}}, true)
-	if !ok || res1Warm.Env == nil || res1Warm.Env.RuleFiles != 1 {
-		t.Fatalf("SWR warm dirSpace = ok:%v env:%+v, want 1", ok, res1Warm.Env)
-	}
-	res2Warm, ok := swr.Collect(context.Background(), col, hud.CanonicalState{Workspace: hud.WorkspaceInfo{CWD: dirNoSpace}}, true)
-	if !ok || res2Warm.Env == nil || res2Warm.Env.RuleFiles != 2 {
-		t.Fatalf("SWR warm dirNoSpace = ok:%v env:%+v, want 2", ok, res2Warm.Env)
+		res1, ok := swr.Collect(context.Background(), col, hud.CanonicalState{Workspace: hud.WorkspaceInfo{CWD: dirSpace}}, false)
+		if !ok || res1.Env == nil || res1.Env.RuleFiles != 1 {
+			t.Fatalf("SWR cold dirSpace = ok:%v env:%+v, want 1", ok, res1.Env)
+		}
+		res2, ok := swr.Collect(context.Background(), col, hud.CanonicalState{Workspace: hud.WorkspaceInfo{CWD: dirNoSpace}}, false)
+		if !ok || res2.Env == nil || res2.Env.RuleFiles != 2 {
+			t.Fatalf("SWR cold dirNoSpace = ok:%v env:%+v, want 2", ok, res2.Env)
+		}
+		// Warm hit check for both.
+		res1Warm, ok := swr.Collect(context.Background(), col, hud.CanonicalState{Workspace: hud.WorkspaceInfo{CWD: dirSpace}}, true)
+		if !ok || res1Warm.Env == nil || res1Warm.Env.RuleFiles != 1 {
+			t.Fatalf("SWR warm dirSpace = ok:%v env:%+v, want 1", ok, res1Warm.Env)
+		}
+		res2Warm, ok := swr.Collect(context.Background(), col, hud.CanonicalState{Workspace: hud.WorkspaceInfo{CWD: dirNoSpace}}, true)
+		if !ok || res2Warm.Env == nil || res2Warm.Env.RuleFiles != 2 {
+			t.Fatalf("SWR warm dirNoSpace = ok:%v env:%+v, want 2", ok, res2Warm.Env)
+		}
 	}
 
 	// 3. Shared FileCache across two working directories using relative CWD="." within 2s TTL must not collide on SHA256(".").

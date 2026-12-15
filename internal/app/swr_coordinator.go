@@ -14,13 +14,13 @@ import (
 )
 
 const (
-	swrMaxEntriesPerDomain       = 64
-	swrIdleEvictAfter            = 10 * time.Minute
-	swrMaxStaleAge               = 60 * time.Second
-	swrBreakerThreshold          = 3
-	swrBreakerCooldown           = 30 * time.Second
-	swrBgProbeTimeout            = 700 * time.Millisecond
-	swrMinPenetrateBudget        = 25 * time.Millisecond
+	swrMaxEntriesPerDomain = 64
+	swrIdleEvictAfter      = 10 * time.Minute
+	swrMaxStaleAge         = 60 * time.Second
+	swrBreakerThreshold    = 3
+	swrBreakerCooldown     = 30 * time.Second
+	swrBgProbeTimeout      = 700 * time.Millisecond
+	swrMinPenetrateBudget  = 25 * time.Millisecond
 )
 
 // SWRCollectOptions controls per-request SWR caching, deferred background refreshes, and file-change penetration.

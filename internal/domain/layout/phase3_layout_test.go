@@ -415,7 +415,7 @@ func TestBuilderFiveLanguages80ColFourBucketsL5bAnd76ColCacheBoundary(t *testing
 	profBound.Metrics.Default.NarrowBarWidth = 20
 	stBound := makeLoadedState(false)
 	stBound.Tokens = &hud.TokenStats{
-		Total: 100,
+		Total:      100,
 		CacheRatio: &hud.MetricRatio{UsedPct: 1, HasPct: true},
 	}
 	irBound := b.Build(stBound, profBound, 80)

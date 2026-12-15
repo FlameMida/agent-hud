@@ -139,7 +139,7 @@ func TestApplyPatchAtomicSetUnsetOptimisticLockCrossScopeConcurrencyAndUndoSafet
 	// (a) Global warn=70 + hostOverrides.codex.thresholds.context.critical=65 rejected.
 	if _, err := store.ApplyPatch(port.ConfigPatchRequest{
 		Set: map[string]string{
-			"thresholds.context.warn":                       "70",
+			"thresholds.context.warn":                         "70",
 			"hostOverrides.codex.thresholds.context.critical": "65",
 		},
 	}); err == nil {
@@ -159,7 +159,7 @@ func TestApplyPatchAtomicSetUnsetOptimisticLockCrossScopeConcurrencyAndUndoSafet
 		Project: false,
 		CWD:     wsDir,
 		Set: map[string]string{
-			"thresholds.context.warn":                       "70",
+			"thresholds.context.warn":                         "70",
 			"hostOverrides.codex.thresholds.context.critical": "65",
 		},
 	}); err == nil {

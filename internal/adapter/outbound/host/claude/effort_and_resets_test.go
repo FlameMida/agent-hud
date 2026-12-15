@@ -67,7 +67,7 @@ func TestClaudeEffortFiveTierChainAndDisabledStop(t *testing.T) {
 	cache := claude.NewSettingsEffortCache()
 	envWithCfg := map[string]string{"CLAUDE_CONFIG_DIR": cfgDir}
 	envWithLevel := map[string]string{
-		"CLAUDE_CONFIG_DIR":       cfgDir,
+		"CLAUDE_CONFIG_DIR":        cfgDir,
 		"CLAUDE_CODE_EFFORT_LEVEL": "xhigh",
 	}
 	boolTrue := true
@@ -112,7 +112,7 @@ func TestClaudeEffortFiveTierChainAndDisabledStop(t *testing.T) {
 	badDir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(badDir, "settings.json"), []byte("{ BROKEN JSON"), 0o600)
 	if got := claude.ResolveEffort("", "", nil, "", map[string]string{
-		"CLAUDE_CONFIG_DIR":       badDir,
+		"CLAUDE_CONFIG_DIR":        badDir,
 		"CLAUDE_CODE_EFFORT_LEVEL": "low",
 	}, "claude-opus-4-6", cache); got != "low" {
 		t.Errorf("corrupt settings.json with env fallback = %q, want low", got)

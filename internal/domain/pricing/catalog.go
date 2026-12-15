@@ -8,19 +8,19 @@ import (
 
 // ModelPrice holds USD per 1M tokens pricing and context metadata for a single model.
 type ModelPrice struct {
-	InputPer1M                  float64 `json:"inputPer1M"`
-	OutputPer1M                 float64 `json:"outputPer1M"`
-	CacheReadPer1M              float64 `json:"cacheReadPer1M"`
-	CacheWrite5mPer1M           float64 `json:"cacheWrite5mPer1M"`
-	CacheWrite1hPer1M           float64 `json:"cacheWrite1hPer1M"`
-	LongContextThreshold        int64   `json:"longContextThreshold,omitempty"`
-	LongContextInputPer1M       float64 `json:"longContextInputPer1M,omitempty"`
-	LongContextOutputPer1M      float64 `json:"longContextOutputPer1M,omitempty"`
-	LongContextCacheReadPer1M   float64 `json:"longContextCacheReadPer1M,omitempty"`
+	InputPer1M                   float64 `json:"inputPer1M"`
+	OutputPer1M                  float64 `json:"outputPer1M"`
+	CacheReadPer1M               float64 `json:"cacheReadPer1M"`
+	CacheWrite5mPer1M            float64 `json:"cacheWrite5mPer1M"`
+	CacheWrite1hPer1M            float64 `json:"cacheWrite1hPer1M"`
+	LongContextThreshold         int64   `json:"longContextThreshold,omitempty"`
+	LongContextInputPer1M        float64 `json:"longContextInputPer1M,omitempty"`
+	LongContextOutputPer1M       float64 `json:"longContextOutputPer1M,omitempty"`
+	LongContextCacheReadPer1M    float64 `json:"longContextCacheReadPer1M,omitempty"`
 	LongContextCacheWrite5mPer1M float64 `json:"longContextCacheWrite5mPer1M,omitempty"`
 	LongContextCacheWrite1hPer1M float64 `json:"longContextCacheWrite1hPer1M,omitempty"`
-	ContextWindow               int64   `json:"contextWindow,omitempty"`
-	MaxOutputTokens             int64   `json:"maxOutputTokens,omitempty"`
+	ContextWindow                int64   `json:"contextWindow,omitempty"`
+	MaxOutputTokens              int64   `json:"maxOutputTokens,omitempty"`
 }
 
 // IsValid reports whether all numeric price fields are finite and non-negative.

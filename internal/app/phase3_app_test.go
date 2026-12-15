@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -79,7 +80,11 @@ func TestRenderServiceRealWidthPiSlotAndRenderFallbackZeroDiskZeroAppLock(t *tes
 	wsSpace := filepath.Join(tmp, "repo ")
 	wsNoSpace := filepath.Join(tmp, "repo")
 	customLocDir := filepath.Join(tmp, "locales")
-	for _, d := range []string{cfgDir, wsA, wsB, wsSpace, wsNoSpace, customLocDir} {
+	dirs := []string{cfgDir, wsA, wsB, wsNoSpace, customLocDir}
+	if runtime.GOOS != "windows" {
+		dirs = append(dirs, wsSpace)
+	}
+	for _, d := range dirs {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -92,11 +97,13 @@ func TestRenderServiceRealWidthPiSlotAndRenderFallbackZeroDiskZeroAppLock(t *tes
 		t.Fatal(err)
 	}
 	// Trailing-space dir sets minimal-mono + paddingLeft=8; non-space dir sets default + paddingLeft=2.
-	if err := os.WriteFile(filepath.Join(wsSpace, ".agent-hud.jsonc"), []byte(`{
+	if runtime.GOOS != "windows" {
+		if err := os.WriteFile(filepath.Join(wsSpace, ".agent-hud.jsonc"), []byte(`{
 		"theme": {"name": "minimal-mono"},
 		"layout": {"paddingLeft": 8}
 	}`), 0o600); err != nil {
-		t.Fatal(err)
+			t.Fatal(err)
+		}
 	}
 	// Custom locale pack that will block during RenderFallback test.
 	if err := os.WriteFile(filepath.Join(customLocDir, "ja.json"), []byte(`{"hud.ctx":"BLOCKED_JA"}`), 0o600); err != nil {
@@ -259,15 +266,17 @@ func TestRenderServiceRealWidthPiSlotAndRenderFallbackZeroDiskZeroAppLock(t *tes
 	}); err != nil {
 		t.Fatalf("Render wsA: %v", err)
 	}
-	// Also warm wsSpace (paddingLeft=8).
-	if _, err := svc.Render(ctx, port.RenderRequest{
-		HostID:       "claude",
-		CWD:          wsSpace,
-		RawStdin:     []byte(`{"cwd":"` + filepath.ToSlash(wsSpace) + `","model":{"display_name":"Opus 4.6"}}`),
-		SkipSnapshot: true,
-		ReadOnly:     true,
-	}); err != nil {
-		t.Fatalf("Render wsSpace: %v", err)
+	// Also warm wsSpace (paddingLeft=8) on POSIX (Win32 strips trailing spaces from directory names).
+	if runtime.GOOS != "windows" {
+		if _, err := svc.Render(ctx, port.RenderRequest{
+			HostID:       "claude",
+			CWD:          wsSpace,
+			RawStdin:     []byte(`{"cwd":"` + filepath.ToSlash(wsSpace) + `","model":{"display_name":"Opus 4.6"}}`),
+			SkipSnapshot: true,
+			ReadOnly:     true,
+		}); err != nil {
+			t.Fatalf("Render wsSpace: %v", err)
+		}
 	}
 
 	// Verify wsNoSpace does NOT get wsSpace's 8-space indent, and wsB does NOT get wsA's capsule!
@@ -490,7 +499,11 @@ func TestInspectServiceRelativeAbsIdentityHMACAndNoWorkspaceLocale(t *testing.T)
 	sensDirA := filepath.Join(tmp, "a@example.com", "repo")
 	sensDirB := filepath.Join(tmp, "b@example.com", "repo")
 	sensDirSpace := filepath.Join(tmp, "a@example.com", "repo ")
-	for _, d := range []string{cfgDir, cacheDir, sensDirA, sensDirB, sensDirSpace} {
+	sensDirs := []string{cfgDir, cacheDir, sensDirA, sensDirB}
+	if runtime.GOOS != "windows" {
+		sensDirs = append(sensDirs, sensDirSpace)
+	}
+	for _, d := range sensDirs {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -516,9 +529,11 @@ func TestInspectServiceRelativeAbsIdentityHMACAndNoWorkspaceLocale(t *testing.T)
 	_ = os.WriteFile(filepath.Join(sensDirA, "AGENTS.md"), []byte("#2\n"), 0o600)
 	_ = os.WriteFile(filepath.Join(sensDirA, ".agent-hud.jsonc"), []byte(`{"locale":"zh-CN"}`), 0o600)
 
-	// sensDirSpace: git branch feat-space, 1 rule file.
-	initGitRepoWithBranch(t, sensDirSpace, "feat-space")
-	_ = os.WriteFile(filepath.Join(sensDirSpace, "CLAUDE.md"), []byte("#1\n"), 0o600)
+	// sensDirSpace: git branch feat-space, 1 rule file (POSIX only; Win32 strips trailing spaces).
+	if runtime.GOOS != "windows" {
+		initGitRepoWithBranch(t, sensDirSpace, "feat-space")
+		_ = os.WriteFile(filepath.Join(sensDirSpace, "CLAUDE.md"), []byte("#1\n"), 0o600)
+	}
 
 	// sensDirB: workspace locale ja (must NEVER bleed into sensDirA or NoWorkspace inspect!).
 	_ = os.WriteFile(filepath.Join(sensDirB, ".agent-hud.jsonc"), []byte(`{"locale":"ja"}`), 0o600)
@@ -615,23 +630,25 @@ func TestInspectServiceRelativeAbsIdentityHMACAndNoWorkspaceLocale(t *testing.T)
 	}
 
 	// 2. Trailing-space directory sensDirSpace (feat-space, 1 rule) vs sensDirA (main, 2 rules).
-	spaceRaw, _ := json.Marshal(map[string]any{
-		"session_id": "sess-space",
-		"cwd":        sensDirSpace,
-		"model":      map[string]any{"display_name": "Opus 4.6"},
-	})
-	if _, err := renderSvc.Render(ctx, port.RenderRequest{HostID: "claude", CWD: sensDirSpace, RawStdin: spaceRaw}); err != nil {
-		t.Fatalf("Render sensDirSpace: %v", err)
-	}
-	repSpace, err := inspectSvc.Inspect(ctx, port.InspectRequest{HostID: "claude", SessionID: "sess-space", CWD: sensDirSpace})
-	if err != nil {
-		t.Fatalf("Inspect sensDirSpace: %v", err)
-	}
-	if repSpace.State.Git == nil || repSpace.State.Git.Branch != "feat-space" {
-		t.Fatalf("Inspect sensDirSpace branch = %+v, want feat-space", repSpace.State.Git)
-	}
-	if repSpace.State.Env == nil || repSpace.State.Env.RuleFiles != 1 {
-		t.Fatalf("Inspect sensDirSpace RuleFiles = %+v, want 1", repSpace.State.Env)
+	if runtime.GOOS != "windows" {
+		spaceRaw, _ := json.Marshal(map[string]any{
+			"session_id": "sess-space",
+			"cwd":        sensDirSpace,
+			"model":      map[string]any{"display_name": "Opus 4.6"},
+		})
+		if _, err := renderSvc.Render(ctx, port.RenderRequest{HostID: "claude", CWD: sensDirSpace, RawStdin: spaceRaw}); err != nil {
+			t.Fatalf("Render sensDirSpace: %v", err)
+		}
+		repSpace, err := inspectSvc.Inspect(ctx, port.InspectRequest{HostID: "claude", SessionID: "sess-space", CWD: sensDirSpace})
+		if err != nil {
+			t.Fatalf("Inspect sensDirSpace: %v", err)
+		}
+		if repSpace.State.Git == nil || repSpace.State.Git.Branch != "feat-space" {
+			t.Fatalf("Inspect sensDirSpace branch = %+v, want feat-space", repSpace.State.Git)
+		}
+		if repSpace.State.Env == nil || repSpace.State.Env.RuleFiles != 1 {
+			t.Fatalf("Inspect sensDirSpace RuleFiles = %+v, want 1", repSpace.State.Env)
+		}
 	}
 
 	// 3. Two instances sharing cacheDir starting at projA (1 rule) & projB (2 rules + locale=ja) rendering CWD=".".

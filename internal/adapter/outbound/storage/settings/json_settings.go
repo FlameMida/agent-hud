@@ -131,9 +131,10 @@ func (s *JSONSettingsStore) Inspect(host string) (port.HostWireStatus, error) {
 	var agyHooksParseErr error
 	var agyHooksRawEntry json.RawMessage
 	var agyHooksRawFile []byte
-	if h == "claude" {
+	switch h {
+	case "claude":
 		st.HooksPath = sp
-	} else if h == "agy" {
+	case "agy":
 		if hp, hErr := s.AgyHooksPath(); hErr == nil {
 			st.HooksPath = hp
 			if rawH, rErr := os.ReadFile(hp); rErr == nil {

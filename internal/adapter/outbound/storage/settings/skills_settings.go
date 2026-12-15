@@ -155,7 +155,7 @@ func (s *JSONSettingsStore) classifySkillReadOnly(host string, rec WireStateReco
 		return skillFile, "error", cErr.Error()
 	}
 	liveSHA := sha256HexBytes(raw)
-	if !(hasRec && rec.SkillManaged && sameCanonicalPath(rec.SkillPath, resolved) && rec.SkillSHA256 == liveSHA) {
+	if !hasRec || !rec.SkillManaged || !sameCanonicalPath(rec.SkillPath, resolved) || rec.SkillSHA256 != liveSHA {
 		return skillFile, "foreign_preserved", ""
 	}
 	_, embSHA, eErr := s.embeddedSkillBytes()

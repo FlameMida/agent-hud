@@ -237,17 +237,17 @@ type HookActiveAgent struct {
 
 // HookSessionState is the per-session atomic sidecar persisted under <cacheDir>/hooks/.
 type HookSessionState struct {
-	SchemaVersion    int                   `json:"schemaVersion"`
-	HostID           string                `json:"hostId"`
-	SessionID        string                `json:"sessionId"`
-	UpdatedAtUnixMs  int64                 `json:"updatedAtUnixMs"`
-	ActiveTools      []hud.ToolChip        `json:"activeTools,omitempty"`
-	ActiveAgents     []HookActiveAgent     `json:"activeAgents,omitempty"`
-	CompletedEvents  []HookCompletedRecord `json:"completedEvents,omitempty"`
-	Tombstones       map[string]int64      `json:"tombstones,omitempty"`
-	PendingConfirm   bool                  `json:"pendingConfirm,omitempty"`
-	PendingConfirmAt int64                 `json:"pendingConfirmAtUnixMs,omitempty"`
-	ToolsCompleted   int                   `json:"toolsCompleted,omitempty"`
+	SchemaVersion        int                    `json:"schemaVersion"`
+	HostID               string                 `json:"hostId"`
+	SessionID            string                 `json:"sessionId"`
+	UpdatedAtUnixMs      int64                  `json:"updatedAtUnixMs"`
+	ActiveTools          []hud.ToolChip         `json:"activeTools,omitempty"`
+	ActiveAgents         []HookActiveAgent      `json:"activeAgents,omitempty"`
+	CompletedEvents      []HookCompletedRecord  `json:"completedEvents,omitempty"`
+	Tombstones           map[string]int64       `json:"tombstones,omitempty"`
+	PendingConfirm       bool                   `json:"pendingConfirm,omitempty"`
+	PendingConfirmAt     int64                  `json:"pendingConfirmAtUnixMs,omitempty"`
+	ToolsCompleted       int                    `json:"toolsCompleted,omitempty"`
 	MCPCompleted         int                    `json:"mcpCompleted,omitempty"`
 	MCPErrors            int                    `json:"mcpErrors,omitempty"`
 	AgentsCompleted      int                    `json:"agentsCompleted,omitempty"`

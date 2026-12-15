@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -86,11 +87,18 @@ func shortTempDir(t *testing.T) string {
 	return dir
 }
 
+func testShutdownEndpoint(tmp, name string) string {
+	if runtime.GOOS == "windows" {
+		return fmt.Sprintf(`\\.\pipe\ahud-sd-%s-%d-%d`, name, os.Getpid(), time.Now().UnixNano())
+	}
+	return filepath.Join(tmp, name+".sock")
+}
+
 func TestDaemonShutdownCapabilityACKBeforeExitAndSemverArbitration(t *testing.T) {
 	tmp := shortTempDir(t)
 
 	// 1. Old daemon 1.5.0 with "shutdown" capability + client 2.0.0 -> graceful shutdown, ACK before exit, Ledger.Flush called!
-	sock1 := filepath.Join(tmp, "d1.sock")
+	sock1 := testShutdownEndpoint(tmp, "d1")
 	cache1 := filepath.Join(tmp, "c1")
 	ledger1 := &spyShutdownLedger{}
 	rend1 := &metaStubRenderer{out: []byte("OK\n"), expiryMs: 105000}
@@ -158,7 +166,7 @@ func TestDaemonShutdownCapabilityACKBeforeExitAndSemverArbitration(t *testing.T)
 	}
 
 	// 2. Newer daemon 2.1.0 + older client 2.0.0 -> MUST skip and leave 2.1.0 running!
-	sock2 := filepath.Join(tmp, "d2.sock")
+	sock2 := testShutdownEndpoint(tmp, "d2")
 	cache2 := filepath.Join(tmp, "c2")
 	cancel2, done2 := startTestDaemonServer(t, sock2, cache2, "2.1.0", nil, rend1)
 	defer func() {
@@ -177,7 +185,7 @@ func TestDaemonShutdownCapabilityACKBeforeExitAndSemverArbitration(t *testing.T)
 	}
 
 	// 3. Incomparable version ("dev") -> MUST skip without killing!
-	sock3 := filepath.Join(tmp, "d3.sock")
+	sock3 := testShutdownEndpoint(tmp, "d3")
 	cache3 := filepath.Join(tmp, "c3")
 	cancel3, done3 := startTestDaemonServer(t, sock3, cache3, "dev", nil, rend1)
 	defer func() {

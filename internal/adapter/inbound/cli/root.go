@@ -61,29 +61,29 @@ var Version = "1.0.0"
 
 // Deps holds explicitly injected use cases for the CLI inbound adapter.
 type Deps struct {
-	Render        port.RenderUseCase
-	Preview       port.PreviewUseCase
-	Config          port.ConfigUseCase
-	Init            port.InitUseCase
-	Uninstall       port.UninstallUseCase
-	Doctor          port.DoctorUseCase
-	Repair          port.RepairUseCase
-	Wire            port.WireUseCase
-	Inspect         port.InspectUseCase
-	Sync            port.SyncUseCase
-	BinaryInstaller port.BinaryInstaller
-	Translator      port.Translator
-	ConfigStore   port.ConfigStore
-	Ledger        port.LedgerStore
-	CostState     port.CostStateStore
+	Render            port.RenderUseCase
+	Preview           port.PreviewUseCase
+	Config            port.ConfigUseCase
+	Init              port.InitUseCase
+	Uninstall         port.UninstallUseCase
+	Doctor            port.DoctorUseCase
+	Repair            port.RepairUseCase
+	Wire              port.WireUseCase
+	Inspect           port.InspectUseCase
+	Sync              port.SyncUseCase
+	BinaryInstaller   port.BinaryInstaller
+	Translator        port.Translator
+	ConfigStore       port.ConfigStore
+	Ledger            port.LedgerStore
+	CostState         port.CostStateStore
 	SWRFlusher        port.Flusher
 	QueueFlushers     []port.Flusher
 	Flushers          []port.Flusher
 	PersistenceErrors port.PersistenceErrorRecorder
-	IsTTY         func(in io.Reader, out io.Writer) bool
-	RunStudio     func(ctx context.Context, deps tui.Deps, opts tui.StudioOptions, in io.Reader, out io.Writer) (bool, error)
-	RunWizard     func(ctx context.Context, deps tui.Deps, opts tui.WizardOptions, in io.Reader, out io.Writer) (tui.WizardResult, error)
-	RunInspect    func(ctx context.Context, deps tui.Deps, opts tui.InspectOptions, in io.Reader, out io.Writer) error
+	IsTTY             func(in io.Reader, out io.Writer) bool
+	RunStudio         func(ctx context.Context, deps tui.Deps, opts tui.StudioOptions, in io.Reader, out io.Writer) (bool, error)
+	RunWizard         func(ctx context.Context, deps tui.Deps, opts tui.WizardOptions, in io.Reader, out io.Writer) (tui.WizardResult, error)
+	RunInspect        func(ctx context.Context, deps tui.Deps, opts tui.InspectOptions, in io.Reader, out io.Writer) error
 }
 
 // Runner dispatches agent-hud CLI subcommands.
@@ -97,21 +97,21 @@ func NewRunner(deps Deps) *Runner {
 }
 
 type renderPipeline struct {
-	cfgStore       *jsonc.Store
-	fileCache      *cache.FileCache
-	ledger         *cache.CostLedger
-	costState      *cache.CostStateStore
-	pricingCatalog *pricingadapter.CatalogStore
-	costResolver   *app.CostResolver
-	quotaSnap      *cache.QuotaSnapshotStore
-	sessionSnap    port.SessionSnapshotStore
-	hookStore      *cache.HookEventStore
-	collectors     []port.Collector
-	renderSvc      *app.RenderService
-	builder        *layout.Builder
-	emitter        port.TargetEmitter
-	uiEmitter      port.TargetEmitter
-	tr             port.Translator
+	cfgStore          *jsonc.Store
+	fileCache         *cache.FileCache
+	ledger            *cache.CostLedger
+	costState         *cache.CostStateStore
+	pricingCatalog    *pricingadapter.CatalogStore
+	costResolver      *app.CostResolver
+	quotaSnap         *cache.QuotaSnapshotStore
+	sessionSnap       port.SessionSnapshotStore
+	hookStore         *cache.HookEventStore
+	collectors        []port.Collector
+	renderSvc         *app.RenderService
+	builder           *layout.Builder
+	emitter           port.TargetEmitter
+	uiEmitter         port.TargetEmitter
+	tr                port.Translator
 	swrFlusher        port.Flusher
 	queueFlushers     []port.Flusher
 	flushers          []port.Flusher
@@ -339,8 +339,8 @@ func NewDefaultRunner(env map[string]string) *Runner {
 	syncSvc := app.NewSyncService(p.cfgStore, p.pricingCatalog, pricingFetcher, syncStateStore, p.quotaSnap, agyFetcher, time.Now)
 
 	return NewRunner(Deps{
-		Render:        p.renderSvc,
-		Preview:       previewSvc,
+		Render:          p.renderSvc,
+		Preview:         previewSvc,
 		Config:          configSvc,
 		Init:            initSvc,
 		Uninstall:       uninstallSvc,
@@ -351,16 +351,16 @@ func NewDefaultRunner(env map[string]string) *Runner {
 		Sync:            syncSvc,
 		BinaryInstaller: binMgr,
 		Translator:      p.tr,
-		ConfigStore:   p.cfgStore,
-		Ledger:        p.ledger,
-		CostState:     p.costState,
-		SWRFlusher:    p.swrFlusher,
-		QueueFlushers: p.queueFlushers,
-		Flushers:      p.flushers,
-		IsTTY:         isInteractiveTTY,
-		RunStudio:     tui.RunStudio,
-		RunWizard:     tui.RunWizard,
-		RunInspect:    tui.RunInspect,
+		ConfigStore:     p.cfgStore,
+		Ledger:          p.ledger,
+		CostState:       p.costState,
+		SWRFlusher:      p.swrFlusher,
+		QueueFlushers:   p.queueFlushers,
+		Flushers:        p.flushers,
+		IsTTY:           isInteractiveTTY,
+		RunStudio:       tui.RunStudio,
+		RunWizard:       tui.RunWizard,
+		RunInspect:      tui.RunInspect,
 	})
 }
 
@@ -369,11 +369,11 @@ func NewDefaultRunner(env map[string]string) *Runner {
 func newFastRenderRunner(env map[string]string, singleHost string, longLived bool) *Runner {
 	p := buildRenderPipeline(env, singleHost, longLived)
 	return NewRunner(Deps{
-		Render:        p.renderSvc,
-		Translator:    p.tr,
-		ConfigStore:   p.cfgStore,
-		Ledger:        p.ledger,
-		CostState:     p.costState,
+		Render:            p.renderSvc,
+		Translator:        p.tr,
+		ConfigStore:       p.cfgStore,
+		Ledger:            p.ledger,
+		CostState:         p.costState,
 		SWRFlusher:        p.swrFlusher,
 		QueueFlushers:     p.queueFlushers,
 		Flushers:          p.flushers,

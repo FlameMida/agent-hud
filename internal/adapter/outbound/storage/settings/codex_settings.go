@@ -1364,12 +1364,12 @@ func scanMatchingClose(s string, start int, openCh, closeCh byte) int {
 			inSQ = true
 			continue
 		}
-		if ch == '#' {
+		switch ch {
+		case '#':
 			return -1
-		}
-		if ch == openCh {
+		case openCh:
 			depth++
-		} else if ch == closeCh {
+		case closeCh:
 			depth--
 			if depth == 0 {
 				return i
@@ -1573,11 +1573,12 @@ func stripTomlTrailingComment(s string) string {
 			}
 			continue
 		}
-		if ch == '"' {
+		switch ch {
+		case '"':
 			inDQ = true
-		} else if ch == '\'' {
+		case '\'':
 			inSQ = true
-		} else if ch == '#' {
+		case '#':
 			return strings.TrimSpace(s[:i])
 		}
 	}
@@ -1747,15 +1748,7 @@ func parseTomlBasicString(quoted string) (string, bool) {
 }
 
 func equalPath(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
+	return slices.Equal(a, b)
 }
 
 func hasPathPrefix(full, prefix []string) bool {

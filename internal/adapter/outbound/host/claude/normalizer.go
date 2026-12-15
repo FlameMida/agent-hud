@@ -77,8 +77,8 @@ type payload struct {
 		Thinking    string `json:"thinking"`
 		FastMode    bool   `json:"fast_mode"`
 	} `json:"model"`
-	Effort   *effortField   `json:"effort"`
-	Thinking *thinkingField `json:"thinking"`
+	Effort    *effortField   `json:"effort"`
+	Thinking  *thinkingField `json:"thinking"`
 	Workspace struct {
 		CurrentDir string   `json:"current_dir"`
 		ProjectDir string   `json:"project_dir"`
@@ -291,10 +291,11 @@ func (n *Normalizer) normalize(rawStdin []byte, env map[string]string, allowDisk
 		effortSource = "stdin"
 	default:
 		effState, effTok := ResolveEffortChain(stdinEffort, stdinThinking, thinkingEnabled, "", env, p.Model.ID, settingsCache)
-		if effState == hud.EffortDisabled {
+		switch effState {
+		case hud.EffortDisabled:
 			explicitDisabled = true
 			effortSource = "fallback"
-		} else if effState == hud.EffortSet {
+		case hud.EffortSet:
 			effortVal = effTok
 			effortSource = "fallback"
 		}

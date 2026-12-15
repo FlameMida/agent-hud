@@ -136,11 +136,11 @@ func TestInspectZeroDiskWritesParityWithRenderAndZeroSensitiveLeakage(t *testing
 	// Inject sensitive payloads into persisted snapshots (multi-session list + primary session)
 	// including plaintext email, Bearer secret, sk-livekey, 64-hex AccountEmailHash, and agy-0123456789ab.
 	const (
-		secretEmail      = "user@corp.com"
-		secretBearer     = "Bearer sk-secret123"
-		secretAPIKey     = "sk-livekey999999"
-		secretAgyScope   = "agy-0123456789ab"
-		secretEmailHash  = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
+		secretEmail     = "user@corp.com"
+		secretBearer    = "Bearer sk-secret123"
+		secretAPIKey    = "sk-livekey999999"
+		secretAgyScope  = "agy-0123456789ab"
+		secretEmailHash = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
 	)
 
 	loadedSnap, ok := sessionSnap.LoadLatest("claude", "sess-inspect-1")

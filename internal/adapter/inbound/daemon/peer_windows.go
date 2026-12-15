@@ -14,8 +14,8 @@ import (
 )
 
 var (
-	modKernel32                 = windows.NewLazySystemDLL("kernel32.dll")
-	procGetNamedPipeServerPID   = modKernel32.NewProc("GetNamedPipeServerProcessId")
+	modKernel32               = windows.NewLazySystemDLL("kernel32.dll")
+	procGetNamedPipeServerPID = modKernel32.NewProc("GetNamedPipeServerProcessId")
 )
 
 func inspectPeerCredentials(conn net.Conn) (peerCredentials, error) {

@@ -22,8 +22,8 @@ import (
 	"github.com/FlameMida/agent-hud/internal/app"
 	"github.com/FlameMida/agent-hud/internal/domain/config"
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
-	domainpricing "github.com/FlameMida/agent-hud/internal/domain/pricing"
 	"github.com/FlameMida/agent-hud/internal/domain/layout"
+	domainpricing "github.com/FlameMida/agent-hud/internal/domain/pricing"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 

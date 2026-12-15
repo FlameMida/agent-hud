@@ -262,7 +262,6 @@ func (s *CostStateStore) Prune(now time.Time) error {
 	type fileRec struct {
 		path      string
 		updatedAt int64
-		protected bool
 	}
 	var evictable []fileRec
 	protectedCount := 0

@@ -20,8 +20,8 @@ type LookupRequest struct {
 // LookupResult reports the resolved pricing vector, provenance, trust tier, and applied multiplier.
 type LookupResult struct {
 	Price      ModelPrice
-	TrustTier  int     // 4 = override / channel_multiplier, 3 = live catalog, 2 = builtin, 0 = unknown
-	Source     string  // "override" | "channel_multiplier" | "catalog" | "builtin" | "unknown"
+	TrustTier  int    // 4 = override / channel_multiplier, 3 = live catalog, 2 = builtin, 0 = unknown
+	Source     string // "override" | "channel_multiplier" | "catalog" | "builtin" | "unknown"
 	Estimated  bool
 	Multiplier float64
 	Found      bool

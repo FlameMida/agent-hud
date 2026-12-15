@@ -259,7 +259,7 @@ type timeoutCollector struct {
 	delay time.Duration
 }
 
-func (c *timeoutCollector) Name() string        { return c.name }
+func (c *timeoutCollector) Name() string         { return c.name }
 func (c *timeoutCollector) RequiredBy() []string { return c.reqBy }
 func (c *timeoutCollector) Collect(ctx context.Context, _ *hud.CanonicalState) error {
 	select {
@@ -278,7 +278,7 @@ type raceTrackingTranscriptCollector struct {
 	holdDelay time.Duration
 }
 
-func (c *raceTrackingTranscriptCollector) Name() string        { return c.inner.Name() }
+func (c *raceTrackingTranscriptCollector) Name() string         { return c.inner.Name() }
 func (c *raceTrackingTranscriptCollector) RequiredBy() []string { return c.inner.RequiredBy() }
 func (c *raceTrackingTranscriptCollector) Collect(ctx context.Context, st *hud.CanonicalState) error {
 	_, err := c.CollectWithStatus(ctx, st)

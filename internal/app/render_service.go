@@ -75,23 +75,23 @@ type configDomainDigester interface {
 
 // RenderService orchestrates host normalization, lazy collector scheduling, layout building, and emission.
 type RenderService struct {
-	hosts            map[string]port.HostNormalizer
-	cfgStore         port.ConfigStore
-	collectors       []port.Collector
-	customRunner     port.CustomSegmentRunner
-	ledger           port.LedgerStore
-	quotaSnap        port.QuotaSnapshotStore
-	sessionSnap      port.SessionSnapshotStore
-	hookStore        port.HookEventStore
-	swr              *SWRCoordinator
-	costResolver     *CostResolver
-	syncTrigger      port.BackgroundSyncTrigger
+	hosts             map[string]port.HostNormalizer
+	cfgStore          port.ConfigStore
+	collectors        []port.Collector
+	customRunner      port.CustomSegmentRunner
+	ledger            port.LedgerStore
+	quotaSnap         port.QuotaSnapshotStore
+	sessionSnap       port.SessionSnapshotStore
+	hookStore         port.HookEventStore
+	swr               *SWRCoordinator
+	costResolver      *CostResolver
+	syncTrigger       port.BackgroundSyncTrigger
 	commitQueue       port.AsyncCommitQueue
 	stagingFactory    func() port.StagingCacheStore
 	persistenceErrors port.PersistenceErrorRecorder
-	builder          *layout.Builder
-	emitter          port.TargetEmitter
-	namedEmitters    map[string]port.TargetEmitter
+	builder           *layout.Builder
+	emitter           port.TargetEmitter
+	namedEmitters     map[string]port.TargetEmitter
 	tr                port.Translator
 	nowFn             func() time.Time
 	profileWriteMu    sync.Mutex
@@ -476,7 +476,7 @@ func (s *RenderService) RenderFallback(req port.RenderRequest) ([]byte, error) {
 		profile, _ = config.PresetProfile("full")
 	}
 
-	var fbTr layout.Translator = s.tr
+	fbTr := s.tr
 	if mt, ok := s.tr.(port.MemoryOnlyTranslator); ok {
 		fbTr = mt.MemoryOnlyView()
 	}
@@ -1314,7 +1314,7 @@ func (s *RenderService) applyQuotaAccessMatrix(
 		// render frame immediately adopts the arbitrated winning buckets.
 		existingBuckets, hasExisting := arbStore.LoadArbitratedState(scopeKey, nowUTC)
 		if !hasExisting && hostID == "claude" && scopeKey == "provider-anthropic" {
-			existingBuckets, hasExisting = arbStore.LoadArbitratedState("claude", nowUTC)
+			existingBuckets, _ = arbStore.LoadArbitratedState("claude", nowUTC)
 		}
 
 		if len(incomingObs) > 0 {

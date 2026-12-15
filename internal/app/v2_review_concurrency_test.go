@@ -25,7 +25,7 @@ type modelConditionalSlowCollector struct {
 	delay     time.Duration
 }
 
-func (c *modelConditionalSlowCollector) Name() string        { return "git" }
+func (c *modelConditionalSlowCollector) Name() string         { return "git" }
 func (c *modelConditionalSlowCollector) RequiredBy() []string { return []string{"git"} }
 func (c *modelConditionalSlowCollector) Collect(ctx context.Context, st *hud.CanonicalState) error {
 	if st.Model.DisplayName == c.slowModel {
@@ -106,7 +106,7 @@ type blockingColdCollector struct {
 	delay time.Duration
 }
 
-func (c *blockingColdCollector) Name() string        { return "git" }
+func (c *blockingColdCollector) Name() string         { return "git" }
 func (c *blockingColdCollector) RequiredBy() []string { return []string{"git"} }
 func (c *blockingColdCollector) Collect(ctx context.Context, st *hud.CanonicalState) error {
 	select {

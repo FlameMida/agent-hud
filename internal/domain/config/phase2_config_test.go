@@ -9,10 +9,10 @@ import (
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
-func pBool(v bool) *bool           { return &v }
-func pInt(v int) *int              { return &v }
-func pInt64(v int64) *int64        { return &v }
-func pFloat64(v float64) *float64  { return &v }
+func pBool(v bool) *bool          { return &v }
+func pInt(v int) *int             { return &v }
+func pInt64(v int64) *int64       { return &v }
+func pFloat64(v float64) *float64 { return &v }
 
 func TestWorkspaceCorruptKeepsGlobalDisplayButForcesOfflineAndMonotonicTightening(t *testing.T) {
 	t.Run("workspace corrupt forces fail-closed offline while keeping global display", func(t *testing.T) {

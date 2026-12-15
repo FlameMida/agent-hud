@@ -390,13 +390,32 @@ test("Pi client state machine upgrades older daemon once without killing newer d
     assert.equal(clientOlder.getStatus().version, "2.1.0", "older client 2.0.0 MUST NOT kill newer daemon 2.1.0");
     clientOlder.disconnect();
   } finally {
-    for (const p of procs) {
-      try {
-        p.kill("SIGTERM");
-      } catch {
-        /* ignore */
-      }
-    }
-    rmSync(workDir, { recursive: true, force: true });
+    const waitExit = (p: ReturnType<typeof spawn>) =>
+      new Promise<void>((resolve) => {
+        if (p.exitCode !== null || p.signalCode !== null) {
+          resolve();
+          return;
+        }
+        const timer = setTimeout(() => {
+          try {
+            p.kill("SIGKILL");
+          } catch {
+            /* ignore */
+          }
+          resolve();
+        }, 2000);
+        p.once("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+        try {
+          p.kill("SIGTERM");
+        } catch {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    await Promise.all(procs.map(waitExit));
+    rmSync(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

@@ -9,11 +9,11 @@ import (
 
 func TestRedactSensitiveMasksSecretsEmailsAndCapsLength(t *testing.T) {
 	cases := []struct {
-		name      string
-		in        string
-		forbid    []string
-		mustKeep  []string
-		maxWidth  int
+		name     string
+		in       string
+		forbid   []string
+		mustKeep []string
+		maxWidth int
 	}{
 		{
 			name:     "bearer secret token",

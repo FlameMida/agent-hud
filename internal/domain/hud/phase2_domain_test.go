@@ -245,11 +245,11 @@ func TestComputeSpeedSummaryThreeTierMathAndGuards(t *testing.T) {
 
 	t.Run("rejects invalid samples and applies 500ms floor and same-source session avg", func(t *testing.T) {
 		samples := []hud.SpeedSample{
-			{OutputTokens: 0, EffectiveGenMs: 1000, CompletedAtMs: nowMs - 5000},                // output <= 0 rejected
-			{OutputTokens: -10, EffectiveGenMs: 1000, CompletedAtMs: nowMs - 5000},              // output <= 0 rejected
-			{OutputTokens: 100, EffectiveGenMs: -1, CompletedAtMs: nowMs - 5000},                // negative duration rejected
-			{OutputTokens: 100, EffectiveGenMs: 15*60*1000 + 1, CompletedAtMs: nowMs - 5000},    // > 15m rejected
-			{OutputTokens: 100, EffectiveGenMs: 1000, CompletedAtMs: nowMs + 5001},              // > +5000ms future rejected
+			{OutputTokens: 0, EffectiveGenMs: 1000, CompletedAtMs: nowMs - 5000},                                                             // output <= 0 rejected
+			{OutputTokens: -10, EffectiveGenMs: 1000, CompletedAtMs: nowMs - 5000},                                                           // output <= 0 rejected
+			{OutputTokens: 100, EffectiveGenMs: -1, CompletedAtMs: nowMs - 5000},                                                             // negative duration rejected
+			{OutputTokens: 100, EffectiveGenMs: 15*60*1000 + 1, CompletedAtMs: nowMs - 5000},                                                 // > 15m rejected
+			{OutputTokens: 100, EffectiveGenMs: 1000, CompletedAtMs: nowMs + 5001},                                                           // > +5000ms future rejected
 			{OutputTokens: 100, EffectiveGenMs: 100, CompletedAtMs: nowMs - 3000, TTFTMs: 400, TTFTProvenance: hud.SpeedProvenanceEstimated}, // denom clamped to 500ms -> 200 tok/s
 			{OutputTokens: 300, EffectiveGenMs: 1500, CompletedAtMs: nowMs - 1000, TTFTMs: 800, TTFTProvenance: hud.SpeedProvenanceMeasured}, // denom 1500ms -> 200 tok/s
 		}

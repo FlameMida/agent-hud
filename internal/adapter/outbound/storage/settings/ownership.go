@@ -162,7 +162,7 @@ func extractFlagValue(args []string, flagName string) (string, bool) {
 }
 
 // splitCommandTokens tokenizes a shell/Windows command string supporting single quotes,
-// double quotes, and POSIX '\'' escaping without breaking Windows backslash paths.
+// double quotes, and POSIX '\” escaping without breaking Windows backslash paths.
 func splitCommandTokens(cmd string) []string {
 	var tokens []string
 	var cur strings.Builder

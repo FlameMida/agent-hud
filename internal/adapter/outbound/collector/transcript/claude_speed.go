@@ -7,11 +7,12 @@ import (
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
 )
 
+const longContextThresholdTokens int64 = 200_000
+
 const (
-	longContextThresholdTokens int64 = 200_000
-	maxTrackedClaudeRequests         = 64
-	maxTrackedClaudeMessages         = 128
-	maxSpeedSamples                  = 256
+	maxTrackedClaudeRequests = 64
+	maxTrackedClaudeMessages = 128
+	maxSpeedSamples          = 256
 )
 
 // ClaudeCostState captures Claude Code's transcript "cost-state" snapshot lines.

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -18,21 +19,30 @@ import (
 )
 
 const (
-	hookSidecarSchemaVersion  = 1
-	hookLockStaleAge          = 2 * time.Second
-	hookLockWaitBudget        = 50 * time.Millisecond
-	hookSidecarFreshTTL       = 30 * time.Minute
-	hookSidecarMaxFiles       = 50
-	hookSidecarMaxAge         = 24 * time.Hour
-	hookMaxActiveItems        = 32
-	hookMaxCompletedEvents    = 256
-	hookMaxTombstones         = 512
-	hookMaxInvocations        = 128
-	hookMaxMatchedOutOfOrder  = 64
-	hookPermanentGapLookback  = 32
-	hookTombstoneTTLMs        = int64(10 * time.Minute / time.Millisecond)
-	hookPendingConfirmTTLMs   = int64(5 * time.Minute / time.Millisecond)
+	hookSidecarSchemaVersion = 1
+	hookLockStaleAge         = 2 * time.Second
+	hookLockWaitBudget       = 50 * time.Millisecond
+	hookSidecarFreshTTL      = 30 * time.Minute
+	hookSidecarMaxFiles      = 50
+	hookSidecarMaxAge        = 24 * time.Hour
+	hookMaxActiveItems       = 32
+	hookMaxCompletedEvents   = 256
+	hookMaxTombstones        = 512
+	hookMaxInvocations       = 128
+	hookMaxMatchedOutOfOrder = 64
+	hookPermanentGapLookback = 32
+	hookTombstoneTTLMs       = int64(10 * time.Minute / time.Millisecond)
+	hookPendingConfirmTTLMs  = int64(5 * time.Minute / time.Millisecond)
 )
+
+func effectiveHookLockWaitBudget() time.Duration {
+	if runtime.GOOS == "windows" {
+		// Windows timer granularity (~15.6ms) and NTFS atomic temp+rename overhead mean
+		// 50ms allows only ~2-3 retry ticks and drops concurrent parallel hook updates.
+		return 300 * time.Millisecond
+	}
+	return hookLockWaitBudget
+}
 
 // HookEventStore persists per-session lightweight hook sidecar files under <cacheDir>/hooks/
 // with 0600 atomic writes, 50ms per-session locking, tombstone out-of-order protection,
@@ -82,7 +92,7 @@ func (s *HookEventStore) Apply(event port.HookEvent, now time.Time) error {
 	}
 
 	sidecar := s.sidecarPath(host, sid)
-	unlock, err := paths.AcquireFileLock(sidecar+".lock", hookLockStaleAge, hookLockWaitBudget)
+	unlock, err := paths.AcquireFileLock(sidecar+".lock", hookLockStaleAge, effectiveHookLockWaitBudget())
 	if err != nil {
 		// Non-blocking contract: drop update on lock contention rather than stalling host.
 		return nil

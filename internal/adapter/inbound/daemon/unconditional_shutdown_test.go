@@ -47,7 +47,9 @@ type errCostState struct {
 }
 
 func (errCostState) Load(string, string) (port.CostState, bool) { return port.CostState{}, false }
-func (errCostState) Save(port.CostState, time.Time) error       { return errors.New("injected cost-state save err") }
+func (errCostState) Save(port.CostState, time.Time) error {
+	return errors.New("injected cost-state save err")
+}
 func (errCostState) AppendOutbox(string, string, port.LedgerOutboxEntry, time.Time) error {
 	return nil
 }
@@ -58,9 +60,9 @@ func (errCostState) Prune(time.Time) error { return nil }
 
 type errCatalog struct{}
 
-func (errCatalog) Load() (pricing.Catalog, bool)   { return pricing.Catalog{}, false }
-func (errCatalog) Save(pricing.Catalog) error      { return nil }
-func (errCatalog) IsStale(time.Time, int) bool     { return false }
+func (errCatalog) Load() (pricing.Catalog, bool) { return pricing.Catalog{}, false }
+func (errCatalog) Save(pricing.Catalog) error    { return nil }
+func (errCatalog) IsStale(time.Time, int) bool   { return false }
 
 type errHookStore struct{}
 
@@ -77,7 +79,7 @@ type noopLedger struct{}
 func (noopLedger) RecordAndSummarize(string, float64, time.Time) (float64, float64, error) {
 	return 0, 0, nil
 }
-func (noopLedger) Flush(time.Time) error              { return nil }
+func (noopLedger) Flush(time.Time) error                       { return nil }
 func (noopLedger) Summarize(time.Time) (float64, float64, int) { return 0, 0, 0 }
 
 type errAgyNormalizer struct{ port.HostNormalizer }
@@ -464,7 +466,7 @@ func TestUnconditionalShutdownStaleSocketLegacyV1DialErrorAndNonDaemonFailClosed
 							return
 						}
 						if strings.Contains(line, `"hello"`) {
-							_, _ = conn.Write([]byte(fmt.Sprintf(`{"type":"hello_ok","protocol":1,"version":"0.9.0","pid":%d,"capabilities":["render","ping"]}`+"\n", os.Getpid())))
+							_, _ = fmt.Fprintf(conn, `{"type":"hello_ok","protocol":1,"version":"0.9.0","pid":%d,"capabilities":["render","ping"]}`+"\n", os.Getpid())
 						} else {
 							_, _ = conn.Write([]byte(`{"type":"error","code":"invalid_request","message":"unknown"}` + "\n"))
 						}

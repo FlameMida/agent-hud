@@ -119,7 +119,7 @@ func (f *Fetcher) checkRedirect(req *http.Request, via []*http.Request) error {
 		return errors.New("invalid redirect target")
 	}
 	scheme := strings.ToLower(req.URL.Scheme)
-	if scheme != "https" && !(f.allowHTTPTest && scheme == "http") {
+	if scheme != "https" && (!f.allowHTTPTest || scheme != "http") {
 		return fmt.Errorf("disallowed redirect scheme %q", scheme)
 	}
 	host := strings.ToLower(strings.TrimSpace(req.URL.Hostname()))
@@ -208,7 +208,7 @@ func (f *Fetcher) fetchBounded(ctx context.Context, rawURL string) ([]byte, erro
 		return nil, errors.New("invalid_request")
 	}
 	scheme := strings.ToLower(req.URL.Scheme)
-	if scheme != "https" && !(f.allowHTTPTest && scheme == "http") {
+	if scheme != "https" && (!f.allowHTTPTest || scheme != "http") {
 		return nil, errors.New("disallowed_scheme")
 	}
 	host := strings.ToLower(strings.TrimSpace(req.URL.Hostname()))
@@ -240,18 +240,18 @@ func (f *Fetcher) fetchBounded(ctx context.Context, rawURL string) ([]byte, erro
 }
 
 type liteLLMEntry struct {
-	InputCostPerToken                       *float64 `json:"input_cost_per_token"`
-	OutputCostPerToken                      *float64 `json:"output_cost_per_token"`
-	CacheReadInputTokenCost                 *float64 `json:"cache_read_input_token_cost"`
-	CacheCreationInputTokenCost             *float64 `json:"cache_creation_input_token_cost"`
-	CacheCreationInputTokenCostAbove1Hr     *float64 `json:"cache_creation_input_token_cost_above_1hr"`
-	InputCostPerTokenAbove200k              *float64 `json:"input_cost_per_token_above_200k_tokens"`
-	OutputCostPerTokenAbove200k             *float64 `json:"output_cost_per_token_above_200k_tokens"`
-	CacheReadInputTokenCostAbove200k        *float64 `json:"cache_read_input_token_cost_above_200k_tokens"`
-	CacheCreationInputTokenCostAbove200k    *float64 `json:"cache_creation_input_token_cost_above_200k_tokens"`
-	MaxInputTokens                          int64    `json:"max_input_tokens"`
-	MaxTokens                               int64    `json:"max_tokens"`
-	MaxOutputTokens                         int64    `json:"max_output_tokens"`
+	InputCostPerToken                    *float64 `json:"input_cost_per_token"`
+	OutputCostPerToken                   *float64 `json:"output_cost_per_token"`
+	CacheReadInputTokenCost              *float64 `json:"cache_read_input_token_cost"`
+	CacheCreationInputTokenCost          *float64 `json:"cache_creation_input_token_cost"`
+	CacheCreationInputTokenCostAbove1Hr  *float64 `json:"cache_creation_input_token_cost_above_1hr"`
+	InputCostPerTokenAbove200k           *float64 `json:"input_cost_per_token_above_200k_tokens"`
+	OutputCostPerTokenAbove200k          *float64 `json:"output_cost_per_token_above_200k_tokens"`
+	CacheReadInputTokenCostAbove200k     *float64 `json:"cache_read_input_token_cost_above_200k_tokens"`
+	CacheCreationInputTokenCostAbove200k *float64 `json:"cache_creation_input_token_cost_above_200k_tokens"`
+	MaxInputTokens                       int64    `json:"max_input_tokens"`
+	MaxTokens                            int64    `json:"max_tokens"`
+	MaxOutputTokens                      int64    `json:"max_output_tokens"`
 }
 
 func parseLiteLLMCatalog(raw []byte) (map[string]domainpricing.ModelPrice, error) {

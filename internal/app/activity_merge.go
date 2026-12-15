@@ -341,35 +341,6 @@ func computeNextActivityExpiry(state *hud.CanonicalState, activeSet map[string]s
 	return earliest
 }
 
-// redactCanonicalState defensively applies layout.RedactSensitive to all user/tool text fields
-// and strips internal-only identifiers (such as AccountEmailHash) before external inspection.
-func redactCanonicalState(state *hud.CanonicalState) {
-	if state == nil {
-		return
-	}
-	for i := range state.Tools {
-		state.Tools[i].Name = layout.RedactSensitive(state.Tools[i].Name)
-		state.Tools[i].Target = layout.RedactSensitive(state.Tools[i].Target)
-	}
-	if state.Tasks != nil {
-		for i := range state.Tasks.Items {
-			state.Tasks.Items[i].Text = layout.RedactSensitive(state.Tasks.Items[i].Text)
-		}
-	}
-	if state.Agents != nil {
-		for i := range state.Agents.Roles {
-			state.Agents.Roles[i] = layout.RedactSensitive(state.Agents.Roles[i])
-		}
-		for i := range state.Agents.Items {
-			state.Agents.Items[i].Role = layout.RedactSensitive(state.Agents.Items[i].Role)
-		}
-	}
-	if state.Session != nil {
-		state.Session.Title = layout.RedactSensitive(state.Session.Title)
-		state.Session.AccountEmailHash = ""
-	}
-}
-
 // maskScopedQuotaSnapshots replaces raw internal account-scoped keys ("agy-<emailHash12>")
 // with human-safe display labels ("agy (account)") so internal hashes are never exposed.
 func maskScopedQuotaSnapshots(in []port.ScopedQuotaSnapshot) []port.ScopedQuotaSnapshot {

@@ -41,8 +41,8 @@ func TestReviewClaudeTier2TranscriptOverridesTier345Fallback(t *testing.T) {
 	}
 
 	env := map[string]string{
-		"HOME":                    tmp,
-		"CLAUDE_CONFIG_DIR":       claudeDir,
+		"HOME":                     tmp,
+		"CLAUDE_CONFIG_DIR":        claudeDir,
 		"CLAUDE_CODE_EFFORT_LEVEL": "low",
 	}
 

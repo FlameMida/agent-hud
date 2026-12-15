@@ -187,18 +187,18 @@ type CustomSegmentSpec struct {
 
 // Profile is the configuration aggregate for agent-hud rendering.
 type Profile struct {
-	Schema         string                       `json:"$schema,omitempty"`
-	Preset         string                       `json:"preset,omitempty"`
-	Locale         string                       `json:"locale,omitempty"`
-	HUDLocale      string                       `json:"hudLocale,omitempty"`
-	Layout         LayoutSpec                   `json:"layout,omitempty"`
-	Metrics        MetricsConfig                `json:"metrics,omitempty"`
-	Theme          ThemeSpec                    `json:"theme,omitempty"`
-	Thresholds     ThresholdsSpec               `json:"thresholds,omitempty"`
-	Cost           CostSpec                     `json:"cost,omitempty"`
-	Behavior       BehaviorSpec                 `json:"behavior,omitempty"`
-	Pricing        PricingSpec                  `json:"pricing,omitempty"`
-	Quota          QuotaSpec                    `json:"quota,omitempty"`
+	Schema               string                       `json:"$schema,omitempty"`
+	Preset               string                       `json:"preset,omitempty"`
+	Locale               string                       `json:"locale,omitempty"`
+	HUDLocale            string                       `json:"hudLocale,omitempty"`
+	Layout               LayoutSpec                   `json:"layout,omitempty"`
+	Metrics              MetricsConfig                `json:"metrics,omitempty"`
+	Theme                ThemeSpec                    `json:"theme,omitempty"`
+	Thresholds           ThresholdsSpec               `json:"thresholds,omitempty"`
+	Cost                 CostSpec                     `json:"cost,omitempty"`
+	Behavior             BehaviorSpec                 `json:"behavior,omitempty"`
+	Pricing              PricingSpec                  `json:"pricing,omitempty"`
+	Quota                QuotaSpec                    `json:"quota,omitempty"`
 	CustomSegments       map[string]CustomSegmentSpec `json:"customSegments,omitempty"`
 	HostOverrides        map[string]*Profile          `json:"hostOverrides,omitempty"`
 	PiPaddingTopExplicit bool                         `json:"-"`

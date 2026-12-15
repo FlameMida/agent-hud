@@ -92,7 +92,7 @@ func (s *SyncService) Sync(ctx context.Context, req port.SyncRequest) (port.Sync
 	}
 
 	// 2. Fail-closed config & offline policy check (never bypassed by --force).
-	prof, pol := s.evaluatePolicy(req)
+	_, pol := s.evaluatePolicy(req)
 	if pol.Offline {
 		reason := pol.Reason
 		if reason == "" {
@@ -117,7 +117,7 @@ func (s *SyncService) Sync(ctx context.Context, req port.SyncRequest) (port.Sync
 
 	// 3. Pricing target.
 	if target == "all" || target == "pricing" {
-		pRep, wentOffline := s.syncPricing(ctx, req, prof, pol, now)
+		pRep, wentOffline := s.syncPricing(ctx, req, pol, now)
 		if wentOffline {
 			return port.SyncReport{
 				OK:      true,
@@ -131,7 +131,7 @@ func (s *SyncService) Sync(ctx context.Context, req port.SyncRequest) (port.Sync
 
 	// 4. Agy Quota target.
 	if target == "all" || target == "quota" {
-		qRep, wentOffline := s.syncAgyQuota(ctx, req, scope, prof, pol, now)
+		qRep, wentOffline := s.syncAgyQuota(ctx, req, scope, pol, now)
 		if wentOffline {
 			return port.SyncReport{
 				OK:      true,
@@ -176,7 +176,7 @@ func (s *SyncService) evaluatePolicy(req port.SyncRequest) (config.Profile, conf
 	return prof, pol
 }
 
-func (s *SyncService) syncPricing(ctx context.Context, req port.SyncRequest, prof config.Profile, pol config.EffectiveNetworkPolicy, now time.Time) (port.SyncPricingReport, bool) {
+func (s *SyncService) syncPricing(ctx context.Context, req port.SyncRequest, pol config.EffectiveNetworkPolicy, now time.Time) (port.SyncPricingReport, bool) {
 	if !req.Force && !pol.PricingAutoRefresh {
 		return port.SyncPricingReport{Status: "skipped", Reason: "disabled_by_config"}, false
 	}
@@ -203,6 +203,7 @@ func (s *SyncService) syncPricing(ctx context.Context, req port.SyncRequest, pro
 	}
 
 	// Re-read original config source inside lock to guarantee fail-closed consistency.
+	var prof config.Profile
 	prof, pol = s.evaluatePolicy(req)
 	if pol.Offline {
 		reason := pol.Reason
@@ -313,7 +314,7 @@ func (s *SyncService) syncPricing(ctx context.Context, req port.SyncRequest, pro
 	}, false
 }
 
-func (s *SyncService) syncAgyQuota(ctx context.Context, req port.SyncRequest, scope string, prof config.Profile, pol config.EffectiveNetworkPolicy, now time.Time) (port.SyncQuotaReport, bool) {
+func (s *SyncService) syncAgyQuota(ctx context.Context, req port.SyncRequest, scope string, pol config.EffectiveNetworkPolicy, now time.Time) (port.SyncQuotaReport, bool) {
 	if !req.Force && !pol.AgyAutoSync {
 		return port.SyncQuotaReport{Status: "skipped", Host: "agy", Reason: "disabled_by_config"}, false
 	}
@@ -340,6 +341,7 @@ func (s *SyncService) syncAgyQuota(ctx context.Context, req port.SyncRequest, sc
 	}
 
 	// Re-read original config source inside lock to guarantee fail-closed consistency.
+	var prof config.Profile
 	prof, pol = s.evaluatePolicy(req)
 	if pol.Offline {
 		reason := pol.Reason

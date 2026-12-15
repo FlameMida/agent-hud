@@ -265,14 +265,14 @@ type CostLedgerSummary struct {
 
 // InspectReport is the complete unclipped detail view returned by InspectUseCase.
 type InspectReport struct {
-	FallbackEmpty  bool                  `json:"fallbackEmpty"`
-	CapturedAtUnix int64                 `json:"capturedAtUnix,omitempty"`
-	AgeSec         int64                 `json:"ageSec,omitempty"`
-	HostID         string                `json:"hostId,omitempty"`
-	SessionID      string                `json:"sessionId,omitempty"`
-	CWD            string                `json:"cwd,omitempty"`
-	State          hud.CanonicalState    `json:"state"`
-	Quotas         []ScopedQuotaSnapshot `json:"quotas,omitempty"`
+	FallbackEmpty   bool                  `json:"fallbackEmpty"`
+	CapturedAtUnix  int64                 `json:"capturedAtUnix,omitempty"`
+	AgeSec          int64                 `json:"ageSec,omitempty"`
+	HostID          string                `json:"hostId,omitempty"`
+	SessionID       string                `json:"sessionId,omitempty"`
+	CWD             string                `json:"cwd,omitempty"`
+	State           hud.CanonicalState    `json:"state"`
+	Quotas          []ScopedQuotaSnapshot `json:"quotas,omitempty"`
 	Ledger          CostLedgerSummary     `json:"ledger"`
 	Sessions        []SessionSummary      `json:"sessions,omitempty"`
 	EffectiveLocale string                `json:"effectiveLocale,omitempty"`

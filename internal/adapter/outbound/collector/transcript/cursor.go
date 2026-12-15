@@ -34,53 +34,53 @@ type AgyStepResponse struct {
 
 // CursorState stores SchemaVersion=3 incremental scan state for a single transcript/rollout file.
 type CursorState struct {
-	SchemaVersion     int                            `json:"schemaVersion"`
-	SourceGen         uint64                         `json:"sourceGen"`
-	Inode             uint64                         `json:"inode"`
-	Offset            int64                          `json:"offset"`
-	PrefixSHA256      string                         `json:"prefixSha256,omitempty"`
-	FirstLineSHA256   string                         `json:"firstLineSha256"`
-	Prefix4KSHA256    string                         `json:"prefix4kSha256"`
-	TailWindowSHA256  string                         `json:"tailWindowSha256"`
-	LineOrdinal       int64                          `json:"lineOrdinal,omitempty"`
-	InputTokens       int64                          `json:"inputTokens"`
-	OutputTokens      int64                          `json:"outputTokens"`
-	CacheReadTokens   int64                          `json:"cacheReadTokens"`
-	CacheWriteTokens  int64                          `json:"cacheWriteTokens"`
-	TurnDelta         int64                          `json:"turnDelta"`
-	LastSpeedTokSec   float64                        `json:"lastSpeedTokSec"`
-	FirstTimestamp    int64                          `json:"firstTimestamp"`
-	LastTimestamp     int64                          `json:"lastTimestamp"`
-	LastTimestampMs   int64                          `json:"lastTimestampMs"`
-	Compactions       int                            `json:"compactions"`
-	ToolsCompleted    int                            `json:"toolsCompleted,omitempty"`
-	MCPCompleted      int                            `json:"mcpCompleted,omitempty"`
-	MCPErrors         int                            `json:"mcpErrors,omitempty"`
-	AgentsCompleted   int                            `json:"agentsCompleted,omitempty"`
-	ActiveTools       map[string]hud.ToolChip        `json:"activeTools,omitempty"`
-	RecentCompleted   []hud.ToolChip                 `json:"recentCompleted,omitempty"`
-	SeenCompletedIDs  []string                       `json:"seenCompletedIds,omitempty"`
-	AgentRunning      int                            `json:"agentRunning"`
-	AgentTotal        int                            `json:"agentTotal"`
-	AgentRoles        []string                       `json:"agentRoles,omitempty"`
-	AgentItems        []hud.AgentItem                `json:"agentItems,omitempty"`
-	AgentIDIndex      map[string]int                 `json:"agentIdIndex,omitempty"`
-	TodosDone         int                            `json:"todosDone"`
-	TodosTotal        int                            `json:"todosTotal"`
-	TodoItems         []hud.TaskItem                 `json:"todoItems,omitempty"`
+	SchemaVersion      int                            `json:"schemaVersion"`
+	SourceGen          uint64                         `json:"sourceGen"`
+	Inode              uint64                         `json:"inode"`
+	Offset             int64                          `json:"offset"`
+	PrefixSHA256       string                         `json:"prefixSha256,omitempty"`
+	FirstLineSHA256    string                         `json:"firstLineSha256"`
+	Prefix4KSHA256     string                         `json:"prefix4kSha256"`
+	TailWindowSHA256   string                         `json:"tailWindowSha256"`
+	LineOrdinal        int64                          `json:"lineOrdinal,omitempty"`
+	InputTokens        int64                          `json:"inputTokens"`
+	OutputTokens       int64                          `json:"outputTokens"`
+	CacheReadTokens    int64                          `json:"cacheReadTokens"`
+	CacheWriteTokens   int64                          `json:"cacheWriteTokens"`
+	TurnDelta          int64                          `json:"turnDelta"`
+	LastSpeedTokSec    float64                        `json:"lastSpeedTokSec"`
+	FirstTimestamp     int64                          `json:"firstTimestamp"`
+	LastTimestamp      int64                          `json:"lastTimestamp"`
+	LastTimestampMs    int64                          `json:"lastTimestampMs"`
+	Compactions        int                            `json:"compactions"`
+	ToolsCompleted     int                            `json:"toolsCompleted,omitempty"`
+	MCPCompleted       int                            `json:"mcpCompleted,omitempty"`
+	MCPErrors          int                            `json:"mcpErrors,omitempty"`
+	AgentsCompleted    int                            `json:"agentsCompleted,omitempty"`
+	ActiveTools        map[string]hud.ToolChip        `json:"activeTools,omitempty"`
+	RecentCompleted    []hud.ToolChip                 `json:"recentCompleted,omitempty"`
+	SeenCompletedIDs   []string                       `json:"seenCompletedIds,omitempty"`
+	AgentRunning       int                            `json:"agentRunning"`
+	AgentTotal         int                            `json:"agentTotal"`
+	AgentRoles         []string                       `json:"agentRoles,omitempty"`
+	AgentItems         []hud.AgentItem                `json:"agentItems,omitempty"`
+	AgentIDIndex       map[string]int                 `json:"agentIdIndex,omitempty"`
+	TodosDone          int                            `json:"todosDone"`
+	TodosTotal         int                            `json:"todosTotal"`
+	TodoItems          []hud.TaskItem                 `json:"todoItems,omitempty"`
 	LatestModel        string                         `json:"latestModel,omitempty"`
 	LatestEffortModel  string                         `json:"latestEffortModel,omitempty"`
 	LatestEffort       string                         `json:"latestEffort,omitempty"`
 	LatestContextUsed  int64                          `json:"latestContextUsed,omitempty"`
 	LatestContextLimit int64                          `json:"latestContextLimit,omitempty"`
 	SawBYOM            bool                           `json:"sawByom,omitempty"`
-	ModelUsage        map[string]hud.ModelTokenUsage `json:"modelUsage,omitempty"`
-	ClaudeCostState   *ClaudeCostState               `json:"claudeCostState,omitempty"`
-	SpeedSamples      []hud.SpeedSample              `json:"speedSamples,omitempty"`
-	InFlightStartMs   int64                          `json:"inFlightStartMs,omitempty"`
-	AgyStepResponses  []AgyStepResponse              `json:"agyStepResponses,omitempty"`
-	ClaudeTrack       *claudeTrackState              `json:"claudeTrack,omitempty"`
-	Codex             *codexRolloutState             `json:"codex,omitempty"`
+	ModelUsage         map[string]hud.ModelTokenUsage `json:"modelUsage,omitempty"`
+	ClaudeCostState    *ClaudeCostState               `json:"claudeCostState,omitempty"`
+	SpeedSamples       []hud.SpeedSample              `json:"speedSamples,omitempty"`
+	InFlightStartMs    int64                          `json:"inFlightStartMs,omitempty"`
+	AgyStepResponses   []AgyStepResponse              `json:"agyStepResponses,omitempty"`
+	ClaudeTrack        *claudeTrackState              `json:"claudeTrack,omitempty"`
+	Codex              *codexRolloutState             `json:"codex,omitempty"`
 }
 
 func newEmptyCursor(inode uint64, head HeadAnchor, tailSHA string) CursorState {
@@ -199,37 +199,37 @@ func (cs CursorState) clone() CursorState {
 }
 
 type rawTranscriptLine struct {
-	Type                           string          `json:"type"`
-	Subtype                        string          `json:"subtype"`
-	ID                             string          `json:"id"`
-	UUID                           string          `json:"uuid"`
-	RequestRef                     string          `json:"requestRef"`
-	RequestID                      string          `json:"requestId"`
-	APIBlockIndex                  *int            `json:"apiBlockIndex"`
-	ThinkingDurationMs             int64           `json:"thinkingDurationMs"`
-	IsAPIErrorMessage              bool            `json:"isApiErrorMessage"`
-	IsSidechain                    bool            `json:"isSidechain"`
-	TotalCostUSD                   float64         `json:"totalCostUSD"`
-	TotalAPIDurationWithoutRetries int64           `json:"totalAPIDurationWithoutRetries"`
-	HasUnknownModelCost            bool            `json:"hasUnknownModelCost"`
-	Ordinal                        *int64          `json:"ordinal"`
-	StepIndex                      *int            `json:"step_index"`
-	Timestamp                      jsontext.Value  `json:"timestamp"`
-	CreatedAt                      jsontext.Value  `json:"created_at"`
-	Model                          string          `json:"model"`
-	Effort                         string          `json:"effort"`
-	PerTurnEffort                  string          `json:"perTurnEffort"`
-	PerTurnEffortSn                string          `json:"per_turn_effort"`
-	DurationMs                     float64         `json:"duration_ms"`
-	ElapsedMs                      float64         `json:"elapsed_ms"`
-	InputTokens                    int64           `json:"input_tokens"`
-	OutputTokens                   int64           `json:"output_tokens"`
-	CacheReadToks                  int64           `json:"cache_read_tokens"`
-	CacheWriteToks                 int64           `json:"cache_write_tokens"`
-	ToolCalls                      []agyToolCall   `json:"tool_calls"`
-	Usage                          *usageBlock     `json:"usage"`
-	Payload                        *codexPayload   `json:"payload"`
-	Message                        *transcriptMsg  `json:"message"`
+	Type                           string         `json:"type"`
+	Subtype                        string         `json:"subtype"`
+	ID                             string         `json:"id"`
+	UUID                           string         `json:"uuid"`
+	RequestRef                     string         `json:"requestRef"`
+	RequestID                      string         `json:"requestId"`
+	APIBlockIndex                  *int           `json:"apiBlockIndex"`
+	ThinkingDurationMs             int64          `json:"thinkingDurationMs"`
+	IsAPIErrorMessage              bool           `json:"isApiErrorMessage"`
+	IsSidechain                    bool           `json:"isSidechain"`
+	TotalCostUSD                   float64        `json:"totalCostUSD"`
+	TotalAPIDurationWithoutRetries int64          `json:"totalAPIDurationWithoutRetries"`
+	HasUnknownModelCost            bool           `json:"hasUnknownModelCost"`
+	Ordinal                        *int64         `json:"ordinal"`
+	StepIndex                      *int           `json:"step_index"`
+	Timestamp                      jsontext.Value `json:"timestamp"`
+	CreatedAt                      jsontext.Value `json:"created_at"`
+	Model                          string         `json:"model"`
+	Effort                         string         `json:"effort"`
+	PerTurnEffort                  string         `json:"perTurnEffort"`
+	PerTurnEffortSn                string         `json:"per_turn_effort"`
+	DurationMs                     float64        `json:"duration_ms"`
+	ElapsedMs                      float64        `json:"elapsed_ms"`
+	InputTokens                    int64          `json:"input_tokens"`
+	OutputTokens                   int64          `json:"output_tokens"`
+	CacheReadToks                  int64          `json:"cache_read_tokens"`
+	CacheWriteToks                 int64          `json:"cache_write_tokens"`
+	ToolCalls                      []agyToolCall  `json:"tool_calls"`
+	Usage                          *usageBlock    `json:"usage"`
+	Payload                        *codexPayload  `json:"payload"`
+	Message                        *transcriptMsg `json:"message"`
 }
 
 type agyToolCall struct {
@@ -314,10 +314,6 @@ type contentBlock struct {
 	Text      string         `json:"text"`
 	Thinking  string         `json:"thinking"`
 	Signature string         `json:"signature"`
-}
-
-func (cs *CursorState) applyLine(line []byte) {
-	cs.applyLineWithContext(line, "")
 }
 
 func (cs *CursorState) applyLineWithContext(line []byte, expectedSessionID string) {

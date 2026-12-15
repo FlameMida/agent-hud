@@ -300,7 +300,8 @@ func (s *JSONSettingsStore) InspectHostDependencies(host string) (port.HostDepen
 		snap.ResolvedSettingsTarget = resolved
 	}
 
-	if h == "agy" {
+	switch h {
+	case "agy":
 		if hp, hErr := s.AgyHooksPath(); hErr != nil {
 			appendErr(fmt.Sprintf("resolve agy hooks path: %v", hErr))
 		} else {
@@ -311,7 +312,7 @@ func (s *JSONSettingsStore) InspectHostDependencies(host string) (port.HostDepen
 				snap.ResolvedHooksTarget = resolved
 			}
 		}
-	} else if h == "claude" {
+	case "claude":
 		snap.HooksPath = sp
 		snap.ResolvedHooksTarget = snap.ResolvedSettingsTarget
 	}

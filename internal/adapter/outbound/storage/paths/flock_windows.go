@@ -20,9 +20,9 @@ const (
 )
 
 var (
-	kernel32DLL   = syscall.NewLazyDLL("kernel32.dll")
-	procLockEx    = kernel32DLL.NewProc("LockFileEx")
-	procUnlockEx  = kernel32DLL.NewProc("UnlockFileEx")
+	kernel32DLL  = syscall.NewLazyDLL("kernel32.dll")
+	procLockEx   = kernel32DLL.NewProc("LockFileEx")
+	procUnlockEx = kernel32DLL.NewProc("UnlockFileEx")
 )
 
 // TryAcquireFileLock attempts a non-blocking OS-kernel exclusive lock on lockPath via LockFileEx.

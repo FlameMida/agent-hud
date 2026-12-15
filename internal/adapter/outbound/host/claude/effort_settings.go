@@ -137,6 +137,7 @@ func readClaudeSettingsEffort(path string) settingsEffortEntry {
 //   - Tier 3: CLAUDE_CODE_EFFORT_LEVEL env var
 //   - Tier 4: settings.json modelSettings[modelID].effortLevel -> top-level effortLevel
 //   - Tier 5: explicit effort suffix on modelID
+//
 // Any tier returning hud.EffortDisabled halts fallback immediately.
 func ResolveEffortChain(
 	stdinEffort, stdinThinking string,

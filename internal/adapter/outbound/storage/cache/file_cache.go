@@ -144,18 +144,6 @@ func (c *FileCache) pruneOlderThanLocked(maxAge time.Duration) error {
 	return nil
 }
 
-func (c *FileCache) maybePrune() {
-	if c == nil || c.rootDir == "" {
-		return
-	}
-	unlock, acquired, err := tryAcquireCacheSharedLock(c.rootDir)
-	if err != nil || !acquired {
-		return
-	}
-	defer unlock()
-	c.maybePruneLocked()
-}
-
 func (c *FileCache) maybePruneLocked() {
 	marker := filepath.Join(c.rootDir, bucketsSubdir, pruneMarker)
 	if info, err := os.Stat(marker); err == nil && time.Since(info.ModTime()) < pruneInterval {

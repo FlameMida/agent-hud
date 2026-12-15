@@ -640,13 +640,13 @@ func ApplyVerticalBudget(ir *LayoutIR, heightBudget, hostReservedLines int, hasV
 	}
 
 	hudCapacity := max(0, targetMax-extRows)
-	switch {
-	case hudCapacity == 0:
+	switch hudCapacity {
+	case 0:
 		ir.Rows = nil
 		ir.Notice = ""
 		ir.PaddingTop = 0
 		ir.RowGap = 0
-	case hudCapacity == 1:
+	case 1:
 		ir.PaddingTop = 0
 		ir.RowGap = 0
 		if len(ir.Rows) > 0 {

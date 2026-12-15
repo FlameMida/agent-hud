@@ -39,9 +39,9 @@ func (s *stubPolicyVerifier) VerifyCurrentFileHash(domain string) (string, bool)
 func TestLedgerV2FixedPointEliminatesFloatCentDriftAndArchivedCrossSessionCommutes(t *testing.T) {
 	t.Run("Case1_SingleSessionYesterday10To6To10WithOverflowAndPrunedYesterday", func(t *testing.T) {
 		for _, tc := range []struct {
-			name        string
-			todayOther  int64 // nanoUSD in today's _overflow
-			pruneYest   bool
+			name       string
+			todayOther int64 // nanoUSD in today's _overflow
+			pruneYest  bool
 		}{
 			{"overflow_0", 0, false},
 			{"overflow_1", 1_000_000_000, false},

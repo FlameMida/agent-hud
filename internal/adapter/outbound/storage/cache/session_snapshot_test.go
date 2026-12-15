@@ -245,9 +245,9 @@ func TestSessionSnapshotFullRedactionHMACVerifyAnd5sDedupe(t *testing.T) {
 				TranscriptPath: "/Users/dev@example.com/session.jsonl",
 			},
 			Custom: map[string]string{
-				"d":                   "/tmp/a@example.com/repo",
-				"tag_a@example.com":   "sk-secret987654321",
-				"z_extra":             "safe-val",
+				"d":                 "/tmp/a@example.com/repo",
+				"tag_a@example.com": "sk-secret987654321",
+				"z_extra":           "safe-val",
 			},
 		},
 	}

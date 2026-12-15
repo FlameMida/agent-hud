@@ -67,20 +67,20 @@ func (n *Normalizer) DetectWidth(rawStdin []byte, env map[string]string, horizPa
 }
 
 type payload struct {
-	SessionID               string `json:"session_id"`
-	ConversationID          string `json:"conversation_id"`
-	TranscriptPath          string `json:"transcript_path"`
-	CWD                     string `json:"cwd"`
-	TerminalWidth           int    `json:"terminal_width"`
-	Status                  string `json:"status"`
-	AgentState              string `json:"agent_state"`
-	CycleMode               string `json:"cycle_mode"`
-	VimMode                 string `json:"vim_mode"`
-	Vim                     *struct {
+	SessionID      string `json:"session_id"`
+	ConversationID string `json:"conversation_id"`
+	TranscriptPath string `json:"transcript_path"`
+	CWD            string `json:"cwd"`
+	TerminalWidth  int    `json:"terminal_width"`
+	Status         string `json:"status"`
+	AgentState     string `json:"agent_state"`
+	CycleMode      string `json:"cycle_mode"`
+	VimMode        string `json:"vim_mode"`
+	Vim            *struct {
 		Mode string `json:"mode"`
 	} `json:"vim"`
-	SandboxEnabled          *bool `json:"sandbox_enabled"`
-	Sandbox                 *struct {
+	SandboxEnabled *bool `json:"sandbox_enabled"`
+	Sandbox        *struct {
 		Enabled *bool `json:"enabled"`
 	} `json:"sandbox"`
 	Version                 string `json:"version"`

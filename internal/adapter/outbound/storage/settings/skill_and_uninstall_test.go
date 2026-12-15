@@ -174,13 +174,13 @@ func TestManagedSkillProtectsSymlinkParentSymlinkAndUnregisteredSameContent(t *t
 func TestManagedSkillOptOutNoDriftUpgradeRollbackAndPiRecoveryStateMachine(t *testing.T) {
 	env, tmp := isolatedSettingsEnv(t)
 	v1FS := fstest.MapFS{
-		"package.json":            &fstest.MapFile{Data: []byte(`{"name":"agent-hud","pi":{"extensions":["./adapters/pi/index.ts"]}}`)},
-		"adapters/pi/index.ts":    &fstest.MapFile{Data: []byte("export default 1;\n")},
+		"package.json":              &fstest.MapFile{Data: []byte(`{"name":"agent-hud","pi":{"extensions":["./adapters/pi/index.ts"]}}`)},
+		"adapters/pi/index.ts":      &fstest.MapFile{Data: []byte("export default 1;\n")},
 		"skills/agent-hud/SKILL.md": &fstest.MapFile{Data: []byte("# skill v1\n")},
 	}
 	v2FS := fstest.MapFS{
-		"package.json":            &fstest.MapFile{Data: []byte(`{"name":"agent-hud","pi":{"extensions":["./adapters/pi/index.ts"]}}`)},
-		"adapters/pi/index.ts":    &fstest.MapFile{Data: []byte("export default 2;\n")},
+		"package.json":              &fstest.MapFile{Data: []byte(`{"name":"agent-hud","pi":{"extensions":["./adapters/pi/index.ts"]}}`)},
+		"adapters/pi/index.ts":      &fstest.MapFile{Data: []byte("export default 2;\n")},
 		"skills/agent-hud/SKILL.md": &fstest.MapFile{Data: []byte("# skill v2\n")},
 	}
 	bin := "/usr/local/bin/agent-hud"
@@ -293,7 +293,12 @@ func TestManagedSkillOptOutNoDriftUpgradeRollbackAndPiRecoveryStateMachine(t *te
 	t.Run("pi_multiset_deferred_backup_and_trailing_space", func(t *testing.T) {
 		pEnv, pTmp := isolatedSettingsEnv(t)
 		wsNoSpace := makeFakePiPackage(t, filepath.Join(pTmp, "ws"))
-		wsSpace := makeFakePiPackage(t, filepath.Join(pTmp, "ws "))
+		altName := "ws "
+		if runtime.GOOS == "windows" {
+			// Win32 strips trailing spaces from directory names; keep testing Pi multiset recovery with a distinct path.
+			altName = "ws-alt"
+		}
+		wsSpace := makeFakePiPackage(t, filepath.Join(pTmp, altName))
 		pkgB := makeFakePiPackage(t, filepath.Join(pTmp, "pkg-b"))
 		managed1 := makeFakePiPackage(t, filepath.Join(pTmp, "managed-1"))
 		managed2 := makeFakePiPackage(t, filepath.Join(pTmp, "managed-2"))
