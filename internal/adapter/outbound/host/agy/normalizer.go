@@ -304,7 +304,9 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 				hasUsed = true
 			} else if p.ContextWindow.CurrentUsage != nil {
 				cu := p.ContextWindow.CurrentUsage
-				used = cu.InputTokens + cu.CacheCreationInputTokens + cu.CacheReadInputTokens
+				used = max(int64(0), cu.InputTokens) +
+					max(int64(0), cu.CacheCreationInputTokens) +
+					max(int64(0), cu.CacheReadInputTokens)
 				hasUsed = true
 			}
 		}
@@ -327,14 +329,20 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		hasPct = true
 		pctSource = "host"
 	}
-	if !hasPct && limit > 0 && hasUsed {
-		usedPct = clampPct(float64(used) * 100 / float64(limit))
+	// Agy's used_percentage / remaining_percentage tracks its internal auto-compaction ceiling
+	// (~480k-524k) rather than raw context_window_size (e.g. 1M).
+	// Whenever real prompt tokens (used) AND context_window_size (limit) are known, derive UsedPct
+	// from used/limit so percentage and (used/limit) fraction stay consistent.
+	// When used is known but limit is 0, keep host percentage only as an unlocked fallback (PctSource="")
+	// so downstream limit resolution (CostResolver / transcript / builtin fallback) recalculates it.
+	// When used is unknown, never fabricate Used from usedPct * limit; let transcript.Collector backfill.
+	if hasUsed && limit > 0 {
+		usedPct = math.Round(clampPct(float64(used)*100/float64(limit))*10) / 10
 		hasPct = true
 		pctSource = "derived"
+	} else if hasUsed && hasPct {
+		pctSource = ""
 	}
-	// Do NOT fabricate Used from usedPct * limit on Agy: Agy's used_percentage tracks its
-	// internal compaction threshold (~512k) rather than raw context_window_size (1M).
-	// Leaving UsedUnknown=true allows transcript.Collector to backfill real prompt tokens.
 	usedUnknown := !hasUsed && (hasPct || limit > 0)
 	limitSource := ""
 	if limit > 0 {

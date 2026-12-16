@@ -806,10 +806,12 @@ func (cs *CursorState) applyToState(state *hud.CanonicalState, sub agySubagentSu
 		state.Context.UsedUnknown = false
 		usedBackfilled = true
 	}
+	limitBackfilled := false
 	if state.Context.Limit == 0 && cs.LatestContextLimit > 0 {
 		state.Context.Limit = cs.LatestContextLimit
 		state.Context.HasLimit = true
 		state.Context.LimitSource = "host"
+		limitBackfilled = true
 	}
 	if state.Context.Limit == 0 && state.Context.Used > 0 && !state.Context.UsedUnknown {
 		modelForLimit := strings.TrimSpace(state.Model.ID)
@@ -820,9 +822,10 @@ func (cs *CursorState) applyToState(state *hud.CanonicalState, sub agySubagentSu
 			state.Context.Limit = lim
 			state.Context.HasLimit = true
 			state.Context.LimitSource = "builtin"
+			limitBackfilled = true
 		}
 	}
-	if state.Context.Limit > 0 && state.Context.Used > 0 && !state.Context.UsedUnknown && (!state.Context.HasPct || usedBackfilled) {
+	if state.Context.Limit > 0 && state.Context.Used > 0 && !state.Context.UsedUnknown && (!state.Context.HasPct || usedBackfilled || (limitBackfilled && state.Context.PctSource != "host")) {
 		pct := float64(state.Context.Used) * 100.0 / float64(state.Context.Limit)
 		if pct > 100 {
 			pct = 100

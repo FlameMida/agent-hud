@@ -1604,6 +1604,7 @@ func applyContextWindowFallback(state *hud.CanonicalState) {
 	if state == nil || state.Context.Used <= 0 || state.Context.UsedUnknown {
 		return
 	}
+	limitBackfilled := false
 	if state.Context.Limit == 0 {
 		lim := hud.DefaultContextWindow(state.Model.ID)
 		if lim == 0 {
@@ -1612,21 +1613,20 @@ func applyContextWindowFallback(state *hud.CanonicalState) {
 		if lim > 0 {
 			state.Context.Limit = lim
 			state.Context.HasLimit = true
+			limitBackfilled = true
 			if state.Context.LimitSource == "" {
 				state.Context.LimitSource = "builtin"
 			}
 		}
 	}
-	if state.Context.Limit > 0 && !state.Context.HasPct {
+	if state.Context.Limit > 0 && (!state.Context.HasPct || (limitBackfilled && state.Context.PctSource != "host")) {
 		pct := float64(state.Context.Used) * 100.0 / float64(state.Context.Limit)
 		if pct > 100 {
 			pct = 100
 		}
 		state.Context.UsedPct = math.Round(pct*10) / 10
 		state.Context.HasPct = true
-		if state.Context.PctSource == "" {
-			state.Context.PctSource = "derived"
-		}
+		state.Context.PctSource = "derived"
 	}
 	if state.Context.Unit == "" {
 		state.Context.Unit = "tokens"
@@ -1707,6 +1707,11 @@ func mergeCollectorResult(dst, src *hud.CanonicalState) {
 		dst.Context.HasLimit = src.Context.HasLimit
 		if src.Context.LimitSource != "" {
 			dst.Context.LimitSource = src.Context.LimitSource
+		}
+		if dst.Context.PctSource != "host" && src.Context.HasPct && src.Context.PctSource == "derived" {
+			dst.Context.UsedPct = src.Context.UsedPct
+			dst.Context.HasPct = true
+			dst.Context.PctSource = "derived"
 		}
 	}
 	if !dst.Context.HasPct && src.Context.HasPct {

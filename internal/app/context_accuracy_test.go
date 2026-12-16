@@ -143,6 +143,179 @@ func TestAgyLiveRealTranscriptOverridesHostCompactionPctAndFallbackShowsPctOnly(
 	}
 }
 
+func TestAgyCurrentUsageDerivesPctInsteadOfHostCompactionPct(t *testing.T) {
+	tmp := t.TempDir()
+	cacheDir := filepath.Join(tmp, "cache")
+	now := time.Date(2026, 12, 16, 10, 10, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	prof, _ := config.PresetProfile("zen")
+	prof.Layout.Rows = []config.RowSpec{{Left: []string{"model", "context"}}}
+
+	fc := cache.NewFileCache(cacheDir)
+	trCol := transcript.NewCollector(fc, transcript.WithNowFn(nowFn))
+	snapStore := cache.NewSessionSnapshotStoreWithClock(cacheDir, nowFn)
+	ledger := cache.NewCostLedger(cacheDir)
+	costState := cache.NewCostStateStore(cacheDir)
+	catStore := pricing.NewCatalogStore(cacheDir)
+	costResolver := app.NewCostResolver(catStore, costState, ledger)
+	tr, _ := i18n.NewEmbedTranslator("")
+
+	svc := app.NewRenderService(
+		map[string]port.HostNormalizer{"agy": agy.NewNormalizer()},
+		staticConfigStore{profile: prof},
+		[]port.Collector{trCol},
+		ledger,
+		nil,
+		layout.NewBuilder(tr),
+		ansi.NewEmitter(),
+		tr,
+	)
+	svc.SetSessionSnapshotStore(snapStore)
+	svc.SetCostResolver(costResolver)
+	svc.SetNowFn(nowFn)
+
+	// Case A: Real Agy stdin sends BOTH current_usage (289,400 prompt tokens) AND context_window_size (1,048,576)
+	// AND used_percentage (61.0, aligned with Agy's internal auto-compaction ceiling).
+	// HUD MUST derive 27.6% -> 28% (289.4k/1M) instead of contradicting itself with 61% (289.4k/1M).
+	agyLive, _ := json.Marshal(map[string]any{
+		"conversation_id": "agy-live-cu",
+		"model":           map[string]any{"id": "Gemini 4 Neon (XHigh)", "display_name": "Gemini 4 Neon (XHigh)"},
+		"context_window": map[string]any{
+			"context_window_size":  1_048_576,
+			"used_percentage":      61.0,
+			"remaining_percentage": 39.0,
+			"current_usage": map[string]any{
+				"input_tokens":                5_400,
+				"output_tokens":               800,
+				"cache_creation_input_tokens": 0,
+				"cache_read_input_tokens":     284_000,
+			},
+		},
+	})
+	outA, err := svc.Render(context.Background(), port.RenderRequest{
+		HostID:        "agy",
+		RawStdin:      agyLive,
+		WidthOverride: 140,
+		CWD:           tmp,
+	})
+	if err != nil {
+		t.Fatalf("Render Case A failed: %v", err)
+	}
+	plainA := stripTestANSI(string(outA))
+	if !strings.Contains(plainA, "28% (289.4k/1M)") {
+		t.Fatalf("Agy with current_usage MUST show 28%% (289.4k/1M), got:\n%s", plainA)
+	}
+	if strings.Contains(plainA, "61%") {
+		t.Fatalf("Agy with current_usage leaked compaction ceiling 61%%:\n%s", plainA)
+	}
+	snap, ok := snapStore.LoadLatest("agy", "agy-live-cu")
+	if !ok {
+		t.Fatal("missing saved Agy snapshot")
+	}
+	if snap.State.Context.Used != 289_400 || snap.State.Context.Limit != 1_048_576 || snap.State.Context.UsedUnknown ||
+		math.Abs(snap.State.Context.UsedPct-27.6) > 1e-6 || snap.State.Context.LimitSource != "host" || snap.State.Context.PctSource != "derived" {
+		t.Fatalf("saved Agy snapshot context mismatch: %+v", snap.State.Context)
+	}
+
+	inspectSvc := app.NewInspectService(snapStore, []port.Collector{trCol}, ledger, nil)
+	inspectSvc.SetReadOnlyCacheStore(cache.NewReadOnlyCacheStore(fc))
+	inspectSvc.SetConfigStore(staticConfigStore{profile: prof})
+	inspectSvc.SetCostResolver(costResolver)
+	inspectSvc.SetNowFn(nowFn)
+	rep, err := inspectSvc.Inspect(context.Background(), port.InspectRequest{HostID: "agy", SessionID: "agy-live-cu", CWD: tmp})
+	if err != nil {
+		t.Fatalf("Inspect failed: %v", err)
+	}
+	if rep.State.Context.Used != 289_400 || rep.State.Context.Limit != 1_048_576 || math.Abs(rep.State.Context.UsedPct-27.6) > 1e-6 {
+		t.Fatalf("Inspect context parity mismatch: %+v", rep.State.Context)
+	}
+
+	// Case B: context_window_size=0 with current_usage=289,400 + used_percentage=61.0 on known model
+	// -> CostResolver resolves 1M limit and MUST recalculate 28.9% -> 29% (289.4k/1M), never keeping 61%.
+	txPath := filepath.Join(tmp, "agy-zero-limit.jsonl")
+	_ = os.WriteFile(txPath, []byte(`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-16T10:10:00Z","model":"gemini-4-neon","input_tokens":5400,"cache_read_tokens":284000,"output_tokens":800}`+"\n"), 0o600)
+	agyZeroLimit, _ := json.Marshal(map[string]any{
+		"conversation_id": "agy-zero-lim",
+		"transcript_path": txPath,
+		"model":           map[string]any{"id": "gemini-4-neon", "display_name": "Gemini 4 Neon"},
+		"context_window": map[string]any{
+			"context_window_size": 0,
+			"used_percentage":     61.0,
+			"current_usage": map[string]any{
+				"input_tokens":            5_400,
+				"cache_read_input_tokens": 284_000,
+			},
+		},
+	})
+	outB, err := svc.Render(context.Background(), port.RenderRequest{
+		HostID:        "agy",
+		RawStdin:      agyZeroLimit,
+		WidthOverride: 140,
+		CWD:           tmp,
+	})
+	if err != nil {
+		t.Fatalf("Render Case B failed: %v", err)
+	}
+	plainB := stripTestANSI(string(outB))
+	if !strings.Contains(plainB, "29% (289.4k/1M)") || strings.Contains(plainB, "61%") {
+		t.Fatalf("Agy zero-limit with CostResolver MUST recalculate to 29%% (289.4k/1M), got:\n%s", plainB)
+	}
+
+	// Case C: Same zero-limit payload WITHOUT CostResolver (transcript + applyContextWindowFallback only).
+	svcNoCost := app.NewRenderService(
+		map[string]port.HostNormalizer{"agy": agy.NewNormalizer()},
+		staticConfigStore{profile: prof},
+		[]port.Collector{trCol},
+		nil,
+		nil,
+		layout.NewBuilder(tr),
+		ansi.NewEmitter(),
+		tr,
+	)
+	outC, err := svcNoCost.Render(context.Background(), port.RenderRequest{
+		HostID:        "agy",
+		RawStdin:      agyZeroLimit,
+		WidthOverride: 140,
+		CWD:           tmp,
+	})
+	if err != nil {
+		t.Fatalf("Render Case C failed: %v", err)
+	}
+	plainC := stripTestANSI(string(outC))
+	if !strings.Contains(plainC, "29% (289.4k/1M)") || strings.Contains(plainC, "61%") {
+		t.Fatalf("Agy zero-limit without CostResolver MUST recalculate to 29%% (289.4k/1M), got:\n%s", plainC)
+	}
+
+	// Case D: Unknown model + context_window_size=0 + current_usage + used_percentage=61.0
+	// -> no limit can be resolved, so fallback cleanly displays host 61% without fabricating a fraction.
+	agyUnknownModel, _ := json.Marshal(map[string]any{
+		"conversation_id": "agy-unknown-model",
+		"model":           map[string]any{"id": "custom-unlisted-model-x", "display_name": "Custom X"},
+		"context_window": map[string]any{
+			"context_window_size": 0,
+			"used_percentage":     61.0,
+			"current_usage": map[string]any{
+				"input_tokens":            5_400,
+				"cache_read_input_tokens": 284_000,
+			},
+		},
+	})
+	outD, err := svc.Render(context.Background(), port.RenderRequest{
+		HostID:        "agy",
+		RawStdin:      agyUnknownModel,
+		WidthOverride: 140,
+		CWD:           tmp,
+	})
+	if err != nil {
+		t.Fatalf("Render Case D failed: %v", err)
+	}
+	plainD := stripTestANSI(string(outD))
+	if !strings.Contains(plainD, "61%") || strings.Contains(plainD, "/") {
+		t.Fatalf("Agy unknown model with zero limit should fall back to 61%% without fraction, got:\n%s", plainD)
+	}
+}
+
 func TestContextWindowOverrideRecalculatesHostPercentage(t *testing.T) {
 	tmp := t.TempDir()
 	cacheDir := filepath.Join(tmp, "cache")

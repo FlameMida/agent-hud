@@ -80,9 +80,12 @@ func TestAgyNormalizeFullOfficialSchemaAndEmailHash(t *testing.T) {
 		t.Fatalf("Status = %+v, want State=confirm VimMode=I", st.Status)
 	}
 
-	// Context merged field-by-field from context_window despite non-nil empty context:{}
-	if !st.Context.HasLimit || st.Context.Limit != 1_000_000 || !st.Context.HasPct || st.Context.UsedPct != 40.0 {
-		t.Fatalf("Context = %+v, want Limit=1000000 UsedPct=40.0", st.Context)
+	// Context merged field-by-field from context_window despite non-nil empty context:{}.
+	// With real current_usage (10000+30000+5000=45000) and context_window_size=1_000_000,
+	// UsedPct is derived as 4.5% instead of trusting Agy's compaction-ceiling remaining_percentage.
+	if !st.Context.HasLimit || st.Context.Limit != 1_000_000 || st.Context.Used != 45_000 ||
+		!st.Context.HasPct || st.Context.UsedPct != 4.5 || st.Context.PctSource != "derived" {
+		t.Fatalf("Context = %+v, want Used=45000 Limit=1000000 UsedPct=4.5 PctSource=derived", st.Context)
 	}
 	if st.Tokens == nil || st.Tokens.Input != 50000 || st.Tokens.Output != 12000 || st.Tokens.CacheRatio == nil || !st.Tokens.CacheRatio.HasPct {
 		t.Fatalf("Tokens = %+v, want non-empty Tokens and CacheRatio", st.Tokens)
@@ -193,5 +196,79 @@ func TestAgyNormalizeDoesNotFabricateUsedFromPercentage(t *testing.T) {
 	}
 	if !stLimitOnly.Context.UsedUnknown || stLimitOnly.Context.HasPct || stLimitOnly.Context.Limit != 1_048_576 {
 		t.Fatalf("Agy limit-only mismatch: %+v", stLimitOnly.Context)
+	}
+}
+
+func TestAgyNormalizeDerivesPctWhenUsedAndLimitPresent(t *testing.T) {
+	n := agy.NewNormalizer()
+
+	// 1. Official Agy payload after first turn: current_usage + context_window_size + compaction-ceiling used_percentage.
+	// MUST derive 289400 / 1048576 = 27.6% (PctSource="derived"), overriding host compaction 61.0%.
+	stLive, err := n.Normalize([]byte(`{
+		"model": {"id": "Gemini 4 Neon (XHigh)", "display_name": "Gemini 4 Neon (XHigh)"},
+		"context_window": {
+			"context_window_size": 1048576,
+			"used_percentage": 61.0,
+			"remaining_percentage": 39.0,
+			"current_usage": {
+				"input_tokens": 5400,
+				"output_tokens": 800,
+				"cache_creation_input_tokens": 0,
+				"cache_read_input_tokens": 284000
+			}
+		}
+	}`), nil)
+	if err != nil {
+		t.Fatalf("Normalize live failed: %v", err)
+	}
+	if stLive.Context.Used != 289_400 || stLive.Context.Limit != 1_048_576 || stLive.Context.UsedUnknown ||
+		!stLive.Context.HasPct || stLive.Context.UsedPct != 27.6 || stLive.Context.PctSource != "derived" {
+		t.Fatalf("Agy live current_usage context mismatch: %+v, want Used=289400 Limit=1048576 UsedPct=27.6 PctSource=derived", stLive.Context)
+	}
+
+	// 2. Explicit used_tokens + max_tokens + mismatched used_percentage -> derive from used_tokens / max_tokens.
+	stUsedTok, err := n.Normalize([]byte(`{
+		"context": {"used_tokens": 200000, "max_tokens": 1000000, "used_percentage": 45.0}
+	}`), nil)
+	if err != nil {
+		t.Fatalf("Normalize used_tokens failed: %v", err)
+	}
+	if stUsedTok.Context.Used != 200_000 || stUsedTok.Context.Limit != 1_000_000 ||
+		!stUsedTok.Context.HasPct || stUsedTok.Context.UsedPct != 20.0 || stUsedTok.Context.PctSource != "derived" {
+		t.Fatalf("Agy used_tokens context mismatch: %+v, want UsedPct=20.0 PctSource=derived", stUsedTok.Context)
+	}
+
+	// 3. current_usage + used_percentage with context_window_size=0 -> keep fallback 61.0% but leave PctSource=""
+	// so downstream limit resolution recalculates against the resolved window.
+	stZeroLim, err := n.Normalize([]byte(`{
+		"context_window": {
+			"context_window_size": 0,
+			"used_percentage": 61.0,
+			"current_usage": {"input_tokens": 5400, "cache_read_input_tokens": 284000}
+		}
+	}`), nil)
+	if err != nil {
+		t.Fatalf("Normalize zero-limit failed: %v", err)
+	}
+	if stZeroLim.Context.Used != 289_400 || stZeroLim.Context.Limit != 0 || stZeroLim.Context.UsedUnknown ||
+		!stZeroLim.Context.HasPct || stZeroLim.Context.UsedPct != 61.0 || stZeroLim.Context.PctSource != "" {
+		t.Fatalf("Agy zero-limit context mismatch: %+v, want Used=289400 Limit=0 UsedPct=61.0 PctSource=\"\"", stZeroLim.Context)
+	}
+
+	// 4. Empty context:{} + context_window with remaining_percentage ONLY (no current_usage/used_tokens)
+	// -> preserves host 40.0% fallback with UsedUnknown=true and PctSource="host".
+	stRemOnly, err := n.Normalize([]byte(`{
+		"context": {},
+		"context_window": {
+			"context_window_size": 1000000,
+			"remaining_percentage": 60.0
+		}
+	}`), nil)
+	if err != nil {
+		t.Fatalf("Normalize remaining-only failed: %v", err)
+	}
+	if !stRemOnly.Context.HasLimit || stRemOnly.Context.Limit != 1_000_000 || !stRemOnly.Context.UsedUnknown ||
+		!stRemOnly.Context.HasPct || stRemOnly.Context.UsedPct != 40.0 || stRemOnly.Context.PctSource != "host" {
+		t.Fatalf("Agy remaining-only context mismatch: %+v, want Limit=1000000 UsedPct=40.0 UsedUnknown=true PctSource=host", stRemOnly.Context)
 	}
 }
