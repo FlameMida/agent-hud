@@ -271,4 +271,22 @@ func TestAgyNormalizeDerivesPctWhenUsedAndLimitPresent(t *testing.T) {
 		!stRemOnly.Context.HasPct || stRemOnly.Context.UsedPct != 40.0 || stRemOnly.Context.PctSource != "host" {
 		t.Fatalf("Agy remaining-only context mismatch: %+v, want Limit=1000000 UsedPct=40.0 UsedUnknown=true PctSource=host", stRemOnly.Context)
 	}
+
+	// 5. Agy cold-start / unhydrated provisional context_window_size=512000 -> tagged LimitSource="provisional"
+	// so downstream CostResolver / fallback can resolve the real model window (e.g. 1M) immediately.
+	stProv, err := n.Normalize([]byte(`{
+		"model": {"id": "Gemini 4 Neon (XHigh)", "display_name": "Gemini 4 Neon (XHigh)"},
+		"context_window": {
+			"context_window_size": 512000,
+			"used_percentage": 50.0,
+			"current_usage": {"input_tokens": 2034, "cache_read_input_tokens": 250000}
+		}
+	}`), nil)
+	if err != nil {
+		t.Fatalf("Normalize provisional 512k failed: %v", err)
+	}
+	if stProv.Context.Limit != 512_000 || stProv.Context.LimitSource != "provisional" ||
+		stProv.Context.Used != 252_034 || stProv.Context.PctSource != "derived" {
+		t.Fatalf("Agy provisional 512k context mismatch: %+v, want Limit=512000 LimitSource=provisional Used=252034 PctSource=derived", stProv.Context)
+	}
 }

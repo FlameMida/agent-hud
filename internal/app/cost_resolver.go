@@ -142,22 +142,36 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 		hostLimit = state.Context.Limit
 	}
 	if lim, src := pricing.ResolveContextWindow(modelID, overrideWin, hostLimit, catalogPtr); lim > 0 {
-		cand.ContextLimit = lim
-		cand.ContextLimitSource = src
-		limitChanged := state.Context.Limit > 0 && state.Context.Limit != lim
-		shouldRecalcPct := !state.Context.UsedUnknown && state.Context.Used > 0 &&
-			(state.Context.PctSource != "host" || src == "override" || limitChanged)
-		if shouldRecalcPct {
-			pct := float64(state.Context.Used) * 100.0 / float64(lim)
-			if pct > 100 {
-				pct = 100
+		// Guard replacement of provisional host limits (e.g. Agy cold-start 512k default):
+		// - explicit override always wins;
+		// - catalog / model_tag wins unless it undercuts already-used tokens;
+		// - coarse builtin fallback only replaces provisional when it expands the window.
+		accept := true
+		if state.Context.LimitSource == "provisional" && src != "override" {
+			if src == "builtin" {
+				accept = lim > state.Context.Limit
+			} else if !state.Context.UsedUnknown && state.Context.Used > 0 && lim < state.Context.Used {
+				accept = false
 			}
-			cand.ResolvedContextPct = math.Round(pct*10) / 10
-			cand.ResolvedHasPct = true
-			cand.ResolvedPctDerived = true
-		} else if state.Context.HasPct {
-			cand.ResolvedContextPct = state.Context.UsedPct
-			cand.ResolvedHasPct = true
+		}
+		if accept {
+			cand.ContextLimit = lim
+			cand.ContextLimitSource = src
+			limitChanged := state.Context.Limit > 0 && state.Context.Limit != lim
+			shouldRecalcPct := !state.Context.UsedUnknown && state.Context.Used > 0 &&
+				(state.Context.PctSource != "host" || src == "override" || limitChanged)
+			if shouldRecalcPct {
+				pct := float64(state.Context.Used) * 100.0 / float64(lim)
+				if pct > 100 {
+					pct = 100
+				}
+				cand.ResolvedContextPct = math.Round(pct*10) / 10
+				cand.ResolvedHasPct = true
+				cand.ResolvedPctDerived = true
+			} else if state.Context.HasPct {
+				cand.ResolvedContextPct = state.Context.UsedPct
+				cand.ResolvedHasPct = true
+			}
 		}
 	}
 

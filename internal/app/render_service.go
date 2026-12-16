@@ -1605,18 +1605,16 @@ func applyContextWindowFallback(state *hud.CanonicalState) {
 		return
 	}
 	limitBackfilled := false
-	if state.Context.Limit == 0 {
+	if state.Context.Limit == 0 || state.Context.LimitSource == "provisional" {
 		lim := hud.DefaultContextWindow(state.Model.ID)
 		if lim == 0 {
 			lim = hud.DefaultContextWindow(state.Model.DisplayName)
 		}
-		if lim > 0 {
+		if lim > 0 && (state.Context.Limit == 0 || lim > state.Context.Limit) {
 			state.Context.Limit = lim
 			state.Context.HasLimit = true
 			limitBackfilled = true
-			if state.Context.LimitSource == "" {
-				state.Context.LimitSource = "builtin"
-			}
+			state.Context.LimitSource = "builtin"
 		}
 	}
 	if state.Context.Limit > 0 && (!state.Context.HasPct || (limitBackfilled && state.Context.PctSource != "host")) {
@@ -1702,7 +1700,7 @@ func mergeCollectorResult(dst, src *hud.CanonicalState) {
 			dst.Context.PctSource = "derived"
 		}
 	}
-	if src.Context.Limit > 0 && (dst.Context.Limit == 0 || (dst.Context.LimitSource == "builtin" && src.Context.LimitSource == "host")) {
+	if src.Context.Limit > 0 && (dst.Context.Limit == 0 || ((dst.Context.LimitSource == "builtin" || dst.Context.LimitSource == "provisional") && src.Context.LimitSource == "host")) {
 		dst.Context.Limit = src.Context.Limit
 		dst.Context.HasLimit = src.Context.HasLimit
 		if src.Context.LimitSource != "" {

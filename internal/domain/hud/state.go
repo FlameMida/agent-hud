@@ -33,7 +33,7 @@ type MetricRatio struct {
 	UsedUnknown bool    `json:"usedUnknown,omitempty"` // true when host omitted/nulled used tokens (e.g. post-compaction or Agy pct-only stdin)
 	LeftText    string  `json:"leftText,omitempty"`
 	Unit        string  `json:"unit,omitempty"`
-	LimitSource string  `json:"limitSource,omitempty"` // "override" | "host" | "model_tag" | "catalog" | "builtin" | ""
+	LimitSource string  `json:"limitSource,omitempty"` // "override" | "host" | "provisional" | "model_tag" | "catalog" | "builtin" | ""
 	PctSource   string  `json:"pctSource,omitempty"`   // "host" | "derived" | ""
 }
 

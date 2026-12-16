@@ -277,8 +277,10 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 	}
 
 	// Field-level merge across context and context_window (non-zero wins; used_percentage > remaining_percentage).
+	const agyProvisionalWindowSize int64 = 512_000
 	var used, limit int64
 	var hasUsed bool
+	var limitFromContextWindow bool
 	var usedPct float64
 	var hasPct bool
 	pctSource := ""
@@ -312,6 +314,7 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		}
 		if limit == 0 && p.ContextWindow.ContextWindowSize > 0 {
 			limit = p.ContextWindow.ContextWindowSize
+			limitFromContextWindow = true
 		}
 		if !hasPct && p.ContextWindow.UsedPercentage != nil {
 			usedPct = clampPct(*p.ContextWindow.UsedPercentage)
@@ -346,7 +349,15 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 	usedUnknown := !hasUsed && (hasPct || limit > 0)
 	limitSource := ""
 	if limit > 0 {
-		limitSource = "host"
+		// Agy CLI emits a hardcoded provisional context_window_size=512000 during cold startup /
+		// conversation resume before remote model metadata finishes hydrating. Mark it provisional
+		// so CostResolver / fallback can resolve the real model window (e.g. 1M) immediately while
+		// still keeping 512k as fallback for unrecognized or genuine 512k models.
+		if limitFromContextWindow && limit == agyProvisionalWindowSize {
+			limitSource = "provisional"
+		} else {
+			limitSource = "host"
+		}
 	}
 	state.Context = hud.MetricRatio{
 		Used:        used,

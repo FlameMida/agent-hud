@@ -316,6 +316,190 @@ func TestAgyCurrentUsageDerivesPctInsteadOfHostCompactionPct(t *testing.T) {
 	}
 }
 
+func TestAgyProvisional512kStartupWindowResolvesToRealModelWindowImmediately(t *testing.T) {
+	tmp := t.TempDir()
+	cacheDir := filepath.Join(tmp, "cache")
+	now := time.Date(2026, 12, 16, 10, 32, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	prof, _ := config.PresetProfile("zen")
+	prof.Layout.Rows = []config.RowSpec{{Left: []string{"model", "context"}}}
+
+	catStore := pricing.NewCatalogStore(cacheDir)
+	cat := domainpricing.BuiltinCatalog()
+	cat.UpdatedAtUnix = now.Unix()
+	cat.Source = "merged"
+	cat.Models["gemini-4-neon"] = domainpricing.ModelPrice{
+		InputPer1M:    3.0,
+		OutputPer1M:   15.0,
+		ContextWindow: 1_048_576,
+	}
+	if err := catStore.Save(cat); err != nil {
+		t.Fatal(err)
+	}
+
+	snapStore := cache.NewSessionSnapshotStoreWithClock(cacheDir, nowFn)
+	ledger := cache.NewCostLedger(cacheDir)
+	costState := cache.NewCostStateStore(cacheDir)
+	costResolver := app.NewCostResolver(catStore, costState, ledger)
+	tr, _ := i18n.NewEmbedTranslator("")
+
+	svc := app.NewRenderService(
+		map[string]port.HostNormalizer{"agy": agy.NewNormalizer()},
+		staticConfigStore{profile: prof},
+		nil,
+		ledger,
+		nil,
+		layout.NewBuilder(tr),
+		ansi.NewEmitter(),
+		tr,
+	)
+	svc.SetSessionSnapshotStore(snapStore)
+	svc.SetCostResolver(costResolver)
+	svc.SetNowFn(nowFn)
+
+	// Case A: Agy cold-start / resume before remote model metadata arrives sends context_window_size=512000
+	// with model.id="Gemini 4 Neon (XHigh)" and current_usage=252,034.
+	// With local catalog present, HUD MUST immediately resolve 1,048,576 and render 24% (252k/1M), never 49% (252k/512k).
+	agyColdStart, _ := json.Marshal(map[string]any{
+		"conversation_id": "agy-cold-512k",
+		"model":           map[string]any{"id": "Gemini 4 Neon (XHigh)", "display_name": "Gemini 4 Neon (XHigh)"},
+		"context_window": map[string]any{
+			"context_window_size": 512_000,
+			"used_percentage":     50.0,
+			"current_usage": map[string]any{
+				"input_tokens":            2_034,
+				"cache_read_input_tokens": 250_000,
+			},
+		},
+	})
+	outA, err := svc.Render(context.Background(), port.RenderRequest{
+		HostID:        "agy",
+		RawStdin:      agyColdStart,
+		WidthOverride: 140,
+		CWD:           tmp,
+	})
+	if err != nil {
+		t.Fatalf("Render Case A failed: %v", err)
+	}
+	plainA := stripTestANSI(string(outA))
+	if !strings.Contains(plainA, "24% (252k/1M)") || strings.Contains(plainA, "512k") || strings.Contains(plainA, "49%") {
+		t.Fatalf("Agy cold-start 512k with catalog MUST show 24%% (252k/1M), got:\n%s", plainA)
+	}
+	snap, ok := snapStore.LoadLatest("agy", "agy-cold-512k")
+	if !ok {
+		t.Fatal("missing saved Agy cold-start snapshot")
+	}
+	if snap.State.Context.Limit != 1_048_576 || snap.State.Context.LimitSource != "catalog" ||
+		math.Abs(snap.State.Context.UsedPct-24.0) > 1e-6 || snap.State.Context.PctSource != "derived" {
+		t.Fatalf("saved cold-start snapshot mismatch: %+v", snap.State.Context)
+	}
+
+	// Case B: Offline without cached catalog -> builtin DefaultContextWindow (1M) still replaces provisional 512k.
+	emptyCatDir := filepath.Join(tmp, "empty-cache")
+	svcOffline := app.NewRenderService(
+		map[string]port.HostNormalizer{"agy": agy.NewNormalizer()},
+		staticConfigStore{profile: prof},
+		nil,
+		nil,
+		nil,
+		layout.NewBuilder(tr),
+		ansi.NewEmitter(),
+		tr,
+	)
+	svcOffline.SetCostResolver(app.NewCostResolver(pricing.NewCatalogStore(emptyCatDir), cache.NewCostStateStore(emptyCatDir), cache.NewCostLedger(emptyCatDir)))
+	outB, err := svcOffline.Render(context.Background(), port.RenderRequest{
+		HostID:        "agy",
+		RawStdin:      agyColdStart,
+		WidthOverride: 140,
+		CWD:           tmp,
+	})
+	if err != nil {
+		t.Fatalf("Render Case B failed: %v", err)
+	}
+	plainB := stripTestANSI(string(outB))
+	if !strings.Contains(plainB, "25% (252k/1M)") || strings.Contains(plainB, "512k") {
+		t.Fatalf("Agy cold-start 512k offline MUST expand via builtin to 25%% (252k/1M), got:\n%s", plainB)
+	}
+
+	// Case C: Offline without catalog for Claude model whose builtin fallback is 200k (< 512k) -> MUST NOT shrink 512k to 200k!
+	agyClaudeOffline, _ := json.Marshal(map[string]any{
+		"conversation_id": "agy-claude-512k",
+		"model":           map[string]any{"id": "Claude Sonnet 5.5 (thinking)", "display_name": "Claude Sonnet 5.5 (thinking)"},
+		"context_window": map[string]any{
+			"context_window_size": 512_000,
+			"current_usage": map[string]any{
+				"input_tokens":            2_034,
+				"cache_read_input_tokens": 250_000,
+			},
+		},
+	})
+	outC, err := svcOffline.Render(context.Background(), port.RenderRequest{
+		HostID:        "agy",
+		RawStdin:      agyClaudeOffline,
+		WidthOverride: 140,
+		CWD:           tmp,
+	})
+	if err != nil {
+		t.Fatalf("Render Case C failed: %v", err)
+	}
+	plainC := stripTestANSI(string(outC))
+	if !strings.Contains(plainC, "49% (252k/512k)") || strings.Contains(plainC, "200k") {
+		t.Fatalf("Agy provisional 512k MUST NOT shrink to coarse 200k builtin, got:\n%s", plainC)
+	}
+
+	// Case D: Unknown custom BYOM model whose actual window is 512k -> keeps 49% (252k/512k) untouched.
+	agyUnknown512k, _ := json.Marshal(map[string]any{
+		"conversation_id": "agy-unknown-512k",
+		"model":           map[string]any{"id": "custom-private-512k-model", "display_name": "Private 512k"},
+		"context_window": map[string]any{
+			"context_window_size": 512_000,
+			"current_usage": map[string]any{
+				"input_tokens":            2_034,
+				"cache_read_input_tokens": 250_000,
+			},
+		},
+	})
+	outD, err := svc.Render(context.Background(), port.RenderRequest{
+		HostID:        "agy",
+		RawStdin:      agyUnknown512k,
+		WidthOverride: 140,
+		CWD:           tmp,
+	})
+	if err != nil {
+		t.Fatalf("Render Case D failed: %v", err)
+	}
+	plainD := stripTestANSI(string(outD))
+	if !strings.Contains(plainD, "49% (252k/512k)") {
+		t.Fatalf("Agy unknown 512k model MUST preserve 49%% (252k/512k), got:\n%s", plainD)
+	}
+
+	// Case E: RenderService without CostResolver -> applyContextWindowFallback still expands provisional 512k to 1M.
+	svcNoCost := app.NewRenderService(
+		map[string]port.HostNormalizer{"agy": agy.NewNormalizer()},
+		staticConfigStore{profile: prof},
+		nil,
+		nil,
+		nil,
+		layout.NewBuilder(tr),
+		ansi.NewEmitter(),
+		tr,
+	)
+	outE, err := svcNoCost.Render(context.Background(), port.RenderRequest{
+		HostID:        "agy",
+		RawStdin:      agyColdStart,
+		WidthOverride: 140,
+		CWD:           tmp,
+	})
+	if err != nil {
+		t.Fatalf("Render Case E failed: %v", err)
+	}
+	plainE := stripTestANSI(string(outE))
+	if !strings.Contains(plainE, "25% (252k/1M)") || strings.Contains(plainE, "512k") {
+		t.Fatalf("Agy cold-start without CostResolver MUST expand provisional 512k to 25%% (252k/1M), got:\n%s", plainE)
+	}
+}
+
 func TestContextWindowOverrideRecalculatesHostPercentage(t *testing.T) {
 	tmp := t.TempDir()
 	cacheDir := filepath.Join(tmp, "cache")

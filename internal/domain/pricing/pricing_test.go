@@ -127,6 +127,21 @@ func TestLookupPriceFourTierAndDecoupledContextWindow(t *testing.T) {
 		}
 	})
 
+	t.Run("display-name model IDs with spaces normalize to hyphenated catalog slugs", func(t *testing.T) {
+		agyCat := &pricing.Catalog{
+			Models: map[string]pricing.ModelPrice{
+				"gemini-4-neon":     {InputPer1M: 3.0, OutputPer1M: 15.0, ContextWindow: 1_048_576},
+				"claude-sonnet-5.5": {InputPer1M: 3.0, OutputPer1M: 15.0, ContextWindow: 1_000_000},
+			},
+		}
+		if w, src := pricing.ResolveContextWindow("Gemini 4 Neon (XHigh)", 0, 0, agyCat); w != 1_048_576 || src != "catalog" {
+			t.Fatalf("Gemini 4 Neon (XHigh): got (%d, %q), want (1048576, catalog)", w, src)
+		}
+		if w, src := pricing.ResolveContextWindow("Claude Sonnet 5.5 (thinking)", 0, 0, agyCat); w != 1_000_000 || src != "catalog" {
+			t.Fatalf("Claude Sonnet 5.5 (thinking): got (%d, %q), want (1000000, catalog)", w, src)
+		}
+	})
+
 	t.Run("builtin catalog has non-empty static models", func(t *testing.T) {
 		b := pricing.BuiltinCatalog()
 		if len(b.Models) < 10 {

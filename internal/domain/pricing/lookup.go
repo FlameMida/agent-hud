@@ -71,10 +71,18 @@ func NormalizeModelCandidates(modelID string) []string {
 		add(cur)
 	}
 
-	// Normalize underscores to hyphens and strip trailing date snapshots (e.g. -20250929, -2025-09-29).
+	// Normalize underscores and display-name whitespace to hyphens (e.g. "Gemini 4 Neon (XHigh)" -> "gemini-4-neon")
+	// and strip trailing date snapshots (e.g. -20250929, -2025-09-29).
 	base := cur
 	if strings.Contains(base, "_") {
 		add(strings.ReplaceAll(base, "_", "-"))
+	}
+	if strings.ContainsAny(base, " \t") {
+		slug := strings.Join(strings.Fields(strings.ReplaceAll(base, "_", "-")), "-")
+		add(slug)
+		if stripped := stripDateSuffix(slug); stripped != slug {
+			add(stripped)
+		}
 	}
 	if stripped := stripDateSuffix(base); stripped != base {
 		add(stripped)
