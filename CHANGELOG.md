@@ -6,6 +6,14 @@ This project adheres to [Semantic Versioning](https://semver.org/) and [Conventi
 
 ## [Unreleased]
 
+## [v2.0.1] - 2026-12-16
+
+### Bug Fixes / 问题修复
+
+- **agy**: Derive context percentage from real prompt tokens and window size ([`cf7fd9c`](https://github.com/FlameMida/agent-hud/commit/cf7fd9cc37e292a5c80e7b4f9e18458b91db3a9a))
+
+**Full Changelog**: [v2.0.0...v2.0.1](https://github.com/FlameMida/agent-hud/compare/v2.0.0...v2.0.1)
+
 ## [v2.0.0] - 2026-12-15
 
 ### English
