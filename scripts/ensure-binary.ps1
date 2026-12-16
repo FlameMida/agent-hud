@@ -11,7 +11,7 @@ try {
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = if ($env:AGENT_HUD_REPO_ROOT) { $env:AGENT_HUD_REPO_ROOT } else { Split-Path -Parent $ScriptDir }
-$Version = if ($env:AGENT_HUD_VERSION) { $env:AGENT_HUD_VERSION } else { "2.0.1" }
+$Version = if ($env:AGENT_HUD_VERSION) { $env:AGENT_HUD_VERSION } else { "2.0.2" }
 $DataDir = if ($env:AGENT_HUD_DATA_DIR) { $env:AGENT_HUD_DATA_DIR } elseif ($env:XDG_DATA_HOME) { Join-Path $env:XDG_DATA_HOME "agent-hud" } else { Join-Path $env:LOCALAPPDATA "agent-hud\data" }
 if ([string]::IsNullOrWhiteSpace($DataDir)) {
     throw "agent-hud: refusing to install binary — data directory is empty"
@@ -53,6 +53,8 @@ $BuiltinChecksums = @{
     "2.0.0:windows:arm64" = "9e7ce91ff9cc9ee53fccd729dcf53b3dc5a0572d482ec0ce2fa027fecfab8b2b"
     "2.0.1:windows:amd64" = "94cd89126b22888cef5e71560803509ab1862b3572d991ec2ca86333ba679c17"
     "2.0.1:windows:arm64" = "5a0bb51ae1bcb474d2df83f89cd4e2d7ad3de15b5ba6c4b73c845672fe6ec79a"
+    "2.0.2:windows:amd64" = "f843e02c171f3e8db1aadd0bd388e059303c9882d73682a4fb12b3ebe7b59ae5"
+    "2.0.2:windows:arm64" = "d66dd484a844c0e07bffde745b1835c3dfc738d2ead726f2684c8501522a265f"
 }
 # Built-in release archive (.zip) SHA-256 table (populated per tagged release by `bump-version.py --embed-checksums`).
 $BuiltinArchiveChecksums = @{
@@ -62,6 +64,8 @@ $BuiltinArchiveChecksums = @{
     "2.0.0:windows:arm64" = "cebeb0bc5e1c05312a85d0e86ef216880a21b220816821e5abdd6d0c001323c0"
     "2.0.1:windows:amd64" = "fb9661277158ea1cb3a0ee29ce4cc89f49456bd79d904eff66d7cfe3131d5041"
     "2.0.1:windows:arm64" = "adfae4db30ff609dd49315ae6c8f521bfe3a8f2c1cfd613171f9713d4931c53e"
+    "2.0.2:windows:amd64" = "6ae40927794cc92fdd9b5892c9fbdde4c01e92fedae73f4624c0b196b80d8736"
+    "2.0.2:windows:arm64" = "b036818990d96599937719348c4b45c7a4e3ab746ca6d51ceb7bf2a801af53bb"
 }
 
 $ExpectedBinSha = if ($env:AGENT_HUD_EXPECTED_SHA256) { $env:AGENT_HUD_EXPECTED_SHA256 } else { $BuiltinChecksums["${Version}:windows:${Arch}"] }

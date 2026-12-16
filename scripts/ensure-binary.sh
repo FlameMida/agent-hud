@@ -7,7 +7,7 @@ set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="${AGENT_HUD_REPO_ROOT:-$(dirname -- "$SCRIPT_DIR")}"
-VERSION="${AGENT_HUD_VERSION:-2.0.1}"
+VERSION="${AGENT_HUD_VERSION:-2.0.2}"
 DATA_DIR="${AGENT_HUD_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/agent-hud}"
 if [ -z "$DATA_DIR" ]; then
   echo "agent-hud: refusing to install binary — data directory is empty" >&2
@@ -84,6 +84,10 @@ lookup_builtin_sha256() {
     "2.0.1:darwin:arm64") echo "f0b44811e512666718dac4be7f1d71349ab2d99d536c70d4ed6a1cb7a8bfd05d" ;;
     "2.0.1:linux:amd64") echo "4166b456832d9fb524ebdf5c2ff29930bc5f2741f027928affb8109c9a3e71aa" ;;
     "2.0.1:linux:arm64") echo "03d3ddf0b63a6549b54e27f6e836330d34792c2cc4bc0453cd085068619985e4" ;;
+    "2.0.2:darwin:amd64") echo "5697865019a7fcaeab2fc70fcb8c9f0536362217066e07e8ba4fa0fc562e6149" ;;
+    "2.0.2:darwin:arm64") echo "ee14f5a0006d8d8de03c4de3bedaf81d06ae7c5d2da4cd092732f7c7268af4c3" ;;
+    "2.0.2:linux:amd64") echo "d69171b8664def7edd06f128bec43f4fe54a67fa35540ee1f61effee432b43ac" ;;
+    "2.0.2:linux:arm64") echo "9e1e90b40facedd9356af0731322d93c5a26d02b897333281685ca1b2085a1d8" ;;
     *) echo "" ;;
   esac
 }
@@ -107,6 +111,10 @@ lookup_builtin_archive_sha256() {
     "2.0.1:darwin:arm64") echo "1f36190ecf623cb70219eeff63633b479b8f6a58a3cbce32d0182ccd5b84b10e" ;;
     "2.0.1:linux:amd64") echo "a61595875ec62fae3ce45f1921fa5a7889d37ef7ea06ebfce3b906906bd9ae5d" ;;
     "2.0.1:linux:arm64") echo "21bb4243b0a1a66b052994ed8c3b7486f6c9aa7ac12e8284ed01e9dde3d581d6" ;;
+    "2.0.2:darwin:amd64") echo "fafd069a0840462c727b6a07917a0f68aa373d2c0aaa0271b0a0420d6a78c1e2" ;;
+    "2.0.2:darwin:arm64") echo "40cc30e31116142ea515858ea5e058de63f845fe24c6c9efe43cabcbe483e72f" ;;
+    "2.0.2:linux:amd64") echo "dfd5d4dd2e259c90802678921bd924b1f12072b0dba7b325541fdedb565036aa" ;;
+    "2.0.2:linux:arm64") echo "19bc74a55d5fc62ad0d724014b48b0bbe4b7e7fa8646c77b474e89c7c0ddf68f" ;;
     *) echo "" ;;
   esac
 }

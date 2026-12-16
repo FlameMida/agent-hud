@@ -6,6 +6,14 @@ This project adheres to [Semantic Versioning](https://semver.org/) and [Conventi
 
 ## [Unreleased]
 
+## [v2.0.2] - 2026-12-16
+
+### Bug Fixes / 问题修复
+
+- **agy**: Resolve provisional 512k startup context window against model catalog ([`c100a35`](https://github.com/FlameMida/agent-hud/commit/c100a35c587e675b8936cc1d634c2e5a0736bb0b))
+
+**Full Changelog**: [v2.0.1...v2.0.2](https://github.com/FlameMida/agent-hud/compare/v2.0.1...v2.0.2)
+
 ## [v2.0.1] - 2026-12-16
 
 ### Bug Fixes / 问题修复
