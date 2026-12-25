@@ -5,12 +5,28 @@ package paths
 import (
 	"context"
 	"errors"
+	"os"
 	"syscall"
 	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows/registry"
 )
+
+func isHardlinkUnsupportedErr(err error) bool {
+	if err == nil || errors.Is(err, os.ErrExist) {
+		return false
+	}
+	const (
+		errInvalidFunction = syscall.Errno(1)
+		errNotSameDevice   = syscall.Errno(17)
+		errNotSupported    = syscall.Errno(50)
+	)
+	return errors.Is(err, errors.ErrUnsupported) ||
+		errors.Is(err, errInvalidFunction) ||
+		errors.Is(err, errNotSameDevice) ||
+		errors.Is(err, errNotSupported)
+}
 
 const (
 	hwndBroadcast    = 0xffff

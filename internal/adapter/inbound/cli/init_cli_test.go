@@ -84,7 +84,14 @@ func newInitHarnessWithEnv(t *testing.T, tmp string, env map[string]string, fake
 	cacheDir := paths.CacheDir(env)
 	dataDir := paths.DataDir(env)
 
+	winStore := paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ)
+	pathMgr := paths.NewPathManager(
+		paths.WithWinEnvPathStore(winStore),
+		paths.WithDisallowRealWindowsRegistry(),
+	)
+
 	var binOpts []paths.BinaryOption
+	binOpts = append(binOpts, paths.WithBinaryPathConfigurator(pathMgr))
 	if fakeExe != "" {
 		binOpts = append(binOpts, paths.WithExecutablePathFn(func() (string, error) { return fakeExe, nil }))
 	}
@@ -127,17 +134,20 @@ func newInitHarnessWithEnv(t *testing.T, tmp string, env map[string]string, fake
 	doctorSvc := app.NewDoctorService("2.0.0", cfgStore, renderSvc, stStore)
 	doctorSvc.SetBinaryInspector(binInst, env)
 	initSvc := app.NewInitService("2.0.0", binInst, cfgStore, configSvc, stStore, doctorSvc)
+	initSvc.SetPathConfigurator(pathMgr)
 
 	runner := cli.NewRunner(cli.Deps{
-		Render:          renderSvc,
-		Preview:         previewSvc,
-		Config:          configSvc,
-		Init:            initSvc,
-		Doctor:          doctorSvc,
-		Wire:            app.NewWireService(stStore, paths.StableBinaryPath(env)),
-		BinaryInstaller: binInst,
-		ConfigStore:     cfgStore,
-		Translator:      tr,
+		Render:           renderSvc,
+		Preview:          previewSvc,
+		Config:           configSvc,
+		Init:             initSvc,
+		Doctor:           doctorSvc,
+		Wire:             app.NewWireService(stStore, paths.StableBinaryPath(env)),
+		Path:             app.NewPathService(pathMgr),
+		PathConfigurator: pathMgr,
+		BinaryInstaller:  binInst,
+		ConfigStore:      cfgStore,
+		Translator:       tr,
 	})
 	return &initHarness{
 		tmp:           tmp,
@@ -389,7 +399,7 @@ func TestCLIInitApplyInstallsBinaryProvenanceMergesConfigAndSyncsSkill(t *testin
 		}
 	}
 
-	// Verify managed skills and wire-state exist for claude & codex; .zshrc untouched.
+	// Verify managed skills and wire-state exist for claude & codex, and managed PATH block was added to .zshrc (preserving user lines).
 	for _, p := range []string{
 		filepath.Join(h.env["CLAUDE_CONFIG_DIR"], "skills", "agent-hud", "SKILL.md"),
 		filepath.Join(h.env["CODEX_HOME"], "skills", "agent-hud", "SKILL.md"),
@@ -400,9 +410,166 @@ func TestCLIInitApplyInstallsBinaryProvenanceMergesConfigAndSyncsSkill(t *testin
 			t.Fatalf("expected artifact %s: %v", p, err)
 		}
 	}
-	if z, _ := os.ReadFile(zshrc); string(z) != "# user zshrc\n" {
-		t.Fatalf(".zshrc was modified!")
+	if runtime.GOOS != "windows" {
+		z, _ := os.ReadFile(zshrc)
+		if !strings.Contains(string(z), "# user zshrc\n") || !strings.Contains(string(z), "# >>> agent-hud >>>") {
+			t.Fatalf("expected managed PATH block appended to .zshrc while preserving existing content, got:\n%s", string(z))
+		}
 	}
+}
+
+func TestCLIInitApplyInstallsPathOptOutAntiDowngradeAndNonFatalIO(t *testing.T) {
+	binName := "agent-hud"
+	if runtime.GOOS == "windows" {
+		binName = "agent-hud.exe"
+	}
+
+	// 1. Default init --apply writes managed PATH block; --no-modify-path preserves .zshrc and records opt_out.
+	t.Run("no_modify_path_opt_out", func(t *testing.T) {
+		tmp := t.TempDir()
+		exe := makeFakeExecutable(t, filepath.Join(tmp, "src", binName), []byte("#!/bin/sh\necho \"agent-hud 2.0.2\"\n"))
+		h := newInitHarness(t, exe, nil, nil)
+		zshrc := filepath.Join(h.tmp, ".zshrc")
+		_ = os.WriteFile(zshrc, []byte("# untouched\n"), 0o600)
+
+		code, stdout, stderr := h.run("init", "--apply", "--hosts", "none", "--no-modify-path", "--json")
+		if code != 0 || stderr != "" {
+			t.Fatalf("opt-out init exit=%d stderr=%q stdout=%s", code, stderr, stdout)
+		}
+		var rep port.InitApplyReport
+		if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
+			t.Fatal(err)
+		}
+		if rep.Binary.PathConfigStatus != "opt_out" || rep.Binary.PathResult == nil || rep.Binary.PathResult.Reason != "opt_out" {
+			t.Fatalf("expected opt_out path result, got status=%q res=%+v", rep.Binary.PathConfigStatus, rep.Binary.PathResult)
+		}
+		if z, _ := os.ReadFile(zshrc); string(z) != "# untouched\n" {
+			t.Fatalf("--no-modify-path modified .zshrc: %q", string(z))
+		}
+	})
+
+	// 2. Existing managed higher stable binary 2.0.3 is NOT downgraded by older 2.0.0 installer!
+	t.Run("anti_downgrade_preserves_newer_stable", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX script version probe test")
+		}
+		tmp := t.TempDir()
+		olderExe := makeFakeExecutable(t, filepath.Join(tmp, "src", binName), []byte("#!/bin/sh\necho \"agent-hud 2.0.0\"\n"))
+		h := newInitHarness(t, olderExe, nil, nil)
+		newerBody := []byte("#!/bin/sh\necho \"agent-hud 2.0.3\"\n")
+		stableBin := paths.StableBinaryPath(h.env)
+		makeFakeExecutable(t, stableBin, newerBody)
+		newerSum := sha256.Sum256(newerBody)
+		metaRaw := `{"schemaVersion":1,"binaryName":"agent-hud","sha256":"` + hex.EncodeToString(newerSum[:]) + `","installedAtUnix":1700000000,"publishGenId":"1111222233334444"}`
+		_ = os.WriteFile(filepath.Join(filepath.Dir(stableBin), ".agent-hud-managed.json"), []byte(metaRaw), 0o600)
+
+		code, stdout, stderr := h.run("init", "--apply", "--hosts", "none", "--json")
+		if code != 0 || stderr != "" {
+			t.Fatalf("anti-downgrade init exit=%d stderr=%q stdout=%s", code, stderr, stdout)
+		}
+		var rep port.InitApplyReport
+		_ = json.Unmarshal([]byte(stdout), &rep)
+		if rep.Binary.Action != "up_to_date" || rep.Binary.Reason != "newer_stable_preserved" {
+			t.Fatalf("expected newer_stable_preserved, got action=%q reason=%q", rep.Binary.Action, rep.Binary.Reason)
+		}
+		diskNow, _ := os.ReadFile(stableBin)
+		if !bytes.Equal(diskNow, newerBody) {
+			t.Fatalf("newer stable binary was downgraded!")
+		}
+	})
+
+	// 3. Default Go .test binary skips InstallPath cleanly.
+	t.Run("test_binary_skips_path", func(t *testing.T) {
+		h := newInitHarness(t, "", nil, nil)
+		zshrc := filepath.Join(h.tmp, ".zshrc")
+		_ = os.WriteFile(zshrc, []byte("# untouched\n"), 0o600)
+		code, stdout, stderr := h.run("init", "--apply", "--hosts", "none", "--json")
+		if code != 0 || stderr != "" {
+			t.Fatalf("test binary init exit=%d stderr=%q stdout=%s", code, stderr, stdout)
+		}
+		var rep port.InitApplyReport
+		_ = json.Unmarshal([]byte(stdout), &rep)
+		if rep.Binary.Action != "skipped" || rep.Binary.PathResult != nil {
+			t.Fatalf("expected skipped binary with nil PathResult, got action=%q pathResult=%+v", rep.Binary.Action, rep.Binary.PathResult)
+		}
+		if z, _ := os.ReadFile(zshrc); string(z) != "# untouched\n" {
+			t.Fatalf(".test binary skip unexpectedly modified .zshrc")
+		}
+	})
+
+	// 4. Read-only $HOME hard I/O error during InstallPath is non-fatal (returns exit 0 and records PathResult warning).
+	t.Run("readonly_home_nonfatal_path_warning", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("POSIX non-root read-only HOME test")
+		}
+		tmp := t.TempDir()
+		exe := makeFakeExecutable(t, filepath.Join(tmp, "src", binName), []byte("#!/bin/sh\necho \"agent-hud 2.0.2\"\n"))
+		roHome := filepath.Join(tmp, "ro-home")
+		if err := os.MkdirAll(roHome, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roHome, 0o700) })
+
+		env := map[string]string{
+			"HOME":            roHome,
+			"SHELL":           "/bin/zsh",
+			"PATH":            "/usr/bin:/bin",
+			"XDG_CONFIG_HOME": filepath.Join(tmp, "cfg"),
+			"XDG_CACHE_HOME":  filepath.Join(tmp, "cache"),
+			"XDG_DATA_HOME":   filepath.Join(tmp, "data"),
+			"PWD":             tmp,
+		}
+		winStore := paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ)
+		runner := cli.NewDefaultRunnerWithOptions(env,
+			cli.WithPathOptions(paths.WithWinEnvPathStore(winStore), paths.WithDisallowRealWindowsRegistry()),
+			cli.WithBinaryOptions(paths.WithExecutablePathFn(func() (string, error) { return exe, nil })),
+		)
+		var out, errBuf bytes.Buffer
+		code := runner.Run(context.Background(), []string{"init", "--apply", "--hosts", "none", "--json"}, nil, &out, &errBuf, env)
+		if code != 0 {
+			t.Fatalf("read-only HOME init should succeed with non-fatal PATH warning, got exit=%d out=%s err=%s", code, out.String(), errBuf.String())
+		}
+		var rep port.InitApplyReport
+		_ = json.Unmarshal(out.Bytes(), &rep)
+		if !rep.OK || rep.Binary.PathResult == nil || rep.Binary.PathResult.OK {
+			t.Fatalf("expected OK init with failed non-fatal PathResult, got ok=%v pathResult=%+v", rep.OK, rep.Binary.PathResult)
+		}
+	})
+
+	// 5. CLI setup/config --no-modify-path combinations:
+	//    - non-TTY setup --no-modify-path and config --wizard --no-modify-path -> exit 2 (non-TTY)
+	//    - config --no-modify-path (without --wizard) -> exit 2 (invalid flag combination even if TTY!)
+	t.Run("setup_and_config_no_modify_path_flag_matrix", func(t *testing.T) {
+		tmp := t.TempDir()
+		env := map[string]string{
+			"HOME":            tmp,
+			"XDG_CONFIG_HOME": filepath.Join(tmp, "cfg"),
+			"XDG_CACHE_HOME":  filepath.Join(tmp, "cache"),
+			"XDG_DATA_HOME":   filepath.Join(tmp, "data"),
+			"PWD":             tmp,
+		}
+		winStore := paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ)
+		runner := cli.NewDefaultRunnerWithOptions(env,
+			cli.WithPathOptions(paths.WithWinEnvPathStore(winStore), paths.WithDisallowRealWindowsRegistry()),
+		)
+		for _, tc := range []struct {
+			args     []string
+			wantHint string
+		}{
+			{[]string{"setup", "--no-modify-path"}, "TTY"},
+			{[]string{"config", "--wizard", "--no-modify-path"}, "TTY"},
+			{[]string{"config", "--no-modify-path"}, "--wizard"},
+		} {
+			var out, errBuf bytes.Buffer
+			code := runner.Run(context.Background(), tc.args, strings.NewReader(""), &out, &errBuf, env)
+			if code != 2 {
+				t.Fatalf("args %v exit=%d, want 2 (stderr=%q)", tc.args, code, errBuf.String())
+			}
+			if !strings.Contains(errBuf.String(), tc.wantHint) {
+				t.Fatalf("args %v stderr=%q, want substring %q", tc.args, errBuf.String(), tc.wantHint)
+			}
+		}
+	})
 }
 
 func TestCLIInitApplyNoInstallBinaryFallbackAndReleaseFilenameRejection(t *testing.T) {

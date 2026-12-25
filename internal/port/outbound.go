@@ -511,6 +511,7 @@ type BinaryInstaller interface {
 	BinaryInspector
 	InstallToStable(ctx context.Context, version string, env map[string]string) (BinaryInstallResult, error)
 	AcquireDataSharedLock(env map[string]string) (func(), error)
+	CleanupStaleOldBinaries(env map[string]string) ([]string, error)
 }
 
 // DataExclusiveLease represents an active OS-kernel exclusive lock over <DataDir>/lifecycle-data.flock.

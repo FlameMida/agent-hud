@@ -17,8 +17,16 @@ import (
 
 	"github.com/FlameMida/agent-hud/internal/adapter/inbound/cli"
 	"github.com/FlameMida/agent-hud/internal/adapter/inbound/daemon"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
+
+func newSafeTestRunner(env map[string]string) *cli.Runner {
+	winStore := paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ)
+	return cli.NewDefaultRunnerWithOptions(env,
+		cli.WithPathOptions(paths.WithWinEnvPathStore(winStore), paths.WithDisallowRealWindowsRegistry()),
+	)
+}
 
 func TestCLIPreviewHostPiWidthBudget(t *testing.T) {
 	tmp := t.TempDir()
@@ -31,7 +39,7 @@ func TestCLIPreviewHostPiWidthBudget(t *testing.T) {
 	}
 
 	var out, errBuf bytes.Buffer
-	code := cli.NewDefaultRunner(env).Run(
+	code := newSafeTestRunner(env).Run(
 		context.Background(),
 		[]string{"preview", "--host", "pi", "--width", "80"},
 		nil,
@@ -83,7 +91,7 @@ func TestCLIDoctorAllHostsSmokeAndReadOnlyDaemonProbe(t *testing.T) {
 	// 1. No daemon running: doctor --host all --json must inspect claude, agy, pi, pass smoke, report daemon.running=false,
 	//    exit 0, and MUST NOT create a socket or spawn a daemon.
 	var out, errBuf bytes.Buffer
-	code := cli.NewDefaultRunner(env).Run(
+	code := newSafeTestRunner(env).Run(
 		context.Background(),
 		[]string{"doctor", "--host", "all", "--json"},
 		nil,
@@ -124,7 +132,7 @@ func TestCLIDoctorAllHostsSmokeAndReadOnlyDaemonProbe(t *testing.T) {
 
 		out.Reset()
 		errBuf.Reset()
-		code = cli.NewDefaultRunner(env).Run(context.Background(), []string{"doctor", "--host", "pi", "--json"}, nil, &out, &errBuf, env)
+		code = newSafeTestRunner(env).Run(context.Background(), []string{"doctor", "--host", "pi", "--json"}, nil, &out, &errBuf, env)
 		if code != 0 {
 			t.Fatalf("doctor with stale socket exit code = %d, want 0", code)
 		}
@@ -161,7 +169,7 @@ func TestCLIDoctorAllHostsSmokeAndReadOnlyDaemonProbe(t *testing.T) {
 
 	out.Reset()
 	errBuf.Reset()
-	code = cli.NewDefaultRunner(env).Run(context.Background(), []string{"doctor", "--host", "pi", "--json"}, nil, &out, &errBuf, env)
+	code = newSafeTestRunner(env).Run(context.Background(), []string{"doctor", "--host", "pi", "--json"}, nil, &out, &errBuf, env)
 	if code != 0 {
 		t.Fatalf("doctor with live daemon exit code = %d, want 0", code)
 	}
@@ -201,7 +209,7 @@ func TestCLIWireUnwireHostPiAndDoctorVersionMismatch(t *testing.T) {
 	}
 
 	var out, errBuf bytes.Buffer
-	code := cli.NewDefaultRunner(env).Run(context.Background(), []string{"wire", "--host", "pi", "--package-dir", "./custom-pkg"}, nil, &out, &errBuf, env)
+	code := newSafeTestRunner(env).Run(context.Background(), []string{"wire", "--host", "pi", "--package-dir", "./custom-pkg"}, nil, &out, &errBuf, env)
 	if code != 0 || !strings.Contains(out.String(), pkgDir) {
 		t.Fatalf("cli wire --host pi failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
 	}
@@ -229,7 +237,7 @@ func TestCLIWireUnwireHostPiAndDoctorVersionMismatch(t *testing.T) {
 
 	out.Reset()
 	errBuf.Reset()
-	code = cli.NewDefaultRunner(env).Run(context.Background(), []string{"doctor", "--host", "pi", "--json"}, nil, &out, &errBuf, env)
+	code = newSafeTestRunner(env).Run(context.Background(), []string{"doctor", "--host", "pi", "--json"}, nil, &out, &errBuf, env)
 	if code != 0 {
 		t.Fatalf("doctor version mismatch exit code = %d, want 0", code)
 	}
@@ -249,7 +257,7 @@ func TestCLIWireUnwireHostPiAndDoctorVersionMismatch(t *testing.T) {
 
 	out.Reset()
 	errBuf.Reset()
-	code = cli.NewDefaultRunner(env).Run(context.Background(), []string{"unwire", "--host", "pi"}, nil, &out, &errBuf, env)
+	code = newSafeTestRunner(env).Run(context.Background(), []string{"unwire", "--host", "pi"}, nil, &out, &errBuf, env)
 	if code != 0 {
 		t.Fatalf("cli unwire --host pi failed: code=%d err=%q", code, errBuf.String())
 	}

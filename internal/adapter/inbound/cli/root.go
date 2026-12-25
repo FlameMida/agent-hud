@@ -374,6 +374,7 @@ func NewDefaultRunnerWithOptions(env map[string]string, opts ...RunnerOption) *R
 	)
 	wireSvc := app.NewWireService(settingsStore, binPath)
 	initSvc := app.NewInitService(Version, binMgr, p.cfgStore, configSvc, settingsStore, doctorSvc)
+	initSvc.SetPathConfigurator(pathMgr)
 	cleaner := paths.NewUninstallCleaner(env, cfg.cleanerOpts...)
 	uninstallSvc := app.NewUninstallService(Version, settingsStore, daemonCtrl, cleaner, binMgr)
 
@@ -669,6 +670,9 @@ func (r *Runner) runPreview(ctx context.Context, args []string, stdout, stderr i
 
 func (r *Runner) tuiDeps() tui.Deps {
 	return tui.Deps{
+		Version:    Version,
+		Binary:     r.deps.BinaryInstaller,
+		Path:       r.deps.PathConfigurator,
 		Config:     r.deps.Config,
 		Preview:    r.deps.Preview,
 		Doctor:     r.deps.Doctor,
@@ -694,7 +698,7 @@ func isInteractiveTTY(in io.Reader, out io.Writer) bool {
 	return term.IsTerminal(inFile.Fd()) && term.IsTerminal(outFile.Fd())
 }
 
-func (r *Runner) launchWizard(ctx context.Context, cwd string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
+func (r *Runner) launchWizard(ctx context.Context, cwd string, noModifyPath bool, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
 	if r.deps.Config != nil {
 		if _, err := r.deps.Config.LoadEditable(cwd, false); err != nil {
 			_, _ = fmt.Fprintf(stderr, "config file is corrupted (%v); fix the JSONC syntax or run 'agent-hud config reset' before running setup wizard.\n", err)
@@ -710,11 +714,28 @@ func (r *Runner) launchWizard(ctx context.Context, cwd string, stdin io.Reader, 
 		Locale:        r.resolveConfiguredLocale(cwd, env),
 		BackupDir:     filepath.Join(paths.DataDir(env), "backups"),
 		Env:           env,
+		NoModifyPath:  noModifyPath,
 		ReducedMotion: tui.IsReducedMotion(env),
 	}, stdin, stdout)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
+	}
+	if res.Saved && stdout != nil {
+		if res.BinaryResult != nil {
+			_, _ = fmt.Fprintf(stdout, "setup saved (binary=%s", res.BinaryResult.Action)
+			if res.PathResult != nil {
+				_, _ = fmt.Fprintf(stdout, " path=%s", res.PathResult.Action)
+			}
+			_, _ = fmt.Fprintln(stdout, ")")
+			guidance := res.BinaryResult.PathGuidance
+			if guidance == "" && res.PathResult != nil {
+				guidance = res.PathResult.PathGuidance
+			}
+			if guidance != "" {
+				_, _ = fmt.Fprintf(stdout, "  path guidance: %s\n", guidance)
+			}
+		}
 	}
 	if res.OpenStudio {
 		return r.launchStudio(ctx, cwd, false, stdin, stdout, stderr, env)
@@ -738,7 +759,7 @@ func (r *Runner) launchStudio(ctx context.Context, cwd string, project bool, std
 		return 1
 	}
 	if openWizard {
-		return r.launchWizard(ctx, cwd, stdin, stdout, stderr, env)
+		return r.launchWizard(ctx, cwd, false, stdin, stdout, stderr, env)
 	}
 	return 0
 }
@@ -746,6 +767,7 @@ func (r *Runner) launchStudio(ctx context.Context, cwd string, project bool, std
 func (r *Runner) runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	noModifyPath := fs.Bool("no-modify-path", false, "skip modifying symlink, shell rc files, or Windows PATH")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -761,7 +783,7 @@ func (r *Runner) runSetup(ctx context.Context, args []string, stdin io.Reader, s
 	if env != nil {
 		cwd = env["PWD"]
 	}
-	return r.launchWizard(ctx, cwd, stdin, stdout, stderr, env)
+	return r.launchWizard(ctx, cwd, *noModifyPath, stdin, stdout, stderr, env)
 }
 
 func (r *Runner) runConfig(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
@@ -778,18 +800,21 @@ func (r *Runner) runConfig(ctx context.Context, args []string, stdin io.Reader, 
 		cwd = env["PWD"]
 	}
 
-	// Interactive mode: `agent-hud config [--project] [--wizard]`
+	// Interactive mode: `agent-hud config [--project] [--wizard] [--no-modify-path]`
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
 		project := false
 		wizard := false
+		noModifyPath := false
 		for _, arg := range args {
 			switch arg {
 			case "--project", "-project":
 				project = true
 			case "--wizard", "-wizard":
 				wizard = true
+			case "--no-modify-path", "-no-modify-path":
+				noModifyPath = true
 			default:
-				_, _ = fmt.Fprintf(stderr, "unknown flag %q\nusage: agent-hud config [--project] [--wizard] | <get|set|unset|undo|reset|schema>\n", arg)
+				_, _ = fmt.Fprintf(stderr, "unknown flag %q\nusage: agent-hud config [--project] [--wizard] [--no-modify-path] | <get|set|unset|undo|reset|schema>\n", arg)
 				return 2
 			}
 		}
@@ -797,12 +822,16 @@ func (r *Runner) runConfig(ctx context.Context, args []string, stdin io.Reader, 
 			_, _ = fmt.Fprintln(stderr, "error: --project and --wizard cannot be used together")
 			return 2
 		}
+		if noModifyPath && !wizard {
+			_, _ = fmt.Fprintln(stderr, "error: --no-modify-path requires --wizard")
+			return 2
+		}
 		if !r.checkTTY(stdin, stdout) {
 			_, _ = fmt.Fprintln(stderr, "interactive 'agent-hud config' requires a TTY; use 'agent-hud config inspect/apply' or 'agent-hud init --detect/--apply' in scripts.")
 			return 2
 		}
 		if wizard {
-			return r.launchWizard(ctx, cwd, stdin, stdout, stderr, env)
+			return r.launchWizard(ctx, cwd, noModifyPath, stdin, stdout, stderr, env)
 		}
 		ed, err := r.deps.Config.LoadEditable(cwd, project)
 		if err != nil {
@@ -810,7 +839,7 @@ func (r *Runner) runConfig(ctx context.Context, args []string, stdin io.Reader, 
 			return 2
 		}
 		if !project && !ed.Exists {
-			return r.launchWizard(ctx, cwd, stdin, stdout, stderr, env)
+			return r.launchWizard(ctx, cwd, false, stdin, stdout, stderr, env)
 		}
 		return r.launchStudio(ctx, cwd, project, stdin, stdout, stderr, env)
 	}

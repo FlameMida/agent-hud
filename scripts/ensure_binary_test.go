@@ -14,8 +14,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
 )
 
 func buildTarGz(t *testing.T, files map[string][]byte) []byte {
@@ -225,8 +229,21 @@ func TestEnsureBinarySHA256VerificationAndSourceBuildFallback(t *testing.T) {
 		for _, ent := range entries {
 			names = append(names, ent.Name())
 		}
-		if len(names) != 2 || names[0] != ".agent-hud-managed.json" || names[1] != "agent-hud" {
-			t.Errorf("expected only [.agent-hud-managed.json agent-hud] in bin dir, got %v", names)
+		allowedBinFiles := map[string]bool{
+			".agent-hud-managed.json": true,
+			"agent-hud":               true,
+			"agent-hud-publish.flock": true,
+			"lifecycle-binary.flock":  true,
+		}
+		seenRequired := map[string]bool{}
+		for _, n := range names {
+			if !allowedBinFiles[n] {
+				t.Errorf("unexpected leftover file %q in bin dir (got %v)", n, names)
+			}
+			seenRequired[n] = true
+		}
+		if !seenRequired[".agent-hud-managed.json"] || !seenRequired["agent-hud"] {
+			t.Errorf("expected .agent-hud-managed.json and agent-hud in bin dir, got %v", names)
 		}
 		metaBytes, mErr := os.ReadFile(filepath.Join(dataDir, "bin", ".agent-hud-managed.json"))
 		if mErr != nil {
@@ -236,12 +253,13 @@ func TestEnsureBinarySHA256VerificationAndSourceBuildFallback(t *testing.T) {
 			SchemaVersion int    `json:"schemaVersion"`
 			BinaryName    string `json:"binaryName"`
 			SHA256        string `json:"sha256"`
+			PublishGenID  string `json:"publishGenId"`
 		}
 		if uErr := json.Unmarshal(metaBytes, &meta); uErr != nil {
 			t.Fatalf("unmarshal .agent-hud-managed.json: %v (%s)", uErr, string(metaBytes))
 		}
-		if meta.SchemaVersion != 1 || meta.BinaryName != "agent-hud" || meta.SHA256 != goodSHA {
-			t.Errorf("unexpected .agent-hud-managed.json = %+v, want schemaVersion=1 binaryName=agent-hud sha256=%s", meta, goodSHA)
+		if meta.SchemaVersion != 1 || meta.BinaryName != "agent-hud" || meta.SHA256 != goodSHA || len(meta.PublishGenID) != 16 {
+			t.Errorf("unexpected .agent-hud-managed.json = %+v, want schemaVersion=1 binaryName=agent-hud sha256=%s 16-hex publishGenId", meta, goodSHA)
 		}
 	})
 
@@ -514,6 +532,435 @@ func TestEnsureBinarySHA256VerificationAndSourceBuildFallback(t *testing.T) {
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Errorf("agy plugin validate failed: %v\n%s", err, string(out))
 			}
+		}
+	})
+}
+
+func TestInstallScriptsPathOptOutAndLockInternalAntiDowngrade(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX install.sh & ensure-binary.sh test runs on Unix")
+	}
+
+	root := repoRoot(t)
+	installSh := filepath.Join(root, "scripts", "install.sh")
+	ensureSh := filepath.Join(root, "scripts", "ensure-binary.sh")
+
+	// Build a real CLI binary once for install.sh tests (which invoke "$BIN_PATH" path install).
+	builtBin := filepath.Join(t.TempDir(), "agent-hud-real")
+	buildCmd := exec.Command("go", "build", "-ldflags", "-X github.com/FlameMida/agent-hud/internal/adapter/inbound/cli.Version=2.0.3", "-o", builtBin, "./cmd/agent-hud")
+	buildCmd.Dir = root
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build agent-hud: %v\n%s", err, string(out))
+	}
+	realBytes, err := os.ReadFile(builtBin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realSum := sha256.Sum256(realBytes)
+	realSHA := hex.EncodeToString(realSum[:])
+
+	npmArch := runtime.GOARCH
+	if npmArch == "amd64" {
+		npmArch = "x64"
+	}
+	fakeRepo := filepath.Join(t.TempDir(), "fake-repo")
+	npmBinDir := filepath.Join(fakeRepo, "node_modules", "@agent-hud", runtime.GOOS+"-"+npmArch, "bin")
+	_ = os.MkdirAll(npmBinDir, 0o755)
+	_ = os.WriteFile(filepath.Join(npmBinDir, "agent-hud"), realBytes, 0o755)
+
+	// 1. scripts/install.sh default PATH install, --no-modify-path, and --no-modify-path --wire arbitrary order.
+	t.Run("install_sh_default_and_no_modify_path", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		dd := filepath.Join(tmp, "data")
+		_ = os.MkdirAll(home, 0o700)
+		zshrc := filepath.Join(home, ".zshrc")
+		_ = os.WriteFile(zshrc, []byte("# user\n"), 0o600)
+
+		cmd := exec.Command("sh", installSh)
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"HOME=" + home,
+			"SHELL=/bin/zsh",
+			"AGENT_HUD_DATA_DIR=" + dd,
+			"AGENT_HUD_VERSION=2.0.3",
+			"AGENT_HUD_REPO_ROOT=" + fakeRepo,
+			"AGENT_HUD_EXPECTED_SHA256=" + realSHA,
+		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("install.sh default failed: %v\n%s", err, string(out))
+		}
+		if _, err := os.Readlink(filepath.Join(home, ".local", "bin", "agent-hud")); err != nil {
+			t.Fatalf("install.sh did not create managed symlink: %v", err)
+		}
+		z, _ := os.ReadFile(zshrc)
+		if !strings.Contains(string(z), "# >>> agent-hud >>>") {
+			t.Fatalf("install.sh did not add managed PATH block to .zshrc:\n%s", string(z))
+		}
+
+		// With --no-modify-path: does NOT touch symlink or .zshrc.
+		tmp2 := t.TempDir()
+		home2 := filepath.Join(tmp2, "home")
+		dd2 := filepath.Join(tmp2, "data")
+		_ = os.MkdirAll(home2, 0o700)
+		zshrc2 := filepath.Join(home2, ".zshrc")
+		_ = os.WriteFile(zshrc2, []byte("# user2\n"), 0o600)
+		cmd2 := exec.Command("sh", installSh, "--no-modify-path")
+		cmd2.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"HOME=" + home2,
+			"SHELL=/bin/zsh",
+			"AGENT_HUD_DATA_DIR=" + dd2,
+			"AGENT_HUD_VERSION=2.0.3",
+			"AGENT_HUD_REPO_ROOT=" + fakeRepo,
+			"AGENT_HUD_EXPECTED_SHA256=" + realSHA,
+		}
+		if out, err := cmd2.CombinedOutput(); err != nil {
+			t.Fatalf("install.sh --no-modify-path failed: %v\n%s", err, string(out))
+		}
+		if _, err := os.Lstat(filepath.Join(home2, ".local", "bin", "agent-hud")); !os.IsNotExist(err) {
+			t.Fatalf("--no-modify-path created symlink")
+		}
+		if z2, _ := os.ReadFile(zshrc2); string(z2) != "# user2\n" {
+			t.Fatalf("--no-modify-path modified .zshrc: %q", string(z2))
+		}
+
+		// Arbitrary arg order: --no-modify-path --wire claude
+		claudeDir := filepath.Join(tmp2, "claude")
+		_ = os.MkdirAll(claudeDir, 0o700)
+		cmd3 := exec.Command("sh", installSh, "--no-modify-path", "--wire", "claude")
+		cmd3.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"HOME=" + home2,
+			"SHELL=/bin/zsh",
+			"CLAUDE_CONFIG_DIR=" + claudeDir,
+			"AGENT_HUD_DATA_DIR=" + dd2,
+			"AGENT_HUD_VERSION=2.0.3",
+			"AGENT_HUD_REPO_ROOT=" + fakeRepo,
+			"AGENT_HUD_EXPECTED_SHA256=" + realSHA,
+		}
+		if out, err := cmd3.CombinedOutput(); err != nil {
+			t.Fatalf("install.sh --no-modify-path --wire claude failed: %v\n%s", err, string(out))
+		}
+		if _, err := os.Stat(filepath.Join(claudeDir, "settings.json")); err != nil {
+			t.Fatalf("--wire claude did not create settings.json: %v", err)
+		}
+	})
+
+	// 2. Drive ALL POSIX rows from scripts/testdata/publish_tx_matrix.json through ensure-binary.sh!
+	t.Run("ensure_binary_sh_publish_tx_matrix", func(t *testing.T) {
+		raw, err := os.ReadFile(filepath.Join(root, "scripts", "testdata", "publish_tx_matrix.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc struct {
+			Cases []struct {
+				ID              string            `json:"id"`
+				GOOS            string            `json:"goos"`
+				RawTx           string            `json:"rawTx"`
+				Tx              map[string]string `json:"tx"`
+				Files           map[string]string `json:"files"`
+				Meta            map[string]string `json:"meta"`
+				InvalidatedGens []string          `json:"invalidatedGens"`
+				ExpectErr       bool              `json:"expectErr"`
+				ExpectTarget    string            `json:"expectTarget"`
+				ExpectMetaGen   string            `json:"expectMetaPublishGenId"`
+				ExpectTmpAbsent bool              `json:"expectTmpAbsent"`
+				ExpectTxAbsent  bool              `json:"expectTxAbsent"`
+			} `json:"cases"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+
+		payloads := map[string][]byte{
+			"OLD":   []byte("#!/bin/sh\necho \"agent-hud 2.0.2\"\n"),
+			"NEW":   []byte("#!/bin/sh\necho \"agent-hud 2.0.3\"\n"),
+			"SAME":  []byte("#!/bin/sh\necho \"agent-hud 2.0.2\"\n"),
+			"OTHER": []byte("#!/bin/sh\necho \"third-party\"\n"),
+		}
+		shas := map[string]string{}
+		for k, v := range payloads {
+			s := sha256.Sum256(v)
+			shas[k] = hex.EncodeToString(s[:])
+		}
+		gens := map[string]string{"G1": "1111111111111111", "G2": "2222222222222222"}
+		resolveGen := func(s string) string {
+			if v, ok := gens[s]; ok {
+				return v
+			}
+			return s
+		}
+		resolveSHA := func(s string) string {
+			if v, ok := shas[s]; ok {
+				return v
+			}
+			return s
+		}
+
+		// Candidate v1.0.0 binary (strictly lower than 2.0.2/2.0.3 so anti-downgrade preserves recovered target & publishGenId).
+		lowBytes := []byte("#!/bin/sh\necho \"agent-hud 1.0.0\"\n")
+		lowSum := sha256.Sum256(lowBytes)
+		lowSHA := hex.EncodeToString(lowSum[:])
+		lowRepo := filepath.Join(t.TempDir(), "low-repo")
+		lowNpmDir := filepath.Join(lowRepo, "node_modules", "@agent-hud", runtime.GOOS+"-"+npmArch, "bin")
+		_ = os.MkdirAll(lowNpmDir, 0o755)
+		_ = os.WriteFile(filepath.Join(lowNpmDir, "agent-hud"), lowBytes, 0o755)
+
+		for _, tc := range doc.Cases {
+			if tc.GOOS == "windows" {
+				continue
+			}
+			t.Run(tc.ID, func(t *testing.T) {
+				dd := filepath.Join(t.TempDir(), "data")
+				binDir := filepath.Join(dd, "bin")
+				_ = os.MkdirAll(binDir, 0o700)
+				tmpName := tc.Tx["tmpName"]
+				nameMap := map[string]string{"target": "agent-hud", "tmp": tmpName}
+				for k, v := range tc.Files {
+					if v == "ABSENT" {
+						continue
+					}
+					fn := nameMap[k]
+					if fn == "" {
+						fn = k
+					}
+					_ = os.WriteFile(filepath.Join(binDir, fn), payloads[v], 0o755)
+				}
+				if tc.Meta != nil {
+					mb, _ := json.Marshal(map[string]any{
+						"schemaVersion":   1,
+						"binaryName":      "agent-hud",
+						"sha256":          resolveSHA(tc.Meta["sha"]),
+						"installedAtUnix": 1700000000,
+						"publishGenId":    resolveGen(tc.Meta["publishGenId"]),
+					})
+					_ = os.WriteFile(filepath.Join(binDir, ".agent-hud-managed.json"), mb, 0o600)
+				}
+				if len(tc.InvalidatedGens) > 0 {
+					var inv []string
+					for _, g := range tc.InvalidatedGens {
+						inv = append(inv, resolveGen(g))
+					}
+					ib, _ := json.Marshal(map[string]any{"schemaVersion": 1, "invalidatedPublishGenIds": inv})
+					_ = os.WriteFile(filepath.Join(binDir, ".agent-hud-gen-invalidated.json"), ib, 0o600)
+				}
+				if tc.RawTx != "" {
+					_ = os.WriteFile(filepath.Join(binDir, ".agent-hud-publish-tx.json"), []byte(tc.RawTx), 0o600)
+				} else if tc.Tx != nil {
+					tb, _ := json.Marshal(map[string]any{
+						"schemaVersion":   1,
+						"txId":            tc.Tx["txId"],
+						"pid":             99999999,
+						"state":           tc.Tx["state"],
+						"targetName":      tc.Tx["targetName"],
+						"oldName":         tc.Tx["oldName"],
+						"tmpName":         tc.Tx["tmpName"],
+						"oldSha256":       resolveSHA(tc.Tx["oldSha"]),
+						"newSha256":       resolveSHA(tc.Tx["newSha"]),
+						"oldPublishGenId": resolveGen(tc.Tx["oldPublishGenId"]),
+						"newPublishGenId": resolveGen(tc.Tx["newPublishGenId"]),
+						"newVersion":      tc.Tx["newVersion"],
+						"createdAtUnix":   1700000000,
+					})
+					_ = os.WriteFile(filepath.Join(binDir, ".agent-hud-publish-tx.json"), tb, 0o600)
+				}
+
+				cmd := exec.Command("sh", ensureSh)
+				cmd.Env = append(os.Environ(),
+					"AGENT_HUD_DATA_DIR="+dd,
+					"AGENT_HUD_VERSION=1.0.0",
+					"AGENT_HUD_REPO_ROOT="+lowRepo,
+					"AGENT_HUD_EXPECTED_SHA256="+lowSHA,
+					"AGENT_HUD_MIRRORS=none",
+				)
+				out, runErr := cmd.CombinedOutput()
+				if tc.ExpectErr {
+					if runErr == nil {
+						t.Fatalf("case %s expected failure, got success:\n%s", tc.ID, string(out))
+					}
+					if tmpName == "unrelated-keep.dat" {
+						if _, sErr := os.Lstat(filepath.Join(binDir, tmpName)); sErr != nil {
+							t.Fatalf("ensure-binary.sh deleted unrelated file %s!", tmpName)
+						}
+					}
+					return
+				}
+				if runErr != nil {
+					t.Fatalf("case %s failed: %v\n%s", tc.ID, runErr, string(out))
+				}
+				if tc.ExpectTxAbsent {
+					if _, err := os.Lstat(filepath.Join(binDir, ".agent-hud-publish-tx.json")); !os.IsNotExist(err) {
+						t.Fatalf("case %s left tx file behind", tc.ID)
+					}
+				}
+				if tc.ExpectTmpAbsent && tmpName != "" {
+					if _, err := os.Lstat(filepath.Join(binDir, tmpName)); !os.IsNotExist(err) {
+						t.Fatalf("case %s left tmp %s behind", tc.ID, tmpName)
+					}
+				}
+				if tc.ExpectTarget != "" && tc.ExpectTarget != "ABSENT" {
+					gotBin, _ := os.ReadFile(filepath.Join(binDir, "agent-hud"))
+					gotSum := sha256.Sum256(gotBin)
+					if hex.EncodeToString(gotSum[:]) != resolveSHA(tc.ExpectTarget) {
+						t.Fatalf("case %s target SHA mismatch", tc.ID)
+					}
+					rawM, _ := os.ReadFile(filepath.Join(binDir, ".agent-hud-managed.json"))
+					var m paths.ManagedBinaryMetadata
+					_ = json.Unmarshal(rawM, &m)
+					if m.PublishGenID != resolveGen(tc.ExpectMetaGen) {
+						t.Fatalf("case %s publishGenId=%q, want %q", tc.ID, m.PublishGenID, resolveGen(tc.ExpectMetaGen))
+					}
+				}
+			})
+		}
+	})
+
+	// 3. Unmanaged third-party script (both default and AGENT_HUD_FORCE=1): fail-closed, ZERO --version exec, ZERO tx, ZERO overwrite!
+	t.Run("unmanaged_third_party_zero_exec_and_zero_overwrite", func(t *testing.T) {
+		for _, force := range []string{"0", "1"} {
+			dd := filepath.Join(t.TempDir(), "data")
+			binDir := filepath.Join(dd, "bin")
+			_ = os.MkdirAll(binDir, 0o700)
+			markerFile := filepath.Join(dd, "EXECUTED_MARKER")
+			foreignScript := []byte("#!/bin/sh\ntouch '" + markerFile + "'\necho \"agent-hud 2.0.3\"\n")
+			_ = os.WriteFile(filepath.Join(binDir, "agent-hud"), foreignScript, 0o755)
+
+			cmd := exec.Command("sh", ensureSh)
+			cmd.Env = append(os.Environ(),
+				"AGENT_HUD_DATA_DIR="+dd,
+				"AGENT_HUD_VERSION=2.0.3",
+				"AGENT_HUD_FORCE="+force,
+				"AGENT_HUD_REPO_ROOT="+fakeRepo,
+				"AGENT_HUD_EXPECTED_SHA256="+realSHA,
+			)
+			if out, err := cmd.CombinedOutput(); err == nil {
+				t.Fatalf("force=%s expected fail-closed for unmanaged binary, got success:\n%s", force, string(out))
+			}
+			if _, err := os.Lstat(markerFile); !os.IsNotExist(err) {
+				t.Fatalf("force=%s executed unmanaged third-party binary!", force)
+			}
+			if _, err := os.Lstat(filepath.Join(binDir, ".agent-hud-publish-tx.json")); !os.IsNotExist(err) {
+				t.Fatalf("force=%s wrote tx file on unmanaged binary", force)
+			}
+			got, _ := os.ReadFile(filepath.Join(binDir, "agent-hud"))
+			if !bytes.Equal(got, foreignScript) {
+				t.Fatalf("force=%s overwrote foreign script!", force)
+			}
+		}
+	})
+
+	// 4. Lock-internal anti-downgrade (preserves 9.9.9) + directory/symlink agent-hud.lock LockUnknown + relative AGENT_HUD_DATA_DIR rejection!
+	t.Run("anti_downgrade_dir_lock_and_relative_datadir", func(t *testing.T) {
+		dd := filepath.Join(t.TempDir(), "data")
+		binDir := filepath.Join(dd, "bin")
+		_ = os.MkdirAll(binDir, 0o700)
+		v999 := []byte("#!/bin/sh\necho \"agent-hud 9.9.9\"\n")
+		s999 := sha256.Sum256(v999)
+		_ = os.WriteFile(filepath.Join(binDir, "agent-hud"), v999, 0o755)
+		mb, _ := json.Marshal(map[string]any{
+			"schemaVersion":   1,
+			"binaryName":      "agent-hud",
+			"sha256":          hex.EncodeToString(s999[:]),
+			"installedAtUnix": 1700000000,
+			"publishGenId":    "9999999999999999",
+		})
+		_ = os.WriteFile(filepath.Join(binDir, ".agent-hud-managed.json"), mb, 0o600)
+
+		cmd := exec.Command("sh", ensureSh)
+		cmd.Env = append(os.Environ(),
+			"AGENT_HUD_DATA_DIR="+dd,
+			"AGENT_HUD_VERSION=2.0.3",
+			"AGENT_HUD_REPO_ROOT="+fakeRepo,
+			"AGENT_HUD_EXPECTED_SHA256="+realSHA,
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("anti-downgrade run failed: %v\n%s", err, string(out))
+		}
+		got, _ := os.ReadFile(filepath.Join(binDir, "agent-hud"))
+		if !bytes.Equal(got, v999) {
+			t.Fatalf("ensure-binary.sh downgraded 9.9.9 to 2.0.3!")
+		}
+
+		// Directory at bin/agent-hud.lock -> LockUnknown fail-closed, ZERO writes inside dir!
+		ddDir := filepath.Join(t.TempDir(), "data-dirlock")
+		lockDir := filepath.Join(ddDir, "bin", "agent-hud.lock")
+		_ = os.MkdirAll(lockDir, 0o700)
+		cmdDir := exec.Command("sh", ensureSh)
+		cmdDir.Env = append(os.Environ(),
+			"AGENT_HUD_DATA_DIR="+ddDir,
+			"AGENT_HUD_VERSION=2.0.3",
+			"AGENT_HUD_REPO_ROOT="+fakeRepo,
+			"AGENT_HUD_EXPECTED_SHA256="+realSHA,
+		)
+		if out, err := cmdDir.CombinedOutput(); err == nil {
+			t.Fatalf("expected dir agent-hud.lock to fail closed:\n%s", string(out))
+		}
+		ents, _ := os.ReadDir(lockDir)
+		if len(ents) != 0 {
+			t.Fatalf("ensure-binary.sh wrote files inside directory agent-hud.lock: %v", ents)
+		}
+
+		// Relative AGENT_HUD_DATA_DIR fails closed without falling back to HOME!
+		cmdRel := exec.Command("sh", ensureSh)
+		cmdRel.Env = append(os.Environ(),
+			"AGENT_HUD_DATA_DIR=relative/path",
+			"HOME="+t.TempDir(),
+			"AGENT_HUD_VERSION=2.0.3",
+			"AGENT_HUD_REPO_ROOT="+fakeRepo,
+			"AGENT_HUD_EXPECTED_SHA256="+realSHA,
+		)
+		if out, err := cmdRel.CombinedOutput(); err == nil {
+			t.Fatalf("relative AGENT_HUD_DATA_DIR unexpectedly succeeded:\n%s", string(out))
+		}
+	})
+
+	// 5. Dual-reclaimer concurrency (dead legacy lock + concurrent Go & ensure-binary.sh publishers -> max concurrency 1, G1 invalidated!).
+	t.Run("dual_reclaimer_go_and_sh_concurrency", func(t *testing.T) {
+		dd := filepath.Join(t.TempDir(), "data-conc")
+		binDir := filepath.Join(dd, "bin")
+		_ = os.MkdirAll(binDir, 0o700)
+		vOld := []byte("#!/bin/sh\necho \"agent-hud 2.0.2\"\n")
+		sOld := sha256.Sum256(vOld)
+		_ = os.WriteFile(filepath.Join(binDir, "agent-hud"), vOld, 0o755)
+		mb, _ := json.Marshal(map[string]any{
+			"schemaVersion":   1,
+			"binaryName":      "agent-hud",
+			"sha256":          hex.EncodeToString(sOld[:]),
+			"installedAtUnix": 1700000000,
+			"publishGenId":    "1111111111111111",
+		})
+		_ = os.WriteFile(filepath.Join(binDir, ".agent-hud-managed.json"), mb, 0o600)
+		_ = os.WriteFile(filepath.Join(binDir, "agent-hud.lock"), []byte("pid=99999999\n"), 0o600)
+
+		var wg sync.WaitGroup
+		var shErr error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if u, err := paths.AcquirePublishLock(binDir, 3*time.Second); err == nil {
+				time.Sleep(40 * time.Millisecond)
+				u()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			cmd := exec.Command("sh", ensureSh)
+			cmd.Env = append(os.Environ(),
+				"AGENT_HUD_DATA_DIR="+dd,
+				"AGENT_HUD_VERSION=2.0.3",
+				"AGENT_HUD_REPO_ROOT="+fakeRepo,
+				"AGENT_HUD_EXPECTED_SHA256="+realSHA,
+			)
+			_, shErr = cmd.CombinedOutput()
+		}()
+		wg.Wait()
+		if shErr != nil {
+			t.Fatalf("concurrent ensure-binary.sh failed: %v", shErr)
+		}
+		invRaw, err := os.ReadFile(filepath.Join(binDir, ".agent-hud-gen-invalidated.json"))
+		if err != nil || !strings.Contains(string(invRaw), "1111111111111111") {
+			t.Fatalf("expected G1 persisted in .agent-hud-gen-invalidated.json, got %q err=%v", string(invRaw), err)
 		}
 	})
 }

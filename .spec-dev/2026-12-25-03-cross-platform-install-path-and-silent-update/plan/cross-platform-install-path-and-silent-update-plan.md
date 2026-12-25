@@ -199,7 +199,7 @@
   - `BinaryInstaller.CleanupStaleOldBinaries(env map[string]string) ([]string, error)`
   - `InitService.SetPathConfigurator(port.PathConfigurator)`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
 
   1. `TestPublishTx_FullRecoveryMatrixAntiDowngradeAndOldCleanup`（`binary_test.go`，驱动 `scripts/testdata/publish_tx_matrix.json`）：覆盖 POSIX 与 Windows GOOS 完整 5 态 14 行封闭可重入恢复真值表与故障注入：① 正常 rename-aside 且每次实际发布生成新 16-hex `publishGenId`；② `rollback_pending`（Row R0a/R0b/R0c）与 `prepared` 全分支（Row 1a–1e），**专项验证 POSIX `oldSha256 == newSha256` 同摘要场景**：(a) Row 1a 落盘 `rollback_pending` 删 `tmp` 后再崩重入命中 R0c 严格保留 `oldPublishGenId = G1`（绝不前滚写 `G2`），(b) 实际 `Rename(tmp, target)` 后未写 `new_activated` 崩溃命中 Row 1d 前滚写 `G2`；③ `old_moved` 全分支（Row 2a/2b/2c）及同步移入失败先写 `rollback_pending` 自动迁回；④ `new_activated` 全分支（Row 3a/3b），**专项验证 Windows `oldSha256 == newSha256` 同摘要 Row 3b 落盘 `rollback_pending` 迁回旧版后再崩重入命中 R0c 严格恢复 `G1`**（绝不前滚写 `G2`）；⑤ `provenance_committed`（Row 4a 删 `tx` 前崩溃恢复）；⑥ 损坏 `tx`、非 16-hex `txId`/`publishGenId`、非法 `targetName`/`oldName`/`tmpName`（含 `tmpName` 指向目录内其他合法基名）或 `tmpName` 类型/摘要失配均返 `ErrUnrecoverablePublishTx` 且**零删除该无关文件与全部事务文件**；⑦ 稳定槽位已存在无归属第三方文件或符号链接时 `InstallToStable` 立即 fail-closed 返 `Action="failed", Reason="unmanaged_binary"`（零执行 `--version`、零写 `tx`、零覆盖原文件）；⑧ 已有归属有效 `2.0.3` 时 `2.0.2` 调 `InstallToStable` 返 `up_to_date`（`newer_stable_preserved`）；⑨ `CleanupStaleOldBinaries` 在未闭合 tx 或稳定缺失时绝不删 `.old`；⑩ **双回收者、混合版本双向互斥、旧死锁+遗留事务组合、截断令牌与硬链目录目标安全测试**：覆盖 (a) 存在已死亡旧版 `bin/agent-hud.lock`（无 `tx`）时多组现代 `AcquirePublishLock`（Go↔Go 与 Go↔`ensure-binary.sh`）并发最大并发数严格为 `1` 且先将旧 `publishGenId` 持久化写入 `.agent-hud-gen-invalidated.json`；(b) 现代已持锁进入临界区时，旧版 HEAD 协议脚本尝试创建 `bin/agent-hud.lock` 被阻塞拒入；(c) **严格令牌解析与目录/符号链接目标测试**：旧版持活锁返 `ErrPublishLockBusy`；0 字节空锁、**PID 有效且已死亡但令牌截断/非法向量**（`pid=<deadPID>-modern-\n`、`pid=<deadPID>-modern-1700000000\n`、`pid=<deadPID>-invalid\n`、缺换行 `pid=<deadPID>`）、以及 `bin/agent-hud.lock` 为**真实目录**或**指向外部目录的符号链接**（覆盖 Go 与 `ensure-binary.sh`）均归 `LockUnknown`、零进入临界区、零目录外写入、绝不强拆并返 `ErrPublishLockUnverifiable`（另测现代写临时锁后、硬链前崩溃零产生空 `bin/agent-hud.lock` 且死 `.agent-hud.lock.tmp.*` 可被清扫）；(d) **双同步屏障确定性交错测试**：屏障 1 置于现代回收者读取旧死锁 D 与旧归属 `(H1, G1)` 之后、写入 `.agent-hud-gen-invalidated.json` 之前——旧版协议参与者 L 回收 D 并发布新二进制 `H2` 与新归属 `(H2, "")` → 断言现代进程绝不覆写 `.agent-hud-managed.json`（盘上完整保留 `(H2, "")`）且退让；屏障 2 置于紧贴 `removeLockIfUnchanged` 前——L 将 `bin/agent-hud.lock` 替换为活锁 `pid=<livePID>\n` → 断言检出 `SameFile`/令牌失配、**绝不删除 L 的活锁**、释放 `publish.flock EX` 并返 `ErrPublishLockBusy`；(e) **旧死锁/旧版完成 + 遗留事务组合测试**：分别测试「旧死锁 + `rollback_pending`/R0c（含写入 `.agent-hud-gen-invalidated.json` 后再注入崩溃）」、「旧死锁 + `provenance_committed`/4a」及「旧版完整发布（无锁、`liveMeta.PublishGenID == ""`）+ 遗留 R0c/4a 事务」→ 全部返 `ErrUnrecoverablePublishTx`、保留 `tx` 与资产，并**直接断言 `G1` 已记录在 `.agent-hud-gen-invalidated.json`（或 `.agent-hud-managed.json` 保持 `""`）绝不被重新授予 `G1`**；(f) **C8a 失效代际后现代正常升级全阶段崩溃恢复测试**：在 C8a 回收完成（`managed=(H1,G1)`、`G1 ∈ invalidatedPublishGenIds`、无 `tx`）状态下升级至 `(H2,G2)`，依次注入 4 处崩溃：① 归属规范化为 `(H1,"")` 后、写 `tx(prepared)` 前崩溃（断言不恢复 `G1`，后续升级可继续）；② 新事务 `prepared`（`oldPublishGenId=""`）后崩溃（可回滚至 `(H1,"")`，绝不重授 `G1`）；③ 新二进制替换后崩溃（可前滚至 `(H2,G2)`）；④ `provenance_committed` 后崩溃（可完成 Row 4a 落地 `(H2,G2)`）；(g) **无遗留事务、无旧锁时的损坏/符号链接 `.agent-hud-gen-invalidated.json` 统一阻断测试**：断言 `RecoverInterruptedPublishTx`、`ReplaceBinaryWithTx`、`InstallToStable` 与 `ensure-binary.{sh,ps1}` 均立即返 `ErrUnrecoverablePublishTx`（零发布、零覆盖/删除、零改写损坏记录）；(h) **目标缺失但遗留 `.agent-hud-managed.json` 的首次安装步骤 0 与崩溃恢复测试**：① 合法常规受管悬空旧归属 `(H1,G1)`（如卸载删完二进制后因 PATH 失败暂留）→ 步骤 0 先安全清理悬空归属并生成 `G2 != G1`，分别在 `prepared` 后（命中 Row 1b 回滚至空态零 `ErrUnrecoverablePublishTx`）与移入后（命中 Row 1d/3a 前滚至 `(H_new,G2)`）注入崩溃验证均可收敛；② 遗留损坏 JSON 或符号链接 `.agent-hud-managed.json` → 步骤 0 立即 fail-closed 拒发（零写 `tx`、原样保留现场）；(i) **`.agent-hud-gen-invalidated.json` 64 KiB 对称写容量守卫测试**：覆盖临界容量（3,446 唯一 16-hex 代际，`<= 65536` 字节正常读写）、临界容量下重复代际去重不增长、以及超限（再合并 1 个新代际 `> 65536` 字节）→ 立即返 `ErrUnrecoverablePublishTx`、保留原有效记录与旧死锁、零静默截断/淘汰。
   2. `TestCLIInitApplyInstallsPathOptOutAntiDowngradeAndNonFatalIO`（`init_cli_test.go`，迁移 L346–404 旧 `.zshrc` 断言，经 `NewDefaultRunnerWithOptions` 共享内存 `winEnvPathStore` + 真实注册表守卫）：覆盖默认写入受管 `.zshrc` 块、`--no-modify-path` 保原样并记 `opt_out`、已有受管 `2.0.3` 不被降级、默认 `.test` 跳过 `InstallPath`、只读 `$HOME` 遇硬 I/O 错非致命告警且返回 `0`。
@@ -208,27 +208,27 @@
      - POSIX 实测：`scripts/install.sh`（默认接入、`--no-modify-path`、`--no-modify-path --wire` 任意顺序）；`ensure-binary.sh` 驱动 `scripts/testdata/publish_tx_matrix.json` 全部 POSIX 行（含同摘要 Row 1a `rollback_pending` 删 `tmp` 后再崩保 `G1`、同摘要实际替换后崩前滚写 `G2`、非法 `tmpName` 拒删），实测无归属第三方脚本（含 `AGENT_HUD_FORCE=1`）fail-closed 非零退出、零执行、零写 `tx`、零覆盖，实测并发升级到 `9.9.9` 不降级及写出 16-hex `publishGenId`；
      - Windows 原生 PowerShell 行为实测（`scripts/ensure_binary_ps1_test.go`，在 `runtime.GOOS == "windows"` 下由 CI `Go Test (windows-amd64)` 强制执行）：实测 `scripts/install.ps1`（默认、`-NoModifyPath`、`-Wire`）与 `scripts/ensure-binary.ps1` 驱动 `scripts/testdata/publish_tx_matrix.json` 全部 Windows 恢复行（含移入失败回滚、二次崩溃重入、同摘要 Row 3b `rollback_pending` 保 `G1`、损坏 `tx` 零删、无归属第三方默认与 `AGENT_HUD_FORCE=1` 均拒执行拒覆盖），并在 POSIX 宿主保留静态/语法解析快速门禁。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`go test -race -count=1 -run 'TestPublishTx_|TestCLIInitApplyInstallsPath|TestWizardFinalizeAndSaveInstallsStableBinaryAndPath|TestInstallScriptsPathOptOut' ./internal/adapter/outbound/storage/paths ./internal/adapter/inbound/cli ./internal/adapter/inbound/tui ./scripts`
   预期：失败——缺少 `publish_tx.go`、`--no-modify-path`、`tui.Deps.Binary`/`Path` 与 `scripts/install.ps1`。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. 创建 `paths/publish_tx.go` 并更新 `paths/binary.go`、`internal/port/{inbound,outbound}.go`。
   2. 更新 `app/init_service.go`（`SetPathConfigurator`）、`cli/init_cmd.go`、`tui/theme.go`、`tui/wizard.go`、`cli/root.go`，并在 `init_cli_test.go` / `pi_wire_doctor_preview_test.go` 贯通共享内存 `winEnvPathStore`。
   3. 更新 `scripts/install.sh`、`scripts/ensure-binary.{sh,ps1}` 并创建 `scripts/install.ps1`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`go test -race -count=1 ./internal/adapter/outbound/storage/paths ./internal/adapter/inbound/tui && go test -race -count=1 -run 'TestCLIInit|TestInstallScripts|TestEnsureBinary|TestPiWire' ./internal/adapter/inbound/cli ./scripts && CGO_ENABLED=0 go vet ./... && go test -count=1 . ./internal`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T03): add full-matrix publish-tx recovery, lock-internal anti-downgrade, and init/setup/scripts PATH wiring"`
 
-红转绿记录：[执行时填写]
+红转绿记录：先行红绿。红：缺少 `publish_tx.go`、`NoModifyPath`、`tui.Deps.{Binary,Path}` 及 `scripts/install.ps1`。绿：`paths`+`tui` 125 用例、`cli`+`scripts` 53 用例（含 `publish_tx_matrix.json` 全 POSIX 行、双回收者并发、Windows PS1 静态守卫）、`CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...`、`CGO_ENABLED=0 go vet ./...` 与 `. ./internal` 架构守卫 2 用例全绿（macOS 宿主无 `powershell.exe`/`pwsh`，PS1 原生运行时测试将在 Windows CI `Go Test (windows-amd64)` 执行）。
 
 ---
 

@@ -1,13 +1,16 @@
 package paths
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -15,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/FlameMida/agent-hud/internal/domain/semver"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
@@ -67,11 +71,43 @@ func WithBinaryPathConfigurator(pm port.PathConfigurator) BinaryOption {
 	}
 }
 
+// WithRenameFn overrides os.Rename inside ReplaceBinaryWithTx for fault-injection tests.
+func WithRenameFn(fn func(oldpath, newpath string) error) BinaryOption {
+	return func(m *BinaryManager) {
+		m.renameFn = fn
+	}
+}
+
+// WithVersionProbeFn overrides probing `<stableBin> --version` for deterministic tests.
+func WithVersionProbeFn(fn func(ctx context.Context, binPath string) (string, error)) BinaryOption {
+	return func(m *BinaryManager) {
+		m.versionProbeFn = fn
+	}
+}
+
+// WithProvenanceWriteHook injects a hook right before writing .agent-hud-managed.json in ReplaceBinaryWithTx.
+func WithProvenanceWriteHook(fn func() error) BinaryOption {
+	return func(m *BinaryManager) {
+		m.provenanceWriteHook = fn
+	}
+}
+
+// WithTxCrashPoint injects a deterministic crash at a named transaction checkpoint for tests.
+func WithTxCrashPoint(point string) BinaryOption {
+	return func(m *BinaryManager) {
+		m.txCrashPoint = point
+	}
+}
+
 // BinaryManager inspects and atomically installs the managed stable agent-hud binary.
 type BinaryManager struct {
-	execPathFn func() (string, error)
-	goos       string
-	pathMgr    port.PathConfigurator
+	execPathFn          func() (string, error)
+	goos                string
+	pathMgr             port.PathConfigurator
+	renameFn            func(oldpath, newpath string) error
+	versionProbeFn      func(ctx context.Context, binPath string) (string, error)
+	provenanceWriteHook func() error
+	txCrashPoint        string
 }
 
 var _ port.BinaryInstaller = (*BinaryManager)(nil)
@@ -566,9 +602,46 @@ func writeManagedMetadataAtomic(binDir string, meta ManagedBinaryMetadata) error
 	return nil
 }
 
-// InstallToStable installs or updates the managed stable binary using the interoperable publish protocol:
-// unconditional repo-overlap rejection -> L1a (LOCK_SH) -> L1b (LOCK_SH) -> bin/agent-hud.lock ->
-// atomic sibling copy + SHA-256 verification + atomic .agent-hud-managed.json provenance record.
+func probeBinaryVersionBounded(ctx context.Context, binPath string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(pctx, binPath, "--version")
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", err
+	}
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	raw, _ := io.ReadAll(io.LimitReader(stdoutPipe, 1024))
+	if err := cmd.Wait(); err != nil {
+		return "", err
+	}
+	line := strings.TrimSpace(string(bytes.TrimSpace(raw)))
+	if idx := strings.IndexByte(line, '\n'); idx >= 0 {
+		line = strings.TrimSpace(line[:idx])
+	}
+	const prefix = "agent-hud "
+	if !strings.HasPrefix(line, prefix) {
+		return "", fmt.Errorf("unexpected --version output: %q", line)
+	}
+	return strings.TrimSpace(strings.TrimPrefix(line, prefix)), nil
+}
+
+func (m *BinaryManager) probeVersion(ctx context.Context, binPath string) (string, error) {
+	if m != nil && m.versionProbeFn != nil {
+		return m.versionProbeFn(ctx, binPath)
+	}
+	return probeBinaryVersionBounded(ctx, binPath)
+}
+
+// InstallToStable installs or updates the managed stable binary using the transactional publish protocol:
+// unconditional repo-overlap rejection -> L1a (LOCK_SH) -> L1b (LOCK_SH) -> AcquirePublishLock ->
+// RecoverInterruptedPublishTx -> target non-symlink/regular & managed provenance verification (fail-closed) ->
+// SemVer anti-downgrade check -> ReplaceBinaryWithTx (new 16-hex publishGenId).
 func (m *BinaryManager) InstallToStable(ctx context.Context, version string, env map[string]string) (port.BinaryInstallResult, error) {
 	goos := m.effectiveGOOS()
 	st := m.InspectBinary(version, env)
@@ -584,11 +657,14 @@ func (m *BinaryManager) InstallToStable(ctx context.Context, version string, env
 		return res, err
 	}
 
-	dd := DataDir(env)
-	if strings.TrimSpace(dd) == "" || st.StablePath == "" {
+	dd, ddErr := ValidateDataDirEnv(env)
+	if ddErr != nil || dd == "" || st.StablePath == "" {
 		res.Action = "failed"
-		res.Reason = "empty_data_dir"
-		return res, errors.New("data directory is empty")
+		res.Reason = "invalid_data_dir"
+		if ddErr == nil {
+			ddErr = errors.New("data directory is empty")
+		}
+		return res, ddErr
 	}
 	if IsRepoOverlapDir(dd) {
 		res.Action = "failed"
@@ -615,7 +691,7 @@ func (m *BinaryManager) InstallToStable(ctx context.Context, version string, env
 		return res, nil
 	}
 
-	// Lock order: L1a (data) -> L1b (binary) -> bin/agent-hud.lock.
+	// Lock order: L1a (data) -> L1b (binary) -> AcquirePublishLock (publish.flock EX + compat agent-hud.lock).
 	unlockData, err := m.AcquireDataSharedLock(env)
 	if err != nil {
 		res.Action = "failed"
@@ -649,19 +725,32 @@ func (m *BinaryManager) InstallToStable(ctx context.Context, version string, env
 		return res, err
 	}
 
-	pidLockPath := filepath.Join(binDir, "agent-hud.lock")
-	unlockPID, err := AcquireFileLock(pidLockPath, 30*time.Second, 2*time.Second)
-	if err != nil {
+	unlockPub, pubErr := AcquirePublishLock(binDir, 2*time.Second)
+	if pubErr != nil {
 		res.Action = "failed"
-		res.Reason = "publish_lock_busy"
-		return res, err
+		switch {
+		case errors.Is(pubErr, ErrPublishLockUnverifiable):
+			res.Reason = "publish_lock_unverifiable"
+		case errors.Is(pubErr, ErrUnrecoverablePublishTx):
+			res.Reason = "unrecoverable_publish_tx"
+		default:
+			res.Reason = "publish_lock_busy"
+		}
+		return res, pubErr
 	}
-	defer unlockPID()
+	defer unlockPub()
 
 	if err := ctx.Err(); err != nil {
 		res.Action = "failed"
 		res.Reason = "canceled"
 		return res, err
+	}
+
+	// Step 1 inside publish lock: unconditionally validate invalidated-gen and recover any interrupted tx.
+	if recErr := RecoverInterruptedPublishTx(binDir, goos); recErr != nil {
+		res.Action = "failed"
+		res.Reason = "unrecoverable_publish_tx"
+		return res, recErr
 	}
 
 	srcSHA, srcBytes, err := fileSHA256(curPath)
@@ -672,75 +761,89 @@ func (m *BinaryManager) InstallToStable(ctx context.Context, version string, env
 	}
 
 	binName := binaryNameForOS(goos)
-	metaPath := filepath.Join(binDir, managedBinaryMetadataFile)
+	force := envVal(env, "AGENT_HUD_FORCE") == "1"
 	existedBefore := false
-	if dstSHA, _, dstErr := fileSHA256(st.StablePath); dstErr == nil {
+	oldSHA := ""
+	oldPubGen := ""
+
+	// Step 2 inside publish lock: if target exists, verify non-symlink regular file + live managed provenance
+	// BEFORE ever executing --version or writing a tx (even when AGENT_HUD_FORCE=1!).
+	if fi, lErr := os.Lstat(st.StablePath); lErr == nil {
 		existedBefore = true
-		if dstSHA == srcSHA {
-			meta, ok := readManagedMetadata(metaPath)
-			if !ok || meta.SHA256 != srcSHA || meta.BinaryName != binName {
-				if err := writeManagedMetadataAtomic(binDir, ManagedBinaryMetadata{
-					SchemaVersion:   1,
-					BinaryName:      binName,
-					SHA256:          srcSHA,
-					InstalledAtUnix: time.Now().Unix(),
-				}); err != nil {
-					res.Action = "failed"
-					res.Reason = "write_provenance_failed"
-					return res, err
-				}
-			}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			res.Action = "failed"
+			res.Reason = "unmanaged_binary"
+			return res, fmt.Errorf("refusing to overwrite non-regular or symlink target at %s", st.StablePath)
+		}
+		dstSHA, _, dErr := fileSHA256(st.StablePath)
+		if dErr != nil {
+			res.Action = "failed"
+			res.Reason = "read_target_failed"
+			return res, dErr
+		}
+		root, rErr := OpenPinnedRoot(binDir)
+		if rErr != nil {
+			res.Action = "failed"
+			res.Reason = "open_bin_dir_failed"
+			return res, rErr
+		}
+		liveMeta, metaExists, metaErr := inspectPinnedManagedMeta(root)
+		_ = root.Close()
+		if metaErr != nil || !metaExists || liveMeta.BinaryName != binName || liveMeta.SHA256 != dstSHA {
+			res.Action = "failed"
+			res.Reason = "unmanaged_binary"
+			return res, fmt.Errorf("refusing to overwrite unmanaged binary at %s", st.StablePath)
+		}
+
+		// Idempotent same-SHA short-circuit when not forced.
+		if !force && dstSHA == srcSHA {
 			res.BinaryStatus = m.InspectBinary(version, env)
 			res.Action = "up_to_date"
 			res.WiredBinaryPath = st.StablePath
 			return res, nil
 		}
+
+		// Lock-internal anti-downgrade check (only after provenance verified!).
+		if !force {
+			if diskVer, vErr := m.probeVersion(ctx, st.StablePath); vErr == nil {
+				if cmp, comparable := semver.Compare(diskVer, version); comparable && cmp > 0 {
+					res.BinaryStatus = m.InspectBinary(version, env)
+					res.Action = "up_to_date"
+					res.Reason = "newer_stable_preserved"
+					res.WiredBinaryPath = st.StablePath
+					return res, nil
+				}
+			}
+		}
+
+		oldSHA = dstSHA
+		oldPubGen = liveMeta.PublishGenID
+	} else if !errors.Is(lErr, os.ErrNotExist) {
+		res.Action = "failed"
+		res.Reason = "stat_target_failed"
+		return res, lErr
 	}
 
-	tmpSuffix := ""
-	if goos == "windows" {
-		tmpSuffix = ".exe"
-	}
-	tmpBin := filepath.Join(binDir, fmt.Sprintf(".agent-hud.tmp.%d%d%s", os.Getpid(), time.Now().UnixNano()%1000000, tmpSuffix))
-	perm := os.FileMode(0o755)
-	if err := os.WriteFile(tmpBin, srcBytes, perm); err != nil {
+	// Step 3: Transactional publish with Windows rename-aside & new 16-hex publishGenId.
+	if _, txErr := ReplaceBinaryWithTx(ReplaceBinaryTxParams{
+		BinDir:              binDir,
+		GOOS:                goos,
+		NewBytes:            srcBytes,
+		NewSHA256:           srcSHA,
+		NewVersion:          version,
+		OldSHA256:           oldSHA,
+		OldPublishGenID:     oldPubGen,
+		RenameFn:            m.renameFn,
+		ProvenanceWriteHook: m.provenanceWriteHook,
+		CrashPoint:          m.txCrashPoint,
+	}); txErr != nil {
 		res.Action = "failed"
-		res.Reason = "write_temp_failed"
-		return res, err
-	}
-	if runtime.GOOS != "windows" {
-		if err := os.Chmod(tmpBin, 0o755); err != nil { //nolint:gosec // G302: installed CLI binary requires executable 0755 permissions
-			_ = os.Remove(tmpBin)
-			res.Action = "failed"
-			res.Reason = "chmod_failed"
-			return res, err
+		if errors.Is(txErr, ErrUnrecoverablePublishTx) {
+			res.Reason = "unrecoverable_publish_tx"
+		} else {
+			res.Reason = "publish_tx_failed"
 		}
-	}
-	verifySHA, _, err := fileSHA256(tmpBin)
-	if err != nil || verifySHA != srcSHA {
-		_ = os.Remove(tmpBin)
-		res.Action = "failed"
-		res.Reason = "verify_sha_failed"
-		if err == nil {
-			err = errors.New("staged binary SHA-256 verification failed")
-		}
-		return res, err
-	}
-	if err := os.Rename(tmpBin, st.StablePath); err != nil {
-		_ = os.Remove(tmpBin)
-		res.Action = "failed"
-		res.Reason = "rename_failed"
-		return res, err
-	}
-	if err := writeManagedMetadataAtomic(binDir, ManagedBinaryMetadata{
-		SchemaVersion:   1,
-		BinaryName:      binName,
-		SHA256:          srcSHA,
-		InstalledAtUnix: time.Now().Unix(),
-	}); err != nil {
-		res.Action = "failed"
-		res.Reason = "write_provenance_failed"
-		return res, err
+		return res, txErr
 	}
 
 	res.BinaryStatus = m.InspectBinary(version, env)
@@ -751,4 +854,99 @@ func (m *BinaryManager) InstallToStable(ctx context.Context, version string, env
 	}
 	res.WiredBinaryPath = st.StablePath
 	return res, nil
+}
+
+// CleanupStaleOldBinaries safely removes dead-PID or expired Windows rename-aside .old files
+// under L1a -> L1b -> AcquirePublishLock, strictly refusing removal if any tx is open/unrecoverable
+// or the stable binary is missing or fails managed provenance verification.
+func (m *BinaryManager) CleanupStaleOldBinaries(env map[string]string) ([]string, error) {
+	goos := m.effectiveGOOS()
+	dd := DataDir(env)
+	if dd == "" || IsRepoOverlapDir(dd) {
+		return nil, nil
+	}
+	binDir := filepath.Join(dd, "bin")
+	if fi, err := os.Lstat(binDir); err != nil || !fi.IsDir() {
+		return nil, nil
+	}
+
+	unlockData, err := m.AcquireDataSharedLock(env)
+	if err != nil {
+		return nil, err
+	}
+	defer unlockData()
+
+	unlockBin, acq, err := TryAcquireSharedLock(LifecycleBinaryLockPath(env))
+	if err != nil {
+		return nil, err
+	}
+	if !acq {
+		return nil, port.ErrUninstallInProgress
+	}
+	defer unlockBin()
+
+	unlockPub, pubErr := AcquirePublishLock(binDir, 50*time.Millisecond)
+	if pubErr != nil {
+		if errors.Is(pubErr, ErrPublishLockBusy) {
+			return nil, nil
+		}
+		return nil, pubErr
+	}
+	defer unlockPub()
+
+	if recErr := RecoverInterruptedPublishTx(binDir, goos); recErr != nil {
+		return nil, recErr
+	}
+	// Never remove .old if tx still exists or stable binary does not exist & match provenance!
+	if _, txErr := os.Lstat(filepath.Join(binDir, publishTxFile)); !errors.Is(txErr, os.ErrNotExist) {
+		return nil, nil
+	}
+	stablePath := filepath.Join(binDir, binaryNameForOS(goos))
+	fi, lErr := os.Lstat(stablePath)
+	if lErr != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return nil, nil
+	}
+	liveSHA, _, sErr := fileSHA256(stablePath)
+	if sErr != nil {
+		return nil, nil
+	}
+	root, oErr := OpenPinnedRoot(binDir)
+	if oErr != nil {
+		return nil, oErr
+	}
+	defer func() { _ = root.Close() }()
+
+	meta, metaExists, metaErr := inspectPinnedManagedMeta(root)
+	if metaErr != nil || !metaExists || meta.BinaryName != binaryNameForOS(goos) || meta.SHA256 != liveSHA {
+		return nil, nil
+	}
+
+	entries, err := ReadPinnedDirEntries(root)
+	if err != nil {
+		return nil, err
+	}
+	nowUnix := time.Now().Unix()
+	var removed []string
+	for _, ent := range entries {
+		name := ent.Name()
+		ts, pid, ok := parseOldOrUpdTimestampPID(OldBinaryNameRegex, name)
+		if !ok {
+			continue
+		}
+		liveness := pidProbeFn(pid)
+		if liveness == LockAlive {
+			continue
+		}
+		if liveness == LockUnknown && nowUnix-ts < 60 {
+			continue
+		}
+		efi, eErr := root.Lstat(name)
+		if eErr != nil || efi.Mode()&os.ModeSymlink != 0 || !efi.Mode().IsRegular() {
+			continue
+		}
+		if rmErr := root.Remove(name); rmErr == nil {
+			removed = append(removed, filepath.Join(binDir, name))
+		}
+	}
+	return removed, nil
 }

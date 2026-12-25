@@ -496,6 +496,7 @@ type InitApplyRequest struct {
 	Currency            string
 	PackageDir          string
 	NoInstallBinary     bool
+	NoModifyPath        bool
 	NoSkill             bool
 	CheckSHA256         bool
 	ExpectedSHA256      string
