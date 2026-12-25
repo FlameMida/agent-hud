@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -961,6 +962,108 @@ func TestInstallScriptsPathOptOutAndLockInternalAntiDowngrade(t *testing.T) {
 		invRaw, err := os.ReadFile(filepath.Join(binDir, ".agent-hud-gen-invalidated.json"))
 		if err != nil || !strings.Contains(string(invRaw), "1111111111111111") {
 			t.Fatalf("expected G1 persisted in .agent-hud-gen-invalidated.json, got %q err=%v", string(invRaw), err)
+		}
+	})
+}
+
+func TestEnsureBinarySh_ReviewFixes_PrereleaseAndLockReclaimBounded(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell test")
+	}
+	root := repoRoot(t)
+	ensureSh := filepath.Join(root, "scripts", "ensure-binary.sh")
+
+	// Prepare a fake bundled candidate binary reporting stable 2.0.3.
+	fakeRepo := t.TempDir()
+	npmDir := filepath.Join(fakeRepo, "node_modules", "@agent-hud", runtime.GOOS+"-"+runtime.GOARCH, "bin")
+	if runtime.GOARCH == "amd64" {
+		npmDir = filepath.Join(fakeRepo, "node_modules", "@agent-hud", runtime.GOOS+"-x64", "bin")
+	}
+	if err := os.MkdirAll(npmDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stable203 := []byte("#!/bin/sh\necho \"agent-hud 2.0.3\"\n")
+	sum203 := sha256.Sum256(stable203)
+	sha203 := hex.EncodeToString(sum203[:])
+	if err := os.WriteFile(filepath.Join(npmDir, "agent-hud"), stable203, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("prerelease_2_0_3_rc1_upgrades_to_stable_2_0_3", func(t *testing.T) {
+		dd := filepath.Join(t.TempDir(), "data")
+		binDir := filepath.Join(dd, "bin")
+		_ = os.MkdirAll(binDir, 0o700)
+		rcBin := []byte("#!/bin/sh\necho \"agent-hud 2.0.3-rc.1\"\n")
+		rcSum := sha256.Sum256(rcBin)
+		_ = os.WriteFile(filepath.Join(binDir, "agent-hud"), rcBin, 0o755)
+		mb, _ := json.Marshal(map[string]any{
+			"schemaVersion":   1,
+			"binaryName":      "agent-hud",
+			"sha256":          hex.EncodeToString(rcSum[:]),
+			"installedAtUnix": 1700000000,
+			"publishGenId":    "1111111111111111",
+		})
+		_ = os.WriteFile(filepath.Join(binDir, ".agent-hud-managed.json"), mb, 0o600)
+
+		cmd := exec.Command("sh", ensureSh)
+		cmd.Env = append(os.Environ(),
+			"AGENT_HUD_DATA_DIR="+dd,
+			"AGENT_HUD_VERSION=2.0.3",
+			"AGENT_HUD_REPO_ROOT="+fakeRepo,
+			"AGENT_HUD_EXPECTED_SHA256="+sha203,
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("upgrade from 2.0.3-rc.1 to 2.0.3 failed: %v\n%s", err, string(out))
+		}
+		got, _ := os.ReadFile(filepath.Join(binDir, "agent-hud"))
+		if !bytes.Equal(got, stable203) {
+			t.Fatalf("ensure-binary.sh treated 2.0.3-rc.1 as >= 2.0.3 and skipped upgrade! got=%q", string(got))
+		}
+	})
+
+	t.Run("churning_dead_lock_reclaim_is_bounded_by_deadline", func(t *testing.T) {
+		dd := filepath.Join(t.TempDir(), "data-churn")
+		binDir := filepath.Join(dd, "bin")
+		_ = os.MkdirAll(binDir, 0o700)
+		lockPath := filepath.Join(binDir, "agent-hud.lock")
+		_ = os.WriteFile(lockPath, []byte("pid=99999999-modern-1700000000-0\n"), 0o600)
+
+		// Concurrently replace agent-hud.lock with a new dead-PID lock file rapidly so
+		// verify_lock_unchanged mismatches repeatedly and would spin forever without a deadline!
+		stopChurn := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			seq := 1
+			for {
+				select {
+				case <-stopChurn:
+					return
+				default:
+					tmpL := filepath.Join(binDir, ".churn.tmp")
+					_ = os.WriteFile(tmpL, []byte("pid=99999999-modern-1700000000-"+string(rune('a'+(seq%26)))+"\n"), 0o600)
+					_ = os.Rename(tmpL, lockPath)
+					seq++
+					time.Sleep(1 * time.Millisecond)
+				}
+			}
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "sh", ensureSh)
+		cmd.Env = append(os.Environ(),
+			"AGENT_HUD_DATA_DIR="+dd,
+			"AGENT_HUD_VERSION=2.0.3",
+			"AGENT_HUD_REPO_ROOT="+fakeRepo,
+			"AGENT_HUD_EXPECTED_SHA256="+sha203,
+		)
+		out, _ := cmd.CombinedOutput()
+		close(stopChurn)
+		wg.Wait()
+		if ctx.Err() == context.DeadlineExceeded {
+			t.Fatalf("ensure-binary.sh hung past deadline under churning dead lock! out=%s", string(out))
 		}
 	})
 }

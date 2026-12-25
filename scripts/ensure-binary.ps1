@@ -17,12 +17,25 @@ function Test-StrictWindowsAbsPath([string]$Raw, [string]$Label) {
     if ([string]::IsNullOrEmpty($Raw) -or [string]::IsNullOrWhiteSpace($Raw)) {
         throw "agent-hud: refusing to install binary - $Label is empty or whitespace-only"
     }
-    if ($Raw.IndexOfAny([char[]]@([char]0, [char]10, [char]13)) -ge 0) {
-        throw "agent-hud: refusing to install binary - $Label contains control characters"
+    foreach ($ch in $Raw.ToCharArray()) {
+        $code = [int]$ch
+        if ($code -lt 32 -or $code -eq 127) {
+            throw "agent-hud: refusing to install binary - $Label contains control characters"
+        }
     }
-    if (-not ($Raw -match '^[A-Za-z]:[\\/]' -or $Raw -match '^\\\\[^\\]+[\\/][^\\]+')) {
-        throw "agent-hud: refusing to install binary - $Label must be an absolute Windows path ($Raw)"
+    if ($Raw -match '^[A-Za-z]:[\\/]') {
+        return
     }
+    if ($Raw -match '^[\\/]{2}([^\\/]+)[\\/]([^\\/]+)') {
+        $hostSeg = $Matches[1]
+        $shareSeg = $Matches[2]
+        $badSeg = '[\*\?"<>\|:]'
+        if ($hostSeg -ne '.' -and $hostSeg -ne '..' -and $shareSeg -ne '.' -and $shareSeg -ne '..' -and
+            (-not ($hostSeg -match $badSeg)) -and (-not ($shareSeg -match $badSeg))) {
+            return
+        }
+    }
+    throw "agent-hud: refusing to install binary - $Label must be an absolute Windows path ($Raw)"
 }
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -104,6 +117,7 @@ $BuiltinArchiveChecksums = @{
 $ExpectedBinSha = if ($env:AGENT_HUD_EXPECTED_SHA256) { $env:AGENT_HUD_EXPECTED_SHA256 } else { $BuiltinChecksums["${Version}:windows:${Arch}"] }
 $ExpectedArchiveSha = if ($env:AGENT_HUD_EXPECTED_ARCHIVE_SHA256) { $env:AGENT_HUD_EXPECTED_ARCHIVE_SHA256 } else { $BuiltinArchiveChecksums["${Version}:windows:${Arch}"] }
 
+if (-not ([System.Management.Automation.PSTypeName]'AgentHudWin32').Type) {
 Add-Type -TypeDefinition @"
 using System;
 using System.IO;
@@ -112,8 +126,12 @@ using System.Threading;
 using Microsoft.Win32.SafeHandles;
 
 public static class AgentHudWin32 {
-    public const uint LOCKFILE_FAIL_IMMEDIATELY = 0x00000001;
-    public const uint LOCKFILE_EXCLUSIVE_LOCK   = 0x00000002;
+    public const uint LOCKFILE_FAIL_IMMEDIATELY        = 0x00000001;
+    public const uint LOCKFILE_EXCLUSIVE_LOCK          = 0x00000002;
+    public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x00001000;
+    public const uint STILL_ACTIVE                     = 259;
+    public const int  ERROR_ACCESS_DENIED              = 5;
+    public const int  ERROR_INVALID_PARAMETER          = 87;
 
     [StructLayout(LayoutKind.Sequential)]
     public struct BY_HANDLE_FILE_INFORMATION {
@@ -157,6 +175,38 @@ public static class AgentHudWin32 {
         SafeFileHandle hFile,
         out BY_HANDLE_FILE_INFORMATION lpFileInformation);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenProcess(
+        uint dwDesiredAccess,
+        bool bInheritHandle,
+        int dwProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool GetExitCodeProcess(
+        IntPtr hProcess,
+        out uint lpExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr hObject);
+
+    public static string ProbePidLiveness(int pid) {
+        if (pid <= 0) return "dead";
+        IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+        if (h == IntPtr.Zero) {
+            int err = Marshal.GetLastWin32Error();
+            if (err == ERROR_INVALID_PARAMETER) return "dead";
+            if (err == ERROR_ACCESS_DENIED) return "unknown";
+            return "unknown";
+        }
+        try {
+            uint code;
+            if (!GetExitCodeProcess(h, out code)) return "unknown";
+            return (code == STILL_ACTIVE) ? "alive" : "dead";
+        } finally {
+            CloseHandle(h);
+        }
+    }
+
     public static bool TryLockByte0(FileStream fs, bool exclusive) {
         NativeOverlapped ov = new NativeOverlapped();
         uint flags = LOCKFILE_FAIL_IMMEDIATELY | (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0u);
@@ -190,6 +240,7 @@ public static class AgentHudWin32 {
     }
 }
 "@ -ErrorAction Stop
+}
 
 function New-RandomHex([int]$ByteCount) {
     $bytes = New-Object byte[] $ByteCount
@@ -211,8 +262,13 @@ function Test-Hex64([string]$s) {
 }
 
 function Test-RegularNonSymlink([string]$Path) {
-    if (-not (Test-Path -LiteralPath $Path)) { return "absent" }
-    $it = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    try {
+        $it = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    } catch [System.Management.Automation.ItemNotFoundException] {
+        return "absent"
+    } catch {
+        return "invalid"
+    }
     if (($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0 -or $it.PSIsContainer) {
         return "invalid"
     }
@@ -271,11 +327,11 @@ function Get-InvalidatedGenSet {
     $rawBytes = [System.IO.File]::ReadAllBytes($InvFile)
     if ($rawBytes.Length -gt $MaxInvBytes) { throw "agent-hud: unrecoverable publish tx - .agent-hud-gen-invalidated.json exceeds 64 KiB" }
     $doc = $Utf8NoBom.GetString($rawBytes) | ConvertFrom-Json
-    if ($null -eq $doc -or $doc.schemaVersion -ne 1 -or $null -eq $doc.invalidatedPublishGenIds) {
+    if ($null -eq $doc -or $doc.schemaVersion -ne 1 -or $null -eq $doc.invalidatedPublishGenIds -or (-not ($doc.invalidatedPublishGenIds -is [System.Array]))) {
         throw "agent-hud: unrecoverable publish tx - invalid .agent-hud-gen-invalidated.json schema"
     }
     $set = @{}
-    foreach ($id in @($doc.invalidatedPublishGenIds)) {
+    foreach ($id in $doc.invalidatedPublishGenIds) {
         if (-not (Test-Hex16 ([string]$id))) {
             throw "agent-hud: unrecoverable publish tx - invalid publishGenId in .agent-hud-gen-invalidated.json"
         }
@@ -308,8 +364,10 @@ function Collect-PublishGenIdsReadOnly {
     $out = New-Object System.Collections.Generic.List[string]
     foreach ($p in @($MetaFile, $TxFile)) {
         if ((Test-RegularNonSymlink $p) -ne "regular") { continue }
+        # Let file read / permission errors propagate fail-closed (never silently reclaim legacy lock on I/O failure).
+        $rawText = [System.IO.File]::ReadAllText($p, $Utf8NoBom)
         try {
-            $doc = ([System.IO.File]::ReadAllText($p, $Utf8NoBom)) | ConvertFrom-Json
+            $doc = $rawText | ConvertFrom-Json
             foreach ($k in @("publishGenId", "oldPublishGenId", "newPublishGenId")) {
                 $val = [string]$doc.$k
                 if ((Test-Hex16 $val) -and (-not $seen.ContainsKey($val))) {
@@ -357,13 +415,16 @@ function Remove-VerifiedTmp([string]$TmpName, [string]$ExpectedSha) {
 }
 
 function Compare-SemVer([string]$A, [string]$B) {
-    if (-not ($A -match '^v?([0-9]+)\.([0-9]+)\.([0-9]+)$')) { return $null }
-    $a1 = [int]$Matches[1]; $a2 = [int]$Matches[2]; $a3 = [int]$Matches[3]
-    if (-not ($B -match '^v?([0-9]+)\.([0-9]+)\.([0-9]+)$')) { return $null }
-    $b1 = [int]$Matches[1]; $b2 = [int]$Matches[2]; $b3 = [int]$Matches[3]
+    if (-not ($A -match '^v?([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$')) { return $null }
+    $a1 = [int]$Matches[1]; $a2 = [int]$Matches[2]; $a3 = [int]$Matches[3]; $apre = if ($Matches[4]) { [string]$Matches[4] } else { "" }
+    if (-not ($B -match '^v?([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$')) { return $null }
+    $b1 = [int]$Matches[1]; $b2 = [int]$Matches[2]; $b3 = [int]$Matches[3]; $bpre = if ($Matches[4]) { [string]$Matches[4] } else { "" }
     if ($a1 -ne $b1) { return ($a1.CompareTo($b1)) }
     if ($a2 -ne $b2) { return ($a2.CompareTo($b2)) }
-    return ($a3.CompareTo($b3))
+    if ($a3 -ne $b3) { return ($a3.CompareTo($b3)) }
+    if ($apre -ne "" -and $bpre -eq "") { return -1 }
+    if ($apre -eq "" -and $bpre -ne "") { return 1 }
+    return [string]::CompareOrdinal($apre, $bpre)
 }
 
 $script:DataFlockStream = $null
@@ -474,6 +535,8 @@ function Acquire-PublishLocks {
             [AgentHudWin32]::UnlockByte0($script:PubFlockStream)
             $script:PubFlockStream.Dispose()
             $script:PubFlockStream = $null
+            if ([DateTime]::UtcNow -ge $deadline) { throw "agent-hud: $lastErr" }
+            Start-Sleep -Milliseconds 10
             continue
         }
         if ($lkind -eq "invalid") {
@@ -498,8 +561,8 @@ function Acquire-PublishLocks {
             Start-Sleep -Milliseconds 20
             continue
         }
-        $alive = Get-Process -Id $parsed.Pid -ErrorAction SilentlyContinue
-        if ($null -ne $alive) {
+        $pidState = [AgentHudWin32]::ProbePidLiveness($parsed.Pid)
+        if ($pidState -eq "alive") {
             [AgentHudWin32]::UnlockByte0($script:PubFlockStream)
             $script:PubFlockStream.Dispose()
             $script:PubFlockStream = $null
@@ -508,14 +571,34 @@ function Acquire-PublishLocks {
             Start-Sleep -Milliseconds 20
             continue
         }
+        if ($pidState -ne "dead") {
+            [AgentHudWin32]::UnlockByte0($script:PubFlockStream)
+            $script:PubFlockStream.Dispose()
+            $script:PubFlockStream = $null
+            $lastErr = "publish lock is unverifiable (pid=$($parsed.Pid) liveness unknown)"
+            if ([DateTime]::UtcNow -ge $deadline) { throw "agent-hud: $lastErr" }
+            Start-Sleep -Milliseconds 20
+            continue
+        }
 
         if ($parsed.IsModern) {
             if (Test-LockUnchanged $existId $existTok) {
-                Remove-Item -LiteralPath $LockFile -Force -ErrorAction SilentlyContinue
+                try {
+                    Remove-Item -LiteralPath $LockFile -Force -ErrorAction Stop
+                } catch [System.Management.Automation.ItemNotFoundException] {
+                } catch {
+                    [AgentHudWin32]::UnlockByte0($script:PubFlockStream)
+                    $script:PubFlockStream.Dispose()
+                    $script:PubFlockStream = $null
+                    throw "agent-hud: failed to remove stale modern publish lock $LockFile`: $_"
+                }
             }
             [AgentHudWin32]::UnlockByte0($script:PubFlockStream)
             $script:PubFlockStream.Dispose()
             $script:PubFlockStream = $null
+            $lastErr = "publish lock contended during dead-lock reclaim"
+            if ([DateTime]::UtcNow -ge $deadline) { throw "agent-hud: $lastErr" }
+            Start-Sleep -Milliseconds 20
             continue
         }
 
@@ -525,6 +608,9 @@ function Acquire-PublishLocks {
             [AgentHudWin32]::UnlockByte0($script:PubFlockStream)
             $script:PubFlockStream.Dispose()
             $script:PubFlockStream = $null
+            $lastErr = "publish lock replaced during legacy dead-lock reclaim"
+            if ([DateTime]::UtcNow -ge $deadline) { throw "agent-hud: $lastErr" }
+            Start-Sleep -Milliseconds 20
             continue
         }
         if ($collected.Count -gt 0) {
@@ -532,17 +618,28 @@ function Acquire-PublishLocks {
         } else {
             Get-InvalidatedGenSet | Out-Null
         }
-        # Step (b) legacy dead lock + tx coexistence -> fail closed!
-        if (Test-Path -LiteralPath $TxFile) {
+        # Step (b) legacy dead lock + tx coexistence (including dangling symlink) -> fail closed!
+        if ((Test-RegularNonSymlink $TxFile) -ne "absent") {
             throw "agent-hud: unrecoverable publish tx - legacy dead lock coexists with .agent-hud-publish-tx.json"
         }
         # Step (c) tight-to-delete verify
         if (Test-LockUnchanged $existId $existTok) {
-            Remove-Item -LiteralPath $LockFile -Force -ErrorAction SilentlyContinue
+            try {
+                Remove-Item -LiteralPath $LockFile -Force -ErrorAction Stop
+            } catch [System.Management.Automation.ItemNotFoundException] {
+            } catch {
+                [AgentHudWin32]::UnlockByte0($script:PubFlockStream)
+                $script:PubFlockStream.Dispose()
+                $script:PubFlockStream = $null
+                throw "agent-hud: failed to remove stale legacy publish lock $LockFile`: $_"
+            }
         }
         [AgentHudWin32]::UnlockByte0($script:PubFlockStream)
         $script:PubFlockStream.Dispose()
         $script:PubFlockStream = $null
+        $lastErr = "publish lock contended during legacy dead-lock reclaim"
+        if ([DateTime]::UtcNow -ge $deadline) { throw "agent-hud: $lastErr" }
+        Start-Sleep -Milliseconds 20
     }
 }
 
@@ -728,7 +825,7 @@ function Publish-Binary([string]$SourceTmp) {
         if ($env:AGENT_HUD_FORCE -ne "1") {
             try {
                 $verOut = (& $TargetBin --version 2>$null | Out-String).Trim()
-                if ($verOut -match 'agent-hud\s+v?([0-9]+\.[0-9]+\.[0-9]+)') {
+                if ($verOut -match 'agent-hud\s+(v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(?:\s|$)') {
                     $cmp = Compare-SemVer $Matches[1] $Version
                     if ($null -ne $cmp -and ($cmp -gt 0 -or ($cmp -eq 0 -and $oldSha -eq $newSha))) {
                         Remove-Item -LiteralPath $SourceTmp -Force -ErrorAction SilentlyContinue
@@ -849,7 +946,7 @@ function Test-FastPathUpToDate {
             return $false
         }
         $verOut = (& $TargetBin --version 2>$null | Out-String).Trim()
-        if ($verOut -match 'agent-hud\s+v?([0-9]+\.[0-9]+\.[0-9]+)') {
+        if ($verOut -match 'agent-hud\s+(v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(?:\s|$)') {
             $cmp = Compare-SemVer $Matches[1] $Version
             return ($null -ne $cmp -and $cmp -ge 0)
         }

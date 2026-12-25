@@ -190,6 +190,17 @@ func TestInstallScriptsPS1StaticAndNativeBehavior(t *testing.T) {
 					}
 					_ = os.WriteFile(filepath.Join(binDir, fn), payloads[v], 0o755)
 				}
+				if len(tc.InvalidatedGens) > 0 {
+					ids := make([]string, 0, len(tc.InvalidatedGens))
+					for _, g := range tc.InvalidatedGens {
+						ids = append(ids, resolveGen(g))
+					}
+					ib, _ := json.Marshal(map[string]any{
+						"schemaVersion":            1,
+						"invalidatedPublishGenIds": ids,
+					})
+					_ = os.WriteFile(filepath.Join(binDir, ".agent-hud-gen-invalidated.json"), ib, 0o600)
+				}
 				if tc.Meta != nil {
 					mb, _ := json.Marshal(map[string]any{
 						"schemaVersion":   1,
@@ -343,7 +354,26 @@ func TestInstallScriptsPS1StaticAndNativeBehavior(t *testing.T) {
 		}
 		uPub()
 
-		// Concurrent PS1 EX + PS1 EX serialize cleanly with zero corruption.
+		// Go publish.flock SH blocks PS1 publish.flock EX!
+		uPubSH, acqPubSH, err := paths.TryAcquireSharedLock(filepath.Join(binDir, "agent-hud-publish.flock"))
+		if err != nil || !acqPubSH {
+			t.Fatalf("Go publish.flock SH failed: %v", err)
+		}
+		cmdPubSHBlocked := exec.Command(psExe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ensurePS1)
+		cmdPubSHBlocked.Env = append(os.Environ(),
+			"AGENT_HUD_DATA_DIR="+dd,
+			"AGENT_HUD_VERSION=2.0.3",
+			"AGENT_HUD_FORCE=1",
+			"AGENT_HUD_REPO_ROOT="+fakeRepo,
+			"AGENT_HUD_EXPECTED_SHA256="+exeSHA,
+		)
+		if out, err := cmdPubSHBlocked.CombinedOutput(); err == nil {
+			uPubSH()
+			t.Fatalf("Go publish.flock SH must block PS1 publish.flock EX:\n%s", string(out))
+		}
+		uPubSH()
+
+		// Concurrent PS1 EX + PS1 EX serialize cleanly with zero failures and zero residual lock/tx!
 		var wg sync.WaitGroup
 		var okCount atomic.Int32
 		for i := 0; i < 3; i++ {
@@ -364,9 +394,75 @@ func TestInstallScriptsPS1StaticAndNativeBehavior(t *testing.T) {
 			}()
 		}
 		wg.Wait()
-		if okCount.Load() == 0 {
-			t.Fatalf("expected concurrent PS1 runs to succeed cleanly")
+		if okCount.Load() != 3 {
+			t.Fatalf("expected all 3 concurrent PS1 runs to succeed cleanly, got %d/3", okCount.Load())
+		}
+		if _, err := os.Lstat(filepath.Join(binDir, "agent-hud.lock")); !os.IsNotExist(err) {
+			t.Fatalf("residual bin/agent-hud.lock left after concurrent PS1 runs")
+		}
+		if _, err := os.Lstat(filepath.Join(binDir, ".agent-hud-publish-tx.json")); !os.IsNotExist(err) {
+			t.Fatalf("residual .agent-hud-publish-tx.json left after concurrent PS1 runs")
 		}
 		_ = time.Now()
+	})
+
+	// 4. Truncated dead PID lock token & directory at bin\agent-hud.lock -> LockUnknown fail-closed with zero out-of-bounds writes!
+	t.Run("windows_lock_unknown_truncated_and_directory_fail_closed", func(t *testing.T) {
+		ddTrunc := filepath.Join(t.TempDir(), "data-trunc")
+		binTrunc := filepath.Join(ddTrunc, "bin")
+		_ = os.MkdirAll(binTrunc, 0o700)
+		truncLock := filepath.Join(binTrunc, "agent-hud.lock")
+		_ = os.WriteFile(truncLock, []byte("pid=99999999-modern-\n"), 0o600)
+		cTrunc := exec.Command(psExe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ensurePS1)
+		cTrunc.Env = append(os.Environ(),
+			"AGENT_HUD_DATA_DIR="+ddTrunc,
+			"AGENT_HUD_VERSION=2.0.3",
+			"AGENT_HUD_REPO_ROOT="+fakeRepo,
+			"AGENT_HUD_EXPECTED_SHA256="+exeSHA,
+		)
+		if out, err := cTrunc.CombinedOutput(); err == nil {
+			t.Fatalf("expected truncated dead PID token to fail closed as LockUnknown:\n%s", string(out))
+		}
+		if _, err := os.Lstat(truncLock); err != nil {
+			t.Fatalf("truncated LockUnknown lock file must be preserved untouched")
+		}
+
+		ddDir := filepath.Join(t.TempDir(), "data-dirlock")
+		lockDir := filepath.Join(ddDir, "bin", "agent-hud.lock")
+		_ = os.MkdirAll(lockDir, 0o700)
+		cDir := exec.Command(psExe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ensurePS1)
+		cDir.Env = append(os.Environ(),
+			"AGENT_HUD_DATA_DIR="+ddDir,
+			"AGENT_HUD_VERSION=2.0.3",
+			"AGENT_HUD_REPO_ROOT="+fakeRepo,
+			"AGENT_HUD_EXPECTED_SHA256="+exeSHA,
+		)
+		if out, err := cDir.CombinedOutput(); err == nil {
+			t.Fatalf("expected directory at agent-hud.lock to fail closed:\n%s", string(out))
+		}
+		ents, _ := os.ReadDir(lockDir)
+		if len(ents) != 0 {
+			t.Fatalf("ensure-binary.ps1 wrote entries inside directory agent-hud.lock: %v", ents)
+		}
+	})
+
+	// 5. scripts/install.ps1 native execution with -NoModifyPath (never touches real HKCU registry).
+	t.Run("windows_install_ps1_no_modify_path", func(t *testing.T) {
+		installPS1 := filepath.Join(root, "scripts", "install.ps1")
+		dd := filepath.Join(t.TempDir(), "data-inst")
+		cInst := exec.Command(psExe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", installPS1, "-NoModifyPath")
+		cInst.Env = append(os.Environ(),
+			"AGENT_HUD_DATA_DIR="+dd,
+			"AGENT_HUD_VERSION=2.0.3",
+			"AGENT_HUD_REPO_ROOT="+fakeRepo,
+			"AGENT_HUD_EXPECTED_SHA256="+exeSHA,
+			"AGENT_HUD_NO_MODIFY_PATH=1",
+		)
+		if out, err := cInst.CombinedOutput(); err != nil {
+			t.Fatalf("install.ps1 -NoModifyPath failed: %v\n%s", err, string(out))
+		}
+		if _, err := os.Stat(filepath.Join(dd, "bin", "agent-hud.exe")); err != nil {
+			t.Fatalf("install.ps1 did not install agent-hud.exe: %v", err)
+		}
 	})
 }

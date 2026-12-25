@@ -59,8 +59,14 @@ if ($NoModifyPath) {
     } catch {
     }
 } else {
-    & $BinPath path install
-    if ($LASTEXITCODE -ne 0) {
+    $pathExit = 0
+    try {
+        & $BinPath path install
+        $pathExit = $LASTEXITCODE
+    } catch {
+        $pathExit = 1
+    }
+    if ($pathExit -ne 0) {
         [Console]::Error.WriteLine("agent-hud: warning - PATH setup did not complete cleanly; run '$BinPath path status' for details")
     }
 }

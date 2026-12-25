@@ -379,11 +379,16 @@ fast_path_verified_up_to_date() {
       exit 1 if lc($m->{sha256} // "") ne lc($live_sha);
       my $out = "";
       if (open my $p, "-|", $bin_path, "--version") { local $/; $out = <$p> // ""; close $p; }
-      exit 1 unless $out =~ /agent-hud\s+v?([0-9]+)\.([0-9]+)\.([0-9]+)/;
-      my ($a1,$a2,$a3) = ($1+0,$2+0,$3+0);
-      exit 1 unless $want_ver =~ /^v?([0-9]+)\.([0-9]+)\.([0-9]+)$/;
-      my ($b1,$b2,$b3) = ($1+0,$2+0,$3+0);
+      exit 1 unless $out =~ /agent-hud\s+v?([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?(?:\s|$)/;
+      my ($a1,$a2,$a3,$apre) = ($1+0,$2+0,$3+0,$4 // "");
+      exit 1 unless $want_ver =~ /^v?([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$/;
+      my ($b1,$b2,$b3,$bpre) = ($1+0,$2+0,$3+0,$4 // "");
       my $cmp = ($a1 <=> $b1) || ($a2 <=> $b2) || ($a3 <=> $b3);
+      if ($cmp == 0) {
+        if ($apre ne "" && $bpre eq "") { $cmp = -1; }
+        elsif ($apre eq "" && $bpre ne "") { $cmp = 1; }
+        elsif ($apre ne $bpre) { $cmp = ($apre cmp $bpre); }
+      }
       exit($cmp >= 0 ? 0 : 1);
     ' "$META_FILE" "$live_sha" "$TARGET_BIN" "$VERSION" 2>/dev/null
     return $?
@@ -397,12 +402,12 @@ try:
     if not isinstance(m, dict) or m.get("schemaVersion") != 1 or m.get("binaryName") != "agent-hud" or str(m.get("sha256", "")).lower() != live_sha.lower():
         sys.exit(1)
     out = subprocess.check_output([bin_path, "--version"], stderr=subprocess.DEVNULL, timeout=5).decode("utf-8", "replace")
-    mm = re.search(r"agent-hud\s+v?([0-9]+)\.([0-9]+)\.([0-9]+)", out)
-    wm = re.match(r"^v?([0-9]+)\.([0-9]+)\.([0-9]+)$", want_ver)
+    mm = re.search(r"agent-hud\s+v?([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?(?:\s|$)", out)
+    wm = re.match(r"^v?([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$", want_ver)
     if not mm or not wm:
         sys.exit(1)
-    a = tuple(int(x) for x in mm.groups())
-    b = tuple(int(x) for x in wm.groups())
+    a = (int(mm.group(1)), int(mm.group(2)), int(mm.group(3)), 1 if not mm.group(4) else 0, mm.group(4) or "")
+    b = (int(wm.group(1)), int(wm.group(2)), int(wm.group(3)), 1 if not wm.group(4) else 0, wm.group(4) or "")
     sys.exit(0 if a >= b else 1)
 except Exception:
     sys.exit(1)
@@ -729,6 +734,8 @@ while (1) {
   my @est = lstat($lock_path);
   if (!@est) {
     close($pub_fh); $pub_fh = undef;
+    last if time() >= $deadline;
+    sleep(0.01);
     next;
   }
   if (-l _ || !-f _) {
@@ -773,9 +780,15 @@ while (1) {
   # LockDead
   if ($is_modern) {
     if (verify_lock_unchanged($est[0], $est[1], $eraw)) {
-      unlink($lock_path);
+      if (!unlink($lock_path) && $! != ENOENT) {
+        close($pub_fh); $pub_fh = undef;
+        fail("unlink stale modern lock $lock_path: $!");
+      }
     }
     close($pub_fh); $pub_fh = undef;
+    $last_lock_err = "publish lock contended during dead-lock reclaim";
+    last if time() >= $deadline;
+    sleep(0.02);
     next;
   }
 
@@ -787,6 +800,9 @@ while (1) {
   }
   if (!verify_lock_unchanged($est[0], $est[1], $eraw)) {
     close($pub_fh); $pub_fh = undef;
+    $last_lock_err = "publish lock replaced during legacy dead-lock reclaim";
+    last if time() >= $deadline;
+    sleep(0.02);
     next;
   }
   if (@$collected > 0) {
@@ -809,9 +825,15 @@ while (1) {
   }
   # Step (c) tight-to-delete re-verify
   if (verify_lock_unchanged($est[0], $est[1], $eraw)) {
-    unlink($lock_path);
+    if (!unlink($lock_path) && $! != ENOENT) {
+      close($pub_fh); $pub_fh = undef;
+      fail("unlink stale legacy lock $lock_path: $!");
+    }
   }
   close($pub_fh); $pub_fh = undef;
+  $last_lock_err = "publish lock contended during legacy dead-lock reclaim";
+  last if time() >= $deadline;
+  sleep(0.02);
 }
 
 fail($last_lock_err) if !$held_compat;
@@ -952,12 +974,20 @@ if ($tex) {
     if (open my $vp, "-|", $target_path, "--version") {
       local $/; $ver_out = <$vp> // ""; close $vp;
     }
-    if ($ver_out =~ /agent-hud\s+v?([0-9]+)\.([0-9]+)\.([0-9]+)/ && $target_ver =~ /^v?([0-9]+)\.([0-9]+)\.([0-9]+)$/) {
-      my ($a1,$a2,$a3,$b1,$b2,$b3) = ($1+0,$2+0,$3+0,$4+0,$5+0,$6+0);
-      my $cmp = ($a1 <=> $b1) || ($a2 <=> $b2) || ($a3 <=> $b3);
-      if ($cmp > 0 || ($cmp == 0 && lc($old_sha) eq lc($new_sha))) {
-        unlink($src_tmp);
-        exit 0;
+    if ($ver_out =~ /agent-hud\s+v?([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?(?:\s|$)/) {
+      my ($a1,$a2,$a3,$apre) = ($1+0,$2+0,$3+0,$4 // "");
+      if ($target_ver =~ /^v?([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$/) {
+        my ($b1,$b2,$b3,$bpre) = ($1+0,$2+0,$3+0,$4 // "");
+        my $cmp = ($a1 <=> $b1) || ($a2 <=> $b2) || ($a3 <=> $b3);
+        if ($cmp == 0) {
+          if ($apre ne "" && $bpre eq "") { $cmp = -1; }
+          elsif ($apre eq "" && $bpre ne "") { $cmp = 1; }
+          elsif ($apre ne $bpre) { $cmp = ($apre cmp $bpre); }
+        }
+        if ($cmp > 0 || ($cmp == 0 && lc($old_sha) eq lc($new_sha))) {
+          unlink($src_tmp);
+          exit 0;
+        }
       }
     }
   }
@@ -1370,23 +1400,57 @@ try:
 
         if is_mod:
             if verify_lock_unchanged(est.st_dev, est.st_ino, eraw):
-                os.unlink(lock_path)
+                try:
+                    os.unlink(lock_path)
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    os.close(pub_fd); pub_fd = None
+                    fail(f"unlink stale modern lock {lock_path}: {e}")
             os.close(pub_fd); pub_fd = None
+            last_err = "publish lock contended during dead-lock reclaim"
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
             continue
 
         collected = collect_gens()
         if not verify_lock_unchanged(est.st_dev, est.st_ino, eraw):
             os.close(pub_fd); pub_fd = None
+            last_err = "publish lock replaced during legacy dead-lock reclaim"
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.02)
             continue
         if collected:
             record_invalidated(collected)
         else:
             load_invalidated()
-        if os.path.lexists(tx_path):
+        tx_present = False
+        try:
+            os.lstat(tx_path)
+            tx_present = True
+        except FileNotFoundError:
+            tx_present = False
+        except OSError as e:
+            os.close(pub_fd); pub_fd = None
+            fail(f"unrecoverable publish tx: cannot inspect {tx_path}: {e}")
+        if tx_present:
+            os.close(pub_fd); pub_fd = None
             fail("unrecoverable publish tx: legacy dead lock coexists with .agent-hud-publish-tx.json")
         if verify_lock_unchanged(est.st_dev, est.st_ino, eraw):
-            os.unlink(lock_path)
+            try:
+                os.unlink(lock_path)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                os.close(pub_fd); pub_fd = None
+                fail(f"unlink stale legacy lock {lock_path}: {e}")
         os.close(pub_fd); pub_fd = None
+        last_err = "publish lock contended during legacy dead-lock reclaim"
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.02)
 
     if not held_compat:
         fail(last_err)
@@ -1497,11 +1561,11 @@ try:
         if force_flag != "1":
             try:
                 out = subprocess.check_output([target_path, "--version"], stderr=subprocess.DEVNULL, timeout=5).decode("utf-8", "replace")
-                mm = re.search(r"agent-hud\s+v?([0-9]+)\.([0-9]+)\.([0-9]+)", out)
-                wm = re.match(r"^v?([0-9]+)\.([0-9]+)\.([0-9]+)$", target_ver)
+                mm = re.search(r"agent-hud\s+v?([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?(?:\s|$)", out)
+                wm = re.match(r"^v?([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$", target_ver)
                 if mm and wm:
-                    a = tuple(int(x) for x in mm.groups())
-                    b = tuple(int(x) for x in wm.groups())
+                    a = (int(mm.group(1)), int(mm.group(2)), int(mm.group(3)), 1 if not mm.group(4) else 0, mm.group(4) or "")
+                    b = (int(wm.group(1)), int(wm.group(2)), int(wm.group(3)), 1 if not wm.group(4) else 0, wm.group(4) or "")
                     if a > b or (a == b and old_sha.lower() == new_sha.lower()):
                         os.unlink(src_tmp)
                         sys.exit(0)
