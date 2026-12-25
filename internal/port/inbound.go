@@ -725,6 +725,7 @@ type UninstallStepResult struct {
 	Message        string   `json:"message,omitempty"`
 	RestoredBackup bool     `json:"restoredBackup"`
 	AffectedPaths  []string `json:"affectedPaths"`
+	PreservedPaths []string `json:"preservedPaths"`
 }
 
 // UninstallJournalTargets freezes canonical directories and host targets for safe resume verification.
@@ -768,6 +769,9 @@ type UninstallJournalStep struct {
 	Message                 string   `json:"message,omitempty"`
 	RestoredBackup          bool     `json:"restoredBackup"`
 	AffectedPaths           []string `json:"affectedPaths"`
+	PreservedPaths          []string `json:"preservedPaths,omitempty"`
+	BinaryDeleteAttempted   bool     `json:"binaryDeleteAttempted,omitempty"`
+	BinaryRemoved           bool     `json:"binaryRemoved,omitempty"`
 	PiRestoreAction         string   `json:"piRestoreAction,omitempty"`
 	ExpectedRestoredSources []string `json:"expectedRestoredSources"`
 	ShutdownRequestID       string   `json:"shutdownRequestId,omitempty"`

@@ -252,7 +252,7 @@
   - `paths.WithUninstallPathConfigurator(pm port.PathConfigurator) UninstallCleanerOption`
   - `port.PurgeOptions` 双检查点回调与 `port.UninstallStepResult.PreservedPaths`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
 
   1. `TestSweepOrphans_TwoTierLockOrderTxGuardAndLivePIDProtection`（`sweeper_test.go`）：① 无 `<DataDir>/bin` 时绝不创建 `bin/` 或 `lifecycle-binary.flock`；② 重叠 XDG 目录验证 `L1a → L1b → L2 → L3 → Tier 2`；③ `update.flock` 忙或 `.stage-*` PID 存活或被活跃 `pendingAttempt` 引用时超 600s 也不删，释放且死 PID 后清理；④ `bin/agent-hud-publish.flock` 忙、未闭合/损坏 `.agent-hud-publish-tx.json`（不论 PID 死活）、**无事务无旧锁但 `.agent-hud-gen-invalidated.json` 损坏或为符号链接**（断言填入 `BinaryBlockReason == "unrecoverable_publish_tx"` 且零 Binary 域删除、零改写损坏文件）或稳定缺失时绝不删 `.old`/`.upd`；⑤ 稳定完整且死 PID 时清扫 `.old`/`.upd`/`.agent-hud.lock.tmp.*`。
   2. `TestUninstallPurgeBinary_DualCheckpointReinstallSameSHAGuardAndPreservedPaths`（`uninstall_cleaner_test.go` + `uninstall_cli_test.go`，共享内存 `winEnvPathStore`）：
@@ -262,26 +262,26 @@
      - 情形 D：损坏 `.agent-hud-publish-tx.json`（PID 已死）→ `purge.binary` fail-closed 返 `failed` 绝不删 `.old`/`.upd`/tx；Windows 稳定二进制锁定返 `manual_required` 同步保留二进制与 PATH。
   3. `TestUninstallPurgeCache_ActiveUpdateL2AndOrphanedUpdateFlock`（`uninstall_cleaner_test.go` + `uninstall_cli_test.go`）：① 真实活跃 Stage 1（`L2 SH → update.flock EX`）触发 `uninstall --purge-cache` 在 Phase B 域锁阶段立即返 `uninstall_in_progress`（退 `1`）留日志；② 孤立进程仅持 `update.flock EX` 无 `L2` 时 Pass 1 fail-closed 返 `failed`；③ 空闲时清理 `sync-state/update.json` 与 `update-stage/.stage-*` 并保留 `update.flock`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`go test -race -count=1 -run 'TestSweepOrphans_TwoTierLockOrder|TestUninstallPurgeBinary_DualCheckpoint|TestUninstallPurgeCache_ActiveUpdate' ./internal/adapter/outbound/storage/paths ./internal/adapter/inbound/cli`
   预期：失败——缺少 `PurgeOptions` 双检查点、`PreservedPaths`、`SnapshotManagedBinaryAndPath` 及四锁清扫逻辑。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. 扩展 `port.{UninstallJournalStep,UninstallStepResult,PurgeOptions,UninstallFileCleaner}` 与 `app/lifecycle_redact.go`。
   2. 更新 `paths/sweeper.go`、`paths/uninstall_cleaner.go` 与 `app/uninstall_service.go`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`go test -race -count=1 ./internal/adapter/outbound/storage/paths && go test -race -count=1 -run 'TestUninstall|TestCLIUninstall' ./internal/adapter/inbound/cli ./internal/app && CGO_ENABLED=0 go vet ./... && go test -count=1 . ./internal`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T04): enforce two-tier lock order in SweepOrphans and dual-checkpoint generation-safe uninstall"`
 
-红转绿记录：[执行时填写]
+红转绿记录：先行红绿。红：`SweepReport.BinaryBlockReason`、`WithUninstallPathConfigurator`、`PreservedPaths`、`BinaryDeleteAttempted`/`BinaryRemoved` 未定义。绿：`paths` 106 用例、`cli`+`app` 25 用例（含 C1–C8a/C8b 与真实旧版 v1 日志续接）、`CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...`、`CGO_ENABLED=0 go vet ./...` 与 `. ./internal` 架构守卫 2 用例全绿。
 
 ---
 

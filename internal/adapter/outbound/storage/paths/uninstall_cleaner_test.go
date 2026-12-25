@@ -1,12 +1,14 @@
 package paths_test
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -390,5 +392,317 @@ func TestPlan4ReviewSweeperTrailingSpaceRoot(t *testing.T) {
 	rep := paths.SweepOrphans(paths.SweepDirs{CacheDir: cacheSpace}, time.Now())
 	if rep.RemovedTemp != 1 {
 		t.Fatalf("expected stale tmp removed in trailing-space cache dir, got %+v", rep)
+	}
+}
+
+func deadPIDForCleanerTest(t *testing.T) int {
+	t.Helper()
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.Command("cmd", "/c", "exit", "0")
+	} else {
+		cmd = exec.Command("true")
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := cmd.Process.Pid
+	_ = cmd.Wait()
+	return pid
+}
+
+func TestUninstallPurgeBinary_DualCheckpointReinstallSameSHAGuardAndPreservedPaths(t *testing.T) {
+	newCleaner := func(env map[string]string, opts ...paths.UninstallCleanerOption) (*paths.UninstallCleaner, *paths.PathManager) {
+		pm := paths.NewPathManager(
+			paths.WithWinEnvPathStore(paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ)),
+			paths.WithDisallowRealWindowsRegistry(),
+		)
+		allOpts := append([]paths.UninstallCleanerOption{paths.WithUninstallPathConfigurator(pm)}, opts...)
+		return paths.NewUninstallCleaner(env, allOpts...), pm
+	}
+	installBin := func(t *testing.T, env map[string]string, body, genID string) string {
+		t.Helper()
+		p := paths.StableBinaryPath(env)
+		writeTestFile(t, p, body)
+		_ = os.Chmod(p, 0o755)
+		m, _ := json.Marshal(paths.ManagedBinaryMetadata{
+			SchemaVersion:   1,
+			BinaryName:      filepath.Base(p),
+			SHA256:          shaHexStr(body),
+			InstalledAtUnix: time.Now().Unix(),
+			PublishGenID:    genID,
+		})
+		writeTestFile(t, filepath.Join(filepath.Dir(p), ".agent-hud-managed.json"), string(m))
+		return p
+	}
+	freezeTargets := func(t *testing.T, c *paths.UninstallCleaner) port.UninstallJournalTargets {
+		t.Helper()
+		tgt := c.ResolveBaseTargets()
+		sha, gen, fid, pm, err := c.SnapshotManagedBinaryAndPath()
+		if err != nil {
+			t.Fatalf("SnapshotManagedBinaryAndPath: %v", err)
+		}
+		tgt.BinaryFrozen = true
+		tgt.FrozenBinarySHA256 = sha
+		tgt.FrozenBinaryPublishGenID = gen
+		tgt.FrozenBinaryFileIdentity = fid
+		tgt.FrozenPath = pm
+		return tgt
+	}
+
+	// C1: BinaryRemoved == true then reinstalled version B -> manual_required (target_reinstalled).
+	t.Run("C1_binary_removed_then_reinstalled", func(t *testing.T) {
+		env, _ := cleanerEnv(t)
+		installBin(t, env, "v1-body", "1111111111111111")
+		c, _ := newCleaner(env)
+		frozen := freezeTargets(t, c)
+		// Reinstall v2
+		binPath := installBin(t, env, "v2-body", "2222222222222222")
+		lease, _ := c.AcquireDataExclusiveLock()
+		defer lease.Release()
+		ul, _ := c.AcquirePurgeDomainLocks(true, false, false)
+		defer ul()
+		r := c.PurgeTarget("binary", port.PurgeOptions{
+			DataLease: lease, FrozenTargets: &frozen, IsResume: true, BinaryRemoved: true,
+		})
+		if r.Status != "manual_required" || !strings.Contains(r.Message, "target_reinstalled") {
+			t.Fatalf("C1 got %+v, want manual_required (target_reinstalled)", r)
+		}
+		if _, err := os.Lstat(binPath); err != nil {
+			t.Fatalf("C1 deleted reinstalled binary!")
+		}
+	})
+
+	// C2: BinaryDeleteAttempted == true && BinaryRemoved == false crash -> reinstalled SAME version SAME SHA in SAME second (both with PATH & without PATH)!
+	for _, withPath := range []bool{false, true} {
+		name := "C2_same_sha_same_sec_no_path"
+		if withPath {
+			name = "C2_same_sha_same_sec_with_path"
+		}
+		t.Run(name, func(t *testing.T) {
+			env, root := cleanerEnv(t)
+			env["SHELL"] = "/bin/zsh"
+			binPath := installBin(t, env, "same-body", "1111111111111111")
+			c, pm := newCleaner(env)
+			if withPath && runtime.GOOS != "windows" {
+				writeTestFile(t, filepath.Join(root, ".zshrc"), "# u\n")
+				if _, err := pm.InstallPath(context.Background(), env, port.PathInstallOptions{}); err != nil {
+					t.Fatalf("InstallPath: %v", err)
+				}
+			}
+			frozen := freezeTargets(t, c)
+			// Reinstall SAME body with new publishGenId in same second (even if installGenId unchanged!).
+			installBin(t, env, "same-body", "2222222222222222")
+			lease, _ := c.AcquireDataExclusiveLock()
+			defer lease.Release()
+			ul, _ := c.AcquirePurgeDomainLocks(true, false, false)
+			defer ul()
+			r := c.PurgeTarget("binary", port.PurgeOptions{
+				DataLease: lease, FrozenTargets: &frozen, IsResume: true, BinaryDeleteAttempted: true, BinaryRemoved: false,
+			})
+			if r.Status != "manual_required" || !strings.Contains(r.Message, "target_reinstalled") {
+				t.Fatalf("%s got %+v, want manual_required (target_reinstalled)", name, r)
+			}
+			if _, err := os.Lstat(binPath); err != nil {
+				t.Fatalf("%s deleted reinstalled binary!", name)
+			}
+		})
+	}
+
+	// C3: Missing FrozenBinaryPublishGenID + BinaryDeleteAttempted == true -> manual_required (target_reinstalled).
+	t.Run("C3_missing_frozen_pubgen_during_delete_attempted", func(t *testing.T) {
+		env, _ := cleanerEnv(t)
+		binPath := installBin(t, env, "legacy-body", "")
+		c, _ := newCleaner(env)
+		frozen := freezeTargets(t, c)
+		lease, _ := c.AcquireDataExclusiveLock()
+		defer lease.Release()
+		ul, _ := c.AcquirePurgeDomainLocks(true, false, false)
+		defer ul()
+		r := c.PurgeTarget("binary", port.PurgeOptions{
+			DataLease: lease, FrozenTargets: &frozen, IsResume: true, BinaryDeleteAttempted: true, BinaryRemoved: false,
+		})
+		if r.Status != "manual_required" || !strings.Contains(r.Message, "target_reinstalled") {
+			t.Fatalf("C3 got %+v, want manual_required (target_reinstalled)", r)
+		}
+		if _, err := os.Lstat(binPath); err != nil {
+			t.Fatalf("C3 deleted binary!")
+		}
+	})
+
+	// C4: Frozen with no binary (BinaryFrozen=true, FrozenBinarySHA256=""), user installed later -> manual_required!
+	t.Run("C4_frozen_absent_then_newly_installed", func(t *testing.T) {
+		env, _ := cleanerEnv(t)
+		c, _ := newCleaner(env)
+		frozen := freezeTargets(t, c)
+		binPath := installBin(t, env, "new-install", "4444444444444444")
+		lease, _ := c.AcquireDataExclusiveLock()
+		defer lease.Release()
+		ul, _ := c.AcquirePurgeDomainLocks(true, false, false)
+		defer ul()
+		r := c.PurgeTarget("binary", port.PurgeOptions{DataLease: lease, FrozenTargets: &frozen, IsResume: true})
+		if r.Status != "manual_required" || !strings.Contains(r.Message, "target_reinstalled") {
+			t.Fatalf("C4 got %+v, want manual_required (target_reinstalled)", r)
+		}
+		if _, err := os.Lstat(binPath); err != nil {
+			t.Fatalf("C4 deleted newly installed binary!")
+		}
+	})
+
+	// C5 & C7: Legacy binary without publishGenId frozen; resume after modern reinstall ("" -> G_new) or legacy reinstall ("" -> "") -> manual_required;
+	// first-time non-resume uninstall of legacy binary without publishGenId still succeeds (done)!
+	t.Run("C5_C7_legacy_no_pubgen_resume_vs_fresh_uninstall", func(t *testing.T) {
+		env, _ := cleanerEnv(t)
+		binPath := installBin(t, env, "legacy-body", "")
+		c, _ := newCleaner(env)
+		frozen := freezeTargets(t, c)
+		lease, _ := c.AcquireDataExclusiveLock()
+		defer lease.Release()
+		ul, _ := c.AcquirePurgeDomainLocks(true, false, false)
+		defer ul()
+
+		// C7: resume with "" -> "" -> manual_required
+		if r := c.PurgeTarget("binary", port.PurgeOptions{DataLease: lease, FrozenTargets: &frozen, IsResume: true}); r.Status != "manual_required" {
+			t.Fatalf("C7 resume got %+v, want manual_required", r)
+		}
+		// C5: modern reinstall "" -> G_new -> resume manual_required
+		installBin(t, env, "legacy-body", "5555555555555555")
+		if r := c.PurgeTarget("binary", port.PurgeOptions{DataLease: lease, FrozenTargets: &frozen, IsResume: true}); r.Status != "manual_required" {
+			t.Fatalf("C5 resume got %+v, want manual_required", r)
+		}
+		// Non-resume first-time uninstall of legacy binary without publishGenId -> done!
+		installBin(t, env, "legacy-body", "")
+		frozen2 := freezeTargets(t, c)
+		if r := c.PurgeTarget("binary", port.PurgeOptions{DataLease: lease, FrozenTargets: &frozen2, IsResume: false}); r.Status != "done" {
+			t.Fatalf("non-resume legacy uninstall got %+v, want done", r)
+		}
+		if _, err := os.Lstat(binPath); !os.IsNotExist(err) {
+			t.Fatalf("non-resume legacy uninstall did not delete binary")
+		}
+	})
+
+	// C8a defense-in-depth: SIGTERM self-cleaned lock replaced binary with same SHA & same G1 (new inode!) -> caught by FrozenBinaryFileIdentity!
+	t.Run("C8a_file_identity_catches_same_sha_same_gen_new_inode", func(t *testing.T) {
+		env, _ := cleanerEnv(t)
+		binPath := installBin(t, env, "same-body", "8888888888888888")
+		c, _ := newCleaner(env)
+		frozen := freezeTargets(t, c)
+		if frozen.FrozenBinaryFileIdentity == nil || !frozen.FrozenBinaryFileIdentity.Captured {
+			t.Fatalf("expected FrozenBinaryFileIdentity.Captured == true")
+		}
+		// Simulate legacy publisher replacing binPath atomically with new inode (same bytes, same G1 metadata).
+		tmpNew := binPath + ".new"
+		writeTestFile(t, tmpNew, "same-body")
+		_ = os.Rename(tmpNew, binPath)
+
+		lease, _ := c.AcquireDataExclusiveLock()
+		defer lease.Release()
+		ul, _ := c.AcquirePurgeDomainLocks(true, false, false)
+		defer ul()
+		r := c.PurgeTarget("binary", port.PurgeOptions{DataLease: lease, FrozenTargets: &frozen, IsResume: true})
+		if r.Status != "manual_required" || !strings.Contains(r.Message, "target_reinstalled") {
+			t.Fatalf("C8a file identity mismatch got %+v, want manual_required (target_reinstalled)", r)
+		}
+		if _, err := os.Lstat(binPath); err != nil {
+			t.Fatalf("C8a deleted replaced binary!")
+		}
+	})
+
+	// Scenario D: Corrupt tx (dead PID) -> fail closed (failed), preserve .old/.upd/tx; Windows locked binary preserves BOTH binary & PATH!
+	t.Run("scenario_D_corrupt_tx_and_windows_locked_preserves_path", func(t *testing.T) {
+		env, root := cleanerEnv(t)
+		env["SHELL"] = "/bin/zsh"
+		binPath := installBin(t, env, "bin-d", "dddddddddddddddd")
+		binDir := filepath.Dir(binPath)
+		c, pm := newCleaner(env)
+		if runtime.GOOS != "windows" {
+			writeTestFile(t, filepath.Join(root, ".zshrc"), "# z\n")
+			_, _ = pm.InstallPath(context.Background(), env, port.PathInstallOptions{})
+		}
+		frozen := freezeTargets(t, c)
+		deadPID := deadPIDForCleanerTest(t)
+		oldF := filepath.Join(binDir, fmt.Sprintf(".agent-hud.old.1700000000.%d.abcd.exe", deadPID))
+		txF := filepath.Join(binDir, ".agent-hud-publish-tx.json")
+		writeTestFile(t, oldF, "old")
+		writeTestFile(t, txF, "{corrupt-tx")
+
+		lease, _ := c.AcquireDataExclusiveLock()
+		defer lease.Release()
+		ul, _ := c.AcquirePurgeDomainLocks(true, false, false)
+		defer ul()
+		if r := c.PurgeTarget("binary", port.PurgeOptions{DataLease: lease, FrozenTargets: &frozen}); r.Status != "failed" {
+			t.Fatalf("corrupt tx got %+v, want failed", r)
+		}
+		for _, p := range []string{oldF, txF, binPath} {
+			if _, err := os.Lstat(p); err != nil {
+				t.Fatalf("corrupt tx deleted %s!", p)
+			}
+		}
+		_ = os.Remove(txF)
+		_ = os.Remove(oldF)
+
+		// Windows running binary locked -> manual_required, preserving BOTH binary and managed PATH!
+		errLock := errors.New("ERROR_SHARING_VIOLATION")
+		cLock, _ := newCleaner(env,
+			paths.WithRemoveFileFn(func(string) error { return errLock }),
+			paths.WithRunningExeLockedPredicate(func(err error) bool { return errors.Is(err, errLock) }),
+		)
+		rLock := cLock.PurgeTarget("binary", port.PurgeOptions{DataLease: lease, FrozenTargets: &frozen})
+		if rLock.Status != "manual_required" {
+			t.Fatalf("windows lock got %+v, want manual_required", rLock)
+		}
+		if runtime.GOOS != "windows" {
+			if _, err := os.Lstat(filepath.Join(binDir, ".agent-hud-path-managed.json")); err != nil {
+				t.Fatalf("windows lock removed .agent-hud-path-managed.json!")
+			}
+		}
+	})
+}
+
+func TestUninstallPurgeCache_ActiveUpdateL2AndOrphanedUpdateFlock(t *testing.T) {
+	env, _ := cleanerEnv(t)
+	cacheDir := paths.CacheDir(env)
+	updJSON := filepath.Join(cacheDir, "sync-state", "update.json")
+	updFlock := filepath.Join(cacheDir, "sync-state", "update.flock")
+	stageFile := filepath.Join(cacheDir, "update-stage", fmt.Sprintf(".stage-%d-1700000000-aabbccdd.arc", deadPIDForCleanerTest(t)))
+	writeTestFile(t, updJSON, `{"schemaVersion":1}`)
+	writeTestFile(t, stageFile, "arc")
+
+	c := paths.NewUninstallCleaner(env)
+	lease, err := c.AcquireDataExclusiveLock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Release()
+	targets := c.ResolveBaseTargets()
+	ul, err := c.AcquirePurgeDomainLocks(false, true, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ul()
+
+	// Orphaned update.flock blocks Pass 1!
+	uUpd, acq, err := paths.TryAcquireFileLock(updFlock)
+	if err != nil || !acq {
+		t.Fatalf("lock update.flock: %v", err)
+	}
+	if r := c.PurgeTarget("cache", port.PurgeOptions{DataLease: lease, FrozenTargets: &targets}); r.Status != "failed" {
+		uUpd()
+		t.Fatalf("expected failed on orphaned update.flock, got %+v", r)
+	}
+	uUpd()
+
+	// Idle cleans update.json and update-stage/.stage-* while preserving update.flock!
+	if r := c.PurgeTarget("cache", port.PurgeOptions{DataLease: lease, FrozenTargets: &targets}); r.Status != "done" {
+		t.Fatalf("idle purge.cache got %+v, want done", r)
+	}
+	if _, err := os.Lstat(updJSON); !os.IsNotExist(err) {
+		t.Fatalf("update.json not removed")
+	}
+	if _, err := os.Lstat(stageFile); !os.IsNotExist(err) {
+		t.Fatalf("stageFile not removed")
+	}
+	if _, err := os.Lstat(updFlock); err != nil {
+		t.Fatalf("update.flock removed!")
 	}
 }

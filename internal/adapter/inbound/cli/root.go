@@ -375,7 +375,8 @@ func NewDefaultRunnerWithOptions(env map[string]string, opts ...RunnerOption) *R
 	wireSvc := app.NewWireService(settingsStore, binPath)
 	initSvc := app.NewInitService(Version, binMgr, p.cfgStore, configSvc, settingsStore, doctorSvc)
 	initSvc.SetPathConfigurator(pathMgr)
-	cleaner := paths.NewUninstallCleaner(env, cfg.cleanerOpts...)
+	cleanerOpts := append([]paths.UninstallCleanerOption{paths.WithUninstallPathConfigurator(pathMgr)}, cfg.cleanerOpts...)
+	cleaner := paths.NewUninstallCleaner(env, cleanerOpts...)
 	uninstallSvc := app.NewUninstallService(Version, settingsStore, daemonCtrl, cleaner, binMgr)
 
 	roCache := cache.NewReadOnlyCacheStore(p.fileCache)

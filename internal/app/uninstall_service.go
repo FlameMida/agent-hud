@@ -263,7 +263,17 @@ func (s *UninstallService) Apply(ctx context.Context, req port.UninstallRequest)
 		}
 		ts := nowUnix()
 		eff := locked.eff
-		eff.ResolvedTargets = locked.targets
+		frozenT := locked.targets
+		binSHA, binPubGen, binFileID, frozenPath, snapErr := s.cleaner.SnapshotManagedBinaryAndPath()
+		if snapErr != nil {
+			return failReport("snapshot_failed", fmt.Sprintf("snapshot managed binary and path: %v", snapErr), 1, runID, false, journalPath, nil, nil)
+		}
+		frozenT.BinaryFrozen = true
+		frozenT.FrozenBinarySHA256 = binSHA
+		frozenT.FrozenBinaryPublishGenID = binPubGen
+		frozenT.FrozenBinaryFileIdentity = binFileID
+		frozenT.FrozenPath = frozenPath
+		eff.ResolvedTargets = frozenT
 		journal = port.UninstallJournal{
 			SchemaVersion: 1,
 			RunID:         runID,
@@ -580,16 +590,36 @@ func (s *UninstallService) Apply(ctx context.Context, req port.UninstallRequest)
 				return failReport("journal_write_failed", sErr.Error(), 1, journal.RunID, req.Resume, journalPath, journalStepsToResults(journal.Steps), manualFollowups)
 			}
 
-			pRes := s.cleaner.PurgeTarget(step.Target, port.PurgeOptions{
-				DataLease:         lease,
-				FrozenTargets:     &frozenTargets,
-				PreserveBackups:   preservedHostBackups,
-				PreserveWireState: preserveWireState,
-				ProtectedPaths:    protectedPaths,
-			})
+			pOpts := port.PurgeOptions{
+				DataLease:             lease,
+				FrozenTargets:         &frozenTargets,
+				PreserveBackups:       preservedHostBackups,
+				PreserveWireState:     preserveWireState,
+				ProtectedPaths:        protectedPaths,
+				IsResume:              req.Resume,
+				BinaryDeleteAttempted: step.BinaryDeleteAttempted,
+				BinaryRemoved:         step.BinaryRemoved,
+			}
+			if step.Target == "binary" {
+				pOpts.CheckpointBinaryDeleteAttempted = func() error {
+					step.BinaryDeleteAttempted = true
+					step.UpdatedAtUnix = nowUnix()
+					return saveJournal()
+				}
+				pOpts.CheckpointBinaryRemoved = func(removedPath string) error {
+					step.BinaryRemoved = true
+					step.AffectedPaths = appendUniqueStr(step.AffectedPaths, removedPath)
+					step.UpdatedAtUnix = nowUnix()
+					return saveJournal()
+				}
+			}
+			pRes := s.cleaner.PurgeTarget(step.Target, pOpts)
 			step.Status = pRes.Status
 			step.Message = pRes.Message
-			step.AffectedPaths = append([]string{}, pRes.RemovedPaths...)
+			for _, rp := range pRes.RemovedPaths {
+				step.AffectedPaths = appendUniqueStr(step.AffectedPaths, rp)
+			}
+			step.PreservedPaths = append([]string{}, pRes.PreservedPaths...)
 			step.UpdatedAtUnix = nowUnix()
 			manualFollowups = append(manualFollowups, pRes.ManualFollowups...)
 
@@ -944,6 +974,7 @@ func buildInitialJournalSteps(eff port.UninstallJournalRequest, includeDaemon bo
 			Target:                  h,
 			Status:                  "pending",
 			AffectedPaths:           []string{},
+			PreservedPaths:          []string{},
 			ExpectedRestoredSources: []string{},
 		})
 	}
@@ -954,6 +985,7 @@ func buildInitialJournalSteps(eff port.UninstallJournalRequest, includeDaemon bo
 			Target:                  "daemon",
 			Status:                  "pending",
 			AffectedPaths:           []string{},
+			PreservedPaths:          []string{},
 			ExpectedRestoredSources: []string{},
 		})
 	}
@@ -964,6 +996,7 @@ func buildInitialJournalSteps(eff port.UninstallJournalRequest, includeDaemon bo
 			Target:                  pt,
 			Status:                  "pending",
 			AffectedPaths:           []string{},
+			PreservedPaths:          []string{},
 			ExpectedRestoredSources: []string{},
 		})
 	}
@@ -977,6 +1010,10 @@ func journalStepsToResults(steps []port.UninstallJournalStep) []port.UninstallSt
 		if ap == nil {
 			ap = []string{}
 		}
+		pp := append([]string{}, st.PreservedPaths...)
+		if pp == nil {
+			pp = []string{}
+		}
 		out = append(out, port.UninstallStepResult{
 			ID:             st.ID,
 			Phase:          st.Phase,
@@ -985,6 +1022,7 @@ func journalStepsToResults(steps []port.UninstallJournalStep) []port.UninstallSt
 			Message:        st.Message,
 			RestoredBackup: st.RestoredBackup,
 			AffectedPaths:  ap,
+			PreservedPaths: pp,
 		})
 	}
 	return out
@@ -1114,6 +1152,11 @@ func diffUninstallTargets(hosts []string, want, got port.UninstallJournalTargets
 	}
 	if d := check("piPackageDir", want.PiPackageDir, got.PiPackageDir); d != "" {
 		return d
+	}
+	if want.UpdateStageDir != "" {
+		if d := check("updateStageDir", want.UpdateStageDir, got.UpdateStageDir); d != "" {
+			return d
+		}
 	}
 	for _, h := range hosts {
 		if d := check(h+".resolvedSettingsTarget", want.ResolvedHostSettingsTargets[h], got.ResolvedHostSettingsTargets[h]); d != "" {

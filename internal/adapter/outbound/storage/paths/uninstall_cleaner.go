@@ -54,22 +54,31 @@ func WithRunningExeLockedPredicate(fn func(err error) bool) UninstallCleanerOpti
 	return func(c *UninstallCleaner) { c.runningExeLocked = fn }
 }
 
+// WithUninstallPathConfigurator injects a PathConfigurator (defaults to NewPathManager()) for uninstall PATH cleanup.
+func WithUninstallPathConfigurator(pm port.PathConfigurator) UninstallCleanerOption {
+	return func(c *UninstallCleaner) { c.pathCfg = pm }
+}
+
 // UninstallCleaner manages four-lock lifecycle barriers, uninstall journals, and whitelisted Phase B purges.
 type UninstallCleaner struct {
 	env              map[string]string
 	removeFileFn     func(path string) error
 	runningExeLocked func(err error) bool
+	pathCfg          port.PathConfigurator
 }
 
 var _ port.UninstallFileCleaner = (*UninstallCleaner)(nil)
 
 // NewUninstallCleaner constructs an UninstallCleaner rooted at directories resolved from env.
 func NewUninstallCleaner(env map[string]string, opts ...UninstallCleanerOption) *UninstallCleaner {
-	c := &UninstallCleaner{env: env}
+	c := &UninstallCleaner{env: env, pathCfg: NewPathManager()}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(c)
 		}
+	}
+	if c.pathCfg == nil {
+		c.pathCfg = NewPathManager()
 	}
 	return c
 }
@@ -161,10 +170,13 @@ func (c *UninstallCleaner) ResolveBaseTargets() port.UninstallJournalTargets {
 	rawData := DataDir(c.env)
 	rawCache := CacheDir(c.env)
 	rawCfg := ConfigDir(c.env)
-	var piPkg, binPath string
+	var piPkg, binPath, updStage string
 	if strings.TrimSpace(rawData) != "" {
 		piPkg = resolve(filepath.Join(rawData, piPackageDirLeaf))
 		binPath = resolve(StableBinaryPath(c.env))
+	}
+	if strings.TrimSpace(rawCache) != "" {
+		updStage = resolve(filepath.Join(rawCache, "update-stage"))
 	}
 	sockPath := RuntimeSocketPath(c.env)
 	if sockPath != "" && !strings.HasPrefix(sockPath, `\\.\pipe\`) {
@@ -180,12 +192,57 @@ func (c *UninstallCleaner) ResolveBaseTargets() port.UninstallJournalTargets {
 		StableBinaryPath:            binPath,
 		SocketPath:                  sockPath,
 		PiPackageDir:                piPkg,
+		UpdateStageDir:              updStage,
 		HostSettings:                map[string]string{},
 		ResolvedHostSettingsTargets: map[string]string{},
 		HostHooks:                   map[string]string{},
 		ResolvedHostHooksTargets:    map[string]string{},
 		HostSkills:                  map[string]string{},
 	}
+}
+
+// SnapshotManagedBinaryAndPath performs a read-only freeze of the stable binary live SHA-256,
+// publishGenId, cross-platform OS file identity, and managed PATH manifest for uninstall journals.
+func (c *UninstallCleaner) SnapshotManagedBinaryAndPath() (binarySHA string, binaryPublishGenID string, fileID *port.FrozenFileIdentity, pathMeta *port.FrozenPathManifest, err error) {
+	dd := DataDir(c.env)
+	if strings.TrimSpace(dd) == "" {
+		return "", "", nil, nil, nil
+	}
+	binPath := StableBinaryPath(c.env)
+	if binPath != "" {
+		bfi, lErr := os.Lstat(binPath)
+		if lErr == nil {
+			if bfi.Mode()&os.ModeSymlink == 0 && bfi.Mode().IsRegular() {
+				sha, _, sErr := fileSHA256(binPath)
+				if sErr != nil {
+					return "", "", nil, nil, fmt.Errorf("hash stable binary: %w", sErr)
+				}
+				binarySHA = sha
+				fid, fErr := captureFrozenFileIdentity(binPath)
+				if fErr != nil {
+					return "", "", nil, nil, fmt.Errorf("capture binary file identity: %w", fErr)
+				}
+				fileID = fid
+				metaPath := filepath.Join(filepath.Dir(binPath), managedBinaryMetadataFile)
+				if meta, ok := readManagedMetadata(metaPath); ok &&
+					meta.BinaryName == filepath.Base(binPath) && strings.EqualFold(meta.SHA256, sha) {
+					binaryPublishGenID = meta.PublishGenID
+				}
+			}
+		} else if !errors.Is(lErr, os.ErrNotExist) {
+			return "", "", nil, nil, fmt.Errorf("stat stable binary: %w", lErr)
+		}
+	}
+	if c.pathCfg != nil {
+		pm, ok, pErr := c.pathCfg.SnapshotManagedPath(c.env)
+		if pErr != nil {
+			return "", "", nil, nil, fmt.Errorf("snapshot managed path: %w", pErr)
+		}
+		if ok {
+			pathMeta = pm
+		}
+	}
+	return binarySHA, binaryPublishGenID, fileID, pathMeta, nil
 }
 
 const piPackageDirLeaf = "pi-package"
@@ -269,6 +326,9 @@ func normalizeJournalSlices(j *port.UninstallJournal) {
 	for i := range j.Steps {
 		if j.Steps[i].AffectedPaths == nil {
 			j.Steps[i].AffectedPaths = []string{}
+		}
+		if j.Steps[i].PreservedPaths == nil {
+			j.Steps[i].PreservedPaths = []string{}
 		}
 		if j.Steps[i].ExpectedRestoredSources == nil {
 			j.Steps[i].ExpectedRestoredSources = []string{}
@@ -404,9 +464,15 @@ func (c *UninstallCleaner) InspectPurgeTargets(cwd string) port.PurgeTargetInven
 		}
 	}
 
-	// Collect external PATH binaries distinct from StableBinaryPath.
+	// Collect external PATH binaries distinct from StableBinaryPath and managed symlink.
 	goos := runtime.GOOS
 	binName := binaryNameForOS(goos)
+	managedSymlink := ""
+	if c.pathCfg != nil {
+		if pm, ok, _ := c.pathCfg.SnapshotManagedPath(c.env); ok && pm != nil {
+			managedSymlink = pm.SymlinkPath
+		}
+	}
 	pathEnv := envVal(c.env, "PATH")
 	if pathEnv == "" && goos == "windows" {
 		pathEnv = envVal(c.env, "Path")
@@ -417,6 +483,9 @@ func (c *UninstallCleaner) InspectPurgeTargets(cwd string) port.PurgeTargetInven
 			continue
 		}
 		cand := filepath.Join(entry, binName)
+		if managedSymlink != "" && samePathOrFile(cand, managedSymlink) {
+			continue
+		}
 		if !isExecutableRegularFile(cand, goos) {
 			continue
 		}
@@ -506,7 +575,7 @@ func (c *UninstallCleaner) PurgeTarget(target string, opts port.PurgeOptions) po
 	case "data_residuals":
 		return c.purgeDataResiduals(canonData, opts, protected, domainKeys, res)
 	case "binary":
-		return c.purgeBinary(canonData, opts.FrozenTargets, protected, domainKeys, res)
+		return c.purgeBinary(canonData, opts, protected, domainKeys, res)
 	default:
 		return fail(fmt.Sprintf("unknown purge target %q", target))
 	}
@@ -601,7 +670,7 @@ func (c *UninstallCleaner) purgeCache(
 	}
 
 	// Pass 1: fail-closed check of all managed subdirs, locks, and sync-state flocks before deleting.
-	for _, subName := range []string{"buckets", "hooks", "cost-state", "sessions", "sync-state"} {
+	for _, subName := range []string{"buckets", "hooks", "cost-state", "sessions", "sync-state", "update-stage"} {
 		subPath := filepath.Join(canonCache, subName)
 		if sfi, sErr := os.Lstat(subPath); sErr == nil {
 			if sfi.Mode()&os.ModeSymlink != 0 || !sfi.IsDir() {
@@ -613,6 +682,20 @@ func (c *UninstallCleaner) purgeCache(
 		} else if !errors.Is(sErr, os.ErrNotExist) {
 			res.Status = "failed"
 			res.Message = sErr.Error()
+			return res
+		}
+	}
+	stageDir := filepath.Join(canonCache, "update-stage")
+	if err := ensureNotSymlinkIfExists(stageDir); err != nil {
+		res.Status = "failed"
+		res.Message = err.Error()
+		return res
+	}
+	if frozen != nil && frozen.UpdateStageDir != "" {
+		if canonStage, sErr := ResolveCanonicalTarget(stageDir); sErr == nil &&
+			canonicalPathKey(canonStage) != canonicalPathKey(frozen.UpdateStageDir) {
+			res.Status = "failed"
+			res.Message = "frozen update-stage directory target mismatch"
 			return res
 		}
 	}
@@ -633,7 +716,7 @@ func (c *UninstallCleaner) purgeCache(
 		}
 	}
 	syncDir := filepath.Join(canonCache, "sync-state")
-	for _, flockName := range []string{"pricing.flock", "quota-agy.flock"} {
+	for _, flockName := range []string{"pricing.flock", "quota-agy.flock", "update.flock"} {
 		flPath := filepath.Join(syncDir, flockName)
 		if lfi, lErr := os.Lstat(flPath); lErr == nil {
 			if lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
@@ -657,7 +740,7 @@ func (c *UninstallCleaner) purgeCache(
 
 	// Pass 2: whitelisted pinned removal.
 	managedSubSet := map[string]struct{}{
-		"buckets": {}, "hooks": {}, "cost-state": {}, "sessions": {}, "sync-state": {},
+		"buckets": {}, "hooks": {}, "cost-state": {}, "sessions": {}, "sync-state": {}, "update-stage": {},
 	}
 	if err := cleanWhitelistedDir(canonCache, protected, now, func(name string, efi os.FileInfo) fileAction {
 		if _, isSub := managedSubSet[name]; isSub && efi.IsDir() {
@@ -769,14 +852,14 @@ func (c *UninstallCleaner) purgeCache(
 	// sync-state/
 	if isRealDir(syncDir) {
 		if err := cleanWhitelistedDir(syncDir, protected, now, func(name string, efi os.FileInfo) fileAction {
-			if name == "pricing.flock" || name == "quota-agy.flock" {
+			if name == "pricing.flock" || name == "quota-agy.flock" || name == "update.flock" {
 				return actionPreserve
 			}
 			if efi.IsDir() && reSyncStubDir.MatchString(name) {
 				return actionCleanStubDir
 			}
 			if efi.Mode().IsRegular() && (name == "pricing.json" || name == "quota-agy-last.json" ||
-				reSyncQuotaAgy.MatchString(name) || reTmpDigits.MatchString(name)) {
+				name == "update.json" || reSyncQuotaAgy.MatchString(name) || reTmpDigits.MatchString(name)) {
 				return actionRemoveFile
 			}
 			return actionPreserve
@@ -786,6 +869,21 @@ func (c *UninstallCleaner) purgeCache(
 			return res
 		}
 		removeDirIfEmpty(syncDir, domainKeys, protected)
+	}
+
+	// update-stage/
+	if isRealDir(stageDir) {
+		if err := cleanWhitelistedDir(stageDir, protected, now, func(name string, efi os.FileInfo) fileAction {
+			if efi.Mode().IsRegular() && UpdateStageFileRegex.MatchString(name) {
+				return actionRemoveFile
+			}
+			return actionPreserve
+		}, &res); err != nil {
+			res.Status = "failed"
+			res.Message = err.Error()
+			return res
+		}
+		removeDirIfEmpty(stageDir, domainKeys, protected)
 	}
 
 	if len(res.RemovedPaths) > 0 {
@@ -1032,13 +1130,27 @@ func (c *UninstallCleaner) purgeDataResiduals(
 	return res
 }
 
+func sameFrozenFileIdentity(a, b *port.FrozenFileIdentity) bool {
+	if a == nil || b == nil || !a.Captured || !b.Captured {
+		return false
+	}
+	return a.Dev == b.Dev &&
+		a.Ino == b.Ino &&
+		a.VolumeSerial == b.VolumeSerial &&
+		a.FileIndexHigh == b.FileIndexHigh &&
+		a.FileIndexLow == b.FileIndexLow &&
+		a.Size == b.Size &&
+		a.ModTimeUnixNano == b.ModTimeUnixNano
+}
+
 func (c *UninstallCleaner) purgeBinary(
 	canonData string,
-	frozen *port.UninstallJournalTargets,
+	opts port.PurgeOptions,
 	protected map[string]struct{},
 	domainKeys map[string]struct{},
 	res port.PurgeStepResult,
 ) port.PurgeStepResult {
+	frozen := opts.FrozenTargets
 	rawBin := StableBinaryPath(c.env)
 	binName := filepath.Base(rawBin)
 	rawBinDir := filepath.Join(DataDir(c.env), "bin")
@@ -1056,213 +1168,435 @@ func (c *UninstallCleaner) purgeBinary(
 		return res
 	}
 
+	binDirExists := true
 	if _, err := os.Lstat(binDir); errors.Is(err, os.ErrNotExist) {
-		res.Status = "skipped"
-		res.Message = "stable binary directory does not exist"
-		return res
-	}
-	if err := ensureNotSymlinkIfExists(binDir); err != nil {
-		res.Status = "failed"
-		res.Message = err.Error()
-		return res
-	}
-
-	bfi, err := os.Lstat(binPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		binDirExists = false
+		if frozen == nil || frozen.FrozenPath == nil {
 			res.Status = "skipped"
-			res.Message = "stable binary does not exist"
+			res.Message = "stable binary directory does not exist"
 			return res
 		}
+	} else if err != nil {
 		res.Status = "failed"
 		res.Message = err.Error()
 		return res
 	}
-	if bfi.Mode()&os.ModeSymlink != 0 || !bfi.Mode().IsRegular() {
-		res.Status = "failed"
-		res.Message = "refusing to delete non-regular or symlink stable binary"
-		return res
-	}
-	if isPathProtected(binPath, protected) {
-		res.Status = "skipped"
-		res.PreservedPaths = append(res.PreservedPaths, binPath)
-		res.Message = "stable binary is protected"
-		return res
+	if binDirExists {
+		if err := ensureNotSymlinkIfExists(binDir); err != nil {
+			res.Status = "failed"
+			res.Message = err.Error()
+			return res
+		}
 	}
 
-	// Check and acquire bin/agent-hud.lock so POSIX ensure-binary.sh cannot race with purge.binary.
+	var releasePubLock func()
+	if binDirExists {
+		unlockPub, lockErr := AcquirePublishLock(binDir, 0)
+		if lockErr != nil {
+			res.Status = "failed"
+			res.Message = fmt.Sprintf("publish lock unavailable: %v", lockErr)
+			return res
+		}
+		pubReleased := false
+		releasePubLock = func() {
+			if !pubReleased {
+				pubReleased = true
+				unlockPub()
+			}
+		}
+		defer releasePubLock()
+
+		// Step 1: Mandatory publish-tx recovery BEFORE any deletion or generation decision!
+		if recErr := RecoverInterruptedPublishTx(binDir, runtime.GOOS); recErr != nil {
+			res.Status = "failed"
+			res.Message = fmt.Sprintf("unrecoverable publish transaction: %v", recErr)
+			return res
+		}
+		if _, txErr := os.Lstat(filepath.Join(binDir, publishTxFile)); txErr == nil || !errors.Is(txErr, os.ErrNotExist) {
+			res.Status = "failed"
+			res.Message = "unclosed publish transaction prevents binary purge"
+			return res
+		}
+	}
+
+	var invSet map[string]bool
+	var root *os.Root
+	var deadOrphanUpds []string
+	var oldBinFiles []string
+	var deadLockTmps []string
 	now := time.Now()
-	lockPath := filepath.Join(binDir, "agent-hud.lock")
-	if _, lErr := os.Lstat(lockPath); lErr == nil {
-		liv, _, _, _ := checkLockLivenessAt(lockPath, now)
-		if liv != LockDead {
+
+	if binDirExists {
+		var invErr error
+		invSet, invErr = LoadInvalidatedPublishGenIDs(binDir)
+		if invErr != nil {
 			res.Status = "failed"
-			res.Message = "active or unverifiable bin/agent-hud.lock"
+			res.Message = invErr.Error()
 			return res
 		}
-	} else if !errors.Is(lErr, os.ErrNotExist) {
-		res.Status = "failed"
-		res.Message = lErr.Error()
-		return res
-	}
-	unlockBinLock, lockErr := AcquireFileLock(lockPath, 30*time.Second, 200*time.Millisecond)
-	if lockErr != nil {
-		res.Status = "failed"
-		res.Message = fmt.Sprintf("active or unverifiable bin/agent-hud.lock: %v", lockErr)
-		return res
-	}
-	binLockReleased := false
-	releaseBinLock := func() {
-		if !binLockReleased {
-			binLockReleased = true
-			unlockBinLock()
-		}
-	}
-	defer releaseBinLock()
-
-	// Conservative 4-state provenance decision:
-	// 1. Repository checkout overlap is unconditionally manual_required.
-	if IsRepoOverlapDir(canonData) {
-		res.Status = "manual_required"
-		res.Message = "data directory overlaps a source repository checkout"
-		res.PreservedPaths = append(res.PreservedPaths, binPath)
-		res.ManualFollowups = append(res.ManualFollowups,
-			fmt.Sprintf("Remove %s manually if desired (data directory overlaps a source repository checkout)", binPath))
-		return res
-	}
-
-	root, err := OpenPinnedRoot(binDir)
-	if err != nil {
-		res.Status = "failed"
-		res.Message = err.Error()
-		return res
-	}
-
-	// Re-verify binary entry and check active bootstrap staging files via the pinned root handle (fail closed).
-	pbfi, pbErr := root.Lstat(binName)
-	if pbErr != nil {
-		_ = root.Close()
-		if errors.Is(pbErr, os.ErrNotExist) {
-			res.Status = "skipped"
-			res.Message = "stable binary does not exist"
-			return res
-		}
-		res.Status = "failed"
-		res.Message = pbErr.Error()
-		return res
-	}
-	if pbfi.Mode()&os.ModeSymlink != 0 || !pbfi.Mode().IsRegular() {
-		_ = root.Close()
-		res.Status = "failed"
-		res.Message = "refusing to delete non-regular or symlink stable binary"
-		return res
-	}
-	entries, rdErr := ReadPinnedDirEntries(root)
-	if rdErr != nil {
-		_ = root.Close()
-		res.Status = "failed"
-		res.Message = fmt.Sprintf("read bin directory: %v", rdErr)
-		return res
-	}
-	for _, ent := range entries {
-		if reBootstrapStage.MatchString(ent.Name()) {
-			_ = root.Close()
+		var oErr error
+		root, oErr = OpenPinnedRoot(binDir)
+		if oErr != nil {
 			res.Status = "failed"
-			res.Message = fmt.Sprintf("active bootstrap staging file: %s", ent.Name())
+			res.Message = oErr.Error()
 			return res
+		}
+		defer func() {
+			if root != nil {
+				_ = root.Close()
+			}
+		}()
+
+		entries, rdErr := ReadPinnedDirEntries(root)
+		if rdErr != nil {
+			res.Status = "failed"
+			res.Message = fmt.Sprintf("read bin directory: %v", rdErr)
+			return res
+		}
+		for _, ent := range entries {
+			name := ent.Name()
+			if reBootstrapStage.MatchString(name) {
+				res.Status = "failed"
+				res.Message = fmt.Sprintf("active bootstrap staging file: %s", name)
+				return res
+			}
+			if ts, pid, ok := parseOldOrUpdTimestampPID(UpdateTempNameRegex, name); ok {
+				liv := pidProbeFn(pid)
+				if liv == LockAlive || (liv == LockUnknown && now.Unix()-ts < 60) {
+					res.Status = "failed"
+					res.Message = fmt.Sprintf("active publish staging file: %s", name)
+					return res
+				}
+				deadOrphanUpds = append(deadOrphanUpds, name)
+				continue
+			}
+			if OldBinaryNameRegex.MatchString(name) {
+				oldBinFiles = append(oldBinFiles, name)
+				continue
+			}
+			if pid, ok := parseLockTempPID(name); ok && pidProbeFn(pid) == LockDead {
+				deadLockTmps = append(deadLockTmps, name)
+			}
 		}
 	}
 
-	// 2. Missing, symlinked, corrupt, or SHA-mismatched provenance metadata -> manual_required.
-	//    Unexpected permission/I/O read errors -> failed.
-	metaPath := filepath.Join(binDir, managedBinaryMetadataFile)
-	provenanceOK := false
-	mfi, mErr := root.Lstat(managedBinaryMetadataFile)
-	if mErr != nil && !errors.Is(mErr, os.ErrNotExist) {
-		_ = root.Close()
-		res.Status = "failed"
-		res.Message = fmt.Sprintf("stat %s: %v", managedBinaryMetadataFile, mErr)
-		res.PreservedPaths = append(res.PreservedPaths, binPath)
-		return res
-	}
-	if mErr == nil && mfi.Mode()&os.ModeSymlink == 0 && mfi.Mode().IsRegular() {
-		rawMeta, rErr := root.ReadFile(managedBinaryMetadataFile)
-		if rErr != nil {
-			_ = root.Close()
-			res.Status = "failed"
-			res.Message = fmt.Sprintf("read %s: %v", managedBinaryMetadataFile, rErr)
-			res.PreservedPaths = append(res.PreservedPaths, binPath)
-			return res
-		}
-		var meta ManagedBinaryMetadata
-		if json.Unmarshal(rawMeta, &meta) == nil &&
-			meta.SchemaVersion == 1 &&
-			meta.BinaryName == binName &&
-			strings.TrimSpace(meta.SHA256) != "" {
+	// Step 2: Read-only live inspection of stable binary, provenance metadata, and managed PATH metadata.
+	stableExists := false
+	liveBinSHA := ""
+	var liveFileID *port.FrozenFileIdentity
+	var liveMeta ManagedBinaryMetadata
+	liveMetaValid := false
+
+	if root != nil {
+		pbfi, pbErr := root.Lstat(binName)
+		if pbErr != nil {
+			if !errors.Is(pbErr, os.ErrNotExist) {
+				res.Status = "failed"
+				res.Message = pbErr.Error()
+				return res
+			}
+		} else {
+			if pbfi.Mode()&os.ModeSymlink != 0 || !pbfi.Mode().IsRegular() {
+				res.Status = "failed"
+				res.Message = "refusing to delete non-regular or symlink stable binary"
+				return res
+			}
+			stableExists = true
 			rawBinBytes, bErr := root.ReadFile(binName)
 			if bErr != nil {
-				_ = root.Close()
 				res.Status = "failed"
 				res.Message = fmt.Sprintf("read stable binary: %v", bErr)
 				res.PreservedPaths = append(res.PreservedPaths, binPath)
 				return res
 			}
 			sum := sha256.Sum256(rawBinBytes)
-			if strings.EqualFold(strings.TrimSpace(meta.SHA256), hex.EncodeToString(sum[:])) {
-				provenanceOK = true
+			liveBinSHA = hex.EncodeToString(sum[:])
+			liveFileID, _ = captureFrozenFileIdentity(binPath)
+
+			mfi, mErr := root.Lstat(managedBinaryMetadataFile)
+			if mErr != nil && !errors.Is(mErr, os.ErrNotExist) {
+				res.Status = "failed"
+				res.Message = fmt.Sprintf("stat %s: %v", managedBinaryMetadataFile, mErr)
+				res.PreservedPaths = append(res.PreservedPaths, binPath)
+				return res
+			}
+			if mErr == nil && mfi.Mode()&os.ModeSymlink == 0 && mfi.Mode().IsRegular() {
+				rawMeta, rErr := root.ReadFile(managedBinaryMetadataFile)
+				if rErr != nil {
+					res.Status = "failed"
+					res.Message = fmt.Sprintf("read %s: %v", managedBinaryMetadataFile, rErr)
+					res.PreservedPaths = append(res.PreservedPaths, binPath)
+					return res
+				}
+				var m ManagedBinaryMetadata
+				if json.Unmarshal(rawMeta, &m) == nil &&
+					m.SchemaVersion == 1 &&
+					m.BinaryName == binName &&
+					strings.EqualFold(strings.TrimSpace(m.SHA256), liveBinSHA) {
+					liveMeta = m
+					liveMetaValid = true
+				}
 			}
 		}
 	}
-	if !provenanceOK {
-		_ = root.Close()
+
+	var livePathMeta managedPathMetadata
+	livePathMetaExists := false
+	var livePathMetaErr error
+	if binDirExists {
+		livePathMeta, livePathMetaExists, livePathMetaErr = readManagedPathMetadata(binDir)
+	}
+
+	returnTargetReinstalled := func(detail string) port.PurgeStepResult {
 		res.Status = "manual_required"
-		res.Message = "missing or mismatched managed binary provenance metadata"
-		res.PreservedPaths = append(res.PreservedPaths, binPath)
+		res.Message = "target_reinstalled: " + detail
+		if stableExists {
+			res.PreservedPaths = append(res.PreservedPaths, binPath)
+		}
+		if livePathMetaExists {
+			res.PreservedPaths = append(res.PreservedPaths, filepath.Join(binDir, managedPathMetadataFile))
+		}
 		res.ManualFollowups = append(res.ManualFollowups,
-			fmt.Sprintf("Remove %s manually (missing, corrupt, or mismatched %s)", binPath, managedBinaryMetadataFile))
+			fmt.Sprintf("Target appears reinstalled or modified during uninstall (%s); re-run a fresh uninstall if you want to remove the current installation", detail))
 		return res
 	}
 
-	// 3. Valid matching provenance and non-repo: remove binary and provenance metadata.
-	var rmErr error
-	if c.removeFileFn != nil {
-		rmErr = c.removeFileFn(binPath)
-	} else {
-		rmErr = root.Remove(binName)
+	// Unified highest-priority resume deletion guard!
+	if opts.IsResume && stableExists {
+		if frozen == nil || !frozen.BinaryFrozen || frozen.FrozenBinaryPublishGenID == "" ||
+			!liveMetaValid || liveMeta.PublishGenID == "" ||
+			invSet[liveMeta.PublishGenID] || invSet[frozen.FrozenBinaryPublishGenID] {
+			return returnTargetReinstalled("missing or invalidated publish generation authorization on resume")
+		}
 	}
-	if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-		_ = root.Close()
-		if c.isRunningExeLocked(rmErr, binPath) {
-			res.Status = "manual_required"
-			res.Message = "stable binary is locked by a running process"
+	if opts.BinaryRemoved && stableExists {
+		return returnTargetReinstalled("stable binary reappeared after BinaryRemoved checkpoint")
+	}
+	if opts.IsResume && stableExists {
+		if !strings.EqualFold(liveBinSHA, frozen.FrozenBinarySHA256) ||
+			liveMeta.PublishGenID != frozen.FrozenBinaryPublishGenID ||
+			!sameFrozenFileIdentity(frozen.FrozenBinaryFileIdentity, liveFileID) {
+			return returnTargetReinstalled("stable binary digest, publish generation, or OS file identity changed")
+		}
+	}
+	if frozen != nil && frozen.BinaryFrozen {
+		if frozen.FrozenPath == nil && livePathMetaExists {
+			return returnTargetReinstalled("managed PATH metadata appeared after initial freeze")
+		}
+		if frozen.FrozenPath != nil {
+			if livePathMetaErr != nil {
+				res.Status = "failed"
+				res.Message = fmt.Sprintf("read %s: %v", managedPathMetadataFile, livePathMetaErr)
+				return res
+			}
+			if livePathMetaExists && livePathMeta.InstallGenID != frozen.FrozenPath.InstallGenID {
+				return returnTargetReinstalled("managed PATH installGenId changed since initial freeze")
+			}
+		}
+	}
+
+	// Step 3: Branch 1 (preserve binary & PATH) vs Branch 2 (delete binary + clean PATH) vs Branch 3 (binary absent + clean PATH/residuals).
+	if stableExists {
+		if isPathProtected(binPath, protected) {
+			res.Status = "skipped"
 			res.PreservedPaths = append(res.PreservedPaths, binPath)
-			res.ManualFollowups = append(res.ManualFollowups,
-				fmt.Sprintf("Remove %s manually after stopping running agent-hud processes", binPath))
+			res.Message = "stable binary is protected"
 			return res
 		}
-		res.Status = "failed"
-		res.Message = fmt.Sprintf("remove stable binary: %v", rmErr)
-		res.PreservedPaths = append(res.PreservedPaths, binPath)
-		return res
-	}
-	res.RemovedPaths = append(res.RemovedPaths, binPath)
+		if IsRepoOverlapDir(canonData) {
+			res.Status = "manual_required"
+			res.Message = "data directory overlaps a source repository checkout"
+			res.PreservedPaths = append(res.PreservedPaths, binPath)
+			res.ManualFollowups = append(res.ManualFollowups,
+				fmt.Sprintf("Remove %s manually if desired (data directory overlaps a source repository checkout)", binPath))
+			return res
+		}
+		if !liveMetaValid {
+			res.Status = "manual_required"
+			res.Message = "missing or mismatched managed binary provenance metadata"
+			res.PreservedPaths = append(res.PreservedPaths, binPath)
+			res.ManualFollowups = append(res.ManualFollowups,
+				fmt.Sprintf("Remove %s manually (missing, corrupt, or mismatched %s)", binPath, managedBinaryMetadataFile))
+			return res
+		}
 
-	if !isPathProtected(metaPath, protected) {
-		if mRmErr := root.Remove(managedBinaryMetadataFile); mRmErr == nil {
-			res.RemovedPaths = append(res.RemovedPaths, metaPath)
-		} else if !errors.Is(mRmErr, os.ErrNotExist) {
-			res.PreservedPaths = append(res.PreservedPaths, metaPath)
+		// Dual checkpoint 1: persist delete intent BEFORE removing binary.
+		if opts.CheckpointBinaryDeleteAttempted != nil {
+			if cpErr := opts.CheckpointBinaryDeleteAttempted(); cpErr != nil {
+				res.Status = "failed"
+				res.Message = fmt.Sprintf("checkpoint binary delete intent: %v", cpErr)
+				res.PreservedPaths = append(res.PreservedPaths, binPath)
+				return res
+			}
+		}
+
+		var rmErr error
+		if c.removeFileFn != nil {
+			rmErr = c.removeFileFn(binPath)
+		} else {
+			rmErr = root.Remove(binName)
+		}
+		if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			if c.isRunningExeLocked(rmErr, binPath) {
+				// Fallback to Branch 1: preserve both binary and managed PATH!
+				res.Status = "manual_required"
+				res.Message = "stable binary is locked by a running process"
+				res.PreservedPaths = append(res.PreservedPaths, binPath)
+				res.ManualFollowups = append(res.ManualFollowups,
+					fmt.Sprintf("Remove %s manually after stopping running agent-hud processes", binPath))
+				return res
+			}
+			res.Status = "failed"
+			res.Message = fmt.Sprintf("remove stable binary: %v", rmErr)
+			res.PreservedPaths = append(res.PreservedPaths, binPath)
+			return res
+		}
+		res.RemovedPaths = append(res.RemovedPaths, binPath)
+
+		// Dual checkpoint 2: persist BinaryRemoved immediately after binary deletion!
+		if opts.CheckpointBinaryRemoved != nil {
+			if cpErr := opts.CheckpointBinaryRemoved(binPath); cpErr != nil {
+				res.Status = "failed"
+				res.Message = fmt.Sprintf("checkpoint binary removed: %v", cpErr)
+				return res
+			}
 		}
 	}
-	flockPath := filepath.Join(binDir, "lifecycle-binary.flock")
-	if _, flErr := root.Lstat("lifecycle-binary.flock"); flErr == nil {
-		res.PreservedPaths = append(res.PreservedPaths, flockPath)
-	}
-	_ = root.Close()
-	releaseBinLock()
-	removeDirIfEmpty(binDir, domainKeys, protected)
 
-	res.Status = "done"
+	// Shared post-binary cleanup (Branch 2 & Branch 3): frozen PATH, metadata, .old, dead .upd, dead .lock.tmp.
+	var frozenPath *port.FrozenPathManifest
+	if frozen != nil {
+		frozenPath = frozen.FrozenPath
+	}
+	var pathRep port.PathConfigReport
+	if frozenPath != nil && c.pathCfg != nil {
+		// Verify existing parent directories of frozen symlink and rc files are not symlinks.
+		if frozenPath.SymlinkPath != "" {
+			if pErr := ensureNotSymlinkIfExists(filepath.Dir(frozenPath.SymlinkPath)); pErr != nil {
+				res.Status = "failed"
+				res.Message = fmt.Sprintf("frozen PATH symlink parent drift: %v", pErr)
+				return res
+			}
+		}
+		for _, rce := range frozenPath.RCFiles {
+			if rce.Path != "" {
+				if pErr := ensureNotSymlinkIfExists(filepath.Dir(rce.Path)); pErr != nil {
+					res.Status = "failed"
+					res.Message = fmt.Sprintf("frozen PATH rc parent drift: %v", pErr)
+					return res
+				}
+			}
+		}
+		var pathErr error
+		pathRep, pathErr = c.pathCfg.UninstallPathForUninstall(c.env, port.PathUninstallOptions{
+			DataLease:              opts.DataLease,
+			FrozenPath:             frozenPath,
+			FrozenStableBinaryPath: binPath,
+		})
+		if pathErr != nil || pathRep.Action == "failed" {
+			// Hard I/O failure: preserve .agent-hud-path-managed.json and defer metadata/.old cleanup to --resume!
+			res.Status = "failed"
+			if pathRep.Error != "" {
+				res.Message = fmt.Sprintf("managed PATH cleanup failed: %s", pathRep.Error)
+			} else if pathErr != nil {
+				res.Message = fmt.Sprintf("managed PATH cleanup failed: %v", pathErr)
+			} else {
+				res.Message = "managed PATH cleanup failed"
+			}
+			res.PreservedPaths = append(res.PreservedPaths, pathRep.PreservedPaths...)
+			res.ManualFollowups = append(res.ManualFollowups, pathRep.ManualFollowups...)
+			return res
+		}
+		if pathRep.SymlinkAction == "removed" && pathRep.SymlinkPath != "" {
+			res.RemovedPaths = append(res.RemovedPaths, pathRep.SymlinkPath)
+		}
+		if pathRep.RCAction == "removed" {
+			res.RemovedPaths = append(res.RemovedPaths, pathRep.RCFiles...)
+		}
+		if pathRep.WindowsPathAction == "removed" && pathRep.WindowsUserPath != "" {
+			res.RemovedPaths = append(res.RemovedPaths, pathRep.WindowsUserPath)
+		}
+		res.PreservedPaths = append(res.PreservedPaths, pathRep.PreservedPaths...)
+		res.ManualFollowups = append(res.ManualFollowups, pathRep.ManualFollowups...)
+	}
+
+	lockedOld := false
+	if root != nil {
+		// Remove .agent-hud-path-managed.json, .agent-hud-managed.json, .agent-hud-gen-invalidated.json
+		for _, metaName := range []string{managedPathMetadataFile, managedBinaryMetadataFile, genInvalidatedFile} {
+			mp := filepath.Join(binDir, metaName)
+			if isPathProtected(mp, protected) {
+				continue
+			}
+			if _, sErr := root.Lstat(metaName); sErr == nil {
+				if mRmErr := root.Remove(metaName); mRmErr == nil {
+					res.RemovedPaths = append(res.RemovedPaths, mp)
+				} else if !errors.Is(mRmErr, os.ErrNotExist) {
+					res.PreservedPaths = append(res.PreservedPaths, mp)
+				}
+			}
+		}
+
+		// Clean dead orphan .upd and dead .agent-hud.lock.tmp.*
+		for _, n := range append(deadOrphanUpds, deadLockTmps...) {
+			fp := filepath.Join(binDir, n)
+			if isPathProtected(fp, protected) {
+				continue
+			}
+			if root.Remove(n) == nil {
+				res.RemovedPaths = append(res.RemovedPaths, fp)
+			}
+		}
+
+		// Clean .agent-hud.old.*.exe (Windows locked .old -> manual_required preserving it)
+		for _, n := range oldBinFiles {
+			fp := filepath.Join(binDir, n)
+			if isPathProtected(fp, protected) {
+				continue
+			}
+			if oErr := root.Remove(n); oErr == nil {
+				res.RemovedPaths = append(res.RemovedPaths, fp)
+			} else if !errors.Is(oErr, os.ErrNotExist) {
+				lockedOld = true
+				res.PreservedPaths = append(res.PreservedPaths, fp)
+				res.ManualFollowups = append(res.ManualFollowups,
+					fmt.Sprintf("Remove locked previous binary backup %s manually after closing running processes", fp))
+			}
+		}
+
+		// Record permanent OS flocks as preserved (never unlink).
+		for _, flName := range []string{"lifecycle-binary.flock", publishFlockFile} {
+			if _, flErr := root.Lstat(flName); flErr == nil {
+				res.PreservedPaths = append(res.PreservedPaths, filepath.Join(binDir, flName))
+			}
+		}
+		_ = root.Close()
+		root = nil
+	}
+
+	if releasePubLock != nil {
+		releasePubLock()
+	}
+	if binDirExists {
+		removeDirIfEmpty(binDir, domainKeys, protected)
+	}
+
+	switch {
+	case pathRep.Action == "manual_required" || lockedOld:
+		res.Status = "manual_required"
+		if pathRep.Reason != "" {
+			res.Message = pathRep.Reason
+		} else {
+			res.Message = "locked previous binary backup preserved"
+		}
+	case len(res.RemovedPaths) > 0 || pathRep.Action == "removed":
+		res.Status = "done"
+	case !stableExists && len(pathRep.PreservedPaths) == 0:
+		res.Status = "skipped"
+		res.Message = "stable binary does not exist"
+	default:
+		res.Status = "done"
+	}
 	return res
 }
 

@@ -3,21 +3,30 @@ package paths
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	orphanTempMaxAge  = 60 * time.Second
-	unknownLockMaxAge = 60 * time.Second
+	orphanTempMaxAge        = 60 * time.Second
+	unknownLockMaxAge       = 60 * time.Second
+	updateStageUnknownMaxS  = 600
+	pendingAliveLeaseSec    = 150
+	pendingUnknownLeaseSec  = 60
 )
 
 var managedCacheBuckets = []string{"git", "transcript", "workspace", "sysmem", "custom"}
 
 var reSweepWireStateLock = regexp.MustCompile(`^(claude|agy|pi|codex)(\.json)?\.lock$`)
+
+// UpdateStageFileRegex matches staged update downloads/binaries under <CacheDir>/update-stage/.
+var UpdateStageFileRegex = regexp.MustCompile(`^\.stage-([0-9]+)-([0-9]+)-[0-9a-f]{8}\.(arc|bin|exe)$`)
 
 // SweepDirs lists the managed absolute directories scanned by SweepOrphans.
 type SweepDirs struct {
@@ -26,17 +35,20 @@ type SweepDirs struct {
 	ConfigDir string
 }
 
-// SweepReport summarizes the items cleaned or skipped by SweepOrphans.
+// SweepReport summarizes the items cleaned or skipped by SweepOrphans, including structured binary-domain blocks.
 type SweepReport struct {
-	RemovedTemp  int `json:"removedTemp"`
-	RemovedLocks int `json:"removedLocks"`
-	Skipped      int `json:"skipped"`
+	RemovedTemp        int    `json:"removedTemp"`
+	RemovedLocks       int    `json:"removedLocks"`
+	Skipped            int    `json:"skipped"`
+	BinaryBlockReason  string `json:"binaryBlockReason,omitempty"`  // ""|"publish_lock_unverifiable"|"unrecoverable_publish_tx"
+	BinaryBlockMessage string `json:"binaryBlockMessage,omitempty"` // human-readable guidance for operator/doctor
 }
 
 type sweepDomainMask uint8
 
 const (
 	sweepDomainData sweepDomainMask = 1 << iota
+	sweepDomainBinary
 	sweepDomainCache
 	sweepDomainConfig
 )
@@ -119,11 +131,17 @@ func SweepOrphans(dirs SweepDirs, now time.Time) SweepReport {
 	addDomain(dirs.CacheDir, sweepDomainCache, &cacheCanon)
 	addDomain(dirs.ConfigDir, sweepDomainConfig, &configCanon)
 
+	dataBinExists := dataCanon != "" && isRealDir(filepath.Join(dataCanon, "bin"))
+
 	// Expand each root's required lock mask to also include any domain whose root is an ancestor
 	// or descendant, so nested XDG layouts cannot bypass an active exclusive lock.
+	// L1b (sweepDomainBinary) is included ONLY when <DataDir>/bin is an existing real directory.
 	for _, entry := range ordered {
 		if dataCanon != "" && pathsOverlapOrNest(entry.canonDir, dataCanon) {
 			entry.mask |= sweepDomainData
+			if dataBinExists {
+				entry.mask |= sweepDomainBinary
+			}
 		}
 		if cacheCanon != "" && pathsOverlapOrNest(entry.canonDir, cacheCanon) {
 			entry.mask |= sweepDomainCache
@@ -172,6 +190,7 @@ func SweepOrphans(dirs SweepDirs, now time.Time) SweepReport {
 				allowCacheLocks: true,
 				allowStubDirs:   true,
 			}, now, protectedReceipts, &rep)
+			sweepUpdateStageDir(entry.canonDir, now, &rep)
 
 			bucketsDir := filepath.Join(entry.canonDir, "buckets")
 			if isRealDir(bucketsDir) {
@@ -204,6 +223,9 @@ func SweepOrphans(dirs SweepDirs, now time.Time) SweepReport {
 			sweepSingleDir(filepath.Join(entry.canonDir, "backups"), sweepRule{
 				allowSettingsTmp: true,
 			}, now, protectedReceipts, &rep)
+			if dataBinExists {
+				sweepBinaryDir(entry.canonDir, now, &rep)
+			}
 		}
 
 		unlock()
@@ -212,7 +234,7 @@ func SweepOrphans(dirs SweepDirs, now time.Time) SweepReport {
 	return rep
 }
 
-// tryAcquireSweepDomainLocks acquires shared locks strictly in L1a -> L2 -> L3 order.
+// tryAcquireSweepDomainLocks acquires shared locks strictly in L1a -> L1b -> L2 -> L3 order.
 func tryAcquireSweepDomainLocks(mask sweepDomainMask, dataDir, cacheDir, configDir string) (func(), bool) {
 	var unlocks []func()
 	releaseAll := func() {
@@ -236,6 +258,10 @@ func tryAcquireSweepDomainLocks(mask sweepDomainMask, dataDir, cacheDir, configD
 		releaseAll()
 		return nil, false
 	}
+	if mask&sweepDomainBinary != 0 && !acquire(filepath.Join(dataDir, "bin", "lifecycle-binary.flock")) {
+		releaseAll()
+		return nil, false
+	}
 	if mask&sweepDomainCache != 0 && !acquire(LifecycleCacheLockPath(cacheDir)) {
 		releaseAll()
 		return nil, false
@@ -245,6 +271,224 @@ func tryAcquireSweepDomainLocks(mask sweepDomainMask, dataDir, cacheDir, configD
 		return nil, false
 	}
 	return releaseAll, true
+}
+
+func sweepUpdateStageDir(cacheCanon string, now time.Time, rep *SweepReport) {
+	stageDir := filepath.Join(cacheCanon, "update-stage")
+	if !isRealDir(stageDir) {
+		return
+	}
+	updFlock := filepath.Join(cacheCanon, "sync-state", "update.flock")
+	uUpd, acq, err := TryAcquireFileLock(updFlock)
+	if err != nil || !acq {
+		rep.Skipped++
+		return
+	}
+	defer uUpd()
+
+	protectedBases := loadActivePendingAttemptStageFiles(cacheCanon, now.Unix())
+
+	root, err := OpenPinnedRoot(stageDir)
+	if err != nil {
+		rep.Skipped++
+		return
+	}
+	defer func() { _ = root.Close() }()
+
+	entries, err := ReadPinnedDirEntries(root)
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		name := ent.Name()
+		if _, prot := protectedBases[name]; prot {
+			continue
+		}
+		m := UpdateStageFileRegex.FindStringSubmatch(name)
+		if len(m) < 3 {
+			continue
+		}
+		fi, lErr := root.Lstat(name)
+		if lErr != nil {
+			continue
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			rep.Skipped++
+			continue
+		}
+		pid, err1 := strconv.Atoi(m[1])
+		ts, err2 := strconv.ParseInt(m[2], 10, 64)
+		if err1 != nil || err2 != nil || pid <= 0 {
+			continue
+		}
+		switch pidProbeFn(pid) {
+		case LockAlive:
+			continue
+		case LockDead:
+			if root.Remove(name) == nil {
+				rep.RemovedTemp++
+			}
+		case LockUnknown:
+			if now.Unix()-ts > updateStageUnknownMaxS && now.Sub(fi.ModTime()) > time.Duration(updateStageUnknownMaxS)*time.Second {
+				if root.Remove(name) == nil {
+					rep.RemovedTemp++
+				}
+			}
+		}
+	}
+}
+
+func loadActivePendingAttemptStageFiles(cacheCanon string, nowUnix int64) map[string]struct{} {
+	syncDir := filepath.Join(cacheCanon, "sync-state")
+	if !isRealDir(syncDir) {
+		return nil
+	}
+	root, err := OpenPinnedRoot(syncDir)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = root.Close() }()
+	fi, err := root.Lstat("update.json")
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return nil
+	}
+	raw, err := root.ReadFile("update.json")
+	if err != nil {
+		return nil
+	}
+	var doc struct {
+		PendingAttempt *struct {
+			PID               int    `json:"pid"`
+			StagedArchivePath string `json:"stagedArchivePath"`
+			StagedBinPath     string `json:"stagedBinPath"`
+			CreatedAtUnix     int64  `json:"createdAtUnix"`
+		} `json:"pendingAttempt"`
+	}
+	if json.Unmarshal(raw, &doc) != nil || doc.PendingAttempt == nil {
+		return nil
+	}
+	att := doc.PendingAttempt
+	active := false
+	age := nowUnix - att.CreatedAtUnix
+	switch pidProbeFn(att.PID) {
+	case LockAlive:
+		active = age < pendingAliveLeaseSec
+	case LockUnknown:
+		active = age < pendingUnknownLeaseSec
+	case LockDead:
+		active = false
+	}
+	if !active {
+		return nil
+	}
+	out := make(map[string]struct{}, 2)
+	if att.StagedArchivePath != "" {
+		out[filepath.Base(att.StagedArchivePath)] = struct{}{}
+	}
+	if att.StagedBinPath != "" {
+		out[filepath.Base(att.StagedBinPath)] = struct{}{}
+	}
+	return out
+}
+
+func sweepBinaryDir(dataCanon string, now time.Time, rep *SweepReport) {
+	binDir := filepath.Join(dataCanon, "bin")
+	if !isRealDir(binDir) {
+		return
+	}
+	unlockPub, err := AcquirePublishLock(binDir, 50*time.Millisecond)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrPublishLockUnverifiable):
+			rep.BinaryBlockReason = "publish_lock_unverifiable"
+			rep.BinaryBlockMessage = fmt.Sprintf("unverifiable publish lock at %s; inspect and remove stale lock manually after verifying no installer/updater is running", filepath.Join(binDir, "agent-hud.lock"))
+		case errors.Is(err, ErrUnrecoverablePublishTx):
+			rep.BinaryBlockReason = "unrecoverable_publish_tx"
+			rep.BinaryBlockMessage = fmt.Sprintf("unrecoverable publish state in %s: %v", binDir, err)
+		}
+		rep.Skipped++
+		return
+	}
+	defer unlockPub()
+
+	if recErr := RecoverInterruptedPublishTx(binDir, runtime.GOOS); recErr != nil {
+		if errors.Is(recErr, ErrUnrecoverablePublishTx) {
+			rep.BinaryBlockReason = "unrecoverable_publish_tx"
+			rep.BinaryBlockMessage = fmt.Sprintf("unrecoverable publish transaction in %s: %v", binDir, recErr)
+		}
+		rep.Skipped++
+		return
+	}
+
+	root, err := OpenPinnedRoot(binDir)
+	if err != nil {
+		rep.Skipped++
+		return
+	}
+	defer func() { _ = root.Close() }()
+
+	// Never sweep .old/.upd if an open tx remains or stable binary is missing/unverified!
+	if _, txErr := root.Lstat(publishTxFile); txErr == nil || !errors.Is(txErr, os.ErrNotExist) {
+		rep.Skipped++
+		return
+	}
+	binName := binaryNameForOS(runtime.GOOS)
+	tEx, tSHA, tErr := inspectPinnedTxRegularFile(root, binName)
+	if tErr != nil || !tEx {
+		rep.Skipped++
+		return
+	}
+	meta, mEx, mErr := inspectPinnedManagedMeta(root)
+	if mErr != nil || !mEx || meta.BinaryName != binName || meta.SHA256 != tSHA {
+		rep.Skipped++
+		return
+	}
+
+	entries, err := ReadPinnedDirEntries(root)
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		name := ent.Name()
+		if strings.HasSuffix(name, ".flock") || name == "agent-hud.lock" || name == binName ||
+			name == managedBinaryMetadataFile || name == managedPathMetadataFile ||
+			name == genInvalidatedFile || name == publishTxFile {
+			continue
+		}
+		fi, lErr := root.Lstat(name)
+		if lErr != nil {
+			continue
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			rep.Skipped++
+			continue
+		}
+		if ts, pid, ok := parseOldOrUpdTimestampPID(OldBinaryNameRegex, name); ok {
+			liv := pidProbeFn(pid)
+			if liv == LockDead || (liv == LockUnknown && now.Unix()-ts >= 60) {
+				if root.Remove(name) == nil {
+					rep.RemovedTemp++
+				}
+			}
+			continue
+		}
+		if ts, pid, ok := parseOldOrUpdTimestampPID(UpdateTempNameRegex, name); ok {
+			liv := pidProbeFn(pid)
+			if liv == LockDead || (liv == LockUnknown && now.Unix()-ts >= 60) {
+				if root.Remove(name) == nil {
+					rep.RemovedTemp++
+				}
+			}
+			continue
+		}
+		if pid, ok := parseLockTempPID(name); ok {
+			if pidProbeFn(pid) == LockDead {
+				if root.Remove(name) == nil {
+					rep.RemovedTemp++
+				}
+			}
+		}
+	}
 }
 
 func loadActiveJournalReceipts(dataCanon string) map[string]struct{} {

@@ -10,8 +10,36 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/FlameMida/agent-hud/internal/port"
 	"golang.org/x/sys/windows/registry"
 )
+
+func captureFrozenFileIdentity(path string) (*port.FrozenFileIdentity, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return nil, errors.New("file identity capture requires a regular non-symlink file")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	var info syscall.ByHandleFileInformation
+	if err := syscall.GetFileInformationByHandle(syscall.Handle(f.Fd()), &info); err != nil {
+		return &port.FrozenFileIdentity{Captured: false}, nil
+	}
+	return &port.FrozenFileIdentity{
+		Captured:        true,
+		VolumeSerial:    info.VolumeSerialNumber,
+		FileIndexHigh:   info.FileIndexHigh,
+		FileIndexLow:    info.FileIndexLow,
+		Size:            fi.Size(),
+		ModTimeUnixNano: fi.ModTime().UnixNano(),
+	}, nil
+}
 
 func isHardlinkUnsupportedErr(err error) bool {
 	if err == nil || errors.Is(err, os.ErrExist) {

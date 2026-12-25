@@ -653,11 +653,16 @@ type PurgeTargetInventory struct {
 
 // PurgeOptions configures one Phase B whitelisted purge operation.
 type PurgeOptions struct {
-	DataLease         DataExclusiveLease
-	FrozenTargets     *UninstallJournalTargets
-	PreserveBackups   bool
-	PreserveWireState bool
-	ProtectedPaths    []string
+	DataLease                       DataExclusiveLease
+	FrozenTargets                   *UninstallJournalTargets
+	PreserveBackups                 bool
+	PreserveWireState               bool
+	ProtectedPaths                  []string
+	IsResume                        bool
+	BinaryDeleteAttempted           bool
+	BinaryRemoved                   bool
+	CheckpointBinaryDeleteAttempted func() error
+	CheckpointBinaryRemoved         func(removedPath string) error
 }
 
 // PurgeStepResult records the outcome of one Phase B whitelisted purge target.
@@ -675,6 +680,7 @@ type UninstallFileCleaner interface {
 	AcquireDataExclusiveLock() (DataExclusiveLease, error)
 	AcquirePurgeDomainLocks(needBinaryExclusive, needCacheExclusive, needConfigExclusive bool) (func(), error)
 	ResolveBaseTargets() UninstallJournalTargets
+	SnapshotManagedBinaryAndPath() (binarySHA string, binaryPublishGenID string, fileID *FrozenFileIdentity, pathMeta *FrozenPathManifest, err error)
 	LoadJournal() (UninstallJournal, bool, error)
 	SaveJournal(UninstallJournal) error
 	RemoveJournal() error

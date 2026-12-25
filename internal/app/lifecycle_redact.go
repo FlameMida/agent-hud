@@ -434,6 +434,7 @@ func redactUninstallJournal(j port.UninstallJournal) port.UninstallJournal {
 		for i, s := range j.Steps {
 			s.Message = layout.RedactText(s.Message)
 			s.AffectedPaths = redactStringSlicePath(s.AffectedPaths)
+			s.PreservedPaths = redactStringSlicePath(s.PreservedPaths)
 			s.ExpectedRestoredSources = copyStringSliceNonNil(s.ExpectedRestoredSources)
 			out.Steps[i] = s
 		}
@@ -484,6 +485,7 @@ func RedactUninstallReport(r port.UninstallReport) port.UninstallReport {
 		for i, s := range r.Steps {
 			s.Message = layout.RedactText(s.Message)
 			s.AffectedPaths = redactStringSlicePath(s.AffectedPaths)
+			s.PreservedPaths = redactStringSlicePath(s.PreservedPaths)
 			out.Steps[i] = s
 		}
 	}
