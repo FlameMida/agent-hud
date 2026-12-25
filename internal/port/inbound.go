@@ -168,6 +168,7 @@ type DoctorReport struct {
 	OK               bool                     `json:"ok"`
 	BinaryVersion    string                   `json:"binaryVersion"`
 	Binary           *BinaryStatus            `json:"binary,omitempty"`
+	Update           *UpdateCheck             `json:"update,omitempty"`
 	Hosts            []HostCheck              `json:"hosts"`
 	Daemon           *DaemonCheck             `json:"daemon,omitempty"`
 	ConfigValid      bool                     `json:"configValid"`
@@ -814,6 +815,69 @@ type UninstallReport struct {
 	ManualActionRequired bool                  `json:"manualActionRequired"`
 	Steps                []UninstallStepResult `json:"steps"`
 	ManualFollowups      []string              `json:"manualFollowups"`
+}
+
+// UpdateCheck summarizes read-only cached update status exposed by agent-hud doctor.
+type UpdateCheck struct {
+	Mode            string `json:"mode"`
+	Offline         bool   `json:"offline"`
+	CurrentVersion  string `json:"currentVersion"`
+	LatestVersion   string `json:"latestVersion,omitempty"`
+	UpdateAvailable bool   `json:"updateAvailable"`
+	LastCheckUnix   int64  `json:"lastCheckUnix"`
+	NextAllowedUnix int64  `json:"nextAllowedUnix"`
+	LastAction      string `json:"lastAction,omitempty"`
+	LastReason      string `json:"lastReason,omitempty"`
+	LastError       string `json:"lastError,omitempty"`
+}
+
+// PostApplyAction records one conservative post-apply reconciliation step executed by the new binary.
+type PostApplyAction struct {
+	ID      string `json:"id"` // "windows.old_cleanup"|"path.symlink"|"pi.package"|"host.<h>.skill"|"daemon.recycle"|"post_apply.exec"
+	Target  string `json:"target,omitempty"`
+	Status  string `json:"status"` // "fixed"|"skipped"|"failed"
+	Message string `json:"message,omitempty"`
+}
+
+// UpdateRequest configures one invocation of agent-hud update.
+type UpdateRequest struct {
+	Check               bool
+	Force               bool
+	Background          bool
+	PostApply           bool
+	FromVersion         string
+	ExpectedVersion     string
+	ExpectedSHA256      string
+	HostID              string
+	Offline             bool
+	ConfigPath          string
+	IsCLIExplicitConfig bool
+	CWD                 string
+	Env                 map[string]string
+}
+
+// UpdateReport is the redacted structured contract emitted by agent-hud update --json.
+type UpdateReport struct {
+	OK               bool              `json:"ok"`
+	Offline          bool              `json:"offline"`
+	Mode             string            `json:"mode"`
+	Action           string            `json:"action"` // "updated"|"up_to_date"|"update_available"|"post_applied"|"skipped"|"failed"
+	Reason           string            `json:"reason,omitempty"`
+	ErrorCode        string            `json:"errorCode,omitempty"`
+	Error            string            `json:"error,omitempty"`
+	CurrentVersion   string            `json:"currentVersion"`
+	PreviousVersion  string            `json:"previousVersion,omitempty"`
+	LatestVersion    string            `json:"latestVersion,omitempty"`
+	UpdateAvailable  bool              `json:"updateAvailable"`
+	BinaryPath       string            `json:"binaryPath,omitempty"`
+	DownloadSource   string            `json:"downloadSource,omitempty"` // "official"|"mirror"
+	NextAllowedUnix  int64             `json:"nextAllowedUnix"`
+	PostApplyActions []PostApplyAction `json:"postApplyActions"`
+}
+
+// UpdateUseCase orchestrates official-anchored self-update checks, verified downloads, atomic commits, and post-apply reconciliation.
+type UpdateUseCase interface {
+	Update(ctx context.Context, req UpdateRequest) (UpdateReport, int, error)
 }
 
 // UninstallUseCase implements read-only uninstall planning and recoverable two-phase uninstall execution.

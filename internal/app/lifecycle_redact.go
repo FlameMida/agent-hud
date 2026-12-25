@@ -492,3 +492,39 @@ func RedactUninstallReport(r port.UninstallReport) port.UninstallReport {
 	out.ManualFollowups = redactStringSliceText(r.ManualFollowups)
 	return out
 }
+
+// RedactUpdateCheck returns a display-redacted projection of an UpdateCheck summary.
+func RedactUpdateCheck(c port.UpdateCheck) port.UpdateCheck {
+	c.Mode = layout.RedactText(c.Mode)
+	c.CurrentVersion = layout.RedactText(c.CurrentVersion)
+	c.LatestVersion = layout.RedactText(c.LatestVersion)
+	c.LastAction = layout.RedactText(c.LastAction)
+	c.LastReason = layout.RedactText(c.LastReason)
+	c.LastError = layout.RedactText(c.LastError)
+	return c
+}
+
+// RedactUpdateReport returns a display-redacted projection of an UpdateReport with non-nil PostApplyActions.
+func RedactUpdateReport(r port.UpdateReport) port.UpdateReport {
+	out := r
+	out.Mode = layout.RedactText(r.Mode)
+	out.Reason = layout.RedactText(r.Reason)
+	out.ErrorCode = layout.RedactText(r.ErrorCode)
+	out.Error = layout.RedactText(r.Error)
+	out.CurrentVersion = layout.RedactText(r.CurrentVersion)
+	out.PreviousVersion = layout.RedactText(r.PreviousVersion)
+	out.LatestVersion = layout.RedactText(r.LatestVersion)
+	out.BinaryPath = redactPathStr(r.BinaryPath)
+	out.DownloadSource = layout.RedactText(r.DownloadSource)
+	if len(r.PostApplyActions) == 0 {
+		out.PostApplyActions = []port.PostApplyAction{}
+	} else {
+		out.PostApplyActions = make([]port.PostApplyAction, len(r.PostApplyActions))
+		for i, a := range r.PostApplyActions {
+			a.Target = redactPathStr(a.Target)
+			a.Message = layout.RedactText(a.Message)
+			out.PostApplyActions[i] = a
+		}
+	}
+	return out
+}

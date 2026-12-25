@@ -305,32 +305,32 @@
   - `port.{ReleaseFetcher, ArchiveVerifier, PostApplyRunner, UpdateStateStore, BackgroundUpdateTrigger, ManagedAssetReconciler, UpdateUseCase}`
   - `app.{RedactUpdateCheck, RedactUpdateReport}`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
 
   1. `TestHTTPFetcher_StrictAllowlistChecksumsConflictMirrorFallbackAndLeaseHook`（`fetcher_test.go`）：① `releases/latest` 302 到 `v2.0.3` 成功、到 `v2.0.3-rc.1`/非 `github.com`/带 userinfo 拒收；② `checksums.txt` 重定向到 `release-assets.githubusercontent.com` 放行且剥离 `Authorization`/`Cookie` 头、重定向到非白名单/`http://`/超 `1 MiB + 1` 哨兵字节/重复冲突摘要均 fail-closed 拒收；③ `DownloadArchive` 首个镜像返回 HTTP 200 篡改字节时删暂存、触发 `OnMirrorAttempt` 回调并自动切次选源通过，覆盖 `AGENT_HUD_MIRRORS=""` 禁用默认镜像与模板替换。
   2. `TestArchiveVerifierAndPostApplyRunner_SecurityGates`（`verifier_test.go`）：① 真实结构 `.tar.gz`/`.zip`（含 `LICENSE`、`README.md` 与 `agent-hud[.exe]`）通过提取与 `--version`；② 含硬链接（`TypeLink`）、符号链接、`../` 穿越、重复目标条目、`>128` 条目、超 `64 MiB + 1`、二次 SHA 失配的恶意归档均 fail-closed 清残留且 `--version` 探测函数调用次数严格为 `0`；③ `ExecPostApplyRunner` 目标为符号链接或活 SHA-256 与 `ExpectedSHA256` 失配时拒绝启动子进程。
   3. `TestUpdateStateStore_FlockSingleflightAndPendingAttemptLiveness`（`state_store_test.go`）：验证 `L2 LOCK_EX` 占用时 `TryLock` 与 `AcquireLockWithWait` 均 0ms 立即返 `port.ErrUninstallInProgress`；`update.flock` 单飞互斥与 `AcquireLockWithWait` 在短暂持有者释放后于 `maxWait` 内成功获取；`IsPendingAttemptActive` 对 `LockAlive`（`<150s` 为真、`>=150s` 为假）、`LockUnknown`（`<60s` 为真、`>=60s` 为假）、`LockDead`（恒假）严格按契约裁决。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`go test -race -count=1 ./internal/adapter/outbound/update/...`
   预期：失败——`internal/adapter/outbound/update` 包与新增端口尚未存在。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. 在 `internal/port/inbound.go`、`internal/port/outbound.go` 与 `internal/app/lifecycle_redact.go` 定义全部自更新独立端口、DTO 与脱敏函数（不修改 `BinaryInstaller`）。
   2. 实现 `internal/adapter/outbound/update/{fetcher,verifier,state_store}.go`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`go test -race -count=1 ./internal/adapter/outbound/update/... && CGO_ENABLED=0 go vet ./... && go test -count=1 . ./internal`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T05): add GitHub-anchored ReleaseFetcher, ArchiveVerifier, PostApplyRunner, and update StateStore"`
 
-红转绿记录：[执行时填写]
+红转绿记录：先行红绿。红：`internal/adapter/outbound/update` 包无非测试文件。绿：`update` 9 用例（含白名单/头剥离/哨兵/冲突摘要/恶意归档零探测/L2 0ms 退让/活性裁决）、`CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...`、`CGO_ENABLED=0 go vet ./...` 与 `. ./internal` 架构守卫 2 用例全绿。
 
 ---
 

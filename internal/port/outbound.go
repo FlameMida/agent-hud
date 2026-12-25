@@ -687,3 +687,111 @@ type UninstallFileCleaner interface {
 	InspectPurgeTargets(cwd string) PurgeTargetInventory
 	PurgeTarget(target string, opts PurgeOptions) PurgeStepResult
 }
+
+// PendingUpdateAttempt tracks an in-flight Stage 1->2 self-update attempt inside update.json.
+type PendingUpdateAttempt struct {
+	AttemptID         string `json:"attemptId"`
+	PID               int    `json:"pid"`
+	TargetVersion     string `json:"targetVersion"`
+	StagedArchivePath string `json:"stagedArchivePath,omitempty"`
+	StagedBinPath     string `json:"stagedBinPath"`
+	ExpectedBinSHA256 string `json:"expectedBinSha256"`
+	CreatedAtUnix     int64  `json:"createdAtUnix"`
+}
+
+// UpdateState persists self-update cooldown, backoff, latest observed release, and in-flight attempt state.
+type UpdateState struct {
+	SchemaVersion        int                   `json:"schemaVersion"`
+	LastCheckUnix        int64                 `json:"lastCheckUnix"`
+	LastAttemptUnix      int64                 `json:"lastAttemptUnix"`
+	LastSuccessUnix      int64                 `json:"lastSuccessUnix"`
+	NextAllowedUnix      int64                 `json:"nextAllowedUnix"`
+	FailureCount         int                   `json:"failureCount"`
+	CurrentVersion       string                `json:"currentVersion"`
+	LatestVersion        string                `json:"latestVersion,omitempty"`
+	LastInstalledVersion string                `json:"lastInstalledVersion,omitempty"`
+	LastAction           string                `json:"lastAction,omitempty"`
+	LastReason           string                `json:"lastReason,omitempty"`
+	LastError            string                `json:"lastError,omitempty"`
+	PendingAttempt       *PendingUpdateAttempt `json:"pendingAttempt,omitempty"`
+	PostApplyWarnings    []string              `json:"postApplyWarnings,omitempty"`
+}
+
+// ArchiveDownloadRequest configures one verified archive download with optional mirrors and lease-renewal hook.
+type ArchiveDownloadRequest struct {
+	Tag             string
+	Version         string
+	GOOS            string
+	GOARCH          string
+	AssetName       string
+	ExpectedSHA256  string
+	Mirrors         []string
+	MirrorFirst     bool
+	DstPath         string
+	OnMirrorAttempt func()
+}
+
+// ReleaseFetcher resolves official stable tags, fetches official checksums.txt, and downloads verified release archives.
+type ReleaseFetcher interface {
+	ResolveLatestTag(ctx context.Context) (string, error)
+	FetchChecksums(ctx context.Context, tag string) (map[string]string, error)
+	DownloadArchive(ctx context.Context, req ArchiveDownloadRequest) (downloadSource string, sha256Hex string, err error)
+}
+
+// ArchiveVerifyRequest configures safe extraction and multi-gate binary verification of a downloaded release archive.
+type ArchiveVerifyRequest struct {
+	ArchivePath       string
+	GOOS              string
+	ExpectedBinSHA256 string
+	ExpectedVersion   string
+	StageDir          string
+}
+
+// ArchiveVerifier safely extracts, verifies SHA-256, and probes --version of a downloaded release archive.
+type ArchiveVerifier interface {
+	ExtractAndVerify(ctx context.Context, req ArchiveVerifyRequest) (stagedBinPath string, err error)
+}
+
+// PostApplyRunRequest configures invoking the newly installed stable binary's --post-apply reconciliation stage.
+type PostApplyRunRequest struct {
+	BinaryPath      string
+	FromVersion     string
+	ExpectedVersion string
+	ExpectedSHA256  string
+	Env             map[string]string
+}
+
+// PostApplyRunner verifies target binary identity and invokes Stage 3 --post-apply reconciliation.
+type PostApplyRunner interface {
+	RunPostApply(ctx context.Context, req PostApplyRunRequest) ([]PostApplyAction, error)
+}
+
+// UpdateStateStore manages <CacheDir>/sync-state/update.flock singleflight locking, update.json state, and update-stage/.
+type UpdateStateStore interface {
+	TryLock() (unlock func(), acquired bool, err error)
+	AcquireLockWithWait(ctx context.Context, maxWait time.Duration) (unlock func(), acquired bool, err error)
+	LoadState() (UpdateState, bool)
+	SaveState(state UpdateState) error
+	IsPendingAttemptActive(att *PendingUpdateAttempt, nowUnix int64) bool
+	StageDir() string
+}
+
+// BackgroundUpdateRequest describes a non-blocking detached background update invocation.
+type BackgroundUpdateRequest struct {
+	ConfigPath          string
+	IsCLIExplicitConfig bool
+	CWD                 string
+	NoWorkspace         bool
+	HostID              string
+}
+
+// BackgroundUpdateTrigger spawns a detached one-shot verified update --background process without blocking render.
+type BackgroundUpdateTrigger interface {
+	TriggerUpdate(req BackgroundUpdateRequest) error
+}
+
+// ManagedAssetReconciler reconciles managed Pi package and host SKILL.md assets under generation-checked write locks.
+type ManagedAssetReconciler interface {
+	EnsureManagedPiPackageForUpdate(expected ExpectedBinaryIdentity) (PostApplyAction, error)
+	EnsureManagedSkillForUpdate(host string, expected ExpectedBinaryIdentity) (PostApplyAction, error)
+}
