@@ -188,4 +188,9 @@
 
 ## 执行记录
 
-[执行时填写：工作区与分支、偏差、任务外发现、Requirement 对账、交付方式]
+- **工作区路径**：`/Users/maverick/workspace/agent-hud/.worktrees/plan/2026-12-25-02-agy-display-and-threshold-accuracy`
+- **分支**：`plan/2026-12-25-02-agy-display-and-threshold-accuracy`（基于 `main` 提交 `3128674`）
+- **偏差**：无
+- **任务外发现**：无
+- **Requirement 对账**：[待任务完成后填写]
+- **交付方式**：[待询问门确认]
