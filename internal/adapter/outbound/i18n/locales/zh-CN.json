@@ -15,6 +15,7 @@
   "hud.mem": "内存",
   "hud.config_error_notice": "配置文件语法有误，已回退默认布局。输入 /agent-hud 修复。",
   "hud.config_undo_recovered_notice": "配置文件无效，已自动从回滚备份恢复。运行 `agent-hud doctor --fix` 可永久修复。",
+  "hud.update_available_notice": "发现新版本 v{{.Version}}，运行 `agent-hud update` 更新",
   "doctor.title": "agent-hud 环境诊断",
   "doctor.ok": "所有检查项通过。",
   "doctor.issues_found": "检测到异常项，请查看下方诊断详情。",
@@ -22,6 +23,10 @@
   "doctor.pi_legacy_npm_notice": "检测到 Pi 配置中存在失效的 npm:agent-hud 条目，请运行 `agent-hud doctor --fix --host pi` 离线迁移。",
   "doctor.daemon_mismatch_notice": "伴生 Daemon 版本不一致（运行中 {{.Running}}，当前二进制 {{.Binary}}），请运行 `agent-hud doctor --fix` 安全重启。",
   "doctor.fix_summary": "修复完成：已修复 {{.Fixed}} 项，跳过 {{.Skipped}} 项，失败 {{.Failed}} 项。",
+  "doctor.path_status": "受管 PATH 状态：{{.Status}}",
+  "doctor.publish_lock_warning": "发布锁警告：{{.Warning}}",
+  "doctor.update_available": "发现新版本 v{{.Latest}}（当前 {{.Current}}），运行 `agent-hud update` 更新。",
+  "doctor.update_up_to_date": "已是最新版本（{{.Current}}）。",
   "wire.conflict": "检测到 {{.Host}} 已有第三方 statusLine 配置；如需备份并替换，请附加 --replace。",
   "wire.wired": "已将 {{.Host}} 状态栏绑定至 {{.Binary}}。",
   "wire.unwired": "已解除 {{.Host}} 状态栏绑定。",
@@ -297,5 +302,11 @@
   "sync.status.updated": "已更新",
   "sync.status.skipped": "已跳过",
   "sync.status.offline": "离线模式（已禁用后台同步）",
-  "sync.status.failed": "同步失败"
+  "sync.status.failed": "同步失败",
+  "path.status.configured": "PATH 已接入",
+  "path.status.missing": "PATH 未接入",
+  "update.status.updated": "已更新",
+  "update.status.up_to_date": "已是最新",
+  "update.status.skipped": "已跳过",
+  "update.status.failed": "更新失败"
 }

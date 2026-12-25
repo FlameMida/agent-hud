@@ -174,7 +174,11 @@ test("Phase 3: below/above 槽位留白策略与共享在线 Daemon 下双窗口
     mkdirSync(cfgDir, { recursive: true });
     writeFileSync(
       join(cfgDir, "config.jsonc"),
-      JSON.stringify({ theme: { name: "capsule" } }),
+      JSON.stringify({
+        theme: { name: "capsule" },
+        pricing: { autoRefresh: false },
+        update: { mode: "off" },
+      }),
       "utf8",
     );
 
@@ -248,6 +252,8 @@ test("Phase 3: below/above 槽位留白策略与共享在线 Daemon 下双窗口
         join(cfgDir, "config.jsonc"),
         JSON.stringify({
           theme: { name: "capsule" },
+          pricing: { autoRefresh: false },
+          update: { mode: "off" },
           layout: { paddingTop: 1 },
         }),
         "utf8",
@@ -277,6 +283,8 @@ test("Phase 3: below/above 槽位留白策略与共享在线 Daemon 下双窗口
         join(cfgDir, "config.jsonc"),
         JSON.stringify({
           theme: { name: "capsule" },
+          pricing: { autoRefresh: false },
+          update: { mode: "off" },
           layout: { paddingTop: 1 },
           hostOverrides: { pi: { layout: { paddingTop: 1 } } },
         }),

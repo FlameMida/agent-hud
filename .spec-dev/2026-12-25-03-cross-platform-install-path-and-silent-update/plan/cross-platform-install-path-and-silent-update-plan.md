@@ -410,7 +410,7 @@
   - `sync.NewBackgroundUpdateTrigger(trustedExePath string, env map[string]string) *BackgroundUpdateTrigger`
   - `RenderService.SetUpdateSupport(...)` 与统一防漂移后台触发 / `notify` 低优先级 Notice
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
 
   1. `TestTrustedTriggers_RejectDriftSymlinkBareNameAndPassHostCWD`（`update_bg_trigger_test.go`）：① 空路径、相对路径或裸名 `"agent-hud"` 在 `BackgroundTrigger`（sync）与 `BackgroundUpdateTrigger`（update）均零启动；② 初始化绑定合法可执行文件后，将同路径替换为另一文件或符号链接 → **sync 与 update 两个触发器均因身份/摘要漂移拒绝启动（零执行替换文件）**；③ 正常情况下脱离拉起并捕获精确 argv：`update --background --host claude --cwd=`（`NoWorkspace=true`）、保留含尾随空格 CWD、仅 `IsCLIExplicitConfig==true` 时传 `--config`；④ 验证 `buildRenderPipeline` 默认在 `.test`/`.test.exe` 测试二进制下向双触发器传 `""` 静默禁用，杜绝 `go test` 脱离拉起测试子进程。
   2. `TestRenderService_TrustedTriggerDebounceAutoSilenceAndNotifyPrecedence`（`render_update_test.go`）：
@@ -418,27 +418,27 @@
      - `update.json` 含 `latestVersion="2.0.3"`、当前 `"2.0.2"`：① `mode="auto"` → 输出无任何 Notice 行；② `mode="notify"` 正常配置 → `LayoutIR.Notice` 含本地化 `v2.0.3` 与 `agent-hud update` 且 `HudHasNotice == true`；③ `mode="notify"` 且存在 `ErrConfigRecoveredFromUndo` → 保留配置恢复告警不被更新提示覆盖；
      - MCP `PrepareRender` 丢弃未 `Commit` 时零触发、`Commit` 后才触发；`ReadOnly=true`、离线、`hostOverrides.<h>.behavior.offline=true`、`dev` 构建、IPC 非默认 `ConfigPath` 或命中冷却均零触发。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`go test -race -count=1 -run 'TestTrustedTriggers_|TestRenderService_TrustedTriggerDebounce' ./internal/adapter/outbound/sync ./internal/app`
   预期：失败——缺少 `TrustedExecutableIdentity`、`BackgroundUpdateTrigger` 与 `RenderService.SetUpdateSupport`。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. 创建 `internal/adapter/outbound/sync/trusted_exe.go` 与 `update_bg_trigger.go`，改造 `bg_trigger.go` 统一接入身份复验。
   2. 更新 `internal/app/render_service.go`、`internal/adapter/inbound/cli/root.go`（`buildRenderPipeline` 统一用 `os.Executable()` 装配 `syncTrigger` 与 `updateTrigger`，默认 `.test`/`.test.exe` 传 `""` 禁用）与 `adapters/pi/__tests__/{v2_activity_and_restart,daemon_ipc_e2e}.test.ts`。
   3. 同步更新 5 个 `internal/adapter/outbound/i18n/locales/*.json` 文件并跑完整 `i18n` 语种对齐测试包。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`go test -race -count=1 ./internal/adapter/outbound/sync ./internal/adapter/outbound/i18n && go test -race -count=1 -run 'TestRenderService_TrustedTriggerDebounce' ./internal/app && node --test adapters/pi/__tests__/daemon_ipc_e2e.test.ts adapters/pi/__tests__/v2_activity_and_restart.test.ts && CGO_ENABLED=0 go vet ./... && go test -count=1 . ./internal`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T07): unify trusted-exe identity across sync/update triggers, add 60s debounce, notify notice, and 5 locales"`
 
-红转绿记录：[执行时填写]
+红转绿记录：先行红绿。红：`syncadapter.NewBackgroundUpdateTrigger`、`syncadapter.ResolveCurrentTrustedExecutable` 与 `RenderService.SetUpdateSupport` 未定义。绿：`sync`+`i18n` 19 用例、`app` 13 用例、`cli` `TestBuildRenderPipeline_DisablesBackgroundTriggersUnderGoTest` 1 用例、Pi E2E 6 用例、`CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...`、`CGO_ENABLED=0 go vet ./...` 与 `. ./internal` 架构守卫 2 用例全绿。
 
 ---
 

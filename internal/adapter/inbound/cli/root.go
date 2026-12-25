@@ -99,6 +99,12 @@ type runnerOptions struct {
 	binaryOpts        []paths.BinaryOption
 	cleanerOpts       []paths.UninstallCleanerOption
 	updateFetcherOpts []updateadapter.FetcherOption
+	trustedExePath    string
+}
+
+// WithTrustedExecutablePath overrides the startup executable path captured by background sync and update triggers.
+func WithTrustedExecutablePath(exePath string) RunnerOption {
+	return func(o *runnerOptions) { o.trustedExePath = exePath }
 }
 
 // WithUpdateFetcherOptions appends FetcherOption overrides for HTTPFetcher constructed by NewDefaultRunnerWithOptions.
@@ -146,6 +152,9 @@ type renderPipeline struct {
 	quotaSnap         *cache.QuotaSnapshotStore
 	sessionSnap       port.SessionSnapshotStore
 	hookStore         *cache.HookEventStore
+	updStateStore     *updateadapter.StateStore
+	syncTrigger       *syncadapter.BackgroundTrigger
+	updateTrigger     *syncadapter.BackgroundUpdateTrigger
 	collectors        []port.Collector
 	renderSvc         *app.RenderService
 	builder           *layout.Builder
@@ -161,7 +170,7 @@ type renderPipeline struct {
 // buildRenderPipeline is the unified render assembly shared by NewDefaultRunner and newFastRenderRunner.
 // When longLived is true (daemon/mcp), it performs startup orphan sweeping and mounts SWRCoordinator,
 // AsyncCommitQueue, AsyncSessionSnapshotStore, and non-blocking in-memory CostLedger hot-path updates.
-func buildRenderPipeline(env map[string]string, singleHost string, longLived bool) *renderPipeline {
+func buildRenderPipeline(env map[string]string, singleHost string, longLived bool, trustedExeOverride ...string) *renderPipeline {
 	hosts := make(map[string]port.HostNormalizer, 4)
 	switch strings.ToLower(strings.TrimSpace(singleHost)) {
 	case "claude":
@@ -205,7 +214,14 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 	quotaSnap := cache.NewQuotaSnapshotStore(cacheDir, quotaSnapshotTTL)
 	hookStore := cache.NewHookEventStore(cacheDir)
 	diskSessionSnap := cache.NewSessionSnapshotStore(cacheDir)
-	syncTrigger := syncadapter.NewBackgroundTrigger(paths.StableBinaryPath(env), env)
+	exeOverride := ""
+	if len(trustedExeOverride) > 0 {
+		exeOverride = trustedExeOverride[0]
+	}
+	trustedExe := syncadapter.ResolveCurrentTrustedExecutable(exeOverride, os.Executable)
+	syncTrigger := syncadapter.NewBackgroundTrigger(trustedExe, env)
+	updateTrigger := syncadapter.NewBackgroundUpdateTrigger(trustedExe, env)
+	updStateStore := updateadapter.NewStateStore(cacheDir)
 	var sessionSnap port.SessionSnapshotStore = diskSessionSnap
 	var swrFlusher port.Flusher
 	var queueFlushers []port.Flusher
@@ -254,6 +270,7 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 		renderSvc.SetSWRCoordinator(swr)
 		renderSvc.SetCostResolver(costResolver)
 		renderSvc.SetSyncTrigger(syncTrigger)
+		renderSvc.SetUpdateSupport(Version, updStateStore, updateTrigger)
 		renderSvc.SetCommitQueue(commitQueue)
 		renderSvc.SetStagingFactory(stagingFactory)
 		renderSvc.SetPersistenceErrorRecorder(persistenceTracker)
@@ -268,6 +285,9 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 			quotaSnap:         quotaSnap,
 			sessionSnap:       sessionSnap,
 			hookStore:         hookStore,
+			updStateStore:     updStateStore,
+			syncTrigger:       syncTrigger,
+			updateTrigger:     updateTrigger,
 			collectors:        collectors,
 			renderSvc:         renderSvc,
 			builder:           builder,
@@ -288,6 +308,7 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 	renderSvc.SetHookEventStore(hookStore)
 	renderSvc.SetCostResolver(costResolver)
 	renderSvc.SetSyncTrigger(syncTrigger)
+	renderSvc.SetUpdateSupport(Version, updStateStore, updateTrigger)
 	renderSvc.SetStagingFactory(stagingFactory)
 
 	return &renderPipeline{
@@ -300,6 +321,9 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 		quotaSnap:      quotaSnap,
 		sessionSnap:    sessionSnap,
 		hookStore:      hookStore,
+		updStateStore:  updStateStore,
+		syncTrigger:    syncTrigger,
+		updateTrigger:  updateTrigger,
 		collectors:     collectors,
 		renderSvc:      renderSvc,
 		builder:        builder,
@@ -328,7 +352,7 @@ func NewDefaultRunnerWithOptions(env map[string]string, opts ...RunnerOption) *R
 		}
 	}
 
-	p := buildRenderPipeline(env, "", false)
+	p := buildRenderPipeline(env, "", false, cfg.trustedExePath)
 	binPath := paths.StableBinaryPath(env)
 	settingsStore := settings.NewJSONSettingsStore(
 		settings.WithEnv(env),
@@ -414,7 +438,10 @@ func NewDefaultRunnerWithOptions(env map[string]string, opts ...RunnerOption) *R
 	updFetcher := updateadapter.NewHTTPFetcher(cfg.updateFetcherOpts...)
 	updVerifier := updateadapter.NewArchiveVerifier()
 	updPostApply := updateadapter.NewPostApplyRunner()
-	updStateStore := updateadapter.NewStateStore(cacheDir)
+	updStateStore := p.updStateStore
+	if updStateStore == nil {
+		updStateStore = updateadapter.NewStateStore(cacheDir)
+	}
 	updateSvc := app.NewUpdateService(
 		Version,
 		p.cfgStore,

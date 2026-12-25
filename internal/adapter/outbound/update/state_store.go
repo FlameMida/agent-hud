@@ -62,6 +62,14 @@ func (s *StateStore) statePath() string {
 	return filepath.Join(s.syncDir(), updateStateName)
 }
 
+// StatePath returns the absolute path of <cacheDir>/sync-state/update.json for lock-free stat caching.
+func (s *StateStore) StatePath() string {
+	if s == nil || s.cacheDir == "" {
+		return ""
+	}
+	return s.statePath()
+}
+
 func (s *StateStore) flockPath() string {
 	return filepath.Join(s.syncDir(), updateFlockName)
 }
