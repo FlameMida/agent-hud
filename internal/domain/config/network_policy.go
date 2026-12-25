@@ -7,6 +7,9 @@ type EffectiveNetworkPolicy struct {
 	Offline            bool   `json:"offline"`
 	PricingAutoRefresh bool   `json:"pricingAutoRefresh"`
 	AgyAutoSync        bool   `json:"agyAutoSync"`
+	UpdateCheck        bool   `json:"updateCheck"`
+	UpdateAutoApply    bool   `json:"updateAutoApply"`
+	UpdateMode         string `json:"updateMode"`
 	Reason             string `json:"reason,omitempty"`
 }
 
@@ -36,12 +39,25 @@ func hostOverrideOf(p Profile, hostID string) Profile {
 func boolPtrTrue(p *bool) bool  { return p != nil && *p }
 func boolPtrFalse(p *bool) bool { return p != nil && !*p }
 
+func resolveEffectiveUpdateMode(global, workspace Profile) string {
+	eff := global.UpdateModeValue()
+	if wsMode := strings.TrimSpace(workspace.Update.Mode); wsMode != "" {
+		switch wsMode {
+		case "auto", "notify", "off":
+			if updateModeRank(wsMode) > updateModeRank(eff) {
+				eff = wsMode
+			}
+		}
+	}
+	return eff
+}
+
 // ResolveEffectiveNetworkPolicy computes the effective fail-closed network policy from global
 // and workspace profiles, host override, environment, explicit request offline flag, and any load error.
 //
 // Invariants:
 //   - Any loadErr != nil (including ErrWorkspaceConfigInvalid, ErrConfigRecoveredFromUndo,
-//     or os.ErrNotExist on explicit --config) forces Offline=true (zero HTTP, zero agy sync).
+//     or os.ErrNotExist on explicit --config) forces Offline=true (zero HTTP, zero agy sync, zero updates).
 //   - Tightening is strictly monotonic across env, request, global root, global hostOverride,
 //     workspace root, and workspace hostOverride: a workspace can NEVER relax a global restriction.
 func ResolveEffectiveNetworkPolicy(global, workspace Profile, hostID string, env map[string]string, reqOffline bool, loadErr error) EffectiveNetworkPolicy {
@@ -50,12 +66,16 @@ func ResolveEffectiveNetworkPolicy(global, workspace Profile, hostID string, env
 			Offline:            true,
 			PricingAutoRefresh: false,
 			AgyAutoSync:        false,
+			UpdateCheck:        false,
+			UpdateAutoApply:    false,
+			UpdateMode:         "off",
 			Reason:             "config_error_fail_closed",
 		}
 	}
 
 	gHost := hostOverrideOf(global, hostID)
 	wHost := hostOverrideOf(workspace, hostID)
+	effUpdateMode := resolveEffectiveUpdateMode(global, workspace)
 
 	var offlineReason string
 	switch {
@@ -73,6 +93,9 @@ func ResolveEffectiveNetworkPolicy(global, workspace Profile, hostID string, env
 			Offline:            true,
 			PricingAutoRefresh: false,
 			AgyAutoSync:        false,
+			UpdateCheck:        false,
+			UpdateAutoApply:    false,
+			UpdateMode:         effUpdateMode,
 			Reason:             offlineReason,
 		}
 	}
@@ -91,5 +114,8 @@ func ResolveEffectiveNetworkPolicy(global, workspace Profile, hostID string, env
 		Offline:            false,
 		PricingAutoRefresh: pricingAllow,
 		AgyAutoSync:        agyAllow,
+		UpdateCheck:        effUpdateMode != "off",
+		UpdateAutoApply:    effUpdateMode == "auto",
+		UpdateMode:         effUpdateMode,
 	}
 }

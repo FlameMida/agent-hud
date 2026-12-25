@@ -248,6 +248,24 @@ func validateProfileRecursive(p Profile, targetProject bool, inHostOverride bool
 		}
 	}
 
+	// Update (top-level only; forbidden inside hostOverrides)
+	if inHostOverride && (p.Update.Mode != "" || p.Update.CheckIntervalHours != nil) {
+		return fmt.Errorf("%supdate is not allowed inside hostOverrides", prefix)
+	}
+	if p.Update.Mode != "" {
+		switch p.Update.Mode {
+		case "auto", "notify", "off":
+		default:
+			return fmt.Errorf("invalid %supdate.mode %q (expected auto, notify, or off)", prefix, p.Update.Mode)
+		}
+	}
+	if p.Update.CheckIntervalHours != nil {
+		h := *p.Update.CheckIntervalHours
+		if h < 1 || h > 168 {
+			return fmt.Errorf("%supdate.checkIntervalHours must be integer 1..168", prefix)
+		}
+	}
+
 	// CustomSegments
 	if len(p.CustomSegments) > 0 {
 		if targetProject {
@@ -441,8 +459,8 @@ func isKnownPath(parts []string) bool {
 			return true
 		}
 		if len(parts) >= 3 && parts[1] != "" {
-			// Disallow self-nesting hostOverrides inside hostOverrides.
-			if parts[2] == "hostOverrides" {
+			// Disallow self-nesting hostOverrides and update inside hostOverrides.
+			if parts[2] == "hostOverrides" || parts[2] == "update" {
 				return false
 			}
 			return isKnownPath(parts[2:])
@@ -522,6 +540,11 @@ func isKnownPath(parts []string) bool {
 			return true
 		}
 		return false
+	case "update":
+		if len(parts) == 2 && (parts[1] == "mode" || parts[1] == "checkIntervalHours") {
+			return true
+		}
+		return false
 	case "customSegments":
 		if len(parts) == 2 && parts[1] != "" {
 			return true
@@ -540,6 +563,9 @@ func validatePartsAndCoerce(parts []string, raw string) (any, error) {
 	if parts[0] == "hostOverrides" && len(parts) >= 3 {
 		if parts[2] == "hostOverrides" {
 			return nil, fmt.Errorf("nested hostOverrides is not allowed: %q", strings.Join(parts, "."))
+		}
+		if parts[2] == "update" {
+			return nil, fmt.Errorf("update configuration is not allowed inside hostOverrides: %q", strings.Join(parts, "."))
 		}
 		return validatePartsAndCoerce(parts[2:], raw)
 	}
@@ -831,6 +857,25 @@ func validatePartsAndCoerce(parts []string, raw string) (any, error) {
 				n, err := strconv.Atoi(raw)
 				if err != nil || n < 60 || n > 120 {
 					return nil, fmt.Errorf("quota.agySyncCooldownSec must be integer 60..120")
+				}
+				return n, nil
+			}
+		}
+
+	case "update":
+		if len(parts) == 2 {
+			switch parts[1] {
+			case "mode":
+				switch raw {
+				case "auto", "notify", "off":
+					return raw, nil
+				default:
+					return nil, fmt.Errorf("invalid update.mode %q (expected auto, notify, or off)", raw)
+				}
+			case "checkIntervalHours":
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 1 || n > 168 {
+					return nil, fmt.Errorf("update.checkIntervalHours must be integer 1..168")
 				}
 				return n, nil
 			}

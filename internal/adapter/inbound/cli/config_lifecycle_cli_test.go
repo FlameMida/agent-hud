@@ -642,3 +642,59 @@ func TestCLINonTTYSetupConfigPreservedWithHeadlessInspect(t *testing.T) {
 		t.Fatalf("invalid inspect JSON: err=%v rep=%+v", err, rep)
 	}
 }
+
+func TestCLIConfigApply_UpdatePatchJSONNativeIntStringRejectAndHostOverride(t *testing.T) {
+	ctx := context.Background()
+	env, _, _ := isolatedConfigEnv(t)
+
+	// 1. Native JSON integer succeeds and config inspect reads back 48.
+	var out, errBuf bytes.Buffer
+	code := cli.Run(ctx, []string{
+		"config", "apply",
+		"--patch-json", `{"set":{"update.checkIntervalHours":48,"update.mode":"notify"}}`,
+		"--json",
+	}, nil, &out, &errBuf, env)
+	if code != 0 {
+		t.Fatalf("valid update patch-json exit=%d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(ctx, []string{"config", "inspect", "--json"}, nil, &out, &errBuf, env)
+	if code != 0 {
+		t.Fatalf("config inspect exit=%d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+	var insp port.ConfigInspectReport
+	if err := json.Unmarshal(out.Bytes(), &insp); err != nil {
+		t.Fatal(err)
+	}
+	if insp.EffectiveProfile.UpdateModeValue() != "notify" || insp.EffectiveProfile.UpdateCheckIntervalHoursValue() != 48 {
+		t.Fatalf("inspect read back (%q, %d), want (notify, 48)",
+			insp.EffectiveProfile.UpdateModeValue(), insp.EffectiveProfile.UpdateCheckIntervalHoursValue())
+	}
+
+	// 2. Reject JSON string "48", float 48.5, out-of-range 0 / 169, and hostOverrides.claude.update.mode.
+	badPatches := []string{
+		`{"set":{"update.checkIntervalHours":"48"}}`,
+		`{"set":{"update.checkIntervalHours":48.5}}`,
+		`{"set":{"update.checkIntervalHours":0}}`,
+		`{"set":{"update.checkIntervalHours":169}}`,
+		`{"set":{"hostOverrides.claude.update.mode":"off"}}`,
+	}
+	for _, patch := range badPatches {
+		out.Reset()
+		errBuf.Reset()
+		c := cli.Run(ctx, []string{"config", "apply", "--patch-json", patch, "--json"}, nil, &out, &errBuf, env)
+		if c != 2 {
+			t.Fatalf("bad patch %s exit=%d, want 2 (stdout=%s stderr=%s)", patch, c, out.String(), errBuf.String())
+		}
+	}
+
+	// 3. Regular CLI --set update.checkIntervalHours=72 remains compatible.
+	out.Reset()
+	errBuf.Reset()
+	code = cli.Run(ctx, []string{"config", "apply", "--set", "update.checkIntervalHours=72", "--json"}, nil, &out, &errBuf, env)
+	if code != 0 {
+		t.Fatalf("CLI --set update.checkIntervalHours=72 exit=%d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	}
+}

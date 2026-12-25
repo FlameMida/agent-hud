@@ -150,6 +150,12 @@ type QuotaSpec struct {
 	AgySyncCooldownSec *int  `json:"agySyncCooldownSec,omitempty"`
 }
 
+// UpdateSpec configures background silent self-update behavior and check interval.
+type UpdateSpec struct {
+	Mode               string `json:"mode,omitempty"`               // "auto" | "notify" | "off"
+	CheckIntervalHours *int   `json:"checkIntervalHours,omitempty"` // 1..168, default 24
+}
+
 const (
 	// DefaultActivityRetentionSec is the default post-completion transient activity retention window in seconds.
 	DefaultActivityRetentionSec = 5
@@ -157,6 +163,10 @@ const (
 	DefaultPricingRefreshHours = 24
 	// DefaultAgySyncCooldownSec is the default minimum cooldown between Agy quota sync calls in seconds.
 	DefaultAgySyncCooldownSec = 90
+	// DefaultUpdateMode is the default background update mode ("auto").
+	DefaultUpdateMode = "auto"
+	// DefaultUpdateCheckIntervalHours is the default background update check interval in hours (24).
+	DefaultUpdateCheckIntervalHours = 24
 	// DefaultPaddingLeft is the default left outer margin in terminal columns.
 	DefaultPaddingLeft = 2
 	// DefaultPaddingRight is the default right outer margin in terminal columns.
@@ -199,6 +209,7 @@ type Profile struct {
 	Behavior             BehaviorSpec                 `json:"behavior,omitempty"`
 	Pricing              PricingSpec                  `json:"pricing,omitempty"`
 	Quota                QuotaSpec                    `json:"quota,omitempty"`
+	Update               UpdateSpec                   `json:"update,omitempty"`
 	CustomSegments       map[string]CustomSegmentSpec `json:"customSegments,omitempty"`
 	HostOverrides        map[string]*Profile          `json:"hostOverrides,omitempty"`
 	PiPaddingTopExplicit bool                         `json:"-"`
@@ -529,6 +540,24 @@ func (p Profile) AgySyncCooldownSecValue() int {
 		return DefaultAgySyncCooldownSec
 	}
 	return *p.Quota.AgySyncCooldownSec
+}
+
+// UpdateModeValue returns the effective update mode ("auto" when unset).
+func (p Profile) UpdateModeValue() string {
+	switch strings.TrimSpace(p.Update.Mode) {
+	case "auto", "notify", "off":
+		return strings.TrimSpace(p.Update.Mode)
+	default:
+		return DefaultUpdateMode
+	}
+}
+
+// UpdateCheckIntervalHoursValue returns the effective update check interval in hours (default 24).
+func (p Profile) UpdateCheckIntervalHoursValue() int {
+	if p.Update.CheckIntervalHours == nil || *p.Update.CheckIntervalHours <= 0 {
+		return DefaultUpdateCheckIntervalHours
+	}
+	return *p.Update.CheckIntervalHours
 }
 
 // EffectiveRows computes the active 2D row layout for the given host and terminal width.

@@ -140,7 +140,7 @@
   - `config.UpdateSpec{Mode string, CheckIntervalHours *int}`
   - `config.EffectiveNetworkPolicy.{UpdateCheck, UpdateAutoApply, UpdateMode}`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
 
   1. `TestSemverParseAndCompare200`（`semver_test.go`）：验证 `v2.0.2 < 2.0.3`、SemVer 2.0.0 数值预发布序（`2.0.3-rc.2 < 2.0.3-rc.10 < 2.0.3`）、剥离 `+build`、拒 `"dev"`/`""`/`"2.0"`、`IsStableTag("v2.0.3") == true` / `IsStableTag("v2.0.3-rc.1") == false`。
   2. `TestUpdateConfigWorkspaceTighteningAndPolicy`（`update_config_test.go`）：
@@ -149,26 +149,26 @@
      - 验证 `hostOverrides.claude.behavior.offline = true` 使 `ResolveEffectiveNetworkPolicy(..., "claude", ...)` 强制 `UpdateCheck == false && UpdateAutoApply == false`；验证 `hostOverrides.claude.update` 在 `ValidateProfile`/`isKnownPath`/`validatePartsAndCoerce` 均被拒；`loadErr != nil` 强制禁更。
   3. `TestCLIConfigApply_UpdatePatchJSONNativeIntStringRejectAndHostOverride`（`config_lifecycle_cli_test.go` + `store_test.go`）：使用真实参数 `agent-hud config apply --patch-json '{"set":{"update.checkIntervalHours":48,"update.mode":"notify"}}'` 验证原生 JSON 整数成功写入且 `config inspect` 读回 `48`；验证 `--patch-json '{"set":{"update.checkIntervalHours":"48"}}'`（JSON 字符串）、`48.5`（浮点）、`0|169`（越界）与 `{"set":{"hostOverrides.claude.update.mode":"off"}}` 均被拒绝；验证普通 `--set update.checkIntervalHours=48` 兼容通过；验证 JSONC 配置文件中 `"hostOverrides":{"claude":{"update":{}}}` 空对象亦被 `jsonc.Store` AST 拒绝。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`go test -race -count=1 ./internal/domain/semver ./internal/domain/config -run 'TestSemver|TestUpdateConfig' && go test -race -count=1 -run 'TestCLIConfigApply_UpdatePatchJSON' ./internal/adapter/inbound/cli`
   预期：失败——缺少 `semver` 包、`Profile.Update` 及 `classifyConfigFieldKind` `update` 映射。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. 创建 `internal/domain/semver/semver.go` 并让 `daemon/shutdown.go` 复用 `semver.Compare`。
   2. 同步更新 `profile.go`、`merge.go`、`validate.go`、`diff.go`、`network_policy.go`、`jsonc/store.go`、`cli/config_lifecycle_cmd.go` 与 `schemas/config.schema.json`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`go test -race -count=1 ./internal/domain/semver ./internal/domain/config ./internal/adapter/outbound/storage/jsonc ./internal/adapter/inbound/daemon && go test -race -count=1 -run 'TestCLIConfig' ./internal/adapter/inbound/cli && CGO_ENABLED=0 go vet ./... && go test -count=1 . ./internal`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T02): add domain semver, global update config, patch-json type enforcement, and fail-closed policy"`
 
-红转绿记录：[执行时填写]
+红转绿记录：先行红绿。红：`semver` 无非测试文件、`Profile.Update`/`UpdateModeValue` 未定义。绿：122 个领域/存储/守护测试 + 18 个 CLI 配置测试 + 2 个架构门禁测试 + `CGO_ENABLED=0 go vet ./...` 全绿。
 
 ---
 
