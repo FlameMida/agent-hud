@@ -421,7 +421,7 @@ func renderQuota(rc renderCtx) (SegmentNode, bool) {
 			spans = append(spans, Span{Kind: SpanText, Text: fam + " ", Role: RoleAccent})
 		}
 		spans = append(spans, Span{Kind: SpanText, Text: win + " ", Role: RoleMuted})
-		role := thresholdColor(q.Ratio.UsedPct, rc.thresholds.Quota)
+		role := thresholdColor(effectiveRatioPct(q.Ratio), rc.thresholds.Quota)
 
 		qSpec := spec
 		if (i == 0 && rc.degrade.quotaPrimaryPercentOnly) || (i > 0 && (rc.degrade.compactBars || rc.degrade.quotaPrimaryPercentOnly)) {
@@ -1060,11 +1060,29 @@ func effectiveRatioPct(r hud.MetricRatio) float64 {
 	return r.UsedPct
 }
 
+func clampMetricPct(pct float64) float64 {
+	if pct < 0 || math.IsNaN(pct) || math.IsInf(pct, 0) {
+		return 0
+	}
+	if pct > 100 {
+		return 100
+	}
+	return pct
+}
+
+func isIntegralFloat(v float64) bool {
+	return v == math.Trunc(v)
+}
+
 func thresholdColor(pct float64, pair config.ThresholdPair) ColorRole {
-	if pair.Critical > 0 && pct >= pair.Critical {
+	p := clampMetricPct(pct)
+	if isIntegralFloat(pair.Warn) && isIntegralFloat(pair.Critical) {
+		p = math.Round(p)
+	}
+	if pair.Critical > 0 && p >= pair.Critical {
 		return RoleCritical
 	}
-	if pair.Warn > 0 && pct >= pair.Warn {
+	if pair.Warn > 0 && p >= pair.Warn {
 		return RoleWarn
 	}
 	return RoleOK

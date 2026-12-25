@@ -18,14 +18,32 @@ function isExecutableFile(filePath: string): boolean {
   }
 }
 
+function isValidAbsDataDir(raw: string, platform: NodeJS.Platform): boolean {
+  if (!raw || /[\x00-\x1f\x7f]/.test(raw)) return false;
+  if (platform === "win32") {
+    if (/^[A-Za-z]:[\\/]/.test(raw)) return true;
+    const m = /^(?:\\\\|\/\/)([^\\/:*?"<>|]+)[\\/]([^\\/:*?"<>|]+)(?:[\\/].*)?$/.exec(raw);
+    if (m && m[1] !== "." && m[1] !== ".." && m[2] !== "." && m[2] !== "..") {
+      return true;
+    }
+    return false;
+  }
+  return raw.startsWith("/");
+}
+
 function stableDataDir(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string {
+  const explicit = env.AGENT_HUD_DATA_DIR;
+  if (explicit !== undefined && explicit !== "") {
+    if (!isValidAbsDataDir(explicit, platform)) return "";
+    return explicit;
+  }
   const xdg = env.XDG_DATA_HOME?.trim();
   if (xdg) return join(xdg, "agent-hud");
   if (platform === "win32") {
     const local = env.LOCALAPPDATA?.trim();
     if (local) return join(local, "agent-hud", "data");
   }
-  const home = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
+  const home = env.HOME?.trim() || env.USERPROFILE?.trim() || (env === process.env ? homedir() : "");
   if (home) return join(home, ".local", "share", "agent-hud");
   return "";
 }

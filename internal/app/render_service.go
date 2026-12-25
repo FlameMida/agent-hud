@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -15,12 +16,14 @@ import (
 	"github.com/FlameMida/agent-hud/internal/domain/config"
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
 	"github.com/FlameMida/agent-hud/internal/domain/layout"
+	"github.com/FlameMida/agent-hud/internal/domain/semver"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 const (
-	collectorBudget      = 700 * time.Millisecond
-	maxLastKnownProfiles = 32
+	collectorBudget       = 700 * time.Millisecond
+	maxLastKnownProfiles  = 32
+	updateTriggerDebounce = 60 * time.Second
 )
 
 type profileScopeKey struct {
@@ -73,30 +76,46 @@ type configDomainDigester interface {
 	ConfigDomainDigest(cwd, overridePath string) (domainKey, fileHash string, valid bool)
 }
 
+type updateStatePathProvider interface {
+	StatePath() string
+}
+
 // RenderService orchestrates host normalization, lazy collector scheduling, layout building, and emission.
 type RenderService struct {
-	hosts             map[string]port.HostNormalizer
-	cfgStore          port.ConfigStore
-	collectors        []port.Collector
-	customRunner      port.CustomSegmentRunner
-	ledger            port.LedgerStore
-	quotaSnap         port.QuotaSnapshotStore
-	sessionSnap       port.SessionSnapshotStore
-	hookStore         port.HookEventStore
-	swr               *SWRCoordinator
-	costResolver      *CostResolver
-	syncTrigger       port.BackgroundSyncTrigger
-	commitQueue       port.AsyncCommitQueue
-	stagingFactory    func() port.StagingCacheStore
-	persistenceErrors port.PersistenceErrorRecorder
-	builder           *layout.Builder
-	emitter           port.TargetEmitter
-	namedEmitters     map[string]port.TargetEmitter
-	tr                port.Translator
-	nowFn             func() time.Time
-	profileWriteMu    sync.Mutex
-	profileWriteSeq   uint64
-	lastKnownProfiles atomic.Pointer[profileSnapshot]
+	hosts               map[string]port.HostNormalizer
+	cfgStore            port.ConfigStore
+	collectors          []port.Collector
+	customRunner        port.CustomSegmentRunner
+	ledger              port.LedgerStore
+	quotaSnap           port.QuotaSnapshotStore
+	sessionSnap         port.SessionSnapshotStore
+	hookStore           port.HookEventStore
+	swr                 *SWRCoordinator
+	costResolver        *CostResolver
+	syncTrigger         port.BackgroundSyncTrigger
+	binaryVersion       string
+	updateState         port.UpdateStateStore
+	updateTrigger       port.BackgroundUpdateTrigger
+	updateCacheMu       sync.Mutex
+	updateCacheLoaded   bool
+	updateCacheInfo     os.FileInfo
+	updateCacheMtime    int64
+	updateCacheSize     int64
+	updateCacheValid    bool
+	updateCacheState    port.UpdateState
+	updateTriggerMu     sync.Mutex
+	lastUpdateTriggerAt time.Time
+	commitQueue         port.AsyncCommitQueue
+	stagingFactory      func() port.StagingCacheStore
+	persistenceErrors   port.PersistenceErrorRecorder
+	builder             *layout.Builder
+	emitter             port.TargetEmitter
+	namedEmitters       map[string]port.TargetEmitter
+	tr                  port.Translator
+	nowFn               func() time.Time
+	profileWriteMu      sync.Mutex
+	profileWriteSeq     uint64
+	lastKnownProfiles   atomic.Pointer[profileSnapshot]
 }
 
 // NewRenderService constructs a RenderService with explicit port dependencies.
@@ -167,6 +186,77 @@ func (s *RenderService) SetCostResolver(r *CostResolver) {
 // SetSyncTrigger injects the non-blocking detached background sync launcher.
 func (s *RenderService) SetSyncTrigger(t port.BackgroundSyncTrigger) {
 	s.syncTrigger = t
+}
+
+// SetUpdateSupport injects the binary version, lock-free update state reader, and detached update launcher.
+func (s *RenderService) SetUpdateSupport(version string, store port.UpdateStateStore, trigger port.BackgroundUpdateTrigger) {
+	if s == nil {
+		return
+	}
+	s.binaryVersion = strings.TrimSpace(version)
+	s.updateState = store
+	s.updateTrigger = trigger
+}
+
+func (s *RenderService) loadUpdateStateCached() (port.UpdateState, bool) {
+	if s == nil || s.updateState == nil {
+		return port.UpdateState{}, false
+	}
+	if pp, ok := s.updateState.(updateStatePathProvider); ok && strings.TrimSpace(pp.StatePath()) != "" {
+		stPath := pp.StatePath()
+		fi, err := os.Lstat(stPath)
+		if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			s.updateCacheMu.Lock()
+			s.updateCacheLoaded = false
+			s.updateCacheInfo = nil
+			s.updateCacheValid = false
+			s.updateCacheState = port.UpdateState{}
+			s.updateCacheMu.Unlock()
+			return port.UpdateState{}, false
+		}
+		mtime := fi.ModTime().UnixNano()
+		size := fi.Size()
+
+		s.updateCacheMu.Lock()
+		if s.updateCacheLoaded &&
+			s.updateCacheInfo != nil &&
+			os.SameFile(s.updateCacheInfo, fi) &&
+			s.updateCacheMtime == mtime &&
+			s.updateCacheSize == size {
+			st, valid := s.updateCacheState, s.updateCacheValid
+			s.updateCacheMu.Unlock()
+			return st, valid
+		}
+		s.updateCacheMu.Unlock()
+
+		st, valid := s.updateState.LoadState()
+		s.updateCacheMu.Lock()
+		s.updateCacheLoaded = true
+		s.updateCacheInfo = fi
+		s.updateCacheMtime = mtime
+		s.updateCacheSize = size
+		s.updateCacheState = st
+		s.updateCacheValid = valid
+		s.updateCacheMu.Unlock()
+		return st, valid
+	}
+	return s.updateState.LoadState()
+}
+
+func (s *RenderService) isUpdateTriggerDebounced(now time.Time) bool {
+	s.updateTriggerMu.Lock()
+	defer s.updateTriggerMu.Unlock()
+	return !s.lastUpdateTriggerAt.IsZero() && now.Sub(s.lastUpdateTriggerAt) < updateTriggerDebounce
+}
+
+func (s *RenderService) claimUpdateTriggerDebounce(now time.Time) bool {
+	s.updateTriggerMu.Lock()
+	defer s.updateTriggerMu.Unlock()
+	if !s.lastUpdateTriggerAt.IsZero() && now.Sub(s.lastUpdateTriggerAt) < updateTriggerDebounce {
+		return false
+	}
+	s.lastUpdateTriggerAt = now
+	return true
 }
 
 // SetCommitQueue injects the serialized non-blocking post-render persistence queue.
@@ -611,10 +701,12 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 	}
 
 	netPolicy := config.ResolveEffectiveNetworkPolicy(profile, config.Profile{}, hostID, req.Env, req.Offline, cfgLoadErr)
-	// IPC-supplied non-default ConfigPath never elevates to automatic background network sync.
+	// IPC-supplied non-default ConfigPath never elevates to automatic background network sync or self-update.
 	if strings.TrimSpace(req.ConfigPath) != "" && !req.IsCLIExplicitConfig {
 		netPolicy.PricingAutoRefresh = false
 		netPolicy.AgyAutoSync = false
+		netPolicy.UpdateCheck = false
+		netPolicy.UpdateAutoApply = false
 	}
 
 	// 3. Single-entry host resolution, locale resolution, Pi slot padding policy, and real host width.
@@ -1133,6 +1225,41 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 		}
 	}
 
+	// Lock-free, zero-write read of cached update.json (shared by Step 10c trigger gate & Step 12 notify notice).
+	var updState port.UpdateState
+	var hasUpdState bool
+	if s.updateState != nil {
+		updState, hasUpdState = s.loadUpdateStateCached()
+	}
+
+	// 10c. Background silent update trigger (strictly gated by EffectiveNetworkPolicy, SemVer release build,
+	// shared cooldown/backoff/in-flight lease, and long-lived 60s in-memory debounce; MCP defers to Commit()).
+	if !skipWrites && !netPolicy.Offline && netPolicy.UpdateCheck && s.updateTrigger != nil {
+		if _, validVer := semver.Parse(s.binaryVersion); validVer {
+			inCooldown, _ := IsUpdateInCooldown(updState, now.Unix(), effProfile.UpdateCheckIntervalHoursValue())
+			pendingActive := hasUpdState && updState.PendingAttempt != nil && s.updateState != nil &&
+				s.updateState.IsPendingAttemptActive(updState.PendingAttempt, now.Unix())
+			if !inCooldown && !pendingActive && !s.isUpdateTriggerDebounced(now) {
+				uReq := port.BackgroundUpdateRequest{
+					ConfigPath:          req.ConfigPath,
+					IsCLIExplicitConfig: req.IsCLIExplicitConfig,
+					CWD:                 effectiveDir,
+					NoWorkspace:         noWorkspace,
+					HostID:              hostID,
+				}
+				if deferCommit {
+					deferredCommits = append(deferredCommits, func(context.Context) {
+						if s.claimUpdateTriggerDebounce(s.nowFn()) {
+							_ = s.updateTrigger.TriggerUpdate(uReq)
+						}
+					})
+				} else if s.claimUpdateTriggerDebounce(now) {
+					_ = s.updateTrigger.TriggerUpdate(uReq)
+				}
+			}
+		}
+	}
+
 	// 11. Persist lightweight session snapshot for `agent-hud inspect` on non-smoke, writable renders.
 	if s.sessionSnap != nil && !req.SkipSnapshot && !skipWrites {
 		snapState := cloneCanonicalState(state)
@@ -1195,6 +1322,17 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 			}
 		}
 		ir.Notice = notice
+	} else if !netPolicy.Offline && netPolicy.UpdateMode == "notify" && ir.Notice == "" && hasUpdState && strings.TrimSpace(updState.LatestVersion) != "" {
+		if cmp, ok := semver.Compare(s.binaryVersion, updState.LatestVersion); ok && cmp < 0 {
+			latestClean := strings.TrimPrefix(strings.TrimSpace(updState.LatestVersion), "v")
+			notice := fmt.Sprintf("Update available: v%s (run `agent-hud update`)", latestClean)
+			if s.tr != nil {
+				if localized := s.tr.HUD(effProfile.Locale, effProfile.HUDLocale, "hud.update_available_notice", map[string]any{"Version": latestClean}); localized != "" && localized != "hud.update_available_notice" {
+					notice = localized
+				}
+			}
+			ir.Notice = notice
+		}
 	}
 
 	hudNormalHeight := 0

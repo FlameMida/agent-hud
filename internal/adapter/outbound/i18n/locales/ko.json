@@ -15,6 +15,7 @@
   "hud.mem": "메모리",
   "hud.config_error_notice": "설정 구문 오류로 기본 레이아웃 사용 중. /agent-hud 로 복구하세요.",
   "hud.config_undo_recovered_notice": "설정이 손상되어 이전 백업에서 복원했습니다. `agent-hud doctor --fix`로 영구 복구하세요.",
+  "hud.update_available_notice": "새 버전 v{{.Version}} 사용 가능 (`agent-hud update`로 업데이트)",
   "doctor.title": "agent-hud 진단",
   "doctor.ok": "모든 검사를 통과했습니다.",
   "doctor.issues_found": "문제가 발견되었습니다. 아래 진단 내용을 확인하세요.",
@@ -22,6 +23,10 @@
   "doctor.pi_legacy_npm_notice": "Pi 설정에 유효하지 않은 npm:agent-hud 항목이 있습니다. `agent-hud doctor --fix --host pi`로 오프라인 마이그레이션하세요.",
   "doctor.daemon_mismatch_notice": "동반 Daemon 버전이 일치하지 않습니다(실행 중 {{.Running}}, 현재 {{.Binary}}). `agent-hud doctor --fix`로 안전하게 재시작하세요.",
   "doctor.fix_summary": "복구 완료: 복구 {{.Fixed}}건, 건너뜀 {{.Skipped}}건, 실패 {{.Failed}}건.",
+  "doctor.path_status": "관리 PATH 상태: {{.Status}}",
+  "doctor.publish_lock_warning": "배포 잠금 경고: {{.Warning}}",
+  "doctor.update_available": "새 버전 v{{.Latest}} 사용 가능(현재 {{.Current}}). `agent-hud update`로 업데이트하세요.",
+  "doctor.update_up_to_date": "최신 버전입니다({{.Current}}).",
   "wire.conflict": "{{.Host}}에 기존 타사 statusLine 설정이 있습니다. 백업 후 교체하려면 --replace를 추가하세요.",
   "wire.wired": "{{.Host}} statusLine을 {{.Binary}}에 연결했습니다.",
   "wire.unwired": "{{.Host}} statusLine 연결을 해제했습니다.",
@@ -297,5 +302,11 @@
   "sync.status.updated": "업데이트됨",
   "sync.status.skipped": "건너뜀",
   "sync.status.offline": "오프라인 (동기화 비활성화)",
-  "sync.status.failed": "동기화 실패"
+  "sync.status.failed": "동기화 실패",
+  "path.status.configured": "PATH 구성됨",
+  "path.status.missing": "PATH 미구성",
+  "update.status.updated": "업데이트됨",
+  "update.status.up_to_date": "최신 상태",
+  "update.status.skipped": "건너뜀",
+  "update.status.failed": "업데이트 실패"
 }

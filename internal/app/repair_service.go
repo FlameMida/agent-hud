@@ -11,9 +11,11 @@ import (
 
 // OrphanSweepReport summarizes orphan temp/lock files cleaned by an injected sweeper.
 type OrphanSweepReport struct {
-	RemovedTemp  int
-	RemovedLocks int
-	Skipped      int
+	RemovedTemp        int
+	RemovedLocks       int
+	Skipped            int
+	BinaryBlockReason  string
+	BinaryBlockMessage string
 }
 
 // OrphanSweeperFn safely removes stale orphan temporary files and confirmed dead locks.
@@ -41,6 +43,8 @@ type RepairService struct {
 	settingsStore port.HostSettingsStore
 	doctorSvc     port.DoctorUseCase
 	daemonCtrl    port.DaemonController
+	pathCfg       port.PathConfigurator
+	pathEnv       map[string]string
 	sweepOrphans  OrphanSweeperFn
 	nowFn         func() time.Time
 }
@@ -74,6 +78,17 @@ func (s *RepairService) SetNowFn(fn func() time.Time) {
 	}
 }
 
+// SetPathConfigurator injects a PathConfigurator (and optional env map) for conservative managed symlink repair.
+func (s *RepairService) SetPathConfigurator(pc port.PathConfigurator, env ...map[string]string) {
+	if s == nil {
+		return
+	}
+	s.pathCfg = pc
+	if len(env) > 0 {
+		s.pathEnv = env[0]
+	}
+}
+
 var _ port.RepairUseCase = (*RepairService)(nil)
 
 func (s *RepairService) now() time.Time {
@@ -101,10 +116,15 @@ func (s *RepairService) Repair(ctx context.Context, hostFilter string, cwd strin
 	}
 
 	now := s.now()
-	actions := make([]port.RepairAction, 0, len(hostsToCheck)+3)
+	actions := make([]port.RepairAction, 0, len(hostsToCheck)+4)
 
-	// 1. Safe orphan temporary file and dead lock sweep.
+	// 1. Safe orphan temporary file, interrupted publish transaction, and dead lock sweep.
 	actions = append(actions, s.repairOrphans(now))
+
+	// 1b. Conservative repair of registered managed PATH symlink (never modifies shell rc or registry).
+	if s.pathCfg != nil {
+		actions = append(actions, s.repairPathSymlink(ctx))
+	}
 
 	// 2. Corrupt global config.jsonc recovery from validated config.undo.jsonc.
 	actions = append(actions, s.repairGlobalConfig(cwd, now))
@@ -161,6 +181,21 @@ func (s *RepairService) repairOrphans(now time.Time) port.RepairAction {
 		}
 	}
 	rep := s.sweepOrphans(now)
+	if strings.TrimSpace(rep.BinaryBlockReason) != "" {
+		msg := strings.TrimSpace(rep.BinaryBlockMessage)
+		if msg == "" {
+			msg = rep.BinaryBlockReason
+		}
+		if rep.RemovedTemp > 0 || rep.RemovedLocks > 0 {
+			msg = fmt.Sprintf("%s (also removed %d temp file(s) and %d stale lock(s) in other domains)", msg, rep.RemovedTemp, rep.RemovedLocks)
+		}
+		return port.RepairAction{
+			ID:      "orphans.sweep",
+			Target:  "runtime",
+			Status:  "failed",
+			Message: msg,
+		}
+	}
 	if rep.RemovedTemp > 0 || rep.RemovedLocks > 0 {
 		return port.RepairAction{
 			ID:      "orphans.sweep",
@@ -174,6 +209,47 @@ func (s *RepairService) repairOrphans(now time.Time) port.RepairAction {
 		Target:  "runtime",
 		Status:  "skipped",
 		Message: "no stale temp files or dead locks found",
+	}
+}
+
+func (s *RepairService) repairPathSymlink(ctx context.Context) port.RepairAction {
+	rep, err := s.pathCfg.RepairManagedSymlinkIfOwned(ctx, s.pathEnv)
+	if err != nil || rep.Action == "failed" {
+		msg := strings.TrimSpace(rep.Error)
+		if msg == "" && err != nil {
+			msg = err.Error()
+		}
+		if msg == "" {
+			msg = rep.Reason
+		}
+		return port.RepairAction{
+			ID:      "path.symlink",
+			Target:  "path",
+			Status:  "failed",
+			Message: msg,
+		}
+	}
+	if rep.Action == "installed" || rep.SymlinkAction == "created" || rep.SymlinkAction == "repaired" {
+		return port.RepairAction{
+			ID:      "path.symlink",
+			Target:  "path",
+			Status:  "fixed",
+			Message: fmt.Sprintf("repaired registered managed symlink (%s)", rep.SymlinkAction),
+		}
+	}
+	msg := strings.TrimSpace(rep.Reason)
+	if msg == "" {
+		if rep.Action == "up_to_date" {
+			msg = "managed symlink is healthy"
+		} else {
+			msg = "skipped managed symlink repair"
+		}
+	}
+	return port.RepairAction{
+		ID:      "path.symlink",
+		Target:  "path",
+		Status:  "skipped",
+		Message: msg,
 	}
 }
 
@@ -553,6 +629,11 @@ func verifyPostConditions(actions []port.RepairAction, post port.DoctorReport) {
 			continue
 		}
 		switch a.ID {
+		case "path.symlink":
+			if post.Binary != nil && post.Binary.ManagedSymlinkStatus != "ok" {
+				a.Status = "failed"
+				a.Message = fmt.Sprintf("%s (post-check failed: managedSymlinkStatus=%s)", a.Message, post.Binary.ManagedSymlinkStatus)
+			}
 		case "config.recover":
 			if !post.ConfigValid {
 				a.Status = "failed"

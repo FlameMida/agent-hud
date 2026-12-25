@@ -37,6 +37,7 @@ func (r *Runner) runInit(ctx context.Context, args []string, stdout, stderr io.W
 	currency := fs.String("currency", "", "initial cost currency")
 	pkgDir := fs.String("package-dir", "", "local package path or source for pi wiring")
 	noInstallBin := fs.Bool("no-install-binary", false, "skip installing the binary into the stable data directory")
+	noModifyPath := fs.Bool("no-modify-path", false, "skip modifying symlink, shell rc files, or Windows PATH")
 	noSkill := fs.Bool("no-skill", false, "skip installing or updating managed SKILL.md copies")
 	expectedSHA := fs.String("expected-sha256", "", "optimistic-lock expected SHA-256 of global config.jsonc")
 	cwdFlag := fs.String("cwd", "", "workspace working directory")
@@ -139,6 +140,7 @@ func (r *Runner) runInit(ctx context.Context, args []string, stdout, stderr io.W
 		Currency:            *currency,
 		PackageDir:          *pkgDir,
 		NoInstallBinary:     *noInstallBin,
+		NoModifyPath:        *noModifyPath,
 		NoSkill:             *noSkill,
 		CheckSHA256:         visited["expected-sha256"],
 		ExpectedSHA256:      *expectedSHA,

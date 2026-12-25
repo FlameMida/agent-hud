@@ -616,3 +616,43 @@ func TestStoreHujsonPatchPackSevenCommentOwnershipCases(t *testing.T) {
 		}
 	})
 }
+
+func TestStoreRejectsHostOverrideEmptyUpdateObjectAndInvalidTypes(t *testing.T) {
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "config.jsonc")
+	store := jsonc.NewStore(cfgDir)
+
+	// 1. Empty object hostOverrides.claude.update: {} MUST be rejected by AST validation.
+	if err := os.WriteFile(cfgPath, []byte(`{"hostOverrides":{"claude":{"update":{}}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.LoadEffective("", ""); err == nil {
+		t.Fatalf("LoadEffective allowed empty hostOverrides.claude.update object")
+	}
+
+	// 2. Non-integer update.checkIntervalHours (string or float) rejected by AST validation.
+	for _, raw := range []string{
+		`{"update":{"checkIntervalHours":"48"}}`,
+		`{"update":{"checkIntervalHours":48.5}}`,
+		`{"update":"auto"}`,
+	} {
+		if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := store.LoadEffective("", ""); err == nil {
+			t.Fatalf("LoadEffective allowed invalid update JSONC %s", raw)
+		}
+	}
+
+	// 3. Valid top-level update block loads cleanly.
+	if err := os.WriteFile(cfgPath, []byte(`{"update":{"mode":"notify","checkIntervalHours":48}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prof, _, err := store.LoadEffective("", "")
+	if err != nil {
+		t.Fatalf("LoadEffective valid update failed: %v", err)
+	}
+	if prof.UpdateModeValue() != "notify" || prof.UpdateCheckIntervalHoursValue() != 48 {
+		t.Fatalf("loaded update = (%q, %d), want (notify, 48)", prof.UpdateModeValue(), prof.UpdateCheckIntervalHoursValue())
+	}
+}

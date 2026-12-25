@@ -318,3 +318,199 @@ func TestSweepOrphansExcludesFlockAndCleansSyncStateCostStateAndStubs(t *testing
 		}
 	}
 }
+
+func TestSweepOrphans_TwoTierLockOrderTxGuardAndLivePIDProtection(t *testing.T) {
+	now := time.Now()
+	stale1h := now.Add(-1 * time.Hour)
+	deadPID := spawnAndWaitDeadPID(t)
+
+	writeAged := func(p, body string, ts time.Time) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. No <DataDir>/bin -> MUST NOT create bin/ or lifecycle-binary.flock!
+	t.Run("no_bin_dir_does_not_create_bin_or_l1b", func(t *testing.T) {
+		root := t.TempDir()
+		dd := filepath.Join(root, "data")
+		_ = os.MkdirAll(dd, 0o700)
+		_ = SweepOrphans(SweepDirs{DataDir: dd}, now)
+		if _, err := os.Lstat(filepath.Join(dd, "bin")); !os.IsNotExist(err) {
+			t.Fatalf("SweepOrphans created bin/ when absent: err=%v", err)
+		}
+	})
+
+	// 2. Overlapping XDG directories respect L1a -> L1b -> L2 -> L3 order (L1b EX blocks overlapping root).
+	t.Run("overlapping_xdg_respects_l1b_lock", func(t *testing.T) {
+		shared := filepath.Join(t.TempDir(), "shared")
+		binDir := filepath.Join(shared, "bin")
+		_ = os.MkdirAll(binDir, 0o700)
+		staleTmp := filepath.Join(shared, ".tmp-777")
+		writeAged(staleTmp, "x", stale1h)
+
+		uL1b, acq, err := TryAcquireFileLock(filepath.Join(binDir, "lifecycle-binary.flock"))
+		if err != nil || !acq {
+			t.Fatalf("lock L1b: %v", err)
+		}
+		rep := SweepOrphans(SweepDirs{DataDir: shared, CacheDir: shared, ConfigDir: shared}, now)
+		uL1b()
+		if rep.Skipped == 0 {
+			t.Fatalf("expected overlapping root skipped while L1b EX held: %+v", rep)
+		}
+		if _, err := os.Lstat(staleTmp); err != nil {
+			t.Fatalf("overlapping root deleted .tmp-777 while L1b EX held!")
+		}
+	})
+
+	// 3. Cache update-stage: update.flock busy / live PID / active pendingAttempt -> NEVER deleted even >600s old!
+	t.Run("cache_update_stage_protection_and_dead_cleanup", func(t *testing.T) {
+		cacheDir := filepath.Join(t.TempDir(), "cache")
+		stageDir := filepath.Join(cacheDir, "update-stage")
+		syncDir := filepath.Join(cacheDir, "sync-state")
+		_ = os.MkdirAll(stageDir, 0o700)
+		_ = os.MkdirAll(syncDir, 0o700)
+
+		liveStage := filepath.Join(stageDir, fmt.Sprintf(".stage-%d-%d-aabbccdd.arc", os.Getpid(), stale1h.Unix()))
+		deadStage := filepath.Join(stageDir, fmt.Sprintf(".stage-%d-%d-11223344.bin", deadPID, stale1h.Unix()))
+		refStage := filepath.Join(stageDir, fmt.Sprintf(".stage-%d-%d-55667788.arc", deadPID, stale1h.Unix()))
+		writeAged(liveStage, "live", stale1h)
+		writeAged(deadStage, "dead", stale1h)
+		writeAged(refStage, "referenced", stale1h)
+
+		// Active pendingAttempt in sync-state/update.json referencing refStage with live PID.
+		updJSON := fmt.Sprintf(`{"schemaVersion":1,"pendingAttempt":{"attemptId":"att1","pid":%d,"stagedArchivePath":%q,"stagedBinPath":"","expectedBinSha256":"","createdAtUnix":%d}}`,
+			os.Getpid(), refStage, now.Unix()-10)
+		writeAged(filepath.Join(syncDir, "update.json"), updJSON, now)
+
+		// While update.flock EX is held -> even deadStage must NOT be deleted!
+		uUpd, acq, err := TryAcquireFileLock(filepath.Join(syncDir, "update.flock"))
+		if err != nil || !acq {
+			t.Fatalf("lock update.flock: %v", err)
+		}
+		_ = SweepOrphans(SweepDirs{CacheDir: cacheDir}, now)
+		if _, err := os.Lstat(deadStage); err != nil {
+			uUpd()
+			t.Fatalf("deadStage deleted while update.flock busy!")
+		}
+		uUpd()
+
+		// After update.flock released: deadStage removed, liveStage & refStage preserved!
+		rep := SweepOrphans(SweepDirs{CacheDir: cacheDir}, now)
+		if rep.RemovedTemp < 1 {
+			t.Fatalf("expected deadStage cleaned, rep=%+v", rep)
+		}
+		if _, err := os.Lstat(deadStage); !os.IsNotExist(err) {
+			t.Fatalf("deadStage not removed: %v", err)
+		}
+		if _, err := os.Lstat(liveStage); err != nil {
+			t.Fatalf("liveStage was deleted despite live PID!")
+		}
+		if _, err := os.Lstat(refStage); err != nil {
+			t.Fatalf("refStage was deleted despite active pendingAttempt!")
+		}
+		if _, err := os.Lstat(filepath.Join(syncDir, "update.flock")); err != nil {
+			t.Fatalf("update.flock must never be deleted")
+		}
+	})
+
+	// 4. Binary domain guards: publish.flock busy, corrupt tx, corrupt/symlink invalidated-gen, LockUnknown, missing stable -> zero deletions + BinaryBlockReason!
+	t.Run("binary_domain_guards_and_clean_sweep", func(t *testing.T) {
+		dd := filepath.Join(t.TempDir(), "data")
+		binDir := filepath.Join(dd, "bin")
+		_ = os.MkdirAll(binDir, 0o700)
+		binName := binaryNameForOS(runtime.GOOS)
+		binBody := "stable-binary-content"
+		binPath := filepath.Join(binDir, binName)
+		oldFile := filepath.Join(binDir, fmt.Sprintf(".agent-hud.old.%d.%d.abcd.exe", stale1h.Unix(), deadPID))
+		updDead := filepath.Join(binDir, fmt.Sprintf(".agent-hud.upd.%d.%d.ef01", stale1h.Unix(), deadPID))
+		updLive := filepath.Join(binDir, fmt.Sprintf(".agent-hud.upd.%d.%d.ef02", stale1h.Unix(), os.Getpid()))
+		lockTmpDead := filepath.Join(binDir, fmt.Sprintf(".agent-hud.lock.tmp.%d.aabbccdd", deadPID))
+		writeAged(oldFile, "old", stale1h)
+		writeAged(updDead, "upd-dead", stale1h)
+		writeAged(updLive, "upd-live", stale1h)
+		writeAged(lockTmpDead, "tok\n", stale1h)
+
+		// (a) Missing stable binary -> MUST NOT delete .old or .upd!
+		_ = SweepOrphans(SweepDirs{DataDir: dd}, now)
+		if _, err := os.Lstat(oldFile); err != nil {
+			t.Fatalf(".old deleted while stable binary missing!")
+		}
+
+		// Install valid stable binary + provenance.
+		writeAged(binPath, binBody, stale1h)
+		metaJSON := fmt.Sprintf(`{"schemaVersion":1,"binaryName":%q,"sha256":%q,"installedAtUnix":1700000000,"publishGenId":"1111111111111111"}`,
+			binName, sha256HexBytes([]byte(binBody)))
+		writeAged(filepath.Join(binDir, ".agent-hud-managed.json"), metaJSON, stale1h)
+
+		// (b) Corrupt .agent-hud-gen-invalidated.json with NO tx & NO lock -> BinaryBlockReason == "unrecoverable_publish_tx", zero Binary deletions, file untouched!
+		invPath := filepath.Join(binDir, ".agent-hud-gen-invalidated.json")
+		writeAged(invPath, "{corrupt-inv", stale1h)
+		repCorruptInv := SweepOrphans(SweepDirs{DataDir: dd}, now)
+		if repCorruptInv.BinaryBlockReason != "unrecoverable_publish_tx" || repCorruptInv.BinaryBlockMessage == "" {
+			t.Fatalf("corrupt invalidated-gen: got BlockReason=%q Msg=%q, want unrecoverable_publish_tx", repCorruptInv.BinaryBlockReason, repCorruptInv.BinaryBlockMessage)
+		}
+		if _, err := os.Lstat(oldFile); err != nil {
+			t.Fatalf(".old deleted despite corrupt invalidated-gen!")
+		}
+		if rawInv, _ := os.ReadFile(invPath); string(rawInv) != "{corrupt-inv" {
+			t.Fatalf("corrupt invalidated-gen file was modified!")
+		}
+		_ = os.Remove(invPath)
+
+		// (c) Symlink .agent-hud-gen-invalidated.json -> BinaryBlockReason == "unrecoverable_publish_tx", zero deletions!
+		if runtime.GOOS != "windows" {
+			_ = os.Symlink("/nonexistent", invPath)
+			repSymInv := SweepOrphans(SweepDirs{DataDir: dd}, now)
+			if repSymInv.BinaryBlockReason != "unrecoverable_publish_tx" {
+				t.Fatalf("symlink invalidated-gen: got BlockReason=%q, want unrecoverable_publish_tx", repSymInv.BinaryBlockReason)
+			}
+			_ = os.Remove(invPath)
+		}
+
+		// (d) LockUnknown (0-byte bin/agent-hud.lock) -> BinaryBlockReason == "publish_lock_unverifiable", lock preserved!
+		lockPath := filepath.Join(binDir, "agent-hud.lock")
+		writeAged(lockPath, "", stale1h)
+		repUnk := SweepOrphans(SweepDirs{DataDir: dd}, now)
+		if repUnk.BinaryBlockReason != "publish_lock_unverifiable" {
+			t.Fatalf("LockUnknown: got BlockReason=%q, want publish_lock_unverifiable", repUnk.BinaryBlockReason)
+		}
+		if _, err := os.Lstat(lockPath); err != nil {
+			t.Fatalf("LockUnknown bin/agent-hud.lock was forcibly removed!")
+		}
+		_ = os.Remove(lockPath)
+
+		// (e) Corrupt .agent-hud-publish-tx.json -> BinaryBlockReason == "unrecoverable_publish_tx", zero deletions!
+		txPath := filepath.Join(binDir, ".agent-hud-publish-tx.json")
+		writeAged(txPath, "{corrupt-tx", stale1h)
+		repTx := SweepOrphans(SweepDirs{DataDir: dd}, now)
+		if repTx.BinaryBlockReason != "unrecoverable_publish_tx" {
+			t.Fatalf("corrupt tx: got BlockReason=%q, want unrecoverable_publish_tx", repTx.BinaryBlockReason)
+		}
+		if _, err := os.Lstat(oldFile); err != nil {
+			t.Fatalf(".old deleted despite corrupt tx!")
+		}
+		_ = os.Remove(txPath)
+
+		// (f) Clean state -> removes oldFile, updDead, lockTmpDead; preserves updLive & permanent flocks!
+		repClean := SweepOrphans(SweepDirs{DataDir: dd}, now)
+		if repClean.BinaryBlockReason != "" {
+			t.Fatalf("unexpected BinaryBlockReason on clean sweep: %+v", repClean)
+		}
+		for _, gone := range []string{oldFile, updDead, lockTmpDead} {
+			if _, err := os.Lstat(gone); !os.IsNotExist(err) {
+				t.Fatalf("expected %s cleaned, err=%v", gone, err)
+			}
+		}
+		if _, err := os.Lstat(updLive); err != nil {
+			t.Fatalf("live PID .upd file was deleted!")
+		}
+	})
+}

@@ -407,6 +407,24 @@ def verify_manifest_sync(repo_root: pathlib.Path) -> str:
         raise RuntimeError("scripts/ensure-binary.ps1 missing default $Version")
     versions["scripts/ensure-binary.ps1"] = m_ps.group(1)
 
+    cli_root_rel = "internal/adapter/inbound/cli/root.go"
+    cli_root = repo_root / cli_root_rel
+    if not cli_root.exists():
+        raise RuntimeError(f"missing {cli_root_rel}")
+    m_cli = re.search(r'^var Version = "([^"]+)"$', cli_root.read_text(encoding="utf-8"), re.MULTILINE)
+    if not m_cli:
+        raise RuntimeError(f"{cli_root_rel} missing default Version")
+    versions[cli_root_rel] = m_cli.group(1)
+
+    mcp_srv_rel = "internal/adapter/inbound/mcp/server.go"
+    mcp_srv = repo_root / mcp_srv_rel
+    if not mcp_srv.exists():
+        raise RuntimeError(f"missing {mcp_srv_rel}")
+    m_mcp = re.search(r'^\t\topts\.Version = "([^"]+)"$', mcp_srv.read_text(encoding="utf-8"), re.MULTILINE)
+    if not m_mcp:
+        raise RuntimeError(f"{mcp_srv_rel} missing default opts.Version")
+    versions[mcp_srv_rel] = m_mcp.group(1)
+
     unique = set(versions.values())
     if len(unique) != 1:
         details = "\n".join(f"  {k}: {v}" for k, v in sorted(versions.items()))

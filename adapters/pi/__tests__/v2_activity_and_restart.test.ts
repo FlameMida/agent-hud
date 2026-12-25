@@ -335,6 +335,7 @@ test("Pi client state machine upgrades older daemon once without killing newer d
       XDG_CONFIG_HOME: join(workDir, "cfg"),
       XDG_CACHE_HOME: join(workDir, "cache"),
       XDG_DATA_HOME: join(workDir, "data"),
+      AGENT_HUD_OFFLINE: "1",
     };
     delete env.XDG_RUNTIME_DIR;
     delete env.AGENT_HUD_SOCKET;
