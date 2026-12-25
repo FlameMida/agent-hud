@@ -1079,7 +1079,7 @@ func normalizeWindowsPathEntry(entry string, valType uint32, env map[string]stri
 		s = strings.TrimSuffix(s, `\`)
 	}
 	// Preserve drive root "c:\" while trimming trailing slash on non-drive paths.
-	if len(s) > 1 && strings.HasSuffix(s, `\`) && !(len(s) == 3 && s[1] == ':') {
+	if len(s) > 1 && strings.HasSuffix(s, `\`) && (len(s) != 3 || s[1] != ':') {
 		s = strings.TrimRight(s, `\`)
 	}
 	return strings.ToLower(s)
