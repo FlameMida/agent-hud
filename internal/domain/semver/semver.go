@@ -45,7 +45,7 @@ func isValidIdent(s string) bool {
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-') {
+		if (c < '0' || c > '9') && (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && c != '-' {
 			return false
 		}
 	}
@@ -59,9 +59,7 @@ func Parse(raw string) (Version, bool) {
 	if s == "" {
 		return Version{}, false
 	}
-	if strings.HasPrefix(s, "v") {
-		s = s[1:]
-	}
+	s = strings.TrimPrefix(s, "v")
 	if s == "" {
 		return Version{}, false
 	}

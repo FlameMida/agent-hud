@@ -1034,8 +1034,8 @@ func ReplaceBinaryWithTx(params ReplaceBinaryTxParams) (ReplaceBinaryTxResult, e
 	tmpName := fmt.Sprintf(".agent-hud.upd.%d.%d.%s%s", nowSec, pid, rand4, tmpSuffix)
 	tmpPath := filepath.Join(binDir, tmpName)
 
-	// Step 1: Write tmpName in binDir, Sync+Close, chmod 0755 on POSIX, re-verify SHA-256.
-	tmpF, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o755)
+	// Step 1: Write tmpName in binDir (0600 until synced), Sync+Close, chmod 0755 on POSIX, re-verify SHA-256.
+	tmpF, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return ReplaceBinaryTxResult{}, err
 	}

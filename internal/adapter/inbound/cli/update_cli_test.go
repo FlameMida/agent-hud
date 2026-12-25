@@ -182,7 +182,7 @@ exit 1
 			t.Fatalf("E2E update --json failed: code=%d stderr=%s stdout=%s", code, errBuf.String(), out.String())
 		}
 		var rep port.UpdateReport
-		if err := json.Unmarshal([]byte(out.String()), &rep); err != nil {
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
 			t.Fatalf("unmarshal update report: %v\n%s", err, out.String())
 		}
 		if !rep.OK || rep.Action != "updated" || rep.CurrentVersion != "2.0.3" || rep.PreviousVersion != "2.0.2" || rep.DownloadSource != "official" {

@@ -174,7 +174,7 @@ func (v *StdlibArchiveVerifier) ExtractAndVerify(ctx context.Context, req port.A
 		return "", fmt.Errorf("extracted binary SHA-256 mismatch (expected=%s actual=%s)", wantSHA, gotSHA)
 	}
 	if runtime.GOOS != "windows" {
-		if chErr := os.Chmod(stagedPath, 0o700); chErr != nil {
+		if chErr := os.Chmod(stagedPath, 0o700); chErr != nil { //nolint:gosec // G302: staged executable binary requires owner execute bit after SHA-256 verification
 			_ = os.Remove(stagedPath)
 			return "", chErr
 		}
@@ -274,7 +274,7 @@ func extractFromTarGzStrict(arcPath, targetName, stagedPath string) (string, err
 				return "", fmt.Errorf("duplicate target binary entry %q in archive", targetName)
 			}
 			foundTarget = true
-			outF, oErr := os.OpenFile(stagedPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o700)
+			outF, oErr := os.OpenFile(stagedPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 			if oErr != nil {
 				return "", oErr
 			}
@@ -359,7 +359,7 @@ func extractFromZipStrict(arcPath, targetName, stagedPath string) (string, error
 				return "", fmt.Errorf("duplicate target binary entry %q in zip", targetName)
 			}
 			foundTarget = true
-			outF, oErr := os.OpenFile(stagedPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o700)
+			outF, oErr := os.OpenFile(stagedPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 			if oErr != nil {
 				_ = rc.Close()
 				return "", oErr

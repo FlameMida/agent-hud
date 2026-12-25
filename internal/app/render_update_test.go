@@ -48,8 +48,8 @@ func (s *stubRenderConfigStore) SaveDraft(_ bool, _ string, _, _ config.Profile,
 }
 
 type captureNoticeEmitter struct {
-	mu      sync.Mutex
-	lastIR  layout.LayoutIR
+	mu     sync.Mutex
+	lastIR layout.LayoutIR
 }
 
 func (e *captureNoticeEmitter) Emit(ir layout.LayoutIR, _ config.ThemeSpec, _ int) ([]byte, error) {

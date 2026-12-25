@@ -14,11 +14,11 @@ import (
 )
 
 const (
-	orphanTempMaxAge        = 60 * time.Second
-	unknownLockMaxAge       = 60 * time.Second
-	updateStageUnknownMaxS  = 600
-	pendingAliveLeaseSec    = 150
-	pendingUnknownLeaseSec  = 60
+	orphanTempMaxAge       = 60 * time.Second
+	unknownLockMaxAge      = 60 * time.Second
+	updateStageUnknownMaxS = 600
+	pendingAliveLeaseSec   = 150
+	pendingUnknownLeaseSec = 60
 )
 
 var managedCacheBuckets = []string{"git", "transcript", "workspace", "sysmem", "custom"}

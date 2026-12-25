@@ -211,7 +211,7 @@ func isHex16(s string) bool {
 	}
 	for i := 0; i < 16; i++ {
 		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false
 		}
 	}
@@ -224,7 +224,7 @@ func isHex64(s string) bool {
 	}
 	for i := 0; i < 64; i++ {
 		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false
 		}
 	}
@@ -1372,7 +1372,7 @@ func (m *PathManager) installWindowsPath(
 	rep.WindowsUserPath = binDir
 
 	if strings.Contains(binDir, ";") || hasControlChars(binDir) {
-		err := errors.New("Windows PATH entry cannot contain ';' or control characters")
+		err := errors.New("windows PATH entry cannot contain ';' or control characters")
 		rep.Action = "failed"
 		rep.Reason = "invalid_path_entry"
 		rep.Error = err.Error()
@@ -1634,7 +1634,7 @@ func (m *PathManager) installPOSIXPath(
 		return rep, err
 	}
 
-	if err := os.MkdirAll(managedBinDir, 0o755); err != nil {
+	if err := os.MkdirAll(managedBinDir, 0o750); err != nil {
 		rep.Action = "failed"
 		rep.Reason = "mkdir_failed"
 		rep.Error = err.Error()
@@ -2052,7 +2052,7 @@ func (m *PathManager) repairManagedSymlink(ctx context.Context, env map[string]s
 	}
 	rep.SymlinkPath = prevMeta.SymlinkPath
 
-	if err := os.MkdirAll(filepath.Dir(prevMeta.SymlinkPath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(prevMeta.SymlinkPath), 0o750); err != nil {
 		rep.Action = "failed"
 		rep.Reason = "mkdir_failed"
 		rep.Error = err.Error()

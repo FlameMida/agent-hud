@@ -311,12 +311,12 @@ func TestCLIDoctor_ZeroNetworkUpdateSummaryAndManagedPathStatus(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			bTmp := t.TempDir()
 			bEnv := map[string]string{
-				"HOME":            bTmp,
-				"XDG_CONFIG_HOME": filepath.Join(bTmp, "cfg"),
-				"XDG_CACHE_HOME":  filepath.Join(bTmp, "cache"),
-				"XDG_DATA_HOME":   filepath.Join(bTmp, "data"),
+				"HOME":             bTmp,
+				"XDG_CONFIG_HOME":  filepath.Join(bTmp, "cfg"),
+				"XDG_CACHE_HOME":   filepath.Join(bTmp, "cache"),
+				"XDG_DATA_HOME":    filepath.Join(bTmp, "data"),
 				"AGENT_HUD_SOCKET": newTestCLISocketPath(t, "ahb"),
-				"PATH":            "/usr/bin:/bin",
+				"PATH":             "/usr/bin:/bin",
 			}
 			bDir := filepath.Join(paths.DataDir(bEnv), "bin")
 			if err := os.MkdirAll(bDir, 0o700); err != nil {

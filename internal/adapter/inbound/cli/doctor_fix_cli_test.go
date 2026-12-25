@@ -354,11 +354,13 @@ func TestCLIDoctorFix_RepairsRegisteredBrokenSymlinkRecoversTxAndSkipsUnregister
 
 		// Open publish tx in state=new_activated (target already holds new binary -> roll-forward provenance & delete tx).
 		tmpName := ".agent-hud.upd.1700000000.99999999.abcd"
+		oldName := ""
 		if runtime.GOOS == "windows" {
 			tmpName += ".exe"
+			oldName = ".agent-hud.old.1700000000.99999999.bcde.exe"
 		}
 		txPath := filepath.Join(binDir, ".agent-hud-publish-tx.json")
-		txJSON := `{"schemaVersion":1,"txId":"0123456789abcdef","pid":99999999,"state":"new_activated","targetName":"` + binName + `","oldName":"","tmpName":"` + tmpName + `","oldSha256":"` + binSHA + `","newSha256":"` + binSHA + `","oldPublishGenId":"1111222233334444","newPublishGenId":"5555666677778888","newVersion":"2.0.3","createdAtUnix":1700000000}`
+		txJSON := `{"schemaVersion":1,"txId":"0123456789abcdef","pid":99999999,"state":"new_activated","targetName":"` + binName + `","oldName":"` + oldName + `","tmpName":"` + tmpName + `","oldSha256":"` + binSHA + `","newSha256":"` + binSHA + `","oldPublishGenId":"1111222233334444","newPublishGenId":"5555666677778888","newVersion":"2.0.3","createdAtUnix":1700000000}`
 		if err := os.WriteFile(txPath, []byte(txJSON), 0o600); err != nil {
 			t.Fatal(err)
 		}

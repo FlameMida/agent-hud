@@ -70,8 +70,8 @@ func TestInstallScriptsPS1StaticAndNativeBehavior(t *testing.T) {
 		if psExe != "" {
 			for _, script := range []string{installPS1, ensurePS1} {
 				cmd := exec.Command(psExe, "-NoProfile", "-Command",
-					`$errs = $null; [System.Management.Automation.Language.Parser]::ParseFile($args[0], [ref]$null, [ref]$errs) | Out-Null; if ($errs.Count -gt 0) { $errs | ForEach-Object { [Console]::Error.WriteLine($_.Message) }; exit 1 }`,
-					script)
+					`$errs = $null; [System.Management.Automation.Language.Parser]::ParseFile($env:AGENT_HUD_PARSE_SCRIPT, [ref]$null, [ref]$errs) | Out-Null; if ($errs.Count -gt 0) { $errs | ForEach-Object { [Console]::Error.WriteLine($_.Message) }; exit 1 }`)
+				cmd.Env = append(os.Environ(), "AGENT_HUD_PARSE_SCRIPT="+script)
 				if out, err := cmd.CombinedOutput(); err != nil {
 					t.Fatalf("PowerShell AST syntax error in %s: %v\n%s", script, err, string(out))
 				}
