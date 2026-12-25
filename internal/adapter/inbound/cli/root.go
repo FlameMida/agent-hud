@@ -378,8 +378,13 @@ func NewDefaultRunnerWithOptions(env map[string]string, opts ...RunnerOption) *R
 	binOpts = append(binOpts, paths.WithBinaryPathConfigurator(pathMgr))
 	binOpts = append(binOpts, cfg.binaryOpts...)
 	binMgr := paths.NewBinaryManager(binOpts...)
+	updStateStore := p.updStateStore
+	if updStateStore == nil {
+		updStateStore = updateadapter.NewStateStore(cacheDir)
+	}
 	doctorSvc := app.NewDoctorService(Version, p.cfgStore, p.renderSvc, settingsStore)
 	doctorSvc.SetBinaryInspector(binMgr, env)
+	doctorSvc.SetUpdateStateStore(updStateStore)
 	doctorSvc.SetDaemonProber(daemonProberFunc(func(ctx context.Context) (port.DaemonCheck, error) {
 		return daemon.Probe(ctx, sockPath, 150*time.Millisecond)
 	}))
@@ -398,12 +403,15 @@ func NewDefaultRunnerWithOptions(env map[string]string, opts ...RunnerOption) *R
 				ConfigDir: cfgDir,
 			}, now)
 			return app.OrphanSweepReport{
-				RemovedTemp:  sw.RemovedTemp,
-				RemovedLocks: sw.RemovedLocks,
-				Skipped:      sw.Skipped,
+				RemovedTemp:        sw.RemovedTemp,
+				RemovedLocks:       sw.RemovedLocks,
+				Skipped:            sw.Skipped,
+				BinaryBlockReason:  sw.BinaryBlockReason,
+				BinaryBlockMessage: sw.BinaryBlockMessage,
 			}
 		},
 	)
+	repairSvc.SetPathConfigurator(pathMgr, env)
 	wireSvc := app.NewWireService(settingsStore, binPath)
 	initSvc := app.NewInitService(Version, binMgr, p.cfgStore, configSvc, settingsStore, doctorSvc)
 	initSvc.SetPathConfigurator(pathMgr)
@@ -438,10 +446,6 @@ func NewDefaultRunnerWithOptions(env map[string]string, opts ...RunnerOption) *R
 	updFetcher := updateadapter.NewHTTPFetcher(cfg.updateFetcherOpts...)
 	updVerifier := updateadapter.NewArchiveVerifier()
 	updPostApply := updateadapter.NewPostApplyRunner()
-	updStateStore := p.updStateStore
-	if updStateStore == nil {
-		updStateStore = updateadapter.NewStateStore(cacheDir)
-	}
 	updateSvc := app.NewUpdateService(
 		Version,
 		p.cfgStore,
@@ -1237,10 +1241,44 @@ func (r *Runner) runDoctor(ctx context.Context, args []string, stdout, stderr io
 		}
 		_, _ = fmt.Fprintf(stdout, "%s (%s)\n", title, report.BinaryVersion)
 		if report.Binary != nil {
-			_, _ = fmt.Fprintf(stdout, "  binary: stable=%s exists=%v in_path=%v shadowed=%v\n",
+			_, _ = fmt.Fprintf(stdout, "  binary: stable=%s exists=%v in_path=%v shadowed=%v",
 				report.Binary.StablePath, report.Binary.StableExists, report.Binary.InPath, report.Binary.PathShadowed)
+			if report.Binary.ManagedSymlinkStatus != "" {
+				_, _ = fmt.Fprintf(stdout, " symlink=%s", report.Binary.ManagedSymlinkStatus)
+			}
+			if report.Binary.PathConfigStatus != "" {
+				_, _ = fmt.Fprintf(stdout, " path_config=%s", report.Binary.PathConfigStatus)
+			}
+			_, _ = fmt.Fprintln(stdout)
+			if report.Binary.PublishLockWarning != "" {
+				_, _ = fmt.Fprintf(stdout, "  ! publish_lock_warning: %s\n", report.Binary.PublishLockWarning)
+			}
 			if report.Binary.PathGuidance != "" {
 				_, _ = fmt.Fprintf(stdout, "  ! path_guidance: %s\n", report.Binary.PathGuidance)
+			}
+		}
+		if report.Update != nil {
+			u := report.Update
+			_, _ = fmt.Fprintf(stdout, "  update: mode=%s offline=%v current=%s", u.Mode, u.Offline, u.CurrentVersion)
+			if u.LatestVersion != "" {
+				_, _ = fmt.Fprintf(stdout, " latest=%s available=%v", u.LatestVersion, u.UpdateAvailable)
+			}
+			if u.LastAction != "" {
+				_, _ = fmt.Fprintf(stdout, " last_action=%s", u.LastAction)
+			}
+			_, _ = fmt.Fprintln(stdout)
+			if u.UpdateAvailable && u.LatestVersion != "" {
+				msg := fmt.Sprintf("Update available: v%s (current %s). Run `agent-hud update` to upgrade.",
+					strings.TrimPrefix(u.LatestVersion, "v"), u.CurrentVersion)
+				if r.deps.Translator != nil {
+					if localized := r.deps.Translator.Text(loc, "doctor.update_available", map[string]any{
+						"Latest":  strings.TrimPrefix(u.LatestVersion, "v"),
+						"Current": u.CurrentVersion,
+					}); localized != "" && localized != "doctor.update_available" {
+						msg = localized
+					}
+				}
+				_, _ = fmt.Fprintf(stdout, "  ! %s\n", msg)
 			}
 		}
 		_, _ = fmt.Fprintf(stdout, "  config_valid: %v\n", report.ConfigValid)

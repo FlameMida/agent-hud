@@ -411,6 +411,9 @@ func sweepBinaryDir(dataCanon string, now time.Time, rep *SweepReport) {
 	}
 	defer unlockPub()
 
+	_, txPreErr := os.Lstat(filepath.Join(binDir, publishTxFile))
+	hadOpenTx := txPreErr == nil
+
 	if recErr := RecoverInterruptedPublishTx(binDir, runtime.GOOS); recErr != nil {
 		if errors.Is(recErr, ErrUnrecoverablePublishTx) {
 			rep.BinaryBlockReason = "unrecoverable_publish_tx"
@@ -418,6 +421,11 @@ func sweepBinaryDir(dataCanon string, now time.Time, rep *SweepReport) {
 		}
 		rep.Skipped++
 		return
+	}
+	if hadOpenTx {
+		if _, txPostErr := os.Lstat(filepath.Join(binDir, publishTxFile)); errors.Is(txPostErr, os.ErrNotExist) {
+			rep.RemovedTemp++
+		}
 	}
 
 	root, err := OpenPinnedRoot(binDir)

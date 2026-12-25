@@ -457,31 +457,31 @@
 - 消费：T01 `port.PathConfigurator.{InspectPath,RepairManagedSymlinkIfOwned}`、T04 两层无环 `SweepOrphans`、T05 `port.UpdateStateStore.LoadState`/`port.UpdateCheck`/`app.RedactUpdateCheck`、T06 更新状态契约
 - 产出：`DoctorReport.Update` 只读诊断与 `RepairAction` `id="path.symlink"` 契约
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
 
   1. `TestCLIDoctor_ZeroNetworkUpdateSummaryAndManagedPathStatus`（`doctor_binary_cli_test.go`）：预置 `<CacheDir>/sync-state/update.json` 与被删除的已登记软链，执行 `agent-hud doctor --json` → 断言零网络零写盘、输出 `binary.managedSymlinkStatus == "missing"`、`update.latestVersion == "2.0.3"`、`update.updateAvailable == true`、无锁文件或目录创建；另测三类人工恢复边界：① 残留 0 字节/截断 `bin/agent-hud.lock`（`LockUnknown`）；② 旧死锁+未闭合 `tx`；③ **无锁无 `tx` 时损坏或符号链接的 `.agent-hud-gen-invalidated.json`** → 均只读输出脱敏 `binary.publishLockWarning` 人工核验恢复指引。
   2. `TestCLIDoctorFix_RepairsRegisteredBrokenSymlinkRecoversTxAndSkipsUnregisteredOrForeign`（`doctor_fix_cli_test.go`）：① 已登记 `.agent-hud-path-managed.json` 且软链缺失时 `doctor --fix --json` 产出 `id == "path.symlink", status == "fixed"` 且 `postReport.binary.managedSymlinkStatus == "ok"`，零改动 `~/.zshrc`；② 未登记、`AGENT_HUD_NO_MODIFY_PATH=1` 或第三方常规文件占坑时返 `status == "skipped"` 保留第三方文件；③ `orphans.sweep` 恢复未闭合 `.agent-hud-publish-tx.json` 并清扫过期 `.stage-*`、死 PID `.agent-hud.lock.tmp.*` 与未锁定 `.agent-hud.old.*.exe`；④ **组合故障测试（0 字节/截断 `LockUnknown` `bin/agent-hud.lock` + 可安全清理的过期缓存临时文件同时存在）**：断言缓存临时文件被正常清扫、`bin/agent-hud.lock` 保留绝不强拆，且 `orphans.sweep` 仍优先返 `status == "failed"`（绝不被 Cache 清理掩盖为 `"fixed"`）并输出脱敏人工恢复指引、`RepairReport.OK == false`；⑤ **无锁无 `tx` 时损坏/符号链接 `.agent-hud-gen-invalidated.json`**：`doctor --fix` 保留损坏文件零改写零 Binary 清扫，且 `orphans.sweep` 返 `status == "failed"` 并附人工恢复指引。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`go test -race -count=1 -run 'TestCLIDoctor_ZeroNetworkUpdateSummary|TestCLIDoctorFix_RepairsRegisteredBrokenSymlink' ./internal/adapter/inbound/cli`
   预期：失败——`DoctorReport.Update` 为空且 `RepairReport.Actions` 无 `path.symlink`。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. 更新 `internal/app/doctor_service.go`、`internal/app/repair_service.go` 与 `internal/app/lifecycle_redact.go`。
   2. 在 `internal/adapter/inbound/cli/root.go` 完成可选依赖注入与文本输出更新。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`go test -race -count=1 -run 'TestCLIDoctor|TestDoctor|TestRepair' ./internal/adapter/inbound/cli ./internal/app && CGO_ENABLED=0 go vet ./... && go test -count=1 . ./internal`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T08): add read-only PATH/update doctor diagnostics and path.symlink conservative repair"`
 
-红转绿记录：[执行时填写]
+红转绿记录：先行红绿。红：`DoctorReport.Update` 为空、`RepairReport.Actions` 无 `path.symlink` 且组合故障/`gen-invalidated` 损坏未透传 `BinaryBlockReason` 导致 `doctor --fix` 返回退出码 `0`。绿：`cli`+`app` 45 用例、`paths` `TestPathManager|TestSweepOrphans` 全绿、`CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...`、`CGO_ENABLED=0 go vet ./...` 与 `. ./internal` 架构守卫 2 用例全绿。
 
 ---
 

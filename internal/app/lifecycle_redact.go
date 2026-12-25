@@ -271,6 +271,10 @@ func RedactDoctorReport(r port.DoctorReport) port.DoctorReport {
 		b := RedactBinaryStatus(*r.Binary)
 		out.Binary = &b
 	}
+	if r.Update != nil {
+		u := RedactUpdateCheck(*r.Update)
+		out.Update = &u
+	}
 	if len(r.Hosts) == 0 {
 		out.Hosts = []port.HostCheck{}
 	} else {

@@ -1959,6 +1959,29 @@ func (m *PathManager) repairManagedSymlink(ctx context.Context, env map[string]s
 	}
 
 	binDir := filepath.Join(dd, "bin")
+	// For doctor --fix (expected == nil), fail fast read-only when PATH is not registered or
+	// stable binary is absent so we never create binDir or contend with locks unnecessarily.
+	if expected == nil {
+		if !isRealDir(binDir) {
+			rep.OK = true
+			rep.Action = "skipped"
+			rep.Reason = "not_managed"
+			return rep, nil
+		}
+		if prevMeta, hasPrev, metaErr := readManagedPathMetadata(binDir); metaErr == nil && (!hasPrev || prevMeta.SymlinkPath == "") {
+			rep.OK = true
+			rep.Action = "skipped"
+			rep.Reason = "not_managed"
+			return rep, nil
+		}
+		if fiStable, sErr := os.Lstat(stablePath); sErr != nil || fiStable.Mode()&os.ModeSymlink != 0 || !fiStable.Mode().IsRegular() || !isExecutableRegularFile(stablePath, goos) {
+			rep.OK = true
+			rep.Action = "skipped"
+			rep.Reason = "stable_binary_missing"
+			return rep, nil
+		}
+	}
+
 	unlock, err := acquirePathLocks(ctx, env, goos, dd, binDir, true)
 	if err != nil {
 		rep.Action = "failed"
@@ -1981,11 +2004,10 @@ func (m *PathManager) repairManagedSymlink(ctx context.Context, env map[string]s
 			rep.Reason = "superseded"
 			return rep, nil
 		}
-		err := fmt.Errorf("stable binary missing at %s", stablePath)
-		rep.Action = "failed"
+		rep.OK = true
+		rep.Action = "skipped"
 		rep.Reason = "stable_binary_missing"
-		rep.Error = err.Error()
-		return rep, err
+		return rep, nil
 	}
 
 	stableSHA, _, err := fileSHA256(stablePath)
