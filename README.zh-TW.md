@@ -76,6 +76,11 @@
 
 4 個宿主皆可透過**各自原生外掛／套件管道**安裝，亦可透過獨立靜態執行檔安全綁定。`agent-hud` **絕不靜默覆寫**既有第三方 `statusLine`／`status_line_provider` 設定——替換前強制確認並自動備份，`unwire` 時可無損還原。
 
+> **跨平台獨立安裝與自動 `PATH` 接入**：
+> - **Linux / macOS**：`./scripts/install.sh`（傳入 `--no-modify-path` 或設定 `AGENT_HUD_NO_MODIFY_PATH=1` 可略過 `PATH` 設定；附加 `--wire <host>` 可同時綁定宿主）
+> - **Windows（PowerShell）**：`.\scripts\install.ps1`（傳入 `-NoModifyPath` 或設定 `AGENT_HUD_NO_MODIFY_PATH=1` 可略過使用者 `PATH` 設定；附加 `-Wire <host>` 可同時綁定宿主）
+> - 兩套腳本皆會將執行檔安裝至穩定路徑（POSIX：`${XDG_DATA_HOME:-~/.local/share}/agent-hud/bin/agent-hud`，Windows：`%LOCALAPPDATA%\agent-hud\data\bin\agent-hud.exe`），並自動呼叫 `agent-hud path install` 接入使用者級 `PATH`，可隨時透過 `agent-hud path uninstall` 或 `agent-hud uninstall --apply --purge-binary --confirm-purge` 可逆移除。
+
 ### 1. Claude Code
 
 ```sh
@@ -142,8 +147,16 @@ agent-hud setup
 # 隨時開啟全螢幕 Config Studio 調整版面、配色與模組
 agent-hud config
 
-# 檢查宿主偵測狀態、綁定健康度與執行檔路徑
+# 檢查宿主偵測狀態、綁定健康度、受管 PATH 與快取更新狀態（零網路）
 agent-hud doctor
+
+# 手動檢查或立即更新（預設於背景靜默自動更新，可透過 update.mode 切換 auto / notify / off）
+agent-hud update --check
+agent-hud update
+
+# 獨立檢視、接入或移除使用者級 PATH 設定
+agent-hud path status
+agent-hud path install    # 或：agent-hud path uninstall
 
 # 一鍵安全解除綁定並還原先前備份的第三方狀態列
 agent-hud unwire --host <claude|agy|pi|codex>
@@ -171,7 +184,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 | **完整互動式 TUI 工具組** | `agent-hud setup`（5 步 Huh v2 引導精靈）、`agent-hud config`（Bubble Tea v2 設定工作室，支援 Wide 120 + Narrow 80 + 4 宿主 + UiTree 即時預覽與 `[a]` 負載動畫）、`agent-hud -p`（單鍵關閉的會話詳情檢視器，支援 1 秒輪詢與 `--json`／`--plain` 輸出）。 |
 | **無損 JSONC 與安全防護** | 以 `hujson` CST 保留註解無損回寫，搭配獨佔檔案鎖與 SHA-256 樂觀鎖衝突偵測、寫入前自動建立 `.undo.jsonc` 復原點、提供 JSON Schema（`schemas/config.schema.json`），並嚴禁專案級 `.agent-hud.jsonc` 定義或覆寫可執行的 `customSegments`。 |
 | **五語內建與東亞寬字元對齊** | 內嵌 `en`、`zh-CN`、`zh-TW`、`ja`、`ko` 完整詞條；介面語言 `locale` 與狀態列短標籤 `hudLocale` 獨立可配；支援 `~/.config/agent-hud/locales/*.json` 外部擴充，並以 `rivo/uniseg` 精準計算 CJK 與 Emoji 欄寬。 |
-| **零相依靜態高效能** | 純靜態 Go 1.27（`CGO_ENABLED=0`，6 平台約 7.1–7.9 MB），熱點路徑採用 `encoding/json/v2` + `jsontext` 串流解碼與強型別 `UiTree` 編碼、增量位元組偏移 JSONL 游標與唯讀無鎖 Git 探針；算繪熱路徑零同步網路等待，背景非同步同步可透過 `behavior.offline`／`AGENT_HUD_OFFLINE` 一鍵關閉。 |
+| **零相依靜態高效能與靜默自更新** | 純靜態 Go 1.27（`CGO_ENABLED=0`，6 平台約 7.1–7.9 MB），熱點路徑採用 `encoding/json/v2` + `jsontext` 串流解碼與強型別 `UiTree` 編碼、增量 JSONL 游標與唯讀無鎖 Git 探針；算繪熱路徑零同步網路等待，支援一鍵離線（`behavior.offline`／`AGENT_HUD_OFFLINE`）與官方 GitHub 錨定四重驗證的靜默自更新（全域 `update.mode`: `auto` \| `notify` \| `off`，`update.checkIntervalHours`: `1..168`，預設 `24`）。 |
 
 ### 內建預設版面對照
 
@@ -183,13 +196,16 @@ agent-hud unwire --host <claude|agy|pi|codex>
 
 | 指令 | 用途 |
 | :--- | :--- |
-| `agent-hud setup` | 5 步互動式引導精靈（即時預覽＋安全宿主綁定） |
+| `agent-hud setup [--no-modify-path]` | 5 步互動式引導精靈（即時預覽、受管 `PATH` 接入與安全宿主綁定） |
+| `agent-hud init --detect\|--apply [--no-modify-path]` | 無頭 `--json` 初始化偵測、穩定執行檔／`PATH` 落盤與冪等宿主綁定 |
+| `agent-hud path <status\|install\|uninstall> [--no-modify-path]` | 跨平台使用者級 `PATH` 接入與可逆移除（POSIX 軟連結＋標記區塊，Windows `HKCU\Environment\Path`） |
+| `agent-hud update [--check] [--force] [--offline] [--json]` | 以官方 GitHub `checksums.txt` 四重驗證的靜默／手動自更新（受 `update.mode` 與 `update.checkIntervalHours` 控制） |
 | `agent-hud config [--project] [--wizard]` | 全螢幕 Config Studio（亦支援 `get`／`set`／`unset`／`undo`／`reset`／`schema`） |
 | `agent-hud inspect` / `agent-hud -p` | 檢視未裁切的完整會話詳情彈窗（支援 `--sessions`、`--json`、`--plain`） |
 | `agent-hud sync [--target all\|pricing\|quota] [--force] [--json]` | 手動或背景同步本地價格目錄與 Agy 配額快照（設定 `behavior.offline` 或 `AGENT_HUD_OFFLINE=1` 時一鍵略過） |
 | `agent-hud preview [--host <h>] [--width <n>]` | 離線預覽任意宿主、寬度、預設、語言或 `--format uitree` |
 | `agent-hud wire / unwire --host <h>` | 交易式宿主綁定與解除綁定（自動備份與還原） |
-| `agent-hud doctor [--host all] [--json]` | 診斷宿主偵測、綁定健康度、執行檔路徑與設定有效性 |
+| `agent-hud doctor [--fix] [--host all] [--json]` | 零網路診斷宿主、綁定狀態、受管 `PATH` 與快取更新摘要，並支援安全 `--fix` 自癒 |
 | `agent-hud render --host <h>` | 由 Claude Code／Agy 呼叫的熱路徑狀態列渲染器 |
 | `agent-hud daemon` / `agent-hud mcp` | Pi 伴生 Socket 守護行程與 Codex stdio MCP `UiTree` 服務 |
 

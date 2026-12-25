@@ -76,6 +76,11 @@ Agy の残量比率（`remaining_fraction`）クォータを自動正規化し�
 
 すべての対応エージェントは**各ネイティブのプラグイン／パッケージ機能**から導入でき、スタンドアロン Go バイナリによる安全な組み込み（`wire`）も備えています。既存のサードパーティ `statusLine` / `status_line_provider` を**無断上書きすることは決してなく**、置換前に自動バックアップを作成し `unwire` で無損失に復元できます。
 
+> **クロスプラットフォーム導入と自動 `PATH` 設定**：
+> - **Linux / macOS**：`./scripts/install.sh`（`--no-modify-path` または `AGENT_HUD_NO_MODIFY_PATH=1` で `PATH` 変更をスキップ、`--wire <host>` で即座に連携）
+> - **Windows（PowerShell）**：`.\scripts\install.ps1`（`-NoModifyPath` または `AGENT_HUD_NO_MODIFY_PATH=1` でユーザー `PATH` 変更をスキップ、`-Wire <host>` で即座に連携）
+> - 両スクリプトとも固定パス（POSIX: `${XDG_DATA_HOME:-~/.local/share}/agent-hud/bin/agent-hud`、Windows: `%LOCALAPPDATA%\agent-hud\data\bin\agent-hud.exe`）へ配置し、`agent-hud path install` でユーザーレベルの `PATH` を安全に設定します（`agent-hud path uninstall` または `agent-hud uninstall --apply --purge-binary --confirm-purge` で可逆解除可能）。
+
 ### 1. Claude Code
 
 ```sh
@@ -142,8 +147,16 @@ agent-hud setup
 # いつでも全画面 Config Studio を起動して詳細調整
 agent-hud config
 
-# ホスト検出・ワイヤリング状態・バイナリパスを診断
+# ホスト検出・ワイヤリング状態・管理 PATH・キャッシュ更新状態を診断（ゼロネットワーク）
 agent-hud doctor
+
+# 公式検証付きアップデートの手動確認・適用（既定ではバックグラウンド自動更新、`update.mode` で auto/notify/off 切替）
+agent-hud update --check
+agent-hud update
+
+# ユーザーレベル PATH 連携の状態確認・導入・解除
+agent-hud path status
+agent-hud path install    # または: agent-hud path uninstall
 
 # ワイヤリングを安全に解除し、以前のステータスラインバックアップを復元
 agent-hud unwire --host <claude|agy|pi|codex>
@@ -171,7 +184,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 | **対話型 TUI ツール群** | `agent-hud setup`（5 ステップ Huh v2 ウィザード）、`agent-hud config`（Bubble Tea v2 Config Studio：Wide 120＋Narrow 80＋4 ホスト＋UiTree ライブプレビュー＆`[a]` 負荷アニメーション）、`agent-hud -p`（ワンキー終了のセッションインスペクタ、1 秒自動更新・`--json`/`--plain` 出力対応）。 |
 | **無損失 JSONC ＆ セキュリティ** | `hujson` CST によるコメント保持編集、排他ロック＋SHA-256 楽観ロック、書き込み前の `.undo.jsonc` 自動退避、JSON Schema（`schemas/config.schema.json`）対応。プロジェクト単位の `.agent-hud.jsonc` からは実行コマンドを伴う `customSegments` を厳格にブロックします。 |
 | **5 言語 i18n ＆ CJK 幅計算** | `en`・`zh-CN`・`zh-TW`・`ja`・`ko` の全カタログをバイナリ内蔵。UI 言語（`locale`）と HUD 短縮ラベル（`hudLocale`）を独立設定可能で、`~/.config/agent-hud/locales/*.json` による外部上書きと `rivo/uniseg` の正確な東アジア文字幅計算に対応。 |
-| **ゼロ依存・高パフォーマンス** | 純静的 Go 1.27（`CGO_ENABLED=0`、6 プラットフォーム約 7.1–7.9 MB）。`encoding/json/v2`＋`jsontext` ストリーミングによる高速 JSONL／`UiTree` 処理、バイトオフセット増分カーソル、ロックレス読み取り専用 Git プローブを備え、描画ホットパスは同期通信ゼロ・`behavior.offline`／`AGENT_HUD_OFFLINE` で完全オフライン切替可能です。 |
+| **ゼロ依存・高パフォーマンス＆自動更新** | 純静的 Go 1.27（`CGO_ENABLED=0`、6 プラットフォーム約 7.1–7.9 MB）。`encoding/json/v2`＋`jsontext` ストリーミングによる高速 JSONL／`UiTree` 処理、バイトオフセット増分カーソル、ロックレス読み取り専用 Git プローブを備え、描画ホットパスは同期通信ゼロ・`behavior.offline`／`AGENT_HUD_OFFLINE` で完全オフライン切替可能。公式 GitHub `checksums.txt` に固定された 4 段階検証のサイレント自動更新（`update.mode`: `auto` \| `notify` \| `off`、`update.checkIntervalHours`: `1..168`、既定 `24`）も内蔵します。 |
 
 ### 組み込みプリセット比較
 
@@ -183,13 +196,16 @@ agent-hud unwire --host <claude|agy|pi|codex>
 
 | コマンド | 説明 |
 | :--- | :--- |
-| `agent-hud setup` | ライブプレビュー付き 5 ステップ対話型セットアップウィザード |
+| `agent-hud setup [--no-modify-path]` | ライブプレビュー・管理 `PATH` 設定・安全ホスト連携付き 5 ステップウィザード |
+| `agent-hud init --detect\|--apply [--no-modify-path]` | 非対話 `--json` 検出・バイナリ／`PATH` 導入・冪等ホスト連携 |
+| `agent-hud path <status\|install\|uninstall> [--no-modify-path]` | クロスプラットフォームのユーザーレベル `PATH` 連携と可逆解除（POSIX シンボリックリンク＋保護マーカー、Windows `HKCU\Environment\Path`） |
+| `agent-hud update [--check] [--force] [--offline] [--json]` | 公式 GitHub 4 段階検証による自己更新（`update.mode`／`update.checkIntervalHours` で制御） |
 | `agent-hud config [--project] [--wizard]` | 全画面 Config Studio（`get`/`set`/`unset`/`undo`/`reset`/`schema` による非対話操作にも対応） |
 | `agent-hud inspect` / `agent-hud -p` | 省略なしのセッション詳細ポップアップ（`--sessions`・`--json`・`--plain`） |
 | `agent-hud sync [--target all\|pricing\|quota] [--force] [--json]` | 価格カタログと Agy クォータの非同期／手動同期（`behavior.offline` または `AGENT_HUD_OFFLINE=1` で即座にスキップ） |
 | `agent-hud preview [--host <h>] [--width <n>]` | 任意のホスト・幅・プリセット・言語・`--format uitree` のオフラインプレビュー |
 | `agent-hud wire / unwire --host <h>` | 自動バックアップ・復元付きの安全なホスト統合／解除 |
-| `agent-hud doctor [--host all] [--json]` | 導入済みホスト・ワイヤリング状態・バイナリ・設定の診断 |
+| `agent-hud doctor [--fix] [--host all] [--json]` | ホスト・ワイヤリング・`PATH`・キャッシュ更新状態のゼロネットワーク診断と安全な `--fix` 修復 |
 | `agent-hud render --host <h>` | Claude Code / Agy から呼び出されるホットパス描画コマンド |
 | `agent-hud daemon` / `agent-hud mcp` | Pi 用伴走ソケットデーモンおよび Codex 用 stdio MCP `UiTree` サーバー |
 

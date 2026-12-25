@@ -76,6 +76,11 @@ Built-in `agent-hud mcp` stdio provider serving version-gated multi-line **Codex
 
 Every supported agent can be installed through its **native plugin/package channel** or wired safely via the standalone Go binary. Third-party `statusLine` / `status_line_provider` configs are **never overwritten silently**—`agent-hud` backs them up automatically before replacing and restores them cleanly on `unwire`.
 
+> **Cross-Platform Standalone Binary & Automatic `PATH` Setup**:
+> - **Linux / macOS**: `./scripts/install.sh` (pass `--no-modify-path` or set `AGENT_HUD_NO_MODIFY_PATH=1` to skip `PATH` setup; `--wire <host>` wires immediately)
+> - **Windows (PowerShell)**: `.\scripts\install.ps1` (pass `-NoModifyPath` or set `AGENT_HUD_NO_MODIFY_PATH=1` to skip user `PATH` setup; `-Wire <host>` wires immediately)
+> - Both scripts install to the stable binary path (`${XDG_DATA_HOME:-~/.local/share}/agent-hud/bin/agent-hud` on POSIX, `%LOCALAPPDATA%\agent-hud\data\bin\agent-hud.exe` on Windows) and configure user-level `PATH` via `agent-hud path install` so `agent-hud` is directly runnable in new terminals (reversible via `agent-hud path uninstall` or `agent-hud uninstall --apply --purge-binary --confirm-purge`).
+
 ### 1. Claude Code
 
 ```sh
@@ -142,8 +147,16 @@ agent-hud setup
 # Open the full-screen Config Studio anytime
 agent-hud config
 
-# Verify host detection, wiring health, and binary paths
+# Verify host detection, wiring health, binary/PATH status, and cached update status
 agent-hud doctor
+
+# Check or apply verified self-updates manually (background auto-update runs silently by default)
+agent-hud update --check
+agent-hud update
+
+# Manage user-level PATH integration independently
+agent-hud path status
+agent-hud path install    # or: agent-hud path uninstall
 
 # Safely undo wiring and restore any previous third-party statusline backup
 agent-hud unwire --host <claude|agy|pi|codex>
@@ -171,7 +184,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 | **Interactive TUI Suite** | `agent-hud setup` (5-step Huh v2 wizard), `agent-hud config` (Bubble Tea v2 Config Studio with Wide 120 + Narrow 80 + 4-host + UiTree live preview and `[a]` load animation), and `agent-hud -p` (single-key-quit Session Inspector with 1s auto-polling and `--json`/`--plain` output). |
 | **Lossless JSONC & Security** | Comment-preserving CST editing via `hujson`, exclusive lock + SHA-256 optimistic concurrency check, automatic `.undo.jsonc` rollback before every write, IDE-ready JSON Schema (`schemas/config.schema.json`), and strict blocking of executable `customSegments` inside project-level `.agent-hud.jsonc`. |
 | **5-Language i18n & CJK Width** | Embedded `en`, `zh-CN`, `zh-TW`, `ja`, `ko` catalogs across HUD, Studio, Wizard, and Inspector; decoupled `locale` vs `hudLocale`; custom overrides via `~/.config/agent-hud/locales/*.json`; accurate Unicode East Asian grapheme width via `rivo/uniseg`. |
-| **Zero-Dependency Performance** | Pure static Go 1.27 (`CGO_ENABLED=0`, ~7.1–7.9 MB across 6 platforms), `encoding/json/v2` + `jsontext` streaming transcript & `UiTree` hot paths, incremental byte-offset JSONL cursors, read-only lockless Git probes, zero synchronous network waits on render, and one-toggle offline mode (`behavior.offline` / `AGENT_HUD_OFFLINE`). |
+| **Zero-Dependency Performance & Silent Self-Update** | Pure static Go 1.27 (`CGO_ENABLED=0`, ~7.1–7.9 MB across 6 platforms), `encoding/json/v2` + `jsontext` streaming transcript & `UiTree` hot paths, incremental byte-offset JSONL cursors, read-only lockless Git probes, zero synchronous network waits on render, one-toggle offline mode (`behavior.offline` / `AGENT_HUD_OFFLINE`), and GitHub-anchored silent self-update (`update.mode`: `auto` \| `notify` \| `off`, `update.checkIntervalHours`: `1..168`, default `24`). |
 
 ### Built-in Presets
 
@@ -183,13 +196,16 @@ agent-hud unwire --host <claude|agy|pi|codex>
 
 | Command | Purpose |
 | :--- | :--- |
-| `agent-hud setup` | 5-step guided setup wizard with live preview and safe host wiring |
+| `agent-hud setup [--no-modify-path]` | 5-step guided setup wizard with live preview, managed `PATH` setup, and safe host wiring |
+| `agent-hud init --detect\|--apply [--no-modify-path]` | Headless `--json` lifecycle detection, binary/`PATH` setup, and idempotent host wiring |
+| `agent-hud path <status\|install\|uninstall> [--no-modify-path]` | Cross-platform user-level `PATH` integration and reversible cleanup (POSIX symlink + guarded rc block, Windows `HKCU\Environment\Path`) |
+| `agent-hud update [--check] [--force] [--offline] [--json]` | GitHub-anchored four-gate verified self-update (configured via global `update.mode` and `update.checkIntervalHours`) |
 | `agent-hud config [--project] [--wizard]` | Full-screen Config Studio (`get`/`set`/`unset`/`undo`/`reset`/`schema` for scripting) |
 | `agent-hud inspect` / `agent-hud -p` | Full unclipped session inspector popup (`--sessions`, `--json`, `--plain`) |
 | `agent-hud sync [--target all\|pricing\|quota] [--force] [--json]` | Refresh local pricing catalog & Agy quota snapshot (skipped cleanly when `behavior.offline` or `AGENT_HUD_OFFLINE=1` is set) |
 | `agent-hud preview [--host <h>] [--width <n>]` | Offline preview for any host, width, preset, locale, or `--format uitree` |
 | `agent-hud wire / unwire --host <h>` | Transactional host integration with automatic backup and restore |
-| `agent-hud doctor [--host all] [--json]` | Diagnose installed hosts, wiring state, binary paths, and config validity |
+| `agent-hud doctor [--fix] [--host all] [--json]` | Zero-network diagnostics for hosts, wiring, `PATH`, cached updates, and safe `--fix` repair |
 | `agent-hud render --host <h>` | Hot-path statusline renderer invoked by Claude Code / Agy |
 | `agent-hud daemon` / `agent-hud mcp` | Companion socket daemon (Pi) and stdio MCP `UiTree` server (Codex) |
 

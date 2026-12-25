@@ -501,30 +501,30 @@
 - 消费：T01–T08 全部 CLI 契约、脚本入口与安全红线
 - 产出：全仓版本同步守卫、5 语文档/安全说明/内嵌 Skill 及三平台 `CGO_ENABLED=0` 交叉构建绿灯
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
 
   在 `scripts/release_scripts_test.py` 新增 `test_verify_manifest_sync_catches_go_version_drift`：在临时克隆仓中分别将 `internal/adapter/inbound/cli/root.go` 与 `internal/adapter/inbound/mcp/server.go` 的默认版本改为 `"0.0.1"`，运行 `bump-version.py --verify-sync` → 断言返回非零并指明漂移文件。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`python3 -m unittest scripts.release_scripts_test -k test_verify_manifest_sync_catches_go_version_drift`
   预期：断言失败——当前 `verify_manifest_sync()` 未校验 `cli/root.go` 与 `mcp/server.go`，返回退出码 `0`。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. 更新 `scripts/bump-version.py` `verify_manifest_sync()` 纳入 `internal/adapter/inbound/cli/root.go` 与 `internal/adapter/inbound/mcp/server.go`。
   2. 同步更新 `skills/agent-hud/SKILL.md`、`SECURITY.md` 与 5 语 `README*.md`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`python3 scripts/release_scripts_test.py && go test -count=1 . ./internal && go test -count=1 -run 'TestCodex|TestUnifiedSkill' ./internal/adapter/inbound/cli && TMP_BUILD="$(mktemp -d)" && trap 'rm -rf "$TMP_BUILD"' EXIT && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o "$TMP_BUILD/agent-hud-darwin-arm64" ./cmd/agent-hud && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o "$TMP_BUILD/agent-hud-linux-amd64" ./cmd/agent-hud && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o "$TMP_BUILD/agent-hud-windows-amd64.exe" ./cmd/agent-hud && CGO_ENABLED=0 go vet ./...`
   预期：全部通过，仓库工作区零新增编译产物。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "docs(T09): sync release verify_manifest_sync, SKILL.md, SECURITY.md, and 5-locale READMEs"`
 
-红转绿记录：[执行时填写]
+红转绿记录：先行红绿。红：`test_verify_manifest_sync_catches_go_version_drift` 断言失败（`verify_manifest_sync()` 返回 `0`，未检测 `cli/root.go` 与 `mcp/server.go` 漂移）。绿：`scripts/release_scripts_test.py` 6/6、`bump-version.py --verify-sync` 同步通过、`go test -count=1 . ./internal`（`pi_embed_arch_test.go` + `internal/arch_test.go`）、`TestCodex|TestUnifiedSkill`、`darwin/arm64` + `linux/amd64` + `windows/amd64` 三平台 `CGO_ENABLED=0` 临时目录交叉编译与 `go vet ./...`（native + windows）全绿，仓库零新增编译产物。
 
 ## 执行记录
 
