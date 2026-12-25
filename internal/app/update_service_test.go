@@ -299,13 +299,17 @@ func TestUpdateService_DecisionTableLeaseRenewalAndLockedSupersededPostApply(t *
 		if codeDev != 0 || !repDev.OK || repDev.Action != "skipped" || repDev.Reason != "dev_build" || repDev.LatestVersion != "2.0.3" {
 			t.Fatalf("dev fg --check = (%+v, %d)", repDev, codeDev)
 		}
-		// dev --background writes LastAttemptUnix + NextAllowedUnix preserving LastCheckUnix==0!
-		repDevBg, codeDevBg, _ := svcDev.Update(ctx, port.UpdateRequest{Background: true})
+		if stChk, ok := stDev.LoadState(); !ok || stChk.LatestVersion != "2.0.3" || stChk.LastCheckUnix != *nowDev {
+			t.Fatalf("dev fg --check did not refresh update.json: %+v", stChk)
+		}
+		// dev --background (fresh state) writes LastAttemptUnix + NextAllowedUnix preserving LastCheckUnix==0!
+		svcDevBg, stDevBg, _, _, _, _, nowDevBg := newHarness(t, "dev", config.Profile{})
+		repDevBg, codeDevBg, _ := svcDevBg.Update(ctx, port.UpdateRequest{Background: true})
 		if codeDevBg != 0 || repDevBg.Action != "skipped" || repDevBg.Reason != "dev_build" {
 			t.Fatalf("dev bg = (%+v, %d)", repDevBg, codeDevBg)
 		}
-		stD, ok := stDev.LoadState()
-		if !ok || stD.LastCheckUnix != 0 || stD.LastAttemptUnix != *nowDev || stD.NextAllowedUnix <= *nowDev {
+		stD, ok := stDevBg.LoadState()
+		if !ok || stD.LastCheckUnix != 0 || stD.LastAttemptUnix != *nowDevBg || stD.NextAllowedUnix <= *nowDevBg {
 			t.Fatalf("dev bg state = %+v, want LastCheckUnix==0 and NextAllowedUnix>now", stD)
 		}
 	})
@@ -593,4 +597,234 @@ func TestUpdateService_DecisionTableLeaseRenewalAndLockedSupersededPostApply(t *
 	})
 
 	_ = sync.Mutex{}
+}
+
+type fakeManagedAssetsForReview struct {
+	piErr    error
+	skillErr error
+}
+
+func (f *fakeManagedAssetsForReview) EnsureManagedPiPackageForUpdate(port.ExpectedBinaryIdentity) (port.PostApplyAction, error) {
+	if f.piErr != nil {
+		return port.PostApplyAction{ID: "pi.package", Status: "failed", Message: f.piErr.Error()}, f.piErr
+	}
+	return port.PostApplyAction{ID: "pi.package", Status: "skipped"}, nil
+}
+
+func (f *fakeManagedAssetsForReview) EnsureManagedSkillForUpdate(host string, _ port.ExpectedBinaryIdentity) (port.PostApplyAction, error) {
+	if f.skillErr != nil {
+		return port.PostApplyAction{ID: "host." + host + ".skill", Status: "failed", Message: f.skillErr.Error()}, f.skillErr
+	}
+	return port.PostApplyAction{ID: "host." + host + ".skill", Status: "skipped"}, nil
+}
+
+func TestUpdateService_ReviewFixes_CooldownFormulaRules0To5AndWarnings(t *testing.T) {
+	ctx := context.Background()
+	binSHA := shaHexOf("new-bin-2.0.3")
+
+	t.Run("cooldown_formula_backoff_expiry_shortened_interval_and_attempt_anchor", func(t *testing.T) {
+		now := int64(1700010000)
+		// 1. FailureCount > 0 and backoff expired -> MUST NOT be blocked by recent LastCheckUnix!
+		stBackoffExpired := port.UpdateState{
+			FailureCount:    2,
+			LastCheckUnix:   now - 120, // within 24h normal interval!
+			NextAllowedUnix: now - 1,   // backoff expired!
+		}
+		if inCool, reason := app.IsUpdateInCooldown(stBackoffExpired, now, 24); inCool {
+			t.Fatalf("expired backoff must retry immediately even if LastCheckUnix is recent, got inCool=%v reason=%q", inCool, reason)
+		}
+
+		// 2. FailureCount == 0 and user shortened interval from 168h -> 1h: min(nextAllowed, anchor+interval) expires!
+		stShortened := port.UpdateState{
+			FailureCount:    0,
+			LastCheckUnix:   now - 4000,   // > 1h ago
+			NextAllowedUnix: now + 500000, // old 168h window
+		}
+		if inCool, reason := app.IsUpdateInCooldown(stShortened, now, 1); inCool {
+			t.Fatalf("shortened interval (1h) must honor min(nextAllowed, anchor+interval), got inCool=%v reason=%q", inCool, reason)
+		}
+
+		// 3. FailureCount == 0, LastCheckUnix == 0, LastAttemptUnix recent, NextAllowedUnix == 0 -> anchor = max(check, attempt)!
+		stAttemptAnchor := port.UpdateState{
+			FailureCount:    0,
+			LastCheckUnix:   0,
+			LastAttemptUnix: now - 60,
+			NextAllowedUnix: 0,
+		}
+		if inCool, reason := app.IsUpdateInCooldown(stAttemptAnchor, now, 24); !inCool || reason != "cooldown" {
+			t.Fatalf("LastAttemptUnix anchor must trigger cooldown, got inCool=%v reason=%q", inCool, reason)
+		}
+	})
+
+	t.Run("rule5_foreground_check_persists_state_on_success_and_preserves_on_failure", func(t *testing.T) {
+		now := int64(1700020000)
+		cacheDir := t.TempDir()
+		stStore := update.NewStateStore(cacheDir)
+		fetcher := &fakeReleaseFetcher{latestTag: "v2.0.3", checksums: defaultTestChecksums("2.0.3", binSHA)}
+		svc := app.NewUpdateService("2.0.2", &fakeUpdateConfigStore{}, fetcher, &fakeArchiveVerifier{}, &fakeBinaryInstallerForUpdate{eligOK: true}, stStore, &fakePostApplyRunner{}, nil, nil, nil, func() time.Time { return time.Unix(now, 0) })
+
+		// Pre-populate failureCount=2 to verify successful --check clears failureCount and refreshes update.json!
+		_ = stStore.SaveState(port.UpdateState{SchemaVersion: 1, FailureCount: 2, NextAllowedUnix: now + 900})
+
+		rep, code, err := svc.Update(ctx, port.UpdateRequest{Check: true})
+		if err != nil || code != 0 || !rep.OK || rep.Action != "update_available" || rep.LatestVersion != "2.0.3" {
+			t.Fatalf("fg --check = (%+v, %d, %v)", rep, code, err)
+		}
+		if rep.NextAllowedUnix != now+24*3600 {
+			t.Fatalf("fg --check NextAllowedUnix = %d, want %d", rep.NextAllowedUnix, now+24*3600)
+		}
+		st, ok := stStore.LoadState()
+		if !ok || st.LatestVersion != "2.0.3" || st.LastCheckUnix != now || st.LastAttemptUnix != now || st.LastSuccessUnix != now || st.NextAllowedUnix != now+24*3600 || st.FailureCount != 0 {
+			t.Fatalf("fg --check did not persist expected update.json state: %+v", st)
+		}
+
+		// Failure on subsequent --check MUST NOT pollute failureCount or LastCheckUnix!
+		fetcher.latestErr = errors.New("offline timeout")
+		_, codeFail, _ := svc.Update(ctx, port.UpdateRequest{Check: true})
+		if codeFail != 1 {
+			t.Fatalf("fg --check failure expected exit 1, got %d", codeFail)
+		}
+		stAfter, _ := stStore.LoadState()
+		if stAfter.FailureCount != 0 || stAfter.LastCheckUnix != now {
+			t.Fatalf("fg --check failure polluted update.json: %+v", stAfter)
+		}
+	})
+
+	t.Run("rule4_bg_mode_off_updates_attempt_preserving_last_check_and_ineligible_clears_failure_count", func(t *testing.T) {
+		now := int64(1700030000)
+		cacheDir := t.TempDir()
+		stStore := update.NewStateStore(cacheDir)
+		_ = stStore.SaveState(port.UpdateState{
+			SchemaVersion:   1,
+			LastCheckUnix:   now - 5000,
+			LastSuccessUnix: now - 5000,
+			NextAllowedUnix: now + 3600,
+			LatestVersion:   "2.0.3",
+		})
+		offCfg := config.Profile{}
+		offCfg.Update.Mode = "off"
+		fetcher := &fakeReleaseFetcher{latestTag: "v2.0.4"}
+		svc := app.NewUpdateService("2.0.2", &fakeUpdateConfigStore{global: offCfg}, fetcher, &fakeArchiveVerifier{}, &fakeBinaryInstallerForUpdate{eligOK: true}, stStore, &fakePostApplyRunner{}, nil, nil, nil, func() time.Time { return time.Unix(now, 0) })
+
+		rep, code, err := svc.Update(ctx, port.UpdateRequest{Background: true})
+		if err != nil || code != 0 || rep.Action != "skipped" || rep.Reason != "disabled" || fetcher.resolveCalls.Load() != 0 {
+			t.Fatalf("bg mode=off = (%+v, %d, %v) calls=%d", rep, code, err, fetcher.resolveCalls.Load())
+		}
+		st, ok := stStore.LoadState()
+		if !ok || st.LastAttemptUnix != now || st.LastAction != "skipped" || st.LastReason != "disabled" ||
+			st.LastCheckUnix != now-5000 || st.LastSuccessUnix != now-5000 || st.NextAllowedUnix != now+3600 || st.LatestVersion != "2.0.3" {
+			t.Fatalf("bg mode=off state = %+v, want preserved check/success/next/latest and updated attempt/action/reason", st)
+		}
+
+		// recordBgIneligible must clear prior FailureCount to 0 so subsequent cooldown is not mislabeled backoff!
+		cacheDir2 := t.TempDir()
+		stStore2 := update.NewStateStore(cacheDir2)
+		_ = stStore2.SaveState(port.UpdateState{SchemaVersion: 1, FailureCount: 3, NextAllowedUnix: now - 10})
+		svcDev := app.NewUpdateService("dev", &fakeUpdateConfigStore{}, fetcher, &fakeArchiveVerifier{}, &fakeBinaryInstallerForUpdate{eligOK: true}, stStore2, &fakePostApplyRunner{}, nil, nil, nil, func() time.Time { return time.Unix(now, 0) })
+		_, code2, _ := svcDev.Update(ctx, port.UpdateRequest{Background: true})
+		if code2 != 0 {
+			t.Fatalf("dev bg exit=%d, want 0", code2)
+		}
+		st2, _ := stStore2.LoadState()
+		if st2.FailureCount != 0 {
+			t.Fatalf("recordBgIneligible left FailureCount=%d, want 0", st2.FailureCount)
+		}
+	})
+
+	t.Run("rule2_uninstall_in_progress_action_and_bg_exit_code_consistent", func(t *testing.T) {
+		now := int64(1700040000)
+		cacheDir := t.TempDir()
+		stStore := update.NewStateStore(cacheDir)
+		// Hold L2 EX lock to trigger ErrUninstallInProgress in Stage 1!
+		uL2, acq, err := paths.TryAcquireFileLock(paths.LifecycleCacheLockPath(cacheDir))
+		if err != nil || !acq {
+			t.Fatalf("hold L2 EX: %v", err)
+		}
+		defer uL2()
+
+		fetcher := &fakeReleaseFetcher{latestTag: "v2.0.3", checksums: defaultTestChecksums("2.0.3", binSHA)}
+		svc := app.NewUpdateService("2.0.2", &fakeUpdateConfigStore{}, fetcher, &fakeArchiveVerifier{}, &fakeBinaryInstallerForUpdate{eligOK: true}, stStore, &fakePostApplyRunner{}, nil, nil, nil, func() time.Time { return time.Unix(now, 0) })
+
+		repFg, codeFg, _ := svc.Update(ctx, port.UpdateRequest{})
+		if codeFg != 1 || repFg.OK || repFg.Action != "failed" || repFg.Reason != "uninstall_in_progress" {
+			t.Fatalf("Stage 1 fg ErrUninstallInProgress = (%+v, %d), want failed/uninstall_in_progress exit 1", repFg, codeFg)
+		}
+		repBg, codeBg, _ := svc.Update(ctx, port.UpdateRequest{Background: true})
+		if codeBg != 0 || repBg.Action != "failed" || repBg.Reason != "uninstall_in_progress" {
+			t.Fatalf("Stage 1 bg ErrUninstallInProgress = (%+v, %d), want failed/uninstall_in_progress exit 0", repBg, codeBg)
+		}
+		uL2()
+
+		// Stage 2 ErrUninstallInProgress under --background -> action="failed", reason="uninstall_in_progress", exit 0!
+		binInst2 := &fakeBinaryInstallerForUpdate{
+			eligOK: true,
+			commitFn: func(context.Context, port.BinaryCommitRequest) (port.BinaryCommitResult, error) {
+				return port.BinaryCommitResult{Action: "failed", Reason: "uninstall_in_progress"}, port.ErrUninstallInProgress
+			},
+		}
+		svc2 := app.NewUpdateService("2.0.2", &fakeUpdateConfigStore{}, fetcher, &fakeArchiveVerifier{}, binInst2, update.NewStateStore(t.TempDir()), &fakePostApplyRunner{}, nil, nil, nil, func() time.Time { return time.Unix(now, 0) })
+		repS2Bg, codeS2Bg, _ := svc2.Update(ctx, port.UpdateRequest{Background: true})
+		if codeS2Bg != 0 || repS2Bg.Action != "failed" || repS2Bg.Reason != "uninstall_in_progress" {
+			t.Fatalf("Stage 2 bg ErrUninstallInProgress = (%+v, %d), want failed/uninstall_in_progress exit 0", repS2Bg, codeS2Bg)
+		}
+	})
+
+	t.Run("rule0_post_apply_uninstall_in_progress_strict_hex_and_persisted_warnings", func(t *testing.T) {
+		svcBase := app.NewUpdateService("2.0.3", &fakeUpdateConfigStore{}, &fakeReleaseFetcher{}, &fakeArchiveVerifier{}, &fakeBinaryInstallerForUpdate{eligOK: true}, update.NewStateStore(t.TempDir()), &fakePostApplyRunner{}, nil, &fakeManagedAssetsForReview{piErr: port.ErrUninstallInProgress}, nil, time.Now)
+
+		// Uppercase hex or whitespace-wrapped hex MUST be rejected with exit 2!
+		for _, badHex := range []string{strings.Repeat("A", 64), " " + strings.Repeat("a", 64), strings.Repeat("a", 64) + " "} {
+			_, code, _ := svcBase.Update(ctx, port.UpdateRequest{
+				PostApply:       true,
+				ExpectedVersion: "2.0.3",
+				ExpectedSHA256:  badHex,
+			})
+			if code != 2 {
+				t.Fatalf("expected exit 2 for non-canonical expected-sha256 %q, got %d", badHex, code)
+			}
+		}
+
+		// ErrUninstallInProgress returned by EnsureManagedPiPackageForUpdate MUST abort with ok=false, action="failed", reason="uninstall_in_progress", exit 1!
+		repPA, codePA, errPA := svcBase.Update(ctx, port.UpdateRequest{
+			PostApply:       true,
+			ExpectedVersion: "2.0.3",
+			ExpectedSHA256:  strings.Repeat("a", 64),
+		})
+		if codePA != 1 || repPA.OK || repPA.Action != "failed" || repPA.Reason != "uninstall_in_progress" || !errors.Is(errPA, port.ErrUninstallInProgress) {
+			t.Fatalf("post-apply ErrUninstallInProgress = (%+v, %d, %v), want ok=false failed/uninstall_in_progress exit 1", repPA, codePA, errPA)
+		}
+
+		// Stage 2 CleanupErr + Stage 3 failed PostApplyAction persisted into UpdateState.PostApplyWarnings!
+		stWarn := update.NewStateStore(t.TempDir())
+		fetcher := &fakeReleaseFetcher{latestTag: "v2.0.3", checksums: defaultTestChecksums("2.0.3", binSHA)}
+		binWarn := &fakeBinaryInstallerForUpdate{
+			eligOK: true,
+			commitFn: func(_ context.Context, req port.BinaryCommitRequest) (port.BinaryCommitResult, error) {
+				u, _, _ := req.AcquireUpdateLock()
+				defer u()
+				if req.OnCommitted != nil {
+					_ = req.OnCommitted()
+				}
+				return port.BinaryCommitResult{
+					Action:          "updated",
+					PreviousVersion: "2.0.2",
+					StablePath:      "/tmp/agent-hud",
+					CommittedSHA256: req.ExpectedSHA256,
+					CleanupErr:      errors.New("stage cleanup busy"),
+				}, nil
+			},
+		}
+		paWarn := &fakePostApplyRunner{
+			actions: []port.PostApplyAction{{ID: "daemon.recycle", Status: "failed", Message: "daemon busy"}},
+		}
+		svcWarn := app.NewUpdateService("2.0.2", &fakeUpdateConfigStore{}, fetcher, &fakeArchiveVerifier{}, binWarn, stWarn, paWarn, nil, nil, nil, time.Now)
+		repW, codeW, errW := svcWarn.Update(ctx, port.UpdateRequest{})
+		if errW != nil || codeW != 0 || repW.Action != "updated" {
+			t.Fatalf("update with post-apply warnings = (%+v, %d, %v)", repW, codeW, errW)
+		}
+		stLoaded, ok := stWarn.LoadState()
+		if !ok || len(stLoaded.PostApplyWarnings) < 2 {
+			t.Fatalf("expected CleanupErr and failed PostApplyAction persisted in PostApplyWarnings, got %+v", stLoaded.PostApplyWarnings)
+		}
+	})
 }

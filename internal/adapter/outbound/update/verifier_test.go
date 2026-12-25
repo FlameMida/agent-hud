@@ -249,3 +249,28 @@ func TestArchiveVerifierAndPostApplyRunner_SecurityGates(t *testing.T) {
 		}
 	})
 }
+
+func TestArchiveVerifier_RejectsPrereleaseVersionOutput(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	stageDir := filepath.Join(tmp, "stage")
+	binBody := []byte("fake-prerelease-binary-2.0.3-rc.1")
+	binSHA := sha256HexBytes(binBody)
+	arcPath := filepath.Join(tmp, "release.tar.gz")
+	writeTarGzFile(t, arcPath, []tarEntry{
+		{name: "agent-hud", body: binBody},
+	})
+
+	v := update.NewArchiveVerifier(update.WithVersionProbeFn(func(context.Context, string) (string, error) {
+		return "agent-hud 2.0.3-rc.1", nil
+	}))
+	if _, err := v.ExtractAndVerify(ctx, port.ArchiveVerifyRequest{
+		ArchivePath:       arcPath,
+		GOOS:              "linux",
+		ExpectedBinSHA256: binSHA,
+		ExpectedVersion:   "2.0.3",
+		StageDir:          stageDir,
+	}); err == nil {
+		t.Fatalf("expected Gate 4 to reject prerelease output 'agent-hud 2.0.3-rc.1' for expected stable '2.0.3'")
+	}
+}

@@ -30,10 +30,10 @@ const (
 	maxArchiveExpandedBytes = 64 << 20 // 64 MiB (+1 sentinel)
 	versionProbeTimeout     = 5 * time.Second
 	versionProbeMaxBytes    = 1024
-	postApplyTimeout        = 30 * time.Second
+	postApplyTimeout        = 10 * time.Second
 )
 
-var reVersionLine = regexp.MustCompile(`agent-hud\s+(v?[0-9]+\.[0-9]+\.[0-9]+)`)
+var reVersionLine = regexp.MustCompile(`agent-hud\s+(v?[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(?:\s|$)`)
 
 // VerifierOption configures StdlibArchiveVerifier.
 type VerifierOption func(*StdlibArchiveVerifier)

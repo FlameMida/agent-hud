@@ -30,7 +30,7 @@ func (r *Runner) runUpdate(ctx context.Context, args []string, stdout, stderr io
 		fs.SetOutput(stderr)
 	}
 
-	check := fs.Bool("check", false, "check latest release version without downloading or modifying disk")
+	check := fs.Bool("check", false, "check latest release version without downloading or modifying binary")
 	force := fs.Bool("force", false, "force update even when update.mode is off")
 	background := fs.Bool("background", false, "run in silent background mode respecting cooldown and update.mode")
 	postApply := fs.Bool("post-apply", false, "internal stage-3 reconciliation invoked by newly installed binary")

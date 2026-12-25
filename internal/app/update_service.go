@@ -19,10 +19,11 @@ import (
 )
 
 const (
-	stage1TotalBudget   = 120 * time.Second
-	inFlightLeaseSec    = int64(150)
-	stage2LockWait      = 2 * time.Second
-	earlyCleanupTimeout = 2 * time.Second
+	stage1TotalBudget     = 120 * time.Second
+	inFlightLeaseSec      = int64(150)
+	stage2LockWait        = 2 * time.Second
+	earlyCleanupTimeout   = 2 * time.Second
+	postApplyStageTimeout = 10 * time.Second
 )
 
 var (
@@ -33,21 +34,47 @@ var (
 
 // IsUpdateInCooldown is the single shared cooldown/backoff/in-flight-lease predicate consumed by
 // both UpdateService (Stage 1) and RenderService (hot-path trigger gate).
+//
+// Spec formula:
+//   - Backoff period (failureCount > 0): in cooldown iff now < nextAllowedUnix.
+//   - Normal period (failureCount == 0): anchor = max(lastCheckUnix, lastAttemptUnix).
+//     If anchor > 0 && nextAllowedUnix > 0 -> now < min(nextAllowedUnix, anchor+interval);
+//     else if anchor > 0 -> now < anchor+interval;
+//     else if nextAllowedUnix > 0 -> now < nextAllowedUnix;
+//     else immediately due.
 func IsUpdateInCooldown(state port.UpdateState, nowUnix int64, intervalHours int) (bool, string) {
 	if intervalHours < 1 {
 		intervalHours = 24
 	}
 	intervalSec := int64(intervalHours) * 3600
-	if state.NextAllowedUnix > 0 && nowUnix < state.NextAllowedUnix {
-		if state.FailureCount > 0 {
+	if state.FailureCount > 0 {
+		if state.NextAllowedUnix > 0 && nowUnix < state.NextAllowedUnix {
 			return true, "backoff"
 		}
-		if state.PendingAttempt != nil && state.LastAction == "in_progress" {
+		return false, ""
+	}
+	anchor := state.LastCheckUnix
+	if state.LastAttemptUnix > anchor {
+		anchor = state.LastAttemptUnix
+	}
+	var cutoff int64
+	switch {
+	case anchor > 0 && state.NextAllowedUnix > 0:
+		cutoff = state.NextAllowedUnix
+		if anchor+intervalSec < cutoff {
+			cutoff = anchor + intervalSec
+		}
+	case anchor > 0:
+		cutoff = anchor + intervalSec
+	case state.NextAllowedUnix > 0:
+		cutoff = state.NextAllowedUnix
+	default:
+		return false, ""
+	}
+	if nowUnix < cutoff {
+		if state.PendingAttempt != nil && state.LastAction == "in_progress" && nowUnix < state.NextAllowedUnix {
 			return true, "in_progress_lease"
 		}
-		return true, "cooldown"
-	}
-	if state.LastCheckUnix > 0 && nowUnix < state.LastCheckUnix+intervalSec {
 		return true, "cooldown"
 	}
 	return false, ""
@@ -119,7 +146,7 @@ func isValidHex64(s string) bool {
 	}
 	for i := 0; i < 64; i++ {
 		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
 			return false
 		}
 	}
@@ -186,8 +213,8 @@ func validateUpdateArgs(req port.UpdateRequest) error {
 		if _, ok := semver.Parse(req.ExpectedVersion); !ok {
 			return fmt.Errorf("--post-apply requires valid SemVer --expected-version (got %q)", req.ExpectedVersion)
 		}
-		if !isValidHex64(strings.TrimSpace(req.ExpectedSHA256)) {
-			return errors.New("--post-apply requires valid 64-hex --expected-sha256")
+		if !isValidHex64(req.ExpectedSHA256) {
+			return errors.New("--post-apply requires valid lowercase 64-hex --expected-sha256")
 		}
 		return nil
 	}
@@ -246,19 +273,12 @@ func (s *UpdateService) Update(ctx context.Context, req port.UpdateRequest) (por
 		return RedactUpdateReport(rep), 0, nil
 	}
 
-	// Rule 2: Foreground --check bypasses update.mode, cooldown, and singleflight lock (and never pollutes failureCount).
+	// Rule 5: Foreground --check bypasses update.mode and cooldown (refreshes update.json on success, never pollutes failureCount).
 	if req.Check {
-		return s.runForegroundCheck(ctx, baseReport())
+		return s.runForegroundCheck(ctx, baseReport(), intervalSec)
 	}
 
-	// Mode gate for apply/background modes.
-	if req.Background && !pol.UpdateCheck {
-		rep := baseReport()
-		rep.OK = true
-		rep.Action = "skipped"
-		rep.Reason = "disabled"
-		return RedactUpdateReport(rep), 0, nil
-	}
+	// Foreground mode="off" gate without --force (Rule 6).
 	if !req.Background && pol.UpdateMode == "off" && !req.Force {
 		rep := baseReport()
 		rep.OK = true
@@ -276,15 +296,14 @@ func (s *UpdateService) Update(ctx context.Context, req port.UpdateRequest) (por
 		return RedactUpdateReport(rep), 1, err
 	}
 
-	// Rule 3: Acquire Stage 1 0ms singleflight lock (L2 SH -> update.flock EX).
+	// Rule 2 & 3: Acquire Stage 1 0ms singleflight lock (L2 SH -> update.flock EX).
 	unlockStage1, acquired, lockErr := s.stateStore.TryLock()
 	if lockErr != nil {
 		rep := baseReport()
 		if errors.Is(lockErr, port.ErrUninstallInProgress) {
-			rep.Action = "skipped"
+			rep.Action = "failed"
 			rep.Reason = "uninstall_in_progress"
 			if req.Background {
-				rep.OK = true
 				return RedactUpdateReport(rep), 0, nil
 			}
 			rep.Error = lockErr.Error()
@@ -326,8 +345,38 @@ func (s *UpdateService) Update(ctx context.Context, req port.UpdateRequest) (por
 		return RedactUpdateReport(rep), 0, nil
 	}
 
-	// Cooldown / backoff check for --background.
+	// Rule 4 (--background): re-evaluate EffectiveNetworkPolicy under update.flock.
 	if req.Background {
+		if s.cfgStore != nil {
+			reProf, _, reErr := s.cfgStore.LoadEffective(req.CWD, strings.TrimSpace(req.ConfigPath))
+			pol = config.ResolveEffectiveNetworkPolicy(reProf, config.Profile{}, hostID, req.Env, req.Offline, reErr)
+			intervalHours = reProf.UpdateCheckIntervalHoursValue()
+			intervalSec = int64(intervalHours) * 3600
+		}
+		if pol.Offline {
+			rep := baseReport()
+			rep.OK = true
+			rep.Offline = true
+			rep.Action = "skipped"
+			rep.Reason = "offline"
+			return RedactUpdateReport(rep), 0, nil
+		}
+		if pol.UpdateMode == "off" || !pol.UpdateCheck {
+			// Rule 4.1: zero network, preserve lastCheckUnix/lastSuccessUnix/nextAllowedUnix/latestVersion;
+			// update only lastAttemptUnix/lastAction/lastReason.
+			state.LastAttemptUnix = nowUnix
+			state.LastAction = "skipped"
+			state.LastReason = "disabled"
+			state.LastError = ""
+			_ = s.stateStore.SaveState(state)
+			rep := baseReport()
+			rep.OK = true
+			rep.Action = "skipped"
+			rep.Reason = "disabled"
+			rep.LatestVersion = state.LatestVersion
+			rep.NextAllowedUnix = state.NextAllowedUnix
+			return RedactUpdateReport(rep), 0, nil
+		}
 		if inCool, coolReason := IsUpdateInCooldown(state, nowUnix, intervalHours); inCool {
 			rep := baseReport()
 			rep.OK = true
@@ -339,10 +388,11 @@ func (s *UpdateService) Update(ctx context.Context, req port.UpdateRequest) (por
 		}
 	}
 
-	// Rule 4: dev build & stable binary eligibility gate.
+	// Rule 4.3: dev build & stable binary eligibility gate.
 	recordBgIneligible := func(reason string) (port.UpdateReport, int, error) {
 		state.LastAttemptUnix = nowUnix
 		state.NextAllowedUnix = nowUnix + intervalSec
+		state.FailureCount = 0
 		state.LastAction = "skipped"
 		state.LastReason = reason
 		state.LastError = ""
@@ -611,20 +661,39 @@ func (s *UpdateService) Update(ctx context.Context, req port.UpdateRequest) (por
 			rep.OK = true
 			return RedactUpdateReport(rep), 0, nil
 		}
+		if req.Background && errors.Is(commitErr, port.ErrUninstallInProgress) {
+			rep.Action = "failed"
+			rep.Reason = "uninstall_in_progress"
+			return RedactUpdateReport(rep), 0, nil
+		}
 		return RedactUpdateReport(rep), 1, commitErr
 	}
 
-	// Stage 3: All locks released -> invoke newly installed binary's --post-apply reconciliation!
+	// Stage 3: All locks released -> invoke newly installed binary's bounded 10s --post-apply reconciliation!
 	var postActions []port.PostApplyAction
+	var postWarnings []string
+	if commitRes.CleanupErr != nil {
+		postWarnings = append(postWarnings, "stage_cleanup: "+commitRes.CleanupErr.Error())
+	}
+	if commitRes.StateSaveErr != nil {
+		postWarnings = append(postWarnings, "state_save: "+commitRes.StateSaveErr.Error())
+	}
 	if s.postApply != nil {
-		pa, paErr := s.postApply.RunPostApply(ctx, port.PostApplyRunRequest{
+		paCtx, paCancel := context.WithTimeout(ctx, postApplyStageTimeout)
+		pa, paErr := s.postApply.RunPostApply(paCtx, port.PostApplyRunRequest{
 			BinaryPath:      commitRes.StablePath,
 			FromVersion:     commitRes.PreviousVersion,
 			ExpectedVersion: latestVer,
 			ExpectedSHA256:  commitRes.CommittedSHA256,
 			Env:             req.Env,
 		})
+		paCancel()
 		postActions = append(postActions, pa...)
+		for _, a := range pa {
+			if a.Status == "failed" {
+				postWarnings = append(postWarnings, fmt.Sprintf("%s: %s", a.ID, a.Message))
+			}
+		}
 		if paErr != nil {
 			postActions = append(postActions, port.PostApplyAction{
 				ID:      "post_apply.exec",
@@ -632,7 +701,11 @@ func (s *UpdateService) Update(ctx context.Context, req port.UpdateRequest) (por
 				Status:  "failed",
 				Message: paErr.Error(),
 			})
+			postWarnings = append(postWarnings, "post_apply.exec: "+paErr.Error())
 		}
+	}
+	if len(postWarnings) > 0 && s.stateStore != nil {
+		s.persistPostApplyWarnings(postWarnings)
 	}
 
 	rep := baseReport()
@@ -646,6 +719,22 @@ func (s *UpdateService) Update(ctx context.Context, req port.UpdateRequest) (por
 	rep.NextAllowedUnix = committedNextAllowed
 	rep.PostApplyActions = postActions
 	return RedactUpdateReport(rep), 0, nil
+}
+
+func (s *UpdateService) persistPostApplyWarnings(warnings []string) {
+	warnCtx, cancel := context.WithTimeout(context.Background(), earlyCleanupTimeout)
+	defer cancel()
+	unlock, acq, err := s.stateStore.AcquireLockWithWait(warnCtx, earlyCleanupTimeout)
+	if err != nil || !acq || unlock == nil {
+		return
+	}
+	defer unlock()
+	cur, ok := s.stateStore.LoadState()
+	if !ok {
+		cur = port.UpdateState{SchemaVersion: 1, CurrentVersion: s.version}
+	}
+	cur.PostApplyWarnings = redactStringSliceText(warnings)
+	_ = s.stateStore.SaveState(cur)
 }
 
 func (s *UpdateService) cleanupEarlyStage2Failure(
@@ -725,7 +814,7 @@ func removeStageFileIfAllowed(stageDir, targetPath string) {
 	_ = os.Remove(targetPath)
 }
 
-func (s *UpdateService) runForegroundCheck(ctx context.Context, rep port.UpdateReport) (port.UpdateReport, int, error) {
+func (s *UpdateService) runForegroundCheck(ctx context.Context, rep port.UpdateReport, intervalSec int64) (port.UpdateReport, int, error) {
 	if s.fetcher == nil {
 		err := errors.New("release fetcher unavailable")
 		rep.Action = "failed"
@@ -735,6 +824,7 @@ func (s *UpdateService) runForegroundCheck(ctx context.Context, rep port.UpdateR
 	}
 	tag, err := s.fetcher.ResolveLatestTag(ctx)
 	if err != nil {
+		// Rule 5: failure does NOT increment failureCount or pollute background backoff window.
 		rep.Action = "failed"
 		rep.Reason = "resolve_failed"
 		rep.Error = err.Error()
@@ -742,20 +832,57 @@ func (s *UpdateService) runForegroundCheck(ctx context.Context, rep port.UpdateR
 	}
 	latestVer := strings.TrimPrefix(tag, "v")
 	rep.LatestVersion = latestVer
+
+	nowUnix := s.nowFn().Unix()
+	nextAllowed := nowUnix + intervalSec
+	var action, reason string
 	cmp, ok := semver.Compare(s.version, latestVer)
-	if !ok {
+	switch {
+	case !ok:
 		rep.OK = true
-		rep.Action = "skipped"
-		rep.Reason = "dev_build"
-		return RedactUpdateReport(rep), 0, nil
-	}
-	rep.OK = true
-	if cmp < 0 {
-		rep.Action = "update_available"
+		action = "skipped"
+		reason = "dev_build"
+	case cmp < 0:
+		rep.OK = true
+		action = "update_available"
 		rep.UpdateAvailable = true
-	} else {
-		rep.Action = "up_to_date"
+	default:
+		rep.OK = true
+		action = "up_to_date"
 		rep.UpdateAvailable = false
+	}
+	rep.Action = action
+	rep.Reason = reason
+	rep.NextAllowedUnix = nextAllowed
+
+	// Rule 5: on success, refresh update.json (latestVersion, timestamps, nextAllowedUnix, failureCount=0).
+	if s.stateStore != nil {
+		saveCtx, cancel := context.WithTimeout(ctx, stage2LockWait)
+		unlock, acq, lockErr := s.stateStore.AcquireLockWithWait(saveCtx, stage2LockWait)
+		cancel()
+		if errors.Is(lockErr, port.ErrUninstallInProgress) {
+			rep.OK = false
+			rep.Action = "failed"
+			rep.Reason = "uninstall_in_progress"
+			rep.Error = lockErr.Error()
+			return RedactUpdateReport(rep), 1, lockErr
+		}
+		if lockErr == nil && acq && unlock != nil {
+			defer unlock()
+			cur, _ := s.stateStore.LoadState()
+			cur.SchemaVersion = 1
+			cur.CurrentVersion = s.version
+			cur.LatestVersion = latestVer
+			cur.LastCheckUnix = nowUnix
+			cur.LastAttemptUnix = nowUnix
+			cur.LastSuccessUnix = nowUnix
+			cur.NextAllowedUnix = nextAllowed
+			cur.FailureCount = 0
+			cur.LastAction = action
+			cur.LastReason = reason
+			cur.LastError = ""
+			_ = s.stateStore.SaveState(cur)
+		}
 	}
 	return RedactUpdateReport(rep), 0, nil
 }
@@ -763,7 +890,7 @@ func (s *UpdateService) runForegroundCheck(ctx context.Context, rep port.UpdateR
 func (s *UpdateService) runPostApply(ctx context.Context, req port.UpdateRequest) (port.UpdateReport, int, error) {
 	expected := port.ExpectedBinaryIdentity{
 		Version: strings.TrimPrefix(strings.TrimSpace(req.ExpectedVersion), "v"),
-		SHA256:  strings.ToLower(strings.TrimSpace(req.ExpectedSHA256)),
+		SHA256:  req.ExpectedSHA256,
 	}
 	rep := port.UpdateReport{
 		OK:               true,
@@ -775,9 +902,20 @@ func (s *UpdateService) runPostApply(ctx context.Context, req port.UpdateRequest
 		PostApplyActions: []port.PostApplyAction{},
 	}
 
+	failUninstall := func(err error) (port.UpdateReport, int, error) {
+		rep.OK = false
+		rep.Action = "failed"
+		rep.Reason = "uninstall_in_progress"
+		rep.Error = err.Error()
+		return RedactUpdateReport(rep), 1, err
+	}
+
 	// Step 1: Cleanup stale Windows .old binaries.
 	if s.binary != nil {
 		removed, err := s.binary.CleanupStaleOldBinaries(req.Env)
+		if errors.Is(err, port.ErrUninstallInProgress) {
+			return failUninstall(err)
+		}
 		act := port.PostApplyAction{ID: "windows.old_cleanup"}
 		switch {
 		case err != nil:
@@ -797,6 +935,12 @@ func (s *UpdateService) runPostApply(ctx context.Context, req port.UpdateRequest
 	// Step 2: Repair managed symlink if registered and still matching expected stable binary identity.
 	if s.pathCfg != nil {
 		pRep, pErr := s.pathCfg.RepairManagedSymlinkForUpdate(ctx, req.Env, expected)
+		if errors.Is(pErr, port.ErrUninstallInProgress) || pRep.Reason == "uninstall_in_progress" {
+			if pErr == nil {
+				pErr = port.ErrUninstallInProgress
+			}
+			return failUninstall(pErr)
+		}
 		act := port.PostApplyAction{ID: "path.symlink", Target: pRep.SymlinkPath}
 		switch {
 		case pRep.Reason == "superseded":
@@ -828,7 +972,13 @@ func (s *UpdateService) runPostApply(ctx context.Context, req port.UpdateRequest
 
 	// Step 3: Refresh already-installed managed Pi package under generation-checked write locks.
 	if s.assets != nil {
-		piAct, _ := s.assets.EnsureManagedPiPackageForUpdate(expected)
+		piAct, piErr := s.assets.EnsureManagedPiPackageForUpdate(expected)
+		if errors.Is(piErr, port.ErrUninstallInProgress) {
+			return failUninstall(piErr)
+		}
+		if piErr != nil && piAct.Status == "" {
+			piAct = port.PostApplyAction{ID: "pi.package", Status: "failed", Message: piErr.Error()}
+		}
 		rep.PostApplyActions = append(rep.PostApplyActions, piAct)
 		if piAct.Message == "superseded" {
 			rep.Action = "skipped"
@@ -838,7 +988,13 @@ func (s *UpdateService) runPostApply(ctx context.Context, req port.UpdateRequest
 
 		// Step 4: Refresh already-installed managed host skills (claude, agy, codex).
 		for _, h := range []string{"claude", "agy", "codex"} {
-			skAct, _ := s.assets.EnsureManagedSkillForUpdate(h, expected)
+			skAct, skErr := s.assets.EnsureManagedSkillForUpdate(h, expected)
+			if errors.Is(skErr, port.ErrUninstallInProgress) {
+				return failUninstall(skErr)
+			}
+			if skErr != nil && skAct.Status == "" {
+				skAct = port.PostApplyAction{ID: "host." + h + ".skill", Status: "failed", Message: skErr.Error()}
+			}
 			rep.PostApplyActions = append(rep.PostApplyActions, skAct)
 			if skAct.Message == "superseded" {
 				rep.Action = "skipped"
@@ -851,6 +1007,9 @@ func (s *UpdateService) runPostApply(ctx context.Context, req port.UpdateRequest
 	// Step 5: Recycle outdated companion daemon (preserves newer daemon versions like 2.1.0!).
 	if s.daemonCtrl != nil {
 		dRes, dErr := s.daemonCtrl.ShutdownIfOutdated(ctx, expected.Version)
+		if errors.Is(dErr, port.ErrUninstallInProgress) {
+			return failUninstall(dErr)
+		}
 		act := port.PostApplyAction{ID: "daemon.recycle"}
 		switch {
 		case dErr != nil:
