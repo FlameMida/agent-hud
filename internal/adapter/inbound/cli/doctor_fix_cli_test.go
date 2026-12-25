@@ -258,7 +258,7 @@ func TestCLIDoctorFix_RepairsRegisteredBrokenSymlinkRecoversTxAndSkipsUnregister
 		}
 
 		winMem := paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ)
-		runner := cli.NewDefaultRunnerWithOptions(env, cli.WithPathOptions(paths.WithWinEnvPathStore(winMem)))
+		runner := cli.NewDefaultRunnerWithOptions(env, cli.WithPathOptions(paths.WithWinEnvPathStore(winMem), paths.WithDisallowRealWindowsRegistry()))
 
 		var out, errBuf bytes.Buffer
 		code := runner.Run(context.Background(), []string{"doctor", "--fix", "--json"}, nil, &out, &errBuf, env)
@@ -293,7 +293,7 @@ func TestCLIDoctorFix_RepairsRegisteredBrokenSymlinkRecoversTxAndSkipsUnregister
 		// 2a: Unregistered (no .agent-hud-path-managed.json) -> skipped.
 		_, envUnreg := newIsolatedEnv(t)
 		writeManagedStableBin(t, envUnreg, "1111222233334444")
-		r1 := cli.NewDefaultRunnerWithOptions(envUnreg, cli.WithPathOptions(paths.WithWinEnvPathStore(paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ))))
+		r1 := cli.NewDefaultRunnerWithOptions(envUnreg, cli.WithPathOptions(paths.WithWinEnvPathStore(paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ)), paths.WithDisallowRealWindowsRegistry()))
 		var out1, err1 bytes.Buffer
 		if code := r1.Run(context.Background(), []string{"doctor", "--fix", "--json"}, nil, &out1, &err1, envUnreg); code != 0 {
 			t.Fatalf("unregistered exit=%d out=%s err=%s", code, out1.String(), err1.String())
@@ -310,7 +310,7 @@ func TestCLIDoctorFix_RepairsRegisteredBrokenSymlinkRecoversTxAndSkipsUnregister
 		binDirOpt, stableOpt, _, shaOpt := writeManagedStableBin(t, envOpt, "1111222233334444")
 		linkOpt := filepath.Join(tmpOpt, ".local", "bin", "agent-hud")
 		_ = os.WriteFile(filepath.Join(binDirOpt, ".agent-hud-path-managed.json"), []byte(`{"schemaVersion":1,"installGenId":"aaaabbbbccccdddd","binarySha256":"`+shaOpt+`","binaryPublishGenId":"1111222233334444","goos":"`+runtime.GOOS+`","symlinkPath":"`+linkOpt+`","symlinkTarget":"`+stableOpt+`","rcFiles":[]}`), 0o600)
-		r2 := cli.NewDefaultRunnerWithOptions(envOpt, cli.WithPathOptions(paths.WithWinEnvPathStore(paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ))))
+		r2 := cli.NewDefaultRunnerWithOptions(envOpt, cli.WithPathOptions(paths.WithWinEnvPathStore(paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ)), paths.WithDisallowRealWindowsRegistry()))
 		var out2, err2 bytes.Buffer
 		if code := r2.Run(context.Background(), []string{"doctor", "--fix", "--json"}, nil, &out2, &err2, envOpt); code != 0 {
 			t.Fatalf("opt-out exit=%d out=%s err=%s", code, out2.String(), err2.String())
@@ -332,7 +332,7 @@ func TestCLIDoctorFix_RepairsRegisteredBrokenSymlinkRecoversTxAndSkipsUnregister
 		foreignBytes := "#!/bin/sh\necho third-party\n"
 		_ = os.WriteFile(linkFor, []byte(foreignBytes), 0o755)
 		_ = os.WriteFile(filepath.Join(binDirFor, ".agent-hud-path-managed.json"), []byte(`{"schemaVersion":1,"installGenId":"aaaabbbbccccdddd","binarySha256":"`+shaFor+`","binaryPublishGenId":"1111222233334444","goos":"`+runtime.GOOS+`","symlinkPath":"`+linkFor+`","symlinkTarget":"`+stableFor+`","rcFiles":[]}`), 0o600)
-		r3 := cli.NewDefaultRunnerWithOptions(envFor, cli.WithPathOptions(paths.WithWinEnvPathStore(paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ))))
+		r3 := cli.NewDefaultRunnerWithOptions(envFor, cli.WithPathOptions(paths.WithWinEnvPathStore(paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ)), paths.WithDisallowRealWindowsRegistry()))
 		var out3, err3 bytes.Buffer
 		if code := r3.Run(context.Background(), []string{"doctor", "--fix", "--json"}, nil, &out3, &err3, envFor); code != 0 {
 			t.Fatalf("foreign exit=%d out=%s err=%s", code, out3.String(), err3.String())
@@ -384,7 +384,7 @@ func TestCLIDoctorFix_RepairsRegisteredBrokenSymlinkRecoversTxAndSkipsUnregister
 			t.Fatal(err)
 		}
 
-		runner := cli.NewDefaultRunnerWithOptions(env, cli.WithPathOptions(paths.WithWinEnvPathStore(paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ))))
+		runner := cli.NewDefaultRunnerWithOptions(env, cli.WithPathOptions(paths.WithWinEnvPathStore(paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ)), paths.WithDisallowRealWindowsRegistry()))
 		var out, errBuf bytes.Buffer
 		code := runner.Run(context.Background(), []string{"doctor", "--fix", "--json"}, nil, &out, &errBuf, env)
 		if code != 0 {
@@ -425,7 +425,7 @@ func TestCLIDoctorFix_RepairsRegisteredBrokenSymlinkRecoversTxAndSkipsUnregister
 		oldMod := time.Now().Add(-5 * time.Minute)
 		_ = os.Chtimes(cacheTmp, oldMod, oldMod)
 
-		runner := cli.NewDefaultRunnerWithOptions(env, cli.WithPathOptions(paths.WithWinEnvPathStore(paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ))))
+		runner := cli.NewDefaultRunnerWithOptions(env, cli.WithPathOptions(paths.WithWinEnvPathStore(paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ)), paths.WithDisallowRealWindowsRegistry()))
 		var out, errBuf bytes.Buffer
 		code := runner.Run(context.Background(), []string{"doctor", "--fix", "--json"}, nil, &out, &errBuf, env)
 		if code != 1 {
@@ -479,7 +479,7 @@ func TestCLIDoctorFix_RepairsRegisteredBrokenSymlinkRecoversTxAndSkipsUnregister
 					t.Fatal(err)
 				}
 
-				runner := cli.NewDefaultRunnerWithOptions(env, cli.WithPathOptions(paths.WithWinEnvPathStore(paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ))))
+				runner := cli.NewDefaultRunnerWithOptions(env, cli.WithPathOptions(paths.WithWinEnvPathStore(paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ)), paths.WithDisallowRealWindowsRegistry()))
 				var out, errBuf bytes.Buffer
 				code := runner.Run(context.Background(), []string{"doctor", "--fix", "--json"}, nil, &out, &errBuf, env)
 				if code != 1 {

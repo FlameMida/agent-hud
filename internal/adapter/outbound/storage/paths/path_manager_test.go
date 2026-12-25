@@ -589,3 +589,123 @@ func TestPathManager_POSIXThreeStateSymlinkRCRaceCrossDataDirAndMetaRollback(t *
 		}
 	})
 }
+
+func TestPathManager_ReviewFixes_EmptyExpectedSHAWindowsDriftAndGuard(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("repair_for_update_fails_closed_on_empty_sha_or_unmanaged_meta", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX symlink subtest")
+		}
+		tmp := t.TempDir()
+		dd := filepath.Join(tmp, "data")
+		env := isolatedPathEnv(tmp, dd, nil)
+		stablePath, stableSHA := setupManagedStableBinary(t, dd, runtime.GOOS, "2.0.3", "1111222233334444")
+
+		pm := paths.NewPathManager(
+			paths.WithWinEnvPathStore(paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ)),
+			paths.WithDisallowRealWindowsRegistry(),
+		)
+		if rep, err := pm.InstallPath(ctx, env, port.PathInstallOptions{}); err != nil || !rep.OK {
+			t.Fatalf("InstallPath: rep=%+v err=%v", rep, err)
+		}
+		linkPath := filepath.Join(tmp, ".local", "bin", "agent-hud")
+		_ = os.Remove(linkPath)
+
+		// 1. Empty ExpectedSHA256 MUST fail closed without repairing symlink!
+		repEmpty, errEmpty := pm.RepairManagedSymlinkForUpdate(ctx, env, port.ExpectedBinaryIdentity{Version: "2.0.3", SHA256: ""})
+		if errEmpty == nil && repEmpty.Action == "installed" {
+			t.Fatalf("RepairManagedSymlinkForUpdate with empty SHA256 must fail closed, got rep=%+v err=%v", repEmpty, errEmpty)
+		}
+		if _, err := os.Lstat(linkPath); !os.IsNotExist(err) {
+			t.Fatalf("symlink should NOT be recreated when ExpectedSHA256 is empty")
+		}
+
+		// 2. Corrupt/mismatched .agent-hud-managed.json (even though stable binary bytes match stableSHA) -> superseded / no repair!
+		_ = os.WriteFile(filepath.Join(dd, "bin", ".agent-hud-managed.json"), []byte(`{"schemaVersion":1,"binaryName":"agent-hud","sha256":"`+strings.Repeat("0", 64)+`","installedAtUnix":1700000000}`), 0o600)
+		repMismatch, _ := pm.RepairManagedSymlinkForUpdate(ctx, env, port.ExpectedBinaryIdentity{Version: "2.0.3", SHA256: stableSHA})
+		if repMismatch.Action == "installed" || repMismatch.SymlinkAction == "created" {
+			t.Fatalf("RepairManagedSymlinkForUpdate must verify .agent-hud-managed.json ownership, got %+v (stable=%s)", repMismatch, stablePath)
+		}
+		if _, err := os.Lstat(linkPath); !os.IsNotExist(err) {
+			t.Fatalf("symlink should NOT be recreated when .agent-hud-managed.json does not match live binary")
+		}
+	})
+
+	t.Run("inspect_path_surfaces_disallow_real_windows_registry_guard", func(t *testing.T) {
+		tmp := t.TempDir()
+		dd := filepath.Join(tmp, "data")
+		env := isolatedPathEnv(tmp, dd, nil)
+		pm := paths.NewPathManager(
+			paths.WithPathGOOS("windows"),
+			paths.WithDisallowRealWindowsRegistry(),
+		)
+		rep := pm.InspectPath(env)
+		if rep.OK || rep.Action != "failed" || rep.Reason != "registry_guard" {
+			t.Fatalf("InspectPath must surface disallowRealWinReg guard failure instead of swallowing, got %+v", rep)
+		}
+	})
+
+	t.Run("windows_install_reports_drift_when_prev_meta_entry_differs", func(t *testing.T) {
+		tmp := t.TempDir()
+		dd := filepath.Join(tmp, "data")
+		env := isolatedPathEnv(tmp, dd, nil)
+		_, stableSHA := setupManagedStableBinary(t, dd, "windows", "2.0.3", "1111222233334444")
+		binDir := filepath.Join(dd, "bin")
+
+		// Pre-write managed path metadata recording a DIFFERENT prior WindowsUserPath entry!
+		prev := map[string]any{
+			"schemaVersion":      1,
+			"installGenId":       "aaaabbbbccccdddd",
+			"binarySha256":       stableSHA,
+			"binaryPublishGenId": "1111222233334444",
+			"goos":               "windows",
+			"rcFiles":            []any{},
+			"windowsUserPath": map[string]any{
+				"entry":           filepath.Join(tmp, "old-location", "bin"),
+				"addedByAgentHUD": true,
+			},
+		}
+		raw, _ := json.Marshal(prev)
+		_ = os.WriteFile(filepath.Join(binDir, ".agent-hud-path-managed.json"), raw, 0o600)
+
+		winMem := paths.NewMemoryWinEnvPathStore(filepath.Join(tmp, "old-location", "bin"), paths.WinRegExpandSZ)
+		pm := paths.NewPathManager(
+			paths.WithPathGOOS("windows"),
+			paths.WithWinEnvPathStore(winMem),
+			paths.WithDisallowRealWindowsRegistry(),
+		)
+		rep, err := pm.InstallPath(ctx, env, port.PathInstallOptions{})
+		if err != nil {
+			t.Fatalf("InstallPath windows drift: %v (rep=%+v)", err, rep)
+		}
+		if len(rep.ManualFollowups) == 0 {
+			t.Fatalf("expected drift manualFollowup when previous WindowsUserPath entry differs, got %+v", rep)
+		}
+	})
+
+	t.Run("relative_zdotdir_falls_back_to_home_instead_of_cwd", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX ZDOTDIR subtest")
+		}
+		tmp := t.TempDir()
+		dd := filepath.Join(tmp, "data")
+		env := isolatedPathEnv(tmp, dd, map[string]string{
+			"SHELL":   "/bin/zsh",
+			"ZDOTDIR": "relative-zdotdir",
+		})
+		setupManagedStableBinary(t, dd, runtime.GOOS, "2.0.3", "1111222233334444")
+		pm := paths.NewPathManager(
+			paths.WithWinEnvPathStore(paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ)),
+			paths.WithDisallowRealWindowsRegistry(),
+		)
+		rep, err := pm.InstallPath(ctx, env, port.PathInstallOptions{})
+		if err != nil || !rep.OK {
+			t.Fatalf("InstallPath with relative ZDOTDIR: rep=%+v err=%v", rep, err)
+		}
+		wantRC := filepath.Join(tmp, ".zshrc")
+		if len(rep.RCFiles) != 1 || rep.RCFiles[0] != wantRC {
+			t.Fatalf("expected relative ZDOTDIR to fall back to %q, got RCFiles=%v", wantRC, rep.RCFiles)
+		}
+	})
+}

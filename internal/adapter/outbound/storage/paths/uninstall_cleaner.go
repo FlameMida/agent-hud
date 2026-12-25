@@ -223,10 +223,18 @@ func (c *UninstallCleaner) SnapshotManagedBinaryAndPath() (binarySHA string, bin
 					return "", "", nil, nil, fmt.Errorf("capture binary file identity: %w", fErr)
 				}
 				fileID = fid
-				metaPath := filepath.Join(filepath.Dir(binPath), managedBinaryMetadataFile)
-				if meta, ok := readManagedMetadata(metaPath); ok &&
-					meta.BinaryName == filepath.Base(binPath) && strings.EqualFold(meta.SHA256, sha) {
-					binaryPublishGenID = meta.PublishGenID
+				binDir := filepath.Dir(binPath)
+				if bRoot, rErr := OpenPinnedRoot(binDir); rErr == nil {
+					meta, mExists, mErr := inspectPinnedManagedMeta(bRoot)
+					_ = bRoot.Close()
+					if mErr != nil {
+						return "", "", nil, nil, fmt.Errorf("read managed binary metadata: %w", mErr)
+					}
+					if mExists && meta.BinaryName == filepath.Base(binPath) && strings.EqualFold(meta.SHA256, sha) {
+						binaryPublishGenID = meta.PublishGenID
+					}
+				} else {
+					return "", "", nil, nil, fmt.Errorf("open binary directory: %w", rErr)
 				}
 			}
 		} else if !errors.Is(lErr, os.ErrNotExist) {
@@ -1469,6 +1477,7 @@ func (c *UninstallCleaner) purgeBinary(
 		frozenPath = frozen.FrozenPath
 	}
 	var pathRep port.PathConfigReport
+	var deferredBroadcast func() bool
 	if frozenPath != nil && c.pathCfg != nil {
 		// Verify existing parent directories of frozen symlink and rc files are not symlinks.
 		if frozenPath.SymlinkPath != "" {
@@ -1488,11 +1497,16 @@ func (c *UninstallCleaner) purgeBinary(
 			}
 		}
 		var pathErr error
-		pathRep, pathErr = c.pathCfg.UninstallPathForUninstall(c.env, port.PathUninstallOptions{
+		uOpts := port.PathUninstallOptions{
 			DataLease:              opts.DataLease,
 			FrozenPath:             frozenPath,
 			FrozenStableBinaryPath: binPath,
-		})
+		}
+		if pm, ok := c.pathCfg.(*PathManager); ok {
+			pathRep, deferredBroadcast, pathErr = pm.uninstallPathForUninstallDeferred(c.env, uOpts)
+		} else {
+			pathRep, pathErr = c.pathCfg.UninstallPathForUninstall(c.env, uOpts)
+		}
 		if pathErr != nil || pathRep.Action == "failed" {
 			// Hard I/O failure: preserve .agent-hud-path-managed.json and defer metadata/.old cleanup to --resume!
 			res.Status = "failed"
@@ -1576,6 +1590,9 @@ func (c *UninstallCleaner) purgeBinary(
 
 	if releasePubLock != nil {
 		releasePubLock()
+	}
+	if deferredBroadcast != nil {
+		_ = deferredBroadcast()
 	}
 	if binDirExists {
 		removeDirIfEmpty(binDir, domainKeys, protected)

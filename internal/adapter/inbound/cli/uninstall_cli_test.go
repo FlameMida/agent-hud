@@ -1416,3 +1416,88 @@ func TestUninstallPurgeCache_ActiveUpdateL2AndOrphanedUpdateFlock(t *testing.T) 
 		}
 	})
 }
+
+func TestCLIUninstallResume_PreCheckRejectsFrozenPathParentSymlinkBeforeBinaryDelete(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink parent drift test")
+	}
+	env, root := uninstallTestEnv(t)
+	dd := paths.DataDir(env)
+	binDir := filepath.Join(dd, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stableBin := filepath.Join(binDir, "agent-hud")
+	binBytes := []byte("#!/bin/sh\necho agent-hud 2.0.2\n")
+	if err := os.WriteFile(stableBin, binBytes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	binSum := sha256.Sum256(binBytes)
+	binSHA := hex.EncodeToString(binSum[:])
+	metaBytes, _ := json.Marshal(paths.ManagedBinaryMetadata{
+		SchemaVersion:   1,
+		BinaryName:      "agent-hud",
+		SHA256:          binSHA,
+		InstalledAtUnix: 1700000000,
+		PublishGenID:    "1122334455667788",
+	})
+	if err := os.WriteFile(filepath.Join(binDir, ".agent-hud-managed.json"), metaBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Install managed PATH first so FrozenPath.SymlinkPath is captured (~/.local/bin/agent-hud).
+	winMem := paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ)
+	r := cli.NewDefaultRunnerWithOptions(env, cli.WithPathOptions(
+		paths.WithWinEnvPathStore(winMem),
+		paths.WithDisallowRealWindowsRegistry(),
+	))
+	var pOut, pErr bytes.Buffer
+	if code := r.Run(context.Background(), []string{"path", "install", "--json"}, nil, &pOut, &pErr, env); code != 0 {
+		t.Fatalf("path install failed: code=%d out=%s err=%s", code, pOut.String(), pErr.String())
+	}
+
+	// Make claude settings fail Phase A by wiring claude then making its dir read-only so uninstall creates journal before Phase B!
+	claudeSettings := filepath.Join(env["CLAUDE_CONFIG_DIR"], "settings.json")
+	_ = os.MkdirAll(filepath.Dir(claudeSettings), 0o700)
+	_ = os.WriteFile(claudeSettings, []byte(`{"statusLine":{"type":"command","command":"`+stableBin+` render --host claude"}}`), 0o600)
+	_ = os.Chmod(filepath.Dir(claudeSettings), 0o500)
+	defer func() { _ = os.Chmod(filepath.Dir(claudeSettings), 0o700) }()
+
+	var u1Out, u1Err bytes.Buffer
+	code1 := r.Run(context.Background(), []string{"uninstall", "--apply", "--hosts", "claude", "--purge-binary", "--confirm-purge", "--json"}, nil, &u1Out, &u1Err, env)
+	if code1 != 1 {
+		t.Fatalf("expected Phase A failure creating journal, got code=%d out=%s err=%s", code1, u1Out.String(), u1Err.String())
+	}
+	var rep1 port.UninstallReport
+	if err := json.Unmarshal(u1Out.Bytes(), &rep1); err != nil || rep1.RunID == "" {
+		t.Fatalf("expected journal runId from failed Phase A: err=%v out=%s", err, u1Out.String())
+	}
+	// Restore claude dir permissions so resume could proceed if pre-check didn't catch the symlink drift!
+	_ = os.Chmod(filepath.Dir(claudeSettings), 0o700)
+
+	// Now replace ~/.local/bin (parent of FrozenPath.SymlinkPath) with a symlink!
+	localBin := filepath.Join(root, ".local", "bin")
+	if err := os.RemoveAll(localBin); err != nil {
+		t.Fatal(err)
+	}
+	otherDir := filepath.Join(root, "hijacked-bin")
+	_ = os.MkdirAll(otherDir, 0o700)
+	if err := os.Symlink(otherDir, localBin); err != nil {
+		t.Fatal(err)
+	}
+
+	// Resume MUST fail at pre-check with resume_target_drift (exit 2) BEFORE deleting stableBin!
+	var u2Out, u2Err bytes.Buffer
+	code2 := r.Run(context.Background(), []string{
+		"uninstall", "--apply", "--resume", "--expected-run-id", rep1.RunID, "--confirm-purge", "--json",
+	}, nil, &u2Out, &u2Err, env)
+	if code2 != 2 {
+		t.Fatalf("expected exit 2 (resume_target_drift) on FrozenPath parent symlink drift, got code=%d out=%s err=%s", code2, u2Out.String(), u2Err.String())
+	}
+	if !strings.Contains(u2Out.String(), "resume_target_drift") {
+		t.Fatalf("expected resume_target_drift in output, got %s", u2Out.String())
+	}
+	if _, err := os.Lstat(stableBin); err != nil {
+		t.Fatalf("stable binary was deleted before pre-check caught FrozenPath parent symlink drift! err=%v", err)
+	}
+}

@@ -352,15 +352,10 @@ func acquirePathLocks(ctx context.Context, env map[string]string, goos, dataDir,
 		}
 		unlocks = append(unlocks, u)
 
-		pubPath := filepath.Join(binDir, publishFlockFile)
-		uPub, acqPub, err := acquireFlockWithWait(ctx, pubPath, 2*time.Second)
+		uPub, err := AcquirePublishLock(binDir, 2*time.Second)
 		if err != nil {
 			release()
 			return nil, err
-		}
-		if !acqPub {
-			release()
-			return nil, errors.New("publish lock busy")
 		}
 		unlocks = append(unlocks, uPub)
 	}
@@ -503,7 +498,7 @@ func resolvePOSIXTargetRCFile(env map[string]string, goos, shell string) (rcPath
 	switch shell {
 	case "zsh":
 		base := envVal(env, "ZDOTDIR")
-		if base == "" {
+		if base == "" || !strings.HasPrefix(base, "/") || hasControlChars(base) {
 			base = home
 		}
 		return filepath.Join(base, ".zshrc"), false
@@ -524,7 +519,7 @@ func resolvePOSIXTargetRCFile(env map[string]string, goos, shell string) (rcPath
 		return filepath.Join(home, ".bashrc"), false
 	case "fish":
 		xdgCfg := envVal(env, "XDG_CONFIG_HOME")
-		if xdgCfg == "" {
+		if xdgCfg == "" || !strings.HasPrefix(xdgCfg, "/") || hasControlChars(xdgCfg) {
 			xdgCfg = filepath.Join(home, ".config")
 		}
 		return filepath.Join(xdgCfg, "fish", "conf.d", "agent-hud.fish"), true
@@ -1130,7 +1125,16 @@ func (m *PathManager) InspectPath(env map[string]string) port.PathConfigReport {
 		rep.SymlinkAction = "not_applicable"
 		rep.WindowsUserPath = binDir
 		var inUserReg bool
-		if st, err := m.resolveWinStore(); err == nil && st != nil {
+		st, stErr := m.resolveWinStore()
+		if stErr != nil {
+			if m != nil && m.disallowRealWinReg {
+				rep.OK = false
+				rep.Action = "failed"
+				rep.Reason = "registry_guard"
+				rep.Error = stErr.Error()
+				return rep
+			}
+		} else if st != nil {
 			if rawVal, valType, exists, rErr := st.ReadUserPath(); rErr == nil && exists {
 				wantNorm := normalizeWindowsPathEntry(binDir, WinRegSZ, env)
 				for _, e := range splitWindowsPathEntries(rawVal) {
@@ -1421,6 +1425,13 @@ func (m *PathManager) installWindowsPath(
 	}
 	livePubGen := readLiveBinaryPublishGenID(binDir, binaryNameForOS(goos), stableSHA)
 	prevMeta, hasPrev, _ := readManagedPathMetadata(binDir)
+	genID, err := m.computeNextInstallGenID(prevMeta, hasPrev, stableSHA, livePubGen)
+	if err != nil {
+		rep.Action = "failed"
+		rep.Reason = "gen_id_failed"
+		rep.Error = err.Error()
+		return rep, err
+	}
 
 	origVal, origType, origExists, err := winStore.ReadUserPath()
 	if err != nil {
@@ -1440,6 +1451,14 @@ func (m *PathManager) installWindowsPath(
 		if normalizeWindowsPathEntry(entry, writeType, env) == wantNorm {
 			alreadyPresent = true
 			break
+		}
+	}
+
+	if hasPrev && prevMeta.WindowsUserPath != nil && strings.TrimSpace(prevMeta.WindowsUserPath.Entry) != "" {
+		prevNorm := normalizeWindowsPathEntry(prevMeta.WindowsUserPath.Entry, WinRegSZ, env)
+		if prevNorm != "" && prevNorm != wantNorm {
+			rep.ManualFollowups = append(rep.ManualFollowups,
+				fmt.Sprintf("Previous managed Windows PATH entry (%s) drifted from current %s; review user PATH manually if the old entry is no longer needed", prevMeta.WindowsUserPath.Entry, binDir))
 		}
 	}
 
@@ -1486,14 +1505,6 @@ func (m *PathManager) installWindowsPath(
 		addedByAgentHUD = true
 		modifiedReg = true
 		rep.WindowsPathAction = "added"
-	}
-
-	genID, err := m.computeNextInstallGenID(prevMeta, hasPrev, stableSHA, livePubGen)
-	if err != nil {
-		rep.Action = "failed"
-		rep.Reason = "gen_id_failed"
-		rep.Error = err.Error()
-		return rep, err
 	}
 
 	newMeta := managedPathMetadata{
@@ -1615,6 +1626,13 @@ func (m *PathManager) installPOSIXPath(
 	}
 	livePubGen := readLiveBinaryPublishGenID(binDir, binaryNameForOS(goos), stableSHA)
 	prevMeta, hasPrev, _ := readManagedPathMetadata(binDir)
+	genID, err := m.computeNextInstallGenID(prevMeta, hasPrev, stableSHA, livePubGen)
+	if err != nil {
+		rep.Action = "failed"
+		rep.Reason = "gen_id_failed"
+		rep.Error = err.Error()
+		return rep, err
+	}
 
 	if err := os.MkdirAll(managedBinDir, 0o755); err != nil {
 		rep.Action = "failed"
@@ -1704,13 +1722,6 @@ func (m *PathManager) installPOSIXPath(
 	}
 
 	// Only persist/update metadata when symlink is owned/installed.
-	genID, err := m.computeNextInstallGenID(prevMeta, hasPrev, stableSHA, livePubGen)
-	if err != nil {
-		rep.Action = "failed"
-		rep.Reason = "gen_id_failed"
-		rep.Error = err.Error()
-		return rep, err
-	}
 	newMeta := managedPathMetadata{
 		SchemaVersion:      1,
 		InstallGenID:       genID,
@@ -1995,33 +2006,41 @@ func (m *PathManager) repairManagedSymlink(ctx context.Context, env map[string]s
 	}
 	defer unlock()
 
-	// Check stable binary non-symlink regular file.
-	fiStable, sErr := os.Lstat(stablePath)
-	if sErr != nil || fiStable.Mode()&os.ModeSymlink != 0 || !fiStable.Mode().IsRegular() || !isExecutableRegularFile(stablePath, goos) {
-		if expected != nil {
+	// Check stable binary identity & managed ownership inside locks.
+	var stableSHA string
+	if expected != nil {
+		wantSHA := strings.ToLower(strings.TrimSpace(expected.SHA256))
+		if !isHex64(wantSHA) {
+			err := errors.New("RepairManagedSymlinkForUpdate requires valid 64-hex expected SHA-256")
+			rep.Action = "failed"
+			rep.Reason = "invalid_expected_sha"
+			rep.Error = err.Error()
+			return rep, err
+		}
+		matched, vErr := VerifyStableBinaryIdentityLocked(binDir, goos, wantSHA)
+		if vErr != nil || !matched {
 			rep.OK = true
 			rep.Action = "skipped"
 			rep.Reason = "superseded"
 			return rep, nil
 		}
-		rep.OK = true
-		rep.Action = "skipped"
-		rep.Reason = "stable_binary_missing"
-		return rep, nil
-	}
-
-	stableSHA, _, err := fileSHA256(stablePath)
-	if err != nil {
-		rep.Action = "failed"
-		rep.Reason = "read_binary_failed"
-		rep.Error = err.Error()
-		return rep, err
-	}
-	if expected != nil && expected.SHA256 != "" && stableSHA != strings.ToLower(strings.TrimSpace(expected.SHA256)) {
-		rep.OK = true
-		rep.Action = "skipped"
-		rep.Reason = "superseded"
-		return rep, nil
+		stableSHA = wantSHA
+	} else {
+		fiStable, sErr := os.Lstat(stablePath)
+		if sErr != nil || fiStable.Mode()&os.ModeSymlink != 0 || !fiStable.Mode().IsRegular() || !isExecutableRegularFile(stablePath, goos) {
+			rep.OK = true
+			rep.Action = "skipped"
+			rep.Reason = "stable_binary_missing"
+			return rep, nil
+		}
+		var rErr error
+		stableSHA, _, rErr = fileSHA256(stablePath)
+		if rErr != nil {
+			rep.Action = "failed"
+			rep.Reason = "read_binary_failed"
+			rep.Error = rErr.Error()
+			return rep, rErr
+		}
 	}
 
 	prevMeta, hasPrev, metaErr := readManagedPathMetadata(binDir)
@@ -2167,6 +2186,17 @@ func (m *PathManager) UninstallPath(ctx context.Context, env map[string]string) 
 // UninstallPathForUninstall cleans frozen PATH entries while caller already holds L1a EX, L1b EX, and publish.flock.
 // It acquires ONLY the lowest-order PATH Shared Lock and NEVER re-acquires upstream locks.
 func (m *PathManager) UninstallPathForUninstall(env map[string]string, opts port.PathUninstallOptions) (port.PathConfigReport, error) {
+	rep, broadcastFn, err := m.uninstallPathForUninstallDeferred(env, opts)
+	if broadcastFn != nil {
+		rep.BroadcastSent = broadcastFn()
+	}
+	return rep, err
+}
+
+// uninstallPathForUninstallDeferred performs PATH uninstall under PATH Shared Lock and returns an
+// optional Windows WM_SETTINGCHANGE broadcaster so UninstallCleaner can invoke it strictly AFTER
+// releasing bin/agent-hud-publish.flock.
+func (m *PathManager) uninstallPathForUninstallDeferred(env map[string]string, opts port.PathUninstallOptions) (port.PathConfigReport, func() bool, error) {
 	goos := m.effectiveGOOS()
 	shell := detectPathShell(env, goos)
 	stablePath := opts.FrozenStableBinaryPath
@@ -2180,7 +2210,7 @@ func (m *PathManager) UninstallPathForUninstall(env map[string]string, opts port
 		rep.Action = "failed"
 		rep.Reason = "missing_data_lease"
 		rep.Error = err.Error()
-		return rep, err
+		return rep, nil, err
 	}
 
 	binDir := filepath.Join(opts.DataLease.DataDir(), "bin")
@@ -2189,7 +2219,7 @@ func (m *PathManager) UninstallPathForUninstall(env map[string]string, opts port
 		rep.OK = true
 		rep.Action = "skipped"
 		rep.Reason = "not_managed"
-		return rep, nil
+		return rep, nil, nil
 	}
 
 	sharedLockPath, err := pathSharedLockPath(env, goos)
@@ -2197,7 +2227,7 @@ func (m *PathManager) UninstallPathForUninstall(env map[string]string, opts port
 		rep.Action = "failed"
 		rep.Reason = "lock_error"
 		rep.Error = err.Error()
-		return rep, err
+		return rep, nil, err
 	}
 	uShared, acq, err := acquireFlockWithWait(context.Background(), sharedLockPath, 5*time.Second)
 	if err != nil || !acq {
@@ -2207,7 +2237,7 @@ func (m *PathManager) UninstallPathForUninstall(env map[string]string, opts port
 		rep.Action = "failed"
 		rep.Reason = "lock_error"
 		rep.Error = err.Error()
-		return rep, err
+		return rep, nil, err
 	}
 	released := false
 	releaseShared := func() {
@@ -2221,11 +2251,15 @@ func (m *PathManager) UninstallPathForUninstall(env map[string]string, opts port
 	rep, needBroadcast, winStore, err := m.performUninstallLocked(env, goos, binDir, stablePath, manifest, rep)
 	releaseShared()
 
+	var broadcastFn func() bool
 	if needBroadcast && winStore != nil {
-		sent, _ := winStore.BroadcastEnvChange(context.Background())
-		rep.BroadcastSent = sent
+		ws := winStore
+		broadcastFn = func() bool {
+			sent, _ := ws.BroadcastEnvChange(context.Background())
+			return sent
+		}
 	}
-	return rep, err
+	return rep, broadcastFn, err
 }
 
 func (m *PathManager) performUninstallLocked(

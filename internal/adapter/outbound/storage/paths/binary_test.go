@@ -1456,3 +1456,29 @@ func binNameForRuntime() string {
 	}
 	return "agent-hud"
 }
+
+func TestInspectBinary_DetectsOldMovedMissingOldName(t *testing.T) {
+	tmp := t.TempDir()
+	dd := filepath.Join(tmp, "data")
+	binDir := filepath.Join(dd, "bin")
+	_ = os.MkdirAll(binDir, 0o700)
+
+	// state="old_moved" with empty oldName & oldSha256 is rejected by validatePublishTxFields
+	// and MUST ALSO surface PublishLockWarning in InspectBinary (no validation drift!).
+	txJSON := `{"schemaVersion":1,"txId":"0123456789abcdef","pid":99999999,"state":"old_moved","targetName":"agent-hud.exe","oldName":"","tmpName":".agent-hud.upd.1700000000.99999999.abcd.exe","oldSha256":"","newSha256":"` + strings.Repeat("a", 64) + `","newPublishGenId":"fedcba9876543210","newVersion":"2.0.3","createdAtUnix":1700000000}`
+	if err := os.WriteFile(filepath.Join(binDir, ".agent-hud-publish-tx.json"), []byte(txJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pm := paths.NewPathManager(
+		paths.WithPathGOOS("windows"),
+		paths.WithWinEnvPathStore(paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ)),
+		paths.WithDisallowRealWindowsRegistry(),
+	)
+	bm := paths.NewBinaryManager(paths.WithGOOS("windows"), paths.WithBinaryPathConfigurator(pm))
+	env := map[string]string{"HOME": tmp, "AGENT_HUD_DATA_DIR": dd, "PATH": ""}
+	st := bm.InspectBinary("2.0.2", env)
+	if strings.TrimSpace(st.PublishLockWarning) == "" {
+		t.Fatalf("expected InspectBinary PublishLockWarning for invalid old_moved tx missing oldName/oldSha256, got empty")
+	}
+}

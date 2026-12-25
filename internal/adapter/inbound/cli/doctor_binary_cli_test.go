@@ -222,7 +222,7 @@ func TestCLIDoctor_ZeroNetworkUpdateSummaryAndManagedPathStatus(t *testing.T) {
 	}
 
 	winMem := paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ)
-	runner := cli.NewDefaultRunnerWithOptions(env, cli.WithPathOptions(paths.WithWinEnvPathStore(winMem)))
+	runner := cli.NewDefaultRunnerWithOptions(env, cli.WithPathOptions(paths.WithWinEnvPathStore(winMem), paths.WithDisallowRealWindowsRegistry()))
 
 	var out, errBuf bytes.Buffer
 	code := runner.Run(context.Background(), []string{"doctor", "--host", "all", "--cwd", wsDir, "--json"}, nil, &out, &errBuf, env)
@@ -324,7 +324,7 @@ func TestCLIDoctor_ZeroNetworkUpdateSummaryAndManagedPathStatus(t *testing.T) {
 			}
 			tc.setup(t, bDir)
 
-			r := cli.NewDefaultRunnerWithOptions(bEnv, cli.WithPathOptions(paths.WithWinEnvPathStore(paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ))))
+			r := cli.NewDefaultRunnerWithOptions(bEnv, cli.WithPathOptions(paths.WithWinEnvPathStore(paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ)), paths.WithDisallowRealWindowsRegistry()))
 			var bOut, bErr bytes.Buffer
 			bCode := r.Run(context.Background(), []string{"doctor", "--json"}, nil, &bOut, &bErr, bEnv)
 			if bCode != 0 {

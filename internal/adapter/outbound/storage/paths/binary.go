@@ -33,7 +33,6 @@ var (
 	reModernPublishLock      = regexp.MustCompile(`^pid=([1-9][0-9]*)-modern-([0-9]+)-([0-9a-zA-Z]+)\r?\n$`)
 	reLegacyShellPublishLock = regexp.MustCompile(`^pid=([1-9][0-9]*)\r?\n$`)
 	reLegacyGoPublishLock    = regexp.MustCompile(`^([1-9][0-9]*)-([0-9]+)-([0-9]+)\r?\n$`)
-	reOldBinaryName          = regexp.MustCompile(`^\.agent-hud\.old\.[0-9]+\.[0-9]+\.[0-9a-f]{4}\.exe$`)
 	reUpdateTempNameUnix     = regexp.MustCompile(`^\.agent-hud\.upd\.[0-9]+\.[0-9]+\.[0-9a-f]{4}$`)
 	reUpdateTempNameWin      = regexp.MustCompile(`^\.agent-hud\.upd\.[0-9]+\.[0-9]+\.[0-9a-f]{4}\.exe$`)
 )
@@ -267,46 +266,6 @@ func parseStrictPublishLockToken(token string) (pid int, isModern bool, ok bool)
 	return 0, false, false
 }
 
-func validateGenInvalidatedReadOnly(binDir string) error {
-	invPath := filepath.Join(binDir, genInvalidatedFile)
-	fi, err := os.Lstat(invPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-		return fmt.Errorf("%s is not a regular file", genInvalidatedFile)
-	}
-	if fi.Size() > maxGenInvalidatedBytes {
-		return fmt.Errorf("%s exceeds %d bytes", genInvalidatedFile, maxGenInvalidatedBytes)
-	}
-	raw, err := os.ReadFile(invPath)
-	if err != nil {
-		return err
-	}
-	if len(raw) > maxGenInvalidatedBytes {
-		return fmt.Errorf("%s exceeds %d bytes", genInvalidatedFile, maxGenInvalidatedBytes)
-	}
-	var doc struct {
-		SchemaVersion            int      `json:"schemaVersion"`
-		InvalidatedPublishGenIDs []string `json:"invalidatedPublishGenIds"`
-	}
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return err
-	}
-	if doc.SchemaVersion != 1 {
-		return fmt.Errorf("invalid schemaVersion %d in %s", doc.SchemaVersion, genInvalidatedFile)
-	}
-	for _, id := range doc.InvalidatedPublishGenIDs {
-		if !isHex16(id) {
-			return fmt.Errorf("invalid publishGenId %q in %s", id, genInvalidatedFile)
-		}
-	}
-	return nil
-}
-
 func validatePublishTxBasicReadOnly(binDir, goos string) (exists bool, err error) {
 	txPath := filepath.Join(binDir, publishTxFile)
 	fi, lErr := os.Lstat(txPath)
@@ -323,59 +282,12 @@ func validatePublishTxBasicReadOnly(binDir, goos string) (exists bool, err error
 	if rErr != nil {
 		return true, rErr
 	}
-	var tx struct {
-		SchemaVersion   int    `json:"schemaVersion"`
-		TxID            string `json:"txId"`
-		State           string `json:"state"`
-		TargetName      string `json:"targetName"`
-		OldName         string `json:"oldName"`
-		TmpName         string `json:"tmpName"`
-		OldSHA256       string `json:"oldSha256"`
-		NewSHA256       string `json:"newSha256"`
-		OldPublishGenID string `json:"oldPublishGenId"`
-		NewPublishGenID string `json:"newPublishGenId"`
-	}
+	var tx PublishTx
 	if err := json.Unmarshal(raw, &tx); err != nil {
 		return true, err
 	}
-	if tx.SchemaVersion != 1 || !isHex16(tx.TxID) || !isHex16(tx.NewPublishGenID) {
-		return true, errors.New("invalid tx schema or identifiers")
-	}
-	if tx.OldPublishGenID != "" && !isHex16(tx.OldPublishGenID) {
-		return true, errors.New("invalid oldPublishGenId")
-	}
-	switch tx.State {
-	case "prepared", "old_moved", "new_activated", "provenance_committed", "rollback_pending":
-	default:
-		return true, fmt.Errorf("unknown tx state %q", tx.State)
-	}
-	if tx.TargetName != binaryNameForOS(goos) {
-		return true, fmt.Errorf("invalid targetName %q", tx.TargetName)
-	}
-	if goos == "windows" {
-		if !reUpdateTempNameWin.MatchString(tx.TmpName) {
-			return true, fmt.Errorf("invalid windows tmpName %q", tx.TmpName)
-		}
-		if tx.OldSHA256 != "" {
-			if !reOldBinaryName.MatchString(tx.OldName) {
-				return true, fmt.Errorf("invalid windows oldName %q", tx.OldName)
-			}
-		} else if tx.OldName != "" {
-			return true, fmt.Errorf("unexpected oldName %q for fresh install", tx.OldName)
-		}
-	} else {
-		if !reUpdateTempNameUnix.MatchString(tx.TmpName) {
-			return true, fmt.Errorf("invalid posix tmpName %q", tx.TmpName)
-		}
-		if tx.OldName != "" {
-			return true, fmt.Errorf("unexpected posix oldName %q", tx.OldName)
-		}
-	}
-	if !isHex64(tx.NewSHA256) || (tx.OldSHA256 != "" && !isHex64(tx.OldSHA256)) {
-		return true, errors.New("invalid tx sha256")
-	}
-	if tx.TargetName == tx.TmpName || (tx.OldName != "" && (tx.OldName == tx.TargetName || tx.OldName == tx.TmpName)) {
-		return true, errors.New("tx filenames are not distinct")
+	if err := validatePublishTxFields(tx, goos); err != nil {
+		return true, err
 	}
 	return true, nil
 }
@@ -423,7 +335,7 @@ func inspectPublishLockWarningReadOnly(binDir, goos string) string {
 		return fmt.Sprintf("corrupt or unrecoverable publish transaction %s (%v); inspect binary directory manually before retrying", filepath.Join(binDir, publishTxFile), txErr)
 	}
 
-	if invErr := validateGenInvalidatedReadOnly(binDir); invErr != nil {
+	if _, invErr := LoadInvalidatedPublishGenIDs(binDir); invErr != nil {
 		return fmt.Sprintf("corrupt or unreadable invalidated generation record %s (%v); inspect binary directory manually before publishing or uninstalling", filepath.Join(binDir, genInvalidatedFile), invErr)
 	}
 
@@ -590,16 +502,7 @@ func writeManagedMetadataAtomic(binDir string, meta ManagedBinaryMetadata) error
 		return err
 	}
 	data = append(data, '\n')
-	tmpPath := filepath.Join(binDir, fmt.Sprintf(".agent-hud.tmp.%d%d", os.Getpid(), time.Now().UnixNano()%1000000))
-	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
-		return err
-	}
-	metaPath := filepath.Join(binDir, managedBinaryMetadataFile)
-	if err := os.Rename(tmpPath, metaPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return nil
+	return WriteFilePinned(binDir, managedBinaryMetadataFile, data, 0o600)
 }
 
 func probeBinaryVersionBounded(ctx context.Context, binPath string) (string, error) {
@@ -1173,8 +1076,14 @@ func (m *BinaryManager) CommitStagedBinary(ctx context.Context, req port.BinaryC
 		res.Reason = "unmanaged_binary"
 		return res, oldErr
 	}
-	liveMeta, metaOK := readManagedMetadata(filepath.Join(binDir, managedBinaryMetadataFile))
-	if !metaOK || liveMeta.BinaryName != binName || !strings.EqualFold(liveMeta.SHA256, oldSHA) {
+	binRoot, rootErr := OpenPinnedRoot(binDir)
+	if rootErr != nil {
+		res.Reason = "unmanaged_binary"
+		return res, rootErr
+	}
+	liveMeta, metaExists, metaErr := inspectPinnedManagedMeta(binRoot)
+	_ = binRoot.Close()
+	if metaErr != nil || !metaExists || liveMeta.BinaryName != binName || !strings.EqualFold(liveMeta.SHA256, oldSHA) {
 		res.Reason = "unmanaged_binary"
 		return res, errors.New("refusing to execute or overwrite unmanaged binary without matching .agent-hud-managed.json")
 	}

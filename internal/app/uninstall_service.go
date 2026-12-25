@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -1158,6 +1159,11 @@ func diffUninstallTargets(hosts []string, want, got port.UninstallJournalTargets
 			return d
 		}
 	}
+	if want.FrozenPath != nil {
+		if d := verifyFrozenPathParents(want.FrozenPath); d != "" {
+			return d
+		}
+	}
 	for _, h := range hosts {
 		if d := check(h+".resolvedSettingsTarget", want.ResolvedHostSettingsTargets[h], got.ResolvedHostSettingsTargets[h]); d != "" {
 			return d
@@ -1169,6 +1175,38 @@ func diffUninstallTargets(hosts []string, want, got port.UninstallJournalTargets
 			if d := check(h+".hostSkill", want.HostSkills[h], got.HostSkills[h]); d != "" {
 				return d
 			}
+		}
+	}
+	return ""
+}
+
+func verifyFrozenPathParents(fp *port.FrozenPathManifest) string {
+	if fp == nil {
+		return ""
+	}
+	checkParent := func(label, targetPath string) string {
+		if strings.TrimSpace(targetPath) == "" {
+			return ""
+		}
+		parent := filepath.Dir(targetPath)
+		fi, err := os.Lstat(parent)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return ""
+			}
+			return fmt.Sprintf("%s parent directory unreadable (%v)", label, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return fmt.Sprintf("%s parent directory %q is symlink or non-directory", label, parent)
+		}
+		return ""
+	}
+	if d := checkParent("frozenPath.symlinkPath", fp.SymlinkPath); d != "" {
+		return d
+	}
+	for i, rce := range fp.RCFiles {
+		if d := checkParent(fmt.Sprintf("frozenPath.rcFiles[%d]", i), rce.Path); d != "" {
+			return d
 		}
 	}
 	return ""

@@ -539,7 +539,7 @@ func TestUpdateService_DecisionTableLeaseRenewalAndLockedSupersededPostApply(t *
 		_ = os.WriteFile(filepath.Join(piPkgDir, ".manifest.json"), []byte(`{"binaryVersion":"2.0.2","files":{}}`), 0o600)
 
 		pm := paths.NewPathManager(paths.WithWinEnvPathStore(paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ)), paths.WithDisallowRealWindowsRegistry())
-		binMgr := paths.NewBinaryManager()
+		binMgr := paths.NewBinaryManager(paths.WithBinaryPathConfigurator(pm))
 		dCtrl := &fakeDaemonCtrlForUpdate{shutdownRes: port.DaemonShutdownResult{Action: "shutdown"}}
 
 		svc := app.NewUpdateService("2.0.3", &fakeUpdateConfigStore{global: config.Profile{}}, &fakeReleaseFetcher{}, &fakeArchiveVerifier{}, binMgr, update.NewStateStore(cd), &fakePostApplyRunner{}, pm, store, dCtrl, time.Now)

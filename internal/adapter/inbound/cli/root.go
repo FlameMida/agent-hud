@@ -794,7 +794,8 @@ func (r *Runner) launchWizard(ctx context.Context, cwd string, noModifyPath bool
 				guidance = res.PathResult.PathGuidance
 			}
 			if guidance != "" {
-				_, _ = fmt.Fprintf(stdout, "  path guidance: %s\n", guidance)
+				redactedGuidance, _ := layout.RedactPathSensitive(guidance)
+				_, _ = fmt.Fprintf(stdout, "  path guidance: %s\n", redactedGuidance)
 			}
 		}
 	}

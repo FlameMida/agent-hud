@@ -339,3 +339,68 @@ func TestBinaryManager_CommitStagedBinaryTwoTierLocksAttemptAndTxRecovery(t *tes
 	_ = strings.TrimSpace
 	_ = time.Now()
 }
+
+func TestCommitStagedBinary_RejectsSymlinkManagedMetadataBeforeVersionProbe(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink test")
+	}
+	tmp := t.TempDir()
+	dd := filepath.Join(tmp, "data")
+	cd := filepath.Join(tmp, "cache")
+	binDir := filepath.Join(dd, "bin")
+	stageDir := filepath.Join(cd, "update-stage")
+	_ = os.MkdirAll(binDir, 0o700)
+	_ = os.MkdirAll(stageDir, 0o700)
+
+	oldBin := []byte("#!/bin/sh\necho 'agent-hud 2.0.2'\n")
+	oldSum := sha256.Sum256(oldBin)
+	oldSHA := hex.EncodeToString(oldSum[:])
+	bp := filepath.Join(binDir, "agent-hud")
+	_ = os.WriteFile(bp, oldBin, 0o755)
+
+	// Place valid metadata outside binDir and symlink .agent-hud-managed.json to it!
+	outsideMeta := filepath.Join(tmp, "outside-meta.json")
+	mb, _ := json.Marshal(paths.ManagedBinaryMetadata{
+		SchemaVersion: 1, BinaryName: "agent-hud", SHA256: oldSHA, InstalledAtUnix: 1700000000, PublishGenID: "1111111111111111",
+	})
+	_ = os.WriteFile(outsideMeta, mb, 0o600)
+	if err := os.Symlink(outsideMeta, filepath.Join(binDir, ".agent-hud-managed.json")); err != nil {
+		t.Fatal(err)
+	}
+
+	newBin := []byte("#!/bin/sh\necho 'agent-hud 2.0.3'\n")
+	newSum := sha256.Sum256(newBin)
+	newSHA := hex.EncodeToString(newSum[:])
+	stagedPath := filepath.Join(stageDir, fmt.Sprintf(".stage-%d-1700000000-aabbccdd.bin", os.Getpid()))
+	_ = os.WriteFile(stagedPath, newBin, 0o700)
+
+	var probeCalls atomic.Int32
+	bm := paths.NewBinaryManager(
+		paths.WithBinaryPathConfigurator(paths.NewPathManager(
+			paths.WithWinEnvPathStore(paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ)),
+			paths.WithDisallowRealWindowsRegistry(),
+		)),
+		paths.WithVersionProbeFn(func(context.Context, string) (string, error) {
+			probeCalls.Add(1)
+			return "2.0.2", nil
+		}),
+	)
+	env := map[string]string{"HOME": tmp, "AGENT_HUD_DATA_DIR": dd, "XDG_CACHE_HOME": cd}
+	res, err := bm.CommitStagedBinary(context.Background(), port.BinaryCommitRequest{
+		AttemptID:      "att-symlink-meta",
+		StagedPath:     stagedPath,
+		ExpectedSHA256: newSHA,
+		TargetVersion:  "2.0.3",
+		Env:            env,
+		AcquireUpdateLock: func() (func(), bool, error) {
+			return func() {}, true, nil
+		},
+		VerifyAttempt: func() (bool, error) { return true, nil },
+	})
+	if err == nil || res.Reason != "unmanaged_binary" {
+		t.Fatalf("expected unmanaged_binary rejection for symlink .agent-hud-managed.json, got res=%+v err=%v", res, err)
+	}
+	if probeCalls.Load() != 0 {
+		t.Fatalf("CommitStagedBinary executed --version probe (%d calls) despite symlink .agent-hud-managed.json!", probeCalls.Load())
+	}
+}
