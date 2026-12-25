@@ -190,12 +190,32 @@ func RedactRawMapForOutput(m map[string]any) map[string]any {
 	return out
 }
 
+// RedactPathConfigReport returns a display-redacted projection of a PathConfigReport with non-nil public slices.
+func RedactPathConfigReport(r port.PathConfigReport) port.PathConfigReport {
+	out := r
+	out.Reason = layout.RedactText(r.Reason)
+	out.Error = layout.RedactText(r.Error)
+	out.GOOS = layout.RedactText(r.GOOS)
+	out.Shell = layout.RedactText(r.Shell)
+	out.StablePath = redactPathStr(r.StablePath)
+	out.SymlinkPath = redactPathStr(r.SymlinkPath)
+	out.RCFiles = redactStringSlicePath(r.RCFiles)
+	out.WindowsUserPath = redactPathStr(r.WindowsUserPath)
+	out.PathGuidance = redactPathStr(r.PathGuidance)
+	out.PreservedPaths = redactStringSlicePath(r.PreservedPaths)
+	out.ManualFollowups = redactStringSliceText(r.ManualFollowups)
+	return out
+}
+
 // RedactBinaryStatus returns a display-redacted projection of a BinaryStatus snapshot.
 func RedactBinaryStatus(s port.BinaryStatus) port.BinaryStatus {
 	s.Version = layout.RedactText(s.Version)
 	s.CurrentPath = redactPathStr(s.CurrentPath)
 	s.StablePath = redactPathStr(s.StablePath)
 	s.PathResolved = redactPathStr(s.PathResolved)
+	s.ManagedSymlinkPath = redactPathStr(s.ManagedSymlinkPath)
+	s.PathConfigTargets = redactStringSlicePath(s.PathConfigTargets)
+	s.PublishLockWarning = layout.RedactText(s.PublishLockWarning)
 	s.Shell = layout.RedactText(s.Shell)
 	s.PathGuidance = redactPathStr(s.PathGuidance)
 	return s
@@ -206,6 +226,10 @@ func redactBinaryInstallResult(r port.BinaryInstallResult) port.BinaryInstallRes
 	r.SourcePath = redactPathStr(r.SourcePath)
 	r.TargetPath = redactPathStr(r.TargetPath)
 	r.WiredBinaryPath = redactPathStr(r.WiredBinaryPath)
+	if r.PathResult != nil {
+		pr := RedactPathConfigReport(*r.PathResult)
+		r.PathResult = &pr
+	}
 	r.BinaryStatus = RedactBinaryStatus(r.BinaryStatus)
 	return r
 }
@@ -350,10 +374,40 @@ func redactHostDependencySnapshot(d port.HostDependencySnapshot) port.HostDepend
 	return d
 }
 
+func redactFrozenPathManifest(fp *port.FrozenPathManifest) *port.FrozenPathManifest {
+	if fp == nil {
+		return nil
+	}
+	out := *fp
+	out.SymlinkPath = redactPathStr(fp.SymlinkPath)
+	out.SymlinkTarget = redactPathStr(fp.SymlinkTarget)
+	if len(fp.RCFiles) == 0 {
+		out.RCFiles = []port.FrozenRCEntry{}
+	} else {
+		out.RCFiles = make([]port.FrozenRCEntry, len(fp.RCFiles))
+		for i, rc := range fp.RCFiles {
+			rc.Path = redactPathStr(rc.Path)
+			rc.DirEntry = redactPathStr(rc.DirEntry)
+			out.RCFiles[i] = rc
+		}
+	}
+	if fp.WindowsUserPath != nil {
+		w := *fp.WindowsUserPath
+		w.Entry = redactPathStr(w.Entry)
+		out.WindowsUserPath = &w
+	}
+	return &out
+}
+
 func redactUninstallJournal(j port.UninstallJournal) port.UninstallJournal {
 	out := j
 	out.Request.Hosts = copyStringSliceNonNil(j.Request.Hosts)
 	t := j.Request.ResolvedTargets
+	var frozenFileID *port.FrozenFileIdentity
+	if t.FrozenBinaryFileIdentity != nil {
+		cp := *t.FrozenBinaryFileIdentity
+		frozenFileID = &cp
+	}
 	out.Request.ResolvedTargets = port.UninstallJournalTargets{
 		ConfigDir:                   redactPathStr(t.ConfigDir),
 		CacheDir:                    redactPathStr(t.CacheDir),
@@ -366,6 +420,12 @@ func redactUninstallJournal(j port.UninstallJournal) port.UninstallJournal {
 		HostHooks:                   redactStringMapPath(t.HostHooks),
 		ResolvedHostHooksTargets:    redactStringMapPath(t.ResolvedHostHooksTargets),
 		HostSkills:                  redactStringMapPath(t.HostSkills),
+		BinaryFrozen:                t.BinaryFrozen,
+		FrozenBinarySHA256:          t.FrozenBinarySHA256,
+		FrozenBinaryPublishGenID:    t.FrozenBinaryPublishGenID,
+		FrozenBinaryFileIdentity:    frozenFileID,
+		FrozenPath:                  redactFrozenPathManifest(t.FrozenPath),
+		UpdateStageDir:              redactPathStr(t.UpdateStageDir),
 	}
 	if len(j.Steps) == 0 {
 		out.Steps = []port.UninstallJournalStep{}

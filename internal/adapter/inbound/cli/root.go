@@ -71,6 +71,8 @@ type Deps struct {
 	Wire              port.WireUseCase
 	Inspect           port.InspectUseCase
 	Sync              port.SyncUseCase
+	Path              port.PathUseCase
+	PathConfigurator  port.PathConfigurator
 	BinaryInstaller   port.BinaryInstaller
 	Translator        port.Translator
 	ConfigStore       port.ConfigStore
@@ -84,6 +86,36 @@ type Deps struct {
 	RunStudio         func(ctx context.Context, deps tui.Deps, opts tui.StudioOptions, in io.Reader, out io.Writer) (bool, error)
 	RunWizard         func(ctx context.Context, deps tui.Deps, opts tui.WizardOptions, in io.Reader, out io.Writer) (tui.WizardResult, error)
 	RunInspect        func(ctx context.Context, deps tui.Deps, opts tui.InspectOptions, in io.Reader, out io.Writer) error
+}
+
+// RunnerOption customizes the shared dependency graph built by NewDefaultRunnerWithOptions.
+type RunnerOption func(*runnerOptions)
+
+type runnerOptions struct {
+	pathConfigurator port.PathConfigurator
+	pathOpts         []paths.PathOption
+	binaryOpts       []paths.BinaryOption
+	cleanerOpts      []paths.UninstallCleanerOption
+}
+
+// WithPathConfigurator injects a shared PathConfigurator across all CLI services.
+func WithPathConfigurator(pc port.PathConfigurator) RunnerOption {
+	return func(o *runnerOptions) { o.pathConfigurator = pc }
+}
+
+// WithPathOptions appends PathOption overrides for the shared PathManager constructed by NewDefaultRunnerWithOptions.
+func WithPathOptions(opts ...paths.PathOption) RunnerOption {
+	return func(o *runnerOptions) { o.pathOpts = append(o.pathOpts, opts...) }
+}
+
+// WithBinaryOptions appends BinaryOption overrides for BinaryManager constructed by NewDefaultRunnerWithOptions.
+func WithBinaryOptions(opts ...paths.BinaryOption) RunnerOption {
+	return func(o *runnerOptions) { o.binaryOpts = append(o.binaryOpts, opts...) }
+}
+
+// WithUninstallCleanerOptions appends UninstallCleanerOption overrides for UninstallCleaner.
+func WithUninstallCleanerOptions(opts ...paths.UninstallCleanerOption) RunnerOption {
+	return func(o *runnerOptions) { o.cleanerOpts = append(o.cleanerOpts, opts...) }
 }
 
 // Runner dispatches agent-hud CLI subcommands.
@@ -274,6 +306,20 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 
 // NewDefaultRunner constructs the full hexagonal dependency graph from env (shared by main and tests).
 func NewDefaultRunner(env map[string]string) *Runner {
+	return NewDefaultRunnerWithOptions(env)
+}
+
+// NewDefaultRunnerWithOptions constructs the full hexagonal dependency graph with optional shared overrides
+// so BinaryManager, PathService, InitService, DoctorService, RepairService, UninstallCleaner, and WizardModel
+// share a single PathConfigurator instance.
+func NewDefaultRunnerWithOptions(env map[string]string, opts ...RunnerOption) *Runner {
+	var cfg runnerOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
 	p := buildRenderPipeline(env, "", false)
 	binPath := paths.StableBinaryPath(env)
 	settingsStore := settings.NewJSONSettingsStore(
@@ -290,7 +336,16 @@ func NewDefaultRunner(env map[string]string) *Runner {
 	dataDir := paths.DataDir(env)
 	cfgDir := paths.ConfigDir(env)
 
-	binMgr := paths.NewBinaryManager()
+	pathMgr := cfg.pathConfigurator
+	if pathMgr == nil {
+		pathMgr = paths.NewPathManager(cfg.pathOpts...)
+	}
+	pathSvc := app.NewPathService(pathMgr)
+
+	binOpts := make([]paths.BinaryOption, 0, len(cfg.binaryOpts)+1)
+	binOpts = append(binOpts, paths.WithBinaryPathConfigurator(pathMgr))
+	binOpts = append(binOpts, cfg.binaryOpts...)
+	binMgr := paths.NewBinaryManager(binOpts...)
 	doctorSvc := app.NewDoctorService(Version, p.cfgStore, p.renderSvc, settingsStore)
 	doctorSvc.SetBinaryInspector(binMgr, env)
 	doctorSvc.SetDaemonProber(daemonProberFunc(func(ctx context.Context) (port.DaemonCheck, error) {
@@ -319,7 +374,7 @@ func NewDefaultRunner(env map[string]string) *Runner {
 	)
 	wireSvc := app.NewWireService(settingsStore, binPath)
 	initSvc := app.NewInitService(Version, binMgr, p.cfgStore, configSvc, settingsStore, doctorSvc)
-	cleaner := paths.NewUninstallCleaner(env)
+	cleaner := paths.NewUninstallCleaner(env, cfg.cleanerOpts...)
 	uninstallSvc := app.NewUninstallService(Version, settingsStore, daemonCtrl, cleaner, binMgr)
 
 	roCache := cache.NewReadOnlyCacheStore(p.fileCache)
@@ -347,28 +402,30 @@ func NewDefaultRunner(env map[string]string) *Runner {
 	syncSvc := app.NewSyncService(p.cfgStore, p.pricingCatalog, pricingFetcher, syncStateStore, p.quotaSnap, agyFetcher, time.Now)
 
 	return NewRunner(Deps{
-		Render:          p.renderSvc,
-		Preview:         previewSvc,
-		Config:          configSvc,
-		Init:            initSvc,
-		Uninstall:       uninstallSvc,
-		Doctor:          doctorSvc,
-		Repair:          repairSvc,
-		Wire:            wireSvc,
-		Inspect:         inspectSvc,
-		Sync:            syncSvc,
-		BinaryInstaller: binMgr,
-		Translator:      p.tr,
-		ConfigStore:     p.cfgStore,
-		Ledger:          p.ledger,
-		CostState:       p.costState,
-		SWRFlusher:      p.swrFlusher,
-		QueueFlushers:   p.queueFlushers,
-		Flushers:        p.flushers,
-		IsTTY:           isInteractiveTTY,
-		RunStudio:       tui.RunStudio,
-		RunWizard:       tui.RunWizard,
-		RunInspect:      tui.RunInspect,
+		Render:           p.renderSvc,
+		Preview:          previewSvc,
+		Config:           configSvc,
+		Init:             initSvc,
+		Uninstall:        uninstallSvc,
+		Doctor:           doctorSvc,
+		Repair:           repairSvc,
+		Wire:             wireSvc,
+		Inspect:          inspectSvc,
+		Sync:             syncSvc,
+		Path:             pathSvc,
+		PathConfigurator: pathMgr,
+		BinaryInstaller:  binMgr,
+		Translator:       p.tr,
+		ConfigStore:      p.cfgStore,
+		Ledger:           p.ledger,
+		CostState:        p.costState,
+		SWRFlusher:       p.swrFlusher,
+		QueueFlushers:    p.queueFlushers,
+		Flushers:         p.flushers,
+		IsTTY:            isInteractiveTTY,
+		RunStudio:        tui.RunStudio,
+		RunWizard:        tui.RunWizard,
+		RunInspect:       tui.RunInspect,
 	})
 }
 
@@ -463,7 +520,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 // Run executes the parsed command against the configured use cases.
 func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
 	if len(args) == 0 {
-		_, _ = fmt.Fprintln(stderr, "usage: agent-hud <render|hook|preview|init|setup|config|inspect|-p|sync|wire|unwire|uninstall|doctor|daemon|mcp> [flags]")
+		_, _ = fmt.Fprintln(stderr, "usage: agent-hud <render|hook|preview|init|setup|config|inspect|-p|sync|path|wire|unwire|uninstall|doctor|daemon|mcp> [flags]")
 		return 2
 	}
 
@@ -487,6 +544,8 @@ func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		return r.runInspect(ctx, args[1:], stdin, stdout, stderr, env)
 	case "sync":
 		return r.runSync(ctx, args[1:], stdout, stderr, env)
+	case "path":
+		return r.runPath(ctx, args[1:], stdout, stderr, env)
 	case "doctor":
 		return r.runDoctor(ctx, args[1:], stdout, stderr, env)
 	case "wire":

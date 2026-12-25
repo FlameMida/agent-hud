@@ -332,29 +332,113 @@ type SyncUseCase interface {
 	Sync(ctx context.Context, req SyncRequest) (SyncReport, int, error)
 }
 
+// ExpectedBinaryIdentity binds a post-apply or managed-asset reconciliation check to an exact version and digest.
+type ExpectedBinaryIdentity struct {
+	Version string `json:"version"`
+	SHA256  string `json:"sha256"`
+}
+
+// FrozenFileIdentity captures cross-platform OS file identity as defense-in-depth for uninstall --resume.
+type FrozenFileIdentity struct {
+	Captured        bool   `json:"captured"`
+	Dev             uint64 `json:"dev,omitempty"`
+	Ino             uint64 `json:"ino,omitempty"`
+	VolumeSerial    uint32 `json:"volumeSerial,omitempty"`
+	FileIndexHigh   uint32 `json:"fileIndexHigh,omitempty"`
+	FileIndexLow    uint32 `json:"fileIndexLow,omitempty"`
+	Size            int64  `json:"size,omitempty"`
+	ModTimeUnixNano int64  `json:"modTimeUnixNano,omitempty"`
+}
+
+// FrozenRCEntry freezes one managed shell rc block written by PathManager.
+type FrozenRCEntry struct {
+	Path                string `json:"path"`
+	Shell               string `json:"shell"`
+	DirEntry            string `json:"dirEntry"`
+	DedicatedFile       bool   `json:"dedicatedFile"`
+	BlockSHA256         string `json:"blockSha256"`
+	AddedLeadingNewline bool   `json:"addedLeadingNewline"`
+}
+
+// FrozenWindowsPath freezes one managed Windows HKCU\Environment\Path entry.
+type FrozenWindowsPath struct {
+	Entry           string `json:"entry"`
+	AddedByAgentHUD bool   `json:"addedByAgentHUD"`
+}
+
+// FrozenPathManifest freezes the managed PATH ownership state for safe generation-checked uninstall.
+type FrozenPathManifest struct {
+	InstallGenID       string             `json:"installGenId"`
+	BinarySHA256       string             `json:"binarySha256"`
+	BinaryPublishGenID string             `json:"binaryPublishGenId,omitempty"`
+	GOOS               string             `json:"goos"`
+	SymlinkPath        string             `json:"symlinkPath,omitempty"`
+	SymlinkTarget      string             `json:"symlinkTarget,omitempty"`
+	RCFiles            []FrozenRCEntry    `json:"rcFiles"`
+	WindowsUserPath    *FrozenWindowsPath `json:"windowsUserPath,omitempty"`
+}
+
+// PathConfigReport describes the redacted outcome of agent-hud path status|install|uninstall.
+type PathConfigReport struct {
+	OK                bool     `json:"ok"`
+	Operation         string   `json:"operation"` // "status"|"install"|"uninstall"
+	Action            string   `json:"action"`    // "configured"|"missing"|"installed"|"up_to_date"|"already_in_path"|"removed"|"skipped"|"manual_required"|"partial_failure"|"failed"
+	Reason            string   `json:"reason,omitempty"`
+	Error             string   `json:"error,omitempty"`
+	GOOS              string   `json:"goos"`
+	Shell             string   `json:"shell"`
+	StablePath        string   `json:"stablePath"`
+	SymlinkPath       string   `json:"symlinkPath,omitempty"`
+	SymlinkAction     string   `json:"symlinkAction,omitempty"`
+	RCAction          string   `json:"rcAction,omitempty"`
+	RCFiles           []string `json:"rcFiles"`
+	WindowsPathAction string   `json:"windowsPathAction,omitempty"`
+	WindowsUserPath   string   `json:"windowsUserPath,omitempty"`
+	BroadcastSent     bool     `json:"broadcastSent"`
+	ReloadRequired    bool     `json:"reloadRequired"`
+	PathGuidance      string   `json:"pathGuidance,omitempty"`
+	PreservedPaths    []string `json:"preservedPaths"`
+	ManualFollowups   []string `json:"manualFollowups"`
+}
+
+// PathUseCase exposes cross-platform managed PATH status, installation, and reversible removal.
+type PathUseCase interface {
+	Status(ctx context.Context, env map[string]string) (PathConfigReport, error)
+	Install(ctx context.Context, env map[string]string, opts PathInstallOptions) (PathConfigReport, int, error)
+	Uninstall(ctx context.Context, env map[string]string) (PathConfigReport, int, error)
+}
+
 // BinaryStatus describes read-only current/stable binary location, PATH shadowing, and shell guidance.
 type BinaryStatus struct {
-	Version         string `json:"version"`
-	CurrentPath     string `json:"currentPath,omitempty"`
-	StablePath      string `json:"stablePath"`
-	StableExists    bool   `json:"stableExists"`
-	CurrentIsStable bool   `json:"currentIsStable"`
-	NeedsInstall    bool   `json:"needsInstall"`
-	InPath          bool   `json:"inPath"`
-	PathResolved    string `json:"pathResolved,omitempty"`
-	StableDirInPath bool   `json:"stableDirInPath"`
-	PathShadowed    bool   `json:"pathShadowed"`
-	Shell           string `json:"shell"`
-	PathGuidance    string `json:"pathGuidance,omitempty"`
+	Version              string   `json:"version"`
+	CurrentPath          string   `json:"currentPath,omitempty"`
+	StablePath           string   `json:"stablePath"`
+	StableExists         bool     `json:"stableExists"`
+	CurrentIsStable      bool     `json:"currentIsStable"`
+	NeedsInstall         bool     `json:"needsInstall"`
+	InPath               bool     `json:"inPath"`
+	PathResolved         string   `json:"pathResolved,omitempty"`
+	StableDirInPath      bool     `json:"stableDirInPath"`
+	PathShadowed         bool     `json:"pathShadowed"`
+	PathEffective        bool     `json:"pathEffective"`
+	ManagedSymlinkPath   string   `json:"managedSymlinkPath,omitempty"`
+	ManagedSymlinkStatus string   `json:"managedSymlinkStatus,omitempty"`
+	PathConfigManaged    bool     `json:"pathConfigManaged"`
+	PathConfigStatus     string   `json:"pathConfigStatus,omitempty"`
+	PathConfigTargets    []string `json:"pathConfigTargets"`
+	PublishLockWarning   string   `json:"publishLockWarning,omitempty"`
+	Shell                string   `json:"shell"`
+	PathGuidance         string   `json:"pathGuidance,omitempty"`
 }
 
 // BinaryInstallResult reports the outcome of installing/updating the managed stable binary.
 type BinaryInstallResult struct {
-	Action          string `json:"action"` // "installed"|"updated"|"up_to_date"|"skipped"|"failed"
-	Reason          string `json:"reason,omitempty"`
-	SourcePath      string `json:"sourcePath,omitempty"`
-	TargetPath      string `json:"targetPath,omitempty"`
-	WiredBinaryPath string `json:"wiredBinaryPath,omitempty"`
+	Action          string            `json:"action"` // "installed"|"updated"|"up_to_date"|"skipped"|"failed"
+	Reason          string            `json:"reason,omitempty"`
+	SourcePath      string            `json:"sourcePath,omitempty"`
+	TargetPath      string            `json:"targetPath,omitempty"`
+	WiredBinaryPath string            `json:"wiredBinaryPath,omitempty"`
+	PathResult      *PathConfigReport `json:"pathResult,omitempty"`
 	BinaryStatus
 }
 
@@ -644,17 +728,23 @@ type UninstallStepResult struct {
 
 // UninstallJournalTargets freezes canonical directories and host targets for safe resume verification.
 type UninstallJournalTargets struct {
-	ConfigDir                   string            `json:"configDir"`
-	CacheDir                    string            `json:"cacheDir"`
-	DataDir                     string            `json:"dataDir"`
-	StableBinaryPath            string            `json:"stableBinaryPath"`
-	SocketPath                  string            `json:"socketPath"`
-	PiPackageDir                string            `json:"piPackageDir"`
-	HostSettings                map[string]string `json:"hostSettings"`
-	ResolvedHostSettingsTargets map[string]string `json:"resolvedHostSettingsTargets"`
-	HostHooks                   map[string]string `json:"hostHooks"`
-	ResolvedHostHooksTargets    map[string]string `json:"resolvedHostHooksTargets"`
-	HostSkills                  map[string]string `json:"hostSkills"`
+	ConfigDir                   string              `json:"configDir"`
+	CacheDir                    string              `json:"cacheDir"`
+	DataDir                     string              `json:"dataDir"`
+	StableBinaryPath            string              `json:"stableBinaryPath"`
+	SocketPath                  string              `json:"socketPath"`
+	PiPackageDir                string              `json:"piPackageDir"`
+	HostSettings                map[string]string   `json:"hostSettings"`
+	ResolvedHostSettingsTargets map[string]string   `json:"resolvedHostSettingsTargets"`
+	HostHooks                   map[string]string   `json:"hostHooks"`
+	ResolvedHostHooksTargets    map[string]string   `json:"resolvedHostHooksTargets"`
+	HostSkills                  map[string]string   `json:"hostSkills"`
+	BinaryFrozen                bool                `json:"binaryFrozen,omitempty"`
+	FrozenBinarySHA256          string              `json:"frozenBinarySha256,omitempty"`
+	FrozenBinaryPublishGenID    string              `json:"frozenBinaryPublishGenId,omitempty"`
+	FrozenBinaryFileIdentity    *FrozenFileIdentity `json:"frozenBinaryFileIdentity,omitempty"`
+	FrozenPath                  *FrozenPathManifest `json:"frozenPath,omitempty"`
+	UpdateStageDir              string              `json:"updateStageDir,omitempty"`
 }
 
 // UninstallJournalRequest freezes the effective uninstall request in the persisted journal.

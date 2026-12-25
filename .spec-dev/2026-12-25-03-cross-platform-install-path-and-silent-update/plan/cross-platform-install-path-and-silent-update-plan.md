@@ -79,7 +79,7 @@
   - `paths.NewPathManager(opts ...PathOption) *PathManager`（含 `WithPathGOOS`、`WithWinEnvPathStore`、`WithDisallowRealWindowsRegistry`、`WithBeforeSymlinkRemoveHook`、`WithBeforeRCCommitHook`、`WithBeforeMetaWriteHook`）
   - `paths.WithBinaryPathConfigurator(pm port.PathConfigurator) BinaryOption`、`cli.NewDefaultRunnerWithOptions(env, ...RunnerOption)`
 
-- [ ] **步骤 1：写失败测试**（隔离 env 显式覆盖 `AGENT_HUD_DATA_DIR`/`AGENT_HUD_NO_MODIFY_PATH`/`ZDOTDIR`，Windows 用例强制注入共享内存 `winEnvPathStore` + 真实注册表访问失败守卫）
+- [x] **步骤 1：写失败测试**（隔离 env 显式覆盖 `AGENT_HUD_DATA_DIR`/`AGENT_HUD_NO_MODIFY_PATH`/`ZDOTDIR`，Windows 用例强制注入共享内存 `winEnvPathStore` + 真实注册表访问失败守卫）
 
   1. `TestPathCLI_LinuxUserBinAlreadyInPathSkipsRC`：Linux 模拟环境、`~/.local/bin` 已在 `PATH`、稳定二进制已就位，执行 `agent-hud path install --json` → 断言退 `0`、软链指向稳定路径、`rcAction == "already_in_path"`、`reloadRequired == false`、零 rc 创建、落盘 `0600` `.agent-hud-path-managed.json` 含 `installGenId` 与 `binarySha256`。
   2. `TestPathCLI_DarwinZshZDOTDIRBashLoginPrecedenceAndTrailingNewline`：macOS 环境设自定义 `ZDOTDIR` 且 `$ZDOTDIR/.zshrc`（权限 `0600`）末尾无换行符、另设既有 `~/.bash_login`（无 `~/.bash_profile`、权限 `0644`）→ 连续两次 `zsh` `path install --json` 后切 `bash` 再执行一次，另测新建不存在的 `.profile` → 断言首次补前置换行且 `$ZDOTDIR/.zshrc` 仍保持 `0600` 零放宽、`pathGuidance` 含真实转义 `$ZDOTDIR/.zshrc` 的 `source` 而非 `echo ... >>`；第二次 `up_to_date` 零字节变化且 `installGenId` 不变；第三次写入 `~/.bash_login`（绝不新建遮蔽性的 `~/.bash_profile` 且保留 `0644`）并合并保留两份 `rcFiles[]` 及 `blockSha256`；新建 `.profile` 权限为 `0600`。
@@ -90,28 +90,28 @@
   7. `TestInspectBinary_PiAndDataDirAlignment`（`binary_test.go` + `adapters/pi/__tests__/review_fixes.test.ts`）：验证 `InspectBinary` 在 `stableExists == false` 时 `pathShadowed == false`、软链生效时 `pathEffective == true && pathGuidance == ""`、共享同一 `PathConfigurator` 实例；Pi 侧验证 `AGENT_HUD_DATA_DIR` 绝对路径优先、保留尾随空格并拒绝相对路径。
   8. `TestInspectBinary_PublishLockAndInvalidatedGenWarningReadOnly`（`binary_test.go`）：覆盖 `InspectBinary` 只读诊断全部三类人工恢复边界（① 0 字节/截断死 PID/符号链接/目录 `LockUnknown` `bin/agent-hud.lock`；② 旧死锁+未闭合 `tx` 或损坏 `tx`；③ **无锁无 `tx` 时损坏 JSON 与符号链接 `.agent-hud-gen-invalidated.json`**）→ 断言 `PublishLockWarning` 非空且已脱敏、不创建任何锁/目录/事务、原损坏文件与符号链接目标完整保留，且正常合法记录或不存在时 `PublishLockWarning == ""`（零误报）。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`go test -race -count=1 -run 'TestPath|TestInspectBinary' ./internal/adapter/outbound/storage/paths ./internal/adapter/inbound/cli`
   预期：编译/断言失败——`PathConfigurator`/`PathManager`/`path` 命令及新增字段尚未实现。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. 在 `internal/port/inbound.go` 与 `internal/port/outbound.go` 定义全部 PATH 端口、报告、`ExpectedBinaryIdentity` 与 `FrozenPathManifest` / `UninstallJournalTargets` 冻结字段。
   2. 更新 `paths/paths.go`（`ValidateDataDirEnv`、绝对 `AGENT_HUD_DATA_DIR`、`StableBinaryPath` 空 `DataDir` 返 `""`）与 `adapters/pi/binary.ts`。
   3. 实现 `paths/path_{common,unix,windows}.go`（独立于 `TMPDIR` 的用户级 PATH 共享锁、直接 `os.Symlink`、悬空受管断链紧邻 `root.Remove` 前复验+`os.Symlink`、macOS Bash 启动文件优先序、`writeRCFileIfUnchanged`、`blockSha256`、`installGenId` 随 `binarySha256`/`binaryPublishGenId` 轮换规则、Windows 类型感知/幂等 `addedByAgentHUD`/锁外 2s 预算广播、元数据写失败同等级补偿回滚）。
   4. 更新 `paths/binary.go`（`WithBinaryPathConfigurator`、`InspectBinary` 与安全转义分态 `pathGuidance`）、`app/path_service.go`、`app/lifecycle_redact.go`、`cli/path_cmd.go` 与 `cli/root.go`（`NewDefaultRunnerWithOptions` 统一装配）。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`go test -race -count=1 -run 'TestPath|TestInspectBinary' ./internal/adapter/outbound/storage/paths ./internal/adapter/inbound/cli && node --test adapters/pi/__tests__/review_fixes.test.ts && CGO_ENABLED=0 go vet ./... && go test -count=1 . ./internal`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T01): add cross-platform PathManager, strict DataDir/StableBinaryPath, unified runner wiring, and agent-hud path CLI"`
 
-红转绿记录：[执行时填写]
+红转绿记录：先行红绿。红：Go `TestPath*|TestInspectBinary*` 编译失败缺新端口/实现，Pi `review_fixes.test.ts` 断言失败（回退 HOME 未优先 `AGENT_HUD_DATA_DIR`）。绿：29 个 Go 测试、4 个 Pi 测试、`CGO_ENABLED=0 go vet ./...`、`GOOS=windows go vet` 及 `. ./internal` 架构门禁全绿。
 
 ---
 

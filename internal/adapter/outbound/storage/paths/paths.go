@@ -168,9 +168,85 @@ func CacheDir(env map[string]string) string {
 	return ""
 }
 
-// DataDir returns ${XDG_DATA_HOME:-~/.local/share}/agent-hud on POSIX
+// ErrInvalidDataDir indicates AGENT_HUD_DATA_DIR or the resolved data directory is empty or not an absolute path.
+var ErrInvalidDataDir = errors.New("invalid data directory")
+
+func hasControlChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidUNCSegment(seg string) bool {
+	if seg == "" || seg == "." || seg == ".." {
+		return false
+	}
+	return !strings.ContainsAny(seg, `:*?"<>|`)
+}
+
+func isWindowsAbsPath(raw string) bool {
+	if len(raw) >= 3 &&
+		((raw[0] >= 'A' && raw[0] <= 'Z') || (raw[0] >= 'a' && raw[0] <= 'z')) &&
+		raw[1] == ':' && (raw[2] == '\\' || raw[2] == '/') {
+		return true
+	}
+	if strings.HasPrefix(raw, `\\`) || strings.HasPrefix(raw, `//`) {
+		rest := raw[2:]
+		if rest == "" || rest[0] == '\\' || rest[0] == '/' {
+			return false
+		}
+		norm := strings.ReplaceAll(rest, "/", `\`)
+		parts := strings.Split(norm, `\`)
+		if len(parts) < 2 {
+			return false
+		}
+		return isValidUNCSegment(parts[0]) && isValidUNCSegment(parts[1])
+	}
+	return false
+}
+
+func isValidAbsDataDir(raw, goos string) bool {
+	if raw == "" || hasControlChars(raw) {
+		return false
+	}
+	if goos == "windows" {
+		return isWindowsAbsPath(raw)
+	}
+	return strings.HasPrefix(raw, "/")
+}
+
+// ValidateDataDirEnv validates AGENT_HUD_DATA_DIR (never trimming trailing spaces and never falling back
+// to XDG_DATA_HOME/LOCALAPPDATA/HOME when non-empty and invalid) or resolves the platform DataDir.
+func ValidateDataDirEnv(env map[string]string) (string, error) {
+	if raw := envVal(env, "AGENT_HUD_DATA_DIR"); raw != "" {
+		if !isValidAbsDataDir(raw, runtime.GOOS) {
+			return "", fmt.Errorf("%w: AGENT_HUD_DATA_DIR must be an absolute path", ErrInvalidDataDir)
+		}
+		return raw, nil
+	}
+	dd := DataDir(env)
+	if dd == "" {
+		return "", fmt.Errorf("%w: data directory is empty", ErrInvalidDataDir)
+	}
+	if !isValidAbsDataDir(dd, runtime.GOOS) {
+		return "", fmt.Errorf("%w: data directory must be an absolute path", ErrInvalidDataDir)
+	}
+	return dd, nil
+}
+
+// DataDir returns AGENT_HUD_DATA_DIR (when set and a valid platform absolute path; invalid non-empty values
+// fail closed to "" without falling back), else ${XDG_DATA_HOME:-~/.local/share}/agent-hud on POSIX
 // and %LOCALAPPDATA%\agent-hud\data on Windows.
 func DataDir(env map[string]string) string {
+	if raw := envVal(env, "AGENT_HUD_DATA_DIR"); raw != "" {
+		if !isValidAbsDataDir(raw, runtime.GOOS) {
+			return ""
+		}
+		return raw
+	}
 	if xdg := envVal(env, "XDG_DATA_HOME"); xdg != "" {
 		return filepath.Join(xdg, "agent-hud")
 	}
@@ -185,15 +261,16 @@ func DataDir(env map[string]string) string {
 	return ""
 }
 
-// StableBinaryPath returns the canonical path to the installed native agent-hud binary.
+// StableBinaryPath returns the canonical path to the installed native agent-hud binary,
+// or "" when DataDir cannot be resolved (never falling back to a bare binary name).
 func StableBinaryPath(env map[string]string) string {
+	dd := DataDir(env)
+	if dd == "" {
+		return ""
+	}
 	binName := "agent-hud"
 	if runtime.GOOS == "windows" {
 		binName = "agent-hud.exe"
-	}
-	dd := DataDir(env)
-	if dd == "" {
-		return binName
 	}
 	return filepath.Join(dd, "bin", binName)
 }

@@ -9,14 +9,30 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
-const managedBinaryMetadataFile = ".agent-hud-managed.json"
+const (
+	managedBinaryMetadataFile = ".agent-hud-managed.json"
+	publishTxFile             = ".agent-hud-publish-tx.json"
+	genInvalidatedFile        = ".agent-hud-gen-invalidated.json"
+	maxGenInvalidatedBytes    = 65536
+)
+
+var (
+	reModernPublishLock      = regexp.MustCompile(`^pid=([1-9][0-9]*)-modern-([0-9]+)-([0-9a-zA-Z]+)\r?\n$`)
+	reLegacyShellPublishLock = regexp.MustCompile(`^pid=([1-9][0-9]*)\r?\n$`)
+	reLegacyGoPublishLock    = regexp.MustCompile(`^([1-9][0-9]*)-([0-9]+)-([0-9]+)\r?\n$`)
+	reOldBinaryName          = regexp.MustCompile(`^\.agent-hud\.old\.[0-9]+\.[0-9]+\.[0-9a-f]{4}\.exe$`)
+	reUpdateTempNameUnix     = regexp.MustCompile(`^\.agent-hud\.upd\.[0-9]+\.[0-9]+\.[0-9a-f]{4}$`)
+	reUpdateTempNameWin      = regexp.MustCompile(`^\.agent-hud\.upd\.[0-9]+\.[0-9]+\.[0-9a-f]{4}\.exe$`)
+)
 
 // ManagedBinaryMetadata records provenance for a stable binary installed by agent-hud or ensure-binary scripts.
 type ManagedBinaryMetadata struct {
@@ -24,6 +40,7 @@ type ManagedBinaryMetadata struct {
 	BinaryName      string `json:"binaryName"`
 	SHA256          string `json:"sha256"`
 	InstalledAtUnix int64  `json:"installedAtUnix"`
+	PublishGenID    string `json:"publishGenId,omitempty"`
 }
 
 // BinaryOption configures a BinaryManager instance.
@@ -43,10 +60,18 @@ func WithGOOS(goos string) BinaryOption {
 	}
 }
 
+// WithBinaryPathConfigurator injects the shared PathConfigurator into BinaryManager.
+func WithBinaryPathConfigurator(pm port.PathConfigurator) BinaryOption {
+	return func(m *BinaryManager) {
+		m.pathMgr = pm
+	}
+}
+
 // BinaryManager inspects and atomically installs the managed stable agent-hud binary.
 type BinaryManager struct {
 	execPathFn func() (string, error)
 	goos       string
+	pathMgr    port.PathConfigurator
 }
 
 var _ port.BinaryInstaller = (*BinaryManager)(nil)
@@ -181,6 +206,194 @@ func splitPathEnv(pathEnv string, goos string) []string {
 	return strings.Split(pathEnv, sep)
 }
 
+func parseStrictPublishLockToken(token string) (pid int, isModern bool, ok bool) {
+	if m := reModernPublishLock.FindStringSubmatch(token); m != nil {
+		p, err := strconv.Atoi(m[1])
+		if err == nil && p > 0 {
+			return p, true, true
+		}
+		return 0, false, false
+	}
+	if m := reLegacyShellPublishLock.FindStringSubmatch(token); m != nil {
+		p, err := strconv.Atoi(m[1])
+		if err == nil && p > 0 {
+			return p, false, true
+		}
+		return 0, false, false
+	}
+	if m := reLegacyGoPublishLock.FindStringSubmatch(token); m != nil {
+		p, err := strconv.Atoi(m[1])
+		if err == nil && p > 0 {
+			return p, false, true
+		}
+		return 0, false, false
+	}
+	return 0, false, false
+}
+
+func validateGenInvalidatedReadOnly(binDir string) error {
+	invPath := filepath.Join(binDir, genInvalidatedFile)
+	fi, err := os.Lstat(invPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", genInvalidatedFile)
+	}
+	if fi.Size() > maxGenInvalidatedBytes {
+		return fmt.Errorf("%s exceeds %d bytes", genInvalidatedFile, maxGenInvalidatedBytes)
+	}
+	raw, err := os.ReadFile(invPath)
+	if err != nil {
+		return err
+	}
+	if len(raw) > maxGenInvalidatedBytes {
+		return fmt.Errorf("%s exceeds %d bytes", genInvalidatedFile, maxGenInvalidatedBytes)
+	}
+	var doc struct {
+		SchemaVersion            int      `json:"schemaVersion"`
+		InvalidatedPublishGenIDs []string `json:"invalidatedPublishGenIds"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return err
+	}
+	if doc.SchemaVersion != 1 {
+		return fmt.Errorf("invalid schemaVersion %d in %s", doc.SchemaVersion, genInvalidatedFile)
+	}
+	for _, id := range doc.InvalidatedPublishGenIDs {
+		if !isHex16(id) {
+			return fmt.Errorf("invalid publishGenId %q in %s", id, genInvalidatedFile)
+		}
+	}
+	return nil
+}
+
+func validatePublishTxBasicReadOnly(binDir, goos string) (exists bool, err error) {
+	txPath := filepath.Join(binDir, publishTxFile)
+	fi, lErr := os.Lstat(txPath)
+	if lErr != nil {
+		if errors.Is(lErr, os.ErrNotExist) {
+			return false, nil
+		}
+		return true, lErr
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return true, fmt.Errorf("%s is not a regular file", publishTxFile)
+	}
+	raw, rErr := os.ReadFile(txPath)
+	if rErr != nil {
+		return true, rErr
+	}
+	var tx struct {
+		SchemaVersion   int    `json:"schemaVersion"`
+		TxID            string `json:"txId"`
+		State           string `json:"state"`
+		TargetName      string `json:"targetName"`
+		OldName         string `json:"oldName"`
+		TmpName         string `json:"tmpName"`
+		OldSHA256       string `json:"oldSha256"`
+		NewSHA256       string `json:"newSha256"`
+		OldPublishGenID string `json:"oldPublishGenId"`
+		NewPublishGenID string `json:"newPublishGenId"`
+	}
+	if err := json.Unmarshal(raw, &tx); err != nil {
+		return true, err
+	}
+	if tx.SchemaVersion != 1 || !isHex16(tx.TxID) || !isHex16(tx.NewPublishGenID) {
+		return true, errors.New("invalid tx schema or identifiers")
+	}
+	if tx.OldPublishGenID != "" && !isHex16(tx.OldPublishGenID) {
+		return true, errors.New("invalid oldPublishGenId")
+	}
+	switch tx.State {
+	case "prepared", "old_moved", "new_activated", "provenance_committed", "rollback_pending":
+	default:
+		return true, fmt.Errorf("unknown tx state %q", tx.State)
+	}
+	if tx.TargetName != binaryNameForOS(goos) {
+		return true, fmt.Errorf("invalid targetName %q", tx.TargetName)
+	}
+	if goos == "windows" {
+		if !reUpdateTempNameWin.MatchString(tx.TmpName) {
+			return true, fmt.Errorf("invalid windows tmpName %q", tx.TmpName)
+		}
+		if tx.OldSHA256 != "" {
+			if !reOldBinaryName.MatchString(tx.OldName) {
+				return true, fmt.Errorf("invalid windows oldName %q", tx.OldName)
+			}
+		} else if tx.OldName != "" {
+			return true, fmt.Errorf("unexpected oldName %q for fresh install", tx.OldName)
+		}
+	} else {
+		if !reUpdateTempNameUnix.MatchString(tx.TmpName) {
+			return true, fmt.Errorf("invalid posix tmpName %q", tx.TmpName)
+		}
+		if tx.OldName != "" {
+			return true, fmt.Errorf("unexpected posix oldName %q", tx.OldName)
+		}
+	}
+	if !isHex64(tx.NewSHA256) || (tx.OldSHA256 != "" && !isHex64(tx.OldSHA256)) {
+		return true, errors.New("invalid tx sha256")
+	}
+	if tx.TargetName == tx.TmpName || (tx.OldName != "" && (tx.OldName == tx.TargetName || tx.OldName == tx.TmpName)) {
+		return true, errors.New("tx filenames are not distinct")
+	}
+	return true, nil
+}
+
+// inspectPublishLockWarningReadOnly inspects binDir strictly read-only (zero locks, zero writes)
+// for the three manual recovery boundaries:
+// (1) unverifiable LockUnknown bin/agent-hud.lock (0-byte, truncated, symlink, dir, unknown PID);
+// (2) legacy dead bin/agent-hud.lock coexisting with open .agent-hud-publish-tx.json, or corrupt tx;
+// (3) corrupt/symlink/unreadable .agent-hud-gen-invalidated.json even when no lock or tx exists.
+func inspectPublishLockWarningReadOnly(binDir, goos string) string {
+	if binDir == "" {
+		return ""
+	}
+	if _, err := os.Lstat(binDir); err != nil {
+		return ""
+	}
+
+	txExists, txErr := validatePublishTxBasicReadOnly(binDir, goos)
+
+	lockPath := filepath.Join(binDir, "agent-hud.lock")
+	if fi, lErr := os.Lstat(lockPath); lErr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return fmt.Sprintf("unverifiable publish lock at %s (symlink or non-regular file); confirm no active installer/updater is running and inspect manually", lockPath)
+		}
+		raw, rErr := os.ReadFile(lockPath)
+		if rErr != nil {
+			return fmt.Sprintf("unreadable publish lock at %s; inspect manually after confirming no active publisher", lockPath)
+		}
+		pid, isModern, ok := parseStrictPublishLockToken(string(raw))
+		if !ok {
+			return fmt.Sprintf("unverifiable or truncated publish lock at %s; confirm no active installer/updater is running and inspect manually before removing", lockPath)
+		}
+		liveness := pidProbeFn(pid)
+		if liveness == LockUnknown {
+			return fmt.Sprintf("publish lock at %s has unverifiable owner PID %d; inspect manually after confirming no active publisher", lockPath, pid)
+		}
+		if liveness == LockDead && !isModern && txExists {
+			return fmt.Sprintf("legacy dead publish lock at %s coexists with %s; inspect and recover binary directory manually before publishing or uninstalling", lockPath, publishTxFile)
+		}
+	} else if !errors.Is(lErr, os.ErrNotExist) {
+		return fmt.Sprintf("cannot inspect publish lock at %s; check permissions and recover manually", lockPath)
+	}
+
+	if txErr != nil {
+		return fmt.Sprintf("corrupt or unrecoverable publish transaction %s (%v); inspect binary directory manually before retrying", filepath.Join(binDir, publishTxFile), txErr)
+	}
+
+	if invErr := validateGenInvalidatedReadOnly(binDir); invErr != nil {
+		return fmt.Sprintf("corrupt or unreadable invalidated generation record %s (%v); inspect binary directory manually before publishing or uninstalling", filepath.Join(binDir, genInvalidatedFile), invErr)
+	}
+
+	return ""
+}
+
 // InspectBinary returns read-only status for the current and stable agent-hud binary.
 func (m *BinaryManager) InspectBinary(version string, env map[string]string) port.BinaryStatus {
 	goos := m.effectiveGOOS()
@@ -227,22 +440,76 @@ func (m *BinaryManager) InspectBinary(version string, env map[string]string) por
 			}
 		}
 	}
-	pathShadowed := inPath && stableDirInPath && stablePath != "" && !samePathOrFile(pathResolved, stablePath)
-	shell, guidance := detectShellAndGuidance(env, goos, stableDir, stableDirInPath, pathShadowed)
+
+	pm := m.pathMgr
+	if pm == nil {
+		pm = NewPathManager(WithPathGOOS(goos))
+	}
+	pathRep := pm.InspectPath(env)
+	_, pathManaged, _ := pm.SnapshotManagedPath(env)
+
+	managedBinDirInPath := false
+	if goos != "windows" {
+		managedBinDirInPath = dirInPathEnv(env, goos, posixManagedBinDir(env))
+	}
+	managedSymlinkOK := pathRep.SymlinkAction == "ok"
+
+	pathEffective := stableExists && inPath && stablePath != "" && samePathOrFile(pathResolved, stablePath)
+	pathShadowed := stableExists && inPath && (stableDirInPath || managedBinDirInPath || managedSymlinkOK) && !pathEffective
+
+	var pathConfigStatus string
+	if goos == "windows" {
+		pathConfigStatus = pathRep.WindowsPathAction
+	} else if managedBinDirInPath {
+		pathConfigStatus = "already_in_path"
+	} else {
+		pathConfigStatus = pathRep.RCAction
+	}
+	if isNoModifyPathEnv(env) && !pathManaged && pathConfigStatus == "missing" {
+		pathConfigStatus = "opt_out"
+	}
+
+	pathTargets := make([]string, 0, len(pathRep.RCFiles)+1)
+	if goos == "windows" {
+		if pathRep.WindowsUserPath != "" && (pathConfigStatus == "configured" || pathManaged) {
+			pathTargets = append(pathTargets, pathRep.WindowsUserPath)
+		}
+	} else {
+		pathTargets = append(pathTargets, pathRep.RCFiles...)
+	}
+
+	shell, fallbackGuidance := detectShellAndGuidance(env, goos, stableDir, stableDirInPath, pathShadowed)
+	var guidance string
+	if pathEffective && !pathShadowed {
+		guidance = ""
+	} else if pathConfigStatus == "configured" && pathRep.ReloadRequired && pathRep.PathGuidance != "" {
+		guidance = pathRep.PathGuidance
+	} else {
+		guidance = fallbackGuidance
+	}
+
+	publishLockWarning := inspectPublishLockWarningReadOnly(stableDir, goos)
 
 	return port.BinaryStatus{
-		Version:         version,
-		CurrentPath:     curPath,
-		StablePath:      stablePath,
-		StableExists:    stableExists,
-		CurrentIsStable: currentIsStable,
-		NeedsInstall:    needsInstall,
-		InPath:          inPath,
-		PathResolved:    pathResolved,
-		StableDirInPath: stableDirInPath,
-		PathShadowed:    pathShadowed,
-		Shell:           shell,
-		PathGuidance:    guidance,
+		Version:              version,
+		CurrentPath:          curPath,
+		StablePath:           stablePath,
+		StableExists:         stableExists,
+		CurrentIsStable:      currentIsStable,
+		NeedsInstall:         needsInstall,
+		InPath:               inPath,
+		PathResolved:         pathResolved,
+		StableDirInPath:      stableDirInPath,
+		PathShadowed:         pathShadowed,
+		PathEffective:        pathEffective,
+		ManagedSymlinkPath:   pathRep.SymlinkPath,
+		ManagedSymlinkStatus: pathRep.SymlinkAction,
+		PathConfigManaged:    pathManaged,
+		PathConfigStatus:     pathConfigStatus,
+		PathConfigTargets:    pathTargets,
+		PublishLockWarning:   publishLockWarning,
+		Shell:                shell,
+		PathGuidance:         guidance,
 	}
 }
 

@@ -530,3 +530,165 @@ func TestInstallToStableAtomicCopyProvenanceRepoOverlapBootstrapAndTestBinarySki
 		})
 	}
 }
+
+func TestInspectBinary_PiAndDataDirAlignment(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink alignment test")
+	}
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	dataDir := filepath.Join(tmp, "data")
+	localBin := filepath.Join(home, ".local", "bin")
+	extDir := filepath.Join(tmp, "ext-bin")
+	if err := os.MkdirAll(localBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = makeMockBinary(t, extDir, "agent-hud", "0.9.0")
+
+	pm := paths.NewPathManager(paths.WithPathGOOS("linux"), paths.WithDisallowRealWindowsRegistry())
+	mgr := paths.NewBinaryManager(
+		paths.WithGOOS("linux"),
+		paths.WithBinaryPathConfigurator(pm),
+	)
+
+	// 1. stableExists == false -> pathShadowed MUST be false even if extDir and stableDir are in PATH.
+	envNoStable := isolatedPathEnv(home, dataDir, map[string]string{
+		"PATH": extDir + ":" + filepath.Join(dataDir, "bin") + ":" + localBin,
+	})
+	stNoStable := mgr.InspectBinary("2.0.2", envNoStable)
+	if stNoStable.StableExists || stNoStable.PathShadowed {
+		t.Fatalf("expected StableExists=false and PathShadowed=false, got %+v", stNoStable)
+	}
+	if stNoStable.PathConfigTargets == nil {
+		t.Fatalf("expected non-nil PathConfigTargets")
+	}
+
+	// 2. When managed symlink is installed and ~/.local/bin is in PATH -> pathEffective=true && pathGuidance=="".
+	_, _ = setupManagedStableBinary(t, dataDir, "linux", "2.0.2", "1111222233334444")
+	envEffective := isolatedPathEnv(home, dataDir, map[string]string{
+		"PATH": localBin + ":/usr/bin:/bin",
+	})
+	if rep, err := pm.InstallPath(context.Background(), envEffective, port.PathInstallOptions{}); err != nil || !rep.OK {
+		t.Fatalf("InstallPath failed: (%+v, %v)", rep, err)
+	}
+	stEff := mgr.InspectBinary("2.0.2", envEffective)
+	if !stEff.PathEffective || stEff.PathShadowed || stEff.PathGuidance != "" {
+		t.Fatalf("expected PathEffective=true, PathShadowed=false, PathGuidance=\"\", got %+v", stEff)
+	}
+	if stEff.ManagedSymlinkStatus != "ok" || !stEff.PathConfigManaged {
+		t.Fatalf("expected ManagedSymlinkStatus=ok & PathConfigManaged=true, got %+v", stEff)
+	}
+}
+
+func TestInspectBinary_PublishLockAndInvalidatedGenWarningReadOnly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX read-only warning test")
+	}
+
+	checkReadOnly := func(t *testing.T, name string, setup func(t *testing.T, binDir string), wantWarning bool) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			tmp := t.TempDir()
+			home := filepath.Join(tmp, "home")
+			dataDir := filepath.Join(tmp, "data")
+			binDir := filepath.Join(dataDir, "bin")
+			if err := os.MkdirAll(binDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			setup(t, binDir)
+
+			beforeEntries, _ := os.ReadDir(binDir)
+			pm := paths.NewPathManager(paths.WithPathGOOS("linux"), paths.WithDisallowRealWindowsRegistry())
+			mgr := paths.NewBinaryManager(paths.WithGOOS("linux"), paths.WithBinaryPathConfigurator(pm))
+			env := isolatedPathEnv(home, dataDir, nil)
+
+			st := mgr.InspectBinary("2.0.2", env)
+			if wantWarning && st.PublishLockWarning == "" {
+				t.Fatalf("expected non-empty PublishLockWarning, got empty (status=%+v)", st)
+			}
+			if !wantWarning && st.PublishLockWarning != "" {
+				t.Fatalf("expected empty PublishLockWarning, got %q", st.PublishLockWarning)
+			}
+			afterEntries, _ := os.ReadDir(binDir)
+			if len(beforeEntries) != len(afterEntries) {
+				t.Fatalf("InspectBinary modified binDir entries: before=%d after=%d", len(beforeEntries), len(afterEntries))
+			}
+		})
+	}
+
+	// Normal clean state -> zero false positive.
+	checkReadOnly(t, "clean_no_warning", func(t *testing.T, binDir string) {
+		_, _ = setupManagedStableBinary(t, filepath.Dir(binDir), "linux", "2.0.2", "1122334455667788")
+	}, false)
+
+	// Valid .agent-hud-gen-invalidated.json -> zero false positive.
+	checkReadOnly(t, "valid_invalidated_gen_no_warning", func(t *testing.T, binDir string) {
+		_ = os.WriteFile(filepath.Join(binDir, ".agent-hud-gen-invalidated.json"), []byte(`{"schemaVersion":1,"invalidatedPublishGenIds":["0123456789abcdef"]}`), 0o600)
+	}, false)
+
+	// 1a. 0-byte bin/agent-hud.lock (LockUnknown).
+	checkReadOnly(t, "zero_byte_lock", func(t *testing.T, binDir string) {
+		_ = os.WriteFile(filepath.Join(binDir, "agent-hud.lock"), nil, 0o600)
+	}, true)
+
+	// 1b. Truncated dead-PID token (LockUnknown).
+	checkReadOnly(t, "truncated_dead_pid_lock", func(t *testing.T, binDir string) {
+		_ = os.WriteFile(filepath.Join(binDir, "agent-hud.lock"), []byte("pid=99999999-modern-\n"), 0o600)
+	}, true)
+
+	// 1c. Symlink bin/agent-hud.lock (LockUnknown).
+	checkReadOnly(t, "symlink_lock", func(t *testing.T, binDir string) {
+		target := filepath.Join(t.TempDir(), "outside")
+		_ = os.WriteFile(target, []byte("keep"), 0o600)
+		_ = os.Symlink(target, filepath.Join(binDir, "agent-hud.lock"))
+	}, true)
+
+	// 1d. Directory bin/agent-hud.lock (LockUnknown).
+	checkReadOnly(t, "dir_lock", func(t *testing.T, binDir string) {
+		_ = os.MkdirAll(filepath.Join(binDir, "agent-hud.lock"), 0o700)
+	}, true)
+
+	// 2a. Legacy dead lock + open tx.
+	checkReadOnly(t, "legacy_dead_lock_with_tx", func(t *testing.T, binDir string) {
+		_ = os.WriteFile(filepath.Join(binDir, "agent-hud.lock"), []byte("pid=99999999\n"), 0o600)
+		_ = os.WriteFile(filepath.Join(binDir, ".agent-hud-publish-tx.json"), []byte(`{"schemaVersion":1,"txId":"0123456789abcdef","state":"prepared","targetName":"agent-hud","tmpName":".agent-hud.upd.1700000000.99999999.abcd","newSha256":"`+strings.Repeat("a", 64)+`","newPublishGenId":"0123456789abcdef"}`), 0o600)
+	}, true)
+
+	// 2b. Corrupt tx (no lock).
+	checkReadOnly(t, "corrupt_tx", func(t *testing.T, binDir string) {
+		_ = os.WriteFile(filepath.Join(binDir, ".agent-hud-publish-tx.json"), []byte("{corrupt"), 0o600)
+	}, true)
+
+	// 3a. Corrupt .agent-hud-gen-invalidated.json with NO lock and NO tx.
+	checkReadOnly(t, "corrupt_invalidated_gen_no_lock_no_tx", func(t *testing.T, binDir string) {
+		_ = os.WriteFile(filepath.Join(binDir, ".agent-hud-gen-invalidated.json"), []byte("{not-json"), 0o600)
+	}, true)
+
+	// 3b. Symlink .agent-hud-gen-invalidated.json with NO lock and NO tx (target preserved untouched).
+	t.Run("symlink_invalidated_gen_no_lock_no_tx", func(t *testing.T) {
+		tmp := t.TempDir()
+		home := filepath.Join(tmp, "home")
+		dataDir := filepath.Join(tmp, "data")
+		binDir := filepath.Join(dataDir, "bin")
+		if err := os.MkdirAll(binDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		outside := filepath.Join(tmp, "outside-secret")
+		if err := os.WriteFile(outside, []byte("untouched"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(binDir, ".agent-hud-gen-invalidated.json")); err != nil {
+			t.Fatal(err)
+		}
+		pm := paths.NewPathManager(paths.WithPathGOOS("linux"), paths.WithDisallowRealWindowsRegistry())
+		mgr := paths.NewBinaryManager(paths.WithGOOS("linux"), paths.WithBinaryPathConfigurator(pm))
+		st := mgr.InspectBinary("2.0.2", isolatedPathEnv(home, dataDir, nil))
+		if st.PublishLockWarning == "" {
+			t.Fatalf("expected non-empty PublishLockWarning for symlink invalidated gen file")
+		}
+		raw, err := os.ReadFile(outside)
+		if err != nil || string(raw) != "untouched" {
+			t.Fatalf("symlink target was modified: %q %v", string(raw), err)
+		}
+	})
+}

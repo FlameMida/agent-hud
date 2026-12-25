@@ -478,6 +478,29 @@ type InvocationMatchHookStore interface {
 	CommitMatchedInvocations(hostID, sessionID string, candidates []InvocationMatchCandidate, latestObservedInvNum int, now time.Time) (HookSessionState, error)
 }
 
+// PathInstallOptions configures managed PATH installation.
+type PathInstallOptions struct {
+	NoModifyPath bool
+}
+
+// PathUninstallOptions passes caller-held exclusive locks and frozen PATH metadata during uninstall.
+type PathUninstallOptions struct {
+	DataLease              DataExclusiveLease
+	FrozenPath             *FrozenPathManifest
+	FrozenStableBinaryPath string
+}
+
+// PathConfigurator manages cross-platform user-level PATH integration, symlink repair, and reversible cleanup.
+type PathConfigurator interface {
+	InspectPath(env map[string]string) PathConfigReport
+	InstallPath(ctx context.Context, env map[string]string, opts PathInstallOptions) (PathConfigReport, error)
+	RepairManagedSymlinkIfOwned(ctx context.Context, env map[string]string) (PathConfigReport, error)
+	RepairManagedSymlinkForUpdate(ctx context.Context, env map[string]string, expected ExpectedBinaryIdentity) (PathConfigReport, error)
+	UninstallPath(ctx context.Context, env map[string]string) (PathConfigReport, error)
+	UninstallPathForUninstall(env map[string]string, opts PathUninstallOptions) (PathConfigReport, error)
+	SnapshotManagedPath(env map[string]string) (*FrozenPathManifest, bool, error)
+}
+
 // BinaryInspector inspects current/stable binary location, PATH shadowing, and shell guidance without writing to disk.
 type BinaryInspector interface {
 	InspectBinary(version string, env map[string]string) BinaryStatus
