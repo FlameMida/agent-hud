@@ -191,8 +191,12 @@
 - **工作区路径**：`/Users/maverick/workspace/agent-hud/.worktrees/plan/2026-12-25-02-agy-display-and-threshold-accuracy`
 - **分支**：`plan/2026-12-25-02-agy-display-and-threshold-accuracy`（基于 `main` 提交 `3128674`）
 - **偏差**：无
-- **任务外发现**：无
+- **任务外发现**：独立审查提示既有测试 `internal/adapter/inbound/cli/preview_cli_test.go`（L31-L38）与 `internal/adapter/inbound/cli/render_cli_test.go`（L55-L64）原本传入未隔离 `HOME`/`XDG_CONFIG_HOME` 的 `env`（非本次引入），若本机 `~/.config/agent-hud/config.jsonc` 显式配置了 `layout.paddingTop > 0` 会影响本地测试隔离性；不在本计划范围内改动。
+- **独立审查**：已派只读子代理审查 `3128674...HEAD` 全量变更，结果高 0 / 中 0 / 低 0。
+- **回归与验收**：
+  - 全量回归通过：`go vet ./...`、`CGO_ENABLED=1 go test -race -shuffle=on -count=1 ./...`（33 包 800 项）、`CGO_ENABLED=0 go test -shuffle=on -count=1 ./...`（33 包 800 项）、`node --test adapters/pi/__tests__/*.test.ts`（30 项）。
+  - A1–A6 全量代验通过，详见 `.spec-dev/2026-12-25-02-agy-display-and-threshold-accuracy/acceptance/acceptance-report.md`。
 - **Requirement 对账**：
   - `MODIFIED Requirement: 默认顶部留白归零与零留白下 Notice 保留` → T01（`000e39d`），测试：`TestDefaultPaddingTopZeroAndSchemaDefault`、`TestDefaultPaddingTopZeroAgyAndClaudeNoLeadingBlankLine`、`TestExplicitPaddingTopStillHonoredAndPiBelowSuppressed`、`TestApplyVerticalBudgetZeroPaddingTopPreservesNotice`、Pi `zero-paddingTop single-row HUD with Notice preserves Notice in sync cap` 及 7 处既有回归同步 → **已交付**
-  - `MODIFIED Requirement: 指标阈值变色与显示取整百分比一致` → T02，测试：`TestQuotaThresholdColorMatchesRoundedDisplay`、`TestContextMemoryWarnAndFractionQuotaThresholdAlignment`、`TestFractionalThresholdsAndInvalidPctClamping` → **已交付**
-- **交付方式**：[待询问门确认]
+  - `MODIFIED Requirement: 指标阈值变色与显示取整百分比一致` → T02（`ecc1129`），测试：`TestQuotaThresholdColorMatchesRoundedDisplay`、`TestContextMemoryWarnAndFractionQuotaThresholdAlignment`、`TestFractionalThresholdsAndInvalidPctClamping` → **已交付**
+- **交付方式**：本地合并到 `main`，同步更新 Roadmap 子项目 #1 为 `delivered` 并清理隔离 worktree（用户询问门已授权）。
