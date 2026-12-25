@@ -21,7 +21,7 @@ spec_dev_roadmap:
 
 | # | 子项目 | 范围（一句话） | 依赖 | 状态 | 特性目录 |
 |---|--------|--------------|------|------|---------|
-| 1 | agy-display-and-threshold-accuracy | 修复 Agy 首行多余空行（#3）、指标四舍五入展示与阈值变色错位（#4）以及 Agy 上下文进度与宿主自带显示不一致（#5） | — | pending | — |
+| 1 | agy-display-and-threshold-accuracy | 修复 Agy 首行多余空行（#3）、指标四舍五入展示与阈值变色错位（#4）以及 Agy 上下文进度与宿主自带显示不一致（#5） | — | in-progress | `.spec-dev/2026-12-25-02-agy-display-and-threshold-accuracy` |
 | 2 | cross-platform-install-path-and-silent-update | 设计并落地 Linux/macOS/Windows 终端可直启的二进制安装位置与 `PATH` 接入（#1）及静默自动更新与检查机制（#2） | #1 | pending | — |
 
 ## 原始需求
