@@ -119,7 +119,7 @@
 - 消费：—
 - 产出：`layout.Builder.Build(state hud.CanonicalState, profile config.Profile, widthBudget int) LayoutIR` 中 `context`、`quota`、`memory` 段各进度条实心块与数值 `Span.Role` 语义色契约
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
 
   新建 `internal/domain/layout/threshold_color_test.go`，通过公共边界 `layout.NewBuilder(nil).Build(state, prof, 120)` 编写 3 个 Scenario 具名测试（测试辅助函数按 `metric.go` 真实渲染语义提取语义色：`filled > 0` 时同时断言实心 `SpanBar`（非 `RoleSeparator` 空轨）与百分比 `SpanText` 均着目标色；`pct == 0` 即 `filled == 0` 时断言无实心 `SpanBar`、空轨着 `RoleSeparator` 且 `"0%"` `SpanText` 着 `RoleOK`）：
   1. `TestQuotaThresholdColorMatchesRoundedDisplay`：
@@ -135,12 +135,12 @@
      - 用例 A：显式配置 `thresholds.quota = {warn: 59.7, critical: 89.7}`，断言 `89.6` 着 `layout.RoleWarn`、`89.7` 着 `layout.RoleCritical`、`59.6` 着 `layout.RoleOK`；`math.NaN()`、`math.Inf(1)`、`math.Inf(-1)`、`-5` 均显示 `"0%"`、无实心 `SpanBar` 且 `"0%"` 文本着 `layout.RoleOK`；
      - 用例 B（单调性防倒挂）：显式配置混配阈值 `thresholds.quota = {warn: 89.6, critical: 90.0}`，断言 `89.5` 着 `layout.RoleOK`、`89.6` 着 `layout.RoleWarn`、`90.0` 着 `layout.RoleCritical`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`go test -v ./internal/domain/layout -run "TestQuotaThresholdColorMatchesRoundedDisplay|TestContextMemoryWarnAndFractionQuotaThresholdAlignment|TestFractionalThresholdsAndInvalidPctClamping"`
   预期：3 个测试均在目标断言处失败——`89.6`/`89.5` 返回 `RoleWarn` 而非 `RoleCritical`、`context 59.5%/84.5%` 与无 `HasPct` 的 `quota` 桶色阶偏低、`+Inf` 误判 `RoleCritical`。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   修改 `internal/domain/layout/segments.go`：
   1. `renderQuota`（约 L424）：将 `thresholdColor(q.Ratio.UsedPct, rc.thresholds.Quota)` 改为 `thresholdColor(effectiveRatioPct(q.Ratio), rc.thresholds.Quota)`。
@@ -175,16 +175,16 @@
      }
      ```
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`go test -v ./internal/domain/layout -run "TestQuotaThresholdColorMatchesRoundedDisplay|TestContextMemoryWarnAndFractionQuotaThresholdAlignment|TestFractionalThresholdsAndInvalidPctClamping" && go vet ./... && go test -count=1 ./internal -run TestASTArchitectureBoundaries`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "fix(T02): align metric threshold colors with rounded display percentage"`
 
-红转绿记录：[执行时填写]
+红转绿记录：先行红绿。红：`TestQuotaThresholdColorMatchesRoundedDisplay`（`89.6`/`89.5` 均返回 `RoleWarn` 而非 `RoleCritical`）、`TestContextMemoryWarnAndFractionQuotaThresholdAlignment`（`context 59.5%`/`84.5%`、`memory 74.5%`/`89.5%`、无 `HasPct` 的 `quota 896/1000` 色阶偏低）、`TestFractionalThresholdsAndInvalidPctClamping`（`+Inf` 误判 `RoleCritical`）。绿：全部 27 个子用例、`go vet ./...` 与 `TestASTArchitectureBoundaries` 通过（提交见 T02 commit）。
 
 ## 执行记录
 
@@ -192,5 +192,7 @@
 - **分支**：`plan/2026-12-25-02-agy-display-and-threshold-accuracy`（基于 `main` 提交 `3128674`）
 - **偏差**：无
 - **任务外发现**：无
-- **Requirement 对账**：[待任务完成后填写]
+- **Requirement 对账**：
+  - `MODIFIED Requirement: 默认顶部留白归零与零留白下 Notice 保留` → T01（`000e39d`），测试：`TestDefaultPaddingTopZeroAndSchemaDefault`、`TestDefaultPaddingTopZeroAgyAndClaudeNoLeadingBlankLine`、`TestExplicitPaddingTopStillHonoredAndPiBelowSuppressed`、`TestApplyVerticalBudgetZeroPaddingTopPreservesNotice`、Pi `zero-paddingTop single-row HUD with Notice preserves Notice in sync cap` 及 7 处既有回归同步 → **已交付**
+  - `MODIFIED Requirement: 指标阈值变色与显示取整百分比一致` → T02，测试：`TestQuotaThresholdColorMatchesRoundedDisplay`、`TestContextMemoryWarnAndFractionQuotaThresholdAlignment`、`TestFractionalThresholdsAndInvalidPctClamping` → **已交付**
 - **交付方式**：[待询问门确认]
