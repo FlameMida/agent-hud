@@ -22,7 +22,7 @@ spec_dev_roadmap:
 | # | 子项目 | 范围（一句话） | 依赖 | 状态 | 特性目录 |
 |---|--------|--------------|------|------|---------|
 | 1 | agy-display-and-threshold-accuracy | 统一全局默认顶部留白归零消除 Agy 首行空行并保护单/双行 `Notice`（#3）、修复指标取整与阈值变色错位（#4）；#5 经核实保持现行物理窗口口径不变 | — | delivered | `.spec-dev/2026-12-25-02-agy-display-and-threshold-accuracy` |
-| 2 | cross-platform-install-path-and-silent-update | 设计并落地 Linux/macOS/Windows 终端可直启的二进制安装位置与 `PATH` 接入（#1）及静默自动更新与检查机制（#2） | #1 | pending | — |
+| 2 | cross-platform-install-path-and-silent-update | 设计并落地 Linux/macOS/Windows 终端可直启的二进制安装位置与 `PATH` 接入（#1）及静默自动更新与检查机制（#2） | #1 | in-progress | `.spec-dev/2026-12-25-03-cross-platform-install-path-and-silent-update` |
 
 ## 原始需求
 
