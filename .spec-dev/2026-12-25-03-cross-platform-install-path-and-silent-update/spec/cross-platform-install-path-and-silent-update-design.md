@@ -22,12 +22,12 @@
 - **本地与 OS 原语威胁边界声明**：
   - 本地 `.agent-hud-managed.json` 与 `.agent-hud-path-managed.json` 用于证明受管归属、防意外或第三方工具覆盖，不能抵御已获当前用户目录写权限并能同时改写二进制与元数据的同权限本地攻击者；
   - Go 便携式 `os/exec` 按路径执行（macOS/Windows/Linux）在「执行前 `Lstat + SameFile + SHA-256` 校验」与内核 `execve`/`CreateProcess` 之间存在微秒级路径替换窗口（属同 UID 本地攻击面，超出单用户本地工具威胁模型；本设计通过初始化身份绑定 + 执行前实时校验消除未验证槽位、裸文件名与长驻进程映像漂移问题）；
-  - 标准 POSIX 文件系统对非协作外部文本编辑器无内核级原子 CAS `rename(2)`，本设计将最终 `Lstat + SameFile + SHA-256` 核验后移至临时文件写完 `Sync+Close` 之后紧邻 `root.Rename` 处（新建文件直用 `O_CREATE|O_EXCL`），属于尽力收窄竞态的并发检测而非对非协作编辑器的绝对零窗口承诺，跨 `DataDir` 的 `agent-hud` 自身进程间则由共享 PATH 资源锁严格串行。
-- **不可接受结果**：后台触发（含既有 `sync` 与新 `update`）不得执行未验证身份/已漂移文件或裸文件名；Windows 发布事务在任意合法崩溃点不得导致唯一可恢复 `.old` 被清扫或卸载误删；`uninstall --resume` 不得误删中断后重装的新版本（含同版本同摘要重装）；PATH 接入不得覆写第三方文件/软链/符号链接 rc/用户改动块或降级 Windows `REG_EXPAND_SZ`；更新与卸载不得违反全局无环锁偏序或阻断 `render`/`hook` 恒返回退出码 `0`。
+  - 标准 POSIX 文件系统对非协作外部进程既无内核级原子条件 `rename(2)`（shell rc 文件写入），亦无内核级原子条件 `unlinkat(2)`（受管断链修复与受管软链卸载）：本设计将 rc 的最终 `Lstat + SameFile + SHA-256` 核验紧贴 `root.Rename` 前（新建文件直用 `O_CREATE|O_EXCL`），将受管软链的最终 `Lstat + ModeSymlink + SameFile + Readlink` 核验紧贴 `root.Remove` 前（新建直用内核 `os.Symlink` `EEXIST`），属于尽力收窄非协作进程竞态的并发检测而非对同 UID 非协作进程的绝对零窗口承诺；跨 `DataDir` 的 `agent-hud` 自身协作进程间则由共享 PATH 资源锁严格串行。
+- **不可接受结果**：后台触发（含既有 `sync` 与新 `update`）不得执行未验证身份/已漂移文件或裸文件名；Stage 2 不得在锁内复验归属活摘要前执行目标 `--version`；发布事务在任意合法崩溃点（含恢复中断重入）不得丢失唯一可恢复 `.old`、误删非预期暂存文件或陷入 `ErrUnrecoverablePublishTx` 死锁；`uninstall --resume` 不得误删中断后重装的新版本（含同秒同版本同摘要重装及无 PATH 场景）；PATH 接入与清理不得静默覆写既有第三方文件/软链/符号链接 rc/用户改动块或降级 Windows `REG_EXPAND_SZ`；更新与卸载不得违反全局无环锁偏序或阻断 `render`/`hook` 恒返回退出码 `0`。
 
 ## 关键决策
 
-- **[ADR-0013](../../adr/0013-cross-platform-managed-path-and-silent-self-update.md)（取代 ADR-0012）权威二进制留守 `<DataDir>/bin` + 分平台受管 `PATH` 接入与代际可逆清理**（用户明确决定）：完整延续 `ADR-0012` 中无头 `--json` 生命周期引擎、单源受管 `SKILL.md`、Pi 首次快照多重集恢复、四锁无环屏障、按请求隔离刷盘可验证关停与两阶段可恢复卸载的全部关键不变量，**显式取代**其中「稳定二进制仅靠只读 `PATH` 指引、永不修改 `~/.local/bin` 或 shell rc」的条款。Linux/macOS 在 `~/.local/bin/agent-hud` 维护受管软链（新建直调 `os.Symlink` 借内核 `EEXIST` 拒覆盖；断链修复先验仍为受管软链后按 `unlink+Symlink` 而绝不用覆盖式 `Rename`；仅当 `~/.local/bin` 不在 `PATH` 时按启动文件优先级向用户 shell rc 写入唯一配对标记块），Windows 经 `golang.org/x/sys/windows/registry` 写入用户级 `HKCU\Environment\Path`（保留 `REG_EXPAND_SZ`、幂等继承 `addedByAgentHUD`、锁外有界广播 `WM_SETTINGCHANGE`）。全部 PATH 变更由唯一 Go `PathManager` 实现（`internal/port.PathConfigurator`），写入 `<DataDir>/bin/.agent-hud-path-managed.json`（`0600`，带随机 `installGenId`、关联 `binarySha256` 与每 rc 块 `blockSha256`）并在元数据落盘失败时对仍匹配本次写入的改动执行同等级保护的补偿回滚；不改动既有 `.agent-hud-managed.json`（Schema v1）。
+- **[ADR-0013](../../adr/0013-cross-platform-managed-path-and-silent-self-update.md)（取代 ADR-0012）权威二进制留守 `<DataDir>/bin` + 分平台受管 `PATH` 接入与代际可逆清理**（用户明确决定）：完整延续 `ADR-0012` 中无头 `--json` 生命周期引擎、单源受管 `SKILL.md`、Pi 首次快照多重集恢复、四锁无环屏障、按请求隔离刷盘可验证关停与两阶段可恢复卸载的全部关键不变量，**显式取代**其中「稳定二进制仅靠只读 `PATH` 指引、永不修改 `~/.local/bin` 或 shell rc」的条款。Linux/macOS 在 `~/.local/bin/agent-hud` 维护受管软链（新建直调 `os.Symlink` 借内核 `EEXIST` 拒覆盖；断链修复仅针对明确指向受管目标的悬空软链，在 `OpenPinnedRoot` 内将 `Lstat+ModeSymlink+SameFile+Readlink` 复验紧邻 `root.Remove` 前执行后再 `os.Symlink`，绝不用覆盖式 `Rename` 并诚实声明非协作 POSIX `unlinkat` 剩余微秒级边界；仅当 `~/.local/bin` 不在 `PATH` 时按启动文件优先级向用户 shell rc 写入唯一配对标记块），Windows 经 `golang.org/x/sys/windows/registry` 写入用户级 `HKCU\Environment\Path`（保留 `REG_EXPAND_SZ`、幂等继承 `addedByAgentHUD`、锁外有界广播 `WM_SETTINGCHANGE`）。全部 PATH 变更由唯一 Go `PathManager` 实现（`internal/port.PathConfigurator`），写入 `<DataDir>/bin/.agent-hud-path-managed.json`（`0600`，带随机 `installGenId`、关联 `binarySha256`/`binaryPublishGenId` 与每 rc 块 `blockSha256`）并在元数据落盘失败时对仍匹配本次写入的改动执行同等级保护的补偿回滚；保持 `.agent-hud-managed.json` Schema v1 向后兼容，仅增选填 `publishGenId` 字段（每次实际二进制发布——含同摘要重装——由 Go 与 `ensure-binary.{sh,ps1}` 统一生成新随机 16-hex 代际，旧版无该字段仍可兼容读取）。
 - **[ADR-0013](../../adr/0013-cross-platform-managed-path-and-silent-self-update.md) 统一可信执行身份、`update.mode = "auto"` 三阶段静默自更新与官方 `checksums.txt` 信任锚点**（用户明确决定 + 安全收口）：配置新增全局顶层 `update` 节（`mode`: `"auto"|"notify"|"off"` 默认 `"auto"`，`checkIntervalHours`: `1..168` 默认 `24`；禁置于 `hostOverrides`，接入 `cli/config_lifecycle_cmd.go` 原生 JSON Patch 类型分类且对 `update.checkIntervalHours` 显式拒绝 JSON 字符串；工作区仅允许单调收紧 `mode` 且不可缩短全局生效基线间隔，全局 `behavior.offline = true` 时工作区放宽亦剥离并产出 `SecurityWarning`；接入 Fail-Closed `EffectiveNetworkPolicy`，IPC 非默认 `ConfigPath` 强制置 `UpdateCheck = false; UpdateAutoApply = false`）。**既有 `BackgroundTrigger`（价格/配额同步）与新 `BackgroundUpdateTrigger` 统一绑定启动时采集的当前可信可执行文件身份（`absPath + FileInfo(SameFile) + SHA-256`）**，每次启动前实时重验身份与摘要（漂移即跳过），彻底杜绝盲目执行未校验稳定槽位或裸文件名。版本发现走官方 `https://github.com/FlameMida/agent-hud/releases/latest` 无自动跳转 HTTPS 探测严格 `^v[0-9]+\.[0-9]+\.[0-9]+$`，`checksums.txt` 严格限 5 个官方 HTTPS 主机白名单；大体积归档经 `ReleaseFetcher.DownloadArchive` 支持 `AGENT_HUD_MIRRORS` 逐源校验回退，经 `ArchiveVerifier` 完成归档安全解压、二进制 SHA-256 与暂存 `--version` 验证。
 - **[ADR-0013](../../adr/0013-cross-platform-managed-path-and-silent-self-update.md) 全局唯一两层无环锁偏序、完整状态机发布事务与写锁内代际后置联动**（用户明确决定 + 架构细化）：
   - **全局唯一严格无环锁偏序（涵盖跨 `DataDir` PATH 共享资源锁与资产锁）**：
@@ -37,10 +37,10 @@
                                        (config.jsonc.lock 独立位于 L3 之后，永不交叉)
     ```
     允许跳过本操作不需要的锁；严禁反向取锁、严禁已持 `EX` 重取同锁 `SH`、严禁 `SH` 隐式升 `EX`。
-  - **完整持久化发布事务（`.agent-hud-publish-tx.json`）与全分支恢复矩阵**：覆盖 `prepared`、`old_moved`、`new_activated`、`provenance_committed` 四态及全部可达磁盘组合（含首次无旧版安装、崩溃重入恢复与 `ensure-binary.{sh,ps1}` 锁内同步恢复）；`purge.binary` 在任何删除前先持 `bin/agent-hud.lock` 执行恢复，**只要恢复失败或 tx 仍未闭合（不论 PID 存活与否）即 fail-closed 禁删 `.old`/`.upd`/归属/tx**。
-  - **三阶段解耦与写锁内代际防回写**：① Stage 1 设定严格 `120s` 总预算，持 `L2 (LOCK_SH) → update.flock (LOCK_EX)` 即刻写入 `150s` 在途租约（且多镜像切换前续租），解锁前写 `pendingAttempt`（进程活性经 `UpdateStateStore.IsPendingAttemptActive` 封装不破六边形边界）；② Stage 2 由 `BinaryManager.CommitStagedBinary` 按严格两层无环序持 `L1a → L1b → L2 → update.flock → bin/agent-hud.lock` 校验 `attemptId` 与 `<stableBin> --version < targetVer`，流式复制至 `.agent-hud.upd.<ts>.<pid>.<4hex>[.exe]` 经发布事务原子提交；③ Stage 3 解锁后由 `PostApplyRunner` 核验稳定摘要后拉起新二进制 `--post-apply --expected-version <new> --expected-sha256 <sha> --json`（10s 有界），每项受管资产在 `L1a (LOCK_SH) → L1b (LOCK_SH) → bin/agent-hud.lock → 资产锁` 内复核稳定摘要与代际，阻断并发发布且已被更新版本取代时返 `superseded` 零回写。
+  - **完整持久化发布事务（`.agent-hud-publish-tx.json`）与封闭可重入恢复真值表**：强制 `targetName` 精确匹配平台二进制名、`oldName`/`tmpName` 匹配各自专属正则且三者互异，删除 `tmpName` 前强制核验常规文件类型与预期 `newSha256`；完整覆盖 `prepared`、`old_moved`、`new_activated`、`provenance_committed` 四态及全部可达磁盘组合（含 Windows `prepared` 移旧后未写 `old_moved`、POSIX/首次安装 `prepared` 替换后未写 `new_activated`、`new_activated` 迁回旧版后未删 `tx` 及恢复中断重入），Go 与 `ensure-binary.{sh,ps1}` 共用同一真值表与故障注入用例；`purge.binary` 在任何删除前先持 `bin/agent-hud.lock` 执行恢复，**只要恢复失败或 tx 仍未闭合（不论 PID 存活与否）即 fail-closed 禁删 `.old`/`.upd`/归属/tx**。
+  - **三阶段解耦、Stage 2 锁内前置归属复验与写锁内代际防回写**：① Stage 1 设定严格 `120s` 总预算，持 `L2 (LOCK_SH) → update.flock (LOCK_EX)` 即刻写入 `150s` 在途租约（且多镜像切换前续租），解锁前写 `pendingAttempt`（进程活性经 `UpdateStateStore.IsPendingAttemptActive` 封装不破六边形边界）；② Stage 2 由 `BinaryManager.CommitStagedBinary` 按严格冻结顺序执行：`获取全部五锁 (L1a → L1b → L2 → update.flock → bin/agent-hud.lock) → RecoverInterruptedPublishTx → VerifyAttempt → Lstat 非符号链接 + 常规文件 + 非源码仓/绝对路径 + .agent-hud-managed.json 活摘要归属复验 → <stableBin> --version → SemVer 防降级判定 → 同目录流式复制 .agent-hud.upd.* 重验 SHA-256 → ReplaceBinaryWithTx 发布事务提交（生成新 publishGenId）→ OnCommitted`；③ Stage 3 解锁后由 `PostApplyRunner` 核验稳定摘要后拉起新二进制 `--post-apply --expected-version <new> --expected-sha256 <sha> --json`（10s 有界），每项受管资产在 `L1a (LOCK_SH) → L1b (LOCK_SH) → bin/agent-hud.lock → 资产锁` 内复核稳定摘要与代际，阻断并发发布且已被更新版本取代时返 `superseded` 零回写。
 - **[代理选择] `AGENT_HUD_DATA_DIR` 严格绝对路径、空 `DataDir` 零裸名回退与跨语言锁内防降级**：Go `paths.DataDir(env)`、`adapters/pi/binary.ts` 与 `scripts/ensure-binary.{sh,ps1}` 统一要求 `AGENT_HUD_DATA_DIR` 为有效绝对路径（拒相对路径与 Windows `C:foo`，保留合法尾随空格）；`paths.StableBinaryPath(env)` 在 `DataDir == ""` 时返回 `""`（绝不回退裸名 `"agent-hud"`）；`InstallToStable` 与 `ensure-binary.{sh,ps1}` 均在**持 `bin/agent-hud.lock` 后**先恢复 tx、先验非符号链接与 `.agent-hud-managed.json` 活摘要匹配、再执行 `--version` 比较（非 `AGENT_HUD_FORCE=1` 时默认保留严格更高 SemVer 受管稳定版）。
-- **[代理选择] 共享 `PathConfigurator` 统一装配、全仓测试内存注册表守卫与 `ensure-binary.{sh,ps1}` 纯原语**：通过 `cli.NewDefaultRunnerWithOptions` / `paths.WithPathConfigurator` 使 `BinaryManager`、`PathService`、`InitService`、`DoctorService`、`RepairService`、`UninstallCleaner` 与 `WizardModel` 共享同一 `PathConfigurator`；所有测试构造默认注入内存 `winEnvPathStore` 并配真实注册表访问即失败守卫；沿用 `Set*` 可选注入与既有 `WizardOptions.Env` 零破坏既有测试签名；`scripts/install.sh` 与新增 `scripts/install.ps1` 委托 `"$BIN_PATH" path install`。
+- **[代理选择] 共享 `PathConfigurator` 统一装配、全仓测试内存注册表守卫与 `ensure-binary.{sh,ps1}` 纯原语**：通过 `cli.NewDefaultRunnerWithOptions` / `paths.WithBinaryPathConfigurator` / `paths.WithUninstallPathConfigurator` 使 `BinaryManager`、`PathService`、`InitService`、`DoctorService`、`RepairService`、`UninstallCleaner` 与 `WizardModel` 共享同一 `PathConfigurator`；所有测试构造默认注入内存 `winEnvPathStore` 并配真实注册表访问即失败守卫；沿用 `Set*` 可选注入与既有 `WizardOptions.Env` 零破坏既有测试签名；`scripts/install.sh` 与新增 `scripts/install.ps1` 委托 `"$BIN_PATH" path install`。
 - **[代理选择] 共享纯领域 SemVer 模块前置与 `verify_manifest_sync` 补齐**：在 `internal/domain/semver` 提供纯 Go 零依赖 SemVer 2.0.0 严格解析与比较器（供 `InstallToStable`/`update`/`daemon/shutdown.go` 复用），并将 `internal/adapter/inbound/cli/root.go` 与 `internal/adapter/inbound/mcp/server.go` 纳入 `scripts/bump-version.py` 的 `verify_manifest_sync()` 校验；更新失败退避阶梯采用 `[300, 900, 3600, 14400]` 秒（5m/15m/1h/4h）。
 
 ## 冻结接口与 JSON 契约
@@ -99,14 +99,14 @@
 - **`port.FrozenRCEntry`、`port.FrozenWindowsPath` & `port.FrozenPathManifest`**：
   - `FrozenRCEntry`: `{path, shell, dirEntry, dedicatedFile, blockSha256, addedLeadingNewline}`
   - `FrozenWindowsPath`: `{entry, addedByAgentHUD}`
-  - `FrozenPathManifest`: `{installGenId, binarySha256, goos, symlinkPath?, symlinkTarget?, rcFiles[], windowsUserPath?}`
+  - `FrozenPathManifest`: `{installGenId, binarySha256, binaryPublishGenId?, goos, symlinkPath?, symlinkTarget?, rcFiles[], windowsUserPath?}`
 - **`port.UninstallJournalTargets` 新增向后兼容字段**（经 `redactUninstallJournal` 脱敏，兼容旧版无此字段的 v1 日志）：
-  `FrozenBinarySHA256 string`, `FrozenPath *FrozenPathManifest`, `UpdateStageDir string`。
+  `FrozenBinarySHA256 string`, `FrozenBinaryPublishGenID string`, `FrozenPath *FrozenPathManifest`, `UpdateStageDir string`。
 - **`port.UninstallJournalStep` & `port.UninstallStepResult` 新增向后兼容字段**：
   - `UninstallJournalStep` 追加：`PreservedPaths []string`、`BinaryDeleteAttempted bool`、`BinaryRemoved bool`。
   - `UninstallStepResult` 追加：`PreservedPaths []string` (`json:"preservedPaths"`，空序列化 `[]`，经 `redactStringSlicePath` 脱敏，并跨 `--resume` 合并保留历史 `AffectedPaths`）。
 - **`port.PurgeOptions` 新增字段**：
-  - `BinaryDeleteAttempted bool`、`BinaryRemoved bool`、`JournalStartedAtUnix int64`
+  - `BinaryDeleteAttempted bool`、`BinaryRemoved bool`
   - `CheckpointBinaryDeleteAttempted func() error`（删二进制前持久化意图；失败立即中止不触碰二进制）
   - `CheckpointBinaryRemoved func(removedPath string) error`（删二进制后立即持久化完成检查点；失败立即中止不继续清 PATH）
 - **`port.PendingUpdateAttempt` & `port.UpdateState`（`<CacheDir>/sync-state/update.json`，`0600`）**：
@@ -131,7 +131,7 @@
   - `SnapshotManagedPath(env map[string]string) (*FrozenPathManifest, bool, error)`（只读读取 `.agent-hud-path-managed.json`；卸载首次 `Plan`/`Apply` 用于冻结，卸载 Phase B 持排他锁内用于只读核验实时 `installGenId`；`--resume` 预检绝不用它重冻结目标）
 - `port.BinaryInstaller` 扩展：
   - `CheckUpdateEligibility(env map[string]string) (reason string, ok bool)`
-  - `CommitStagedBinary(ctx context.Context, req BinaryCommitRequest) (BinaryCommitResult, error)`（`BinaryCommitRequest{AttemptID, StagedPath, ExpectedSHA256, TargetVersion string, Env map[string]string, AcquireUpdateLock func() (unlock func(), acquired bool, err error), VerifyAttempt func() (bool, error), OnCommitted func() error}`；`BinaryCommitResult{Action, Reason, PreviousVersion, StablePath, CommittedSHA256 string, StateSaveErr error}`）
+  - `CommitStagedBinary(ctx context.Context, req BinaryCommitRequest) (BinaryCommitResult, error)`（`BinaryCommitRequest{AttemptID, StagedPath, ExpectedSHA256, TargetVersion string, Env map[string]string, AcquireUpdateLock func() (unlock func(), acquired bool, err error), VerifyAttempt func() (bool, error), OnCommitted func() error}`；`BinaryCommitResult{Action, Reason, PreviousVersion, StablePath, CommittedSHA256 string, StateSaveErr error}`；**严格冻结锁内顺序**：获取全部五锁 → `RecoverInterruptedPublishTx` → `VerifyAttempt` → `Lstat 非符号链接 + 常规文件 + 非源码仓/绝对路径 + .agent-hud-managed.json 活摘要归属复验` → `<stableBin> --version` → SemVer 防降级判定 → 同目录流式复制重验 → `ReplaceBinaryWithTx` 发布事务提交 → `OnCommitted`）
   - `CleanupStaleOldBinaries(env map[string]string) ([]string, error)`
 - `port.ReleaseFetcher`：
   - `ResolveLatestTag(ctx context.Context) (string, error)`
@@ -169,9 +169,9 @@
   - 独立 `InstallPath`/`RepairManagedSymlinkIfOwned`/`UninstallPath` 持 `L1a (LOCK_SH) → L1b (LOCK_SH) → bin/agent-hud.lock → PATH Shared Lock`；卸载内 `UninstallPathForUninstall`（调用方已持 `L1a EX`, `L1b EX`, `bin/agent-hud.lock`）仅在末位获取并释放 `PATH Shared Lock`，彻底无环且串行跨 `DataDir` 并发。
 - **POSIX（Linux / macOS）**：
   - 受管软链位于 `${HOME}/.local/bin/agent-hud`（校验 `HOME` 与 `DataDir` 为有效绝对路径且非源码仓、非同目录）。
-  - **新建与修复软链（零覆盖式 `Rename`）**：
+  - **新建与断链修复软链（零覆盖式 `Rename` + 紧贴删除复验）**：
     - 新建直接调用 `os.Symlink(stablePath, linkPath)`（内核 `EEXIST` 原子拒覆盖并发第三方文件）。
-    - 遇 `os.ErrExist` 转三态判定：经 `os.Lstat` 确认是软链且 `os.Readlink` 等于 `stablePath` → `up_to_date`（零写盘）；是软链且其目标解析到旧/非规范 `stablePath` 指向但目标不存在/断链 → 仅当 `OpenPinnedRoot` 核验仍为同一受管软链时 `root.Remove` 后立即 `os.Symlink`（若此时第三方抢先创建文件则 `EEXIST` 返 `skipped_foreign`，绝不覆写常规文件！）；常规文件或其他目标软链 → `skipped_foreign`。
+    - 遇 `os.ErrExist` 转三态判定：经 `os.Lstat` 确认是软链且 `os.Readlink` 等于 `stablePath` → `up_to_date`（零写盘）；是悬空/断链软链且其 `Readlink` 精确匹配 `.agent-hud-path-managed.json` 登记的 `symlinkTarget` 或规范/词法对应 `stablePath`（绝不触碰指向其他路径的第三方断链）→ 在 `OpenPinnedRoot(linkDir)` 内**紧邻 `root.Remove(linkBase)` 之前**再次复验 `root.Lstat(linkBase)` 为软链 + `os.SameFile` 一致 + `os.Readlink` 未变化（失配即返 `skipped_foreign` 且零删除），复验通过后立即 `root.Remove(linkBase)` + `os.Symlink(stablePath, linkPath)`（若此时 `EEXIST` 则返 `skipped_foreign` 绝不覆写常规文件；非协作同 UID 进程在最终核验与 `unlinkat(2)` 之间的微秒级 OS 边界见「非目标 → 本地与 OS 原语威胁边界声明」）；常规文件或其他目标软链 → `skipped_foreign`。
   - **Shell 启动文件精确优先级**：
     - `zsh` → `${ZDOTDIR:-$HOME}/.zshrc`
     - `bash`（`darwin`）：按 Bash 登录 shell 优先序选**首个已存在**文件：`~/.bash_profile` → `~/.bash_login` → `~/.profile`；三者均不存在时方新建 `~/.bash_profile`。
@@ -188,7 +188,7 @@
   - 类型感知比较（仅对 `REG_EXPAND_SZ` 展开环境变量，`REG_SZ` 按字面量忽略大小写与末尾 `\` 比较；严格保留原值类型与全部无关条目；写后回读验证）。
   - **幂等归属继承与代际轮换**：
     - `addedByAgentHUD` 真值表：不在注册表且追加成功 → `true`；已在注册表且原归属记录拥有同一规范条目且 `addedByAgentHUD == true` → 保持 `true`；已在注册表且无原归属记录 → `false`；原记录指向不同条目 → 保守报漂移。
-    - `installGenId` 轮换规则：新建元数据、或当前稳定二进制活 SHA-256 与原 `.agent-hud-path-managed.json` 中 `binarySha256` 不同时，**必须生成新随机 16-hex `installGenId`** 并更新 `binarySha256`；仅当元数据已存在且 `binarySha256` 未变时的幂等重跑保留原 `installGenId`。
+    - `installGenId` 轮换规则：新建元数据、当前稳定二进制活 SHA-256 与原 `.agent-hud-path-managed.json` 中 `binarySha256` 不同、或实时 `.agent-hud-managed.json` 的非空 `publishGenId` 与 `binaryPublishGenId` 不同时，**必须生成新随机 16-hex `installGenId`** 并更新 `binarySha256`/`binaryPublishGenId`；仅当元数据已存在且二进制摘要与 `publishGenId` 均未变时的幂等重跑保留原 `installGenId`。
   - `SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, "Environment", SMTO_ABORTIFHUNG, 1000ms)` 严格在释放 `PATH Shared Lock` 与 `bin/agent-hud.lock` **之后**执行，并加独立 `2s` 外层总墙钟超时（超时仅置 `broadcastSent = false`）。
 - **元数据落盘故障补偿**：记录本次实际执行的改动集合；写 `.agent-hud-path-managed.json` 失败时，逐项经同等 `writeRCFileIfUnchanged` / 软链目标校验 / Windows 精确条目校验回滚仍匹配本次写入的改动；无法安全回滚时返 `action = "partial_failure"` 与精确残留清单。
 - **`InspectBinary` 与 `pathGuidance` 分态规则**：
@@ -203,22 +203,53 @@
   - `checksums.txt` 拉取：`GET https://github.com/FlameMida/agent-hud/releases/download/<tag>/checksums.txt`（超时 `15s`，`1 MiB + 1` 哨兵字节超限拒收），最多 `5` 跳、每跳强制 `https://`、剥离跨域敏感头（`Authorization`/`Cookie`/`Proxy-Authorization`）、拒 userinfo/非默认端口、精确 5 主机集合（`github.com`、`objects.githubusercontent.com`、`release-assets.githubusercontent.com`、`github-releases.githubusercontent.com`、`raw.githubusercontent.com`），拒重复冲突摘要且双摘要必须齐全。
   - 归档下载（`ReleaseFetcher.DownloadArchive`）：Stage 1 总预算 `120s`，单源超时 `45s`，镜像规则与 `ensure-binary.{sh,ps1}` 100% 对齐，每切一源前调用 `OnMirrorAttempt()` 续租 150s 在途租约；仅接受 `200 OK`、每跳强 `https://`（<=5 跳）、剥离敏感头、`64 MiB + 1` 哨兵字节超限拒收，逐源核对官方 `ExpectedSHA256`，失配删暂存切下一源。
   - 归档解压验证（`ArchiveVerifier.ExtractAndVerify`）：扫描真实发布归档（允许 `LICENSE`/`README.md`，限制总条目 `<= 128` 且总展开字节 `<= 64 MiB + 1`）；拒路径穿越、硬链（`TypeLink`）、软链、设备文件、重复目标；唯一常规二进制提取至 `.stage-<pid>-<ts>-<rand8hex>.bin|.exe`（`0700`）验二次 SHA-256；**全部前置通过后方以 `5s` 超时 + 1 KiB 上限执行 `--version`**（任一前置失败探测调用数严格为 `0`）。
-- **持久化发布事务（`.agent-hud-publish-tx.json`）冻结字段与完整恢复矩阵**：
-  - 字段（`0600`）：`{schemaVersion:1, txId, pid, state ("prepared"|"old_moved"|"new_activated"|"provenance_committed"), targetName, oldName, tmpName, oldSha256, newSha256, newVersion, createdAtUnix}`（所有文件名须为合法单段基名，严禁路径分隔符）。
-  - **全可达磁盘状态恢复矩阵**（`RecoverInterruptedPublishTx(binDir, goos)`，持 `bin/agent-hud.lock` 下执行，支持重入与恢复中断续接）：
+- **持久化发布事务（`.agent-hud-publish-tx.json`）、严格文件名/摘要校验与封闭可重入恢复真值表**：
+  - `.agent-hud-managed.json`（保持 `schemaVersion: 1` 向后兼容）新增选填字段 `publishGenId`（`json:"publishGenId,omitempty"`，16-hex 加密随机串）：每次**实际发布/重新发布**（Go `ReplaceBinaryWithTx` 与 `ensure-binary.{sh,ps1}`，含同摘要强制重装）均生成新随机 `publishGenId`；未实际替换的幂等 `up_to_date` 保留原 `publishGenId`。
+  - `.agent-hud-publish-tx.json`（`0600`）冻结字段：`{schemaVersion:1, txId, pid, state ("prepared"|"old_moved"|"new_activated"|"provenance_committed"), targetName, oldName, tmpName, oldSha256, newSha256, oldPublishGenId?, newPublishGenId, newVersion, createdAtUnix}`。
+  - **强前置字段与文件安全校验（任一失配立即返 `ErrUnrecoverablePublishTx`、零删除任何文件）**：
+    - `schemaVersion == 1`，`txId` 与 `newPublishGenId` 匹配 `^[0-9a-f]{16,64}$`，`oldPublishGenId` 为空或匹配同正则；
+    - `targetName` **精确匹配平台二进制名**（POSIX 为 `agent-hud`，Windows 为 `agent-hud.exe`）；
+    - `tmpName` **精确匹配专属暂存正则** `^\.agent-hud\.upd\.[0-9]+\.[0-9]+\.[0-9a-f]{4}(\.exe)?$`（Windows 必带 `.exe`，POSIX 禁带 `.exe`；Go 与 `ensure-binary.{sh,ps1}` 统一采用该格式）；
+    - `oldName` 在 POSIX 或首次安装（`oldSha256 == ""`）时必须为空 `""`；在 Windows 升级（`oldSha256 != ""`）时**精确匹配专属旧版正则** `^\.agent-hud\.old\.[0-9]+\.[0-9]+\.[0-9a-f]{4}\.exe$`；
+    - `targetName`、`tmpName` 与（非空时）`oldName` 必须**两两互异**；`newSha256` 为合法 64-hex 小写，`oldSha256` 为空或合法 64-hex 小写；`state == "old_moved"` 要求 `oldName != ""` 且 `oldSha256 != ""`；
+    - 在 `OpenPinnedRoot(binDir)` 内逐一对存在文件执行 `root.Lstat` 拒绝对符号链接/目录操作；**删除 `tmpName` 前强制验证其为常规文件且活 SHA-256 == `newSha256`**（不匹配即 fail-closed 返 `ErrUnrecoverablePublishTx`，绝不误删其他文件）。
+  - **文件系统变更与事务状态持久化的精确先后顺序**（持 `bin/agent-hud.lock` 下，Go / `ensure-binary.sh` / `ensure-binary.ps1` 严格一致）：
+    1. 将新二进制写入同目录 `tmpName`（`Sync + Close`、POSIX `chmod 0755`），重验活 SHA-256 == `newSha256`；
+    2. 原子落盘 `tx(state = "prepared")`；
+    3. **Windows 升级路径（`oldName != ""`）**：`Rename(targetName, oldName)` → 原子落盘 `tx(state = "old_moved")` → `Rename(tmpName, targetName)`（若同步失败，立即尝试 `Rename(oldName, targetName)`；回滚成功则验摘要删 `tmpName` 并删 `tx`，回滚失败则保留 `tx(old_moved)` 交由恢复）→ 原子落盘 `tx(state = "new_activated")`；
+    4. **POSIX 升级或首次安装路径（`oldName == ""`）**：`Rename(tmpName, targetName)` → 原子落盘 `tx(state = "new_activated")`；
+    5. **公共收尾**：原子写出 `.agent-hud-managed.json(newSha256, newPublishGenId)` → 原子落盘 `tx(state = "provenance_committed")` → 删除 `tx`。
+  - **封闭可重入恢复真值表**（`RecoverInterruptedPublishTx(binDir, goos)`，持 `bin/agent-hud.lock` 下执行；任意恢复分支中途再次崩溃必落入表中另一合法行并最终收敛）：
 
-| 事务状态 | 磁盘观察状态 | 确定性恢复动作 |
-|---|---|---|
-| `prepared` | `target` 匹配 `oldSha256`（或首次安装 `oldSha256==""` 且 `target` 缺失） | 清理 `tmpName`（如有）→ 删除 `tx` |
-| `old_moved` | `target` 缺失 且 `oldName` 存在并匹配 `oldSha256` | `Rename(oldName, target)` 恢复旧版 → 清理 `tmpName` → 删除 `tx` |
-| `old_moved` | `target` 存在且匹配 `newSha256`（第二次 rename 已完成、状态未写） | 转入 `new_activated` 恢复：补写 `.agent-hud-managed.json(newSha256)` → 删 `tx` |
-| `old_moved` | `target` 存在且匹配 `oldSha256`（已回滚但未删 `tx`） | 清理 `tmpName` → 删除 `tx` |
-| `new_activated` | `target` 存在且匹配 `newSha256` | 原子写出 `.agent-hud-managed.json(newSha256)` → 更新 `tx` 为 `provenance_committed` → 删除 `tx` |
-| `new_activated` | `target` 缺失 且 `oldName` 存在并匹配 `oldSha256` | `Rename(oldName, target)` 恢复旧版 → 删除 `tx` |
-| `provenance_committed` | `target` 匹配 `newSha256` 且 `.agent-hud-managed.json` 匹配 `newSha256` | 删除 `tx`（若归属缺失/旧摘要先补写再删 `tx`） |
-| 任一状态 | `tx` 损坏、基名非法、或磁盘摘要与上述全部合法组合不符 | **返回 `ErrUnrecoverablePublishTx`（fail-closed，保留全部 `.old`/`.upd`/归属/`tx` 绝不删）** |
+| 行号 | 事务状态 | 磁盘观察状态（`target` / `old` / `tmp` 均已过常规文件类型校验） | 确定性恢复动作 |
+|---|---|---|---|
+| 1a | `prepared` | `oldSha256 != ""` & `target == oldSha256` & (`oldName == ""` 或 `old` 缺失) & `tmp == newSha256` | 验 `tmp` 常规文件+`newSha256` 后删 `tmpName` → 删 `tx` |
+| 1b | `prepared` | `oldSha256 != ""` & `target == oldSha256` & (`oldName != ""` 或 `oldSha256 != newSha256`) & (`oldName == ""` 或 `old` 缺失) & `tmp` 缺失 | 保留既有旧归属 → 删 `tx` |
+| 1c | `prepared` | `oldSha256 == ""`（首次安装）& `target` 缺失 & (`tmp == newSha256` 或 `tmp` 缺失) | 若 `tmp` 存在先验类型+`newSha256` 后删 `tmpName` → 删 `tx` |
+| 1d | `prepared` | `oldName != ""` & `target` 缺失 & `old == oldSha256` & (`tmp == newSha256` 或 `tmp` 缺失)（Windows 已移旧至 `.old`、尚未写 `old_moved`） | `Rename(oldName, targetName)` → 若 `tmp` 存在验类型+`newSha256` 后删 `tmpName` → 删 `tx` |
+| 1e | `prepared` | `oldName == ""` & `target == newSha256` & `tmp` 缺失（POSIX 原子替换或首次安装已完成、尚未写 `new_activated`） | 前滚：原子写 `.agent-hud-managed.json(newSha256, newPublishGenId)` → 写 `tx(provenance_committed)` → 删 `tx` |
+| 2a | `old_moved` | `target` 缺失 & `old == oldSha256` & (`tmp == newSha256` 或 `tmp` 缺失) | 回滚：`Rename(oldName, targetName)` → 若 `tmp` 存在验类型+`newSha256` 后删 `tmpName` → 删 `tx` |
+| 2b | `old_moved` | `target == newSha256` & `old == oldSha256` & `tmp` 缺失（Windows 已移入新版、尚未写 `new_activated`） | 前滚：原子写 `.agent-hud-managed.json(newSha256, newPublishGenId)` → 写 `tx(provenance_committed)` → 删 `tx` |
+| 2c | `old_moved` | `target == oldSha256` & `old` 缺失 & (`tmp == newSha256` 或 `tmp` 缺失)（已迁回旧版、尚未删 `tmp`/`tx`） | 若 `tmp` 存在验类型+`newSha256` 后删 `tmpName` → 删 `tx` |
+| 3a | `new_activated` | `target == newSha256` & `tmp` 缺失 & (`oldName == ""` 或 `old == oldSha256` 或 `old` 缺失) | 前滚：原子写 `.agent-hud-managed.json(newSha256, newPublishGenId)` → 写 `tx(provenance_committed)` → 删 `tx` |
+| 3b | `new_activated` | `oldName != ""` & `target` 缺失 & `old == oldSha256` & `tmp` 缺失 | 回滚：`Rename(oldName, targetName)` → 恢复/校验 `.agent-hud-managed.json(oldSha256, oldPublishGenId)` → 删 `tx` |
+| 3c | `new_activated` | `oldName != ""` & `oldSha256 != ""` & `oldSha256 != newSha256` & `target == oldSha256` & `old` 缺失 & `tmp` 缺失（Row 3b 迁回旧版后尚未删 `tx`） | 恢复/校验 `.agent-hud-managed.json(oldSha256, oldPublishGenId)` → 删 `tx` |
+| 4a | `provenance_committed` | `target == newSha256` & `tmp` 缺失 & (`oldName == ""` 或 `old == oldSha256` 或 `old` 缺失) | 若 `.agent-hud-managed.json` 缺失或不匹配 `(newSha256, newPublishGenId)` 先原子补写 → 删 `tx` |
+| 兜底 | 任一状态 | `tx` 损坏、字段/正则/互异校验失败、任一文件为符号链接/目录、或磁盘摘要不落入以上 12 行任一合法组合 | **返回 `ErrUnrecoverablePublishTx`（fail-closed，保留全部 `.old`/`.upd`/目标/归属/`tx` 绝不删）** |
 
-  - `ensure-binary.{sh,ps1}` 锁内亦实现等价恢复语义，且严格按「持 `bin/agent-hud.lock` → 事务恢复 → 验非符号链接+`.agent-hud-managed.json` 活摘要 → 验 SemVer 防降级 → 原子替换」顺序执行（绝不在验证归属前执行目标 `--version`）。
+  - **Stage 2（`BinaryManager.CommitStagedBinary`）锁内冻结执行顺序**（彻底消除 Stage 1 与 Stage 2 解锁窗口内的槽位替换风险）：
+    ```text
+    获取全部五锁（L1a LOCK_SH → L1b LOCK_SH → L2 LOCK_SH → update.flock LOCK_EX → bin/agent-hud.lock）
+    → RecoverInterruptedPublishTx（失败即 fail-closed 返 failed，零执行、零覆盖）
+    → VerifyAttempt（校验 pendingAttempt.AttemptID）
+    → Lstat 非符号链接 + 常规文件 + 绝对 DataDir/非源码仓 + .agent-hud-managed.json 活摘要归属复验（失配即 fail-closed 返 failed (unmanaged_binary|repo_overlap)，零执行 --version、零覆盖）
+    → <stableBin> --version（5s 超时、1 KiB 上限）
+    → SemVer 防降级判定（diskVer >= targetVer 返 up_to_date，零覆盖）
+    → 同目录流式复制暂存二进制至 .agent-hud.upd.<ts>.<pid>.<4hex>[.exe]（0755）并重验活 SHA-256 == req.ExpectedSHA256
+    → ReplaceBinaryWithTx（按上述 5 步事务提交并生成新 publishGenId）
+    → OnCommitted（锁内清 pendingAttempt 并写 update.json；失败不回滚已提交二进制，经 StateSaveErr 返回）
+    ```
+  - `InstallToStable` 与 `ensure-binary.{sh,ps1}` 均共用上述同一恢复真值表与命名规范，且严格按「持 `bin/agent-hud.lock` → 事务恢复 → 验非符号链接+`.agent-hud-managed.json` 活摘要 → 验 SemVer 防降级 → 事务原子替换（生成新 `publishGenId`）」顺序执行（绝不在验证归属前执行目标 `--version`）。
 - **Stage 3 写锁内代际保护**：
   - `PostApplyRunner` 拉起前验证目标非符号链接且活 SHA-256 == `committedSHA256`。
   - `--post-apply` 中每一受管资产（`EnsureManagedPiPackageForUpdate`、`EnsureManagedSkillForUpdate`、`RepairManagedSymlinkForUpdate`）均按 `L1a (LOCK_SH) → L1b (LOCK_SH) → bin/agent-hud.lock → 资产锁` 加锁，在持有 `bin/agent-hud.lock` 期间复核现役稳定槽位非符号链接且活 SHA-256 == `expected.SHA256`（阻断并发发布），若已被更新版本取代则零写盘返回 `superseded`；内层抽取不重取 `L1a` 的已持锁辅助方法。
@@ -230,13 +261,14 @@
 ### 3. `uninstall --apply --purge-binary` 双检查点、代际核验与映射表
 
 1. **首次冻结 vs `--resume` 区分**：
-   - 首次 `Plan`/`Apply` 调 `ResolveBaseTargets()`（纯目录解析含 `UpdateStageDir`）+ `SnapshotManagedBinaryAndPath()` 冻结 `FrozenBinarySHA256` 与完整 `FrozenPath` 进 `UninstallJournalTargets`（区分 `os.ErrNotExist` vs 损坏/权限错）。
+   - 首次 `Plan`/`Apply` 调 `ResolveBaseTargets()`（纯目录解析含 `UpdateStageDir`）+ `SnapshotManagedBinaryAndPath()` 冻结 `FrozenBinarySHA256`、`FrozenBinaryPublishGenID`（取自 `.agent-hud-managed.json` 的 `publishGenId`）与完整 `FrozenPath` 进 `UninstallJournalTargets`（区分 `os.ErrNotExist` vs 损坏/权限错）。
    - `--resume` 预检**绝不重冻结目标**，也不校验 `$SHELL`，仅验证冻结核心目录与 PATH 父目录未漂移或被替换成非预期符号链接，且兼容旧版无此字段的 v1 日志（不推断未冻结 PATH 删除）。
    - Phase B `purge.binary` 在已持 `L1a EX`、`L1b EX`、`bin/agent-hud.lock` 下：
      1. **先执行发布事务恢复**：调 `RecoverInterruptedPublishTx`；若失败或 `.agent-hud-publish-tx.json` 仍存在（**不论 PID 死活**），立即 fail-closed 返 `status = "failed"`（退出码 `1`，保留全部 `.old`/`.upd`/归属/`tx` 与卸载日志）。
-     2. **只读核验实时身份与代际（防中断重装误删，含同版本同摘要重装）**：
+     2. **只读核验实时身份与发布代际（防中断重装误删，含同秒同版本同摘要重装及无 PATH 场景）**：
         - 若 `opts.BinaryRemoved == true` 且磁盘现存稳定二进制 → 重装！返 `manual_required (target_reinstalled)` 完整保留新资产；
-        - 若 `opts.BinaryDeleteAttempted == true && !opts.BinaryRemoved`（删除与完成检查点之间崩溃）且稳定二进制存在 → 仅当实时 SHA-256 == `FrozenBinarySHA256`、`.agent-hud-managed.json` 的 `installedAtUnix <= opts.JournalStartedAtUnix`、且实时 `installGenId == FrozenPath.InstallGenID`（若曾冻结）同时成立时方可继续，否则返 `manual_required (target_reinstalled)` 保留；
+        - 若 `opts.BinaryDeleteAttempted == true && !opts.BinaryRemoved`（删除意图已持久化但完成检查点尚未落盘崩溃）且稳定二进制存在 → **要求可靠发布代际精确匹配**：仅当 `FrozenBinaryPublishGenID != ""`、实时 `.agent-hud-managed.json` 存在且同时满足 `SHA256 == FrozenBinarySHA256` 与 `PublishGenID == FrozenBinaryPublishGenID`、实时二进制文件 SHA-256 == `FrozenBinarySHA256`、且（若曾冻结 `FrozenPath`）实时 `.agent-hud-path-managed.json`（若存在）的 `installGenId == FrozenPath.InstallGenID` 全部成立时方可继续；**其余一切情况（包括同秒同摘要重装生成新 `publishGenId`，以及旧版日志/旧版归属缺少 `FrozenBinaryPublishGenID` 证据）一律保守返 `manual_required (target_reinstalled)` 保留全部新资产**；
+        - 若 `!opts.BinaryDeleteAttempted && !opts.BinaryRemoved` 且稳定二进制存在 → 若 `FrozenBinaryPublishGenID != ""` 且实时 `PublishGenID != FrozenBinaryPublishGenID`，或 `FrozenBinarySHA256 != ""` 且实时二进制 SHA-256 != `FrozenBinarySHA256`，返 `manual_required (target_reinstalled)` 保留；
         - 若 `FrozenPath == nil` 而实时磁盘出现 `.agent-hud-path-managed.json` → 重装！返 `manual_required (target_reinstalled)` 保留；
         - 若 `FrozenPath != nil` 且实时 `.agent-hud-path-managed.json` 存在但损坏/不可读 → fail-closed 返 `failed`；若其 `installGenId != FrozenPath.InstallGenID` → 重装！返 `manual_required (target_reinstalled)` 保留。
      3. **分支 1（二进制因源码仓/无归属/Windows 锁定保留）**：返 `manual_required`（退 `0`），同步保留受管 PATH 与 `.agent-hud-path-managed.json`。
@@ -255,7 +287,7 @@
 
 ### Requirement: 跨平台受管 `PATH` 自动接入与独立控制（`agent-hud path`）
 
-系统 SHALL 通过单一 Go `PathConfigurator` 在 Linux、macOS 与 Windows 上提供幂等、三态保护、元数据失败可补偿回滚且可逆的用户级 `PATH` 接入（按全局锁偏序末位以独立于 `TMPDIR` 的用户级 PATH 共享锁串行跨 `DataDir` 并发；POSIX 经内核 `os.Symlink` 建 `~/.local/bin/agent-hud` 软链、断链修复禁止覆盖式 `Rename`，按实际启动文件优先级经提交点前重验原语写入带摘要唯一配对标记块；Windows 维护保留 `REG_EXPAND_SZ` 且幂等继承 `addedByAgentHUD` 的用户级 `HKCU\Environment\Path` 并于锁外 2s 预算广播 `WM_SETTINGCHANGE`），经 `agent-hud path <status|install|uninstall> [--no-modify-path] [--json]`、安装脚本及生命周期命令调用，且 SHALL 在正向接入遇到 `--no-modify-path` / `AGENT_HUD_NO_MODIFY_PATH=1` 时跳过、在稳定二进制缺失或 `AGENT_HUD_DATA_DIR` 非绝对路径时 fail-closed。
+系统 SHALL 通过单一 Go `PathConfigurator` 在 Linux、macOS 与 Windows 上提供幂等、三态保护、元数据失败可补偿回滚且可逆的用户级 `PATH` 接入（按全局锁偏序末位以独立于 `TMPDIR` 的用户级 PATH 共享锁串行跨 `DataDir` 并发；POSIX 经内核 `os.Symlink` 建 `~/.local/bin/agent-hud` 软链，悬空受管断链修复在 `OpenPinnedRoot` 内将 `Lstat+ModeSymlink+SameFile+Readlink` 复验紧贴 `root.Remove` 前执行后再 `os.Symlink` 且禁止覆盖式 `Rename`，按实际启动文件优先级经提交点前重验原语写入带摘要唯一配对标记块；Windows 维护保留 `REG_EXPAND_SZ` 且幂等继承 `addedByAgentHUD` 的用户级 `HKCU\Environment\Path` 并于锁外 2s 预算广播 `WM_SETTINGCHANGE`），经 `agent-hud path <status|install|uninstall> [--no-modify-path] [--json]`、安装脚本及生命周期命令调用，且 SHALL 在正向接入遇到 `--no-modify-path` / `AGENT_HUD_NO_MODIFY_PATH=1` 时跳过、在稳定二进制缺失或 `AGENT_HUD_DATA_DIR` 非绝对路径时 fail-closed。
 
 #### Scenario: Linux 已有 `~/.local/bin` 在 `PATH` 中时零修改 shell rc
 - **GIVEN** Linux 环境且 `~/.local/bin` 已包含在 `PATH` 中，`<DataDir>/bin/agent-hud` 已安装且 `~/.local/bin/agent-hud` 不存在
@@ -267,10 +299,10 @@
 - **WHEN** 连续两次在 `zsh` 下执行 `agent-hud path install --json`，随后切 `SHELL=/bin/bash` 再执行一次
 - **THEN** 首次在 `$ZDOTDIR/.zshrc` 补前置换行后追加受管块、返回 `reloadRequired == true` 与基于真实 `$ZDOTDIR/.zshrc` 的安全转义 `source` 指引；第二次返回 `up_to_date` 且字节不变；第三次修改既有 `~/.bash_login`（不新建遮蔽性的 `~/.bash_profile`）并在 `rcFiles[]` 中合并保留两份记录与各自 `blockSha256`
 
-#### Scenario: POSIX 竞态与三态保护拒绝覆写第三方文件、第三方软链、符号链接 rc、最终提交前并发编辑及已改动受管块
-- **GIVEN** 情形 A：`~/.local/bin/agent-hud` 为非受管常规文件或第三方软链（含新建与断链修复时并发创建的第三方常规文件）；情形 B：`~/.zshrc` 为符号链接或在临时文件写完紧邻 `root.Rename` 前被外部编辑器并发改写；情形 C：`conf.d/agent-hud.fish` 无受管标记；情形 D：用户手工修改受管标记块内部后执行卸载；情形 E：不同 `DataDir` 与不同 `TMPDIR` 并发操作同一 `$HOME`
+#### Scenario: POSIX 竞态与三态保护拒绝覆写第三方文件、第三方软链、符号链接 rc、最终提交/删除前并发替换及已改动受管块
+- **GIVEN** 情形 A：`~/.local/bin/agent-hud` 为非受管常规文件、第三方（含悬空）软链，或在新建时由 `os.Symlink` `EEXIST` 检出、或在断链修复进入最终复验紧邻 `root.Remove` 前被替换为第三方常规文件；情形 B：`~/.zshrc` 为符号链接或在临时文件写完紧邻 `root.Rename` 前被外部编辑器并发改写；情形 C：`conf.d/agent-hud.fish` 无受管标记；情形 D：用户手工修改受管标记块内部后执行卸载；情形 E：不同 `DataDir` 与不同 `TMPDIR` 并发操作同一 `$HOME`
 - **WHEN** 情形 A–C/E 执行 `agent-hud path install --json`，情形 D 执行 `agent-hud path uninstall --json`
-- **THEN** 所有第三方与用户修改文件均保持原样零覆写，分别返回 `skipped_foreign`/`skipped_symlink`/`skipped_concurrent_modification` 与可读指引；跨 `DataDir` 经共享 HOME 锁串行不互相破坏；若元数据落盘失败则经同等级保护回滚本次写入且未漂移的改动
+- **THEN** 所有被检测出的第三方与用户修改文件均保持原样零删除零覆写，分别返回 `skipped_foreign`/`skipped_symlink`/`skipped_concurrent_modification` 与可读指引；跨 `DataDir` 经共享 HOME 锁串行不互相破坏；若元数据落盘失败则经同等级保护回滚本次写入且未漂移的改动
 
 #### Scenario: POSIX shell rc 标记块损坏、稳定二进制缺失或相对/空 `AGENT_HUD_DATA_DIR` 时 fail-closed 保护
 - **GIVEN** 情形 A：`~/.bashrc` 仅含开始标记或含重复标记块；情形 B：`<DataDir>/bin/agent-hud[.exe]` 不存在；情形 C：`AGENT_HUD_DATA_DIR=relative/dir` 或 `C:rel` 或空 `DataDir`
@@ -315,19 +347,19 @@
 
 ---
 
-### Requirement: 两层无环锁原子提交、完整状态机发布事务崩溃自愈、清扫互斥与写锁内代际绑定后置联动
+### Requirement: 两层无环锁原子提交、封闭可重入发布事务崩溃自愈、清扫互斥与写锁内代际绑定后置联动
 
-系统 SHALL 严守全局唯一两层无环锁偏序（`L1a → L1b → L2 → L3 → update.flock → bin/agent-hud.lock → PATH/资产子锁`），经 `BinaryManager.CommitStagedBinary` 同目录复制至独立命名 `.agent-hud.upd.<ts>.<pid>.<4hex>[.exe]` 重验 SHA-256 并经完整状态机 `.agent-hud-publish-tx.json` 完成原子发布与全分支崩溃/归属失败自愈（Windows rename-aside `.agent-hud.old.<ts>.<pid>.<4hex>.exe`，`InstallToStable` 同步复用且默认不降级更高稳定版），保证 `SweepOrphans` 与 Stage 1/2 零竞态，并在解锁后经 `PostApplyRunner` 核验稳定摘要拉起新二进制，在 `L1a → L1b → bin/agent-hud.lock → 资产锁` 内复核代际执行保守 `--post-apply --json`。
+系统 SHALL 严守全局唯一两层无环锁偏序（`L1a → L1b → L2 → L3 → update.flock → bin/agent-hud.lock → PATH/资产子锁`），经 `BinaryManager.CommitStagedBinary` 按冻结锁内顺序（获取五锁 → `RecoverInterruptedPublishTx` → `VerifyAttempt` → `Lstat + 常规文件 + 归属活摘要复验` → `--version` → SemVer 防降级 → 同目录复制 `.agent-hud.upd.<ts>.<pid>.<4hex>[.exe]` 重验 SHA-256 → `ReplaceBinaryWithTx` 发布事务提交并生成新 `publishGenId` → `OnCommitted`）完成原子发布与全分支封闭可重入崩溃自愈（严格校验 `targetName`/`oldName`/`tmpName` 格式互异与 `tmpName` 类型/摘要；Windows rename-aside `.agent-hud.old.<ts>.<pid>.<4hex>.exe`；`InstallToStable` 与 `ensure-binary.{sh,ps1}` 同步复用同一恢复真值表且默认不降级更高稳定版），保证 `SweepOrphans` 与 Stage 1/2 零竞态，并在解锁后经 `PostApplyRunner` 核验稳定摘要拉起新二进制，在 `L1a → L1b → bin/agent-hud.lock → 资产锁` 内复核代际执行保守 `--post-apply --json`。
 
-#### Scenario: 慢速下载期间并发 `SweepOrphans`、重复更新或启动 `uninstall` 时零误删且锁序零反转
-- **GIVEN** 更新 A 处于 Stage 1（持 `L2 SH → update.flock EX`，写入 150s 续租在途租约与 `pendingAttempt`）向 `<CacheDir>/update-stage/` 写入超 600s 的暂存文件（PID 仍存活），并发触发 `SweepOrphans` 与更新 B，随后 Stage 1 解锁后 `uninstall --apply` 抢先取得 `L1a (LOCK_EX)`
+#### Scenario: 慢速下载期间并发 `SweepOrphans`、重复更新、Stage 1→2 槽位被替换或启动 `uninstall` 时零误删零执行且锁序零反转
+- **GIVEN** 更新 A 处于 Stage 1（持 `L2 SH → update.flock EX`，写入 150s 续租在途租约与 `pendingAttempt`）向 `<CacheDir>/update-stage/` 写入超 600s 的暂存文件（PID 仍存活），并发触发 `SweepOrphans` 与更新 B；随后测试两条分支：① Stage 1 解锁后 `uninstall --apply` 抢先取得 `L1a (LOCK_EX)`；② Stage 1 解锁后稳定槽位被替换为非受管第三方脚本或软链
 - **WHEN** 并发 `SweepOrphans` 扫描、更新 B 进入 Stage 1、更新 A 进入 Stage 2
-- **THEN** `SweepOrphans` 按 `L1a → L1b → L2 → L3 → Tier 2` 顺序运行且遇 `update.flock` 忙或活 PID/`pendingAttempt` 引用时绝不删除暂存文件；更新 B 经 `IsPendingAttemptActive` 见活跃 `pendingAttempt` 返回 `already_running` 零重复下载；更新 A 在 Stage 2 检出 `ErrUninstallInProgress`，删除自身暂存且零改 `<DataDir>/bin`
+- **THEN** `SweepOrphans` 按 `L1a → L1b → L2 → L3 → Tier 2` 顺序运行且遇 `update.flock` 忙或活 PID/`pendingAttempt` 引用时绝不删除暂存文件；更新 B 经 `IsPendingAttemptActive` 见活跃 `pendingAttempt` 返回 `already_running` 零重复下载；分支 ① 更新 A 检出 `ErrUninstallInProgress` 删暂存零改 `bin/`；分支 ② 更新 A 在五锁内先复验归属活摘要失败，返 `unmanaged_binary`、**零执行该第三方脚本且零覆盖槽位**
 
-#### Scenario: Windows rename-aside 全分支崩溃点（`prepared`/`old_moved`/`new_activated`/`provenance_committed`/首次安装）均可经 `.agent-hud-publish-tx.json` 恢复且 `.old` 绝不被误删
-- **GIVEN** Windows 环境下 `<DataDir>\bin\agent-hud.exe` 正在运行（原 `ModTime` 为 30 天前）
-- **WHEN** 分别模拟：① 正常 rename-aside 替换；② `prepared` 崩溃（含首次无旧版安装）；③ `old_moved` 后移入新 `.exe` 失败（含自动迁回）；④ `old_moved` 后进程崩溃（PID 已死，稳定文件缺失），随后触发 `SweepOrphans`、`purge.binary` 与下次恢复；⑤ `new_activated` 后 `.agent-hud-managed.json` 写失败；⑥ `provenance_committed` 后删 `tx` 前崩溃；⑦ 损坏 `tx` 文件
-- **THEN** ① 正常完成且不冲突 `reBootstrapStage`；②③④⑤⑥ 经 `RecoverInterruptedPublishTx` 完整收敛至一致状态（且 `SweepOrphans` 见稳定文件缺失或未闭合 tx 绝不删 `.old`）；⑦ 损坏 `tx` 在清扫与卸载均 fail-closed 保留全部文件不误删
+#### Scenario: 全分支封闭可重入发布事务恢复（含 `prepared` 移旧/替换未写状态、首次安装与 `new_activated` 迁回重入）且非法 `tmpName`/`.old` 绝不误删
+- **GIVEN** POSIX 与 Windows 环境下（含首次安装与已有旧版运行中 `.exe`）
+- **WHEN** 分别模拟：① 正常 rename-aside 替换；② `prepared` 崩溃（含移前、Windows 已移旧至 `.old` 尚未写 `old_moved`、POSIX 原子替换后尚未写 `new_activated`、首次安装移入后尚未写 `new_activated`）；③ `old_moved` 移入失败自动迁回、移旧崩溃（PID 已死）与已移入未写 `new_activated`；④ `new_activated` 写归属失败、以及 `new_activated` 恢复迁回旧版后尚未删 `tx` 再次重入；⑤ `provenance_committed` 删 `tx` 前崩溃；⑥ 损坏 `tx`、非法 `tmpName` 指向其他合法基名、或 `tmpName` 摘要不匹配
+- **THEN** ①–⑤ 均经 `RecoverInterruptedPublishTx`（Go 与 `ensure-binary.{sh,ps1}` 同表）完整收敛至一致状态（且 `SweepOrphans` 见稳定缺失或未闭合 tx 绝不删 `.old`）；⑥ 返 `ErrUnrecoverablePublishTx` 且 fail-closed 保留全部文件（零误删非法/篡改 `tmpName`、`.old`、目标或 `tx`）
 
 #### Scenario: 阶段 3 经 `PostApplyRunner` 核验后在资产写锁内复核代际，并发抢先发布新版时旧版返 `superseded` 零回写
 - **GIVEN** 情形 A：新二进制（`2.0.3`）已提交落盘，Claude 持有受管且未 `skillOptOut` 的 `SKILL.md`、Agy 的 `SKILL.md` 已被用户改动（`foreign`）、Pi 绑定受管 `<DataDir>/pi-package/`、无 `.agent-hud-path-managed.json`，且本地正运行 `2.0.2` Daemon；情形 B：`2.0.3` 的 `--post-apply` 通过首次进程检查后、尚未获取资产写锁前，并发升级抢先完成 `2.0.4` 发布
@@ -371,12 +403,12 @@
 
 ### Requirement: 两阶段四锁无环内核互斥、目录句柄钉住与 `--expected-run-id` 可恢复安全卸载（`agent-hud uninstall --plan/--apply`）（改自 `.spec-dev/2026-12-15-01-agent-native-lifecycle-and-commands/spec/agent-native-lifecycle-and-commands-design.md`；扩展冻结代际与完整 `FrozenPathManifest`、删除意图与 `BinaryRemoved` 双检查点、发布事务前置恢复、`PreservedPaths` 公开 DTO、`UninstallPathForUninstall` 零自冲突清理及更新缓存清理）
 
-`agent-hud uninstall --plan/--apply` SHALL 在首次 `Apply` 冻结 `FrozenBinarySHA256`、完整 `FrozenPathManifest` 与 `UpdateStageDir` 进 `UninstallJournalTargets`（`--resume` 预检绝不重冻结目标亦不校验 `$SHELL`，仅验证冻结父目录未漂移且兼容旧版 v1 日志不推断未冻结 PATH 删除），在 Phase B 严守 `L1a → L1b → L2 → L3 → update.flock → bin/agent-hud.lock → PATH Shared Lock` 执行 `purge.cache` 与 `purge.binary`（删前必先运行发布事务恢复，未闭合/不可恢复事务不论 PID 死活一律 fail-closed；在域锁与发布锁内只读核验实时 `installGenId`、二进制摘要与 `installedAtUnix`；经 `PurgeOptions` 双检查点回调分别在删前持久化 `BinaryDeleteAttempted`、删后持久化 `BinaryRemoved` 防中断后同版/新版重装误删，再经 `UninstallPathForUninstall` 清理冻结 PATH 并公开 `UninstallStepResult.PreservedPaths`）。
+`agent-hud uninstall --plan/--apply` SHALL 在首次 `Apply` 冻结 `FrozenBinarySHA256`、`FrozenBinaryPublishGenID`、完整 `FrozenPathManifest` 与 `UpdateStageDir` 进 `UninstallJournalTargets`（`--resume` 预检绝不重冻结目标亦不校验 `$SHELL`，仅验证冻结父目录未漂移且兼容旧版 v1 日志不推断未冻结 PATH 删除），在 Phase B 严守 `L1a → L1b → L2 → L3 → update.flock → bin/agent-hud.lock → PATH Shared Lock` 执行 `purge.cache` 与 `purge.binary`（删前必先运行发布事务恢复，未闭合/不可恢复事务不论 PID 死活一律 fail-closed；在域锁与发布锁内只读核验实时 `publishGenId`、二进制摘要与 `installGenId`；经 `PurgeOptions` 双检查点回调分别在删前持久化 `BinaryDeleteAttempted`、删后持久化 `BinaryRemoved`；若 `BinaryDeleteAttempted == true && !BinaryRemoved` 且二进制存在但缺少可靠 `FrozenBinaryPublishGenID` 或代际失配，一律保守返 `manual_required (target_reinstalled)` 防同秒同摘要重装及旧日志误删，再经 `UninstallPathForUninstall` 清理冻结 PATH 并公开 `UninstallStepResult.PreservedPaths`）。
 
-#### Scenario: `uninstall --apply --purge-binary --confirm-purge` 无自冲突清理、输出 `preservedPaths`，且中断后重装（含同版同摘要重装）`--resume` 绝不误删
-- **GIVEN** 情形 A：稳定二进制、受管软链与 `~/.zshrc` 标记块均存在（另测第三方替换软链）；情形 B：首次卸载经双检查点删完二进制后因 PATH 硬 I/O 失败保留日志，用户切 `$SHELL` 执行 `--resume`；情形 C：情形 B 中断后（含删完二进制但 `BinaryRemoved` 检查点尚未落盘崩溃的极端情况）用户重装了新版本或**同版本同摘要**二进制，随后仍执行原日志 `--resume --expected-run-id <A>`；情形 D：Windows 稳定二进制运行锁定；情形 E：存在损坏/不可恢复的 `.agent-hud-publish-tx.json`（PID 已死）
+#### Scenario: `uninstall --apply --purge-binary --confirm-purge` 无自冲突清理、输出 `preservedPaths`，且中断后重装（含同秒同版同摘要与无 PATH 场景）`--resume` 绝不误删
+- **GIVEN** 情形 A：稳定二进制、受管软链与 `~/.zshrc` 标记块均存在（另测第三方替换软链）；情形 B：首次卸载经双检查点删完二进制后因 PATH 硬 I/O 失败保留日志，用户切 `$SHELL` 执行 `--resume`；情形 C：情形 B 中断后（含删完二进制但 `BinaryRemoved` 检查点尚未落盘崩溃的极端情况），用户在**同一秒内**重装了新版本或**同版本同摘要**二进制（分别测已接入 PATH 与未接入 PATH 两种场景），另测旧版缺少 `FrozenBinaryPublishGenID` 的日志在 `BinaryDeleteAttempted == true && !BinaryRemoved` 下二进制存在，随后执行 `--resume --expected-run-id <A>`；情形 D：Windows 稳定二进制运行锁定；情形 E：存在损坏/不可恢复的 `.agent-hud-publish-tx.json`（PID 已死）
 - **WHEN** 执行 `agent-hud uninstall --apply --purge-binary --confirm-purge --json`（B/C 带 `--resume --expected-run-id`）
-- **THEN** 情形 A 零锁自冲突移除全部受管产物，第三方替换软链保留并出现在 `steps[].preservedPaths`；情形 B 不报 `resume_target_drift` 续接清完残留并合并保留历史 `affectedPaths`；情形 C 检出重装代际/时间戳变化返回 `manual_required`（`target_reinstalled`）且**完整保留重装后的新资产**；情形 D 返 `manual_required` 保留二进制与 PATH；情形 E fail-closed 返 `failed` 绝不删 `.old`/`.upd`/tx
+- **THEN** 情形 A 零锁自冲突移除全部受管产物，第三方替换软链保留并出现在 `steps[].preservedPaths`；情形 B 不报 `resume_target_drift` 续接清完残留并合并保留历史 `affectedPaths`；情形 C 全部子情形均因 `publishGenId` 变化或缺少可靠代际证据返回 `manual_required`（`target_reinstalled`）且**完整保留重装后的新资产**；情形 D 返 `manual_required` 保留二进制与 PATH；情形 E fail-closed 返 `failed` 绝不删 `.old`/`.upd`/tx
 
 #### Scenario: 活跃更新与异常孤立 `update.flock` 两层防护下的 `uninstall --apply --purge-cache`
 - **GIVEN** 情形 A：真实 Stage 1 活跃更新持有 `L2 (LOCK_SH) → update.flock (LOCK_EX)`；情形 B：异常进程仅持有 `update.flock (LOCK_EX)` 而未持 `L2`；情形 C：`update.flock` 空闲且存在 `update.json` 与 `update-stage/.stage-*`
