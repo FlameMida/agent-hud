@@ -527,3 +527,8 @@
 红转绿记录：[执行时填写]
 
 ## 执行记录
+
+- **隔离工作区**：`/Users/maverick/workspace/agent-hud/.worktrees/plan/2026-12-25-03-cross-platform-install-path-and-silent-update`
+- **分支**：`plan/2026-12-25-03-cross-platform-install-path-and-silent-update`（起点 `407987e66936cc99fc4218b64b80946ed64cc58b`）
+- **环境**：`go1.27.5 darwin/arm64`、`node v26.8.2`、`python3 3.9.6`（零新增第三方 Go 依赖）
+- **收尾预先决定**：做完再问
