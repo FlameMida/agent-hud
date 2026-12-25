@@ -56,7 +56,7 @@
 - 消费：—
 - 产出：`config.DefaultPaddingTop == 0`、`Profile.EffectivePaddingTop() int`（未显式配置时返回 `0`）、`schemas.ConfigSchemaJSON` 中 `$defs.layoutSpec.properties.paddingTop.default == 0`、`layout.ApplyVerticalBudget(*LayoutIR, int, int, bool)`（`stableMax = max(normalHeight, 1 + noticeRows + extRows)`）、`adapters/pi/extension.ts`（同步镜像 `stableMax`）
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
 
   新增对应 3 个 Scenario 的失败测试（严禁在 `domain/*_test.go` 中导入 `os` 或 `io/fs`）：
   1. `internal/domain/config/phase3_config_test.go` 新增 `TestDefaultPaddingTopZeroAndSchemaDefault`：
@@ -70,13 +70,13 @@
   4. `adapters/pi/__tests__/extension_ui.test.ts` 新增 `zero-paddingTop single-row HUD with Notice preserves Notice in sync cap`：
      - Scenario 3（Pi 侧）：缓存帧为 `lines=["R0", "⚠ Config error"], hudNormalHeight=1, hudHasNotice=true`，在 `termRows=24` 下测试无 `ext` 输出 `["R0", "⚠ Config error"]`、有可见 `ext` 输出 `["R0", "⚠ Config error", "EXT_VISIBLE"]`，而矮终端 `termRows=8` 且有可见 `ext` 时（`hardMax=2`）退至 `["R0", "EXT_VISIBLE"]`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：
   `go test -v ./internal/domain/config -run TestDefaultPaddingTopZeroAndSchemaDefault && go test -v ./internal/domain/layout -run TestApplyVerticalBudgetZeroPaddingTopPreservesNotice && go test -v ./internal/app -run "TestDefaultPaddingTopZeroAgyAndClaudeNoLeadingBlankLine|TestExplicitPaddingTopStillHonoredAndPiBelowSuppressed" && node --test --test-name-pattern "zero-paddingTop single-row HUD with Notice" adapters/pi/__tests__/extension_ui.test.ts`
   预期：4 组测试全部在目标断言失败——`DefaultPaddingTop` 为 `1`、Schema `$defs.layoutSpec.properties.paddingTop.default` 为 `1`、`agy`/`claude` 输出以 `"\n"` 开头、`ConfigService.Get` 返回 `"1"`、`ApplyVerticalBudget` 与 Pi `capCachedLinesForSync` 在 `body=1, top=0` 时清空了 `Notice`。
 
-- [ ] **步骤 3：最小实现与既有测试同步**
+- [x] **步骤 3：最小实现与既有测试同步**
 
   1. 修改 `internal/domain/config/profile.go`：将 `DefaultPaddingTop` 由 `1` 改为 `0`，更新 `EffectivePaddingTop` 注释为 `(default 0)`。
   2. 修改 `schemas/config.schema.json`：将 `#/$defs/layoutSpec/properties/paddingTop/default`（L73）由 `1` 改为 `0`。
@@ -91,17 +91,17 @@
      - `internal/adapter/inbound/tui/phase3_tui_test.go`（L110, L126-L130：`paddingTop` 从默认 `0` 按 4 次 `KeyRight` 到 `4`）；
      - `adapters/pi/__tests__/daemon_ipc_e2e.test.ts`（L220-L275：`footer` 默认无前导空行且 `hudNormalHeight == 1`，补充写入全局 `layout.paddingTop: 1` 后 `footer` 恢复前导空行而 `below` 仍抑制、显式 `hostOverrides.pi.layout.paddingTop: 1` 恢复 `below` 前导空行）。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：
   `go test -v ./internal/domain/config -run TestDefaultPaddingTopZeroAndSchemaDefault && go test -v ./internal/domain/layout -run "TestApplyVerticalBudgetZeroPaddingTopPreservesNotice|TestApplyVerticalBudgetSevenBoundariesAndDurationDenoise" && go test -v ./internal/app -run "TestDefaultPaddingTopZeroAgyAndClaudeNoLeadingBlankLine|TestExplicitPaddingTopStillHonoredAndPiBelowSuppressed|TestRenderServiceRealWidthPiSlotAndRenderFallbackZeroDiskZeroAppLock" && go test -v ./internal/adapter/outbound/emitter/ansi -run TestANSIRealBuilderMarginsSingleLineAndFiveLanguages80Col && go test -v ./internal/adapter/inbound/cli -run "TestPreviewPresetsAndInvalidFlagExitCode|TestNormalizeClaudeAndAgyOppositeQuotaAndWidth|TestDoctorAndRenderReportBlockedWorkspaceCustomCommand" && go test -v ./internal/adapter/inbound/tui -run TestStudioScopedInheritBaseSwitchLongUiTreeJSONAndTinyViewport16x10 && node --test adapters/pi/__tests__/daemon_ipc_e2e.test.ts adapters/pi/__tests__/extension_ui.test.ts && go vet ./... && go test -count=1 ./internal -run TestASTArchitectureBoundaries`
   预期：上述全部具名测试（每包均有真实用例执行，零静默跳过）、Pi 测试、`go vet ./...` 与架构边界测试全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "fix(T01): set DefaultPaddingTop to 0 and preserve Notice on zero-top HUDs"`
 
-红转绿记录：[执行时填写]
+红转绿记录：先行红绿。红：`TestDefaultPaddingTopZeroAndSchemaDefault`（`DefaultPaddingTop=1`、`EffectivePaddingTop()=1`、schema `default=1`）、`TestApplyVerticalBudgetZeroPaddingTopPreservesNotice`（4 组无界/充裕高度子用例均清空 `Notice`）、`TestDefaultPaddingTopZeroAgyAndClaudeNoLeadingBlankLine`（`agy`/`claude` 渲染与预览以 `\n` 开头、`ConfigService.Get` 为 `"1"`）、Pi `zero-paddingTop single-row HUD with Notice preserves Notice in sync cap`（`termRows=24` 丢弃 `⚠ Config error`）。绿：上述目标测试、7 处同步回归测试、`go vet ./...` 与 `TestASTArchitectureBoundaries` 全部通过（提交见 T01 commit）。
 
 ---
 

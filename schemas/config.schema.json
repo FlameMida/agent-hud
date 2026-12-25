@@ -70,7 +70,7 @@
         "horizontalPadding": { "type": "integer", "minimum": 0, "maximum": 20 },
         "paddingLeft": { "type": "integer", "minimum": 0, "maximum": 20, "default": 2 },
         "paddingRight": { "type": "integer", "minimum": 0, "maximum": 20, "default": 2 },
-        "paddingTop": { "type": "integer", "minimum": 0, "maximum": 4, "default": 1 },
+        "paddingTop": { "type": "integer", "minimum": 0, "maximum": 4, "default": 0 },
         "rowGap": { "type": "integer", "minimum": 0, "maximum": 2, "default": 0 },
         "alignMode": {
           "type": "string",

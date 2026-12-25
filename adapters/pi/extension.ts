@@ -258,7 +258,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
         cachedSurface === curSurface &&
         (extRows > 0 || cachedHudHasNotice)
       ) {
-        const stableMax = Math.max(cachedHudNormalHeight, extRows + 1);
+        const stableMax = Math.max(cachedHudNormalHeight, 1 + (cachedHudHasNotice ? 1 : 0) + extRows);
         syncTargetMax = Math.min(syncTargetMax, stableMax);
       }
       if (!Number.isFinite(syncTargetMax)) {

@@ -162,7 +162,7 @@ const (
 	// DefaultPaddingRight is the default right outer margin in terminal columns.
 	DefaultPaddingRight = 2
 	// DefaultPaddingTop is the default number of blank lines above the HUD.
-	DefaultPaddingTop = 1
+	DefaultPaddingTop = 0
 	// DefaultRowGap is the default number of blank lines between HUD rows.
 	DefaultRowGap = 0
 	// DefaultAlignMode is the default horizontal row alignment mode.
@@ -368,7 +368,7 @@ func (p Profile) EffectivePaddingRight() int {
 	return DefaultPaddingRight
 }
 
-// EffectivePaddingTop returns the resolved top blank lines count (default 1).
+// EffectivePaddingTop returns the resolved top blank lines count (default 0).
 func (p Profile) EffectivePaddingTop() int {
 	if p.Layout.PaddingTop != nil {
 		return *p.Layout.PaddingTop

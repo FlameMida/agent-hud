@@ -217,7 +217,7 @@ test("Phase 3: below/above 槽位留白策略与共享在线 Daemon 下双窗口
         context: { used_tokens: 10000, max_tokens: 200000, used_percentage: 5 },
       });
 
-      // 1. footer has top blank line (paddingTop=1) and colored capsule on Window A.
+      // 1. footer defaults to paddingTop=0 (no leading blank line) and colored capsule on Window A.
       const resFooterA = await clientA.render({
         sessionId: "p3-slot",
         width: 120,
@@ -225,9 +225,9 @@ test("Phase 3: below/above 槽位留白策略与共享在线 Daemon 下双窗口
         payload: samplePayload("footer"),
       });
       assert.ok(resFooterA && resFooterA.ok);
-      assert.equal(resFooterA.lines[0], "", "footer must default to paddingTop=1 leading blank line");
+      assert.notEqual(resFooterA.lines[0], "", "footer must default to paddingTop=0 without leading blank line");
       assert.ok(resFooterA.lines.some((l) => l.includes("\x1b[") && l.includes("48;2;")), `Window A must receive colored capsule SGR, got ${JSON.stringify(resFooterA.lines)}`);
-      assert.equal(resFooterA.hudNormalHeight, 2, "footer with top=1 + 1 row must report hudNormalHeight=2");
+      assert.equal(resFooterA.hudNormalHeight, 1, "footer with default top=0 + 1 row must report hudNormalHeight=1");
 
       // 2. Window B (NO_COLOR=1 + AGENT_HUD_OFFLINE=1) on the SAME daemon PID gets zero SGR and [text] capsule!
       const resFooterB = await clientB.render({
@@ -243,7 +243,25 @@ test("Phase 3: below/above 槽位留白策略与共享在线 Daemon 下双窗口
       }
       assert.ok(resFooterB.lines.some((l) => l.includes("[Sonnet 4.5]")), `Window B capsule should degrade to [Sonnet 4.5], got ${JSON.stringify(resFooterB.lines)}`);
 
-      // 3. below/above suppress paddingTop=0 by default.
+      // 3. Explicit global layout.paddingTop=1 restores top blank line on footer while below still suppresses it.
+      writeFileSync(
+        join(cfgDir, "config.jsonc"),
+        JSON.stringify({
+          theme: { name: "capsule" },
+          layout: { paddingTop: 1 },
+        }),
+        "utf8",
+      );
+      const resFooterGlobalTop1 = await clientA.render({
+        sessionId: "p3-slot",
+        width: 120,
+        cwd: workDir,
+        payload: samplePayload("footer"),
+      });
+      assert.ok(resFooterGlobalTop1 && resFooterGlobalTop1.ok);
+      assert.equal(resFooterGlobalTop1.lines[0], "", "explicit global layout.paddingTop=1 must add leading blank line on footer");
+      assert.equal(resFooterGlobalTop1.hudNormalHeight, 2, "footer with explicit global top=1 + 1 row must report hudNormalHeight=2");
+
       const resBelow = await clientA.render({
         sessionId: "p3-slot",
         width: 120,
@@ -251,14 +269,15 @@ test("Phase 3: below/above 槽位留白策略与共享在线 Daemon 下双窗口
         payload: samplePayload("below"),
       });
       assert.ok(resBelow && resBelow.ok);
-      assert.notEqual(resBelow.lines[0], "", "below surface must suppress paddingTop=0 by default");
-      assert.equal(resBelow.hudNormalHeight, 1, "below surface without explicit paddingTop reports hudNormalHeight=1");
+      assert.notEqual(resBelow.lines[0], "", "below surface must still suppress global layout.paddingTop=1");
+      assert.equal(resBelow.hudNormalHeight, 1, "below surface without explicit pi hostOverride reports hudNormalHeight=1");
 
       // 4. Explicit hostOverrides.pi.layout.paddingTop=1 restores top blank line in below mode.
       writeFileSync(
         join(cfgDir, "config.jsonc"),
         JSON.stringify({
           theme: { name: "capsule" },
+          layout: { paddingTop: 1 },
           hostOverrides: { pi: { layout: { paddingTop: 1 } } },
         }),
         "utf8",

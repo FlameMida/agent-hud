@@ -16,14 +16,14 @@ func TestPreviewPresetsAndInvalidFlagExitCode(t *testing.T) {
 		name      string
 		preset    string
 		width     string
-		wantLines int // includes default paddingTop=1 leading blank line
+		wantLines int // default paddingTop=0 (no leading blank line)
 		maxWidth  int
 	}{
-		{name: "full wide 120", preset: "full", width: "120", wantLines: 4, maxWidth: 120},
-		{name: "full narrow 80", preset: "full", width: "80", wantLines: 4, maxWidth: 80},
-		{name: "compact wide 120", preset: "compact", width: "120", wantLines: 3, maxWidth: 120},
-		{name: "minimal wide 120", preset: "minimal", width: "120", wantLines: 2, maxWidth: 120},
-		{name: "zen wide 120", preset: "zen", width: "120", wantLines: 2, maxWidth: 120},
+		{name: "full wide 120", preset: "full", width: "120", wantLines: 3, maxWidth: 120},
+		{name: "full narrow 80", preset: "full", width: "80", wantLines: 3, maxWidth: 80},
+		{name: "compact wide 120", preset: "compact", width: "120", wantLines: 2, maxWidth: 120},
+		{name: "minimal wide 120", preset: "minimal", width: "120", wantLines: 1, maxWidth: 120},
+		{name: "zen wide 120", preset: "zen", width: "120", wantLines: 1, maxWidth: 120},
 	}
 
 	for _, tc := range cases {
@@ -45,8 +45,8 @@ func TestPreviewPresetsAndInvalidFlagExitCode(t *testing.T) {
 				t.Fatalf("expected non-empty preview output for preset %s", tc.preset)
 			}
 			lines := strings.Split(out, "\n")
-			if len(lines) != tc.wantLines || lines[0] != "" {
-				t.Errorf("preset %s at width %s: got %d lines (first=%q), want %d (with top blank line)\noutput:\n%s", tc.preset, tc.width, len(lines), lines[0], tc.wantLines, stripANSI(out))
+			if len(lines) != tc.wantLines || strings.TrimSpace(stripANSI(lines[0])) == "" {
+				t.Errorf("preset %s at width %s: got %d lines (first=%q), want %d non-blank lines\noutput:\n%s", tc.preset, tc.width, len(lines), lines[0], tc.wantLines, stripANSI(out))
 			}
 			for i, line := range lines {
 				w := uniseg.StringWidth(stripANSI(line))
