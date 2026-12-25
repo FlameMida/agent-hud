@@ -633,7 +633,15 @@ func probeBinaryVersionBounded(ctx context.Context, binPath string) (string, err
 
 func (m *BinaryManager) probeVersion(ctx context.Context, binPath string) (string, error) {
 	if m != nil && m.versionProbeFn != nil {
-		return m.versionProbeFn(ctx, binPath)
+		raw, err := m.versionProbeFn(ctx, binPath)
+		if err != nil {
+			return "", err
+		}
+		line := strings.TrimSpace(raw)
+		if idx := strings.IndexByte(line, '\n'); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+		return strings.TrimSpace(strings.TrimPrefix(line, "agent-hud ")), nil
 	}
 	return probeBinaryVersionBounded(ctx, binPath)
 }
@@ -949,4 +957,349 @@ func (m *BinaryManager) CleanupStaleOldBinaries(env map[string]string) ([]string
 		}
 	}
 	return removed, nil
+}
+
+// VerifyStableBinaryIdentityLocked verifies under caller-held L1a/L1b/publish.flock that the
+// stable binary in binDir is a non-symlink regular file whose live SHA-256 and managed provenance
+// both strictly match expectedSHA256.
+func VerifyStableBinaryIdentityLocked(binDir, goos, expectedSHA256 string) (bool, error) {
+	if strings.TrimSpace(binDir) == "" {
+		return false, errors.New("bin directory is empty")
+	}
+	wantSHA := strings.ToLower(strings.TrimSpace(expectedSHA256))
+	if !isHex64(wantSHA) {
+		return false, errors.New("invalid expected SHA-256")
+	}
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	binName := binaryNameForOS(goos)
+	root, err := OpenPinnedRoot(binDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	defer func() { _ = root.Close() }()
+
+	exists, liveSHA, err := inspectPinnedTxRegularFile(root, binName)
+	if err != nil || !exists || liveSHA != wantSHA {
+		return false, nil
+	}
+	meta, metaExists, metaErr := inspectPinnedManagedMeta(root)
+	if metaErr != nil || !metaExists || meta.BinaryName != binName || !strings.EqualFold(meta.SHA256, wantSHA) {
+		return false, nil
+	}
+	return true, nil
+}
+
+// CheckUpdateEligibility performs a fast read-only check verifying DataDir is absolute, non-repo,
+// and the stable slot holds a regular non-symlink binary matching .agent-hud-managed.json.
+func (m *BinaryManager) CheckUpdateEligibility(env map[string]string) (string, bool) {
+	goos := m.effectiveGOOS()
+	dd, err := ValidateDataDirEnv(env)
+	if err != nil || strings.TrimSpace(dd) == "" {
+		return "invalid_data_dir", false
+	}
+	if IsRepoOverlapDir(dd) {
+		return "repo_overlap", false
+	}
+	binDir := filepath.Join(dd, "bin")
+	binName := binaryNameForOS(goos)
+	stablePath := filepath.Join(binDir, binName)
+
+	fi, lErr := os.Lstat(stablePath)
+	if lErr != nil {
+		if errors.Is(lErr, os.ErrNotExist) {
+			return "stable_binary_missing", false
+		}
+		return "unmanaged_binary", false
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return "unmanaged_binary", false
+	}
+	liveSHA, _, sErr := fileSHA256(stablePath)
+	if sErr != nil {
+		return "unmanaged_binary", false
+	}
+	meta, ok := readManagedMetadata(filepath.Join(binDir, managedBinaryMetadataFile))
+	if !ok || meta.BinaryName != binName || !strings.EqualFold(meta.SHA256, liveSHA) {
+		return "unmanaged_binary", false
+	}
+	return "", true
+}
+
+// CommitStagedBinary executes Stage 2 self-update commit strictly inside all five two-tier acyclic locks:
+// L1a (LOCK_SH) -> L1b (LOCK_SH) -> AcquireUpdateLock (0ms L2 LOCK_SH + 2s update.flock LOCK_EX) ->
+// bin/agent-hud-publish.flock EX + compat bin/agent-hud.lock ->
+// RecoverInterruptedPublishTx -> VerifyAttempt -> Lstat + regular + managed provenance re-check ->
+// <stableBin> --version -> SemVer anti-downgrade -> stream copy & SHA-256 verify ->
+// ReplaceBinaryWithTx -> pinned stage cleanup -> OnCommitted.
+func (m *BinaryManager) CommitStagedBinary(ctx context.Context, req port.BinaryCommitRequest) (port.BinaryCommitResult, error) {
+	goos := m.effectiveGOOS()
+	res := port.BinaryCommitResult{Action: "failed"}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		res.Reason = "canceled"
+		return res, err
+	}
+	dd, ddErr := ValidateDataDirEnv(req.Env)
+	if ddErr != nil || strings.TrimSpace(dd) == "" {
+		res.Reason = "invalid_data_dir"
+		if ddErr == nil {
+			ddErr = errors.New("data directory is empty")
+		}
+		return res, ddErr
+	}
+	if IsRepoOverlapDir(dd) {
+		res.Reason = "repo_overlap"
+		return res, fmt.Errorf("refusing to update binary inside repository checkout (%s)", dd)
+	}
+	wantSHA := strings.ToLower(strings.TrimSpace(req.ExpectedSHA256))
+	if !isHex64(wantSHA) {
+		res.Reason = "invalid_sha256"
+		return res, errors.New("expected SHA-256 is invalid")
+	}
+
+	binDir := filepath.Join(dd, "bin")
+	binName := binaryNameForOS(goos)
+	stablePath := filepath.Join(binDir, binName)
+	res.StablePath = stablePath
+
+	// Lock 1: L1a (LOCK_SH, 0ms)
+	unlockData, acqData, err := TryAcquireSharedLock(LifecycleDataLockPath(req.Env))
+	if err != nil {
+		res.Reason = "lock_error"
+		return res, err
+	}
+	if !acqData {
+		res.Reason = "uninstall_in_progress"
+		return res, port.ErrUninstallInProgress
+	}
+	defer unlockData()
+
+	// Lock 2: L1b (LOCK_SH, 0ms)
+	unlockBin, acqBin, err := TryAcquireSharedLock(LifecycleBinaryLockPath(req.Env))
+	if err != nil {
+		res.Reason = "lock_error"
+		return res, err
+	}
+	if !acqBin {
+		res.Reason = "uninstall_in_progress"
+		return res, port.ErrUninstallInProgress
+	}
+	defer unlockBin()
+
+	// Lock 3 & 4: L2 (LOCK_SH, 0ms) + update.flock (LOCK_EX, 2s bounded poll) via caller callback.
+	if req.AcquireUpdateLock != nil {
+		unlockUpd, acqUpd, uErr := req.AcquireUpdateLock()
+		if uErr != nil {
+			if errors.Is(uErr, port.ErrUninstallInProgress) {
+				res.Reason = "uninstall_in_progress"
+			} else {
+				res.Reason = "lock_error"
+			}
+			return res, uErr
+		}
+		if !acqUpd {
+			res.Reason = "update_lock_busy"
+			return res, errors.New("update lock busy")
+		}
+		defer unlockUpd()
+	}
+
+	// Lock 5: bin/agent-hud-publish.flock EX + compat bin/agent-hud.lock (2s wait budget).
+	unlockPub, pubErr := AcquirePublishLock(binDir, 2*time.Second)
+	if pubErr != nil {
+		switch {
+		case errors.Is(pubErr, ErrPublishLockBusy):
+			res.Reason = "publish_lock_busy"
+		case errors.Is(pubErr, ErrPublishLockUnverifiable):
+			res.Reason = "publish_lock_unverifiable"
+		case errors.Is(pubErr, ErrUnrecoverablePublishTx):
+			res.Reason = "unrecoverable_publish_tx"
+		default:
+			res.Reason = "lock_error"
+		}
+		return res, pubErr
+	}
+	defer unlockPub()
+
+	// Step A: Recover interrupted publish tx BEFORE anything else!
+	if recErr := RecoverInterruptedPublishTx(binDir, goos); recErr != nil {
+		res.Reason = "unrecoverable_publish_tx"
+		return res, recErr
+	}
+
+	// Step B: VerifyAttempt (matches AttemptID + StagedPath + StagedArchivePath).
+	if req.VerifyAttempt != nil {
+		ok, vErr := req.VerifyAttempt()
+		if vErr != nil {
+			res.Reason = "verify_attempt_failed"
+			return res, vErr
+		}
+		if !ok {
+			res.Action = "skipped"
+			res.Reason = "attempt_superseded"
+			return res, nil
+		}
+	}
+
+	// Step C: Re-verify target slot under locks (Lstat non-symlink regular + non-repo + .agent-hud-managed.json live SHA-256)!
+	// ZERO --version exec and ZERO overwrite on unmanaged/replaced target!
+	if IsRepoOverlapDir(dd) {
+		res.Reason = "repo_overlap"
+		return res, fmt.Errorf("refusing to update binary inside repository checkout (%s)", dd)
+	}
+	tfi, tErr := os.Lstat(stablePath)
+	if tErr != nil {
+		if errors.Is(tErr, os.ErrNotExist) {
+			res.Reason = "stable_binary_missing"
+		} else {
+			res.Reason = "unmanaged_binary"
+		}
+		return res, fmt.Errorf("stable binary check failed: %w", tErr)
+	}
+	if tfi.Mode()&os.ModeSymlink != 0 || !tfi.Mode().IsRegular() {
+		res.Reason = "unmanaged_binary"
+		return res, fmt.Errorf("refusing to overwrite symlink or non-regular stable binary %s", stablePath)
+	}
+	oldSHA, _, oldErr := fileSHA256(stablePath)
+	if oldErr != nil {
+		res.Reason = "unmanaged_binary"
+		return res, oldErr
+	}
+	liveMeta, metaOK := readManagedMetadata(filepath.Join(binDir, managedBinaryMetadataFile))
+	if !metaOK || liveMeta.BinaryName != binName || !strings.EqualFold(liveMeta.SHA256, oldSHA) {
+		res.Reason = "unmanaged_binary"
+		return res, errors.New("refusing to execute or overwrite unmanaged binary without matching .agent-hud-managed.json")
+	}
+
+	// Step D: Probe <stableBin> --version (now verified managed!)
+	diskVer, vErr := m.probeVersion(ctx, stablePath)
+	if vErr == nil {
+		res.PreviousVersion = diskVer
+		// Step E: SemVer anti-downgrade check!
+		if cmp, ok := semver.Compare(diskVer, req.TargetVersion); ok && cmp >= 0 {
+			res.Action = "up_to_date"
+			res.Reason = "already_up_to_date"
+			return res, nil
+		}
+	}
+
+	// Step F: Read staged binary (non-symlink regular) and verify live SHA-256 == req.ExpectedSHA256.
+	sfi, sErr := os.Lstat(req.StagedPath)
+	if sErr != nil || sfi.Mode()&os.ModeSymlink != 0 || !sfi.Mode().IsRegular() {
+		res.Reason = "staged_binary_invalid"
+		if sErr == nil {
+			sErr = errors.New("staged binary is not a regular file")
+		}
+		return res, sErr
+	}
+	stagedSHA, stagedBytes, readErr := fileSHA256(req.StagedPath)
+	if readErr != nil || stagedSHA != wantSHA {
+		res.Reason = "staged_sha_mismatch"
+		if readErr == nil {
+			readErr = fmt.Errorf("staged binary SHA-256 mismatch (expected=%s actual=%s)", wantSHA, stagedSHA)
+		}
+		return res, readErr
+	}
+
+	// Step G: Transactional publish (sibling .agent-hud.upd.* + 5-state tx + new 16-hex publishGenId).
+	_, txErr := ReplaceBinaryWithTx(ReplaceBinaryTxParams{
+		BinDir:              binDir,
+		GOOS:                goos,
+		NewBytes:            stagedBytes,
+		NewSHA256:           wantSHA,
+		NewVersion:          req.TargetVersion,
+		OldSHA256:           oldSHA,
+		OldPublishGenID:     liveMeta.PublishGenID,
+		RenameFn:            m.renameFn,
+		ProvenanceWriteHook: m.provenanceWriteHook,
+		CrashPoint:          m.txCrashPoint,
+	})
+	if txErr != nil {
+		res.Reason = "publish_tx_failed"
+		return res, txErr
+	}
+
+	// Step H: Inside locks, clean StagedArchivePath & StagedPath via pinned <CacheDir>/update-stage/ root!
+	cacheDir := CacheDir(req.Env)
+	stageDir := ""
+	if strings.TrimSpace(cacheDir) != "" {
+		stageDir = filepath.Join(cacheDir, "update-stage")
+	} else if req.StagedPath != "" {
+		stageDir = filepath.Dir(req.StagedPath)
+	}
+	if stageDir != "" {
+		res.CleanupErr = removeVerifiedStagedFilesPinned(stageDir, req.StagedArchivePath, req.StagedPath)
+	}
+
+	// Step I: OnCommitted (clear pendingAttempt & save update.json while still holding all 5 locks).
+	// Failure does NOT roll back the already-committed binary!
+	if req.OnCommitted != nil {
+		res.StateSaveErr = req.OnCommitted()
+	}
+
+	res.Action = "updated"
+	res.Reason = ""
+	res.CommittedSHA256 = wantSHA
+	return res, nil
+}
+
+func removeVerifiedStagedFilesPinned(stageDir string, pathsToRemove ...string) error {
+	root, err := OpenPinnedRoot(stageDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer func() { _ = root.Close() }()
+
+	canonStage, err := ResolveCanonicalTarget(stageDir)
+	if err != nil {
+		canonStage = filepath.Clean(stageDir)
+	}
+	var firstErr error
+	for _, p := range pathsToRemove {
+		if strings.TrimSpace(p) == "" {
+			continue
+		}
+		parent := filepath.Dir(p)
+		if canonParent, pErr := ResolveCanonicalTarget(parent); pErr == nil {
+			if canonicalPathKey(canonParent) != canonicalPathKey(canonStage) {
+				continue
+			}
+		} else if canonicalPathKey(parent) != canonicalPathKey(canonStage) {
+			continue
+		}
+		base := filepath.Base(p)
+		if !UpdateStageFileRegex.MatchString(base) {
+			continue
+		}
+		fi, lErr := root.Lstat(base)
+		if lErr != nil {
+			if errors.Is(lErr, os.ErrNotExist) {
+				continue
+			}
+			if firstErr == nil {
+				firstErr = lErr
+			}
+			continue
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			continue
+		}
+		if rmErr := root.Remove(base); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			if firstErr == nil {
+				firstErr = rmErr
+			}
+		}
+	}
+	return firstErr
 }

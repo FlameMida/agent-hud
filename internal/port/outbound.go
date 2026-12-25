@@ -506,12 +506,38 @@ type BinaryInspector interface {
 	InspectBinary(version string, env map[string]string) BinaryStatus
 }
 
+// BinaryCommitRequest configures a 5-lock atomic commit of a verified staged update binary.
+type BinaryCommitRequest struct {
+	AttemptID         string
+	StagedArchivePath string
+	StagedPath        string
+	ExpectedSHA256    string
+	TargetVersion     string
+	Env               map[string]string
+	AcquireUpdateLock func() (unlock func(), acquired bool, err error)
+	VerifyAttempt     func() (bool, error)
+	OnCommitted       func() error
+}
+
+// BinaryCommitResult reports the outcome of CommitStagedBinary.
+type BinaryCommitResult struct {
+	Action          string // "updated"|"up_to_date"|"skipped"|"failed"
+	Reason          string
+	PreviousVersion string
+	StablePath      string
+	CommittedSHA256 string
+	CleanupErr      error
+	StateSaveErr    error
+}
+
 // BinaryInstaller installs/updates the managed stable binary and manages data-domain shared lifecycle leases.
 type BinaryInstaller interface {
 	BinaryInspector
 	InstallToStable(ctx context.Context, version string, env map[string]string) (BinaryInstallResult, error)
 	AcquireDataSharedLock(env map[string]string) (func(), error)
 	CleanupStaleOldBinaries(env map[string]string) ([]string, error)
+	CheckUpdateEligibility(env map[string]string) (reason string, ok bool)
+	CommitStagedBinary(ctx context.Context, req BinaryCommitRequest) (BinaryCommitResult, error)
 }
 
 // DataExclusiveLease represents an active OS-kernel exclusive lock over <DataDir>/lifecycle-data.flock.

@@ -41,6 +41,7 @@ import (
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/settings"
 	syncadapter "github.com/FlameMida/agent-hud/internal/adapter/outbound/sync"
+	updateadapter "github.com/FlameMida/agent-hud/internal/adapter/outbound/update"
 	"github.com/FlameMida/agent-hud/internal/app"
 	"github.com/FlameMida/agent-hud/internal/domain/config"
 	"github.com/FlameMida/agent-hud/internal/domain/layout"
@@ -72,6 +73,7 @@ type Deps struct {
 	Inspect           port.InspectUseCase
 	Sync              port.SyncUseCase
 	Path              port.PathUseCase
+	Update            port.UpdateUseCase
 	PathConfigurator  port.PathConfigurator
 	BinaryInstaller   port.BinaryInstaller
 	Translator        port.Translator
@@ -92,10 +94,16 @@ type Deps struct {
 type RunnerOption func(*runnerOptions)
 
 type runnerOptions struct {
-	pathConfigurator port.PathConfigurator
-	pathOpts         []paths.PathOption
-	binaryOpts       []paths.BinaryOption
-	cleanerOpts      []paths.UninstallCleanerOption
+	pathConfigurator  port.PathConfigurator
+	pathOpts          []paths.PathOption
+	binaryOpts        []paths.BinaryOption
+	cleanerOpts       []paths.UninstallCleanerOption
+	updateFetcherOpts []updateadapter.FetcherOption
+}
+
+// WithUpdateFetcherOptions appends FetcherOption overrides for HTTPFetcher constructed by NewDefaultRunnerWithOptions.
+func WithUpdateFetcherOptions(opts ...updateadapter.FetcherOption) RunnerOption {
+	return func(o *runnerOptions) { o.updateFetcherOpts = append(o.updateFetcherOpts, opts...) }
 }
 
 // WithPathConfigurator injects a shared PathConfigurator across all CLI services.
@@ -403,6 +411,24 @@ func NewDefaultRunnerWithOptions(env map[string]string, opts ...RunnerOption) *R
 	)
 	syncSvc := app.NewSyncService(p.cfgStore, p.pricingCatalog, pricingFetcher, syncStateStore, p.quotaSnap, agyFetcher, time.Now)
 
+	updFetcher := updateadapter.NewHTTPFetcher(cfg.updateFetcherOpts...)
+	updVerifier := updateadapter.NewArchiveVerifier()
+	updPostApply := updateadapter.NewPostApplyRunner()
+	updStateStore := updateadapter.NewStateStore(cacheDir)
+	updateSvc := app.NewUpdateService(
+		Version,
+		p.cfgStore,
+		updFetcher,
+		updVerifier,
+		binMgr,
+		updStateStore,
+		updPostApply,
+		pathMgr,
+		settingsStore,
+		daemonCtrl,
+		time.Now,
+	)
+
 	return NewRunner(Deps{
 		Render:           p.renderSvc,
 		Preview:          previewSvc,
@@ -415,6 +441,7 @@ func NewDefaultRunnerWithOptions(env map[string]string, opts ...RunnerOption) *R
 		Inspect:          inspectSvc,
 		Sync:             syncSvc,
 		Path:             pathSvc,
+		Update:           updateSvc,
 		PathConfigurator: pathMgr,
 		BinaryInstaller:  binMgr,
 		Translator:       p.tr,
@@ -522,7 +549,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 // Run executes the parsed command against the configured use cases.
 func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
 	if len(args) == 0 {
-		_, _ = fmt.Fprintln(stderr, "usage: agent-hud <render|hook|preview|init|setup|config|inspect|-p|sync|path|wire|unwire|uninstall|doctor|daemon|mcp> [flags]")
+		_, _ = fmt.Fprintln(stderr, "usage: agent-hud <render|hook|preview|init|setup|config|inspect|-p|sync|path|update|wire|unwire|uninstall|doctor|daemon|mcp> [flags]")
 		return 2
 	}
 
@@ -548,6 +575,8 @@ func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		return r.runSync(ctx, args[1:], stdout, stderr, env)
 	case "path":
 		return r.runPath(ctx, args[1:], stdout, stderr, env)
+	case "update":
+		return r.runUpdate(ctx, args[1:], stdout, stderr, env)
 	case "doctor":
 		return r.runDoctor(ctx, args[1:], stdout, stderr, env)
 	case "wire":

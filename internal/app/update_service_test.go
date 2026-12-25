@@ -1,0 +1,596 @@
+package app_test
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	agenthud "github.com/FlameMida/agent-hud"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/settings"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/update"
+	"github.com/FlameMida/agent-hud/internal/app"
+	"github.com/FlameMida/agent-hud/internal/domain/config"
+	"github.com/FlameMida/agent-hud/internal/port"
+)
+
+type fakeUpdateConfigStore struct {
+	global    config.Profile
+	workspace config.Profile
+	loadErr   error
+}
+
+func (f *fakeUpdateConfigStore) LoadEffective(string, string) (config.Profile, []config.SecurityWarning, error) {
+	p, warns := config.MergeWorkspaceOverlay(f.global, f.workspace, false)
+	return p, warns, f.loadErr
+}
+func (f *fakeUpdateConfigStore) Set(bool, string, map[string]string) error { return nil }
+func (f *fakeUpdateConfigStore) Unset(bool, string, []string) error        { return nil }
+func (f *fakeUpdateConfigStore) Undo(bool, string) error                   { return nil }
+func (f *fakeUpdateConfigStore) Reset(bool, string) error                  { return nil }
+func (f *fakeUpdateConfigStore) SchemaJSON() []byte                        { return nil }
+func (f *fakeUpdateConfigStore) LoadEditable(bool, string) (port.EditableConfig, error) {
+	return port.EditableConfig{}, nil
+}
+func (f *fakeUpdateConfigStore) SaveDraft(bool, string, config.Profile, config.Profile, string, bool) (string, error) {
+	return "", nil
+}
+
+type fakeReleaseFetcher struct {
+	latestTag     string
+	latestErr     error
+	checksums     map[string]string
+	checksumsErr  error
+	downloadFn    func(ctx context.Context, req port.ArchiveDownloadRequest) (string, string, error)
+	resolveCalls  atomic.Int32
+	checksumCalls atomic.Int32
+	downloadCalls atomic.Int32
+}
+
+func (f *fakeReleaseFetcher) ResolveLatestTag(ctx context.Context) (string, error) {
+	f.resolveCalls.Add(1)
+	if f.latestErr != nil {
+		return "", f.latestErr
+	}
+	return f.latestTag, nil
+}
+func (f *fakeReleaseFetcher) FetchChecksums(ctx context.Context, tag string) (map[string]string, error) {
+	f.checksumCalls.Add(1)
+	if f.checksumsErr != nil {
+		return nil, f.checksumsErr
+	}
+	return f.checksums, nil
+}
+func (f *fakeReleaseFetcher) DownloadArchive(ctx context.Context, req port.ArchiveDownloadRequest) (string, string, error) {
+	f.downloadCalls.Add(1)
+	if f.downloadFn != nil {
+		return f.downloadFn(ctx, req)
+	}
+	if req.OnMirrorAttempt != nil {
+		req.OnMirrorAttempt()
+	}
+	_ = os.MkdirAll(filepath.Dir(req.DstPath), 0o700)
+	_ = os.WriteFile(req.DstPath, []byte("arc"), 0o600)
+	return "official", req.ExpectedSHA256, nil
+}
+
+type fakeArchiveVerifier struct {
+	extractFn func(ctx context.Context, req port.ArchiveVerifyRequest) (string, error)
+}
+
+func (f *fakeArchiveVerifier) ExtractAndVerify(ctx context.Context, req port.ArchiveVerifyRequest) (string, error) {
+	if f.extractFn != nil {
+		return f.extractFn(ctx, req)
+	}
+	_ = os.MkdirAll(req.StageDir, 0o700)
+	ext := ".bin"
+	if req.GOOS == "windows" {
+		ext = ".exe"
+	}
+	p := filepath.Join(req.StageDir, fmt.Sprintf(".stage-%d-1700000000-bbbbbbbb%s", os.Getpid(), ext))
+	_ = os.WriteFile(p, []byte("new-bin-2.0.3"), 0o700)
+	return p, nil
+}
+
+type fakePostApplyRunner struct {
+	calls   atomic.Int32
+	lastReq port.PostApplyRunRequest
+	actions []port.PostApplyAction
+	err     error
+}
+
+func (f *fakePostApplyRunner) RunPostApply(ctx context.Context, req port.PostApplyRunRequest) ([]port.PostApplyAction, error) {
+	f.calls.Add(1)
+	f.lastReq = req
+	return f.actions, f.err
+}
+
+type fakeDaemonCtrlForUpdate struct {
+	shutdownRes port.DaemonShutdownResult
+	shutdownErr error
+	calls       atomic.Int32
+}
+
+func (f *fakeDaemonCtrlForUpdate) Inspect(context.Context) port.DaemonCheck {
+	return port.DaemonCheck{}
+}
+func (f *fakeDaemonCtrlForUpdate) ShutdownIfOutdated(ctx context.Context, expectedVersion string) (port.DaemonShutdownResult, error) {
+	f.calls.Add(1)
+	return f.shutdownRes, f.shutdownErr
+}
+
+type fakeBinaryInstallerForUpdate struct {
+	eligReason string
+	eligOK     bool
+	commitFn   func(ctx context.Context, req port.BinaryCommitRequest) (port.BinaryCommitResult, error)
+	cleanedOld []string
+}
+
+func (f *fakeBinaryInstallerForUpdate) InspectBinary(string, map[string]string) port.BinaryStatus {
+	return port.BinaryStatus{}
+}
+func (f *fakeBinaryInstallerForUpdate) InstallToStable(context.Context, string, map[string]string) (port.BinaryInstallResult, error) {
+	return port.BinaryInstallResult{}, nil
+}
+func (f *fakeBinaryInstallerForUpdate) AcquireDataSharedLock(map[string]string) (func(), error) {
+	return func() {}, nil
+}
+func (f *fakeBinaryInstallerForUpdate) CleanupStaleOldBinaries(map[string]string) ([]string, error) {
+	return f.cleanedOld, nil
+}
+func (f *fakeBinaryInstallerForUpdate) CheckUpdateEligibility(map[string]string) (string, bool) {
+	return f.eligReason, f.eligOK
+}
+func (f *fakeBinaryInstallerForUpdate) CommitStagedBinary(ctx context.Context, req port.BinaryCommitRequest) (port.BinaryCommitResult, error) {
+	if f.commitFn != nil {
+		return f.commitFn(ctx, req)
+	}
+	u, acq, err := req.AcquireUpdateLock()
+	if err != nil {
+		return port.BinaryCommitResult{Action: "failed", Reason: "lock_error"}, err
+	}
+	if !acq {
+		return port.BinaryCommitResult{Action: "failed", Reason: "lock_busy"}, errors.New("lock busy")
+	}
+	defer u()
+	ok, err := req.VerifyAttempt()
+	if err != nil || !ok {
+		return port.BinaryCommitResult{Action: "skipped", Reason: "attempt_superseded"}, err
+	}
+	_ = os.Remove(req.StagedArchivePath)
+	_ = os.Remove(req.StagedPath)
+	var saveErr error
+	if req.OnCommitted != nil {
+		saveErr = req.OnCommitted()
+	}
+	return port.BinaryCommitResult{
+		Action:          "updated",
+		PreviousVersion: "2.0.2",
+		StablePath:      "/tmp/agent-hud",
+		CommittedSHA256: req.ExpectedSHA256,
+		StateSaveErr:    saveErr,
+	}, nil
+}
+
+func shaHexOf(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func defaultTestChecksums(ver, binSHA string) map[string]string {
+	ext := ".tar.gz"
+	binExt := ""
+	if runtime.GOOS == "windows" {
+		ext = ".zip"
+		binExt = ".exe"
+	}
+	return map[string]string{
+		fmt.Sprintf("agent-hud-v%s-%s-%s%s", ver, runtime.GOOS, runtime.GOARCH, ext): shaHexOf("arc"),
+		fmt.Sprintf("agent-hud-%s-%s%s", runtime.GOOS, runtime.GOARCH, binExt):       binSHA,
+	}
+}
+
+func TestUpdateService_DecisionTableLeaseRenewalAndLockedSupersededPostApply(t *testing.T) {
+	ctx := context.Background()
+	binSHA := shaHexOf("new-bin-2.0.3")
+
+	newHarness := func(t *testing.T, ver string, globalCfg config.Profile) (*app.UpdateService, *update.StateStore, *fakeReleaseFetcher, *fakeArchiveVerifier, *fakePostApplyRunner, *fakeBinaryInstallerForUpdate, *int64) {
+		t.Helper()
+		now := int64(1700001000)
+		cacheDir := t.TempDir()
+		stStore := update.NewStateStore(cacheDir)
+		cfgStore := &fakeUpdateConfigStore{global: globalCfg}
+		fetcher := &fakeReleaseFetcher{
+			latestTag: "v2.0.3",
+			checksums: defaultTestChecksums("2.0.3", binSHA),
+		}
+		verifier := &fakeArchiveVerifier{}
+		paRunner := &fakePostApplyRunner{actions: []port.PostApplyAction{{ID: "daemon.recycle", Status: "skipped"}}}
+		binInst := &fakeBinaryInstallerForUpdate{eligOK: true}
+		svc := app.NewUpdateService(ver, cfgStore, fetcher, verifier, binInst, stStore, paRunner, nil, nil, nil, func() time.Time { return time.Unix(now, 0) })
+		return svc, stStore, fetcher, verifier, paRunner, binInst, &now
+	}
+
+	// 1. Mode decisions: notify foreground applies; off foreground skips (0) & --force applies (0);
+	//    cooldown bg skips (0) & fg --check bypasses cooldown without polluting failureCount;
+	//    notify bg failure writes backoff; hostOverrides.claude.behavior.offline skips offline zero net;
+	//    dev fg --check returns ok=true, skipped/dev_build + latestVersion.
+	t.Run("decision_table_modes_cooldown_backoff_host_offline_and_dev", func(t *testing.T) {
+		// mode="notify" foreground applies directly!
+		notifyCfg := config.Profile{}
+		notifyCfg.Update.Mode = "notify"
+		svc, stStore, fetcher, _, _, _, now := newHarness(t, "2.0.2", notifyCfg)
+		rep, code, err := svc.Update(ctx, port.UpdateRequest{})
+		if err != nil || code != 0 || rep.Action != "updated" || rep.LatestVersion != "2.0.3" {
+			t.Fatalf("notify fg apply = (%+v, %d, %v), want updated/0", rep, code, err)
+		}
+
+		// mode="off" foreground skips (disabled, 0), --force upgrades (0)!
+		offCfg := config.Profile{}
+		offCfg.Update.Mode = "off"
+		svcOff, _, _, _, _, _, _ := newHarness(t, "2.0.2", offCfg)
+		repOff, codeOff, _ := svcOff.Update(ctx, port.UpdateRequest{})
+		if codeOff != 0 || repOff.Action != "skipped" || repOff.Reason != "disabled" {
+			t.Fatalf("off fg = (%+v, %d), want skipped/disabled/0", repOff, codeOff)
+		}
+		repForce, codeForce, err := svcOff.Update(ctx, port.UpdateRequest{Force: true})
+		if err != nil || codeForce != 0 || repForce.Action != "updated" {
+			t.Fatalf("off fg --force = (%+v, %d, %v), want updated/0", repForce, codeForce, err)
+		}
+
+		// Cooldown: --background skips zero net; foreground --check bypasses cooldown AND failure does NOT pollute failureCount!
+		_ = stStore.SaveState(port.UpdateState{
+			SchemaVersion: 1, LastCheckUnix: *now - 60, NextAllowedUnix: *now + 3600, FailureCount: 0,
+		})
+		beforeResolve := fetcher.resolveCalls.Load()
+		repCool, codeCool, _ := svc.Update(ctx, port.UpdateRequest{Background: true})
+		if codeCool != 0 || repCool.Action != "skipped" || fetcher.resolveCalls.Load() != beforeResolve {
+			t.Fatalf("cooldown bg = (%+v, %d) resolveDelta=%d", repCool, codeCool, fetcher.resolveCalls.Load()-beforeResolve)
+		}
+		fetcher.latestErr = errors.New("network boom")
+		_, codeChk, _ := svc.Update(ctx, port.UpdateRequest{Check: true})
+		if codeChk != 1 {
+			t.Fatalf("fg --check network err expected exit 1, got %d", codeChk)
+		}
+		if stAfter, ok := stStore.LoadState(); !ok || stAfter.FailureCount != 0 {
+			t.Fatalf("fg --check failure polluted failureCount: %+v", stAfter)
+		}
+
+		// notify background failure writes backoff ladder [300, 900, 3600, 14400]!
+		svcN, stN, fN, _, _, _, nowN := newHarness(t, "2.0.2", notifyCfg)
+		fN.latestErr = errors.New("unreachable")
+		wantBackoffs := []int64{300, 900, 3600, 14400, 14400}
+		for i, wantB := range wantBackoffs {
+			*nowN += 20000
+			_, c, _ := svcN.Update(ctx, port.UpdateRequest{Background: true})
+			if c != 1 {
+				t.Fatalf("notify bg fail #%d expected exit 1, got %d", i+1, c)
+			}
+			st, _ := stN.LoadState()
+			if st.FailureCount != i+1 || st.NextAllowedUnix != *nowN+wantB {
+				t.Fatalf("fail #%d state = (fc=%d next=%d), want (fc=%d next=%d)", i+1, st.FailureCount, st.NextAllowedUnix, i+1, *nowN+wantB)
+			}
+		}
+
+		// hostOverrides.claude.behavior.offline = true -> --background --host claude zero net skipped (offline) exit 0!
+		hostOffCfg := config.Profile{}
+		tVal := true
+		hostOffCfg.HostOverrides = map[string]*config.Profile{"claude": {Behavior: config.BehaviorSpec{Offline: &tVal}}}
+		svcH, _, fH, _, _, _, _ := newHarness(t, "2.0.2", hostOffCfg)
+		repH, codeH, _ := svcH.Update(ctx, port.UpdateRequest{Background: true, HostID: "claude"})
+		if codeH != 0 || repH.Action != "skipped" || repH.Reason != "offline" || fH.resolveCalls.Load() != 0 {
+			t.Fatalf("claude offline = (%+v, %d) calls=%d", repH, codeH, fH.resolveCalls.Load())
+		}
+
+		// dev foreground --check -> ok=true, skipped/dev_build, latestVersion=2.0.3, exit 0!
+		svcDev, stDev, _, _, _, _, nowDev := newHarness(t, "dev", config.Profile{})
+		repDev, codeDev, _ := svcDev.Update(ctx, port.UpdateRequest{Check: true})
+		if codeDev != 0 || !repDev.OK || repDev.Action != "skipped" || repDev.Reason != "dev_build" || repDev.LatestVersion != "2.0.3" {
+			t.Fatalf("dev fg --check = (%+v, %d)", repDev, codeDev)
+		}
+		// dev --background writes LastAttemptUnix + NextAllowedUnix preserving LastCheckUnix==0!
+		repDevBg, codeDevBg, _ := svcDev.Update(ctx, port.UpdateRequest{Background: true})
+		if codeDevBg != 0 || repDevBg.Action != "skipped" || repDevBg.Reason != "dev_build" {
+			t.Fatalf("dev bg = (%+v, %d)", repDevBg, codeDevBg)
+		}
+		stD, ok := stDev.LoadState()
+		if !ok || stD.LastCheckUnix != 0 || stD.LastAttemptUnix != *nowDev || stD.NextAllowedUnix <= *nowDev {
+			t.Fatalf("dev bg state = %+v, want LastCheckUnix==0 and NextAllowedUnix>now", stD)
+		}
+	})
+
+	// 2. 150s lease renewal during >60s slow download + active pendingAttempt blocks Update B (already_running).
+	t.Run("in_flight_150s_lease_renewal_and_pending_attempt_singleflight", func(t *testing.T) {
+		svc, stStore, fetcher, _, _, _, now := newHarness(t, "2.0.2", config.Profile{})
+		fetcher.downloadFn = func(ctx context.Context, req port.ArchiveDownloadRequest) (string, string, error) {
+			// Simulate 70s elapsed (>60s) during slow first mirror -> lease still covers short processes!
+			*now += 70
+			stMid, ok := stStore.LoadState()
+			if !ok {
+				t.Fatalf("missing update.json during Stage 1")
+			}
+			if inCool, _ := app.IsUpdateInCooldown(stMid, *now, 24); !inCool {
+				t.Fatalf("expected 150s in-flight lease to keep independent short process in cooldown at +70s")
+			}
+			// Renew lease before trying mirror 2
+			if req.OnMirrorAttempt != nil {
+				req.OnMirrorAttempt()
+			}
+			// Simulate another 100s elapsed (total 170s > initial 150s, but < renewed +150s!)
+			*now += 100
+			stRenewed, _ := stStore.LoadState()
+			if inCool, _ := app.IsUpdateInCooldown(stRenewed, *now, 24); !inCool {
+				t.Fatalf("expected renewed 150s lease to keep short process in cooldown at +100s after renewal")
+			}
+			_ = os.MkdirAll(filepath.Dir(req.DstPath), 0o700)
+			_ = os.WriteFile(req.DstPath, []byte("arc"), 0o600)
+			return "mirror", req.ExpectedSHA256, nil
+		}
+		rep, code, err := svc.Update(ctx, port.UpdateRequest{Background: true})
+		if err != nil || code != 0 || rep.Action != "updated" || rep.DownloadSource != "mirror" {
+			t.Fatalf("slow download with renewal = (%+v, %d, %v)", rep, code, err)
+		}
+
+		// Update B sees active pendingAttempt -> already_running, ZERO download!
+		svcB, stB, fB, _, _, _, nowB := newHarness(t, "2.0.2", config.Profile{})
+		_ = stB.SaveState(port.UpdateState{
+			SchemaVersion: 1,
+			PendingAttempt: &port.PendingUpdateAttempt{
+				AttemptID: "other-active", PID: os.Getpid(), CreatedAtUnix: *nowB - 10,
+			},
+		})
+		repB, codeB, _ := svcB.Update(ctx, port.UpdateRequest{Background: true})
+		if codeB != 0 || repB.Action != "skipped" || repB.Reason != "already_running" || fB.resolveCalls.Load() != 0 {
+			t.Fatalf("Update B under active pendingAttempt = (%+v, %d) calls=%d", repB, codeB, fB.resolveCalls.Load())
+		}
+	})
+
+	// 3. Stage 1->2 lock handoff & early-failure cleanup matrix (brief holder, prolonged lock, cancelled ctx,
+	//    uninstall L1a vs L2 EX split, AttemptID replaced before cleanup).
+	t.Run("stage1_to_stage2_handoff_and_early_failure_cleanup", func(t *testing.T) {
+		// (a) Brief holder of update.flock (<50ms) during Stage 1->2 transition succeeds via AcquireLockWithWait!
+		svc1, st1, _, _, _, bin1, _ := newHarness(t, "2.0.2", config.Profile{})
+		bin1.commitFn = func(ctx context.Context, req port.BinaryCommitRequest) (port.BinaryCommitResult, error) {
+			uHold, acq, err := st1.TryLock()
+			if err != nil || !acq {
+				return port.BinaryCommitResult{Action: "failed"}, fmt.Errorf("expected update.flock released before Stage 2")
+			}
+			go func() {
+				time.Sleep(30 * time.Millisecond)
+				uHold()
+			}()
+			u, acq2, err := req.AcquireUpdateLock()
+			if err != nil || !acq2 {
+				return port.BinaryCommitResult{Action: "failed"}, fmt.Errorf("AcquireUpdateLock failed after brief holder: %v", err)
+			}
+			defer u()
+			if req.OnCommitted != nil {
+				_ = req.OnCommitted()
+			}
+			_ = os.Remove(req.StagedArchivePath)
+			_ = os.Remove(req.StagedPath)
+			return port.BinaryCommitResult{Action: "updated", PreviousVersion: "2.0.2", StablePath: "/tmp/b", CommittedSHA256: req.ExpectedSHA256}, nil
+		}
+		if rep, c, err := svc1.Update(ctx, port.UpdateRequest{}); err != nil || c != 0 || rep.Action != "updated" {
+			t.Fatalf("brief holder handoff failed: (%+v, %d, %v)", rep, c, err)
+		}
+
+		// (b) Stage 2 request ctx cancelled -> independent 2s cleanup ctx STILL clears pendingAttempt & .stage-*!
+		svc2, st2, _, _, _, bin2, _ := newHarness(t, "2.0.2", config.Profile{})
+		reqCtx, cancelReq := context.WithCancel(context.Background())
+		var stagedArc2, stagedBin2 string
+		bin2.commitFn = func(ctx context.Context, req port.BinaryCommitRequest) (port.BinaryCommitResult, error) {
+			stagedArc2, stagedBin2 = req.StagedArchivePath, req.StagedPath
+			cancelReq()
+			return port.BinaryCommitResult{Action: "failed", Reason: "cancelled"}, context.Canceled
+		}
+		_, code2, _ := svc2.Update(reqCtx, port.UpdateRequest{})
+		if code2 != 1 {
+			t.Fatalf("cancelled Stage 2 expected exit 1, got %d", code2)
+		}
+		if s2, _ := st2.LoadState(); s2.PendingAttempt != nil {
+			t.Fatalf("independent cleanup ctx did not clear pendingAttempt!")
+		}
+		if _, err := os.Lstat(stagedArc2); !os.IsNotExist(err) {
+			t.Fatalf("staged archive not cleaned on cancelled ctx")
+		}
+		if _, err := os.Lstat(stagedBin2); !os.IsNotExist(err) {
+			t.Fatalf("staged bin not cleaned on cancelled ctx")
+		}
+
+		// (c) Uninstall split: L1a EX (L2 free) cleans immediately; L1a+L2 EX yields immediately without touching update-stage!
+		svc3, st3, _, _, _, bin3, _ := newHarness(t, "2.0.2", config.Profile{})
+		var arc3, binP3 string
+		bin3.commitFn = func(ctx context.Context, req port.BinaryCommitRequest) (port.BinaryCommitResult, error) {
+			arc3, binP3 = req.StagedArchivePath, req.StagedPath
+			return port.BinaryCommitResult{Action: "failed", Reason: "uninstall_in_progress"}, port.ErrUninstallInProgress
+		}
+		_, _, _ = svc3.Update(ctx, port.UpdateRequest{})
+		if _, err := os.Lstat(arc3); !os.IsNotExist(err) {
+			t.Fatalf("L1a-only uninstall (L2 free) should immediately clean staged archive")
+		}
+		if _, err := os.Lstat(binP3); !os.IsNotExist(err) {
+			t.Fatalf("L1a-only uninstall (L2 free) should immediately clean staged bin")
+		}
+		if s3, _ := st3.LoadState(); s3.PendingAttempt != nil {
+			t.Fatalf("L1a-only uninstall (L2 free) should clear pendingAttempt")
+		}
+
+		// Now hold L2 EX during Stage 2 return -> 0ms TryLock yields without touching update-stage/!
+		svc4, st4, _, _, _, bin4, _ := newHarness(t, "2.0.2", config.Profile{})
+		var arc4, binP4 string
+		var uL2Hold func()
+		bin4.commitFn = func(ctx context.Context, req port.BinaryCommitRequest) (port.BinaryCommitResult, error) {
+			arc4, binP4 = req.StagedArchivePath, req.StagedPath
+			u, acq, err := paths.TryAcquireFileLock(paths.LifecycleCacheLockPath(filepath.Dir(st4.StageDir())))
+			if err != nil || !acq {
+				t.Fatalf("hold L2 EX: %v", err)
+			}
+			uL2Hold = u
+			return port.BinaryCommitResult{Action: "failed", Reason: "uninstall_in_progress"}, port.ErrUninstallInProgress
+		}
+		_, _, _ = svc4.Update(ctx, port.UpdateRequest{})
+		if uL2Hold != nil {
+			uL2Hold()
+		}
+		if _, err := os.Lstat(binP4); err != nil {
+			t.Fatalf("under L2 EX, early-failure cleanup must NOT touch update-stage/ without lock!")
+		}
+		_ = arc4
+
+		// (d) AttemptID replaced before cleanup acquires lock -> ZERO deletion of newer tx state/staged files!
+		svc5, st5, _, _, _, bin5, _ := newHarness(t, "2.0.2", config.Profile{})
+		bin5.commitFn = func(ctx context.Context, req port.BinaryCommitRequest) (port.BinaryCommitResult, error) {
+			// Replace pendingAttempt with a newer AttemptID before returning failure!
+			s, _ := st5.LoadState()
+			s.PendingAttempt = &port.PendingUpdateAttempt{
+				AttemptID: "newer-attempt-id", PID: os.Getpid(), StagedBinPath: "/keep/newer", CreatedAtUnix: 1700001005,
+			}
+			_ = st5.SaveState(s)
+			return port.BinaryCommitResult{Action: "failed", Reason: "commit_failed"}, errors.New("boom")
+		}
+		_, _, _ = svc5.Update(ctx, port.UpdateRequest{})
+		if s5, _ := st5.LoadState(); s5.PendingAttempt == nil || s5.PendingAttempt.AttemptID != "newer-attempt-id" {
+			t.Fatalf("cleanup overwrote newer AttemptID: %+v", s5.PendingAttempt)
+		}
+	})
+
+	// 4. Rule 0: --post-apply under AGENT_HUD_OFFLINE=1 runs 5 conservative steps; concurrent upgrade to 2.0.4 -> superseded!
+	t.Run("rule0_offline_post_apply_and_locked_superseded_guard", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX post-apply asset reconciliation test runs on Unix")
+		}
+		tmp := t.TempDir()
+		dd := filepath.Join(tmp, "data")
+		cd := filepath.Join(tmp, "cache")
+		claudeDir := filepath.Join(tmp, "claude")
+		agyDir := filepath.Join(tmp, "agy")
+		agyHooks := filepath.Join(tmp, "agy-hooks", "hooks.json")
+		agySkills := filepath.Join(tmp, "agy-skills")
+		codexDir := filepath.Join(tmp, "codex")
+		env := map[string]string{
+			"HOME":                       tmp,
+			"AGENT_HUD_DATA_DIR":         dd,
+			"XDG_CACHE_HOME":             cd,
+			"CLAUDE_CONFIG_DIR":          claudeDir,
+			"ANTIGRAVITY_CLI_CONFIG_DIR": agyDir,
+			"ANTIGRAVITY_HOOKS_PATH":     agyHooks,
+			"ANTIGRAVITY_SKILLS_DIR":     agySkills,
+			"CODEX_HOME":                 codexDir,
+			"AGENT_HUD_OFFLINE":          "1",
+		}
+		binDir := filepath.Join(dd, "bin")
+		_ = os.MkdirAll(binDir, 0o700)
+		bin203 := []byte("#!/bin/sh\necho 'agent-hud 2.0.3'\n")
+		sha203 := shaHexOf(string(bin203))
+		bp := filepath.Join(binDir, "agent-hud")
+		_ = os.WriteFile(bp, bin203, 0o755)
+		mb, _ := json.Marshal(paths.ManagedBinaryMetadata{
+			SchemaVersion: 1, BinaryName: "agent-hud", SHA256: sha203, InstalledAtUnix: 1700000000, PublishGenID: "2030203020302030",
+		})
+		_ = os.WriteFile(filepath.Join(binDir, ".agent-hud-managed.json"), mb, 0o600)
+
+		// Wire Claude (old managed SKILL.md) + Agy (user-modified foreign SKILL.md); leave Pi & Codex UNINSTALLED!
+		store := settings.NewJSONSettingsStore(
+			settings.WithEnv(env),
+			settings.WithEmbeddedPiPackage(agenthud.PiPackageFS, "2.0.3"),
+		)
+		if _, err := store.Wire("claude", bp, false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Wire("agy", bp, false); err != nil {
+			t.Fatal(err)
+		}
+		// Make Claude SKILL.md outdated (still matching wire-state SHA -> outdated_managed!)
+		claudeSkill := filepath.Join(claudeDir, "skills", "agent-hud", "SKILL.md")
+		oldSkillContent := []byte("# old managed skill\n")
+		_ = os.WriteFile(claudeSkill, oldSkillContent, 0o600)
+		wsClaudePath := filepath.Join(dd, "wire-state", "claude.json")
+		wsRaw, _ := os.ReadFile(wsClaudePath)
+		var wsMap map[string]any
+		_ = json.Unmarshal(wsRaw, &wsMap)
+		wsMap["skillSha256"] = shaHexOf(string(oldSkillContent))
+		wsBytes, _ := json.Marshal(wsMap)
+		_ = os.WriteFile(wsClaudePath, wsBytes, 0o600)
+
+		// Modify Agy SKILL.md without updating wire-state -> foreign_preserved!
+		agySkill := filepath.Join(agySkills, "agent-hud", "SKILL.md")
+		userAgy := []byte("# user customized agy skill\n")
+		_ = os.WriteFile(agySkill, userAgy, 0o600)
+
+		// Also create an existing outdated pi-package (so pi.package updates; test uninstalled pi separately too!)
+		piPkgDir := filepath.Join(dd, "pi-package")
+		_ = os.MkdirAll(piPkgDir, 0o700)
+		_ = os.WriteFile(filepath.Join(piPkgDir, ".manifest.json"), []byte(`{"binaryVersion":"2.0.2","files":{}}`), 0o600)
+
+		pm := paths.NewPathManager(paths.WithWinEnvPathStore(paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ)), paths.WithDisallowRealWindowsRegistry())
+		binMgr := paths.NewBinaryManager()
+		dCtrl := &fakeDaemonCtrlForUpdate{shutdownRes: port.DaemonShutdownResult{Action: "shutdown"}}
+
+		svc := app.NewUpdateService("2.0.3", &fakeUpdateConfigStore{global: config.Profile{}}, &fakeReleaseFetcher{}, &fakeArchiveVerifier{}, binMgr, update.NewStateStore(cd), &fakePostApplyRunner{}, pm, store, dCtrl, time.Now)
+		rep, code, err := svc.Update(ctx, port.UpdateRequest{
+			PostApply:       true,
+			FromVersion:     "2.0.2",
+			ExpectedVersion: "2.0.3",
+			ExpectedSHA256:  sha203,
+			Env:             env,
+		})
+		if err != nil || code != 0 || !rep.OK || rep.Action != "post_applied" {
+			t.Fatalf("offline --post-apply = (%+v, %d, %v)", rep, code, err)
+		}
+		// Claude SKILL updated, Agy user SKILL preserved, Codex zero new files, Pi package updated, unregistered symlink NOT created!
+		if cAfter, _ := os.ReadFile(claudeSkill); string(cAfter) == string(oldSkillContent) {
+			t.Fatalf("expected Claude managed SKILL.md updated")
+		}
+		if aAfter, _ := os.ReadFile(agySkill); string(aAfter) != string(userAgy) {
+			t.Fatalf("Agy user-modified SKILL.md was overwritten!")
+		}
+		if _, err := os.Lstat(codexDir); !os.IsNotExist(err) {
+			t.Fatalf("unwired Codex dir was created during --post-apply!")
+		}
+		if _, err := os.Lstat(filepath.Join(tmp, ".local", "bin", "agent-hud")); !os.IsNotExist(err) {
+			t.Fatalf("unregistered symlink was created during --post-apply!")
+		}
+		if dCtrl.calls.Load() != 1 {
+			t.Fatalf("expected daemon ShutdownIfOutdated called once")
+		}
+
+		// Interleaving superseded check: concurrent upgrade publishes 2.0.4 before asset write locks -> superseded, zero 2.0.3 write!
+		bin204 := []byte("#!/bin/sh\necho 'agent-hud 2.0.4'\n")
+		sha204 := shaHexOf(string(bin204))
+		_ = os.WriteFile(bp, bin204, 0o755)
+		mb204, _ := json.Marshal(paths.ManagedBinaryMetadata{
+			SchemaVersion: 1, BinaryName: "agent-hud", SHA256: sha204, InstalledAtUnix: 1700000100, PublishGenID: "2040204020402040",
+		})
+		_ = os.WriteFile(filepath.Join(binDir, ".agent-hud-managed.json"), mb204, 0o600)
+		// Write marker version 2.0.4 in pi-package manifest to prove 2.0.3 does NOT overwrite it!
+		_ = os.WriteFile(filepath.Join(piPkgDir, ".manifest.json"), []byte(`{"binaryVersion":"2.0.4","files":{}}`), 0o600)
+
+		repSup, codeSup, errSup := svc.Update(ctx, port.UpdateRequest{
+			PostApply:       true,
+			FromVersion:     "2.0.2",
+			ExpectedVersion: "2.0.3",
+			ExpectedSHA256:  sha203,
+			Env:             env,
+		})
+		if errSup != nil || codeSup != 0 || repSup.Action != "skipped" || repSup.Reason != "superseded" {
+			t.Fatalf("superseded --post-apply = (%+v, %d, %v), want skipped/superseded", repSup, codeSup, errSup)
+		}
+		if mAfter, _ := os.ReadFile(filepath.Join(piPkgDir, ".manifest.json")); !strings.Contains(string(mAfter), "2.0.4") {
+			t.Fatalf("superseded 2.0.3 --post-apply overwrote 2.0.4 pi-package: %s", string(mAfter))
+		}
+	})
+
+	_ = sync.Mutex{}
+}

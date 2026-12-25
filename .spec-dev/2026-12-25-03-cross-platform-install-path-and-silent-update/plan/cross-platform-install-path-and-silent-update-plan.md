@@ -355,7 +355,7 @@
   - `port.BinaryInstaller.{CheckUpdateEligibility, CommitStagedBinary}`、`JSONSettingsStore.{EnsureManagedPiPackageForUpdate, EnsureManagedSkillForUpdate}`
   - `agent-hud update` CLI 子命令
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
 
   1. `TestBinaryManager_CommitStagedBinaryTwoTierLocksAttemptAndTxRecovery`（`binary_commit_test.go`）：验证 `CheckUpdateEligibility` 拒绝非绝对 `DataDir`/源码仓/符号链接槽位/无归属二进制；验证 `CommitStagedBinary` 严格按 `L1a → L1b → AcquireUpdateLock(L2→update.flock) → bin/agent-hud-publish.flock` 加锁、遇 `L1a LOCK_EX` 返 `ErrUninstallInProgress` 零改 `bin/`、锁内先 `RecoverInterruptedPublishTx`、再 `VerifyAttempt` 失配返 `skipped`、再**在 Stage 1 通过资格检查后、Stage 2 提交前将稳定槽位替换为第三方可执行脚本或符号链接，断言 `CommitStagedBinary` 返 `unmanaged_binary` 且零执行该第三方脚本、零覆盖槽位**、`diskVer >= targetVer` 返 `up_to_date`、跨目录复制 `.agent-hud.upd.*` 重验 SHA-256、Windows rename-aside + 完整 tx 恢复与回滚、`OnCommitted` 失败不回滚已替换二进制。
   2. `TestUpdateService_DecisionTableLeaseRenewalAndLockedSupersededPostApply`（`update_service_test.go`）：逐条覆盖规则 0–6 与全部 Scenario：
@@ -365,27 +365,27 @@
      - 规则 0：在 `AGENT_HUD_OFFLINE=1` 下执行带完整必填参数 `--post-apply --expected-version 2.0.3 --expected-sha256 <sha203> --json` 离线零网络执行 5 步保守联动（更新受管 Claude Skill 与已有 Pi 包、保留用户改动 Agy Skill、未安装 Pi 或未接线 Codex 零新建文件并返 `skipped`、未登记零新建软链/rc、旧 `2.0.2` Daemon 停机而 `2.1.0` 不停机）；交错测试 `2.0.3` `--post-apply` 通过首次检查后、获取资产写锁前并发升级至 `2.0.4` → 在 `bin/agent-hud-publish.flock` 内复核摘要失配，零回写 `2.0.3` 资产并返 `skipped (superseded)`。
   3. `TestCLIUpdate_MutualExclusionAndE2ESilentUpdate`（`update_cli_test.go`）：测试全量互斥与必填参数（`--background --force`、`--post-apply --check`、`--post-apply --offline --expected-version 2.0.3 --expected-sha256 <valid-64-hex>`、单独 `--expected-sha256`、裸 `--post-apply`、`--post-apply` 缺 `--expected-version`、非法 SemVer `--expected-version not-a-semver`、缺/非法 `--expected-sha256`、非法 `--host`）均退 `2` 输出单行 JSON 错误信封且 stderr 为空；并构造本地 `httptest.Server` + 真实可执行替身脚本跑通 Stage 1 → Stage 2 → Stage 3 端到端更新。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`go test -race -count=1 -run 'TestBinaryManager_CommitStagedBinary|TestUpdateService_|TestCLIUpdate_' ./internal/adapter/outbound/storage/paths ./internal/app ./internal/adapter/inbound/cli`
   预期：失败——缺少 `CommitStagedBinary`/`UpdateService`/`update` 命令。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. 在 `internal/port/outbound.go` 扩展 `BinaryInstaller` 并在 `paths/binary.go` 同步实现 `CheckUpdateEligibility` 与 `CommitStagedBinary`。
   2. 在 `settings/pi_extract.go` 与 `settings/skills_settings.go` 实现受 `L1a → L1b → bin/agent-hud-publish.flock → 资产锁` 保护的 `EnsureManagedPiPackageForUpdate` 与 `EnsureManagedSkillForUpdate`。
   3. 实现 `internal/app/update_service.go`、`internal/adapter/inbound/cli/update_cmd.go` 并在 `cli/root.go` 完成装配注册。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`go test -race -count=1 -run 'TestBinaryManager_CommitStagedBinary|TestUpdateService_|TestCLIUpdate_' ./internal/adapter/outbound/storage/paths ./internal/app ./internal/adapter/inbound/cli && go test -race -count=1 ./internal/adapter/outbound/storage/settings && CGO_ENABLED=0 go vet ./... && go test -count=1 . ./internal`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T06): implement 5-lock CommitStagedBinary, lock-guarded UpdateService, and update CLI"`
 
-红转绿记录：[执行时填写]
+红转绿记录：先行红绿。红：`CheckUpdateEligibility`/`CommitStagedBinary`/`UpdateService`/`WithUpdateFetcherOptions` 未定义。绿：`paths`+`app`+`cli` 14 用例（含 Stage 1→2→3 E2E 与并发抢先 superseded 保护）、`settings` 53 用例、`CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...`、`CGO_ENABLED=0 go vet ./...` 与 `. ./internal` 架构守卫 2 用例全绿。
 
 ---
 
