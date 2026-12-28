@@ -241,7 +241,7 @@ func TestANSIRealBuilderMarginsSingleLineAndFiveLanguages80Col(t *testing.T) {
 		Cost:        &hud.CostInfo{SessionUSD: 0.48, HasSession: true},
 	}
 
-	// 1. Default 2/2 at 100 cols: 1 top blank line, 2-space left indent, width <= 98 <= 100, no trailing uncolored spaces.
+	// 1. Default 2/2 at 100 cols: 0 top blank lines, 2-space left indent, width <= 98 <= 100, no trailing uncolored spaces.
 	prof, _ := config.PresetProfile("full")
 	ir100 := b.Build(state, prof, 100)
 	out100, err := em.Emit(ir100, prof.EffectiveTheme(), 100)
@@ -249,10 +249,10 @@ func TestANSIRealBuilderMarginsSingleLineAndFiveLanguages80Col(t *testing.T) {
 		t.Fatalf("Emit 100: %v", err)
 	}
 	lines100 := splitLinesNoTrailingNewline(out100)
-	if len(lines100) != 2 || lines100[0] != "" {
-		t.Fatalf("100 cols default expected 1 top blank + 1 content line, got %d lines: %q", len(lines100), lines100)
+	if len(lines100) != 1 || lines100[0] == "" {
+		t.Fatalf("100 cols default expected 1 content line without leading blank, got %d lines: %q", len(lines100), lines100)
 	}
-	plain100 := layout.SanitizeText(lines100[1])
+	plain100 := layout.SanitizeText(lines100[0])
 	if !strings.HasPrefix(plain100, "  ") {
 		t.Errorf("100 cols missing 2-space left margin: %q", plain100)
 	}
@@ -263,6 +263,19 @@ func TestANSIRealBuilderMarginsSingleLineAndFiveLanguages80Col(t *testing.T) {
 		t.Errorf("100 cols width %d > 98 (%q)", w, plain100)
 	}
 
+	// Explicit PaddingTop=1 still emits a leading blank line.
+	top1Prof := config.CloneProfile(prof)
+	top1Prof.Layout.PaddingTop = intPtr(1)
+	irTop1 := b.Build(state, top1Prof, 100)
+	outTop1, err := em.Emit(irTop1, top1Prof.EffectiveTheme(), 100)
+	if err != nil {
+		t.Fatalf("Emit 100 explicit paddingTop=1: %v", err)
+	}
+	linesTop1 := splitLinesNoTrailingNewline(outTop1)
+	if len(linesTop1) != 2 || linesTop1[0] != "" || layout.SanitizeText(linesTop1[1]) == "" {
+		t.Fatalf("100 cols explicit paddingTop=1 expected 1 top blank + 1 content line, got %d lines: %q", len(linesTop1), linesTop1)
+	}
+
 	// 2. Asymmetric 6/1 at 100 cols: 6-space left indent, width <= 99 <= 100.
 	asymProf := config.CloneProfile(prof)
 	asymProf.Layout.PaddingLeft = intPtr(6)
@@ -270,7 +283,10 @@ func TestANSIRealBuilderMarginsSingleLineAndFiveLanguages80Col(t *testing.T) {
 	irAsym := b.Build(state, asymProf, 100)
 	outAsym, _ := em.Emit(irAsym, asymProf.EffectiveTheme(), 100)
 	linesAsym := splitLinesNoTrailingNewline(outAsym)
-	plainAsym := layout.SanitizeText(linesAsym[1])
+	if len(linesAsym) != 1 {
+		t.Fatalf("asym 6/1 expected 1 content line, got %d: %q", len(linesAsym), linesAsym)
+	}
+	plainAsym := layout.SanitizeText(linesAsym[0])
 	if !strings.HasPrefix(plainAsym, "      ") {
 		t.Errorf("asym 6/1 missing 6-space indent: %q", plainAsym)
 	}
@@ -286,13 +302,13 @@ func TestANSIRealBuilderMarginsSingleLineAndFiveLanguages80Col(t *testing.T) {
 			t.Fatalf("Emit(%d): %v", w, err)
 		}
 		lines := splitLinesNoTrailingNewline(out)
-		// 1 top blank + 1 body row = 2 lines (ZERO line splitting).
-		if len(lines) != 2 {
-			t.Fatalf("width=%d expected 2 lines (1 top + 1 row, no split), got %d: %q", w, len(lines), lines)
+		// 0 top blank + 1 body row = 1 line (ZERO line splitting).
+		if len(lines) != 1 {
+			t.Fatalf("width=%d expected 1 line (1 row, no split), got %d: %q", w, len(lines), lines)
 		}
-		pw := layout.MeasureVisibleWidth(layout.SanitizeText(lines[1]))
+		pw := layout.MeasureVisibleWidth(layout.SanitizeText(lines[0]))
 		if pw == 0 || pw > w {
-			t.Errorf("width=%d line width=%d out of 1..%d (%q)", w, pw, w, layout.SanitizeText(lines[1]))
+			t.Errorf("width=%d line width=%d out of 1..%d (%q)", w, pw, w, layout.SanitizeText(lines[0]))
 		}
 	}
 
@@ -332,8 +348,8 @@ func TestANSIRealBuilderMarginsSingleLineAndFiveLanguages80Col(t *testing.T) {
 				t.Fatalf("80-col loc=%s Emit: %v", loc, err)
 			}
 			lines80 := splitLinesNoTrailingNewline(out80)
-			if len(lines80) != 4 { // 1 top blank + 3 rows
-				t.Fatalf("80-col loc=%s est=%v expected 4 lines (1 top + 3 body), got %d", loc, est, len(lines80))
+			if len(lines80) != 3 { // 3 body rows, default paddingTop=0
+				t.Fatalf("80-col loc=%s est=%v expected 3 lines (3 body rows), got %d", loc, est, len(lines80))
 			}
 			for i, l := range lines80 {
 				pw := layout.MeasureVisibleWidth(layout.SanitizeText(l))
@@ -341,8 +357,8 @@ func TestANSIRealBuilderMarginsSingleLineAndFiveLanguages80Col(t *testing.T) {
 					t.Errorf("80-col loc=%s est=%v line %d width=%d > 78 (%q)", loc, est, i, pw, layout.SanitizeText(l))
 				}
 			}
-			if !strings.Contains(layout.SanitizeText(lines80[2]), "tok/s") {
-				t.Errorf("80-col loc=%s est=%v missing speed on Row2: %q", loc, est, layout.SanitizeText(lines80[2]))
+			if !strings.Contains(layout.SanitizeText(lines80[1]), "tok/s") {
+				t.Errorf("80-col loc=%s est=%v missing speed on Row2: %q", loc, est, layout.SanitizeText(lines80[1]))
 			}
 		}
 	}

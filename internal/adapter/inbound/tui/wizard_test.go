@@ -13,6 +13,7 @@ import (
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/emitter/ansi"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/i18n"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/jsonc"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
 	"github.com/FlameMida/agent-hud/internal/app"
 	"github.com/FlameMida/agent-hud/internal/domain/layout"
 	"github.com/FlameMida/agent-hud/internal/port"
@@ -179,4 +180,94 @@ func TestWizardFiveStepFlowDetectedPreselectAndForeignConfirm(t *testing.T) {
 			t.Fatalf("expected no config.jsonc written when skipping to studio")
 		}
 	})
+}
+
+func TestWizardFinalizeAndSaveInstallsStableBinaryAndPath(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	dataDir := filepath.Join(tmp, "data")
+	cfgDir := filepath.Join(tmp, "cfg")
+	cwd := filepath.Join(tmp, "ws")
+	for _, d := range []string{home, cwd} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	binName := "agent-hud"
+	srcBin := filepath.Join(tmp, "src", binName)
+	if err := os.MkdirAll(filepath.Dir(srcBin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(srcBin, []byte("#!/bin/sh\necho \"agent-hud 2.0.2\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	env := map[string]string{
+		"HOME":               home,
+		"USERPROFILE":        home,
+		"LOCALAPPDATA":       filepath.Join(home, "AppData", "Local"),
+		"AGENT_HUD_DATA_DIR": dataDir,
+		"SHELL":              "/bin/zsh",
+		"PATH":               "/usr/bin:/bin",
+	}
+
+	winStore := paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ)
+	pathMgr := paths.NewPathManager(
+		paths.WithWinEnvPathStore(winStore),
+		paths.WithDisallowRealWindowsRegistry(),
+	)
+	binMgr := paths.NewBinaryManager(
+		paths.WithBinaryPathConfigurator(pathMgr),
+		paths.WithExecutablePathFn(func() (string, error) { return srcBin, nil }),
+	)
+	cfgStore := jsonc.NewStore(cfgDir)
+	tr, _ := i18n.NewEmbedTranslator("")
+	prevSvc := app.NewPreviewService(cfgStore, layout.NewBuilder(tr), ansi.NewEmitter(), tr)
+	cfgSvc := app.NewConfigService(cfgStore)
+
+	deps := tui.Deps{
+		Version:    "2.0.2",
+		Binary:     binMgr,
+		Path:       pathMgr,
+		Config:     cfgSvc,
+		Preview:    prevSvc,
+		Doctor:     stubDoctor{report: port.DoctorReport{}},
+		Wire:       &spyWire{},
+		Translator: tr,
+	}
+
+	// 1. Even with 0 selected hosts, wizard finalizeAndSave installs stable binary AND configures PATH!
+	m := tui.NewWizardModel(deps, tui.WizardOptions{CWD: cwd, Env: env})
+	m.SetSelectedHosts(nil)
+	m.SubmitStep5ForTest()
+	res := m.Result()
+	if !res.Saved || res.BinaryResult == nil || res.BinaryResult.Action != "installed" {
+		t.Fatalf("expected Saved=true and BinaryResult.Action=installed, got %+v", res)
+	}
+	if res.PathResult == nil || !res.PathResult.OK {
+		t.Fatalf("expected PathResult OK=true, got %+v", res.PathResult)
+	}
+	if _, err := os.Stat(paths.StableBinaryPath(env)); err != nil {
+		t.Fatalf("stable binary not installed by wizard: %v", err)
+	}
+
+	// 2. NoModifyPath: true skips PATH modification with opt_out.
+	dataDir2 := filepath.Join(tmp, "data2")
+	home2 := filepath.Join(tmp, "home2")
+	_ = os.MkdirAll(home2, 0o700)
+	env2 := map[string]string{
+		"HOME":               home2,
+		"USERPROFILE":        home2,
+		"LOCALAPPDATA":       filepath.Join(home2, "AppData", "Local"),
+		"AGENT_HUD_DATA_DIR": dataDir2,
+		"SHELL":              "/bin/zsh",
+		"PATH":               "/usr/bin:/bin",
+	}
+	m2 := tui.NewWizardModel(deps, tui.WizardOptions{CWD: cwd, Env: env2, NoModifyPath: true})
+	m2.SetSelectedHosts(nil)
+	m2.SubmitStep5ForTest()
+	res2 := m2.Result()
+	if !res2.Saved || res2.PathResult == nil || res2.PathResult.Reason != "opt_out" {
+		t.Fatalf("expected NoModifyPath opt_out, got %+v", res2)
+	}
 }

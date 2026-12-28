@@ -107,7 +107,7 @@ func TestStudioScopedInheritBaseSwitchLongUiTreeJSONAndTinyViewport16x10(t *test
 	// 4. Switch to Section 2, Tab twice into layout/path settings, and edit:
 	//    index 0: paddingLeft -> 0 (default 2, Left twice)
 	//    index 1: paddingRight (skip, also verify 'u' scoped reset leaves it nil)
-	//    index 2: paddingTop -> 4 (default 1, Right 3 times)
+	//    index 2: paddingTop -> 4 (default 0, Right 4 times)
 	//    index 3: rowGap -> 2 (default 0, Right 2 times)
 	//    index 6: path.style -> full (default tail, Right twice: tail -> fish -> full)
 	m.Update(pressRune('2'))
@@ -123,8 +123,9 @@ func TestStudioScopedInheritBaseSwitchLongUiTreeJSONAndTinyViewport16x10(t *test
 	m.Update(pressCode(tea.KeyRight))
 	m.Update(pressRune('u'))
 
-	// paddingTop: 1 -> 2 -> 3 -> 4
+	// paddingTop: 0 -> 1 -> 2 -> 3 -> 4
 	m.Update(pressCode(tea.KeyDown))
+	m.Update(pressCode(tea.KeyRight))
 	m.Update(pressCode(tea.KeyRight))
 	m.Update(pressCode(tea.KeyRight))
 	m.Update(pressCode(tea.KeyRight))

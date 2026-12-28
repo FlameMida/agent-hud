@@ -15,6 +15,7 @@
   "hud.mem": "メモリ",
   "hud.config_error_notice": "設定エラーのため既定値で表示中。/agent-hud で修正できます。",
   "hud.config_undo_recovered_notice": "設定エラーを検出し、直前のバックアップから復元しました。`agent-hud doctor --fix` で恒久修復できます。",
+  "hud.update_available_notice": "新しいバージョン v{{.Version}} が利用可能です（`agent-hud update` で更新）",
   "doctor.title": "agent-hud 診断",
   "doctor.ok": "すべてのチェックに合格しました。",
   "doctor.issues_found": "問題が見つかりました。以下の詳細を確認してください。",
@@ -22,6 +23,10 @@
   "doctor.pi_legacy_npm_notice": "Pi 設定に無効な npm:agent-hud 項目があります。`agent-hud doctor --fix --host pi` でオフライン移行してください。",
   "doctor.daemon_mismatch_notice": "常駐 Daemon のバージョンが一致しません（実行中 {{.Running}}、現在 {{.Binary}}）。`agent-hud doctor --fix` で安全に再起動してください。",
   "doctor.fix_summary": "修復完了: 修復 {{.Fixed}} 件、スキップ {{.Skipped}} 件、失敗 {{.Failed}} 件。",
+  "doctor.path_status": "管理 PATH 状態: {{.Status}}",
+  "doctor.publish_lock_warning": "発行ロック警告: {{.Warning}}",
+  "doctor.update_available": "新しいバージョン v{{.Latest}} が利用可能です（現在 {{.Current}}）。`agent-hud update` で更新できます。",
+  "doctor.update_up_to_date": "最新バージョンです（{{.Current}}）。",
   "wire.conflict": "{{.Host}} に既存のサードパーティ statusLine 設定があります。バックアップして置き換えるには --replace を指定してください。",
   "wire.wired": "{{.Host}} の statusLine を {{.Binary}} に設定しました。",
   "wire.unwired": "{{.Host}} の statusLine 設定を解除しました。",
@@ -297,5 +302,11 @@
   "sync.status.updated": "更新済み",
   "sync.status.skipped": "スキップ",
   "sync.status.offline": "オフライン（同期無効）",
-  "sync.status.failed": "同期失敗"
+  "sync.status.failed": "同期失敗",
+  "path.status.configured": "PATH 設定済み",
+  "path.status.missing": "PATH 未設定",
+  "update.status.updated": "更新済み",
+  "update.status.up_to_date": "最新",
+  "update.status.skipped": "スキップ",
+  "update.status.failed": "更新失敗"
 }

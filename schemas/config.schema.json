@@ -18,6 +18,7 @@
     "behavior": { "$ref": "#/$defs/behaviorSpec" },
     "pricing": { "$ref": "#/$defs/pricingSpec" },
     "quota": { "$ref": "#/$defs/quotaSpec" },
+    "update": { "$ref": "#/$defs/updateSpec" },
     "customSegments": { "$ref": "#/$defs/customSegmentsSpec" },
     "hostOverrides": {
       "type": "object",
@@ -70,7 +71,7 @@
         "horizontalPadding": { "type": "integer", "minimum": 0, "maximum": 20 },
         "paddingLeft": { "type": "integer", "minimum": 0, "maximum": 20, "default": 2 },
         "paddingRight": { "type": "integer", "minimum": 0, "maximum": 20, "default": 2 },
-        "paddingTop": { "type": "integer", "minimum": 0, "maximum": 4, "default": 1 },
+        "paddingTop": { "type": "integer", "minimum": 0, "maximum": 4, "default": 0 },
         "rowGap": { "type": "integer", "minimum": 0, "maximum": 2, "default": 0 },
         "alignMode": {
           "type": "string",
@@ -203,6 +204,23 @@
       "properties": {
         "agyAutoSync": { "type": "boolean", "default": true },
         "agySyncCooldownSec": { "type": "integer", "minimum": 60, "maximum": 120, "default": 90 }
+      }
+    },
+    "updateSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["auto", "notify", "off"],
+          "default": "auto"
+        },
+        "checkIntervalHours": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 168,
+          "default": 24
+        }
       }
     },
     "customSegmentsSpec": {

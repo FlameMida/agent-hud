@@ -629,3 +629,59 @@ func TestWholeLineGuardSingleRightSegmentAndCrossSpanGrapheme(t *testing.T) {
 		}
 	}
 }
+
+func TestApplyVerticalBudgetZeroPaddingTopPreservesNotice(t *testing.T) {
+	makeIR := func(bodyCount int) layout.LayoutIR {
+		rows := make([]layout.RowNode, bodyCount)
+		for i := range rows {
+			rows[i] = layout.RowNode{Left: []layout.SegmentNode{{ID: fmt.Sprintf("r%d", i), Spans: []layout.Span{{Text: fmt.Sprintf("row-%d", i)}}}}}
+		}
+		return layout.LayoutIR{Rows: rows, PaddingTop: 0, RowGap: 0, Notice: "Config error"}
+	}
+	hudHeight := func(ir layout.LayoutIR) int {
+		blocks := len(ir.Rows)
+		if strings.TrimSpace(layout.SanitizeText(ir.Notice)) != "" {
+			blocks++
+		}
+		if blocks == 0 {
+			return 0
+		}
+		return ir.PaddingTop + blocks + max(0, blocks-1)*ir.RowGap
+	}
+
+	preserveCases := []struct {
+		name string
+		H    int
+		res  int
+		body int
+		ext  bool
+	}{
+		{name: "unbounded_1row_no_ext", H: 0, res: 0, body: 1, ext: false},
+		{name: "H24_1row_no_ext", H: 24, res: 6, body: 1, ext: false},
+		{name: "H24_1row_with_ext", H: 24, res: 6, body: 1, ext: true},
+		{name: "H24_2row_with_ext", H: 24, res: 6, body: 2, ext: true},
+	}
+	for _, tc := range preserveCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ir := makeIR(tc.body)
+			layout.ApplyVerticalBudget(&ir, tc.H, tc.res, tc.ext)
+			if ir.Notice == "" {
+				t.Errorf("%s: Notice was cleared on zero-paddingTop HUD (rows=%d)", tc.name, len(ir.Rows))
+			}
+			if len(ir.Rows) < 1 {
+				t.Errorf("%s: expected at least 1 body row, got %d", tc.name, len(ir.Rows))
+			}
+		})
+	}
+
+	t.Run("short_terminal_H8_res6_1row_with_ext_respects_hardMax", func(t *testing.T) {
+		ir := makeIR(1)
+		layout.ApplyVerticalBudget(&ir, 8, 6, true)
+		if len(ir.Rows) != 1 || ir.Notice != "" {
+			t.Errorf("H=8 res=6 ext=true: got rows=%d notice=%q, want rows=1 notice=\"\"", len(ir.Rows), ir.Notice)
+		}
+		if got := hudHeight(ir) + 1; got > 2 {
+			t.Errorf("H=8 res=6 ext=true: hudHeight+extRows = %d, want <= 2", got)
+		}
+	})
+}

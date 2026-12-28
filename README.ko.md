@@ -76,6 +76,11 @@ Agy의 잔여 비율(`remaining_fraction`) 쿼터를 자동 정규화하여 **`G
 
 지원하는 모든 에이전트는 **각 네이티브 플러그인/패키지 채널**로 설치하거나, 독립 Go 바이너리를 통해 안전하게 연동(`wire`)할 수 있습니다. 기존 서드파티 `statusLine` / `status_line_provider` 설정을 **임의로 덮어쓰지 않으며**, 교체 전 자동 백업하고 `unwire` 시 무손실로 복원합니다.
 
+> **크로스 플랫폼 독립 설치 및 자동 `PATH` 연동**:
+> - **Linux / macOS**: `./scripts/install.sh` (`--no-modify-path` 또는 `AGENT_HUD_NO_MODIFY_PATH=1`로 `PATH` 수정 건너뛰기, `--wire <host>`로 즉시 연동)
+> - **Windows (PowerShell)**: `.\scripts\install.ps1` (`-NoModifyPath` 또는 `AGENT_HUD_NO_MODIFY_PATH=1`로 사용자 `PATH` 수정 건너뛰기, `-Wire <host>`로 즉시 연동)
+> - 두 스크립트 모두 안정 경로(POSIX: `${XDG_DATA_HOME:-~/.local/share}/agent-hud/bin/agent-hud`, Windows: `%LOCALAPPDATA%\agent-hud\data\bin\agent-hud.exe`)에 설치한 뒤 `agent-hud path install`로 사용자 수준 `PATH`를 자동 구성합니다(`agent-hud path uninstall` 또는 `agent-hud uninstall --apply --purge-binary --confirm-purge`로 가역 제거 가능).
+
 ### 1. Claude Code
 
 ```sh
@@ -142,8 +147,16 @@ agent-hud setup
 # 언제든 전체 화면 Config Studio에서 레이아웃/색상/모듈 편집
 agent-hud config
 
-# 설치된 호스트, 연동 상태, 바이너리 경로 및 설정 진단
+# 설치된 호스트, 연동 상태, 관리 PATH 및 캐시된 업데이트 상태 진단 (제로 네트워크)
 agent-hud doctor
+
+# 공식 검증 기반 업데이트 수동 확인 및 적용 (기본은 백그라운드 자동 업데이트, update.mode로 auto/notify/off 전환)
+agent-hud update --check
+agent-hud update
+
+# 사용자 수준 PATH 연동 독립 확인/설치/제거
+agent-hud path status
+agent-hud path install    # 또는: agent-hud path uninstall
 
 # 연동 해제 및 이전 서드파티 상태줄 백업 자동 복원
 agent-hud unwire --host <claude|agy|pi|codex>
@@ -171,7 +184,7 @@ agent-hud unwire --host <claude|agy|pi|codex>
 | **대화형 TUI 도구 모음** | `agent-hud setup`(5단계 Huh v2 마법사), `agent-hud config`(Wide 120 + Narrow 80 + 4 호스트 + UiTree 실시간 미리보기 및 `[a]` 부하 애니메이션을 갖춘 Bubble Tea v2 Config Studio), `agent-hud -p`(단일 키 종료 세션 인스펙터, 1초 자동 갱신 및 `--json`/`--plain` 출력). |
 | **무손실 JSONC & 보안** | `hujson` CST 기반 주석 보존 편집, 배타적 파일 락 + SHA-256 낙관적 락 충돌 감지, 쓰기 전 `.undo.jsonc` 자동 백업, IDE용 JSON Schema(`schemas/config.schema.json`) 제공, 프로젝트 수준 `.agent-hud.jsonc`의 실행형 `customSegments` 원천 차단. |
 | **5개 언어 i18n & CJK 폭 정렬** | `en`, `zh-CN`, `zh-TW`, `ja`, `ko` 전체 카탈로그 내장. UI 언어(`locale`)와 HUD 짧은 라벨(`hudLocale`)을 분리 설정할 수 있으며, `~/.config/agent-hud/locales/*.json` 확장과 `rivo/uniseg` 기반의 정확한 동아시아 문자 폭 계산을 지원합니다. |
-| **제로-의존성 고성능** | 순수 정적 Go 1.27(`CGO_ENABLED=0`, 6개 플랫폼 약 7.1–7.9 MB). `encoding/json/v2` + `jsontext` 스트리밍 기반 고속 JSONL / `UiTree` 핫패스, 바이트 오프셋 증분 커서, 락리스 읽기 전용 Git 프로브로 렌더 핫패스 동기 네트워크 대기 0회를 유지하며 `behavior.offline` / `AGENT_HUD_OFFLINE`으로 완전 오프라인 전환을 지원합니다. |
+| **제로-의존성 고성능 & 자동 업데이트** | 순수 정적 Go 1.27(`CGO_ENABLED=0`, 6개 플랫폼 약 7.1–7.9 MB). `encoding/json/v2` + `jsontext` 스트리밍 기반 고속 JSONL / `UiTree` 핫패스, 바이트 오프셋 증분 커서, 락리스 읽기 전용 Git 프로브로 렌더 핫패스 동기 네트워크 대기 0회를 유지하며 `behavior.offline` / `AGENT_HUD_OFFLINE`으로 완전 오프라인 전환을 지원합니다. 공식 GitHub `checksums.txt` 기반 4단계 검증 무음 자동 업데이트(`update.mode`: `auto` \| `notify` \| `off`, `update.checkIntervalHours`: `1..168`, 기본 `24`)를 내장합니다. |
 
 ### 내장 프리셋 레이아웃 비교
 
@@ -183,13 +196,16 @@ agent-hud unwire --host <claude|agy|pi|codex>
 
 | 명령어 | 설명 |
 | :--- | :--- |
-| `agent-hud setup` | 실시간 미리보기와 안전한 호스트 연동을 제공하는 5단계 설정 마법사 |
+| `agent-hud setup [--no-modify-path]` | 실시간 미리보기, 관리 `PATH` 구성 및 안전한 호스트 연동을 제공하는 5단계 설정 마법사 |
+| `agent-hud init --detect\|--apply [--no-modify-path]` | 헤드리스 `--json` 초기화 감지, 바이너리/`PATH` 구성 및 멱등 호스트 연동 |
+| `agent-hud path <status\|install\|uninstall> [--no-modify-path]` | 크로스 플랫폼 사용자 수준 `PATH` 연동 및 가역 제거 (POSIX 심볼릭 링크+보호 블록, Windows `HKCU\Environment\Path`) |
+| `agent-hud update [--check] [--force] [--offline] [--json]` | 공식 GitHub 4단계 검증 자가 업데이트 (`update.mode` 및 `update.checkIntervalHours` 설정 연동) |
 | `agent-hud config [--project] [--wizard]` | 전체 화면 Config Studio (`get`/`set`/`unset`/`undo`/`reset`/`schema` 스크립트 제어 포함) |
 | `agent-hud inspect` / `agent-hud -p` | 잘림 없는 전체 세션 상세 인스펙터 팝업 (`--sessions`, `--json`, `--plain`) |
 | `agent-hud sync [--target all\|pricing\|quota] [--force] [--json]` | 로컬 가격 카탈로그 및 Agy 할당량 스냅샷 동기화 (`behavior.offline` 또는 `AGENT_HUD_OFFLINE=1` 설정 시 즉시 건너뜀) |
 | `agent-hud preview [--host <h>] [--width <n>]` | 임의의 호스트, 폭, 프리셋, 언어, `--format uitree` 오프라인 미리보기 |
 | `agent-hud wire / unwire --host <h>` | 자동 백업/복원을 포함한 트랜잭션 호스트 연동 및 해제 |
-| `agent-hud doctor [--host all] [--json]` | 호스트 감지, 연동 상태, 바이너리 경로 및 설정 유효성 진단 |
+| `agent-hud doctor [--fix] [--host all] [--json]` | 호스트, 연동, `PATH`, 캐시된 업데이트 상태 제로 네트워크 진단 및 안전한 `--fix` 복구 |
 | `agent-hud render --host <h>` | Claude Code / Agy가 호출하는 핫패스 상태줄 렌더러 |
 | `agent-hud daemon` / `agent-hud mcp` | Pi용 동반 소켓 데몬 및 Codex용 stdio MCP `UiTree` 서버 |
 

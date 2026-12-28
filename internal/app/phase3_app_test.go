@@ -140,7 +140,7 @@ func TestRenderServiceRealWidthPiSlotAndRenderFallbackZeroDiskZeroAppLock(t *tes
 		"context_window": {"context_window_size": 200000, "used_percentage": 40}
 	}`)
 
-	// 1. Real width parity: Claude COLUMNS=104 vs WidthOverride=100 must match geometry (top=1, padL=2, <=98 <= 100).
+	// 1. Real width parity: Claude COLUMNS=104 vs WidthOverride=100 must match geometry (top=0, padL=2, <=98 <= 100).
 	resCols, err := svc.RenderWithMeta(ctx, port.RenderRequest{
 		HostID:       "claude",
 		RawStdin:     claudeStdin,
@@ -165,12 +165,12 @@ func TestRenderServiceRealWidthPiSlotAndRenderFallbackZeroDiskZeroAppLock(t *tes
 		t.Fatalf("COLUMNS=104 and WidthOverride=100 outputs diverged:\nCOLS:\n%q\nOVR:\n%q", string(resCols.Output), string(resOverride.Output))
 	}
 	plain100 := stripPhase3ANSI(string(resCols.Output))
-	lines100 := strings.Split(plain100, "\n")
-	if len(lines100) < 2 || lines100[0] != "" {
-		t.Fatalf("expected top blank line (paddingTop=1), got lines=%q", lines100)
+	lines100 := strings.Split(strings.TrimSuffix(plain100, "\n"), "\n")
+	if len(lines100) < 1 || lines100[0] == "" {
+		t.Fatalf("expected default paddingTop=0 content on first line without leading blank, got lines=%q", lines100)
 	}
-	if !strings.HasPrefix(lines100[1], "  ") {
-		t.Fatalf("expected 2-space left indent, got %q", lines100[1])
+	if !strings.HasPrefix(lines100[0], "  ") {
+		t.Fatalf("expected 2-space left indent, got %q", lines100[0])
 	}
 	for _, l := range lines100 {
 		if w := uniseg.StringWidth(l); w > 98 {
@@ -299,9 +299,9 @@ func TestRenderServiceRealWidthPiSlotAndRenderFallbackZeroDiskZeroAppLock(t *tes
 	if err != nil {
 		t.Fatalf("RenderFallback wsNoSpace: %v", err)
 	}
-	noSpaceLines := strings.Split(stripPhase3ANSI(string(fbNoSpace)), "\n")
-	if len(noSpaceLines) >= 2 && strings.HasPrefix(noSpaceLines[1], "        ") {
-		t.Fatalf("RenderFallback wsNoSpace collided with wsSpace paddingLeft=8: %q", noSpaceLines[1])
+	noSpaceLines := strings.Split(strings.TrimSuffix(stripPhase3ANSI(string(fbNoSpace)), "\n"), "\n")
+	if len(noSpaceLines) < 1 || !strings.HasPrefix(noSpaceLines[0], "  ") || strings.HasPrefix(noSpaceLines[0], "        ") {
+		t.Fatalf("RenderFallback wsNoSpace expected 2-space indent (not wsSpace paddingLeft=8): %q", noSpaceLines)
 	}
 
 	// 5. RenderFallback zero disk IO & zero application lock wait under:
@@ -875,5 +875,157 @@ func TestDoctorServiceSevenSmokeStatesAndFrozenRootUiTreeProtocol(t *testing.T) 
 				t.Fatalf("invalid root %s (%s) must be rejected: err=%v rep=%+v", tc.name, tc.body, err, rep)
 			}
 		})
+	}
+}
+
+func TestDefaultPaddingTopZeroAgyAndClaudeNoLeadingBlankLine(t *testing.T) {
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "cfg")
+	wsDir := filepath.Join(tmp, "ws")
+	for _, d := range []string{cfgDir, wsDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfgStore := jsonc.NewStore(cfgDir)
+	tr, err := i18n.NewEmbedTranslator("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	builder := layout.NewBuilder(tr)
+	ansiEm := ansi.NewEmitter()
+	hosts := map[string]port.HostNormalizer{
+		"agy":    agy.NewNormalizer(),
+		"claude": claude.NewNormalizer(),
+	}
+	renderSvc := app.NewRenderService(hosts, cfgStore, nil, nil, nil, builder, ansiEm, tr)
+	previewSvc := app.NewPreviewService(cfgStore, builder, ansiEm, tr)
+	cfgSvc := app.NewConfigService(cfgStore)
+	ctx := context.Background()
+
+	cases := []struct {
+		host  string
+		stdin string
+	}{
+		{
+			host:  "agy",
+			stdin: `{"cwd":"` + filepath.ToSlash(wsDir) + `","terminal_width":120,"model":{"display_name":"Gemini 4"},"context":{"used_tokens":10000,"max_tokens":1000000,"used_percentage":1}}`,
+		},
+		{
+			host:  "claude",
+			stdin: `{"cwd":"` + filepath.ToSlash(wsDir) + `","model":{"id":"claude-opus-4-6","display_name":"Opus 4.6"},"context_window":{"context_window_size":200000,"used_percentage":40}}`,
+		},
+	}
+
+	for _, tc := range cases {
+		res, err := renderSvc.RenderWithMeta(ctx, port.RenderRequest{
+			HostID:        tc.host,
+			CWD:           wsDir,
+			RawStdin:      []byte(tc.stdin),
+			WidthOverride: 120,
+			SkipSnapshot:  true,
+			ReadOnly:      true,
+		})
+		if err != nil || !res.EmitSucceeded {
+			t.Fatalf("render %s failed: err=%v emitOK=%v", tc.host, err, res.EmitSucceeded)
+		}
+		if strings.HasPrefix(string(res.Output), "\n") {
+			t.Errorf("render %s output unexpectedly starts with leading blank line: %q", tc.host, string(res.Output))
+		}
+		firstLine := strings.Split(stripPhase3ANSI(strings.TrimSuffix(string(res.Output), "\n")), "\n")[0]
+		if strings.TrimSpace(firstLine) == "" {
+			t.Errorf("render %s first line is blank, want statusline body: %q", tc.host, string(res.Output))
+		}
+
+		prevOut, err := previewSvc.Preview(ctx, port.PreviewRequest{
+			HostID: tc.host,
+			CWD:    wsDir,
+			Width:  120,
+		})
+		if err != nil {
+			t.Fatalf("preview %s failed: %v", tc.host, err)
+		}
+		if strings.HasPrefix(string(prevOut), "\n") {
+			t.Errorf("preview %s output unexpectedly starts with leading blank line: %q", tc.host, string(prevOut))
+		}
+		prevFirst := strings.Split(stripPhase3ANSI(strings.TrimSuffix(string(prevOut), "\n")), "\n")[0]
+		if strings.TrimSpace(prevFirst) == "" {
+			t.Errorf("preview %s first line is blank, want statusline body: %q", tc.host, string(prevOut))
+		}
+	}
+
+	gotPadTop, err := cfgSvc.Get("", "layout.paddingTop")
+	if err != nil {
+		t.Fatalf("ConfigService.Get layout.paddingTop: %v", err)
+	}
+	if gotPadTop != "0" {
+		t.Errorf("ConfigService.Get(\"\", \"layout.paddingTop\") = %q, want \"0\"", gotPadTop)
+	}
+}
+
+func TestExplicitPaddingTopStillHonoredAndPiBelowSuppressed(t *testing.T) {
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "cfg")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.jsonc"), []byte(`{"layout":{"paddingTop":1}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgStore := jsonc.NewStore(cfgDir)
+	tr, err := i18n.NewEmbedTranslator("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hosts := map[string]port.HostNormalizer{
+		"agy": agy.NewNormalizer(),
+		"pi":  pi.NewNormalizer(),
+	}
+	svc := app.NewRenderService(hosts, cfgStore, nil, nil, nil, layout.NewBuilder(tr), ansi.NewEmitter(), tr)
+	ctx := context.Background()
+
+	agyStdin := []byte(`{"terminal_width":120,"model":{"display_name":"Gemini 4"},"context":{"used_tokens":10000,"max_tokens":1000000,"used_percentage":1}}`)
+	piFooterStdin := []byte(`{"surface":"footer","terminal_width":120,"model":{"display_name":"Sonnet 4.5"},"context":{"used_tokens":10000,"max_tokens":200000,"used_percentage":5}}`)
+	piBelowStdin := []byte(`{"surface":"below","terminal_width":120,"model":{"display_name":"Sonnet 4.5"},"context":{"used_tokens":10000,"max_tokens":200000,"used_percentage":5}}`)
+
+	resAgy, err := svc.RenderWithMeta(ctx, port.RenderRequest{HostID: "agy", RawStdin: agyStdin, SkipSnapshot: true, ReadOnly: true})
+	if err != nil || !resAgy.EmitSucceeded {
+		t.Fatalf("agy explicit paddingTop=1 failed: err=%v emitOK=%v", err, resAgy.EmitSucceeded)
+	}
+	if !strings.HasPrefix(string(resAgy.Output), "\n") || resAgy.HudNormalHeight != 2 {
+		t.Errorf("agy explicit paddingTop=1: prefixNL=%v HudNormalHeight=%d, want true / 2 (out=%q)",
+			strings.HasPrefix(string(resAgy.Output), "\n"), resAgy.HudNormalHeight, string(resAgy.Output))
+	}
+
+	resPiFooter, err := svc.RenderWithMeta(ctx, port.RenderRequest{HostID: "pi", RawStdin: piFooterStdin, SkipSnapshot: true, ReadOnly: true})
+	if err != nil || !resPiFooter.EmitSucceeded {
+		t.Fatalf("pi footer explicit paddingTop=1 failed: err=%v emitOK=%v", err, resPiFooter.EmitSucceeded)
+	}
+	if !strings.HasPrefix(string(resPiFooter.Output), "\n") || resPiFooter.HudNormalHeight != 2 {
+		t.Errorf("pi footer explicit paddingTop=1: prefixNL=%v HudNormalHeight=%d, want true / 2 (out=%q)",
+			strings.HasPrefix(string(resPiFooter.Output), "\n"), resPiFooter.HudNormalHeight, string(resPiFooter.Output))
+	}
+
+	resPiBelow, err := svc.RenderWithMeta(ctx, port.RenderRequest{HostID: "pi", RawStdin: piBelowStdin, SkipSnapshot: true, ReadOnly: true})
+	if err != nil || !resPiBelow.EmitSucceeded {
+		t.Fatalf("pi below global paddingTop=1 failed: err=%v emitOK=%v", err, resPiBelow.EmitSucceeded)
+	}
+	if strings.HasPrefix(string(resPiBelow.Output), "\n") || resPiBelow.HudNormalHeight != 1 {
+		t.Errorf("pi below without host override should suppress global paddingTop=1: prefixNL=%v HudNormalHeight=%d, want false / 1 (out=%q)",
+			strings.HasPrefix(string(resPiBelow.Output), "\n"), resPiBelow.HudNormalHeight, string(resPiBelow.Output))
+	}
+
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.jsonc"), []byte(`{"layout":{"paddingTop":1},"hostOverrides":{"pi":{"layout":{"paddingTop":1}}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resPiBelowExplicit, err := svc.RenderWithMeta(ctx, port.RenderRequest{HostID: "pi", RawStdin: piBelowStdin, SkipSnapshot: true, ReadOnly: true})
+	if err != nil || !resPiBelowExplicit.EmitSucceeded {
+		t.Fatalf("pi below hostOverride paddingTop=1 failed: err=%v emitOK=%v", err, resPiBelowExplicit.EmitSucceeded)
+	}
+	if !strings.HasPrefix(string(resPiBelowExplicit.Output), "\n") || resPiBelowExplicit.HudNormalHeight != 2 {
+		t.Errorf("pi below hostOverride paddingTop=1: prefixNL=%v HudNormalHeight=%d, want true / 2 (out=%q)",
+			strings.HasPrefix(string(resPiBelowExplicit.Output), "\n"), resPiBelowExplicit.HudNormalHeight, string(resPiBelowExplicit.Output))
 	}
 }

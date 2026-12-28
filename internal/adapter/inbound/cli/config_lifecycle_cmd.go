@@ -764,7 +764,7 @@ func classifyConfigFieldKind(parts []string) targetFieldKind {
 		return kindUnknown
 	}
 	if parts[0] == "hostOverrides" && len(parts) >= 3 {
-		if parts[2] == "hostOverrides" {
+		if parts[2] == "hostOverrides" || parts[2] == "update" {
 			return kindUnknown
 		}
 		return classifyConfigFieldKind(parts[2:])
@@ -875,6 +875,15 @@ func classifyConfigFieldKind(parts []string) targetFieldKind {
 				return kindInt
 			}
 		}
+	case "update":
+		if len(parts) == 2 {
+			switch parts[1] {
+			case "mode":
+				return kindString
+			case "checkIntervalHours":
+				return kindInt
+			}
+		}
 	case "customSegments":
 		if len(parts) == 3 && parts[1] != "" {
 			switch parts[2] {
@@ -924,6 +933,9 @@ func coercePatchASTValue(parts []string, val *hujson.Value, targetProject bool) 
 			return "", fmt.Errorf("null value is not allowed for %q", fieldPath)
 		}
 		if len(raw) > 0 && raw[0] == '"' {
+			if len(parts) == 2 && parts[0] == "update" && parts[1] == "checkIntervalHours" {
+				return "", fmt.Errorf("patch value for %q must be a JSON integer, not a JSON string", fieldPath)
+			}
 			return node.String(), nil
 		}
 		if raw == "true" || raw == "false" {

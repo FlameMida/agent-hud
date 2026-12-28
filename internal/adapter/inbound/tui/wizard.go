@@ -28,14 +28,17 @@ type WizardOptions struct {
 	Locale        string
 	BackupDir     string
 	Env           map[string]string
+	NoModifyPath  bool
 	ReducedMotion bool
 }
 
 // WizardResult reports the outcome of running the Setup Wizard.
 type WizardResult struct {
-	Saved      bool
-	OpenStudio bool
-	WiredHosts []string
+	Saved        bool
+	OpenStudio   bool
+	WiredHosts   []string
+	BinaryResult *port.BinaryInstallResult
+	PathResult   *port.PathConfigReport
 }
 
 // WizardModel embeds a 5-step Huh v2 form inside a Bubble Tea v2 shell featuring
@@ -528,6 +531,40 @@ func (m *WizardModel) handleStep5Submit() tea.Cmd {
 func (m *WizardModel) finalizeAndSave(allowForeignReplace bool) error {
 	m.errMsg = ""
 	m.saveErr = nil
+
+	// Acquire L1a (LOCK_SH) when BinaryInstaller is provided, then install stable binary & managed PATH
+	// (even when zero hosts are selected) before saving global config and wiring hosts.
+	if m.deps.Binary != nil {
+		unlockData, lockErr := m.deps.Binary.AcquireDataSharedLock(m.opts.Env)
+		if lockErr != nil {
+			m.errMsg = lockErr.Error()
+			m.saveErr = lockErr
+			return lockErr
+		}
+		defer unlockData()
+
+		binRes, bErr := m.deps.Binary.InstallToStable(context.Background(), m.deps.Version, m.opts.Env)
+		m.result.BinaryResult = &binRes
+		if bErr != nil {
+			m.errMsg = bErr.Error()
+			m.saveErr = bErr
+			return bErr
+		}
+		if binRes.Action != "skipped" && m.deps.Path != nil {
+			pRep, _ := m.deps.Path.InstallPath(context.Background(), m.opts.Env, port.PathInstallOptions{
+				NoModifyPath: m.opts.NoModifyPath,
+			})
+			m.result.PathResult = &pRep
+			m.result.BinaryResult.PathResult = &pRep
+			m.result.BinaryResult.BinaryStatus = m.deps.Binary.InspectBinary(m.deps.Version, m.opts.Env)
+			if pRep.Reason == "opt_out" {
+				m.result.BinaryResult.PathConfigStatus = "opt_out"
+			} else if pRep.OK && pRep.PathGuidance != "" && m.result.BinaryResult.PathGuidance == "" {
+				m.result.BinaryResult.PathGuidance = pRep.PathGuidance
+			}
+		}
+	}
+
 	draft := m.buildDraftProfile()
 	if m.deps.Config != nil {
 		ed, err := m.deps.Config.LoadEditable(m.opts.CWD, false)

@@ -620,7 +620,7 @@ func ApplyVerticalBudget(ir *LayoutIR, heightBudget, hostReservedLines int, hasV
 	// 1. Zero-height-jump soft limit (only when bodyRows > 0 && (noticeRows > 0 || extRows > 0)).
 	if bodyRows > 0 && (noticeRows > 0 || extRows > 0) {
 		normalHeight := ir.PaddingTop + bodyRows + max(0, bodyRows-1)*ir.RowGap
-		stableMax := max(normalHeight, extRows+1)
+		stableMax := max(normalHeight, 1+noticeRows+extRows)
 		applyLimit(stableMax)
 	}
 

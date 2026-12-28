@@ -1,6 +1,6 @@
 # ADR-0012: 无头 `--json` 生命周期引擎、单源受管 Skill 三态同步与两阶段日志化可恢复卸载
 
-**Status**: Accepted (2026-12-15)
+**Status**: Superseded by [ADR-0013](0013-cross-platform-managed-path-and-silent-self-update.md) (2026-12-25)
 
 *本 ADR 增补 [ADR-0006](0006-charm-v2-tui-optimistic-jsonc-and-session-snapshots.md)（独立终端 TUI 与乐观锁 JSONC）、[ADR-0007](0007-root-embedded-pi-package-and-staged-upgrade.md)（根包单源内嵌 Pi 资产）、[ADR-0008](0008-lightweight-hook-sidecar-and-three-state-ownership.md)（三态归属、原始备份与脱敏分级）、[ADR-0009](0009-domain-swr-decoupled-mcp-deadline-and-verified-self-heal.md)（OS 对端校验 Daemon 关停与安全自愈）及 [ADR-0010](0010-async-background-sync-tiered-pricing-and-reversible-ledger.md)（`CacheDir` 隔离内核 `*.flock` 单飞锁），保留既有六边形依赖边界、`CGO_ENABLED=0` 静态单二进制、非 TTY TUI 退出码 `2`、既有 `unwire` 第三方退出码 `3`、普通升级/`doctor --fix` 的严格版本仲裁红线、MCP 450ms 退出预算与日常 `SweepOrphans` 永久排除 `*.flock` 红线。*
 

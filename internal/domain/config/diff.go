@@ -162,6 +162,12 @@ func diffProfileAt(prefix string, base, draft Profile, inHostOverride bool, out 
 	diffBoolPtr(prefix+"/quota/agyAutoSync", base.Quota.AgyAutoSync, draft.Quota.AgyAutoSync, out)
 	diffOptInt(prefix+"/quota/agySyncCooldownSec", base.Quota.AgySyncCooldownSec, draft.Quota.AgySyncCooldownSec, out)
 
+	// Update (top-level only)
+	if !inHostOverride {
+		diffString(prefix+"/update/mode", base.Update.Mode, draft.Update.Mode, out)
+		diffOptInt(prefix+"/update/checkIntervalHours", base.Update.CheckIntervalHours, draft.Update.CheckIntervalHours, out)
+	}
+
 	// CustomSegments
 	csKeys := sortedUnionKeys(base.CustomSegments, draft.CustomSegments)
 	for _, name := range csKeys {
@@ -381,6 +387,9 @@ func isEmptyProfile(p Profile) bool {
 		}
 	}
 	if p.Quota.AgyAutoSync != nil || p.Quota.AgySyncCooldownSec != nil {
+		return false
+	}
+	if p.Update.Mode != "" || p.Update.CheckIntervalHours != nil {
 		return false
 	}
 	for _, seg := range p.CustomSegments {

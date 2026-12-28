@@ -11,24 +11,45 @@ type SecurityWarning struct {
 }
 
 const (
-	blockedCustomCmdReason        = "workspace .agent-hud.jsonc cannot define or override customSegments executable commands"
-	blockedRelaxOfflineReason     = "workspace .agent-hud.jsonc cannot relax global offline mode"
-	blockedRelaxPricingReason     = "workspace .agent-hud.jsonc cannot re-enable globally disabled pricing.autoRefresh"
-	blockedRelaxAgyAutoSyncReason = "workspace .agent-hud.jsonc cannot re-enable globally disabled quota.agyAutoSync"
+	blockedCustomCmdReason           = "workspace .agent-hud.jsonc cannot define or override customSegments executable commands"
+	blockedRelaxOfflineReason        = "workspace .agent-hud.jsonc cannot relax global offline mode"
+	blockedRelaxPricingReason        = "workspace .agent-hud.jsonc cannot re-enable globally disabled pricing.autoRefresh"
+	blockedRelaxAgyAutoSyncReason    = "workspace .agent-hud.jsonc cannot re-enable globally disabled quota.agyAutoSync"
+	blockedRelaxUpdateModeReason     = "workspace .agent-hud.jsonc cannot relax global update.mode"
+	blockedRelaxUpdateIntervalReason = "workspace .agent-hud.jsonc cannot shorten global update.checkIntervalHours"
 )
 
+func updateModeRank(mode string) int {
+	switch mode {
+	case "off":
+		return 2
+	case "notify":
+		return 1
+	default:
+		return 0
+	}
+}
+
 type globalNetRestrictions struct {
-	offline         bool
-	pricingDisabled bool
-	agyDisabled     bool
+	offline                bool
+	pricingDisabled        bool
+	agyDisabled            bool
+	updateModeRank         int
+	updateIntervalBaseline int
 }
 
 func computeNetRestrictions(root, host Profile) globalNetRestrictions {
 	offline := boolPtrTrue(root.Behavior.Offline) || boolPtrTrue(host.Behavior.Offline)
+	modeRank := updateModeRank(root.UpdateModeValue())
+	if offline {
+		modeRank = 2
+	}
 	return globalNetRestrictions{
-		offline:         offline,
-		pricingDisabled: offline || boolPtrFalse(root.Pricing.AutoRefresh) || boolPtrFalse(host.Pricing.AutoRefresh),
-		agyDisabled:     offline || boolPtrFalse(root.Quota.AgyAutoSync) || boolPtrFalse(host.Quota.AgyAutoSync),
+		offline:                offline,
+		pricingDisabled:        offline || boolPtrFalse(root.Pricing.AutoRefresh) || boolPtrFalse(host.Pricing.AutoRefresh),
+		agyDisabled:            offline || boolPtrFalse(root.Quota.AgyAutoSync) || boolPtrFalse(host.Quota.AgyAutoSync),
+		updateModeRank:         modeRank,
+		updateIntervalBaseline: root.UpdateCheckIntervalHoursValue(),
 	}
 }
 
@@ -128,6 +149,20 @@ func mergeWorkspaceWithRestrictions(global, workspace Profile, hasWorkspaceCusto
 			Reason:     blockedRelaxAgyAutoSyncReason,
 		})
 	}
+	if wsCopy.Update.Mode != "" && updateModeRank(wsCopy.Update.Mode) < restrict.updateModeRank {
+		wsCopy.Update.Mode = ""
+		warnings = append(warnings, SecurityWarning{
+			BlockedKey: keyPrefix + "update.mode",
+			Reason:     blockedRelaxUpdateModeReason,
+		})
+	}
+	if wsCopy.Update.CheckIntervalHours != nil && *wsCopy.Update.CheckIntervalHours < restrict.updateIntervalBaseline {
+		wsCopy.Update.CheckIntervalHours = nil
+		warnings = append(warnings, SecurityWarning{
+			BlockedKey: keyPrefix + "update.checkIntervalHours",
+			Reason:     blockedRelaxUpdateIntervalReason,
+		})
+	}
 
 	// 3. Overlay safe fields.
 	overlayProfileFields(&merged, wsCopy)
@@ -152,9 +187,11 @@ func mergeWorkspaceWithRestrictions(global, workspace Profile, hasWorkspaceCusto
 				existingGlobalHost = *existing
 			}
 			hostRestrict := globalNetRestrictions{
-				offline:         restrict.offline || boolPtrTrue(existingGlobalHost.Behavior.Offline),
-				pricingDisabled: restrict.pricingDisabled || boolPtrTrue(existingGlobalHost.Behavior.Offline) || boolPtrFalse(existingGlobalHost.Pricing.AutoRefresh),
-				agyDisabled:     restrict.agyDisabled || boolPtrTrue(existingGlobalHost.Behavior.Offline) || boolPtrFalse(existingGlobalHost.Quota.AgyAutoSync),
+				offline:                restrict.offline || boolPtrTrue(existingGlobalHost.Behavior.Offline),
+				pricingDisabled:        restrict.pricingDisabled || boolPtrTrue(existingGlobalHost.Behavior.Offline) || boolPtrFalse(existingGlobalHost.Pricing.AutoRefresh),
+				agyDisabled:            restrict.agyDisabled || boolPtrTrue(existingGlobalHost.Behavior.Offline) || boolPtrFalse(existingGlobalHost.Quota.AgyAutoSync),
+				updateModeRank:         restrict.updateModeRank,
+				updateIntervalBaseline: restrict.updateIntervalBaseline,
 			}
 			combined, hostWarns := mergeWorkspaceWithRestrictions(
 				existingGlobalHost,
@@ -292,9 +329,20 @@ func overlayProfileFields(dst *Profile, src Profile) {
 		dst.Behavior.Offline = &v
 	}
 
-	// Pricing & Quota
+	// Pricing, Quota & Update
 	mergePricingSpec(&dst.Pricing, src.Pricing)
 	mergeQuotaSpec(&dst.Quota, src.Quota)
+	mergeUpdateSpec(&dst.Update, src.Update)
+}
+
+func mergeUpdateSpec(dst *UpdateSpec, src UpdateSpec) {
+	if src.Mode != "" {
+		dst.Mode = src.Mode
+	}
+	if src.CheckIntervalHours != nil {
+		v := *src.CheckIntervalHours
+		dst.CheckIntervalHours = &v
+	}
 }
 
 func clonePricingOverrideSpec(src PricingOverrideSpec) PricingOverrideSpec {
@@ -477,6 +525,10 @@ func cloneProfile(p Profile) Profile {
 	if p.Quota.AgySyncCooldownSec != nil {
 		v := *p.Quota.AgySyncCooldownSec
 		out.Quota.AgySyncCooldownSec = &v
+	}
+	if p.Update.CheckIntervalHours != nil {
+		v := *p.Update.CheckIntervalHours
+		out.Update.CheckIntervalHours = &v
 	}
 	if p.CustomSegments != nil {
 		out.CustomSegments = make(map[string]CustomSegmentSpec, len(p.CustomSegments))

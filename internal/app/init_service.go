@@ -18,10 +18,18 @@ var canonicalInitHosts = []string{"claude", "agy", "pi", "codex"}
 type InitService struct {
 	version       string
 	binInstaller  port.BinaryInstaller
+	pathMgr       port.PathConfigurator
 	cfgStore      port.ConfigStore
 	cfgLifecycle  port.ConfigLifecycleUseCase
 	settingsStore port.HostSettingsStore
 	doctorSvc     port.DoctorUseCase
+}
+
+// SetPathConfigurator injects the shared PathConfigurator for automatic managed PATH integration.
+func (s *InitService) SetPathConfigurator(pm port.PathConfigurator) {
+	if s != nil {
+		s.pathMgr = pm
+	}
 }
 
 var _ port.InitUseCase = (*InitService)(nil)
@@ -465,6 +473,21 @@ func (s *InitService) Apply(ctx context.Context, req port.InitApplyRequest) (por
 		if strings.TrimSpace(wiredBinPath) == "" {
 			wiredBinPath = binRes.StablePath
 			rep.Binary.WiredBinaryPath = wiredBinPath
+		}
+
+		// 6b. Integrate managed PATH when binary was installed/updated/up_to_date (skip for .test binary).
+		// Hard I/O errors during PATH integration are non-fatal warnings recorded in rep.Binary.PathResult.
+		if binRes.Action != "skipped" && s.pathMgr != nil {
+			pRep, _ := s.pathMgr.InstallPath(ctx, req.Env, port.PathInstallOptions{
+				NoModifyPath: req.NoModifyPath,
+			})
+			rep.Binary.PathResult = &pRep
+			rep.Binary.BinaryStatus = s.binInstaller.InspectBinary(s.version, req.Env)
+			if pRep.Reason == "opt_out" {
+				rep.Binary.PathConfigStatus = "opt_out"
+			} else if pRep.OK && pRep.PathGuidance != "" && rep.Binary.PathGuidance == "" {
+				rep.Binary.PathGuidance = pRep.PathGuidance
+			}
 		}
 	}
 

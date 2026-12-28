@@ -77,8 +77,8 @@ func TestNormalizeClaudeAndAgyOppositeQuotaAndWidth(t *testing.T) {
 			}
 
 			lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
-			if len(lines) < 2 || lines[0] != "" || strings.TrimSpace(stripANSI(lines[1])) == "" {
-				t.Fatalf("expected default paddingTop=1 leading blank line followed by non-empty rendered line, got %q", out)
+			if len(lines) < 1 || strings.TrimSpace(stripANSI(lines[0])) == "" {
+				t.Fatalf("expected default paddingTop=0 non-empty first rendered line without leading blank, got %q", out)
 			}
 			for i, line := range lines {
 				visible := stripANSI(line)

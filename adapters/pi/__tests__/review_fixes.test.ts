@@ -266,3 +266,57 @@ test("High #3 & Medium #4: DaemonClient disconnect race safety, fork-storm coold
   st.onUiPromptEnd();
   assert.equal((st.toPayload(100) as any).status.state, "ready");
 });
+
+test("T01: resolveAgentHudBinary honors absolute AGENT_HUD_DATA_DIR with trailing space and rejects relative path without HOME fallback", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ahud-datadir-"));
+  try {
+    const trailingDataDir = join(dir, "custom data ");
+    const customBinDir = join(trailingDataDir, "bin");
+    mkdirSync(customBinDir, { recursive: true });
+    const customBin = join(customBinDir, "agent-hud");
+    writeFileSync(customBin, "#!/bin/sh\nexit 0\n");
+    chmodSync(customBin, 0o755);
+
+    const fallbackHome = join(dir, "fallback-home");
+    const fallbackBinDir = join(fallbackHome, ".local", "share", "agent-hud", "bin");
+    mkdirSync(fallbackBinDir, { recursive: true });
+    const fallbackBin = join(fallbackBinDir, "agent-hud");
+    writeFileSync(fallbackBin, "#!/bin/sh\nexit 0\n");
+    chmodSync(fallbackBin, 0o755);
+
+    // Absolute AGENT_HUD_DATA_DIR with trailing space takes precedence and is NOT trimmed.
+    assert.equal(
+      resolveAgentHudBinary(
+        { AGENT_HUD_DATA_DIR: trailingDataDir, HOME: fallbackHome, PATH: "" },
+        dir,
+        "darwin",
+        "arm64",
+      ),
+      customBin,
+    );
+
+    // Relative AGENT_HUD_DATA_DIR MUST fail closed (null), NEVER fall back to HOME/XDG_DATA_HOME.
+    assert.equal(
+      resolveAgentHudBinary(
+        { AGENT_HUD_DATA_DIR: "rel/data", HOME: fallbackHome, XDG_DATA_HOME: join(fallbackHome, ".local", "share"), PATH: "" },
+        dir,
+        "darwin",
+        "arm64",
+      ),
+      null,
+    );
+
+    // Windows drive-relative C:rel MUST also fail closed.
+    assert.equal(
+      resolveAgentHudBinary(
+        { AGENT_HUD_DATA_DIR: "C:rel", LOCALAPPDATA: fallbackHome, HOME: fallbackHome, PATH: "" },
+        dir,
+        "win32",
+        "x64",
+      ),
+      null,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

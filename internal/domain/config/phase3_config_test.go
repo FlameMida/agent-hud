@@ -1,10 +1,12 @@
 package config_test
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 
 	"github.com/FlameMida/agent-hud/internal/domain/config"
+	"github.com/FlameMida/agent-hud/schemas"
 )
 
 func TestBuiltinThemesSixPalettesAndExplicitOverrideMask(t *testing.T) {
@@ -385,5 +387,43 @@ func TestLayoutAndPathValidationMergeDiffZeroPreservation(t *testing.T) {
 	wantHide := []string{"environment", "session"}
 	if !reflect.DeepEqual(base.Layout.Narrow.HideSegments, wantHide) {
 		t.Fatalf("PresetProfile(full).Layout.Narrow.HideSegments = %v, want %v", base.Layout.Narrow.HideSegments, wantHide)
+	}
+}
+
+func TestDefaultPaddingTopZeroAndSchemaDefault(t *testing.T) {
+	if config.DefaultPaddingTop != 0 {
+		t.Errorf("config.DefaultPaddingTop = %d, want 0", config.DefaultPaddingTop)
+	}
+	if got := (config.Profile{}).EffectivePaddingTop(); got != 0 {
+		t.Errorf("Profile{}.EffectivePaddingTop() = %d, want 0", got)
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(schemas.ConfigSchemaJSON, &doc); err != nil {
+		t.Fatalf("unmarshal schemas.ConfigSchemaJSON: %v", err)
+	}
+	defs, ok := doc["$defs"].(map[string]any)
+	if !ok {
+		t.Fatalf("schema missing $defs object")
+	}
+	layoutSpec, ok := defs["layoutSpec"].(map[string]any)
+	if !ok {
+		t.Fatalf("schema missing $defs.layoutSpec object")
+	}
+	props, ok := layoutSpec["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("schema missing $defs.layoutSpec.properties object")
+	}
+	padTop, ok := props["paddingTop"].(map[string]any)
+	if !ok {
+		t.Fatalf("schema missing $defs.layoutSpec.properties.paddingTop object")
+	}
+	defVal, exists := padTop["default"]
+	if !exists {
+		t.Fatalf("schema $defs.layoutSpec.properties.paddingTop missing default")
+	}
+	num, ok := defVal.(float64)
+	if !ok || num != 0 {
+		t.Errorf("schema $defs.layoutSpec.properties.paddingTop.default = %#v, want 0", defVal)
 	}
 }

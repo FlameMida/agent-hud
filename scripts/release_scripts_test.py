@@ -474,6 +474,42 @@ class ReleaseScriptsTest(unittest.TestCase):
             self.assertIn("### Features / 新增功能", hl_text)
             self.assertLess(hl_text.index("### Highlights"), hl_text.index("### Features / 新增功能"))
 
+    def test_verify_manifest_sync_catches_go_version_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = init_temp_repo(pathlib.Path(td))
+            subprocess.check_call(
+                [sys.executable, str(BUMP_SCRIPT), "--repo-root", str(repo), "--apply", "v1.0.0"]
+            )
+            # Baseline synchronized repo passes --verify-sync.
+            subprocess.check_call(
+                [sys.executable, str(BUMP_SCRIPT), "--repo-root", str(repo), "--verify-sync"]
+            )
+
+            # Drift in internal/adapter/inbound/cli/root.go must fail and name the file.
+            cli_root = repo / "internal/adapter/inbound/cli/root.go"
+            orig_cli = cli_root.read_text(encoding="utf-8")
+            cli_root.write_text(orig_cli.replace('"1.0.0"', '"0.0.1"'), encoding="utf-8")
+            proc_cli = subprocess.run(
+                [sys.executable, str(BUMP_SCRIPT), "--repo-root", str(repo), "--verify-sync"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc_cli.returncode, 0, "expected --verify-sync failure on cli/root.go drift")
+            self.assertIn("internal/adapter/inbound/cli/root.go", proc_cli.stdout + proc_cli.stderr)
+            cli_root.write_text(orig_cli, encoding="utf-8")
+
+            # Drift in internal/adapter/inbound/mcp/server.go must fail and name the file.
+            mcp_srv = repo / "internal/adapter/inbound/mcp/server.go"
+            orig_mcp = mcp_srv.read_text(encoding="utf-8")
+            mcp_srv.write_text(orig_mcp.replace('"1.0.0"', '"0.0.1"'), encoding="utf-8")
+            proc_mcp = subprocess.run(
+                [sys.executable, str(BUMP_SCRIPT), "--repo-root", str(repo), "--verify-sync"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc_mcp.returncode, 0, "expected --verify-sync failure on mcp/server.go drift")
+            self.assertIn("internal/adapter/inbound/mcp/server.go", proc_mcp.stdout + proc_mcp.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

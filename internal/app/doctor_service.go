@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/FlameMida/agent-hud/internal/domain/config"
+	"github.com/FlameMida/agent-hud/internal/domain/semver"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
@@ -18,6 +20,7 @@ type DoctorService struct {
 	daemonProber  port.DaemonProber
 	binInspector  port.BinaryInspector
 	binEnv        map[string]string
+	updateState   port.UpdateStateStore
 }
 
 // NewDoctorService constructs a DoctorService consuming port.HostSettingsStore directly.
@@ -39,6 +42,11 @@ func (s *DoctorService) SetDaemonProber(p port.DaemonProber) {
 func (s *DoctorService) SetBinaryInspector(inspector port.BinaryInspector, env map[string]string) {
 	s.binInspector = inspector
 	s.binEnv = env
+}
+
+// SetUpdateStateStore injects a read-only cached update state store for zero-network diagnostics.
+func (s *DoctorService) SetUpdateStateStore(store port.UpdateStateStore) {
+	s.updateState = store
 }
 
 // Diagnose runs diagnostic checks for the given hostFilter ("claude", "agy", "pi", "codex", or "all") and workspace cwd.
@@ -69,13 +77,47 @@ func (s *DoctorService) Diagnose(ctx context.Context, hostFilter string, cwd str
 	}
 
 	// 1. Validate configuration & capture any workspace security warnings.
+	var effectiveProfile config.Profile
+	var cfgLoadErr error
 	if s.cfgStore != nil {
-		_, warnings, err := s.cfgStore.LoadEffective(cwd, "")
+		prof, warnings, err := s.cfgStore.LoadEffective(cwd, "")
+		effectiveProfile = prof
+		cfgLoadErr = err
 		if err != nil {
 			report.ConfigValid = false
 			report.ConfigError = err.Error()
 		}
 		report.SecurityWarnings = warnings
+	}
+
+	// 1b. Read-only cached self-update summary (strictly zero network and zero disk writes).
+	if s.updateState != nil {
+		policyHost := ""
+		if filter != "all" {
+			policyHost = filter
+		}
+		netPolicy := config.ResolveEffectiveNetworkPolicy(effectiveProfile, config.Profile{}, policyHost, s.binEnv, false, cfgLoadErr)
+		st, hasSt := s.updateState.LoadState()
+		latest := strings.TrimSpace(st.LatestVersion)
+		updateAvailable := false
+		if hasSt && latest != "" {
+			if cmp, ok := semver.Compare(s.version, latest); ok && cmp < 0 {
+				updateAvailable = true
+			}
+		}
+		uc := port.UpdateCheck{
+			Mode:            netPolicy.UpdateMode,
+			Offline:         netPolicy.Offline,
+			CurrentVersion:  s.version,
+			LatestVersion:   latest,
+			UpdateAvailable: updateAvailable,
+			LastCheckUnix:   st.LastCheckUnix,
+			NextAllowedUnix: st.NextAllowedUnix,
+			LastAction:      st.LastAction,
+			LastReason:      st.LastReason,
+			LastError:       st.LastError,
+		}
+		report.Update = &uc
 	}
 
 	// 2. Inspect host wiring via port.HostSettingsStore.

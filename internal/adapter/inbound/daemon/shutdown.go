@@ -11,11 +11,11 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
+	"github.com/FlameMida/agent-hud/internal/domain/semver"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
@@ -787,81 +787,10 @@ func waitForDaemonExit(ctx context.Context, sock, lockDir string) bool {
 	return false
 }
 
-// CompareSemver parses strict major.minor.patch[-prerelease] versions (optional leading 'v').
+// CompareSemver parses strict major.minor.patch[-prerelease] versions (optional leading 'v') via domain semver.
 // Returns (-1, true) if a < b, (0, true) if a == b, (1, true) if a > b, or (0, false) if either is non-semver (e.g. "dev").
 func CompareSemver(a, b string) (int, bool) {
-	va, okA := parseStrictSemver(a)
-	vb, okB := parseStrictSemver(b)
-	if !okA || !okB {
-		return 0, false
-	}
-	if va.major != vb.major {
-		return cmpInt(va.major, vb.major), true
-	}
-	if va.minor != vb.minor {
-		return cmpInt(va.minor, vb.minor), true
-	}
-	if va.patch != vb.patch {
-		return cmpInt(va.patch, vb.patch), true
-	}
-	if va.pre == vb.pre {
-		return 0, true
-	}
-	// Release > prerelease per SemVer 2.0.0.
-	if va.pre == "" {
-		return 1, true
-	}
-	if vb.pre == "" {
-		return -1, true
-	}
-	if va.pre < vb.pre {
-		return -1, true
-	}
-	return 1, true
-}
-
-type semver struct {
-	major int
-	minor int
-	patch int
-	pre   string
-}
-
-func parseStrictSemver(raw string) (semver, bool) {
-	s := strings.TrimSpace(raw)
-	s = strings.TrimPrefix(s, "v")
-	if s == "" {
-		return semver{}, false
-	}
-	if plus := strings.IndexByte(s, '+'); plus >= 0 {
-		s = s[:plus]
-	}
-	var pre string
-	if dash := strings.IndexByte(s, '-'); dash >= 0 {
-		pre = s[dash+1:]
-		s = s[:dash]
-	}
-	parts := strings.Split(s, ".")
-	if len(parts) != 3 {
-		return semver{}, false
-	}
-	maj, err1 := strconv.Atoi(parts[0])
-	min, err2 := strconv.Atoi(parts[1])
-	pat, err3 := strconv.Atoi(parts[2])
-	if err1 != nil || err2 != nil || err3 != nil || maj < 0 || min < 0 || pat < 0 {
-		return semver{}, false
-	}
-	return semver{major: maj, minor: min, patch: pat, pre: pre}, true
-}
-
-func cmpInt(a, b int) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
+	return semver.Compare(a, b)
 }
 
 func isAgentHUDBinaryPath(p string) bool {

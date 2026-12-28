@@ -12,6 +12,9 @@ import (
 
 // Deps bundles application-layer ports consumed by TUI models.
 type Deps struct {
+	Version    string
+	Binary     port.BinaryInstaller
+	Path       port.PathConfigurator
 	Config     port.ConfigUseCase
 	Preview    port.PreviewUseCase
 	Doctor     port.DoctorUseCase

@@ -2,7 +2,6 @@ package sync
 
 import (
 	"errors"
-	"os"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -13,29 +12,50 @@ import (
 var reAllowedScopeToken = regexp.MustCompile(`^agy(-[0-9a-f]{12})?$`)
 
 // BackgroundTrigger spawns detached one-shot `agent-hud sync` child processes without blocking render.
+// It binds startup TrustedExecutableIdentity (Lstat + SameFile + SHA-256) and re-verifies before exec.
 // Argv strictly passes single target ("quota" or "pricing", never "all"), --cwd, --host, optional
 // CLI explicit --config, and opaque truncated scope token (never email, credentials, or full hash).
 type BackgroundTrigger struct {
-	binPath string
-	env     map[string]string
+	identity   *TrustedExecutableIdentity
+	disabled   bool
+	captureErr error
+	env        map[string]string
 }
 
-// NewBackgroundTrigger creates a detached background sync trigger.
+// NewBackgroundTrigger creates a detached background sync trigger bound to binPath.
+// Passing an empty path silently disables background sync spawning (e.g. under go test).
 func NewBackgroundTrigger(binPath string, env map[string]string) *BackgroundTrigger {
+	if strings.TrimSpace(binPath) == "" {
+		return &BackgroundTrigger{
+			disabled: true,
+			env:      env,
+		}
+	}
+	id, err := CaptureTrustedExecutable(binPath)
 	return &BackgroundTrigger{
-		binPath: binPath,
-		env:     env,
+		identity:   id,
+		captureErr: err,
+		env:        env,
 	}
 }
 
-// Trigger launches a detached one-shot `agent-hud sync` process and returns immediately.
+// Trigger verifies executable identity/SHA-256 and launches a detached one-shot `agent-hud sync` process.
 func (t *BackgroundTrigger) Trigger(req port.BackgroundSyncRequest) error {
-	if t == nil || strings.TrimSpace(t.binPath) == "" {
+	if t == nil || t.disabled {
 		return nil
+	}
+	if t.captureErr != nil {
+		return t.captureErr
+	}
+	if t.identity == nil {
+		return ErrUntrustedExecutable
 	}
 	target := strings.ToLower(strings.TrimSpace(req.Target))
 	if target != "quota" && target != "pricing" {
 		return errors.New("background sync requires explicit single target (quota or pricing)")
+	}
+	if err := t.identity.VerifyBeforeExec(); err != nil {
+		return err
 	}
 
 	args := []string{"sync", "--target", target, "--background"}
@@ -58,16 +78,8 @@ func (t *BackgroundTrigger) Trigger(req port.BackgroundSyncRequest) error {
 		args = append(args, "--config", strings.TrimSpace(req.ConfigPath))
 	}
 
-	cmd := exec.Command(t.binPath, args...)
-	if len(t.env) > 0 {
-		envList := make([]string, 0, len(t.env))
-		for k, v := range t.env {
-			envList = append(envList, k+"="+v)
-		}
-		cmd.Env = envList
-	} else {
-		cmd.Env = os.Environ()
-	}
+	cmd := exec.Command(t.identity.AbsPath(), args...)
+	cmd.Env = buildChildEnv(t.env)
 	cmd.Stdin = nil
 	cmd.Stdout = nil
 	cmd.Stderr = nil
@@ -78,6 +90,11 @@ func (t *BackgroundTrigger) Trigger(req port.BackgroundSyncRequest) error {
 	}
 	reapDetachedAsync(cmd)
 	return nil
+}
+
+// Disabled reports whether background sync spawning is intentionally disabled (empty exe path).
+func (t *BackgroundTrigger) Disabled() bool {
+	return t == nil || t.disabled
 }
 
 var _ port.BackgroundSyncTrigger = (*BackgroundTrigger)(nil)

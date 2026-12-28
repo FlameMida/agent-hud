@@ -9,11 +9,14 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
 
+	agenthud "github.com/FlameMida/agent-hud"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
+	"github.com/FlameMida/agent-hud/internal/domain/semver"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
@@ -52,6 +55,11 @@ func EnsureEmbeddedPiPackage(dataDir string, fsys fs.FS, version string) (pkgDir
 	}
 	defer unlockData()
 
+	return ensureEmbeddedPiPackageLocked(dataDir, fsys, version)
+}
+
+// ensureEmbeddedPiPackageLocked assumes caller already holds L1a (lifecycle-data.flock LOCK_SH).
+func ensureEmbeddedPiPackageLocked(dataDir string, fsys fs.FS, version string) (pkgDir string, updated bool, err error) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return "", false, fmt.Errorf("create data dir %s: %w", dataDir, err)
 	}
@@ -322,4 +330,111 @@ func verifyPiPackageDir(pkgDir, version string, expectedDigests map[string]strin
 		}
 	}
 	return true
+}
+
+// EnsureManagedPiPackageForUpdate refreshes an ALREADY-INSTALLED managed Pi package under
+// L1a (SH) -> L1b (SH) -> bin/agent-hud-publish.flock -> pi-package.lock with stable binary
+// identity verification and strict no-downgrade protection.
+func (s *JSONSettingsStore) EnsureManagedPiPackageForUpdate(expected port.ExpectedBinaryIdentity) (port.PostApplyAction, error) {
+	act := port.PostApplyAction{ID: "pi.package"}
+	dd := paths.DataDir(s.env)
+	if strings.TrimSpace(dd) == "" {
+		act.Status = "skipped"
+		act.Message = "data_dir_empty"
+		return act, nil
+	}
+	binDir := filepath.Join(dd, "bin")
+
+	// Strict lock order: L1a SH -> L1b SH -> publish.flock EX -> pi-package.lock.
+	unlockData, acqData, err := paths.TryAcquireSharedLock(filepath.Join(dd, "lifecycle-data.flock"))
+	if err != nil {
+		act.Status = "failed"
+		act.Message = err.Error()
+		return act, err
+	}
+	if !acqData {
+		act.Status = "failed"
+		act.Message = port.ErrUninstallInProgress.Error()
+		return act, port.ErrUninstallInProgress
+	}
+	defer unlockData()
+
+	unlockBin, acqBin, err := paths.TryAcquireSharedLock(filepath.Join(binDir, "lifecycle-binary.flock"))
+	if err != nil {
+		act.Status = "failed"
+		act.Message = err.Error()
+		return act, err
+	}
+	if !acqBin {
+		act.Status = "failed"
+		act.Message = port.ErrUninstallInProgress.Error()
+		return act, port.ErrUninstallInProgress
+	}
+	defer unlockBin()
+
+	unlockPub, pubErr := paths.AcquirePublishLock(binDir, 2*time.Second)
+	if pubErr != nil {
+		act.Status = "failed"
+		act.Message = pubErr.Error()
+		return act, pubErr
+	}
+	defer unlockPub()
+
+	match, vErr := paths.VerifyStableBinaryIdentityLocked(binDir, runtime.GOOS, expected.SHA256)
+	if vErr != nil {
+		act.Status = "failed"
+		act.Message = vErr.Error()
+		return act, vErr
+	}
+	if !match {
+		act.Status = "skipped"
+		act.Message = "superseded"
+		return act, nil
+	}
+
+	pkgDir := filepath.Join(dd, piPackageDirName)
+	prevDir := filepath.Join(dd, piPackageDirName+".prev")
+	_, pkgStatErr := os.Lstat(pkgDir)
+	_, prevStatErr := os.Lstat(prevDir)
+	if errors.Is(pkgStatErr, os.ErrNotExist) && errors.Is(prevStatErr, os.ErrNotExist) {
+		act.Status = "skipped"
+		act.Message = "not_installed"
+		return act, nil
+	}
+	act.Target = pkgDir
+
+	// Never downgrade an already-newer managed pi-package manifest!
+	if rawM, rErr := os.ReadFile(filepath.Join(pkgDir, piManifestFile)); rErr == nil {
+		var m piPackageManifest
+		if json.Unmarshal(rawM, &m) == nil && strings.TrimSpace(m.BinaryVersion) != "" && strings.TrimSpace(expected.Version) != "" {
+			if cmp, ok := semver.Compare(m.BinaryVersion, expected.Version); ok && cmp > 0 {
+				act.Status = "skipped"
+				act.Message = "newer_version_preserved"
+				return act, nil
+			}
+		}
+	}
+
+	fsys := s.piPackageFS
+	if fsys == nil {
+		fsys = agenthud.PiPackageFS
+	}
+	ver := expected.Version
+	if strings.TrimSpace(ver) == "" {
+		ver = s.binaryVersion
+	}
+	_, updated, err := ensureEmbeddedPiPackageLocked(dd, fsys, ver)
+	if err != nil {
+		act.Status = "failed"
+		act.Message = err.Error()
+		return act, err
+	}
+	if updated {
+		act.Status = "fixed"
+		act.Message = "updated"
+	} else {
+		act.Status = "skipped"
+		act.Message = "up_to_date"
+	}
+	return act, nil
 }

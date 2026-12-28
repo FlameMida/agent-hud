@@ -78,6 +78,11 @@ func uRunCLI(runner *cli.Runner, env map[string]string, args ...string) (int, st
 
 func uInstallManagedBinary(t *testing.T, env map[string]string, body string) string {
 	t.Helper()
+	return uInstallManagedBinaryWithGen(t, env, body, "1111111111111111")
+}
+
+func uInstallManagedBinaryWithGen(t *testing.T, env map[string]string, body, publishGenID string) string {
+	t.Helper()
 	binPath := paths.StableBinaryPath(env)
 	uWriteFile(t, binPath, body, 0o755)
 	meta, _ := json.Marshal(paths.ManagedBinaryMetadata{
@@ -85,9 +90,22 @@ func uInstallManagedBinary(t *testing.T, env map[string]string, body string) str
 		BinaryName:      filepath.Base(binPath),
 		SHA256:          uSHA(body),
 		InstalledAtUnix: time.Now().Unix(),
+		PublishGenID:    publishGenID,
 	})
 	uWriteFile(t, filepath.Join(filepath.Dir(binPath), ".agent-hud-managed.json"), string(meta), 0o600)
 	return binPath
+}
+
+func newUninstallTestRunner(env map[string]string, extraOpts ...cli.RunnerOption) *cli.Runner {
+	memWin := paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ)
+	opts := []cli.RunnerOption{
+		cli.WithPathOptions(
+			paths.WithWinEnvPathStore(memWin),
+			paths.WithDisallowRealWindowsRegistry(),
+		),
+	}
+	opts = append(opts, extraOpts...)
+	return cli.NewDefaultRunnerWithOptions(env, opts...)
 }
 
 func uDeadPID(t *testing.T) int {
@@ -990,4 +1008,496 @@ func TestCLIUninstallApplyResumeRunIDGuardReceiptIsolationCrossCacheMCPAndPreser
 			t.Fatalf("binary removed despite readonly claude dir failure")
 		}
 	})
+}
+
+func TestUninstallPurgeBinary_DualCheckpointReinstallSameSHAGuardAndPreservedPaths(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink & zshrc uninstall integration test runs on Unix")
+	}
+
+	// Scenario A: stable binary + managed symlink + dead orphan .upd + ~/.zshrc block -> zero lock self-conflict cleanup;
+	// live PID .upd fails; third-party replaced symlink returns done and appears in steps[].preservedPaths.
+	t.Run("scenario_A_clean_and_foreign_symlink_preserved_paths", func(t *testing.T) {
+		env, root := uninstallTestEnv(t)
+		env["SHELL"] = "/bin/zsh"
+		stableBin := uInstallManagedBinaryWithGen(t, env, "#!/bin/sh\necho 'agent-hud 2.0.3'\n", "aaaaaaaaaaaaaaaa")
+		zshrc := filepath.Join(root, ".zshrc")
+		uWriteFile(t, zshrc, "# my zshrc\n", 0o600)
+
+		pm := paths.NewPathManager(paths.WithWinEnvPathStore(paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ)), paths.WithDisallowRealWindowsRegistry())
+		if _, err := pm.InstallPath(context.Background(), env, port.PathInstallOptions{}); err != nil {
+			t.Fatalf("InstallPath: %v", err)
+		}
+		deadPID := uDeadPID(t)
+		deadUpd := filepath.Join(filepath.Dir(stableBin), fmt.Sprintf(".agent-hud.upd.%d.%d.1234", time.Now().Unix()-120, deadPID))
+		uWriteFile(t, deadUpd, "dead-stage", 0o600)
+
+		// Replace managed symlink with third-party symlink -> must appear in steps[].preservedPaths!
+		symPath := filepath.Join(root, ".local", "bin", "agent-hud")
+		foreignBin := filepath.Join(root, "foreign-agent-hud")
+		uWriteFile(t, foreignBin, "foreign", 0o755)
+		_ = os.Remove(symPath)
+		if err := os.Symlink(foreignBin, symPath); err != nil {
+			t.Fatal(err)
+		}
+
+		// Live PID .upd blocks purge.binary with exit 1!
+		liveUpd := filepath.Join(filepath.Dir(stableBin), fmt.Sprintf(".agent-hud.upd.%d.%d.9999", time.Now().Unix(), os.Getpid()))
+		uWriteFile(t, liveUpd, "live-stage", 0o600)
+		runner := newUninstallTestRunner(env)
+		if code, out, _ := uRunCLI(runner, env, "uninstall", "--apply", "--purge-binary", "--confirm-purge", "--json"); code != 1 {
+			t.Fatalf("live .upd should fail purge.binary: code=%d out=%s", code, out)
+		}
+		_ = os.Remove(liveUpd)
+		_ = paths.NewUninstallCleaner(env, paths.WithUninstallPathConfigurator(pm)).RemoveJournal()
+
+		// Now run clean uninstall --purge-binary -> exit 0, deadUpd/binary/meta/zshrc-block cleaned, foreign symlink in preservedPaths!
+		code, out, stderr := uRunCLI(runner, env, "uninstall", "--apply", "--purge-binary", "--confirm-purge", "--json")
+		if code != 0 {
+			t.Fatalf("clean purge.binary failed: code=%d stderr=%s out=%s", code, stderr, out)
+		}
+		var rep port.UninstallReport
+		if err := json.Unmarshal([]byte(out), &rep); err != nil {
+			t.Fatalf("unmarshal report: %v\n%s", err, out)
+		}
+		if _, err := os.Lstat(stableBin); !os.IsNotExist(err) {
+			t.Fatalf("stable binary not removed")
+		}
+		if _, err := os.Lstat(deadUpd); !os.IsNotExist(err) {
+			t.Fatalf("dead orphan .upd not removed")
+		}
+		zAfter, _ := os.ReadFile(zshrc)
+		if strings.Contains(string(zAfter), "# >>> agent-hud >>>") || !strings.Contains(string(zAfter), "# my zshrc") {
+			t.Fatalf("unexpected .zshrc after uninstall: %q", string(zAfter))
+		}
+		foundPreserved := false
+		for _, st := range rep.Steps {
+			if st.ID == "purge.binary" {
+				for _, pp := range st.PreservedPaths {
+					if strings.Contains(pp, "agent-hud") && strings.Contains(pp, ".local") {
+						foundPreserved = true
+					}
+				}
+			}
+		}
+		if !foundPreserved {
+			t.Fatalf("expected foreign symlink in purge.binary steps[].preservedPaths, got report=%+v", rep.Steps)
+		}
+	})
+
+	// Scenario B: binary deleted via dual checkpoint, PATH hard I/O error fails (exit 1, BinaryRemoved=true),
+	// switch SHELL=/bin/bash and --resume -> NO resume_target_drift, cleans remaining artifacts, merges historical affectedPaths!
+	t.Run("scenario_B_binary_removed_then_path_io_fail_resume_across_shell_change", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("requires non-root permissions for chmod")
+		}
+		env, root := uninstallTestEnv(t)
+		zdot := filepath.Join(root, "zdot")
+		_ = os.MkdirAll(zdot, 0o700)
+		env["SHELL"] = "/bin/zsh"
+		env["ZDOTDIR"] = zdot
+		stableBin := uInstallManagedBinaryWithGen(t, env, "#!/bin/sh\necho 'agent-hud 2.0.3'\n", "bbbbbbbbbbbbbbbb")
+		zshrc := filepath.Join(zdot, ".zshrc")
+		uWriteFile(t, zshrc, "# keep\n", 0o600)
+		pm := paths.NewPathManager(paths.WithWinEnvPathStore(paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ)), paths.WithDisallowRealWindowsRegistry())
+		if _, err := pm.InstallPath(context.Background(), env, port.PathInstallOptions{}); err != nil {
+			t.Fatalf("InstallPath: %v", err)
+		}
+		// Make ZDOTDIR read-only so writing temp rc next to .zshrc fails with EACCES AFTER binary is removed!
+		if err := os.Chmod(zdot, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(zdot, 0o700) })
+
+		runner := newUninstallTestRunner(env)
+		code1, out1, _ := uRunCLI(runner, env, "uninstall", "--apply", "--purge-binary", "--confirm-purge", "--json")
+		_ = os.Chmod(zdot, 0o700)
+		if code1 != 1 {
+			t.Fatalf("expected exit 1 on PATH hard I/O error: code=%d out=%s", code1, out1)
+		}
+		// Binary was deleted and journal retains BinaryRemoved=true!
+		if _, err := os.Lstat(stableBin); !os.IsNotExist(err) {
+			t.Fatalf("expected binary deleted before PATH error")
+		}
+		j, ok, err := paths.NewUninstallCleaner(env).LoadJournal()
+		if err != nil || !ok {
+			t.Fatalf("expected journal retained after PATH I/O error: ok=%v err=%v", ok, err)
+		}
+		binStepRemoved := false
+		for _, st := range j.Steps {
+			if st.ID == "purge.binary" && st.BinaryRemoved && st.BinaryDeleteAttempted {
+				binStepRemoved = true
+			}
+		}
+		if !binStepRemoved {
+			t.Fatalf("expected BinaryDeleteAttempted=true & BinaryRemoved=true in journal, got %+v", j.Steps)
+		}
+
+		// Switch SHELL=/bin/bash and --resume -> must NOT report resume_target_drift!
+		env["SHELL"] = "/bin/bash"
+		runner2 := newUninstallTestRunner(env)
+		code2, out2, stderr2 := uRunCLI(runner2, env, "uninstall", "--apply", "--resume", "--confirm-purge", "--json")
+		if code2 != 0 {
+			t.Fatalf("resume after SHELL change failed: code=%d stderr=%s out=%s", code2, stderr2, out2)
+		}
+		var rep2 port.UninstallReport
+		_ = json.Unmarshal([]byte(out2), &rep2)
+		mergedBinPath := false
+		for _, st := range rep2.Steps {
+			if st.ID == "purge.binary" {
+				for _, ap := range st.AffectedPaths {
+					if strings.HasSuffix(ap, "/agent-hud") && strings.Contains(ap, "/data/") {
+						mergedBinPath = true
+					}
+				}
+			}
+		}
+		if !mergedBinPath {
+			t.Fatalf("expected historical deleted binary path merged into resume affectedPaths, got %+v", rep2.Steps)
+		}
+		if z2, _ := os.ReadFile(zshrc); strings.Contains(string(z2), "# >>> agent-hud >>>") {
+			t.Fatalf("expected .zshrc managed block removed on resume, got %q", string(z2))
+		}
+	})
+
+	// Scenarios C6, C7, C8a, C8b end-to-end CLI verification!
+	t.Run("scenario_C6_real_legacy_v1_journal_preserves_reinstalled_binary_and_resumes_cache", func(t *testing.T) {
+		env, root := uninstallTestEnv(t)
+		cacheDir := paths.CacheDir(env)
+		dataDir := paths.DataDir(env)
+		cfgDir := paths.ConfigDir(env)
+		uWriteFile(t, filepath.Join(cacheDir, "pricing-catalog.json"), `{}`, 0o600)
+		uWriteFile(t, filepath.Join(cacheDir, "update-stage", ".stage-99999999-1700000000-aabbccdd.bin"), "stale", 0o600)
+		stableBin := uInstallManagedBinaryWithGen(t, env, "reinstalled-v2", "cccccccccccccccc")
+		// Also create an unfrozen managed symlink to prove C6 NEVER infers/deletes unfrozen PATH!
+		symPath := filepath.Join(root, ".local", "bin", "agent-hud")
+		_ = os.MkdirAll(filepath.Dir(symPath), 0o700)
+		_ = os.Symlink(stableBin, symPath)
+
+		canonData, _ := paths.ResolveCanonicalTarget(dataDir)
+		canonCache, _ := paths.ResolveCanonicalTarget(cacheDir)
+		canonCfg, _ := paths.ResolveCanonicalTarget(cfgDir)
+		canonBin, _ := paths.ResolveCanonicalTarget(stableBin)
+		canonPi, _ := paths.ResolveCanonicalTarget(filepath.Join(dataDir, "pi-package"))
+		canonSock, _ := paths.ResolveCanonicalTarget(paths.RuntimeSocketPath(env))
+
+		// Collect authentic legacy HEAD v1 host targets (without any new T04 freeze/checkpoint/updateStageDir fields!).
+		hsStore := settings.NewJSONSettingsStore(settings.WithEnv(env))
+		hostSettings := map[string]string{}
+		resolvedSettings := map[string]string{}
+		hostHooks := map[string]string{}
+		resolvedHooks := map[string]string{}
+		hostSkills := map[string]string{}
+		for _, h := range []string{"claude", "agy", "pi", "codex"} {
+			dep, _ := hsStore.InspectHostDependencies(h)
+			hostSettings[h] = dep.SettingsPath
+			resolvedSettings[h] = dep.ResolvedSettingsTarget
+			hostHooks[h] = dep.HooksPath
+			resolvedHooks[h] = dep.ResolvedHooksTarget
+			hostSkills[h] = dep.SkillPath
+		}
+		hsJSON, _ := json.Marshal(hostSettings)
+		rsJSON, _ := json.Marshal(resolvedSettings)
+		hhJSON, _ := json.Marshal(hostHooks)
+		rhJSON, _ := json.Marshal(resolvedHooks)
+		hkJSON, _ := json.Marshal(hostSkills)
+
+		// Authentic legacy HEAD v1 uninstall-journal.json (zero new freeze/checkpoint/updateStageDir fields!).
+		rawV1Journal := fmt.Sprintf(`{
+  "schemaVersion": 1,
+  "runId": "0123456789abcdef0123456789abcdef",
+  "startedAtUnix": 1700000000,
+  "updatedAtUnix": 1700000000,
+  "request": {
+    "hosts": ["claude", "agy", "pi", "codex"],
+    "purgeCache": true,
+    "purgeConfig": false,
+    "purgePiPackage": false,
+    "purgeBinary": true,
+    "purgeAll": false,
+    "resolvedTargets": {
+      "configDir": %q,
+      "cacheDir": %q,
+      "dataDir": %q,
+      "stableBinaryPath": %q,
+      "socketPath": %q,
+      "piPackageDir": %q,
+      "hostSettings": %s,
+      "resolvedHostSettingsTargets": %s,
+      "hostHooks": %s,
+      "resolvedHostHooksTargets": %s,
+      "hostSkills": %s
+    }
+  },
+  "steps": [
+    {"id": "host.claude", "phase": "phase_a", "target": "claude", "status": "done", "affectedPaths": [], "expectedRestoredSources": []},
+    {"id": "host.agy", "phase": "phase_a", "target": "agy", "status": "done", "affectedPaths": [], "expectedRestoredSources": []},
+    {"id": "host.pi", "phase": "phase_a", "target": "pi", "status": "done", "affectedPaths": [], "expectedRestoredSources": []},
+    {"id": "host.codex", "phase": "phase_a", "target": "codex", "status": "done", "affectedPaths": [], "expectedRestoredSources": []},
+    {"id": "daemon.shutdown", "phase": "phase_a", "target": "daemon", "status": "skipped", "affectedPaths": [], "expectedRestoredSources": []},
+    {"id": "purge.cache", "phase": "phase_b", "target": "cache", "status": "pending", "affectedPaths": [], "expectedRestoredSources": []},
+    {"id": "purge.binary", "phase": "phase_b", "target": "binary", "status": "pending", "affectedPaths": [], "expectedRestoredSources": []}
+  ]
+}`, canonCfg, canonCache, canonData, canonBin, canonSock, canonPi, hsJSON, rsJSON, hhJSON, rhJSON, hkJSON)
+		uWriteFile(t, filepath.Join(dataDir, "uninstall-journal.json"), rawV1Journal, 0o600)
+
+		runner := newUninstallTestRunner(env)
+		code, out, stderr := uRunCLI(runner, env, "uninstall", "--apply", "--resume", "--confirm-purge", "--json")
+		if code != 0 {
+			t.Fatalf("C6 legacy v1 resume failed: code=%d stderr=%s out=%s", code, stderr, out)
+		}
+		var rep port.UninstallReport
+		_ = json.Unmarshal([]byte(out), &rep)
+		st := map[string]port.UninstallStepResult{}
+		for _, s := range rep.Steps {
+			st[s.ID] = s
+		}
+		if st["purge.cache"].Status != "done" {
+			t.Fatalf("C6 expected purge.cache=done, got %+v", st["purge.cache"])
+		}
+		if st["purge.binary"].Status != "manual_required" || !strings.Contains(st["purge.binary"].Message, "target_reinstalled") {
+			t.Fatalf("C6 expected purge.binary manual_required (target_reinstalled), got %+v", st["purge.binary"])
+		}
+		if _, err := os.Lstat(stableBin); err != nil {
+			t.Fatalf("C6 deleted reinstalled binary!")
+		}
+		if _, err := os.Lstat(symPath); err != nil {
+			t.Fatalf("C6 inferred/deleted unfrozen symlink!")
+		}
+	})
+
+	t.Run("scenario_C8a_and_C8b_legacy_dead_lock_invalidation_and_tx_priority", func(t *testing.T) {
+		// C8a: legacy dead lock + G1 metadata (no tx) -> SweepOrphans persists G1 in invalidated-gen -> --resume returns manual_required (target_reinstalled).
+		env, _ := uninstallTestEnv(t)
+		stableBin := uInstallManagedBinaryWithGen(t, env, "same-sha-body", "1111111111111111")
+		binDir := filepath.Dir(stableBin)
+		deadPID := uDeadPID(t)
+
+		// Interrupt Phase A to produce a real frozen journal with G1!
+		claudeDir := env["CLAUDE_CONFIG_DIR"]
+		uWriteFile(t, filepath.Join(claudeDir, "settings.json"), fmt.Sprintf(`{"statusLine":{"type":"command","command":"%s render --host claude"}}`, stableBin), 0o600)
+		_ = os.Chmod(claudeDir, 0o500)
+		runner := newUninstallTestRunner(env)
+		if c, out, _ := uRunCLI(runner, env, "uninstall", "--apply", "--purge-binary", "--confirm-purge", "--json"); c != 1 {
+			_ = os.Chmod(claudeDir, 0o700)
+			t.Fatalf("expected Phase A failure to create journal: c=%d out=%s", c, out)
+		}
+		_ = os.Chmod(claudeDir, 0o700)
+
+		// Legacy non-transactional publisher leaves dead lock + same G1 metadata (no tx).
+		uWriteFile(t, filepath.Join(binDir, "agent-hud.lock"), fmt.Sprintf("pid=%d\n", deadPID), 0o600)
+		_ = paths.SweepOrphans(paths.SweepDirs{DataDir: paths.DataDir(env)}, time.Now())
+		invRaw, err := os.ReadFile(filepath.Join(binDir, ".agent-hud-gen-invalidated.json"))
+		if err != nil || !strings.Contains(string(invRaw), "1111111111111111") {
+			t.Fatalf("C8a expected G1 in .agent-hud-gen-invalidated.json, got %q err=%v", string(invRaw), err)
+		}
+
+		c8aCode, c8aOut, _ := uRunCLI(runner, env, "uninstall", "--apply", "--resume", "--confirm-purge", "--json")
+		if c8aCode != 0 {
+			t.Fatalf("C8a resume exit=%d out=%s", c8aCode, c8aOut)
+		}
+		var rep8a port.UninstallReport
+		_ = json.Unmarshal([]byte(c8aOut), &rep8a)
+		for _, s := range rep8a.Steps {
+			if s.ID == "purge.binary" && (s.Status != "manual_required" || !strings.Contains(s.Message, "target_reinstalled")) {
+				t.Fatalf("C8a expected manual_required (target_reinstalled), got %+v", s)
+			}
+		}
+		if _, err := os.Lstat(stableBin); err != nil {
+			t.Fatalf("C8a deleted binary!")
+		}
+
+		// C8b: legacy dead lock + open rollback_pending/R0c tx -> SweepOrphans writes G1 + BinaryBlockReason -> --resume returns failed (exit 1)!
+		envB, _ := uninstallTestEnv(t)
+		stableBinB := uInstallManagedBinaryWithGen(t, envB, "same-sha-b", "2222222222222222")
+		binDirB := filepath.Dir(stableBinB)
+		claudeDirB := envB["CLAUDE_CONFIG_DIR"]
+		uWriteFile(t, filepath.Join(claudeDirB, "settings.json"), fmt.Sprintf(`{"statusLine":{"type":"command","command":"%s render --host claude"}}`, stableBinB), 0o600)
+		_ = os.Chmod(claudeDirB, 0o500)
+		runnerB := newUninstallTestRunner(envB)
+		if c, out, _ := uRunCLI(runnerB, envB, "uninstall", "--apply", "--purge-binary", "--confirm-purge", "--json"); c != 1 {
+			_ = os.Chmod(claudeDirB, 0o700)
+			t.Fatalf("C8b phase A fail: c=%d out=%s", c, out)
+		}
+		_ = os.Chmod(claudeDirB, 0o700)
+
+		txB, _ := json.Marshal(paths.PublishTx{
+			SchemaVersion: 1, TxID: "aaaaaaaaaaaaaaaa", PID: deadPID, State: "rollback_pending",
+			TargetName: filepath.Base(stableBinB), TmpName: fmt.Sprintf(".agent-hud.upd.1700000000.%d.a001", deadPID),
+			OldSHA256: uSHA("same-sha-b"), NewSHA256: uSHA("new-b"),
+			OldPublishGenID: "2222222222222222", NewPublishGenID: "3333333333333333",
+			NewVersion: "2.0.3", CreatedAtUnix: 1700000000,
+		})
+		uWriteFile(t, filepath.Join(binDirB, ".agent-hud-publish-tx.json"), string(txB), 0o600)
+		uWriteFile(t, filepath.Join(binDirB, "agent-hud.lock"), fmt.Sprintf("pid=%d\n", deadPID), 0o600)
+
+		swB := paths.SweepOrphans(paths.SweepDirs{DataDir: paths.DataDir(envB)}, time.Now())
+		if swB.BinaryBlockReason != "unrecoverable_publish_tx" {
+			t.Fatalf("C8b SweepOrphans BlockReason=%q, want unrecoverable_publish_tx", swB.BinaryBlockReason)
+		}
+		c8bCode, c8bOut, _ := uRunCLI(runnerB, envB, "uninstall", "--apply", "--resume", "--confirm-purge", "--json")
+		if c8bCode != 1 {
+			t.Fatalf("C8b expected exit 1 (failed), got %d out=%s", c8bCode, c8bOut)
+		}
+		if _, err := os.Lstat(stableBinB); err != nil {
+			t.Fatalf("C8b deleted binary!")
+		}
+		if invB, err := os.ReadFile(filepath.Join(binDirB, ".agent-hud-gen-invalidated.json")); err != nil || !strings.Contains(string(invB), "2222222222222222") {
+			t.Fatalf("C8b expected G1 retained in invalidated-gen, got %q err=%v", string(invB), err)
+		}
+	})
+}
+
+func TestUninstallPurgeCache_ActiveUpdateL2AndOrphanedUpdateFlock(t *testing.T) {
+	// 1. Active Stage 1 (L2 SH + update.flock EX) blocks uninstall --purge-cache at Phase B domain lock with uninstall_in_progress (exit 1)!
+	t.Run("active_stage1_l2_sh_blocks_purge_cache", func(t *testing.T) {
+		env, _ := uninstallTestEnv(t)
+		cacheDir := paths.CacheDir(env)
+		uWriteFile(t, filepath.Join(cacheDir, "sync-state", "update.json"), `{"schemaVersion":1}`, 0o600)
+
+		uL2, acqL2, err := paths.TryAcquireSharedLock(paths.LifecycleCacheLockPath(cacheDir))
+		if err != nil || !acqL2 {
+			t.Fatalf("acquire L2 SH: %v", err)
+		}
+		defer uL2()
+		uUpd, acqU, err := paths.TryAcquireFileLock(filepath.Join(cacheDir, "sync-state", "update.flock"))
+		if err != nil || !acqU {
+			t.Fatalf("acquire update.flock EX: %v", err)
+		}
+		defer uUpd()
+
+		runner := newUninstallTestRunner(env)
+		code, out, _ := uRunCLI(runner, env, "uninstall", "--apply", "--purge-cache", "--confirm-purge", "--json")
+		if code != 1 || !strings.Contains(out, "uninstall_in_progress") {
+			t.Fatalf("expected exit 1 uninstall_in_progress, got code=%d out=%s", code, out)
+		}
+		if _, ok, _ := paths.NewUninstallCleaner(env).LoadJournal(); !ok {
+			t.Fatalf("expected journal retained after uninstall_in_progress")
+		}
+	})
+
+	// 2. Orphaned update.flock EX without L2 -> Pass 1 fails closed; idle cleans update.json & update-stage/.stage-* preserving update.flock!
+	t.Run("orphaned_update_flock_and_idle_cleanup", func(t *testing.T) {
+		env, _ := uninstallTestEnv(t)
+		cacheDir := paths.CacheDir(env)
+		updJSON := filepath.Join(cacheDir, "sync-state", "update.json")
+		updFlock := filepath.Join(cacheDir, "sync-state", "update.flock")
+		stageFile := filepath.Join(cacheDir, "update-stage", fmt.Sprintf(".stage-%d-1700000000-1234abcd.bin", uDeadPID(t)))
+		uWriteFile(t, updJSON, `{"schemaVersion":1}`, 0o600)
+		uWriteFile(t, stageFile, "staged", 0o600)
+
+		uOrph, acq, err := paths.TryAcquireFileLock(updFlock)
+		if err != nil || !acq {
+			t.Fatalf("lock orphaned update.flock: %v", err)
+		}
+		runner := newUninstallTestRunner(env)
+		code, out, _ := uRunCLI(runner, env, "uninstall", "--apply", "--purge-cache", "--confirm-purge", "--json")
+		uOrph()
+		if code != 1 {
+			t.Fatalf("expected exit 1 on orphaned update.flock, got code=%d out=%s", code, out)
+		}
+		if _, err := os.Lstat(updJSON); err != nil {
+			t.Fatalf("update.json deleted despite orphaned update.flock!")
+		}
+
+		// Resume when idle -> removes update.json and stageFile while preserving update.flock!
+		code2, out2, stderr2 := uRunCLI(runner, env, "uninstall", "--apply", "--resume", "--confirm-purge", "--json")
+		if code2 != 0 {
+			t.Fatalf("idle resume purge-cache failed: code=%d stderr=%s out=%s", code2, stderr2, out2)
+		}
+		if _, err := os.Lstat(updJSON); !os.IsNotExist(err) {
+			t.Fatalf("update.json not removed on idle purge-cache")
+		}
+		if _, err := os.Lstat(stageFile); !os.IsNotExist(err) {
+			t.Fatalf("update-stage/.stage-* not removed on idle purge-cache")
+		}
+		if _, err := os.Lstat(updFlock); err != nil {
+			t.Fatalf("update.flock must be preserved!")
+		}
+	})
+}
+
+func TestCLIUninstallResume_PreCheckRejectsFrozenPathParentSymlinkBeforeBinaryDelete(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink parent drift test")
+	}
+	env, root := uninstallTestEnv(t)
+	dd := paths.DataDir(env)
+	binDir := filepath.Join(dd, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stableBin := filepath.Join(binDir, "agent-hud")
+	binBytes := []byte("#!/bin/sh\necho agent-hud 2.0.2\n")
+	if err := os.WriteFile(stableBin, binBytes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	binSum := sha256.Sum256(binBytes)
+	binSHA := hex.EncodeToString(binSum[:])
+	metaBytes, _ := json.Marshal(paths.ManagedBinaryMetadata{
+		SchemaVersion:   1,
+		BinaryName:      "agent-hud",
+		SHA256:          binSHA,
+		InstalledAtUnix: 1700000000,
+		PublishGenID:    "1122334455667788",
+	})
+	if err := os.WriteFile(filepath.Join(binDir, ".agent-hud-managed.json"), metaBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Install managed PATH first so FrozenPath.SymlinkPath is captured (~/.local/bin/agent-hud).
+	winMem := paths.NewMemoryWinEnvPathStore("", paths.WinRegExpandSZ)
+	r := cli.NewDefaultRunnerWithOptions(env, cli.WithPathOptions(
+		paths.WithWinEnvPathStore(winMem),
+		paths.WithDisallowRealWindowsRegistry(),
+	))
+	var pOut, pErr bytes.Buffer
+	if code := r.Run(context.Background(), []string{"path", "install", "--json"}, nil, &pOut, &pErr, env); code != 0 {
+		t.Fatalf("path install failed: code=%d out=%s err=%s", code, pOut.String(), pErr.String())
+	}
+
+	// Make claude settings fail Phase A by wiring claude then making its dir read-only so uninstall creates journal before Phase B!
+	claudeSettings := filepath.Join(env["CLAUDE_CONFIG_DIR"], "settings.json")
+	_ = os.MkdirAll(filepath.Dir(claudeSettings), 0o700)
+	_ = os.WriteFile(claudeSettings, []byte(`{"statusLine":{"type":"command","command":"`+stableBin+` render --host claude"}}`), 0o600)
+	_ = os.Chmod(filepath.Dir(claudeSettings), 0o500)
+	defer func() { _ = os.Chmod(filepath.Dir(claudeSettings), 0o700) }()
+
+	var u1Out, u1Err bytes.Buffer
+	code1 := r.Run(context.Background(), []string{"uninstall", "--apply", "--hosts", "claude", "--purge-binary", "--confirm-purge", "--json"}, nil, &u1Out, &u1Err, env)
+	if code1 != 1 {
+		t.Fatalf("expected Phase A failure creating journal, got code=%d out=%s err=%s", code1, u1Out.String(), u1Err.String())
+	}
+	var rep1 port.UninstallReport
+	if err := json.Unmarshal(u1Out.Bytes(), &rep1); err != nil || rep1.RunID == "" {
+		t.Fatalf("expected journal runId from failed Phase A: err=%v out=%s", err, u1Out.String())
+	}
+	// Restore claude dir permissions so resume could proceed if pre-check didn't catch the symlink drift!
+	_ = os.Chmod(filepath.Dir(claudeSettings), 0o700)
+
+	// Now replace ~/.local/bin (parent of FrozenPath.SymlinkPath) with a symlink!
+	localBin := filepath.Join(root, ".local", "bin")
+	if err := os.RemoveAll(localBin); err != nil {
+		t.Fatal(err)
+	}
+	otherDir := filepath.Join(root, "hijacked-bin")
+	_ = os.MkdirAll(otherDir, 0o700)
+	if err := os.Symlink(otherDir, localBin); err != nil {
+		t.Fatal(err)
+	}
+
+	// Resume MUST fail at pre-check with resume_target_drift (exit 2) BEFORE deleting stableBin!
+	var u2Out, u2Err bytes.Buffer
+	code2 := r.Run(context.Background(), []string{
+		"uninstall", "--apply", "--resume", "--expected-run-id", rep1.RunID, "--confirm-purge", "--json",
+	}, nil, &u2Out, &u2Err, env)
+	if code2 != 2 {
+		t.Fatalf("expected exit 2 (resume_target_drift) on FrozenPath parent symlink drift, got code=%d out=%s err=%s", code2, u2Out.String(), u2Err.String())
+	}
+	if !strings.Contains(u2Out.String(), "resume_target_drift") {
+		t.Fatalf("expected resume_target_drift in output, got %s", u2Out.String())
+	}
+	if _, err := os.Lstat(stableBin); err != nil {
+		t.Fatalf("stable binary was deleted before pre-check caught FrozenPath parent symlink drift! err=%v", err)
+	}
 }

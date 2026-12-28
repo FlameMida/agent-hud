@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -609,4 +610,218 @@ func (s *JSONSettingsStore) EnsureManagedSkillOnly(host string) (port.SkillSyncR
 		return res, errors.New(res.Error)
 	}
 	return res, nil
+}
+
+var _ port.ManagedAssetReconciler = (*JSONSettingsStore)(nil)
+
+// EnsureManagedSkillForUpdate conservatively updates an ALREADY-INSTALLED managed host SKILL.md under
+// L1a (SH) -> L1b (SH) -> bin/agent-hud-publish.flock -> host settings/skill/wire-state locks.
+// Zero disk writes when superseded, host config absent, foreign statusLine, or skill missing/opt_out/foreign/up_to_date.
+func (s *JSONSettingsStore) EnsureManagedSkillForUpdate(host string, expected port.ExpectedBinaryIdentity) (port.PostApplyAction, error) {
+	h := strings.ToLower(strings.TrimSpace(host))
+	act := port.PostApplyAction{
+		ID:     "host." + h + ".skill",
+		Target: h,
+	}
+	if h == "pi" {
+		act.Status = "skipped"
+		act.Message = "bundled_pi"
+		return act, nil
+	}
+	if h != "claude" && h != "agy" && h != "codex" {
+		err := fmt.Errorf("unsupported host %q", host)
+		act.Status = "failed"
+		act.Message = err.Error()
+		return act, err
+	}
+
+	dd := paths.DataDir(s.env)
+	if strings.TrimSpace(dd) == "" {
+		act.Status = "skipped"
+		act.Message = "data_dir_empty"
+		return act, nil
+	}
+	binDir := filepath.Join(dd, "bin")
+
+	// Strict lock order: L1a SH -> L1b SH -> publish.flock EX -> asset locks.
+	unlockData, err := s.acquireDataSharedLock()
+	if err != nil {
+		act.Status = "failed"
+		act.Message = err.Error()
+		return act, err
+	}
+	defer unlockData()
+
+	unlockBin, acqBin, err := paths.TryAcquireSharedLock(filepath.Join(binDir, "lifecycle-binary.flock"))
+	if err != nil {
+		act.Status = "failed"
+		act.Message = err.Error()
+		return act, err
+	}
+	if !acqBin {
+		act.Status = "failed"
+		act.Message = port.ErrUninstallInProgress.Error()
+		return act, port.ErrUninstallInProgress
+	}
+	defer unlockBin()
+
+	unlockPub, pubErr := paths.AcquirePublishLock(binDir, 2*time.Second)
+	if pubErr != nil {
+		act.Status = "failed"
+		act.Message = pubErr.Error()
+		return act, pubErr
+	}
+	defer unlockPub()
+
+	match, vErr := paths.VerifyStableBinaryIdentityLocked(binDir, runtime.GOOS, expected.SHA256)
+	if vErr != nil {
+		act.Status = "failed"
+		act.Message = vErr.Error()
+		return act, vErr
+	}
+	if !match {
+		act.Status = "skipped"
+		act.Message = "superseded"
+		return act, nil
+	}
+
+	var sp string
+	switch h {
+	case "claude", "agy":
+		sp, err = s.settingsPath(h)
+	case "codex":
+		sp, err = s.codexConfigPath()
+	}
+	if err != nil {
+		act.Status = "skipped"
+		act.Message = "not_installed"
+		return act, nil
+	}
+	if _, statErr := os.Lstat(sp); errors.Is(statErr, os.ErrNotExist) {
+		act.Status = "skipped"
+		act.Message = "not_installed"
+		return act, nil
+	}
+
+	// Read-only classification before taking host settings locks: only update if already managed & outdated!
+	rec, hasRec, rErr := s.readWireStateReadOnly(h)
+	if rErr != nil {
+		act.Status = "failed"
+		act.Message = rErr.Error()
+		return act, rErr
+	}
+	skillPath, status, skillErr := s.classifySkillReadOnly(h, rec, hasRec)
+	if skillPath != "" {
+		act.Target = skillPath
+	}
+	switch status {
+	case "outdated_managed":
+		// Proceed to verify host ownership under settings lock and update!
+	case "installed_managed":
+		act.Status = "skipped"
+		act.Message = "up_to_date"
+		return act, nil
+	case "missing", "skipped_opt_out", "foreign_preserved":
+		act.Status = "skipped"
+		act.Message = status
+		return act, nil
+	default:
+		if skillErr != "" {
+			act.Status = "failed"
+			act.Message = skillErr
+			return act, errors.New(skillErr)
+		}
+		act.Status = "skipped"
+		act.Message = status
+		return act, nil
+	}
+
+	if err := s.checkHostCanonicalCollisions(h); err != nil {
+		act.Status = "failed"
+		act.Message = err.Error()
+		return act, err
+	}
+	realSettings, err := paths.ResolveCanonicalTarget(sp)
+	if err != nil {
+		act.Status = "failed"
+		act.Message = err.Error()
+		return act, err
+	}
+	unlockSettings, err := paths.AcquireFileLock(realSettings+".lock", lockStaleAge, 200*time.Millisecond)
+	if err != nil {
+		act.Status = "failed"
+		act.Message = err.Error()
+		return act, err
+	}
+	defer unlockSettings()
+
+	if h == "agy" {
+		hp, hErr := s.AgyHooksPath()
+		if hErr == nil {
+			if _, stErr := os.Lstat(hp); stErr == nil {
+				if realHooks, rErr := paths.ResolveCanonicalTarget(hp); rErr == nil {
+					if unlockHooks, lErr := paths.AcquireFileLock(realHooks+".lock", lockStaleAge, 200*time.Millisecond); lErr == nil {
+						defer unlockHooks()
+					}
+				}
+			}
+		}
+	}
+
+	raw, rErr := os.ReadFile(realSettings)
+	if rErr != nil {
+		if errors.Is(rErr, os.ErrNotExist) {
+			act.Status = "skipped"
+			act.Message = "not_installed"
+			return act, nil
+		}
+		act.Status = "failed"
+		act.Message = rErr.Error()
+		return act, rErr
+	}
+	switch h {
+	case "claude", "agy":
+		doc, pErr := parseSettingsObject(raw)
+		if pErr != nil {
+			act.Status = "skipped"
+			act.Message = "unreadable_settings"
+			return act, nil
+		}
+		own, _ := ClassifyStatusLineOwnership(h, doc["statusLine"])
+		if own != OwnershipOwned {
+			act.Status = "skipped"
+			act.Message = "foreign_statusline"
+			return act, nil
+		}
+	case "codex":
+		parsed, pErr := analyzeCodexTOML(string(raw))
+		if pErr != nil {
+			act.Status = "skipped"
+			act.Message = "unreadable_settings"
+			return act, nil
+		}
+		if !parsed.providerOurs && parsed.mcpOwnership != OwnershipOwned && !parsed.hasEnabledPlugin {
+			act.Status = "skipped"
+			act.Message = "not_wired"
+			return act, nil
+		}
+	}
+
+	res := s.syncManagedSkillLocked(h, false, true)
+	if res.Path != "" {
+		act.Target = res.Path
+	}
+	if res.Status == "error" {
+		act.Status = "failed"
+		act.Message = res.Error
+		return act, errors.New(res.Error)
+	}
+	if res.Updated {
+		act.Status = "fixed"
+		act.Message = "updated"
+	} else {
+		act.Status = "skipped"
+		act.Message = res.Status
+	}
+	return act, nil
 }

@@ -51,8 +51,8 @@ func TestDoctorAndRenderReportBlockedWorkspaceCustomCommand(t *testing.T) {
 		t.Fatalf("workspace custom command was executed! %s exists", pwnFile)
 	}
 	renderedLines := strings.Split(strings.TrimRight(stripANSI(rOut.String()), "\n"), "\n")
-	if len(renderedLines) != 3 || renderedLines[0] != "" {
-		t.Errorf("compact preset should render 3 lines (1 leading top blank + 2 content rows), got %d:\n%s", len(renderedLines), stripANSI(rOut.String()))
+	if len(renderedLines) != 2 || strings.TrimSpace(renderedLines[0]) == "" {
+		t.Errorf("compact preset should render 2 content rows without leading blank line, got %d:\n%s", len(renderedLines), stripANSI(rOut.String()))
 	}
 
 	// 2. Doctor --json must report SecurityWarnings naming customSegments.pwn.

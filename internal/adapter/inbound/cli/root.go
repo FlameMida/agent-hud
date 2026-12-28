@@ -41,6 +41,7 @@ import (
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/settings"
 	syncadapter "github.com/FlameMida/agent-hud/internal/adapter/outbound/sync"
+	updateadapter "github.com/FlameMida/agent-hud/internal/adapter/outbound/update"
 	"github.com/FlameMida/agent-hud/internal/app"
 	"github.com/FlameMida/agent-hud/internal/domain/config"
 	"github.com/FlameMida/agent-hud/internal/domain/layout"
@@ -71,6 +72,9 @@ type Deps struct {
 	Wire              port.WireUseCase
 	Inspect           port.InspectUseCase
 	Sync              port.SyncUseCase
+	Path              port.PathUseCase
+	Update            port.UpdateUseCase
+	PathConfigurator  port.PathConfigurator
 	BinaryInstaller   port.BinaryInstaller
 	Translator        port.Translator
 	ConfigStore       port.ConfigStore
@@ -84,6 +88,48 @@ type Deps struct {
 	RunStudio         func(ctx context.Context, deps tui.Deps, opts tui.StudioOptions, in io.Reader, out io.Writer) (bool, error)
 	RunWizard         func(ctx context.Context, deps tui.Deps, opts tui.WizardOptions, in io.Reader, out io.Writer) (tui.WizardResult, error)
 	RunInspect        func(ctx context.Context, deps tui.Deps, opts tui.InspectOptions, in io.Reader, out io.Writer) error
+}
+
+// RunnerOption customizes the shared dependency graph built by NewDefaultRunnerWithOptions.
+type RunnerOption func(*runnerOptions)
+
+type runnerOptions struct {
+	pathConfigurator  port.PathConfigurator
+	pathOpts          []paths.PathOption
+	binaryOpts        []paths.BinaryOption
+	cleanerOpts       []paths.UninstallCleanerOption
+	updateFetcherOpts []updateadapter.FetcherOption
+	trustedExePath    string
+}
+
+// WithTrustedExecutablePath overrides the startup executable path captured by background sync and update triggers.
+func WithTrustedExecutablePath(exePath string) RunnerOption {
+	return func(o *runnerOptions) { o.trustedExePath = exePath }
+}
+
+// WithUpdateFetcherOptions appends FetcherOption overrides for HTTPFetcher constructed by NewDefaultRunnerWithOptions.
+func WithUpdateFetcherOptions(opts ...updateadapter.FetcherOption) RunnerOption {
+	return func(o *runnerOptions) { o.updateFetcherOpts = append(o.updateFetcherOpts, opts...) }
+}
+
+// WithPathConfigurator injects a shared PathConfigurator across all CLI services.
+func WithPathConfigurator(pc port.PathConfigurator) RunnerOption {
+	return func(o *runnerOptions) { o.pathConfigurator = pc }
+}
+
+// WithPathOptions appends PathOption overrides for the shared PathManager constructed by NewDefaultRunnerWithOptions.
+func WithPathOptions(opts ...paths.PathOption) RunnerOption {
+	return func(o *runnerOptions) { o.pathOpts = append(o.pathOpts, opts...) }
+}
+
+// WithBinaryOptions appends BinaryOption overrides for BinaryManager constructed by NewDefaultRunnerWithOptions.
+func WithBinaryOptions(opts ...paths.BinaryOption) RunnerOption {
+	return func(o *runnerOptions) { o.binaryOpts = append(o.binaryOpts, opts...) }
+}
+
+// WithUninstallCleanerOptions appends UninstallCleanerOption overrides for UninstallCleaner.
+func WithUninstallCleanerOptions(opts ...paths.UninstallCleanerOption) RunnerOption {
+	return func(o *runnerOptions) { o.cleanerOpts = append(o.cleanerOpts, opts...) }
 }
 
 // Runner dispatches agent-hud CLI subcommands.
@@ -106,6 +152,9 @@ type renderPipeline struct {
 	quotaSnap         *cache.QuotaSnapshotStore
 	sessionSnap       port.SessionSnapshotStore
 	hookStore         *cache.HookEventStore
+	updStateStore     *updateadapter.StateStore
+	syncTrigger       *syncadapter.BackgroundTrigger
+	updateTrigger     *syncadapter.BackgroundUpdateTrigger
 	collectors        []port.Collector
 	renderSvc         *app.RenderService
 	builder           *layout.Builder
@@ -121,7 +170,7 @@ type renderPipeline struct {
 // buildRenderPipeline is the unified render assembly shared by NewDefaultRunner and newFastRenderRunner.
 // When longLived is true (daemon/mcp), it performs startup orphan sweeping and mounts SWRCoordinator,
 // AsyncCommitQueue, AsyncSessionSnapshotStore, and non-blocking in-memory CostLedger hot-path updates.
-func buildRenderPipeline(env map[string]string, singleHost string, longLived bool) *renderPipeline {
+func buildRenderPipeline(env map[string]string, singleHost string, longLived bool, trustedExeOverride ...string) *renderPipeline {
 	hosts := make(map[string]port.HostNormalizer, 4)
 	switch strings.ToLower(strings.TrimSpace(singleHost)) {
 	case "claude":
@@ -165,7 +214,14 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 	quotaSnap := cache.NewQuotaSnapshotStore(cacheDir, quotaSnapshotTTL)
 	hookStore := cache.NewHookEventStore(cacheDir)
 	diskSessionSnap := cache.NewSessionSnapshotStore(cacheDir)
-	syncTrigger := syncadapter.NewBackgroundTrigger(paths.StableBinaryPath(env), env)
+	exeOverride := ""
+	if len(trustedExeOverride) > 0 {
+		exeOverride = trustedExeOverride[0]
+	}
+	trustedExe := syncadapter.ResolveCurrentTrustedExecutable(exeOverride, os.Executable)
+	syncTrigger := syncadapter.NewBackgroundTrigger(trustedExe, env)
+	updateTrigger := syncadapter.NewBackgroundUpdateTrigger(trustedExe, env)
+	updStateStore := updateadapter.NewStateStore(cacheDir)
 	var sessionSnap port.SessionSnapshotStore = diskSessionSnap
 	var swrFlusher port.Flusher
 	var queueFlushers []port.Flusher
@@ -214,6 +270,7 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 		renderSvc.SetSWRCoordinator(swr)
 		renderSvc.SetCostResolver(costResolver)
 		renderSvc.SetSyncTrigger(syncTrigger)
+		renderSvc.SetUpdateSupport(Version, updStateStore, updateTrigger)
 		renderSvc.SetCommitQueue(commitQueue)
 		renderSvc.SetStagingFactory(stagingFactory)
 		renderSvc.SetPersistenceErrorRecorder(persistenceTracker)
@@ -228,6 +285,9 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 			quotaSnap:         quotaSnap,
 			sessionSnap:       sessionSnap,
 			hookStore:         hookStore,
+			updStateStore:     updStateStore,
+			syncTrigger:       syncTrigger,
+			updateTrigger:     updateTrigger,
 			collectors:        collectors,
 			renderSvc:         renderSvc,
 			builder:           builder,
@@ -248,6 +308,7 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 	renderSvc.SetHookEventStore(hookStore)
 	renderSvc.SetCostResolver(costResolver)
 	renderSvc.SetSyncTrigger(syncTrigger)
+	renderSvc.SetUpdateSupport(Version, updStateStore, updateTrigger)
 	renderSvc.SetStagingFactory(stagingFactory)
 
 	return &renderPipeline{
@@ -260,6 +321,9 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 		quotaSnap:      quotaSnap,
 		sessionSnap:    sessionSnap,
 		hookStore:      hookStore,
+		updStateStore:  updStateStore,
+		syncTrigger:    syncTrigger,
+		updateTrigger:  updateTrigger,
 		collectors:     collectors,
 		renderSvc:      renderSvc,
 		builder:        builder,
@@ -274,7 +338,21 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 
 // NewDefaultRunner constructs the full hexagonal dependency graph from env (shared by main and tests).
 func NewDefaultRunner(env map[string]string) *Runner {
-	p := buildRenderPipeline(env, "", false)
+	return NewDefaultRunnerWithOptions(env)
+}
+
+// NewDefaultRunnerWithOptions constructs the full hexagonal dependency graph with optional shared overrides
+// so BinaryManager, PathService, InitService, DoctorService, RepairService, UninstallCleaner, and WizardModel
+// share a single PathConfigurator instance.
+func NewDefaultRunnerWithOptions(env map[string]string, opts ...RunnerOption) *Runner {
+	var cfg runnerOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	p := buildRenderPipeline(env, "", false, cfg.trustedExePath)
 	binPath := paths.StableBinaryPath(env)
 	settingsStore := settings.NewJSONSettingsStore(
 		settings.WithEnv(env),
@@ -290,9 +368,23 @@ func NewDefaultRunner(env map[string]string) *Runner {
 	dataDir := paths.DataDir(env)
 	cfgDir := paths.ConfigDir(env)
 
-	binMgr := paths.NewBinaryManager()
+	pathMgr := cfg.pathConfigurator
+	if pathMgr == nil {
+		pathMgr = paths.NewPathManager(cfg.pathOpts...)
+	}
+	pathSvc := app.NewPathService(pathMgr)
+
+	binOpts := make([]paths.BinaryOption, 0, len(cfg.binaryOpts)+1)
+	binOpts = append(binOpts, paths.WithBinaryPathConfigurator(pathMgr))
+	binOpts = append(binOpts, cfg.binaryOpts...)
+	binMgr := paths.NewBinaryManager(binOpts...)
+	updStateStore := p.updStateStore
+	if updStateStore == nil {
+		updStateStore = updateadapter.NewStateStore(cacheDir)
+	}
 	doctorSvc := app.NewDoctorService(Version, p.cfgStore, p.renderSvc, settingsStore)
 	doctorSvc.SetBinaryInspector(binMgr, env)
+	doctorSvc.SetUpdateStateStore(updStateStore)
 	doctorSvc.SetDaemonProber(daemonProberFunc(func(ctx context.Context) (port.DaemonCheck, error) {
 		return daemon.Probe(ctx, sockPath, 150*time.Millisecond)
 	}))
@@ -311,15 +403,20 @@ func NewDefaultRunner(env map[string]string) *Runner {
 				ConfigDir: cfgDir,
 			}, now)
 			return app.OrphanSweepReport{
-				RemovedTemp:  sw.RemovedTemp,
-				RemovedLocks: sw.RemovedLocks,
-				Skipped:      sw.Skipped,
+				RemovedTemp:        sw.RemovedTemp,
+				RemovedLocks:       sw.RemovedLocks,
+				Skipped:            sw.Skipped,
+				BinaryBlockReason:  sw.BinaryBlockReason,
+				BinaryBlockMessage: sw.BinaryBlockMessage,
 			}
 		},
 	)
+	repairSvc.SetPathConfigurator(pathMgr, env)
 	wireSvc := app.NewWireService(settingsStore, binPath)
 	initSvc := app.NewInitService(Version, binMgr, p.cfgStore, configSvc, settingsStore, doctorSvc)
-	cleaner := paths.NewUninstallCleaner(env)
+	initSvc.SetPathConfigurator(pathMgr)
+	cleanerOpts := append([]paths.UninstallCleanerOption{paths.WithUninstallPathConfigurator(pathMgr)}, cfg.cleanerOpts...)
+	cleaner := paths.NewUninstallCleaner(env, cleanerOpts...)
 	uninstallSvc := app.NewUninstallService(Version, settingsStore, daemonCtrl, cleaner, binMgr)
 
 	roCache := cache.NewReadOnlyCacheStore(p.fileCache)
@@ -346,29 +443,49 @@ func NewDefaultRunner(env map[string]string) *Runner {
 	)
 	syncSvc := app.NewSyncService(p.cfgStore, p.pricingCatalog, pricingFetcher, syncStateStore, p.quotaSnap, agyFetcher, time.Now)
 
+	updFetcher := updateadapter.NewHTTPFetcher(cfg.updateFetcherOpts...)
+	updVerifier := updateadapter.NewArchiveVerifier()
+	updPostApply := updateadapter.NewPostApplyRunner()
+	updateSvc := app.NewUpdateService(
+		Version,
+		p.cfgStore,
+		updFetcher,
+		updVerifier,
+		binMgr,
+		updStateStore,
+		updPostApply,
+		pathMgr,
+		settingsStore,
+		daemonCtrl,
+		time.Now,
+	)
+
 	return NewRunner(Deps{
-		Render:          p.renderSvc,
-		Preview:         previewSvc,
-		Config:          configSvc,
-		Init:            initSvc,
-		Uninstall:       uninstallSvc,
-		Doctor:          doctorSvc,
-		Repair:          repairSvc,
-		Wire:            wireSvc,
-		Inspect:         inspectSvc,
-		Sync:            syncSvc,
-		BinaryInstaller: binMgr,
-		Translator:      p.tr,
-		ConfigStore:     p.cfgStore,
-		Ledger:          p.ledger,
-		CostState:       p.costState,
-		SWRFlusher:      p.swrFlusher,
-		QueueFlushers:   p.queueFlushers,
-		Flushers:        p.flushers,
-		IsTTY:           isInteractiveTTY,
-		RunStudio:       tui.RunStudio,
-		RunWizard:       tui.RunWizard,
-		RunInspect:      tui.RunInspect,
+		Render:           p.renderSvc,
+		Preview:          previewSvc,
+		Config:           configSvc,
+		Init:             initSvc,
+		Uninstall:        uninstallSvc,
+		Doctor:           doctorSvc,
+		Repair:           repairSvc,
+		Wire:             wireSvc,
+		Inspect:          inspectSvc,
+		Sync:             syncSvc,
+		Path:             pathSvc,
+		Update:           updateSvc,
+		PathConfigurator: pathMgr,
+		BinaryInstaller:  binMgr,
+		Translator:       p.tr,
+		ConfigStore:      p.cfgStore,
+		Ledger:           p.ledger,
+		CostState:        p.costState,
+		SWRFlusher:       p.swrFlusher,
+		QueueFlushers:    p.queueFlushers,
+		Flushers:         p.flushers,
+		IsTTY:            isInteractiveTTY,
+		RunStudio:        tui.RunStudio,
+		RunWizard:        tui.RunWizard,
+		RunInspect:       tui.RunInspect,
 	})
 }
 
@@ -463,7 +580,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 // Run executes the parsed command against the configured use cases.
 func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
 	if len(args) == 0 {
-		_, _ = fmt.Fprintln(stderr, "usage: agent-hud <render|hook|preview|init|setup|config|inspect|-p|sync|wire|unwire|uninstall|doctor|daemon|mcp> [flags]")
+		_, _ = fmt.Fprintln(stderr, "usage: agent-hud <render|hook|preview|init|setup|config|inspect|-p|sync|path|update|wire|unwire|uninstall|doctor|daemon|mcp> [flags]")
 		return 2
 	}
 
@@ -487,6 +604,10 @@ func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		return r.runInspect(ctx, args[1:], stdin, stdout, stderr, env)
 	case "sync":
 		return r.runSync(ctx, args[1:], stdout, stderr, env)
+	case "path":
+		return r.runPath(ctx, args[1:], stdout, stderr, env)
+	case "update":
+		return r.runUpdate(ctx, args[1:], stdout, stderr, env)
 	case "doctor":
 		return r.runDoctor(ctx, args[1:], stdout, stderr, env)
 	case "wire":
@@ -610,6 +731,9 @@ func (r *Runner) runPreview(ctx context.Context, args []string, stdout, stderr i
 
 func (r *Runner) tuiDeps() tui.Deps {
 	return tui.Deps{
+		Version:    Version,
+		Binary:     r.deps.BinaryInstaller,
+		Path:       r.deps.PathConfigurator,
 		Config:     r.deps.Config,
 		Preview:    r.deps.Preview,
 		Doctor:     r.deps.Doctor,
@@ -635,7 +759,7 @@ func isInteractiveTTY(in io.Reader, out io.Writer) bool {
 	return term.IsTerminal(inFile.Fd()) && term.IsTerminal(outFile.Fd())
 }
 
-func (r *Runner) launchWizard(ctx context.Context, cwd string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
+func (r *Runner) launchWizard(ctx context.Context, cwd string, noModifyPath bool, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
 	if r.deps.Config != nil {
 		if _, err := r.deps.Config.LoadEditable(cwd, false); err != nil {
 			_, _ = fmt.Fprintf(stderr, "config file is corrupted (%v); fix the JSONC syntax or run 'agent-hud config reset' before running setup wizard.\n", err)
@@ -651,11 +775,29 @@ func (r *Runner) launchWizard(ctx context.Context, cwd string, stdin io.Reader, 
 		Locale:        r.resolveConfiguredLocale(cwd, env),
 		BackupDir:     filepath.Join(paths.DataDir(env), "backups"),
 		Env:           env,
+		NoModifyPath:  noModifyPath,
 		ReducedMotion: tui.IsReducedMotion(env),
 	}, stdin, stdout)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
+	}
+	if res.Saved && stdout != nil {
+		if res.BinaryResult != nil {
+			_, _ = fmt.Fprintf(stdout, "setup saved (binary=%s", res.BinaryResult.Action)
+			if res.PathResult != nil {
+				_, _ = fmt.Fprintf(stdout, " path=%s", res.PathResult.Action)
+			}
+			_, _ = fmt.Fprintln(stdout, ")")
+			guidance := res.BinaryResult.PathGuidance
+			if guidance == "" && res.PathResult != nil {
+				guidance = res.PathResult.PathGuidance
+			}
+			if guidance != "" {
+				redactedGuidance, _ := layout.RedactPathSensitive(guidance)
+				_, _ = fmt.Fprintf(stdout, "  path guidance: %s\n", redactedGuidance)
+			}
+		}
 	}
 	if res.OpenStudio {
 		return r.launchStudio(ctx, cwd, false, stdin, stdout, stderr, env)
@@ -679,7 +821,7 @@ func (r *Runner) launchStudio(ctx context.Context, cwd string, project bool, std
 		return 1
 	}
 	if openWizard {
-		return r.launchWizard(ctx, cwd, stdin, stdout, stderr, env)
+		return r.launchWizard(ctx, cwd, false, stdin, stdout, stderr, env)
 	}
 	return 0
 }
@@ -687,6 +829,7 @@ func (r *Runner) launchStudio(ctx context.Context, cwd string, project bool, std
 func (r *Runner) runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	noModifyPath := fs.Bool("no-modify-path", false, "skip modifying symlink, shell rc files, or Windows PATH")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -702,7 +845,7 @@ func (r *Runner) runSetup(ctx context.Context, args []string, stdin io.Reader, s
 	if env != nil {
 		cwd = env["PWD"]
 	}
-	return r.launchWizard(ctx, cwd, stdin, stdout, stderr, env)
+	return r.launchWizard(ctx, cwd, *noModifyPath, stdin, stdout, stderr, env)
 }
 
 func (r *Runner) runConfig(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
@@ -719,18 +862,21 @@ func (r *Runner) runConfig(ctx context.Context, args []string, stdin io.Reader, 
 		cwd = env["PWD"]
 	}
 
-	// Interactive mode: `agent-hud config [--project] [--wizard]`
+	// Interactive mode: `agent-hud config [--project] [--wizard] [--no-modify-path]`
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
 		project := false
 		wizard := false
+		noModifyPath := false
 		for _, arg := range args {
 			switch arg {
 			case "--project", "-project":
 				project = true
 			case "--wizard", "-wizard":
 				wizard = true
+			case "--no-modify-path", "-no-modify-path":
+				noModifyPath = true
 			default:
-				_, _ = fmt.Fprintf(stderr, "unknown flag %q\nusage: agent-hud config [--project] [--wizard] | <get|set|unset|undo|reset|schema>\n", arg)
+				_, _ = fmt.Fprintf(stderr, "unknown flag %q\nusage: agent-hud config [--project] [--wizard] [--no-modify-path] | <get|set|unset|undo|reset|schema>\n", arg)
 				return 2
 			}
 		}
@@ -738,12 +884,16 @@ func (r *Runner) runConfig(ctx context.Context, args []string, stdin io.Reader, 
 			_, _ = fmt.Fprintln(stderr, "error: --project and --wizard cannot be used together")
 			return 2
 		}
+		if noModifyPath && !wizard {
+			_, _ = fmt.Fprintln(stderr, "error: --no-modify-path requires --wizard")
+			return 2
+		}
 		if !r.checkTTY(stdin, stdout) {
 			_, _ = fmt.Fprintln(stderr, "interactive 'agent-hud config' requires a TTY; use 'agent-hud config inspect/apply' or 'agent-hud init --detect/--apply' in scripts.")
 			return 2
 		}
 		if wizard {
-			return r.launchWizard(ctx, cwd, stdin, stdout, stderr, env)
+			return r.launchWizard(ctx, cwd, noModifyPath, stdin, stdout, stderr, env)
 		}
 		ed, err := r.deps.Config.LoadEditable(cwd, project)
 		if err != nil {
@@ -751,7 +901,7 @@ func (r *Runner) runConfig(ctx context.Context, args []string, stdin io.Reader, 
 			return 2
 		}
 		if !project && !ed.Exists {
-			return r.launchWizard(ctx, cwd, stdin, stdout, stderr, env)
+			return r.launchWizard(ctx, cwd, false, stdin, stdout, stderr, env)
 		}
 		return r.launchStudio(ctx, cwd, project, stdin, stdout, stderr, env)
 	}
@@ -1092,10 +1242,44 @@ func (r *Runner) runDoctor(ctx context.Context, args []string, stdout, stderr io
 		}
 		_, _ = fmt.Fprintf(stdout, "%s (%s)\n", title, report.BinaryVersion)
 		if report.Binary != nil {
-			_, _ = fmt.Fprintf(stdout, "  binary: stable=%s exists=%v in_path=%v shadowed=%v\n",
+			_, _ = fmt.Fprintf(stdout, "  binary: stable=%s exists=%v in_path=%v shadowed=%v",
 				report.Binary.StablePath, report.Binary.StableExists, report.Binary.InPath, report.Binary.PathShadowed)
+			if report.Binary.ManagedSymlinkStatus != "" {
+				_, _ = fmt.Fprintf(stdout, " symlink=%s", report.Binary.ManagedSymlinkStatus)
+			}
+			if report.Binary.PathConfigStatus != "" {
+				_, _ = fmt.Fprintf(stdout, " path_config=%s", report.Binary.PathConfigStatus)
+			}
+			_, _ = fmt.Fprintln(stdout)
+			if report.Binary.PublishLockWarning != "" {
+				_, _ = fmt.Fprintf(stdout, "  ! publish_lock_warning: %s\n", report.Binary.PublishLockWarning)
+			}
 			if report.Binary.PathGuidance != "" {
 				_, _ = fmt.Fprintf(stdout, "  ! path_guidance: %s\n", report.Binary.PathGuidance)
+			}
+		}
+		if report.Update != nil {
+			u := report.Update
+			_, _ = fmt.Fprintf(stdout, "  update: mode=%s offline=%v current=%s", u.Mode, u.Offline, u.CurrentVersion)
+			if u.LatestVersion != "" {
+				_, _ = fmt.Fprintf(stdout, " latest=%s available=%v", u.LatestVersion, u.UpdateAvailable)
+			}
+			if u.LastAction != "" {
+				_, _ = fmt.Fprintf(stdout, " last_action=%s", u.LastAction)
+			}
+			_, _ = fmt.Fprintln(stdout)
+			if u.UpdateAvailable && u.LatestVersion != "" {
+				msg := fmt.Sprintf("Update available: v%s (current %s). Run `agent-hud update` to upgrade.",
+					strings.TrimPrefix(u.LatestVersion, "v"), u.CurrentVersion)
+				if r.deps.Translator != nil {
+					if localized := r.deps.Translator.Text(loc, "doctor.update_available", map[string]any{
+						"Latest":  strings.TrimPrefix(u.LatestVersion, "v"),
+						"Current": u.CurrentVersion,
+					}); localized != "" && localized != "doctor.update_available" {
+						msg = localized
+					}
+				}
+				_, _ = fmt.Fprintf(stdout, "  ! %s\n", msg)
 			}
 		}
 		_, _ = fmt.Fprintf(stdout, "  config_valid: %v\n", report.ConfigValid)

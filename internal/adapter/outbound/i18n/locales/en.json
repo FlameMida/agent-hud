@@ -15,6 +15,7 @@
   "hud.mem": "mem",
   "hud.config_error_notice": "Config error, using defaults. Type /agent-hud to fix config.",
   "hud.config_undo_recovered_notice": "Config error, recovered from undo backup. Run `agent-hud doctor --fix` to restore.",
+  "hud.update_available_notice": "Update available: v{{.Version}} (run `agent-hud update`)",
   "doctor.title": "agent-hud doctor",
   "doctor.ok": "All checks passed.",
   "doctor.issues_found": "Issues found; review diagnostics below.",
@@ -22,6 +23,10 @@
   "doctor.pi_legacy_npm_notice": "Legacy invalid npm:agent-hud package entry detected in Pi settings. Run `agent-hud doctor --fix --host pi` to migrate offline.",
   "doctor.daemon_mismatch_notice": "Companion daemon version mismatch (running {{.Running}}, binary {{.Binary}}). Run `agent-hud doctor --fix` to recycle safely.",
   "doctor.fix_summary": "Repair complete: {{.Fixed}} fixed, {{.Skipped}} skipped, {{.Failed}} failed.",
+  "doctor.path_status": "Managed PATH status: {{.Status}}",
+  "doctor.publish_lock_warning": "Publish lock warning: {{.Warning}}",
+  "doctor.update_available": "Update available: v{{.Latest}} (current {{.Current}}). Run `agent-hud update` to upgrade.",
+  "doctor.update_up_to_date": "Up to date ({{.Current}}).",
   "wire.conflict": "Existing third-party statusLine detected for {{.Host}}; re-run with --replace to back up and replace it.",
   "wire.wired": "Wired {{.Host}} statusLine to {{.Binary}}.",
   "wire.unwired": "Unwired {{.Host}} statusLine.",
@@ -297,5 +302,11 @@
   "sync.status.updated": "Updated",
   "sync.status.skipped": "Skipped",
   "sync.status.offline": "Offline (sync disabled)",
-  "sync.status.failed": "Sync failed"
+  "sync.status.failed": "Sync failed",
+  "path.status.configured": "PATH configured",
+  "path.status.missing": "PATH not configured",
+  "update.status.updated": "Updated",
+  "update.status.up_to_date": "Up to date",
+  "update.status.skipped": "Skipped",
+  "update.status.failed": "Update failed"
 }

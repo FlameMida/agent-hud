@@ -460,6 +460,39 @@ func validateAndNormalizeProfileAST(val *hujson.Value, inHostOverride bool, pref
 			if err := validateThemeAST(mv, prefix+"theme."); err != nil {
 				return err
 			}
+		case "update":
+			if inHostOverride {
+				return fmt.Errorf("%supdate is not allowed inside hostOverrides", prefix)
+			}
+			if err := validateUpdateAST(mv, prefix+"update."); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateUpdateAST(val *hujson.Value, prefix string) error {
+	obj, ok := val.Value.(*hujson.Object)
+	if !ok {
+		return fmt.Errorf("%s must be a JSON object", strings.TrimSuffix(prefix, "."))
+	}
+	for i := range obj.Members {
+		nameLit, ok := obj.Members[i].Name.Value.(hujson.Literal)
+		if !ok {
+			continue
+		}
+		key := nameLit.String()
+		mv := &obj.Members[i].Value
+		switch key {
+		case "mode":
+			if err := validateNonEmptyJSONString(mv, prefix+key); err != nil {
+				return err
+			}
+		case "checkIntervalHours":
+			if err := normalizeExactIntLiteral(mv, prefix+key); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

@@ -717,3 +717,74 @@ test("Phase 3: height sync capping, SGR visibleWidth guard, blank SGR setStatus,
     await host.emit("session_shutdown", { reason: "quit" });
   }
 });
+
+test("zero-paddingTop single-row HUD with Notice preserves Notice in sync cap", async () => {
+  let firstDone = false;
+  let termRows = 24;
+  const host = makeMockPiHost("tui");
+  const tui = {
+    terminal: {
+      get rows() {
+        return termRows;
+      },
+    },
+    requestRender() {},
+  };
+  host.ctx.ui.setFooter = (factory: any) => {
+    (host as any)._f = factory
+      ? factory(tui, {}, {
+          getGitBranch: () => "main",
+          getExtensionStatuses: () => host.extStatuses,
+          onBranchChange: () => () => {},
+        })
+      : undefined;
+  };
+  const client = {
+    async render(req: any) {
+      if (!firstDone) {
+        firstDone = true;
+        return {
+          ok: true,
+          width: req.width,
+          elapsedMs: 1,
+          lines: ["R0", "⚠ Config error"],
+          hudNormalHeight: 1,
+          hudHasNotice: true,
+        };
+      }
+      return await new Promise(() => {});
+    },
+    disconnect() {},
+    isConnected: () => true,
+    getStatus: () => ({ connected: true, socketPath: "/tmp/s", version: "2.0.0", pid: 1, binaryMissing: false }),
+  };
+
+  const ext = createAgentHudExtension({
+    truncateToWidth: testTruncateToWidth,
+    visibleWidth,
+    clientFactory: () => client,
+    resolveBinary: () => "/bin/agent-hud",
+  });
+  ext(host.pi);
+  await host.emit("session_start", { reason: "startup" });
+  await new Promise((r) => setTimeout(r, 30));
+  const footer = (host as any)._f;
+
+  assert.deepEqual(footer.render(120), ["R0", "⚠ Config error"], "termRows=24 without ext must preserve Notice");
+
+  host.extStatuses.set("ext", "EXT_VISIBLE");
+  assert.deepEqual(
+    footer.render(120),
+    ["R0", "⚠ Config error", "EXT_VISIBLE"],
+    "termRows=24 with visible ext must preserve Notice alongside ext",
+  );
+
+  termRows = 8;
+  assert.deepEqual(
+    footer.render(120),
+    ["R0", "EXT_VISIBLE"],
+    "short terminal termRows=8 with visible ext must still obey hardMax=2",
+  );
+
+  await host.emit("session_shutdown", { reason: "quit" });
+});
