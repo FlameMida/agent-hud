@@ -136,8 +136,10 @@ type payload struct {
 	} `json:"activity"`
 
 	MCP *struct {
-		ServerCount int `json:"server_count"`
-		ErrorCount  int `json:"error_count"`
+		ServerCount int      `json:"server_count"`
+		ErrorCount  int      `json:"error_count"`
+		ServerNames []string `json:"server_names"`
+		UsedServers []string `json:"used_servers"`
 	} `json:"mcp"`
 
 	RateLimitStatus       int               `json:"rate_limit_status"`
@@ -506,8 +508,12 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 					cat = "tool"
 				}
 			}
+			sanitizeToolID := layout.SanitizeExternalToolCallID
+			if p.SanitizedIdentifiers {
+				sanitizeToolID = layout.EnsureInternalToolCallIDSanitized
+			}
 			state.Tools = append(state.Tools, hud.ToolChip{
-				ID:                strings.TrimSpace(t.ID),
+				ID:                sanitizeToolID(t.ID),
 				Name:              layout.RedactSensitive(name),
 				Target:            layout.RedactSensitive(t.Target),
 				Running:           t.Running,
@@ -532,11 +538,21 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		}
 	}
 
-	// MCP (host-authoritative read-only count from pi.getMcpServers())
-	if p.MCP != nil && (p.MCP.ServerCount > 0 || p.MCP.ErrorCount > 0) {
-		state.MCP = &hud.MCPInfo{
-			ServerCount: p.MCP.ServerCount,
-			ErrorCount:  p.MCP.ErrorCount,
+	// MCP (host-authoritative read-only servers/names/used list from pi.getMcpServers() & tool lifecycle)
+	if p.MCP != nil {
+		cfgNames := sanitizePiMCPServerNames(p.MCP.ServerNames)
+		usedNames := sanitizePiMCPServerNames(p.MCP.UsedServers)
+		if p.MCP.ServerCount > 0 || p.MCP.ErrorCount > 0 || len(cfgNames) > 0 || len(usedNames) > 0 {
+			srvCount := p.MCP.ServerCount
+			if srvCount == 0 && len(cfgNames) > 0 {
+				srvCount = len(cfgNames)
+			}
+			state.MCP = &hud.MCPInfo{
+				ServerCount:       srvCount,
+				ErrorCount:        p.MCP.ErrorCount,
+				ConfiguredServers: cfgNames,
+				UsedServers:       usedNames,
+			}
 		}
 	}
 
@@ -880,4 +896,28 @@ func shortVimMode(m string) string {
 	default:
 		return strings.TrimSpace(m)
 	}
+}
+
+func sanitizePiMCPServerNames(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	const maxNames = 16
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, min(len(raw), maxNames))
+	for _, item := range raw {
+		s := layout.RedactMCPServerName(item)
+		if s == "" || strings.EqualFold(s, "agent-hud") {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+		if len(out) >= maxNames {
+			break
+		}
+	}
+	return out
 }

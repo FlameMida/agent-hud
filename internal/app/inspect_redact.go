@@ -158,9 +158,33 @@ func RedactExternalDTO(report *port.InspectReport) {
 	}
 
 	for i := range st.Tools {
-		st.Tools[i].ID = redactStr(st.Tools[i].ID)
+		st.Tools[i].ID = redactStr(layout.EnsureInternalToolCallIDSanitized(st.Tools[i].ID))
 		st.Tools[i].Name = redactStr(st.Tools[i].Name)
 		st.Tools[i].Target = redactStr(st.Tools[i].Target)
+	}
+
+	if st.MCP != nil {
+		redactMCPList := func(in []string) []string {
+			if len(in) == 0 {
+				return nil
+			}
+			out := make([]string, 0, len(in))
+			seen := make(map[string]struct{}, len(in))
+			for _, raw := range in {
+				s := layout.RedactMCPServerName(redactStr(raw))
+				if s == "" || strings.EqualFold(s, "agent-hud") {
+					continue
+				}
+				if _, dup := seen[s]; dup {
+					continue
+				}
+				seen[s] = struct{}{}
+				out = append(out, s)
+			}
+			return out
+		}
+		st.MCP.UsedServers = redactMCPList(st.MCP.UsedServers)
+		st.MCP.ConfiguredServers = redactMCPList(st.MCP.ConfiguredServers)
 	}
 
 	if st.Agents != nil {

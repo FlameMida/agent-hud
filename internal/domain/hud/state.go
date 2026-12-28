@@ -160,8 +160,25 @@ type TaskCounts struct {
 
 // MCPInfo summarizes MCP servers and errors.
 type MCPInfo struct {
-	ServerCount int `json:"serverCount,omitempty"`
-	ErrorCount  int `json:"errorCount,omitempty"`
+	ServerCount       int      `json:"serverCount,omitempty"`
+	ErrorCount        int      `json:"errorCount,omitempty"`
+	UsedServers       []string `json:"usedServers,omitempty"`
+	ConfiguredServers []string `json:"configuredServers,omitempty"`
+}
+
+// CloneMCPInfo returns a deep copy of m, or nil if m is nil.
+func CloneMCPInfo(m *MCPInfo) *MCPInfo {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	if m.UsedServers != nil {
+		cp.UsedServers = append([]string(nil), m.UsedServers...)
+	}
+	if m.ConfiguredServers != nil {
+		cp.ConfiguredServers = append([]string(nil), m.ConfiguredServers...)
+	}
+	return &cp
 }
 
 // EnvInfo summarizes workspace sandbox, rules, and hooks.

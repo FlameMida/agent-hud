@@ -2,6 +2,11 @@ import { createHash } from "node:crypto";
 
 const MAX_TRACKED_TOOLS = 20;
 const MAX_COUNTED_IDS = 512;
+const MAX_MCP_SERVERS = 16;
+const MAX_MCP_SERVER_BYTES = 64;
+const MCP_ERROR_RETENTION_MAX_MS = 60_000;
+const MAX_PAYLOAD_TOOLS = 6;
+const MAX_RESERVED_MCP_ERROR_SLOTS = 2;
 const REDACT_MAX_LEN = 48;
 
 const LONG_CONTEXT_THRESHOLD = 200_000;
@@ -75,6 +80,60 @@ export function redactSensitive(raw: string): string {
 
 function sha256Hex12(s: string): string {
   return createHash("sha256").update(s, "utf8").digest("hex").slice(0, 12);
+}
+
+/**
+ * Redacts credentials/emails/agy scopes from an MCP server name and caps UTF-8 byte length to <= 64.
+ */
+export function redactMcpServerName(raw: string): string {
+  const s = redactText(raw);
+  if (!s) return "";
+  if (Buffer.byteLength(s, "utf8") <= MAX_MCP_SERVER_BYTES) return s;
+  let out = "";
+  let bytes = 0;
+  for (const ch of s) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (bytes + chBytes > MAX_MCP_SERVER_BYTES) break;
+    out += ch;
+    bytes += chBytes;
+  }
+  return out.trim();
+}
+
+function hasReservedToolCallPrefix(s: string): boolean {
+  const low = s.toLowerCase();
+  return (
+    low.startsWith("__hud_anon:") ||
+    low.startsWith("call-") ||
+    low.startsWith("ext-") ||
+    low.startsWith("pi-call-")
+  );
+}
+
+function isCleanSafeToolCallID(norm: string): boolean {
+  if (!norm || norm.length > 128 || hasReservedToolCallPrefix(norm)) return false;
+  if (norm.toLowerCase().startsWith("mcp__")) return false;
+  if (redactText(norm) !== norm) return false;
+  if (norm.includes("://") || norm.includes("//") || /[\s?#@=&*"'\\/]/.test(norm)) return false;
+  return /^[A-Za-z0-9._:-]+$/.test(norm);
+}
+
+/**
+ * Mirrors Go layout.SanitizeExternalToolCallID bit-for-bit:
+ *  - reserved prefixes (__hud_anon:, call-, ext-, pi-call-) -> ext-<12hex>;
+ *  - clean non-reserved IDs pass through verbatim;
+ *  - sensitive/URL/malformed IDs -> call-<12hex>.
+ */
+export function sanitizeExternalToolCallID(raw: string): string {
+  const norm = stripControlsAndAnsi(raw).trim();
+  if (!norm) return "";
+  if (hasReservedToolCallPrefix(norm)) {
+    return `ext-${sha256Hex12(`ext-tool:${norm}`)}`;
+  }
+  if (isCleanSafeToolCallID(norm)) {
+    return norm;
+  }
+  return `call-${sha256Hex12(`tool:${norm}`)}`;
 }
 
 function hasReservedModelPrefix(s: string): boolean {
@@ -314,6 +373,10 @@ export interface PiBranchProof {
 
 interface ToolEntry {
   id: string;
+  /** Internal-only pairing key (never emitted in IPC payload). */
+  matchKey: string;
+  /** Internal-only anonymous marker (never emitted in IPC payload). */
+  isAnon: boolean;
   name: string;
   target: string;
   running: boolean;
@@ -417,6 +480,10 @@ export class PiSessionState {
 
   compactions = 0;
   mcpServerCount = 0;
+  private mcpServerNames: string[] = [];
+  private mcpUsedServers: string[] = [];
+  private mcpRecentErrors: ToolEntry[] = [];
+  private toolSeq = 0;
 
   // Session-lifetime independent mutually-exclusive activity counters (never truncated by MAX_TRACKED_TOOLS).
   private toolsCompleted = 0;
@@ -534,6 +601,11 @@ export class PiSessionState {
     this.pendingConfirmations = 0;
     this.activeThinking = false;
     this.tools = [];
+    this.mcpServerCount = 0;
+    this.mcpServerNames = [];
+    this.mcpUsedServers = [];
+    this.mcpRecentErrors = [];
+    this.toolSeq = 0;
     this.toolsCompleted = 0;
     this.mcpCompleted = 0;
     this.mcpErrors = 0;
@@ -821,9 +893,60 @@ export class PiSessionState {
 
   refreshMcpReadOnly(pi: any): void {
     const servers = safeCall(() => pi?.getMcpServers?.());
-    if (Array.isArray(servers)) {
-      this.mcpServerCount = servers.length;
+    if (!Array.isArray(servers)) {
+      return;
     }
+    const seen = new Set<string>();
+    const names: string[] = [];
+    let nonSelfTotal = 0;
+    for (const item of servers) {
+      let rawName = "";
+      if (typeof item === "string") {
+        rawName = item.trim();
+      } else if (item && typeof item === "object") {
+        rawName =
+          (typeof item.name === "string" && item.name.trim()) ||
+          (typeof item.serverName === "string" && item.serverName.trim()) ||
+          (typeof item.id === "string" && item.id.trim()) ||
+          "";
+      }
+      if (rawName && rawName.toLowerCase() === "agent-hud") {
+        continue;
+      }
+      nonSelfTotal++;
+      if (!rawName) continue;
+      const safe = redactMcpServerName(rawName);
+      if (!safe || safe.toLowerCase() === "agent-hud") continue;
+      if (!seen.has(safe)) {
+        seen.add(safe);
+        names.push(safe);
+      }
+    }
+    names.sort();
+    this.mcpServerNames = names.slice(0, MAX_MCP_SERVERS);
+    this.mcpServerCount = nonSelfTotal;
+  }
+
+  private recordMcpUsedServer(rawServer: string): void {
+    const safe = redactMcpServerName(rawServer);
+    if (!safe || safe.toLowerCase() === "agent-hud") return;
+    const filtered = this.mcpUsedServers.filter((s) => s !== safe);
+    this.mcpUsedServers = [safe, ...filtered].slice(0, MAX_MCP_SERVERS);
+  }
+
+  private recordMcpRecentError(entry: ToolEntry, now: number): void {
+    const copy: ToolEntry = { ...entry };
+    const filtered = this.mcpRecentErrors.filter(
+      (e) => e.id !== copy.id && now - e.completedAtMs <= MCP_ERROR_RETENTION_MAX_MS,
+    );
+    this.mcpRecentErrors = [copy, ...filtered].slice(0, MAX_MCP_SERVERS);
+  }
+
+  private pruneMcpRecentErrors(now: number): void {
+    if (this.mcpRecentErrors.length === 0) return;
+    this.mcpRecentErrors = this.mcpRecentErrors.filter(
+      (e) => e.completedAtMs > 0 && now - e.completedAtMs >= 0 && now - e.completedAtMs <= MCP_ERROR_RETENTION_MAX_MS,
+    );
   }
 
   clearRateLimitCache(): void {
@@ -1085,10 +1208,21 @@ export class PiSessionState {
 
   onToolExecutionStart(toolCallId: string, toolName: string, args: any): void {
     const now = this.nowFn();
-    const { displayName, isMcp, category } = classifyPiTool(toolName, args);
+    const rawId = typeof toolCallId === "string" ? toolCallId.trim() : "";
+    const rawName = typeof toolName === "string" ? toolName.trim() : "";
+    const isAnon = rawId === "";
+    const safeId = isAnon ? `pi-call-${++this.toolSeq}-${now}` : sanitizeExternalToolCallID(rawId);
+    const matchKey = isAnon ? `name:${rawName}` : `id:${rawId}`;
+
+    const { displayName, isMcp, category, mcpServer } = classifyPiTool(rawName, args);
+    if (isMcp && mcpServer) {
+      this.recordMcpUsedServer(mcpServer);
+    }
     const target = extractToolTarget(args);
     this.tools.unshift({
-      id: toolCallId || `${toolName}-${now}`,
+      id: safeId,
+      matchKey,
+      isAnon,
       name: displayName,
       target,
       running: true,
@@ -1106,11 +1240,37 @@ export class PiSessionState {
 
   onToolExecutionEnd(toolCallId: string, toolName: string, isError: boolean, durationMs?: number): void {
     const now = this.nowFn();
-    const { displayName, isMcp, category } = classifyPiTool(toolName, undefined);
-    let idx = toolCallId ? this.tools.findIndex((t) => t.id === toolCallId) : -1;
-    if (idx < 0) {
-      idx = this.tools.findIndex((t) => t.running && (t.name === displayName || t.name === toolName));
+    const rawId = typeof toolCallId === "string" ? toolCallId.trim() : "";
+    const rawName = typeof toolName === "string" ? toolName.trim() : "";
+    const { displayName, isMcp, category, mcpServer } = classifyPiTool(rawName, undefined);
+    if (isMcp && mcpServer) {
+      this.recordMcpUsedServer(mcpServer);
     }
+
+    let idx = -1;
+    if (rawId !== "") {
+      const wantKey = `id:${rawId}`;
+      const safeId = sanitizeExternalToolCallID(rawId);
+      idx = this.tools.findIndex((t) => t.matchKey === wantKey || t.id === safeId);
+    }
+    if (idx < 0 && rawName !== "") {
+      const wantNameKey = `name:${rawName}`;
+      // Prefer exact raw-name match on anonymous running tool (handles colliding redacted display names).
+      idx = this.tools.findIndex((t) => t.running && t.matchKey === wantNameKey);
+      if (idx < 0) {
+        idx = this.tools.findIndex((t) => t.running && (t.name === displayName || t.name === rawName));
+      }
+    }
+    if (idx < 0 && rawId === "" && rawName === "") {
+      // Conservative unnamed end: close only when exactly one running anonymous tool exists.
+      const anonRunning = this.tools
+        .map((t, i) => ({ t, i }))
+        .filter(({ t }) => t.running && t.isAnon);
+      if (anonRunning.length === 1) {
+        idx = anonRunning[0]!.i;
+      }
+    }
+
     if (idx >= 0) {
       const entry = this.tools[idx]!;
       const wasRunning = entry.running;
@@ -1118,15 +1278,21 @@ export class PiSessionState {
       entry.hasError = Boolean(isError);
       entry.completedAtMs = now;
       entry.durationMs = typeof durationMs === "number" ? durationMs : Math.max(0, now - entry.startMs);
+      if (entry.isMcp && entry.hasError) {
+        this.recordMcpRecentError(entry, now);
+      }
       if (wasRunning) {
         this.incrementLifetimeCounter(entry.id, entry.category, entry.hasError);
       }
       return;
     }
-    // End arrived without matching tracked start (e.g., evicted): still record chip & lifetime counter.
-    const id = toolCallId || `${toolName}-end-${now}`;
-    this.tools.unshift({
-      id,
+
+    // End arrived without matching tracked start (e.g., evicted): still record chip & lifetime counter with opaque/sanitized ID.
+    const safeId = rawId !== "" ? sanitizeExternalToolCallID(rawId) : `pi-call-${++this.toolSeq}-${now}`;
+    const entry: ToolEntry = {
+      id: safeId,
+      matchKey: rawId !== "" ? `id:${rawId}` : `name:${rawName}`,
+      isAnon: rawId === "",
       name: displayName,
       target: "",
       running: false,
@@ -1136,11 +1302,15 @@ export class PiSessionState {
       hasError: Boolean(isError),
       isMcp,
       category,
-    });
+    };
+    this.tools.unshift(entry);
     if (this.tools.length > MAX_TRACKED_TOOLS) {
       this.tools.length = MAX_TRACKED_TOOLS;
     }
-    this.incrementLifetimeCounter(id, category, Boolean(isError));
+    if (entry.isMcp && entry.hasError) {
+      this.recordMcpRecentError(entry, now);
+    }
+    this.incrementLifetimeCounter(safeId, category, Boolean(isError));
   }
 
   private incrementLifetimeCounter(id: string, category: "tool" | "mcp" | "agent", hasError: boolean): void {
@@ -1350,23 +1520,52 @@ export class PiSessionState {
       payload.branch_proof = { ...this.branchProof };
     }
 
-    if (this.tools.length > 0) {
-      const running = this.tools.filter((t) => t.running);
-      const completed = this.tools.filter((t) => !t.running);
-      const ordered = [...running, ...completed].slice(0, 6);
-      payload.tools = ordered.map((t) => ({
-        id: t.id,
-        name: t.name,
-        target: t.target,
-        running: t.running,
-        started_at_ms: t.startMs,
-        completed_at_ms: t.completedAtMs,
-        duration_ms: t.running ? Math.max(0, now - t.startMs) : t.durationMs,
-        count: 1,
-        has_error: t.hasError,
-        is_mcp: t.isMcp,
-        category: t.category,
-      }));
+    this.pruneMcpRecentErrors(now);
+    if (this.tools.length > 0 || this.mcpRecentErrors.length > 0) {
+      // Reserve up to 2 slots in the 6-slot IPC tools[] slice for the newest 60s MCP errors
+      // even when 6 concurrent running tools saturate capacity.
+      const reservedErrs: ToolEntry[] = [];
+      const seenIds = new Set<string>();
+      for (const e of this.mcpRecentErrors) {
+        if (reservedErrs.length >= MAX_RESERVED_MCP_ERROR_SLOTS) break;
+        if (!seenIds.has(e.id)) {
+          seenIds.add(e.id);
+          reservedErrs.push(e);
+        }
+      }
+      const remainingSlots = Math.max(0, MAX_PAYLOAD_TOOLS - reservedErrs.length);
+      const running: ToolEntry[] = [];
+      const completed: ToolEntry[] = [];
+      for (const t of this.tools) {
+        if (seenIds.has(t.id)) continue;
+        if (t.running) {
+          running.push(t);
+        } else {
+          completed.push(t);
+        }
+      }
+      const otherSelected = [...running, ...completed].slice(0, remainingSlots);
+      const ordered = [
+        ...otherSelected.filter((t) => t.running),
+        ...reservedErrs,
+        ...otherSelected.filter((t) => !t.running),
+      ].slice(0, MAX_PAYLOAD_TOOLS);
+
+      if (ordered.length > 0) {
+        payload.tools = ordered.map((t) => ({
+          id: t.id,
+          name: t.name,
+          target: t.target,
+          running: t.running,
+          started_at_ms: t.startMs,
+          completed_at_ms: t.completedAtMs,
+          duration_ms: t.running ? Math.max(0, now - t.startMs) : t.durationMs,
+          count: 1,
+          has_error: t.hasError,
+          is_mcp: t.isMcp,
+          category: t.category,
+        }));
+      }
     }
 
     if (this.toolsCompleted > 0 || this.mcpCompleted > 0 || this.mcpErrors > 0 || this.agentsCompleted > 0) {
@@ -1378,8 +1577,18 @@ export class PiSessionState {
       };
     }
 
-    if (this.mcpServerCount > 0) {
-      payload.mcp = { server_count: this.mcpServerCount };
+    if (this.mcpServerCount > 0 || this.mcpServerNames.length > 0 || this.mcpUsedServers.length > 0) {
+      const mcpObj: Record<string, unknown> = {};
+      if (this.mcpServerCount > 0) {
+        mcpObj.server_count = this.mcpServerCount;
+      }
+      if (this.mcpServerNames.length > 0) {
+        mcpObj.server_names = [...this.mcpServerNames];
+      }
+      if (this.mcpUsedServers.length > 0) {
+        mcpObj.used_servers = [...this.mcpUsedServers];
+      }
+      payload.mcp = mcpObj;
     }
 
     if (typeof gitBranch === "string" && gitBranch.trim() !== "") {
@@ -1425,7 +1634,7 @@ export class PiSessionState {
 function classifyPiTool(
   rawName: string,
   args: any,
-): { displayName: string; isMcp: boolean; category: "tool" | "mcp" | "agent" } {
+): { displayName: string; isMcp: boolean; category: "tool" | "mcp" | "agent"; mcpServer: string } {
   const name = (rawName ?? "").trim();
   const low = name.toLowerCase();
   if (low === "agent" || low === "task" || low === "invoke_subagent") {
@@ -1434,27 +1643,28 @@ function classifyPiTool(
       : typeof args?.subagent_type === "string" && args.subagent_type.trim()
         ? redactSensitive(args.subagent_type)
         : redactSensitive(name);
-    return { displayName: role || "agent", isMcp: false, category: "agent" };
+    return { displayName: role || "agent", isMcp: false, category: "agent", mcpServer: "" };
   }
   if (low === "call_mcp_tool") {
-    const srv = typeof args?.ServerName === "string" ? args.ServerName.trim()
+    const rawSrv = typeof args?.ServerName === "string" ? args.ServerName.trim()
       : typeof args?.serverName === "string" ? args.serverName.trim()
         : typeof args?.server === "string" ? args.server.trim() : "";
-    return { displayName: srv ? `mcp:${redactSensitive(srv)}` : "mcp", isMcp: true, category: "mcp" };
+    const srv = redactMcpServerName(rawSrv);
+    return { displayName: srv ? `mcp:${srv}` : "mcp", isMcp: true, category: "mcp", mcpServer: srv };
   }
   if (low.startsWith("mcp__")) {
     const rest = name.slice(5);
     const sep = rest.indexOf("__");
-    const srv = redactSensitive(sep > 0 ? rest.slice(0, sep) : rest);
-    return { displayName: srv ? `mcp:${srv}` : "mcp", isMcp: true, category: "mcp" };
+    const srv = redactMcpServerName(sep > 0 ? rest.slice(0, sep) : rest);
+    return { displayName: srv ? `mcp:${srv}` : "mcp", isMcp: true, category: "mcp", mcpServer: srv };
   }
   if (low.startsWith("mcp_")) {
     const rest = name.slice(4);
     const sep = rest.indexOf("_");
-    const srv = redactSensitive(sep > 0 ? rest.slice(0, sep) : rest);
-    return { displayName: srv ? `mcp:${srv}` : "mcp", isMcp: true, category: "mcp" };
+    const srv = redactMcpServerName(sep > 0 ? rest.slice(0, sep) : rest);
+    return { displayName: srv ? `mcp:${srv}` : "mcp", isMcp: true, category: "mcp", mcpServer: srv };
   }
-  return { displayName: redactSensitive(name), isMcp: false, category: "tool" };
+  return { displayName: redactSensitive(name), isMcp: false, category: "tool", mcpServer: "" };
 }
 
 function extractToolTarget(args: any): string {

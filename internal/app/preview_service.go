@@ -350,6 +350,10 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 	var activity *hud.ActivitySummary
 	var agents *hud.AgentCounts
 	var tasks *hud.TaskCounts
+	mcpInfo := &hud.MCPInfo{
+		ServerCount: 2,
+		ErrorCount:  0,
+	}
 	switch hostID {
 	case "agy":
 		tools = []hud.ToolChip{
@@ -366,6 +370,8 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 			},
 		}
 		tasks = &hud.TaskCounts{Done: 3, Total: 5}
+		mcpInfo.UsedServers = []string{"codegraph", "blender"}
+		mcpInfo.ConfiguredServers = []string{"blender", "context7"}
 	case "claude":
 		tools = []hud.ToolChip{
 			{ID: "preview-bash", Name: "Bash", Target: "go test ./...", Running: true, DurationMs: 1200, StartedAtUnixMs: previewNow.Add(-1200 * time.Millisecond).UnixMilli(), Category: "tool"},
@@ -381,13 +387,21 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 			},
 		}
 		tasks = &hud.TaskCounts{Done: 3, Total: 5}
+		mcpInfo.UsedServers = []string{"context7", "blender"}
+		mcpInfo.ConfiguredServers = []string{"context7", "blender"}
 	case "pi":
 		tools = []hud.ToolChip{
 			{ID: "preview-edit", Name: "edit", Target: "presets.go", Running: true, DurationMs: 600, StartedAtUnixMs: previewNow.Add(-600 * time.Millisecond).UnixMilli(), Category: "tool"},
+			{ID: "preview-mcp-cg", Name: "mcp:codegraph", Running: true, StartedAtUnixMs: previewNow.Add(-300 * time.Millisecond).UnixMilli(), IsMCP: true, Category: "mcp"},
 		}
 		activity = &hud.ActivitySummary{ToolsCompleted: 5}
+		mcpInfo.UsedServers = []string{"codegraph"}
+		mcpInfo.ConfiguredServers = []string{"codegraph", "context7"}
 	case "codex":
 		// Codex sample has no active tool/agent/task row (matching final-hud-v8).
+		mcpInfo.ServerCount = 1
+		mcpInfo.UsedServers = []string{"blender"}
+		mcpInfo.ConfiguredServers = []string{"blender"}
 	}
 
 	return hud.CanonicalState{
@@ -446,10 +460,7 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 		Activity:    activity,
 		Agents:      agents,
 		Tasks:       tasks,
-		MCP: &hud.MCPInfo{
-			ServerCount: 2,
-			ErrorCount:  0,
-		},
+		MCP:         mcpInfo,
 		Env: envInfo,
 		Memory: &hud.MetricRatio{
 			Used:     10_000,

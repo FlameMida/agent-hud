@@ -516,8 +516,7 @@ func cloneSessionSnapshot(snap port.SessionSnapshot) port.SessionSnapshot {
 		st.Tasks = &t
 	}
 	if st.MCP != nil {
-		m := *st.MCP
-		st.MCP = &m
+		st.MCP = hud.CloneMCPInfo(st.MCP)
 	}
 	if st.Env != nil {
 		e := *st.Env
@@ -593,9 +592,61 @@ func cloneAndRedactSessionSnapshot(snap port.SessionSnapshot, digestFn func(stri
 		cp.State.Custom = redCustom
 	}
 
+	cp.State.Model.ID = layout.EnsureInternalModelSanitized(cp.State.Model.ID, "model")
+	cp.State.Model.DisplayName = layout.EnsureInternalModelSanitized(cp.State.Model.DisplayName, "model")
+	cp.State.Model.Provider = layout.EnsureInternalModelSanitized(cp.State.Model.Provider, "provider")
+	cp.State.Model.Effort = layout.RedactText(cp.State.Model.Effort)
+	cp.State.Model.Thinking = layout.RedactText(cp.State.Model.Thinking)
+	cp.State.Model.RouteTag = layout.RedactText(cp.State.Model.RouteTag)
+
+	if len(cp.State.ModelUsage) > 0 {
+		keys := make([]string, 0, len(cp.State.ModelUsage))
+		for k := range cp.State.ModelUsage {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		redUsage := make(map[string]hud.ModelTokenUsage, len(cp.State.ModelUsage))
+		for _, k := range keys {
+			sk := layout.EnsureInternalModelSanitized(k, "model")
+			if sk == "" {
+				continue
+			}
+			if prev, exists := redUsage[sk]; exists {
+				redUsage[sk] = prev.Add(cp.State.ModelUsage[k])
+			} else {
+				redUsage[sk] = cp.State.ModelUsage[k]
+			}
+		}
+		cp.State.ModelUsage = redUsage
+	}
+
 	for i := range cp.State.Tools {
+		cp.State.Tools[i].ID = layout.EnsureInternalToolCallIDSanitized(cp.State.Tools[i].ID)
 		cp.State.Tools[i].Name = layout.RedactSensitive(cp.State.Tools[i].Name)
 		cp.State.Tools[i].Target = layout.RedactSensitive(cp.State.Tools[i].Target)
+	}
+	if cp.State.MCP != nil {
+		sanitizeNames := func(in []string) []string {
+			if len(in) == 0 {
+				return nil
+			}
+			seen := make(map[string]struct{}, len(in))
+			out := make([]string, 0, len(in))
+			for _, raw := range in {
+				s := layout.RedactMCPServerName(raw)
+				if s == "" || strings.EqualFold(s, "agent-hud") {
+					continue
+				}
+				if _, dup := seen[s]; dup {
+					continue
+				}
+				seen[s] = struct{}{}
+				out = append(out, s)
+			}
+			return out
+		}
+		cp.State.MCP.UsedServers = sanitizeNames(cp.State.MCP.UsedServers)
+		cp.State.MCP.ConfiguredServers = sanitizeNames(cp.State.MCP.ConfiguredServers)
 	}
 	if cp.State.Tasks != nil {
 		for i := range cp.State.Tasks.Items {

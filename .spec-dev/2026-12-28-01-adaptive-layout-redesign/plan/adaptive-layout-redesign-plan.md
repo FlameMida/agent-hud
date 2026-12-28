@@ -368,7 +368,7 @@
   - `hud.MCPInfo.{UsedServers,ConfiguredServers []string}`、`hud.CloneMCPInfo`、`layout.SanitizeExternalToolCallID` / `EnsureInternalToolCallIDSanitized`
   - Hook（含 `AgentID`/`ActiveAgents`）/Cursor（`__hud_anon:<seq>` + `k-<12hex>` 无损关联）/Snapshot/Inspect/Pi 全持久化边界零 ID 泄露、Pi 满载错态保活与 `renderMCP`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `internal/domain/layout/mcp_named_render_test.go`：`TestMCPNamedPriorityExpiryAndRedaction`（覆盖 A14 + P2-01）：覆盖报错/运行中/已用/已配置/仅计数 5 态、下划线内嵌密钥 `mcp__sk-ant-dummy123456__find` 先脱敏再截断，以及 `activityRetentionSec` `0/5/60s` 边界亮红与恢复。
   - `internal/adapter/outbound/collector/workspace/collector_test.go`：`TestWorkspaceCollectorExtractsRedactedMCPNames`（验证 `.mcp.json` 提取、排除 `agent-hud`、落盘缓存字节已脱敏）。
   - `internal/adapter/outbound/storage/cache/hook_store_test.go`、`internal/adapter/outbound/storage/cache/file_cache_prune_lock_test.go`（新建）与 `internal/adapter/outbound/collector/transcript/`（覆盖 P0-02 + F02 + F05 + R05 + F04 + R7-04 + R8-01 + R8-08 + R9-01 + R10-01 + R10-02）：① 经 `HookService -> HookStore` 传入含邮箱/内嵌密钥/`agy-0123456789ab` 的外部 `ToolID` **与 `AgentID`（覆盖 `subagent-start`/`subagent-stop`/乱序启动/Stop 墓碑与 `CommitMatchedInvocations` 重写旧 sidecar）**，断言 Hook sidecar JSON 全字节零明文（含 `activeAgents[].id`）且乱序防复活（`53-85`）全绿；② Transcript 覆盖**四组匿名关联边界**：真实外部 ID 为 `anon-1` 不与 `__hud_anon:1` 碰撞、同服务器不同工具（`mcp__codegraph__find` + `mcp__codegraph__search`）并发逆序完成、两敏感工具脱敏后展示名相同仍精确配对、Cursor 落盘重载后继续完成匿名配对（含无名结束保守规则）；③ **全 Cursor 字段版本化脱敏、无碰撞关联编码与旧 Cursor 清洗（R8-01 + R9-01 + R10-01 + R10-02）**：（a）`TestCodexTurnOpenToolsSanitizationAndReloadSpeedParity` 基于 `testdata/codex_rollout_hybrid.jsonl` 注入缺失 `call_id` + `mcp__dev@example.com__find` 与显式敏感 `call_id`（`mcp__sk-ant-dummy123456__find`），验证 output 前落盘 `codex.turnOpenTools` 全字节零明文、重载后 output + `task_complete` 正确闭合计时区间且与全量扫描一致，另验旧脏 `codex.turnOpenTools` 触发清洗；（b）`TestClaudeAndCodexCorrelationIDsOpaqueSanitizationAndReloadParity` 覆盖三类边界：1）将 `claude_blocks.jsonl` 与 `codex_rollout_hybrid.jsonl` 中关联/去重 ID 替换为敏感明文，验证全量/增量重载/零增量清洗零明文且去重/TTFT/速率与 `phase2_transcript_test.go:255-375` 一致；2）**无碰撞测试（R10-02）**：在同一会话分别输入原始 ID `x` 与 `y = EncodeCorrelationID(x)`，断言全量、增量与重载均保持为两条独立响应/消息绝不合并；3）**全可控文本字段逐项脏污测试（R10-01）**：分别单独脏污 `Codex.ModelProvider`、`Codex.CurrentModel`、`LatestModel`/`LatestEffortModel`/`LatestEffort`、`AgyStepResponses[].Model`、`claudeTrackedMsg.Model` 与两个不同敏感 `ModelUsage` 键，验证落盘 Cursor JSON 与 `SessionSnapshot` 全字节零明文、正常模型保持定价可用性、两敏感模型 `ModelUsage` 不合并且分别单独触发 `NeedsSanitizeRewrite`；④ **无增量脏旧 Cursor 跨实例互斥、Staging 全路径复验与 SWR 边界测试（R05 + F04 + R7-04 + R8-08）**：预置含敏感字段的连续旧 Cursor 且 transcript 零变化，断言（a）Inspect 只读严格零写盘（内存脱敏）；（b）两个独立 `transcript.NewCollector` 实例共享同 `cacheDir` 交错测试（普通增量、全量重建与零增量清洗三种 `PrepareRender` 暂存路径 `P PrepareRender -> Q 推进 Cursor -> P Commit` 及读己之写语义，证明 `WithEntryLock` 跨实例互斥绝不覆盖 Q 新进度）；（c）同一 `SWRCoordinator` 下未提交 `PrepareRender` 后 1 秒内立即执行可写 `Render`，断言前者零写盘且不污染 SWR 新鲜缓存，后者原子脱敏重写且磁盘 Cursor 全字节零明文、`SourceGen`/`Offset`/扫描锚点不变（保留 `phase2_transcript_test.go:155-229` 并发增量保护）；⑤ **Prune 清理与独立 Collector 交错测试（R8-08）**：`TestFileCachePruneAndTranscriptEntryLockInterleaving` 预置 >14 天旧 Cursor，在 `pruneOlderThanLocked` 初判过期后、获取条目锁前注入确定性屏障，并发独立 Collector 在 `WithEntryLock` 内原子提交新 Cursor 后释放 Prune，断言 Prune 在锁内重检身份与过期时间后不删除新文件且后续扫描 `SourceGen` 不重置（另验同键连续写触发 `maybePruneLocked` 无死锁）。
@@ -378,7 +378,7 @@
     2. 缺失 `toolCallId` 调用 `mcp__dev@example.com__find`、`mcp__sk-ant-dummy123456__find`、`agy-0123456789ab`，断言完整 `JSON.stringify(toPayload(80))` 全字节零明文（含 `tools[].id`），且后续 `onToolExecutionEnd("", ...)` 仍正确闭合计数；
     3. `resetForSession()` 分别覆盖新宿主 `getMcpServers()` 返回 `[]`、返回 `["new-mcp"]`、抛异常三种场景，均断言零旧会话 MCP 名称/计数残留。
 
-- [ ] **步骤 2：确认有效红**（以下六条红测命令**分别独立执行**，不短路，覆盖 Hook/FileCache Prune/Transcript+Codex `TurnOpenTools`/Layout/Workspace/App/Pi 全部新增红测）
+- [x] **步骤 2：确认有效红**（以下六条红测命令**分别独立执行**，不短路，覆盖 Hook/FileCache Prune/Transcript+Codex `TurnOpenTools`/Layout/Workspace/App/Pi 全部新增红测）
   - 命令 A：`go test -v -count=1 -run TestMCPNamedPriorityExpiryAndRedaction ./internal/domain/layout`
   - 命令 B：`go test -v -count=1 -run TestWorkspaceCollectorExtractsRedactedMCPNames ./internal/adapter/outbound/collector/workspace`
   - 命令 C：`go test -v -count=1 -run "TestHookStoreSanitizesToolAndAgentIDs|TestFileCachePruneAndTranscriptEntryLockInterleaving" ./internal/adapter/outbound/storage/cache`
@@ -387,20 +387,28 @@
   - 命令 F：`node --test adapters/pi/__tests__/v2_activity_and_restart.test.ts`
   预期：六条红测命令（含 C 覆盖 Hook+Prune 锁、D 覆盖 Transcript+Codex `TurnOpenTools`+Claude/Codex 关联 ID 脱敏、E 覆盖端到端零明文+竞争全量重建落败跳过计费）均独立返回非零失败（Hook sidecar/AgentID、Cursor、Codex `codex.turnOpenTools`/`seenResponseIds` 与 Claude `apiRequests`/`messages`/`aliases` 泄露原始 ID、`_sk-ant-..._` 漏脱敏、跨实例与 Prune 缺 `WithEntryLock`、落败暂存未阻断计费、Pi 6 条 `running`/6 次 `read` 挤掉 MCP 报错芯片）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 按文件清单逐一更新全部 Go 与 Pi TypeScript 文件，并同步迁移 `v2_render_activity_quota_test.go:514-537` 与 `host/pi/v2_normalizer_test.go:9-65`。
 
-- [ ] **步骤 4：确认绿并跑无过滤受影响包全测与快检**
+- [x] **步骤 4：确认绿并跑无过滤受影响包全测与快检**
   运行：`go test -race -count=1 ./internal/domain/... ./internal/adapter/outbound/collector/workspace ./internal/adapter/outbound/collector/transcript ./internal/adapter/outbound/host/pi ./internal/adapter/outbound/storage/cache ./internal/app && node --test adapters/pi/__tests__/*.test.ts` 和 `go vet ./... && go test -count=1 -run '^TestASTArchitectureBoundaries$' ./internal`
   预期：全部受影响包**无过滤全量通过**，`-race` 零数据竞争。
 
-- [ ] **步骤 5：还原自查**
+- [x] **步骤 5：还原自查**
   使用真实 `.mcp.json` + Hook/Transcript 集成夹具（经 `RenderService` 渲染）及更新后的 `preview` 输出宽 120 / 窄 80 终端文本，对照 `spec/assets/final-hud-v8/index.html` 的「运行中」与「待确认 + MCP 错」核对具名 MCP 配色、截断与过期恢复。
 
-- [ ] **步骤 6：提交**
+- [x] **步骤 6：提交**
   `git commit -m "feat(T05): implement named MCP pipeline, Hook/Cursor/Pi ID sanitization, embedded-secret redaction, and Pi saturated error survival"`
 
 红转绿记录：
+- 独立红测 A（`internal/domain/layout`）：`TestMCPNamedPriorityExpiryAndRedaction` 全部 3 个子用例在目标断言失败（`⚠ mcp:1 err` 未具名、`***` 缺失、`retention=0` 落回 `mcp:2`）。
+- 独立红测 B（`internal/adapter/outbound/collector/workspace`）：`TestWorkspaceCollectorExtractsRedactedMCPNames` 失败（`MCP.ConfiguredServers` 为空）。
+- 独立红测 C（`internal/adapter/outbound/storage/cache`）：`TestHookStoreSanitizesToolAndAgentIDs`（`SanitizationVersion=0`）与 `TestFileCachePruneAndTranscriptEntryLockInterleaving`（未实现 `port.LockedCacheStore`）均独立失败。
+- 独立红测 D（`internal/adapter/outbound/collector/transcript`）：`TestTranscriptAnonCorrKeyAndCrossInstanceSanitizeRewrite`（Cursor 泄露 `sk-ant-aaa111111` 及 ReadOnly 泄露）、`TestCodexTurnOpenToolsSanitizationAndReloadSpeedParity`（缺失 `call_id` 速率 250 != 100）、`TestClaudeAndCodexCorrelationIDsOpaqueSanitizationAndReloadParity`（泄露 `req-sk-ant-req111111` 且 8 项可控字段零增量脏 Cursor 均未重写）均独立失败。
+- 独立红测 E（`internal/app`）：`TestNamedMCPEndToEndHookCursorSnapshotInspectZeroLeak` 与 `TestCompetingFullRebuildRejectedStagedCursorSkipsCostCommit` 全部 10 场景（竞争全量重建、锁超时/IO/前序失败、淘汰续接、停计费/零 Offset/SWR 1s 校准、采集中途重载双路径）均独立失败。
+- 独立红测 F（`adapters/pi`）：`v2_activity_and_restart.test.ts` 3 项新增测试均独立失败（6 次 `read` 挤掉 MCP 错态、payload 泄露 `dev@example.com`、`resetForSession` `server_names` 缺失）。
+- 转绿验证：10 个 Go 包 `-race` 477/477 全绿 + `adapters/pi/__tests__/*.test.ts` 38/38 全绿 + `go vet ./...` + `TestASTArchitectureBoundaries` 通过。
+- 还原自查：运行 4 宿主（`agy`/`claude`/`pi`/`codex`）× 120/80 列（`zh-CN`）共 8 屏预览与 E2E `RenderService` 渲染，核对 `▸ mcp:codegraph`、`mcp:context7, blender` / `mcp:context7 +1`、`mcp:blender`、`⚠ mcp:blender err` 过期恢复与配色一致。
 
 ---
 

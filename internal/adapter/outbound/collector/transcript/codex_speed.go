@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
 )
 
 const maxCodexSeenResponses = 256
@@ -103,13 +104,13 @@ func (cs *CursorState) applyCodexLine(rec *rawTranscriptLine, tsMs int64, lineOr
 		}
 		st := cs.ensureCodexState()
 		if id := strings.TrimSpace(rec.Payload.ID); id != "" {
-			st.SessionMetaID = id
 			if expectedSessionID != "" && !strings.EqualFold(id, expectedSessionID) {
 				st.SessionMismatch = true
 			}
+			st.SessionMetaID = layout.EncodeCorrelationID(id)
 		}
 		if prov := strings.TrimSpace(rec.Payload.ModelProvider); prov != "" {
-			st.ModelProvider = prov
+			st.ModelProvider = layout.SanitizeExternalModelIdentifier(prov, "provider")
 		}
 		if rec.Payload.SubagentHistoryStartOrdinal > 0 {
 			st.HistoryStartOrdinal = rec.Payload.SubagentHistoryStartOrdinal
@@ -135,12 +136,12 @@ func (cs *CursorState) applyCodexLine(rec *rawTranscriptLine, tsMs int64, lineOr
 		}
 		switch rec.Type {
 		case "turn_context":
-			if m := strings.TrimSpace(rec.Payload.Model); m != "" {
+			if m := layout.SanitizeExternalModelIdentifier(rec.Payload.Model, "model"); m != "" {
 				st.CurrentModel = m
 				cs.LatestModel = m
 			}
 			if tid := strings.TrimSpace(rec.Payload.TurnID); tid != "" {
-				st.CurrentTurnID = tid
+				st.CurrentTurnID = layout.EncodeCorrelationID(tid)
 			}
 		case "token_usage_record":
 			cs.applyCodexTokenUsageRecord(st, rec.Payload)
@@ -177,14 +178,14 @@ func (cs *CursorState) applyCodexUsageDelta(st *codexRolloutState, model string,
 }
 
 func (cs *CursorState) applyCodexTokenUsageRecord(st *codexRolloutState, p *codexPayload) {
-	respID := strings.TrimSpace(p.ResponseID)
+	respID := layout.EncodeCorrelationID(p.ResponseID)
 	if respID != "" && st.hasSeenResponse(respID) {
 		return
 	}
 	if respID != "" {
 		st.markSeenResponse(respID)
 	}
-	model := strings.TrimSpace(p.Model)
+	model := layout.SanitizeExternalModelIdentifier(p.Model, "model")
 	if model != "" {
 		st.CurrentModel = model
 		cs.LatestModel = model
@@ -330,35 +331,34 @@ func (cs *CursorState) applyCodexRolloutEventV3(st *codexRolloutState, lineType 
 			}
 		case "task_complete":
 			clear(cs.ActiveTools)
+			clear(cs.AnonQueues)
 			cs.finalizeCodexTurn(st, tsMs)
 		case "turn_aborted":
 			clear(cs.ActiveTools)
+			clear(cs.AnonQueues)
 			cs.resetCodexTurn(st)
 		}
 		return
 	}
 
-	// response_item
+	// response_item: reuse sanitized/opaque callID returned by applyCodexRolloutEvent for TurnOpenTools.
 	switch p.Type {
 	case "function_call", "custom_tool_call":
-		callID := strings.TrimSpace(p.CallID)
-		if callID == "" {
-			callID = p.Name
-		}
+		callID := cs.applyCodexRolloutEvent(lineType, p, tsMs)
 		if tsMs > 0 && callID != "" {
 			st.TurnOpenTools[callID] = tsMs
 		}
-		cs.applyCodexRolloutEvent(lineType, p, tsMs)
 
 	case "function_call_output", "custom_tool_call_output":
-		callID := strings.TrimSpace(p.CallID)
-		if startMs, ok := st.TurnOpenTools[callID]; ok {
-			delete(st.TurnOpenTools, callID)
-			if startMs > 0 && tsMs > startMs {
-				st.TurnToolIntervals = append(st.TurnToolIntervals, timeInterval{StartMs: startMs, EndMs: tsMs})
+		callID := cs.applyCodexRolloutEvent(lineType, p, tsMs)
+		if callID != "" {
+			if startMs, ok := st.TurnOpenTools[callID]; ok {
+				delete(st.TurnOpenTools, callID)
+				if startMs > 0 && tsMs > startMs {
+					st.TurnToolIntervals = append(st.TurnToolIntervals, timeInterval{StartMs: startMs, EndMs: tsMs})
+				}
 			}
 		}
-		cs.applyCodexRolloutEvent(lineType, p, tsMs)
 	}
 }
 

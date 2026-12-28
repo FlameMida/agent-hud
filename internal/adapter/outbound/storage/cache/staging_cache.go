@@ -14,8 +14,9 @@ type stagingKey struct {
 }
 
 type stagingEntry struct {
-	data    []byte
-	modTime time.Time
+	data     []byte
+	modTime  time.Time
+	commitFn func(ctx context.Context) error
 }
 
 // StagingCacheStore provides a request-scoped read-through cache view that buffers all
@@ -77,6 +78,29 @@ func (s *StagingCacheStore) WriteAtomic(bucket, key string, data []byte) error {
 	return nil
 }
 
+// StageConditional buffers previewBytes in memory for read-your-writes while deferring
+// final verification and atomic persistence to commitFn during Commit.
+func (s *StagingCacheStore) StageConditional(bucket, key string, previewBytes []byte, commitFn func(ctx context.Context) error) {
+	if s == nil {
+		return
+	}
+	k := stagingKey{bucket: bucket, key: key}
+	cp := append([]byte(nil), previewBytes...)
+	s.mu.Lock()
+	if s.staged == nil {
+		s.staged = make(map[stagingKey]stagingEntry)
+	}
+	if _, exists := s.staged[k]; !exists {
+		s.order = append(s.order, k)
+	}
+	s.staged[k] = stagingEntry{
+		data:     cp,
+		modTime:  time.Now(),
+		commitFn: commitFn,
+	}
+	s.mu.Unlock()
+}
+
 // PruneOlderThan is a strict no-op during staged execution.
 func (s *StagingCacheStore) PruneOlderThan(time.Duration) error {
 	return nil
@@ -98,14 +122,19 @@ func (s *StagingCacheStore) Commit(ctx context.Context) error {
 		return nil
 	}
 	type item struct {
-		k    stagingKey
-		data []byte
+		k        stagingKey
+		data     []byte
+		commitFn func(ctx context.Context) error
 	}
 	s.mu.RLock()
 	items := make([]item, 0, len(s.order))
 	for _, k := range s.order {
 		if ent, ok := s.staged[k]; ok {
-			items = append(items, item{k: k, data: append([]byte(nil), ent.data...)})
+			items = append(items, item{
+				k:        k,
+				data:     append([]byte(nil), ent.data...),
+				commitFn: ent.commitFn,
+			})
 		}
 	}
 	s.mu.RUnlock()
@@ -113,6 +142,12 @@ func (s *StagingCacheStore) Commit(ctx context.Context) error {
 	for _, it := range items {
 		if ctx != nil && ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if it.commitFn != nil {
+			if err := it.commitFn(ctx); err != nil {
+				return err
+			}
+			continue
 		}
 		if err := s.base.WriteAtomic(it.k.bucket, it.k.key, it.data); err != nil {
 			return err
@@ -155,6 +190,7 @@ func (r *ReadOnlyCacheStore) IsReadOnly() bool {
 }
 
 var (
-	_ port.StagingCacheStore  = (*StagingCacheStore)(nil)
-	_ port.ReadOnlyCacheStore = (*ReadOnlyCacheStore)(nil)
+	_ port.StagingCacheStore            = (*StagingCacheStore)(nil)
+	_ port.ConditionalStagingCacheStore = (*StagingCacheStore)(nil)
+	_ port.ReadOnlyCacheStore           = (*ReadOnlyCacheStore)(nil)
 )

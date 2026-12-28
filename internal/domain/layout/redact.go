@@ -21,8 +21,9 @@ var (
 	reAgyScope    = regexp.MustCompile(`(?i)agy-[0-9a-f]{12}`)
 	reMultiSpace  = regexp.MustCompile(`\s+`)
 
-	reReservedModelFull = regexp.MustCompile(`^(?i)(?:redacted|ext)-(?:model|provider)(?:-c)?-[0-9a-f]{12}(?:/.*)?$`)
-	reURLSchemePrefix   = regexp.MustCompile(`(?i)^[a-z][a-z0-9+.-]*://`)
+	reReservedModelFull       = regexp.MustCompile(`^(?i)(?:redacted|ext)-(?:model|provider)(?:-c)?-[0-9a-f]{12}(?:/.*)?$`)
+	reURLSchemePrefix         = regexp.MustCompile(`(?i)^[a-z][a-z0-9+.-]*://`)
+	reValidInternalToolCallID = regexp.MustCompile(`^(?:__hud_anon:[0-9]+|call-[0-9a-f]{12}|ext-[0-9a-f]{12}|pi-call-[0-9]+-[0-9]+)$`)
 )
 
 // RedactText strips control/escape sequences and masks credentials, tokens, URL userinfo/query secrets,
@@ -565,4 +566,118 @@ func EnsureInternalModelSanitized(raw, kind string) string {
 		return norm
 	}
 	return SanitizeExternalModelIdentifier(norm, k)
+}
+
+// EncodeCorrelationID deterministically hashes any non-empty external correlation ID into an opaque
+// cid-<16hex> token without shape-based skipping, preventing collision between x and EncodeCorrelationID(x).
+func EncodeCorrelationID(rawID string) string {
+	norm := strings.TrimSpace(rawID)
+	if norm == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("cid:" + norm))
+	return "cid-" + hex.EncodeToString(sum[:8])
+}
+
+// RedactMCPServerName redacts sensitive credentials/tokens/emails/scopes from an MCP server name
+// BEFORE any display truncation and caps stored output to 64 UTF-8 bytes on rune boundaries.
+func RedactMCPServerName(raw string) string {
+	s := RedactText(raw)
+	if s == "" {
+		return ""
+	}
+	if len(s) <= 64 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(64)
+	for _, r := range s {
+		rl := utf8.RuneLen(r)
+		if rl < 0 {
+			continue
+		}
+		if b.Len()+rl > 64 {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// AnonToolCorrKey derives a deterministic cleartext-free k-<12hex> correlation key from a raw tool name
+// so anonymous start/end calls pair losslessly even when two sensitive tools share the same redacted label.
+func AnonToolCorrKey(rawToolName string) string {
+	norm := strings.TrimSpace(rawToolName)
+	if norm == "" {
+		return ""
+	}
+	return "k-" + sha256Hex12("anon-tool:"+norm)
+}
+
+func hasReservedToolCallPrefix(s string) bool {
+	low := strings.ToLower(s)
+	return strings.HasPrefix(low, "__hud_anon:") ||
+		strings.HasPrefix(low, "call-") ||
+		strings.HasPrefix(low, "ext-") ||
+		strings.HasPrefix(low, "pi-call-")
+}
+
+func isCleanSafeToolCallID(norm string) bool {
+	if norm == "" || len(norm) > 128 || hasReservedToolCallPrefix(norm) {
+		return false
+	}
+	if strings.HasPrefix(strings.ToLower(norm), "mcp__") {
+		return false
+	}
+	if RedactText(norm) != norm {
+		return false
+	}
+	if strings.Contains(norm, "://") || strings.Contains(norm, "//") ||
+		strings.ContainsAny(norm, " \t\r\n?#@=&*\"'\\/") {
+		return false
+	}
+	for _, r := range norm {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '.' || r == '_' || r == ':' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// SanitizeExternalToolCallID sanitizes an untrusted external tool/agent call ID at the ingestion boundary:
+//   - inputs colliding with internal reserved prefixes (__hud_anon:, call-, ext-, pi-call-) escape to ext-<12hex>;
+//   - clean non-reserved IDs pass through verbatim;
+//   - sensitive/URL/malformed IDs hash deterministically to call-<12hex>.
+func SanitizeExternalToolCallID(rawID string) string {
+	norm := strings.TrimSpace(SanitizeText(strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(rawID)))
+	if norm == "" {
+		return ""
+	}
+	if hasReservedToolCallPrefix(norm) {
+		return "ext-" + sha256Hex12("ext-tool:"+norm)
+	}
+	if isCleanSafeToolCallID(norm) {
+		return norm
+	}
+	return "call-" + sha256Hex12("tool:"+norm)
+}
+
+// EnsureInternalToolCallIDSanitized idempotently validates an already-sanitized internal tool/agent call ID
+// without double-escaping valid reserved tokens, falling back to SanitizeExternalToolCallID if dirty.
+func EnsureInternalToolCallIDSanitized(rawID string) string {
+	norm := strings.TrimSpace(SanitizeText(strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(rawID)))
+	if norm == "" {
+		return ""
+	}
+	if hasReservedToolCallPrefix(norm) {
+		if reValidInternalToolCallID.MatchString(norm) && RedactText(norm) == norm {
+			return norm
+		}
+		return SanitizeExternalToolCallID(norm)
+	}
+	if isCleanSafeToolCallID(norm) {
+		return norm
+	}
+	return SanitizeExternalToolCallID(norm)
 }

@@ -20,8 +20,9 @@ import (
 )
 
 const (
-	hookSidecarSchemaVersion = 1
-	hookLockStaleAge         = 2 * time.Second
+	hookSidecarSchemaVersion   = 1
+	hookSidecarSanitizationVer = 1
+	hookLockStaleAge           = 2 * time.Second
 	hookLockWaitBudget       = 50 * time.Millisecond
 	hookSidecarFreshTTL      = 30 * time.Minute
 	hookSidecarMaxFiles      = 50
@@ -114,6 +115,7 @@ func (s *HookEventStore) Apply(event port.HookEvent, now time.Time) error {
 		isNewFile = true
 		st = port.HookSessionState{
 			SchemaVersion:        hookSidecarSchemaVersion,
+			SanitizationVersion:  hookSidecarSanitizationVer,
 			HostID:               host,
 			SessionID:            sid,
 			MatchedHighWatermark: -1,
@@ -123,16 +125,31 @@ func (s *HookEventStore) Apply(event port.HookEvent, now time.Time) error {
 		if json.Unmarshal(raw, &st) != nil || st.SchemaVersion != hookSidecarSchemaVersion {
 			st = port.HookSessionState{
 				SchemaVersion:        hookSidecarSchemaVersion,
+				SanitizationVersion:  hookSidecarSanitizationVer,
 				HostID:               host,
 				SessionID:            sid,
 				MatchedHighWatermark: -1,
 				HasMatchedWatermark:  true,
 			}
-		} else if !st.HasMatchedWatermark {
-			st.MatchedHighWatermark = -1
-			st.HasMatchedWatermark = true
+		} else {
+			if !st.HasMatchedWatermark {
+				st.MatchedHighWatermark = -1
+				st.HasMatchedWatermark = true
+			}
+			sanitizeHookSessionState(&st)
 		}
 	}
+
+	// Single external encoding boundary: events from HookService carry IdentifiersSanitized=true
+	// (idempotent internal check); direct external callers undergo SanitizeExternalToolCallID.
+	if event.IdentifiersSanitized {
+		event.ToolID = layout.EnsureInternalToolCallIDSanitized(event.ToolID)
+		event.AgentID = layout.EnsureInternalToolCallIDSanitized(event.AgentID)
+	} else {
+		event.ToolID = layout.SanitizeExternalToolCallID(event.ToolID)
+		event.AgentID = layout.SanitizeExternalToolCallID(event.AgentID)
+	}
+	event.IdentifiersSanitized = true
 
 	ts := event.TimestampUnixMs
 	if ts <= 0 {
@@ -194,6 +211,7 @@ func (s *HookEventStore) LoadFresh(hostID, sessionID string, now time.Time) (por
 		st.MatchedHighWatermark = -1
 		st.HasMatchedWatermark = true
 	}
+	sanitizeHookSessionState(&st)
 	return st, true
 }
 
@@ -233,7 +251,10 @@ func (s *HookEventStore) CommitMatchedInvocations(
 	}
 
 	sidecar := s.sidecarPath(host, sid)
-	unlock, err := paths.AcquireFileLock(sidecar+".lock", hookLockStaleAge, hookLockWaitBudget)
+	mu := stripeMutex(&s.locks, sidecar)
+	mu.Lock()
+	defer mu.Unlock()
+	unlock, err := paths.AcquireFileLock(sidecar+".lock", hookLockStaleAge, effectiveHookLockWaitBudget())
 	if err != nil {
 		// Non-blocking fallback: return current disk snapshot without stalling render.
 		st, _ := s.LoadFresh(host, sid, now)
@@ -243,6 +264,7 @@ func (s *HookEventStore) CommitMatchedInvocations(
 
 	var st port.HookSessionState
 	isNewFile := false
+	sanitizedChanged := false
 	raw, rErr := os.ReadFile(sidecar)
 	if rErr != nil {
 		if !errors.Is(rErr, os.ErrNotExist) {
@@ -251,6 +273,7 @@ func (s *HookEventStore) CommitMatchedInvocations(
 		isNewFile = true
 		st = port.HookSessionState{
 			SchemaVersion:        hookSidecarSchemaVersion,
+			SanitizationVersion:  hookSidecarSanitizationVer,
 			HostID:               host,
 			SessionID:            sid,
 			MatchedHighWatermark: -1,
@@ -260,14 +283,19 @@ func (s *HookEventStore) CommitMatchedInvocations(
 		if json.Unmarshal(raw, &st) != nil || st.SchemaVersion != hookSidecarSchemaVersion {
 			st = port.HookSessionState{
 				SchemaVersion:        hookSidecarSchemaVersion,
+				SanitizationVersion:  hookSidecarSanitizationVer,
 				HostID:               host,
 				SessionID:            sid,
 				MatchedHighWatermark: -1,
 				HasMatchedWatermark:  true,
 			}
-		} else if !st.HasMatchedWatermark {
-			st.MatchedHighWatermark = -1
-			st.HasMatchedWatermark = true
+			sanitizedChanged = true
+		} else {
+			if !st.HasMatchedWatermark {
+				st.MatchedHighWatermark = -1
+				st.HasMatchedWatermark = true
+			}
+			sanitizedChanged = sanitizeHookSessionState(&st)
 		}
 	}
 
@@ -296,7 +324,7 @@ func (s *HookEventStore) CommitMatchedInvocations(
 	})
 
 	maxSeenInBatch := latestObservedInvNum
-	changed := isNewFile
+	changed := isNewFile || sanitizedChanged
 	for _, c := range sorted {
 		if c.InvocationNum < 0 || c.OutputTokens <= 0 || c.EffectiveGenMs < 0 || c.EffectiveGenMs > hud.SpeedMaxResponseSpanMs {
 			continue
@@ -393,10 +421,119 @@ func (s *HookEventStore) CommitMatchedInvocations(
 	return st, nil
 }
 
+func sanitizeHookToolName(rawName string, isMCP bool, cat string) string {
+	name := strings.TrimSpace(rawName)
+	if name == "" {
+		return ""
+	}
+	low := strings.ToLower(name)
+	if isMCP || strings.EqualFold(cat, "mcp") || strings.HasPrefix(low, "mcp__") || strings.HasPrefix(low, "mcp:") {
+		switch {
+		case strings.HasPrefix(low, "mcp:"):
+			srv := layout.RedactMCPServerName(name[4:])
+			if srv != "" {
+				return "mcp:" + srv
+			}
+			return "mcp"
+		case strings.HasPrefix(low, "mcp__"):
+			rest := name[5:]
+			if idx := strings.Index(rest, "__"); idx > 0 {
+				rest = rest[:idx]
+			}
+			srv := layout.RedactMCPServerName(rest)
+			if srv != "" {
+				return "mcp:" + srv
+			}
+			return "mcp"
+		case strings.HasPrefix(low, "mcp_") && len(name) > 4:
+			rest := name[4:]
+			if idx := strings.IndexByte(rest, '_'); idx > 0 {
+				rest = rest[:idx]
+			}
+			srv := layout.RedactMCPServerName(rest)
+			if srv != "" {
+				return "mcp:" + srv
+			}
+			return "mcp"
+		}
+	}
+	return layout.RedactSensitive(name)
+}
+
+func sanitizeHookSessionState(st *port.HookSessionState) bool {
+	if st == nil {
+		return false
+	}
+	isLegacy := st.SanitizationVersion < hookSidecarSanitizationVer
+	changed := isLegacy
+	idFn := layout.EnsureInternalToolCallIDSanitized
+	if isLegacy {
+		idFn = layout.SanitizeExternalToolCallID
+	}
+
+	for i := range st.ActiveTools {
+		t := &st.ActiveTools[i]
+		newID := idFn(t.ID)
+		newName := sanitizeHookToolName(t.Name, t.IsMCP, t.Category)
+		newTarget := layout.RedactSensitive(t.Target)
+		if newID != t.ID || newName != t.Name || newTarget != t.Target {
+			t.ID = newID
+			t.Name = newName
+			t.Target = newTarget
+			changed = true
+		}
+	}
+	for i := range st.ActiveAgents {
+		a := &st.ActiveAgents[i]
+		newID := idFn(a.ID)
+		newRole := layout.RedactSensitive(a.Role)
+		if newID != a.ID || newRole != a.Role {
+			a.ID = newID
+			a.Role = newRole
+			changed = true
+		}
+	}
+	for i := range st.CompletedEvents {
+		ev := &st.CompletedEvents[i]
+		newID := idFn(ev.ID)
+		newName := sanitizeHookToolName(ev.Name, ev.IsMCP, ev.Category)
+		newTarget := layout.RedactSensitive(ev.Target)
+		if newID != ev.ID || newName != ev.Name || newTarget != ev.Target {
+			ev.ID = newID
+			ev.Name = newName
+			ev.Target = newTarget
+			changed = true
+		}
+	}
+	if len(st.Tombstones) > 0 {
+		rebuilt := make(map[string]int64, len(st.Tombstones))
+		tombChanged := false
+		for k, ts := range st.Tombstones {
+			nk := idFn(k)
+			if nk != k {
+				tombChanged = true
+			}
+			if nk == "" {
+				tombChanged = true
+				continue
+			}
+			if prev, exists := rebuilt[nk]; !exists || ts > prev {
+				rebuilt[nk] = ts
+			}
+		}
+		if tombChanged {
+			st.Tombstones = rebuilt
+			changed = true
+		}
+	}
+	st.SanitizationVersion = hookSidecarSanitizationVer
+	return changed
+}
+
 func applyHookEventToState(st *port.HookSessionState, ev port.HookEvent, ts int64) {
 	cat := normalizeHookCategory(ev.Category, ev.IsMCP)
 	safeTarget := layout.RedactSensitive(ev.Target)
-	safeToolName := layout.RedactSensitive(ev.ToolName)
+	safeToolName := sanitizeHookToolName(ev.ToolName, ev.IsMCP, cat)
 	safeAgentRole := layout.RedactSensitive(ev.AgentRole)
 
 	switch ev.Event {

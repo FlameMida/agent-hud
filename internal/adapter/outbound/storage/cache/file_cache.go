@@ -3,13 +3,17 @@ package cache
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 var (
@@ -26,17 +30,50 @@ func tryAcquireCacheSharedLock(cacheDir string) (func(), bool, error) {
 }
 
 const (
-	pruneInterval    = 24 * time.Hour
-	defaultMaxAge    = 7 * 24 * time.Hour
-	transcriptMaxAge = 14 * 24 * time.Hour
-	pruneMarker      = ".last-prune"
-	bucketsSubdir    = "buckets"
+	pruneInterval         = 24 * time.Hour
+	defaultMaxAge         = 7 * 24 * time.Hour
+	transcriptMaxAge      = 14 * 24 * time.Hour
+	pruneMarker           = ".last-prune"
+	bucketsSubdir         = "buckets"
+	fileCacheLockStaleAge = 2 * time.Second
+	fileCacheLockWait     = 250 * time.Millisecond
 )
 
-// FileCache implements port.CacheStore with 0700 directories, 0600 atomic files,
-// isolated bucket storage (never touching top-level ledger/snapshot files), and 24h-throttled pruning.
+func effectiveFileCacheLockWait() time.Duration {
+	if runtime.GOOS == "windows" {
+		return 500 * time.Millisecond
+	}
+	return fileCacheLockWait
+}
+
+// FileCache implements port.CacheStore and port.LockedCacheStore with 0700 directories, 0600 atomic files,
+// isolated bucket storage (never touching top-level ledger/snapshot files), entry-level locking, and 24h-throttled pruning.
 type FileCache struct {
-	rootDir string
+	rootDir                      string
+	locks                        [32]sync.Mutex
+	hookMu                       sync.RWMutex
+	testBeforePruneEntryLockHook func(bucket, entryName string)
+}
+
+// SetTestBeforePruneEntryLockHook installs an optional test hook invoked in pruneOlderThanLocked
+// after an entry is initially found expired and before acquiring the entry lock to delete it.
+func (c *FileCache) SetTestBeforePruneEntryLockHook(fn func(bucket, entryName string)) {
+	if c == nil {
+		return
+	}
+	c.hookMu.Lock()
+	c.testBeforePruneEntryLockHook = fn
+	c.hookMu.Unlock()
+}
+
+func (c *FileCache) getBeforePruneEntryLockHook() func(bucket, entryName string) {
+	if c == nil {
+		return nil
+	}
+	c.hookMu.RLock()
+	fn := c.testBeforePruneEntryLockHook
+	c.hookMu.RUnlock()
+	return fn
 }
 
 // NewFileCache creates a FileCache rooted at rootDir.
@@ -62,26 +99,110 @@ func (c *FileCache) Read(bucket, key string) ([]byte, time.Time, bool) {
 }
 
 // WriteAtomic writes data atomically with 0600 permissions inside a 0700 bucket directory.
-// Degrades non-blockingly in 0ms without writing when lifecycle-cache.flock is exclusively held.
+// Follows global lock order: L2 shared lease -> stripe mutex -> entry .lock file lock.
+// Automatic pruning runs strictly AFTER releasing entry locks to prevent self-deadlock or lock inversion.
 func (c *FileCache) WriteAtomic(bucket, key string, data []byte) error {
 	if c == nil || c.rootDir == "" {
 		return nil
 	}
-	unlock, acquired, err := tryAcquireCacheSharedLock(c.rootDir)
+	unlockL2, acquired, err := tryAcquireCacheSharedLock(c.rootDir)
 	if err != nil {
 		return err
 	}
 	if !acquired {
 		return nil
 	}
-	defer unlock()
+	defer unlockL2()
 
 	path := c.entryPath(bucket, key)
-	if err := writeAtomic0600(path, data); err != nil {
-		return err
+	mu := stripeMutex(&c.locks, path)
+	mu.Lock()
+	unlockFile, lockErr := paths.AcquireFileLock(path+".lock", fileCacheLockStaleAge, effectiveFileCacheLockWait())
+	if lockErr != nil {
+		mu.Unlock()
+		return lockErr
+	}
+	wErr := writeAtomic0600(path, data)
+	unlockFile()
+	mu.Unlock()
+	if wErr != nil {
+		return wErr
 	}
 	c.maybePruneLocked()
 	return nil
+}
+
+type lockedEntryCacheStore struct {
+	parent *FileCache
+	bucket string
+	key    string
+	path   string
+	wrote  bool
+}
+
+func (h *lockedEntryCacheStore) Read(bucket, key string) ([]byte, time.Time, bool) {
+	if h == nil || h.parent == nil {
+		return nil, time.Time{}, false
+	}
+	return h.parent.Read(bucket, key)
+}
+
+func (h *lockedEntryCacheStore) WriteAtomic(bucket, key string, data []byte) error {
+	if h == nil || h.parent == nil {
+		return nil
+	}
+	if bucket != h.bucket || key != h.key {
+		return errors.New("cache: locked entry handle restricted to its bound bucket/key")
+	}
+	if err := writeAtomic0600(h.path, data); err != nil {
+		return err
+	}
+	h.wrote = true
+	return nil
+}
+
+func (h *lockedEntryCacheStore) PruneOlderThan(time.Duration) error {
+	return nil
+}
+
+// WithEntryLock executes fn under the global lock order L2 shared lease -> stripe mutex -> entry .lock,
+// passing a scoped CacheStore handle that writes the locked entry directly without re-entering locks or
+// running maybePruneLocked inside the critical section.
+func (c *FileCache) WithEntryLock(bucket, key string, fn func(locked port.CacheStore) error) error {
+	if c == nil || c.rootDir == "" || fn == nil {
+		return nil
+	}
+	unlockL2, acquired, err := tryAcquireCacheSharedLock(c.rootDir)
+	if err != nil {
+		return err
+	}
+	if !acquired {
+		return port.ErrStagedCommitConflict
+	}
+	defer unlockL2()
+
+	path := c.entryPath(bucket, key)
+	mu := stripeMutex(&c.locks, path)
+	mu.Lock()
+	unlockFile, lockErr := paths.AcquireFileLock(path+".lock", fileCacheLockStaleAge, effectiveFileCacheLockWait())
+	if lockErr != nil {
+		mu.Unlock()
+		return lockErr
+	}
+	handle := &lockedEntryCacheStore{
+		parent: c,
+		bucket: bucket,
+		key:    key,
+		path:   path,
+	}
+	fnErr := fn(handle)
+	unlockFile()
+	mu.Unlock()
+
+	if handle.wrote && fnErr == nil {
+		c.maybePruneLocked()
+	}
+	return fnErr
 }
 
 // PruneOlderThan removes expired 64-hex JSON cache entries strictly under the 5 managed
@@ -135,6 +256,27 @@ func (c *FileCache) pruneOlderThanLocked(maxAge time.Duration) error {
 					continue
 				}
 				if efi.ModTime().Before(cutoff) {
+					if hook := c.getBeforePruneEntryLockHook(); hook != nil {
+						hook(bucket, name)
+					}
+					if bucket == "transcript" {
+						fullPath := filepath.Join(bucketDir, name)
+						mu := stripeMutex(&c.locks, fullPath)
+						mu.Lock()
+						unlockFile, lockErr := paths.AcquireFileLock(fullPath+".lock", fileCacheLockStaleAge, effectiveFileCacheLockWait())
+						if lockErr != nil {
+							mu.Unlock()
+							continue
+						}
+						efi2, eErr2 := bRoot.Lstat(name)
+						if eErr2 == nil && efi2.Mode()&os.ModeSymlink == 0 && efi2.Mode().IsRegular() &&
+							os.SameFile(efi, efi2) && efi2.ModTime().Before(cutoff) {
+							_ = bRoot.Remove(name)
+						}
+						unlockFile()
+						mu.Unlock()
+						continue
+					}
 					_ = bRoot.Remove(name)
 				}
 			}
@@ -194,3 +336,8 @@ func writeAtomic0600(path string, data []byte) error {
 	cleanup = false
 	return nil
 }
+
+var (
+	_ port.CacheStore       = (*FileCache)(nil)
+	_ port.LockedCacheStore = (*FileCache)(nil)
+)

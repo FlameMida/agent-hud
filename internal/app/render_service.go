@@ -113,9 +113,34 @@ type RenderService struct {
 	namedEmitters       map[string]port.TargetEmitter
 	tr                  port.Translator
 	nowFn               func() time.Time
-	profileWriteMu      sync.Mutex
-	profileWriteSeq     uint64
-	lastKnownProfiles   atomic.Pointer[profileSnapshot]
+	profileWriteMu       sync.Mutex
+	profileWriteSeq      uint64
+	lastKnownProfiles    atomic.Pointer[profileSnapshot]
+	testHookMu           sync.RWMutex
+	testAfterCollectHook func()
+}
+
+// SetTestAfterCollectHook installs an optional test hook invoked after Step 5 collector execution
+// and before the Step 6 bounded config reload check.
+func (s *RenderService) SetTestAfterCollectHook(fn func()) {
+	if s == nil {
+		return
+	}
+	s.testHookMu.Lock()
+	s.testAfterCollectHook = fn
+	s.testHookMu.Unlock()
+}
+
+func (s *RenderService) runTestAfterCollectHook() {
+	if s == nil {
+		return
+	}
+	s.testHookMu.RLock()
+	fn := s.testAfterCollectHook
+	s.testHookMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // NewRenderService constructs a RenderService with explicit port dependencies.
@@ -775,6 +800,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 	var activeCollectors []port.Collector
 	var baseCollectors []port.Collector
 	hasDynamicCustom := false
+	transcriptUsedStaging := false
 	if !req.ReadOnly {
 		for _, col := range s.collectors {
 			if col == nil {
@@ -787,6 +813,9 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 				if staging != nil {
 					if scoped, ok := col.(port.CacheScopedCollector); ok {
 						runCol = scoped.WithCacheStore(staging)
+						if isTr {
+							transcriptUsedStaging = true
+						}
 					}
 				}
 				activeCollectors = append(activeCollectors, runCol)
@@ -970,6 +999,9 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 	}
 
 	// Stage commit of StagingCacheStore first inside deferredCommits (runs ONLY if PrepareRender wins!).
+	// Track explicit stagedCursorCommitted outcome so any conflict, lock timeout, I/O error, or prior
+	// non-transcript cache failure skips downstream CostResolver.CommitCandidate that depended on the cursor.
+	stagedCursorCommitted := true
 	if staging != nil {
 		stSnap := staging
 		deferredCommits = append(deferredCommits, func(baseCtx context.Context) {
@@ -978,7 +1010,12 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 			}
 			commitCtx, cCancel := context.WithTimeout(baseCtx, 250*time.Millisecond)
 			defer cCancel()
-			_ = stSnap.Commit(commitCtx)
+			if stErr := stSnap.Commit(commitCtx); stErr != nil {
+				stagedCursorCommitted = false
+				if !errors.Is(stErr, port.ErrStagedCommitConflict) {
+					s.recordPersistenceError("staging_cache.commit", stErr)
+				}
+			}
 		})
 	}
 	// Deferred SWR background refreshes run ONLY on Commit().
@@ -1038,6 +1075,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 	}
 
 	// Bounded at-most-1 config reload before Step 6 if on-disk config changed during collection.
+	s.runTestAfterCollectHook()
 	if s.cfgStore != nil && cfgDigestValid && cfgDomainKey != "" {
 		if pv, ok := s.cfgStore.(port.PricingPolicyVerifier); ok {
 			if liveHash, valid := pv.VerifyCurrentFileHash(cfgDomainKey); valid && liveHash != cfgFileHash {
@@ -1077,27 +1115,52 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 		if s.costResolver != nil && strings.TrimSpace(state.Workspace.SessionID) != "" {
 			state.PersistedSourceGen = s.costResolver.PersistedSourceGen(hostID, state.Workspace.SessionID)
 		}
-		if trCol != nil && (strings.TrimSpace(state.Workspace.TranscriptPath) != "" ||
+		hasTrSource := strings.TrimSpace(state.Workspace.TranscriptPath) != "" ||
 			(hostID == "agy" && strings.TrimSpace(state.Workspace.SessionID) != "") ||
-			(hostID == "codex" && strings.TrimSpace(state.Workspace.SessionID) != "")) {
-			runTr := trCol
-			if staging != nil {
-				if scoped, ok := trCol.(port.CacheScopedCollector); ok {
-					runTr = scoped.WithCacheStore(staging)
+			(hostID == "codex" && strings.TrimSpace(state.Workspace.SessionID) != "")
+		if hasTrSource {
+			recalibrated := false
+			if trCol != nil {
+				runTr := trCol
+				if staging != nil {
+					if scoped, ok := trCol.(port.CacheScopedCollector); ok {
+						runTr = scoped.WithCacheStore(staging)
+						transcriptUsedStaging = true
+					}
+				}
+				localTr := cloneStateForCollector(state)
+				if hasCWD {
+					localTr.Workspace.CWD = effectiveDir
+				} else {
+					localTr.Workspace.CWD = ""
+				}
+				recalCtx, recalCancel := context.WithTimeout(ctx, collectorBudget)
+				if s.swr != nil && !deferCommit {
+					if swrSt, _, hit := s.swr.CollectWithOptions(recalCtx, runTr, localTr, SWRCollectOptions{
+						BypassStaleOnChange: true,
+						BgCollector:         trCol,
+					}); hit && swrSt.SourceGen > 0 {
+						localTr = swrSt
+						recalibrated = true
+					}
+				} else {
+					if stCode, rErr := runCollectorWithStatus(recalCtx, runTr, &localTr); rErr == nil &&
+						(stCode == port.CollectStatusOK || stCode == port.CollectStatusDegraded) &&
+						localTr.SourceGen > 0 {
+						recalibrated = true
+					}
+				}
+				recalCancel()
+				if recalibrated {
+					state.SourceGenUnanchored = localTr.SourceGenUnanchored
+					mergeCollectorResult(&state, &localTr)
 				}
 			}
-			localTr := cloneStateForCollector(state)
-			if hasCWD {
-				localTr.Workspace.CWD = effectiveDir
-			} else {
-				localTr.Workspace.CWD = ""
+			// Fail-closed: if transcript recalibration could not anchor SourceGen, keep SourceGenUnanchored=true
+			// so CostResolver refuses to commit unanchored cost.
+			if !recalibrated {
+				state.SourceGenUnanchored = true
 			}
-			recalCtx, recalCancel := context.WithTimeout(ctx, collectorBudget)
-			if rErr := runTr.Collect(recalCtx, &localTr); rErr == nil {
-				state.SourceGenUnanchored = localTr.SourceGenUnanchored
-				mergeCollectorResult(&state, &localTr)
-			}
-			recalCancel()
 		}
 	}
 
@@ -1220,7 +1283,13 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 					pubSourceGen = 0
 					pubLeafID = ""
 				}
-				deferredCommits = append(deferredCommits, func(context.Context) { commitCost() })
+				gateByStagedCursor := staging != nil && transcriptUsedStaging
+				deferredCommits = append(deferredCommits, func(context.Context) {
+					if gateByStagedCursor && !stagedCursorCommitted {
+						return
+					}
+					commitCost()
+				})
 			} else {
 				cRes, cErr := s.costResolver.CommitCandidateWithResult(candCopy, now)
 				if cErr != nil {
@@ -2146,6 +2215,22 @@ func mergeCollectorResult(dst, src *hud.CanonicalState) {
 	if src.MCP != nil {
 		if dst.MCP == nil {
 			dst.MCP = &hud.MCPInfo{}
+		}
+		// Merge UsedServers (bounded 16, deduped, redacted).
+		if len(src.MCP.UsedServers) > 0 {
+			dst.MCP.UsedServers = mergeMCPServerListBounded(src.MCP.UsedServers, dst.MCP.UsedServers, maxMergedMCPServers)
+		}
+		// Merge ConfiguredServers: host-reported names (e.g. Pi) take priority over workspace .mcp.json.
+		// If a legacy count-only host payload already reported an authoritative ServerCount larger than
+		// .mcp.json's subset, preserve the authoritative count without overwriting with the smaller subset.
+		if len(dst.MCP.ConfiguredServers) == 0 && len(src.MCP.ConfiguredServers) > 0 {
+			preserveLegacyHostCount := dst.MCP.ServerCount > 0 && len(src.MCP.ConfiguredServers) < dst.MCP.ServerCount
+			if !preserveLegacyHostCount {
+				dst.MCP.ConfiguredServers = mergeMCPServerListBounded(src.MCP.ConfiguredServers, nil, maxMergedMCPServers)
+				if dst.MCP.ServerCount < len(dst.MCP.ConfiguredServers) {
+					dst.MCP.ServerCount = len(dst.MCP.ConfiguredServers)
+				}
+			}
 		}
 		if dst.MCP.ServerCount == 0 && src.MCP.ServerCount > 0 {
 			dst.MCP.ServerCount = src.MCP.ServerCount

@@ -5,16 +5,19 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 const (
-	cacheBucketWorkspace = "workspace"
-	defaultTTL           = 2 * time.Second
+	cacheBucketWorkspace   = "workspace"
+	defaultTTL             = 2 * time.Second
+	maxWorkspaceMCPServers = 16
 )
 
 // Collector inspects workspace rule files, hooks, and MCP configs using lightweight stat/reads.
@@ -43,9 +46,10 @@ func (c *Collector) Name() string         { return "workspace" }
 func (c *Collector) RequiredBy() []string { return []string{"environment", "mcp"} }
 
 type cachedWorkspaceInfo struct {
-	RuleFiles  int `json:"ruleFiles"`
-	HookCount  int `json:"hookCount"`
-	MCPServers int `json:"mcpServers"`
+	RuleFiles      int      `json:"ruleFiles"`
+	HookCount      int      `json:"hookCount"`
+	MCPServers     int      `json:"mcpServers"`
+	MCPServerNames []string `json:"mcpServerNames,omitempty"`
 }
 
 // Collect populates workspace rule file counts, hooks, and MCP server counts (2s cached).
@@ -103,16 +107,50 @@ func (c *Collector) CollectWithStatus(ctx context.Context, state *hud.CanonicalS
 		state.Env.RuleFiles = info.RuleFiles
 		state.Env.HookCount = info.HookCount
 	}
-	if info.MCPServers > 0 {
+	if info.MCPServers > 0 || len(info.MCPServerNames) > 0 {
 		if state.MCP == nil {
 			state.MCP = &hud.MCPInfo{}
 		}
+		names := sanitizeWorkspaceMCPNames(info.MCPServerNames)
 		state.MCP.ServerCount = info.MCPServers
+		if len(names) > 0 {
+			state.MCP.ConfiguredServers = names
+			if state.MCP.ServerCount == 0 {
+				state.MCP.ServerCount = len(names)
+			}
+		}
 	}
 	return port.CollectStatusOK, nil
 }
 
 var _ port.StatusCollector = (*Collector)(nil)
+
+func sanitizeWorkspaceMCPNames(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, k := range raw {
+		trimmed := strings.TrimSpace(k)
+		if trimmed == "" || strings.EqualFold(trimmed, "agent-hud") {
+			continue
+		}
+		safe := layout.RedactMCPServerName(trimmed)
+		if safe == "" || strings.EqualFold(safe, "agent-hud") {
+			continue
+		}
+		if _, dup := seen[safe]; dup {
+			continue
+		}
+		seen[safe] = struct{}{}
+		out = append(out, safe)
+		if len(out) >= maxWorkspaceMCPServers {
+			break
+		}
+	}
+	return out
+}
 
 func scanWorkspace(cwd string) cachedWorkspaceInfo {
 	var info cachedWorkspaceInfo
@@ -128,13 +166,23 @@ func scanWorkspace(cwd string) cachedWorkspaceInfo {
 		}
 	}
 
-	// Inspect .mcp.json if present for MCP server count.
+	// Inspect .mcp.json if present for sorted, redacted MCP server names (excluding self agent-hud).
 	if raw, err := os.ReadFile(filepath.Join(cwd, ".mcp.json")); err == nil {
 		var doc struct {
 			MCPServers map[string]any `json:"mcpServers"`
 		}
-		if json.Unmarshal(raw, &doc) == nil {
-			info.MCPServers += len(doc.MCPServers)
+		if json.Unmarshal(raw, &doc) == nil && len(doc.MCPServers) > 0 {
+			keys := make([]string, 0, len(doc.MCPServers))
+			for k := range doc.MCPServers {
+				trimmed := strings.TrimSpace(k)
+				if trimmed == "" || strings.EqualFold(trimmed, "agent-hud") {
+					continue
+				}
+				keys = append(keys, trimmed)
+			}
+			sort.Strings(keys)
+			info.MCPServers = len(keys)
+			info.MCPServerNames = sanitizeWorkspaceMCPNames(keys)
 		}
 	}
 

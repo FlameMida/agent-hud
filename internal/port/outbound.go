@@ -2,6 +2,7 @@ package port
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/domain/config"
@@ -9,6 +10,9 @@ import (
 	"github.com/FlameMida/agent-hud/internal/domain/layout"
 	"github.com/FlameMida/agent-hud/internal/domain/pricing"
 )
+
+// ErrStagedCommitConflict reports that a conditional staged cache commit lost a race under the entry lock.
+var ErrStagedCommitConflict = errors.New("cache: staged commit conflict")
 
 // Translator is the outbound localization port shared cleanly with the layout domain.
 type Translator = layout.Translator
@@ -67,6 +71,13 @@ type CacheStore interface {
 	Read(bucket, key string) ([]byte, time.Time, bool)
 	WriteAtomic(bucket, key string, data []byte) error
 	PruneOlderThan(maxAge time.Duration) error
+}
+
+// LockedCacheStore is an optional non-breaking extension of CacheStore providing
+// cross-instance/cross-process per-entry mutual exclusion with a scoped entry handle.
+type LockedCacheStore interface {
+	CacheStore
+	WithEntryLock(bucket, key string, fn func(locked CacheStore) error) error
 }
 
 // Collector populates one or more segments of CanonicalState on demand.
@@ -245,6 +256,7 @@ type HookActiveAgent struct {
 // HookSessionState is the per-session atomic sidecar persisted under <cacheDir>/hooks/.
 type HookSessionState struct {
 	SchemaVersion        int                    `json:"schemaVersion"`
+	SanitizationVersion  int                    `json:"sanitizationVersion,omitempty"`
 	HostID               string                 `json:"hostId"`
 	SessionID            string                 `json:"sessionId"`
 	UpdatedAtUnixMs      int64                  `json:"updatedAtUnixMs"`
@@ -461,6 +473,14 @@ type StagingCacheStore interface {
 	CacheStore
 	Commit(ctx context.Context) error
 	StagedCount() int
+}
+
+// ConditionalStagingCacheStore is an optional non-breaking extension of StagingCacheStore
+// that preserves read-your-writes in memory while deferring final verification and atomic
+// persistence to Commit time.
+type ConditionalStagingCacheStore interface {
+	StagingCacheStore
+	StageConditional(bucket, key string, previewBytes []byte, commitFn func(ctx context.Context) error)
 }
 
 // ReadOnlyCacheStore wraps a CacheStore with strict zero-disk-write guarantees.

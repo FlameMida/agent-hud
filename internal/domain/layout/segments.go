@@ -1185,22 +1185,168 @@ func renderTasks(rc renderCtx) (SegmentNode, bool) {
 	return SegmentNode{ID: "tasks", Spans: spans}, true
 }
 
+func isMCPToolChip(tool hud.ToolChip) bool {
+	if tool.IsMCP || strings.EqualFold(strings.TrimSpace(tool.Category), "mcp") {
+		return true
+	}
+	low := strings.ToLower(strings.TrimSpace(tool.Name))
+	return strings.HasPrefix(low, "mcp:") || strings.HasPrefix(low, "mcp__") || strings.HasPrefix(low, "mcp_") || low == "call_mcp_tool"
+}
+
+// extractMCPServerName extracts and redacts the MCP server name from a tool chip or display name
+// BEFORE any display truncation.
+func extractMCPServerName(rawName string) string {
+	name := strings.TrimSpace(rawName)
+	if name == "" {
+		return ""
+	}
+	low := strings.ToLower(name)
+	var srv string
+	switch {
+	case strings.HasPrefix(low, "mcp:"):
+		srv = name[4:]
+	case strings.HasPrefix(low, "mcp__"):
+		rest := name[5:]
+		if idx := strings.Index(rest, "__"); idx > 0 {
+			srv = rest[:idx]
+		} else {
+			srv = rest
+		}
+	case strings.HasPrefix(low, "mcp_") && len(name) > 4:
+		rest := name[4:]
+		if idx := strings.IndexByte(rest, '_'); idx > 0 {
+			srv = rest[:idx]
+		} else {
+			srv = rest
+		}
+	case low == "mcp" || low == "call_mcp_tool":
+		return ""
+	default:
+		srv = name
+	}
+	return RedactMCPServerName(srv)
+}
+
+func formatMCPNames(names []string, maxItems, maxEachCols int, ellipsis string) string {
+	if len(names) == 0 || maxItems <= 0 {
+		return ""
+	}
+	limit := maxItems
+	if limit > len(names) {
+		limit = len(names)
+	}
+	shown := make([]string, 0, limit)
+	for i := 0; i < limit; i++ {
+		shown = append(shown, TruncateVisible(names[i], maxEachCols, ellipsis))
+	}
+	rem := len(names) - limit
+	if rem > 0 {
+		return fmt.Sprintf("%s +%d", strings.Join(shown, ", "), rem)
+	}
+	return strings.Join(shown, ", ")
+}
+
+func dedupRedactedMCPNames(raw []string, filterSelf bool) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		s := RedactMCPServerName(item)
+		if s == "" {
+			continue
+		}
+		if filterSelf && strings.EqualFold(s, "agent-hud") {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
 func renderMCP(rc renderCtx) (SegmentNode, bool) {
 	m := rc.state.MCP
 	retentionMs := int64(rc.profile.ActivityRetentionSecValue()) * 1000
 	nowMs := rc.state.NowUnixMs
+	ellipsis := rc.icon("…", ".")
 
+	maxItems := 2
+	if rc.narrow || rc.tiny {
+		maxItems = 1
+	}
+	maxEach := 16
+	if rc.tiny {
+		maxEach = 10
+	} else if rc.narrow {
+		maxEach = 12
+	}
+
+	type errEntry struct {
+		srv string
+		ts  int64
+		ord int
+	}
+	var errEntries []errEntry
 	visibleMCPErrs := 0
 	anyMCPErrChip := false
-	for _, tool := range rc.state.Tools {
-		if (tool.IsMCP || strings.EqualFold(tool.Category, "mcp")) && tool.HasError {
+	var activeRaw []string
+
+	for i, tool := range rc.state.Tools {
+		if !isMCPToolChip(tool) {
+			continue
+		}
+		if tool.HasError {
 			anyMCPErrChip = true
 			if isCompletedChipVisible(tool, nowMs, retentionMs) {
 				visibleMCPErrs++
+				if srv := extractMCPServerName(tool.Name); srv != "" {
+					errEntries = append(errEntries, errEntry{srv: srv, ts: tool.CompletedAtUnixMs, ord: i})
+				}
+			}
+		}
+		if tool.Running {
+			if srv := extractMCPServerName(tool.Name); srv != "" {
+				activeRaw = append(activeRaw, srv)
 			}
 		}
 	}
 
+	// Priority 1: Visible MCP error within activityRetentionSec (newest first).
+	if len(errEntries) > 0 {
+		// Stable newest-first sort by CompletedAtUnixMs desc, breaking ties by later slice index.
+		for i := 1; i < len(errEntries); i++ {
+			for j := i; j > 0; j-- {
+				a, b := errEntries[j-1], errEntries[j]
+				if b.ts > a.ts || (b.ts == a.ts && b.ord > a.ord) {
+					errEntries[j-1], errEntries[j] = b, a
+				} else {
+					break
+				}
+			}
+		}
+		errRaw := make([]string, 0, len(errEntries))
+		for _, e := range errEntries {
+			errRaw = append(errRaw, e.srv)
+		}
+		errNames := dedupRedactedMCPNames(errRaw, false)
+		if len(errNames) > 0 {
+			label := formatMCPNames(errNames, 1, maxEach, ellipsis)
+			return SegmentNode{
+				ID: "mcp",
+				Spans: []Span{{
+					Kind: SpanBadge,
+					Text: fmt.Sprintf("%s mcp:%s err", rc.icon("⚠", "!"), label),
+					Role: RoleCritical,
+					Bold: true,
+				}},
+			}, true
+		}
+	}
 	if visibleMCPErrs > 0 {
 		return SegmentNode{
 			ID: "mcp",
@@ -1212,13 +1358,8 @@ func renderMCP(rc renderCtx) (SegmentNode, bool) {
 			}},
 		}, true
 	}
-
-	if m == nil {
-		return SegmentNode{}, false
-	}
-	// Only show live direct MCP error count when no activity/transcript error history is tracking it
-	// (so expired historical MCP errors never permanently lock the MCP segment red).
-	if m.ErrorCount > 0 && rc.state.Activity == nil && !anyMCPErrChip {
+	// Legacy direct error count fallback when no activity/tool error history tracks expiry.
+	if m != nil && m.ErrorCount > 0 && rc.state.Activity == nil && !anyMCPErrChip {
 		return SegmentNode{
 			ID: "mcp",
 			Spans: []Span{{
@@ -1229,6 +1370,51 @@ func renderMCP(rc renderCtx) (SegmentNode, bool) {
 			}},
 		}, true
 	}
+
+	// Priority 2: Actively running MCP server right now.
+	if activeNames := dedupRedactedMCPNames(activeRaw, false); len(activeNames) > 0 {
+		label := formatMCPNames(activeNames, maxItems, maxEach, ellipsis)
+		return SegmentNode{
+			ID: "mcp",
+			Spans: []Span{{
+				Kind: SpanBadge,
+				Text: fmt.Sprintf("%s mcp:%s", rc.icon("▸", ">"), label),
+				Role: RoleAccent,
+				Bold: true,
+			}},
+		}, true
+	}
+
+	if m == nil {
+		return SegmentNode{}, false
+	}
+
+	// Priority 3: Recently used MCP servers in this session.
+	if usedNames := dedupRedactedMCPNames(m.UsedServers, true); len(usedNames) > 0 {
+		label := formatMCPNames(usedNames, maxItems, maxEach, ellipsis)
+		return SegmentNode{
+			ID: "mcp",
+			Spans: []Span{
+				{Kind: SpanText, Text: "mcp:", Role: RoleMuted},
+				{Kind: SpanText, Text: label, Role: RoleNumber},
+			},
+		}, true
+	}
+
+	// Priority 4: Configured MCP servers (.mcp.json / pi.getMcpServers).
+	if cfgNames := dedupRedactedMCPNames(m.ConfiguredServers, true); len(cfgNames) > 0 {
+		label := formatMCPNames(cfgNames, maxItems, maxEach, ellipsis)
+		return SegmentNode{
+			ID: "mcp",
+			Spans: []Span{{
+				Kind: SpanBadge,
+				Text: "mcp:" + label,
+				Role: RoleMuted,
+			}},
+		}, true
+	}
+
+	// Priority 5: Count-only fallback when host reports count without names.
 	if m.ServerCount <= 0 {
 		return SegmentNode{}, false
 	}

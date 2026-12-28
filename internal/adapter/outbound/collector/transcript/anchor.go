@@ -38,22 +38,26 @@ func formatHeadAnchor(h HeadAnchor) string {
 // ScanCandidate captures a bounded scan result together with its starting range anchors and
 // end-of-scan anchors for lock-guarded commit verification.
 type ScanCandidate struct {
-	Kind               string      `json:"kind"`
-	Path               string      `json:"path"`
-	BaseSourceGen      uint64      `json:"baseSourceGen"`
-	BaseOffset         int64       `json:"baseOffset"`
-	BaseTailAnchor     string      `json:"baseTailAnchor"`
-	ScanInode          uint64      `json:"scanInode"`
-	ScanEnd            int64       `json:"scanEnd"`
-	ScanHeadAnchor     string      `json:"scanHeadAnchor"`
-	ScanEndTailAnchor  string      `json:"scanEndTailAnchor"`
-	ProbeOffset        int64       `json:"probeOffset"`
-	ProbeHeadAnchor    string      `json:"probeHeadAnchor"`
-	ProbeTailAnchor    string      `json:"probeTailAnchor"`
-	TranscriptComplete bool        `json:"transcriptComplete"`
-	Cursor             CursorState `json:"cursor"`
-	BytesScanned       int64       `json:"bytesScanned"`
-	NoChange           bool        `json:"noChange"`
+	Kind                 string      `json:"kind"`
+	Path                 string      `json:"path"`
+	BaseSourceGen        uint64      `json:"baseSourceGen"`
+	BaseOffset           int64       `json:"baseOffset"`
+	BaseTailAnchor       string      `json:"baseTailAnchor"`
+	ScanInode            uint64      `json:"scanInode"`
+	ScanEnd              int64       `json:"scanEnd"`
+	ScanHeadAnchor       string      `json:"scanHeadAnchor"`
+	ScanEndTailAnchor    string      `json:"scanEndTailAnchor"`
+	ProbeOffset          int64       `json:"probeOffset"`
+	ProbeHeadAnchor      string      `json:"probeHeadAnchor"`
+	ProbeTailAnchor      string      `json:"probeTailAnchor"`
+	TranscriptComplete   bool        `json:"transcriptComplete"`
+	Cursor               CursorState `json:"cursor"`
+	BytesScanned         int64       `json:"bytesScanned"`
+	NoChange             bool        `json:"noChange"`
+	NeedsSanitizeRewrite bool        `json:"needsSanitizeRewrite,omitempty"`
+	NeedsAnchorCalibrate bool        `json:"needsAnchorCalibrate,omitempty"`
+	CostEnabled          bool        `json:"costEnabled,omitempty"`
+	PersistedSourceGen   uint64      `json:"persistedSourceGen,omitempty"`
 }
 
 // computeHeadAnchors computes FirstLineSHA256 and Prefix4KSHA256 over [0, min(limit, 4096)).
@@ -244,6 +248,21 @@ func verifyFiveWayIncremental(disk CursorState, cand ScanCandidate, f *os.File, 
 		return false
 	}
 	// 4 & 5. Live file satisfies ScanEnd and ProbeOffset anchors.
+	return verifyCandidateScanAndProbeAnchors(cand, f, liveSize, liveInode)
+}
+
+// verifyZeroDeltaSanitize validates an equal-offset rewrite (for dirty cursor sanitization or
+// unanchored SourceGen calibration) while keeping verifyFiveWayIncremental strictly advancing.
+func verifyZeroDeltaSanitize(disk CursorState, cand ScanCandidate, f *os.File, liveSize int64, liveInode uint64) bool {
+	if cand.Kind != CandidateIncremental {
+		return false
+	}
+	if cand.BaseSourceGen == 0 || cand.BaseSourceGen != disk.SourceGen || cand.ProbeOffset != disk.Offset {
+		return false
+	}
+	if !isCursorContinuousWithFile(disk, f, liveSize, liveInode) {
+		return false
+	}
 	return verifyCandidateScanAndProbeAnchors(cand, f, liveSize, liveInode)
 }
 
