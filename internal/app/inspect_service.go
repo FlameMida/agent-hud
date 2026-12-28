@@ -192,7 +192,9 @@ func (s *InspectService) Inspect(ctx context.Context, req port.InspectRequest) (
 		if allowDirOps {
 			configCWD = dirCWD
 		}
-		report.EffectiveLocale = s.evaluateTelemetry(&state, roCols, configCWD, snap.TranscriptPathRedacted, req.Env, now)
+		effLocale, costEnabled := s.evaluateTelemetry(&state, roCols, configCWD, snap.TranscriptPathRedacted, req.Env, now)
+		report.EffectiveLocale = effLocale
+		report.CostEnabled = costEnabled
 
 		// Restore display paths (never leak unredacted caller path if snapshot was redacted).
 		if snap.CWDWasRedacted || !allowDirOps {
@@ -230,14 +232,16 @@ func (s *InspectService) Inspect(ctx context.Context, req port.InspectRequest) (
 		}
 		roCols := s.readOnlyCollectorsFiltered(strings.TrimSpace(effCWD) != "", false)
 		s.supplementState(ctx, &state, roCols)
-		report.EffectiveLocale = s.evaluateTelemetry(&state, roCols, effCWD, false, req.Env, now)
+		effLocale, costEnabled := s.evaluateTelemetry(&state, roCols, effCWD, false, req.Env, now)
+		report.EffectiveLocale = effLocale
+		report.CostEnabled = costEnabled
 		report.FallbackEmpty = true
 		report.HostID = state.HostID
 		report.CWD = effCWD
 		report.State = state
 	}
 
-	if s.ledger != nil {
+	if report.CostEnabled && s.ledger != nil {
 		today, week, count := s.ledger.Summarize(now)
 		report.Ledger = port.CostLedgerSummary{
 			TodayUSD:     today,
@@ -333,13 +337,43 @@ func (s *InspectService) evaluateTelemetry(
 	transcriptRedacted bool,
 	env map[string]string,
 	now time.Time,
-) string {
+) (string, bool) {
 	if state == nil {
-		return s.resolveLocaleTag("en", env)
+		return s.resolveLocaleTag("en", env), false
 	}
-	// Restore non-persisted GatewayHost read-only from persisted CostState.BoundChannelHost or allowlisted env URLs
-	// so channelMultipliers pricing matches Render 100% (cleared immediately afterward by RedactExternalDTO).
-	if strings.TrimSpace(state.GatewayHost) == "" {
+	// Resolve effProfile FIRST (using already-verified trusted configCWD) BEFORE calling
+	// BoundChannelHost or CostResolver so cost.enabled=false performs ZERO CostState/Ledger IO!
+	prof, _ := config.PresetProfile("full")
+	var cfgDomainKey, cfgFileHash string
+	if s.cfgStore != nil {
+		if snapLoader, ok := s.cfgStore.(port.ConfigSnapshotLoader); ok {
+			if loaded, _, dk, fh, valid, err := snapLoader.LoadEffectiveWithDigest(configCWD, ""); err == nil || loaded.Preset != "" {
+				prof = loaded
+				if valid {
+					cfgDomainKey, cfgFileHash = dk, fh
+				}
+			}
+		} else {
+			if loaded, _, err := s.cfgStore.LoadEffective(configCWD, ""); err == nil || loaded.Preset != "" {
+				prof = loaded
+			}
+			if digester, ok := s.cfgStore.(configDomainDigester); ok {
+				if dk, fh, valid := digester.ConfigDomainDigest(configCWD, ""); valid {
+					cfgDomainKey, cfgFileHash = dk, fh
+				}
+			}
+		}
+	}
+	effProfile := config.ResolveForHost(prof, state.HostID)
+	costEnabled := effProfile.CostEnabled()
+	effLocale := ""
+	if s.cfgStore != nil {
+		effLocale = s.resolveLocaleTag(effProfile.Locale, env)
+	}
+
+	// Restore non-persisted GatewayHost read-only ONLY when cost.enabled == true so cost.enabled=false
+	// never touches CostStateStore.Load(BoundChannelHost).
+	if costEnabled && strings.TrimSpace(state.GatewayHost) == "" {
 		if s.costResolver != nil {
 			if bh := s.costResolver.BoundChannelHost(state.HostID, state.Workspace.SessionID); bh != "" {
 				state.GatewayHost = bh
@@ -348,23 +382,6 @@ func (s *InspectService) evaluateTelemetry(
 		if strings.TrimSpace(state.GatewayHost) == "" && len(env) > 0 {
 			state.GatewayHost = extractInspectGatewayHost(env)
 		}
-	}
-	prof, _ := config.PresetProfile("full")
-	var cfgDomainKey, cfgFileHash string
-	if s.cfgStore != nil {
-		if loaded, _, err := s.cfgStore.LoadEffective(configCWD, ""); err == nil || loaded.Preset != "" {
-			prof = loaded
-		}
-		if digester, ok := s.cfgStore.(configDomainDigester); ok {
-			if dk, fh, valid := digester.ConfigDomainDigest(configCWD, ""); valid {
-				cfgDomainKey, cfgFileHash = dk, fh
-			}
-		}
-	}
-	effProfile := config.ResolveForHost(prof, state.HostID)
-	effLocale := ""
-	if s.cfgStore != nil {
-		effLocale = s.resolveLocaleTag(effProfile.Locale, env)
 	}
 
 	var agySteps []hud.AgyStepObservation
@@ -387,7 +404,10 @@ func (s *InspectService) evaluateTelemetry(
 		ConfigDomainKey: cfgDomainKey,
 		ConfigFileHash:  cfgFileHash,
 	}, now)
-	return effLocale
+	if !costEnabled {
+		state.Cost = nil
+	}
+	return effLocale, costEnabled
 }
 
 func extractInspectGatewayHost(env map[string]string) string {

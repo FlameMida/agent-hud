@@ -145,9 +145,11 @@ type payload struct {
 	RateLimitObservedAtMs int64             `json:"rate_limit_observed_at_ms"`
 	GatewayHost           string            `json:"gateway_host"`
 
-	Speed       *piSpeedPayload                `json:"speed"`
-	ModelUsage  map[string]piModelUsagePayload `json:"model_usage"`
-	BranchProof *hud.PiBranchProof             `json:"branch_proof"`
+	Speed                *piSpeedPayload                `json:"speed"`
+	ModelUsage           map[string]piModelUsagePayload `json:"model_usage"`
+	ModelUsageIncomplete bool                           `json:"model_usage_incomplete"`
+	SanitizedIdentifiers bool                           `json:"sanitized_identifiers"`
+	BranchProof          *hud.PiBranchProof             `json:"branch_proof"`
 }
 
 type piSpeedPayload struct {
@@ -270,14 +272,22 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		}
 	}
 
+	sanitizeModel := func(raw, kind string) string {
+		if p.SanitizedIdentifiers {
+			return layout.EnsureInternalModelSanitized(raw, kind)
+		}
+		return layout.SanitizeExternalModelIdentifier(raw, kind)
+	}
+
 	// Model
 	if p.Model != nil {
+		rawID := strings.TrimSpace(p.Model.ID)
 		displayName := strings.TrimSpace(p.Model.DisplayName)
 		if displayName == "" {
 			displayName = strings.TrimSpace(p.Model.Name)
 		}
 		if displayName == "" {
-			displayName = strings.TrimSpace(p.Model.ID)
+			displayName = rawID
 		}
 		effort := strings.TrimSpace(p.Model.Effort)
 		if effort == "" {
@@ -287,13 +297,13 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 			effort = ""
 		}
 		state.Model = hud.ModelInfo{
-			ID:          strings.TrimSpace(p.Model.ID),
-			DisplayName: displayName,
-			Provider:    strings.TrimSpace(p.Model.Provider),
-			Effort:      effort,
-			Thinking:    strings.TrimSpace(p.Model.ThinkingLevel),
+			ID:          sanitizeModel(rawID, "model"),
+			DisplayName: sanitizeModel(displayName, "model"),
+			Provider:    sanitizeModel(strings.TrimSpace(p.Model.Provider), "provider"),
+			Effort:      layout.RedactText(effort),
+			Thinking:    layout.RedactText(strings.TrimSpace(p.Model.ThinkingLevel)),
 			FastMode:    p.Model.FastMode,
-			RouteTag:    strings.TrimSpace(p.Model.RouteTag),
+			RouteTag:    layout.RedactText(strings.TrimSpace(p.Model.RouteTag)),
 		}
 	}
 
@@ -428,10 +438,11 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 	}
 
 	// 10-dimensional dual-bucket per-model usage from Pi's refreshUsageFromBranch.
+	state.ModelUsageIncomplete = p.ModelUsageIncomplete
 	if len(p.ModelUsage) > 0 {
 		mu := make(map[string]hud.ModelTokenUsage, len(p.ModelUsage))
 		for rawModel, entry := range p.ModelUsage {
-			m := strings.TrimSpace(rawModel)
+			m := sanitizeModel(strings.TrimSpace(rawModel), "model")
 			if m == "" {
 				continue
 			}
@@ -445,7 +456,11 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 				LongContext: lcVec,
 			}
 			if !combined.IsZero() {
-				mu[m] = combined
+				if prev, ok := mu[m]; ok {
+					mu[m] = prev.Add(combined)
+				} else {
+					mu[m] = combined
+				}
 			}
 		}
 		if len(mu) > 0 {

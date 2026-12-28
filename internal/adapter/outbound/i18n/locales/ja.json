@@ -291,6 +291,7 @@
   "inspect.label.total": "合計",
   "inspect.label.done": "完了",
   "inspect.label.ledger": "コスト集計",
+  "inspect.ledger.disabled": "コスト計測は無効です（cost.enabled=true で有効化）",
   "inspect.label.session_cost": "今回",
   "inspect.label.today": "本日",
   "inspect.label.week": "7日間",

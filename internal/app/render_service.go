@@ -181,6 +181,11 @@ func (s *RenderService) SetSWRCoordinator(swr *SWRCoordinator) {
 // SetCostResolver injects the tiered pricing, decoupled context window, and causal Outbox resolver.
 func (s *RenderService) SetCostResolver(r *CostResolver) {
 	s.costResolver = r
+	if r != nil && s.cfgStore != nil {
+		if pv, ok := s.cfgStore.(port.PricingPolicyVerifier); ok {
+			r.SetPolicyVerifier(pv)
+		}
+	}
 }
 
 // SetSyncTrigger injects the non-blocking detached background sync launcher.
@@ -326,14 +331,15 @@ func (s *RenderService) RenderWithMeta(ctx context.Context, req port.RenderReque
 		return port.RenderResult{}, err
 	}
 	return port.RenderResult{
-		Output:                   prep.Output,
-		EmitSucceeded:            prep.EmitSucceeded,
-		HudNormalHeight:          prep.HudNormalHeight,
-		HudHasNotice:             prep.HudHasNotice,
-		NextActivityExpiryUnixMs: prep.NextActivityExpiryUnixMs,
-		SessionStateRevision:     prep.SessionStateRevision,
-		SessionSourceGen:         prep.SessionSourceGen,
-		SessionLeafEntryID:       prep.SessionLeafEntryID,
+		Output:                      prep.Output,
+		EmitSucceeded:               prep.EmitSucceeded,
+		HudNormalHeight:             prep.HudNormalHeight,
+		HudHasNotice:                prep.HudHasNotice,
+		NextActivityExpiryUnixMs:    prep.NextActivityExpiryUnixMs,
+		SessionStateRevision:        prep.SessionStateRevision,
+		SessionSourceGen:            prep.SessionSourceGen,
+		SessionLeafEntryID:          prep.SessionLeafEntryID,
+		SessionRevisionResyncNeeded: prep.SessionRevisionResyncNeeded,
 	}, nil
 }
 
@@ -667,13 +673,27 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 
 	var deferredCommits []func(context.Context)
 
-	// 2. Load effective config; decouple visual display profile from fail-closed EffectiveNetworkPolicy.
+	// 2. Load effective config & single-snapshot config digest; decouple visual display profile
+	//    from fail-closed EffectiveNetworkPolicy.
 	profile, _ := config.PresetProfile("full")
 	configCorrupted := false
 	configRecoveredFromUndo := false
 	var cfgLoadErr error
+	var cfgDomainKey, cfgFileHash string
+	cfgDigestValid := false
 	if s.cfgStore != nil {
-		loaded, _, err := s.cfgStore.LoadEffective(effectiveDir, req.ConfigPath)
+		var loaded config.Profile
+		var err error
+		if snapLoader, ok := s.cfgStore.(port.ConfigSnapshotLoader); ok {
+			loaded, _, cfgDomainKey, cfgFileHash, cfgDigestValid, err = snapLoader.LoadEffectiveWithDigest(effectiveDir, req.ConfigPath)
+		} else {
+			loaded, _, err = s.cfgStore.LoadEffective(effectiveDir, req.ConfigPath)
+			if err == nil {
+				if digester, ok := s.cfgStore.(configDomainDigester); ok {
+					cfgDomainKey, cfgFileHash, cfgDigestValid = digester.ConfigDomainDigest(effectiveDir, req.ConfigPath)
+				}
+			}
+		}
 		cfgLoadErr = err
 		switch {
 		case err == nil:
@@ -688,7 +708,6 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 				s.storeLastKnownProfile(scopeKey, cp)
 			}
 		case errors.Is(err, port.ErrWorkspaceConfigInvalid):
-			// Preserve valid global display profile while forcing fail-closed offline policy.
 			profile = loaded
 			configCorrupted = true
 		case errors.Is(err, port.ErrConfigRecoveredFromUndo):
@@ -733,13 +752,18 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 	state.Workspace.HomeDir = resolveHomeDir(req.Env, true)
 	state.NoColor = resolveNoColor(req.Env)
 	state.HeightBudget = resolveHeightBudget(state, req.Env)
+	sanitizeStateModelIdentifiers(&state, hostID == "pi")
 
-	// 4. Pre-prune: compute active segment IDs for this host and width BEFORE running any collector.
-	effectiveRows := effProfile.EffectiveRows(hostID, widthBudget)
-	activeSet := collectActiveSegments(effectiveRows)
-	if !effProfile.UsesExplicitRowsForWidth(hostID, widthBudget) && effProfile.EffectivePreset(hostID) == "minimal" {
-		delete(activeSet, "duration")
+	// Propagate read-only cost.enabled & PersistedSourceGen hints into collector context.
+	// When cost.enabled is false, perform ZERO CostState/Ledger reads.
+	initialCostEnabled := effProfile.CostEnabled()
+	state.CostEnabled = initialCostEnabled
+	if initialCostEnabled && s.costResolver != nil && !req.ReadOnly && strings.TrimSpace(state.Workspace.SessionID) != "" {
+		state.PersistedSourceGen = s.costResolver.PersistedSourceGen(hostID, state.Workspace.SessionID)
 	}
+
+	// 4. Pre-prune: compute capability union for this host and width BEFORE running any collector.
+	activeSet := config.ActiveSegmentCapabilitiesForProfile(effProfile, hostID, widthBudget)
 
 	// In PrepareRender mode, create ONE request-scoped StagingCacheStore to intercept all collector/custom writes.
 	var staging port.StagingCacheStore
@@ -1013,10 +1037,67 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 		}
 	}
 
-	var cfgDomainKey, cfgFileHash string
-	if digester, ok := s.cfgStore.(configDomainDigester); ok {
-		if dk, fh, valid := digester.ConfigDomainDigest(effectiveDir, req.ConfigPath); valid {
-			cfgDomainKey, cfgFileHash = dk, fh
+	// Bounded at-most-1 config reload before Step 6 if on-disk config changed during collection.
+	if s.cfgStore != nil && cfgDigestValid && cfgDomainKey != "" {
+		if pv, ok := s.cfgStore.(port.PricingPolicyVerifier); ok {
+			if liveHash, valid := pv.VerifyCurrentFileHash(cfgDomainKey); valid && liveHash != cfgFileHash {
+				var reloaded config.Profile
+				var rErr error
+				if snapLoader, ok := s.cfgStore.(port.ConfigSnapshotLoader); ok {
+					reloaded, _, cfgDomainKey, cfgFileHash, cfgDigestValid, rErr = snapLoader.LoadEffectiveWithDigest(effectiveDir, req.ConfigPath)
+				} else {
+					reloaded, _, rErr = s.cfgStore.LoadEffective(effectiveDir, req.ConfigPath)
+					if rErr == nil {
+						if digester, ok := s.cfgStore.(configDomainDigester); ok {
+							cfgDomainKey, cfgFileHash, cfgDigestValid = digester.ConfigDomainDigest(effectiveDir, req.ConfigPath)
+						}
+					}
+				}
+				if rErr == nil {
+					profile = reloaded
+					effProfile = config.ResolveForHost(profile, hostID)
+					if s.tr != nil {
+						if req.Env != nil && strings.TrimSpace(req.Env["AGENT_HUD_LOCALE"]) != "" {
+							effProfile.Locale = s.tr.ResolveLocale(req.Env["AGENT_HUD_LOCALE"], req.Env)
+						} else {
+							effProfile.Locale = s.tr.ResolveLocale(effProfile.Locale, req.Env)
+						}
+					}
+					applyPiSlotPaddingPolicy(&effProfile, hostID, state.Surface)
+					activeSet = config.ActiveSegmentCapabilitiesForProfile(effProfile, hostID, widthBudget)
+				}
+			}
+		}
+	}
+
+	// If config reload flipped cost.enabled false -> true (or state.SourceGenUnanchored while cost is now enabled),
+	// immediately re-read PersistedSourceGen and re-run transcript collector to anchor SourceGen before Step 6.
+	if effProfile.CostEnabled() && (!initialCostEnabled || state.SourceGenUnanchored) && !req.ReadOnly {
+		state.CostEnabled = true
+		if s.costResolver != nil && strings.TrimSpace(state.Workspace.SessionID) != "" {
+			state.PersistedSourceGen = s.costResolver.PersistedSourceGen(hostID, state.Workspace.SessionID)
+		}
+		if trCol != nil && (strings.TrimSpace(state.Workspace.TranscriptPath) != "" ||
+			(hostID == "agy" && strings.TrimSpace(state.Workspace.SessionID) != "") ||
+			(hostID == "codex" && strings.TrimSpace(state.Workspace.SessionID) != "")) {
+			runTr := trCol
+			if staging != nil {
+				if scoped, ok := trCol.(port.CacheScopedCollector); ok {
+					runTr = scoped.WithCacheStore(staging)
+				}
+			}
+			localTr := cloneStateForCollector(state)
+			if hasCWD {
+				localTr.Workspace.CWD = effectiveDir
+			} else {
+				localTr.Workspace.CWD = ""
+			}
+			recalCtx, recalCancel := context.WithTimeout(ctx, collectorBudget)
+			if rErr := runTr.Collect(recalCtx, &localTr); rErr == nil {
+				state.SourceGenUnanchored = localTr.SourceGenUnanchored
+				mergeCollectorResult(&state, &localTr)
+			}
+			recalCancel()
 		}
 	}
 
@@ -1030,6 +1111,9 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 			ConfigDomainKey: cfgDomainKey,
 			ConfigFileHash:  cfgFileHash,
 		}, now)
+	}
+	if !effProfile.CostEnabled() {
+		state.Cost = nil
 	}
 
 	// Fill missing Context.Limit from static model table when Used > 0 and Limit == 0.
@@ -1106,26 +1190,70 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 		}
 	}
 
-	// 9. Cost commit: CostResolver (v2 Outbox + CostState + CostLedger v2) or legacy direct LedgerStore fallback.
-	if s.costResolver != nil {
-		if !skipWrites && evalRes.CostCandidate.ShouldCommit && !evalRes.CostCandidate.RejectedByAncestry {
+	// 9. Cost commit: strictly gated by effProfile.CostEnabled()!
+	pubStateRev := evalRes.CostCandidate.SessionStateRevision
+	pubSourceGen := evalRes.CostCandidate.SessionSourceGen
+	pubLeafID := evalRes.CostCandidate.SessionLeafEntryID
+	resyncNeeded := evalRes.CostCandidate.RejectedByAncestry || evalRes.CostCandidate.NeedAuthoritativeResync
+
+	if !effProfile.CostEnabled() {
+		state.Cost = nil
+		pubStateRev = 0
+		pubSourceGen = 0
+		pubLeafID = ""
+		resyncNeeded = false
+	} else if s.costResolver != nil {
+		if !skipWrites && evalRes.CostCandidate.ShouldCommit && !evalRes.CostCandidate.RejectedByAncestry && !evalRes.CostCandidate.NeedAuthoritativeResync {
 			candCopy := evalRes.CostCandidate
 			commitCost := func() {
-				if _, _, cErr := s.costResolver.CommitCandidate(candCopy, now); cErr != nil {
+				if _, cErr := s.costResolver.CommitCandidateWithResult(candCopy, now); cErr != nil {
 					s.recordPersistenceError("cost_resolver.commit_candidate", cErr)
 				}
 			}
 			if deferCommit {
+				// Deferred commit has not yet persisted to disk; publish only pre-existing baseline anchor.
+				if evalRes.CostCandidate.ExpectedBaseline.HasDisk {
+					pubStateRev = evalRes.CostCandidate.ExpectedBaseline.StateRevision
+					pubSourceGen = evalRes.CostCandidate.ExpectedBaseline.SourceGen
+				} else {
+					pubStateRev = 0
+					pubSourceGen = 0
+					pubLeafID = ""
+				}
 				deferredCommits = append(deferredCommits, func(context.Context) { commitCost() })
 			} else {
-				todayUSD, weekUSD, cErr := s.costResolver.CommitCandidate(candCopy, now)
+				cRes, cErr := s.costResolver.CommitCandidateWithResult(candCopy, now)
 				if cErr != nil {
 					s.recordPersistenceError("cost_resolver.commit_candidate", cErr)
-				} else if state.Cost != nil {
-					state.Cost.TodayUSD = todayUSD
-					state.Cost.HasToday = true
-					state.Cost.WeekUSD = weekUSD
-					state.Cost.HasWeek = true
+				}
+				if cRes.CommitConflict {
+					resyncNeeded = true
+				}
+				if cRes.CostStatePersisted {
+					pubStateRev = cRes.SessionStateRevision
+					pubSourceGen = cRes.SessionSourceGen
+					pubLeafID = cRes.SessionLeafEntryID
+					if cErr == nil && state.Cost != nil {
+						state.Cost.TodayUSD = cRes.TodayUSD
+						state.Cost.HasToday = true
+						state.Cost.WeekUSD = cRes.WeekUSD
+						state.Cost.HasWeek = true
+					}
+				} else {
+					// Not persisted (conflict, stale policy abort, or I/O error): publish authoritative disk anchor only!
+					if cRes.CommitConflict && (cRes.SessionStateRevision > 0 || cRes.SessionLeafEntryID != "") {
+						pubStateRev = cRes.SessionStateRevision
+						pubSourceGen = cRes.SessionSourceGen
+						pubLeafID = cRes.SessionLeafEntryID
+					} else if evalRes.CostCandidate.ExpectedBaseline.HasDisk {
+						pubStateRev = evalRes.CostCandidate.ExpectedBaseline.StateRevision
+						pubSourceGen = evalRes.CostCandidate.ExpectedBaseline.SourceGen
+						pubLeafID = ""
+					} else {
+						pubStateRev = 0
+						pubSourceGen = 0
+						pubLeafID = ""
+					}
 				}
 			}
 		}
@@ -1368,13 +1496,14 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 	}
 
 	prep := port.PreparedRender{
-		HudNormalHeight:          hudNormalHeight,
-		HudHasNotice:             hudHasNotice,
-		NextActivityExpiryUnixMs: nextExpiryMs,
-		SessionStateRevision:     evalRes.CostCandidate.SessionStateRevision,
-		SessionSourceGen:         evalRes.CostCandidate.SessionSourceGen,
-		SessionLeafEntryID:       evalRes.CostCandidate.SessionLeafEntryID,
-		Commit:                   commitFn,
+		HudNormalHeight:             hudNormalHeight,
+		HudHasNotice:                hudHasNotice,
+		NextActivityExpiryUnixMs:    nextExpiryMs,
+		SessionStateRevision:        pubStateRev,
+		SessionSourceGen:            pubSourceGen,
+		SessionLeafEntryID:          pubLeafID,
+		SessionRevisionResyncNeeded: resyncNeeded,
+		Commit:                      commitFn,
 	}
 
 	targetEmitter := s.selectEmitter(hostID, req.Format)
@@ -1461,6 +1590,12 @@ func (s *RenderService) applyQuotaAccessMatrix(
 	// Preferred v2 lossless set-union arbitration path when QuotaSnapshotStore implements ArbitratedQuotaSnapshotStore.
 	if arbStore, ok := s.quotaSnap.(port.ArbitratedQuotaSnapshotStore); ok {
 		incomingObs := preCountdownObs
+		_, wantQuota := activeSet["quota"]
+
+		// Zero quota disk reads when there are no inline observations AND the layout has no quota capability.
+		if len(incomingObs) == 0 && !wantQuota {
+			return nil, scopeKey
+		}
 
 		// Load existing v2 bucket state and merge incoming observations in memory so EVERY non-isolated
 		// render frame immediately adopts the arbitrated winning buckets.
@@ -1499,7 +1634,7 @@ func (s *RenderService) applyQuotaAccessMatrix(
 			return nil, scopeKey
 		}
 
-		if _, wantQuota := activeSet["quota"]; wantQuota {
+		if wantQuota {
 			if fresh, ok := s.quotaSnap.LoadFresh(scopeKey, nowUTC); ok {
 				state.Quotas = fresh
 			} else if hostID == "claude" && scopeKey == "provider-anthropic" {
@@ -1659,6 +1794,9 @@ func saveQuotaWithObserved(store port.QuotaSnapshotStore, scopeKey string, quota
 }
 
 func needsTranscriptForCost(hostID string, state hud.CanonicalState, effProfile config.Profile, costResolver *CostResolver) bool {
+	if !effProfile.CostEnabled() {
+		return false
+	}
 	costMode := strings.ToLower(strings.TrimSpace(effProfile.Cost.Source))
 	if costMode == "catalog" {
 		return true
@@ -1794,15 +1932,48 @@ func hasAnyCustomActive(specs map[string]config.CustomSegmentSpec, active map[st
 	return false
 }
 
+func sanitizeStateModelIdentifiers(state *hud.CanonicalState, alreadySanitized bool) {
+	if state == nil {
+		return
+	}
+	sanitize := layout.SanitizeExternalModelIdentifier
+	if alreadySanitized {
+		sanitize = layout.EnsureInternalModelSanitized
+	}
+	state.Model.ID = sanitize(state.Model.ID, "model")
+	state.Model.DisplayName = sanitize(state.Model.DisplayName, "model")
+	state.Model.Provider = sanitize(state.Model.Provider, "provider")
+	state.Model.Effort = layout.RedactText(state.Model.Effort)
+	state.Model.Thinking = layout.RedactText(state.Model.Thinking)
+	state.Model.RouteTag = layout.RedactText(state.Model.RouteTag)
+	if len(state.ModelUsage) > 0 {
+		next := make(map[string]hud.ModelTokenUsage, len(state.ModelUsage))
+		for k, v := range state.ModelUsage {
+			sk := sanitize(k, "model")
+			if sk == "" {
+				continue
+			}
+			if prev, exists := next[sk]; exists {
+				next[sk] = prev.Add(v)
+			} else {
+				next[sk] = v
+			}
+		}
+		state.ModelUsage = next
+	}
+}
+
 func cloneStateForCollector(s hud.CanonicalState) hud.CanonicalState {
 	return hud.CanonicalState{
-		HostID:      s.HostID,
-		WidthBudget: s.WidthBudget,
-		BillingMode: s.BillingMode,
-		Model:       s.Model,
-		Context:     s.Context,
-		Workspace:   s.Workspace,
-		DurationSec: s.DurationSec,
+		HostID:             s.HostID,
+		WidthBudget:        s.WidthBudget,
+		BillingMode:        s.BillingMode,
+		CostEnabled:        s.CostEnabled,
+		PersistedSourceGen: s.PersistedSourceGen,
+		Model:              s.Model,
+		Context:            s.Context,
+		Workspace:          s.Workspace,
+		DurationSec:        s.DurationSec,
 	}
 }
 
@@ -1821,6 +1992,9 @@ func mergeCollectorResult(dst, src *hud.CanonicalState) {
 	}
 	if src.SourceGen > dst.SourceGen {
 		dst.SourceGen = src.SourceGen
+	}
+	if src.SourceGenUnanchored {
+		dst.SourceGenUnanchored = true
 	}
 	if (dst.Context.UsedUnknown || (dst.Context.Used == 0 && !dst.Context.HasPct)) && !src.Context.UsedUnknown && src.Context.Used > 0 {
 		wasUnknown := dst.Context.UsedUnknown

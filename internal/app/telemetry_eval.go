@@ -77,8 +77,10 @@ func EvaluateTelemetryReadOnly(
 			}
 		}
 
-		// Apply resolved session cost and Today/Week preview.
-		if costCand.HasSession {
+		// Apply resolved session cost and Today/Week preview ONLY when cost.enabled is true.
+		if !prof.CostEnabled() {
+			state.Cost = nil
+		} else if costCand.HasSession {
 			if state.Cost == nil {
 				state.Cost = &hud.CostInfo{}
 			}

@@ -493,17 +493,6 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, triggerShutdown 
 				InstanceID:   s.instanceID,
 				Capabilities: []string{"render", "ping", "shutdown"},
 			}
-			if s.cfg.CostState != nil && strings.TrimSpace(req.SessionID) != "" {
-				host := strings.TrimSpace(req.Host)
-				if host == "" {
-					host = "pi"
-				}
-				if cs, ok := s.cfg.CostState.Load(host, strings.TrimSpace(req.SessionID)); ok {
-					helloResp.SessionStateRevision = cs.StateRevision
-					helloResp.SessionSourceGen = cs.SourceGen
-					helloResp.SessionLeafEntryID = cs.LastLeafEntryID
-				}
-			}
 			if wErr := writeJSON(helloResp); wErr != nil {
 				return
 			}
@@ -652,6 +641,7 @@ func (s *Server) executeRender(ctx context.Context, req Request) RenderResponse 
 		resp.SessionStateRevision = res.SessionStateRevision
 		resp.SessionSourceGen = res.SessionSourceGen
 		resp.SessionLeafEntryID = res.SessionLeafEntryID
+		resp.SessionRevisionResyncNeeded = res.SessionRevisionResyncNeeded
 		err = rErr
 	} else {
 		out, err = s.cfg.Render.Render(renderCtx, renderReq)

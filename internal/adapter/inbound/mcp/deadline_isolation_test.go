@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -320,7 +321,14 @@ func TestMCPFallbackFrameRespectsActivityExpiry(t *testing.T) {
 
 func TestMCPEOFShutdownCompletesWithin500msUnderLedgerLockContention(t *testing.T) {
 	tmp := t.TempDir()
-	cfgStore := jsonc.NewStore(filepath.Join(tmp, "cfg"))
+	cfgDir := filepath.Join(tmp, "cfg")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.jsonc"), []byte(`{"cost":{"enabled":true}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgStore := jsonc.NewStore(cfgDir)
 	cacheDir := filepath.Join(tmp, "cache")
 	tr, _ := i18n.NewEmbedTranslator("")
 

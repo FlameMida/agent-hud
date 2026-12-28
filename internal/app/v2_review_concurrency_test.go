@@ -178,10 +178,17 @@ func TestReviewLedgerInMemoryHotPathPreviewPeriodicFlushAndQuotaLockRespect(t *t
 
 	// 2. PrepareRender (deferred commit) for Session B ($0.50) MUST preview today=$1.50 immediately
 	//    on the first frame WITHOUT mutating ledger until Commit() is called!
+	cfgDirB := filepath.Join(tmp, "cfg")
+	if err := os.MkdirAll(cfgDirB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDirB, "config.jsonc"), []byte(`{"cost":{"enabled":true}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	tr, _ := i18n.NewEmbedTranslator("")
 	renderSvc := app.NewRenderService(
 		map[string]port.HostNormalizer{"claude": claude.NewNormalizer()},
-		jsonc.NewStore(filepath.Join(tmp, "cfg")),
+		jsonc.NewStore(cfgDirB),
 		nil,
 		ledger,
 		cache.NewQuotaSnapshotStore(cacheDir, 5*time.Minute),

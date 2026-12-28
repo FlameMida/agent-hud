@@ -496,23 +496,30 @@ func (m *InspectModel) renderSections(cardW int) string {
 		var qRows []string
 		qRows = append(qRows, m.styles.Accent.Render(tText(tr, loc, "inspect.sec.quota", "Quota Snapshots & Spend Ledger")))
 		qRows = append(qRows, m.styles.Muted.Render("  "+tText(tr, loc, "inspect.quota.note", "Render hot path uses zero synchronous network; background async catalog/quota refresh is on by default (disable via behavior.offline or AGENT_HUD_OFFLINE).")))
-		ledgerLine := fmt.Sprintf("  %s: %s $%.2f  |  %s $%.2f  (%d %s)",
-			tText(tr, loc, "inspect.label.ledger", "Ledger"),
-			tText(tr, loc, "inspect.label.today", "Today"), rep.Ledger.TodayUSD,
-			tText(tr, loc, "inspect.label.week", "7-Day"), rep.Ledger.WeekUSD,
-			rep.Ledger.SessionCount, tText(tr, loc, "inspect.label.sessions_unit", "sessions"),
-		)
-		if st.Cost != nil && st.Cost.HasSession {
-			costDisplay := formatSessionCostDisplay(st.Cost)
-			ledgerLine = fmt.Sprintf("  %s: %s %s  |  %s $%.2f  |  %s $%.2f  (%d %s)",
+		if !rep.CostEnabled {
+			qRows = append(qRows, fmt.Sprintf("  %s: %s",
 				tText(tr, loc, "inspect.label.ledger", "Ledger"),
-				tText(tr, loc, "inspect.label.session_cost", "Session"), costDisplay,
+				m.styles.Muted.Render(tText(tr, loc, "inspect.ledger.disabled", "Cost tracking disabled (enable via cost.enabled=true)")),
+			))
+		} else {
+			ledgerLine := fmt.Sprintf("  %s: %s $%.2f  |  %s $%.2f  (%d %s)",
+				tText(tr, loc, "inspect.label.ledger", "Ledger"),
 				tText(tr, loc, "inspect.label.today", "Today"), rep.Ledger.TodayUSD,
 				tText(tr, loc, "inspect.label.week", "7-Day"), rep.Ledger.WeekUSD,
 				rep.Ledger.SessionCount, tText(tr, loc, "inspect.label.sessions_unit", "sessions"),
 			)
+			if st.Cost != nil && st.Cost.HasSession {
+				costDisplay := formatSessionCostDisplay(st.Cost)
+				ledgerLine = fmt.Sprintf("  %s: %s %s  |  %s $%.2f  |  %s $%.2f  (%d %s)",
+					tText(tr, loc, "inspect.label.ledger", "Ledger"),
+					tText(tr, loc, "inspect.label.session_cost", "Session"), costDisplay,
+					tText(tr, loc, "inspect.label.today", "Today"), rep.Ledger.TodayUSD,
+					tText(tr, loc, "inspect.label.week", "7-Day"), rep.Ledger.WeekUSD,
+					rep.Ledger.SessionCount, tText(tr, loc, "inspect.label.sessions_unit", "sessions"),
+				)
+			}
+			qRows = append(qRows, ledgerLine)
 		}
-		qRows = append(qRows, ledgerLine)
 
 		staleLbl := tText(tr, loc, "inspect.quota.stale", "STALE")
 		if len(rep.Quotas) == 0 && len(st.Quotas) == 0 {
@@ -639,7 +646,9 @@ func FormatInspectPlain(report port.InspectReport, tr port.Translator, locale st
 
 	b.WriteString("\n" + tText(tr, locale, "inspect.sec.quota", "Quota Snapshots & Spend Ledger") + ":\n")
 	b.WriteString("  " + tText(tr, locale, "inspect.quota.note", "Render hot path uses zero synchronous network; background async catalog/quota refresh is on by default (disable via behavior.offline or AGENT_HUD_OFFLINE).") + "\n")
-	if st.Cost != nil && st.Cost.HasSession {
+	if !report.CostEnabled {
+		fmt.Fprintf(&b, "  Ledger: %s\n", tText(tr, locale, "inspect.ledger.disabled", "Cost tracking disabled (enable via cost.enabled=true)"))
+	} else if st.Cost != nil && st.Cost.HasSession {
 		fmt.Fprintf(&b, "  Ledger: session=%s today=$%.2f week=$%.2f sessions=%d\n", formatSessionCostDisplay(st.Cost), report.Ledger.TodayUSD, report.Ledger.WeekUSD, report.Ledger.SessionCount)
 	} else {
 		fmt.Fprintf(&b, "  Ledger: today=$%.2f week=$%.2f sessions=%d\n", report.Ledger.TodayUSD, report.Ledger.WeekUSD, report.Ledger.SessionCount)

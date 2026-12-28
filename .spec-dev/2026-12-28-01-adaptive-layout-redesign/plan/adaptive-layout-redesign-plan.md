@@ -158,7 +158,7 @@
 - 消费：`T01` 的 `CostEnabled()`、`ActiveSegmentCapabilitiesForProfile`、`EffectiveRows`、基础 `quota:primary` 兼容分派
 - 产出：能力感知的 `RenderService` 配额读取与提交失败锚点保护；零账本读写的 `cost.enabled=false` 全链路；`port.InspectReport.CostEnabled`；`SessionRevisionResyncNeeded` 跨层契约与 Pi `authoritative=true` 权威重同步 + `prewarm` 修复
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - 新建 `internal/app/cost_and_quota_capabilities_test.go`：
     - `TestQuotaSplitSlotsTriggerLoadFreshAndAgyBYOMGate`（覆盖 A06/A07 + P1-R2）：分别使用旧 `quota`、仅 `quota:primary`、仅 `quota:secondary`、双槽与全隐藏（无内联配额）5 种布局；Agy 无内联配额正例提供有效订阅信号 `plan_tier: "PRO"`；分别断言采集触发、`LoadFresh`/仲裁回填、快照写入、BYOM 验证与后台同步（全隐藏无内联配额时 `LoadArbitratedState` 与 `LoadFresh` 计数均为 0；BYOM 切换时不借用/不写入/不同步旧订阅快照）。
     - `TestDefaultCostDisabledZeroLedgerIOAndThreeContextFixtures`（覆盖 A11/A12 + P1-07 + Scenario `默认配置下四宿主隐藏费用、零账本读写且三类上下文窗口夹具与 Inspect 显式关态成立`）：
@@ -179,25 +179,30 @@
       2. `test("real DaemonClient does not pollute revision cache before extension generation check on stale normal or resync render responses", ...)`：使用真实 `DaemonClient`（非 mock client）+ 模拟 IPC socket，在 `session_tree` 后分别注入过期**普通成功**响应与过期**重同步**响应，显式调用带参数的 **`client.getLastSessionRevision(sessionId)`** 与 `state.toPayload().branch_proof` 断言双缓存均未被污染，当前代际有效响应才更新双缓存（同时保留既有无 `recordSessionRevision` 方法的 mock client 用例原样通过）；
       3. `extension_ui.test.ts:414-435` 新增 `test("offline fallback HUD sanitizes sensitive model displayName and id on initial and reconnect failure", ...)`（关闭 R13-01 / R14-01 / R15-01）：覆盖 `displayName` 与 `id` 回退、首次渲染失败与重连失败（空缓存），覆盖 `"sk-ant-dummy123456"`、`"Bearer abcd/PRIVATESEG/SECRETTAIL"`、`"vendor__Bearer abcd/PRIVATESEG/SECRETTAIL"`、`"https://alice:examplePW@10.0.0.8:8443/claude-sonnet-4-5"` 与 `"//alice:examplePW@10.0.0.8:8443/claude-sonnet-4-5"` 全部零明文且零 authority 泄漏、正常模型名（如 `"Sonnet 4"`）与合法空帧原样保留，另于 `phase2_telemetry_branch.test.ts` 补齐 `__proto__` 模型键不丢失与 33 模型截断输出 `model_usage_incomplete: true` 断言（关闭 R15-06）。
 
-- [ ] **步骤 2：确认有效红**（以下四条红测命令**分别独立执行**，严禁用 `&&` 短路，逐条记录预期失败）
+- [x] **步骤 2：确认有效红**（以下四条红测命令**分别独立执行**，严禁用 `&&` 短路，逐条记录预期失败）
   - 命令 A（App 红测）：`go test -v -count=1 -run "TestQuotaSplitSlotsTriggerLoadFreshAndAgyBYOMGate|TestDefaultCostDisabledZeroLedgerIOAndThreeContextFixtures|TestInspectCostDisabledExplicitDisplayAndTTFTPreservation|TestCostEnabledTrueAndPiAuthoritativeRule3ResyncRecovery|TestPiSameLeafSameRevDifferentLeafTriggersAuthoritativeResync" ./internal/app`
   - 命令 B（Storage 端口红测）：`go test -v -count=1 -run "TestLedgerSessionScopedPersistedPrefixOldRootAndChannelRejection|TestCostStateAppendOutboxOver64NoHeadTruncation" ./internal/adapter/outbound/storage/cache`
   - 命令 C（TS 分支/预热红测）：`node --test --test-name-pattern="DaemonClient prewarm|does not pollute revision cache" adapters/pi/__tests__/phase2_telemetry_branch.test.ts`
   - 命令 D（TS 离线 HUD 脱敏红测）：`node --test --test-name-pattern="offline fallback HUD sanitizes sensitive model" adapters/pi/__tests__/extension_ui.test.ts`
   预期：命令 A、B、C、D 均独立返回非零失败（App 缺新门控/CAS/下层候选继承/权威分模型守卫/V1 与空队列断链恢复/同叶异叶回正；Storage 缺会话隔离持久化索引、本会话下调授权、前缀分批刷盘不变式、旧根防回退与 `AppendOutbox` 不断链；TS 复现 `prewarm` 抛 `sendHello` 异常、`client.getLastSessionRevision(sessionId)` 污染与离线 HUD 直接泄漏 `sk-ant-dummy123456`）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 按文件清单修改 `hud/state.go`（新增 4 个计费/锚定上下文状态字段，关闭 R16-01）、`port/{inbound,outbound}.go`、`layout/{redact,segments}.go`、`pricing/lookup.go`、`host/pi/normalizer.go`、`jsonc/store.go`、`cache/{cost_state,ledger,ledger_v2}.go`、`render_service.go`（含 `cloneStateForCollector` 透传 `CostEnabled`/`PersistedSourceGen`）、`cost_resolver.go`、`telemetry_eval.go`、`inspect_service.go`、`tui/inspect.go`、5 语 JSON、`daemon/{protocol,server}.go` 与 `adapters/pi/{client,state,extension}.ts`。
   - 按 T02 既有测试迁移矩阵在真实配置夹具与 `emptyInspect.SetConfigStore(...)` 中显式开启 `cost.enabled: true`，保留全部锁竞争、Outbox、回执与回滚断言。
 
-- [ ] **步骤 4：确认绿并跑无过滤受影响包全测与快检**
+- [x] **步骤 4：确认绿并跑无过滤受影响包全测与快检**
   运行：`go test -race -count=1 ./internal/domain/hud ./internal/domain/layout ./internal/domain/pricing ./internal/adapter/outbound/host/pi ./internal/app ./internal/adapter/outbound/storage/jsonc ./internal/adapter/outbound/storage/cache ./internal/adapter/inbound/daemon ./internal/adapter/inbound/mcp ./internal/adapter/inbound/cli ./internal/adapter/inbound/tui ./internal/adapter/outbound/i18n && node --test adapters/pi/__tests__/*.test.ts` 和 `go vet ./... && go test -count=1 -run '^TestASTArchitectureBoundaries$' ./internal`
   预期：全部受影响包（含 `internal/domain/{hud,layout,pricing}`、`internal/adapter/outbound/host/pi` 与 `internal/adapter/outbound/storage/{jsonc,cache}`）**无过滤全量通过**，5 语键集合一致。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T02): wire capability loading, cost.enabled gating, Inspect disabled state, and Pi authoritative Rule 3 resync"`
 
 红转绿记录：
+- 独立红测 A（`internal/app`）：`TestQuotaSplitSlotsTriggerLoadFreshAndAgyBYOMGate`、`TestDefaultCostDisabledZeroLedgerIOAndThreeContextFixtures`、`TestInspectCostDisabledExplicitDisplayAndTTFTPreservation`、`TestCostEnabledTrueAndPiAuthoritativeRule3ResyncRecovery`、`TestPiSameLeafSameRevDifferentLeafTriggersAuthoritativeResync` 全部在目标断言失败（隐藏配额仍调 `LoadArbitratedState`、关计费仍写账本、`InspectReport` 缺 `costEnabled`、缺 `sessionRevisionResyncNeeded`、`hello` 读 `CostState`、断链借权、聚合转权威双算、嵌入式 Bearer 漏脱敏、旧盘首笔误 Ack 与淘汰恢复未保留 `$6`）。
+- 独立红测 B（`internal/adapter/outbound/storage/cache`）：`TestLedgerSessionScopedPersistedPrefixOldRootAndChannelRejection` 与 `TestCostStateAppendOutboxOver64NoHeadTruncation` 全部失败（跨会话同名 `c1` 误 Ack、旧根 `c1` 回退 `$4->$10`、超 64 窗回放失败、渠道冲突死锁、`AppendOutbox` 在 64 处截头）。
+- 独立红测 C（`adapters/pi/__tests__/phase2_telemetry_branch.test.ts`）：`prewarm` 抛 `this.sendHello is not a function`、`real DaemonClient` 提前污染 `sessionStateRevision: 77`、33 模型截断缺 `model_usage_incomplete: true`。
+- 独立红测 D（`adapters/pi/__tests__/extension_ui.test.ts`）：离线降级 HUD 泄漏 `sk-ant-dummy123456`。
+- 转绿验证：11 个 Go 受影响包 `-race` 494/494 全绿（含修复 `CostResolver.SetPolicyVerifier` 并发数据竞争）、`cli` 175 通过（仅 2 个 `main` `9f93ffd` 既有 2.1.0 版本夹具失败）、`node --test adapters/pi/__tests__/*.test.ts` 35/35 全绿、`go vet ./...` 与 `TestASTArchitectureBoundaries` 通过。
 
 ---
 

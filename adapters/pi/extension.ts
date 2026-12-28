@@ -29,6 +29,13 @@ export interface ExtensionClientLike {
     sessionSourceGen: number;
     sessionLeafEntryId: string;
   } | null;
+  recordSessionRevision?(
+    sessionId: string,
+    stateRevision: number,
+    sourceGen: number,
+    leafEntryId: string,
+    authoritative?: boolean,
+  ): void;
   isConnected(): boolean;
   getStatus(): DaemonClientStatus;
 }
@@ -203,6 +210,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
     let hasSettledRender = false;
     let hasValidEmptyFrame = false;
     let sessionGeneration = 0;
+    let lastResyncKey = "";
     let uninstalling = false;
 
     function detectTerminalHeight(): number {
@@ -382,6 +390,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
       const reqGen = sessionGeneration;
       const reqLayoutGen = layoutGeneration;
       const reqSurface = surface;
+      const reqSessionId = state.sessionId;
       const reqWidth = lastWidth > 0 ? lastWidth : 120;
       const reqHeight = detectTerminalHeight();
       const extStatus = extractVisibleExtensionStatus(activeFooterData);
@@ -389,7 +398,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
       lastSurface = reqSurface;
       lastHasExtStatus = extStatus.hasVisible;
 
-      const helloRev = c.getLastSessionRevision?.(state.sessionId);
+      const helloRev = c.getLastSessionRevision?.(reqSessionId);
       if (helloRev) {
         state.syncDaemonSessionRevision(
           helloRev.sessionStateRevision,
@@ -408,15 +417,40 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
       let supersededByLayoutGen = false;
       try {
         const res = await c.render({
-          sessionId: state.sessionId,
+          sessionId: reqSessionId,
           width: reqWidth,
           cwd: state.cwd,
           payload,
           gatewayHost: state.gatewayHost || undefined,
         });
-        // Drop late responses from a previous session, stale layout quad generation, reload, or /agent-hud off.
-        if (uninstalling || reqGen !== sessionGeneration || !isTuiActive || surface === "off") {
+        // Drop late responses from a previous session, stale generation, reload, or /agent-hud off
+        // BEFORE updating either DaemonClient or PiSessionState revision caches!
+        if (
+          uninstalling ||
+          reqGen !== sessionGeneration ||
+          !isTuiActive ||
+          surface === "off" ||
+          state.sessionId !== reqSessionId
+        ) {
           return;
+        }
+        if (res && res.ok) {
+          const auth = Boolean(res.sessionRevisionResyncNeeded);
+          const rev = typeof res.sessionStateRevision === "number" ? res.sessionStateRevision : 0;
+          const gen = typeof res.sessionSourceGen === "number" ? res.sessionSourceGen : 0;
+          const leaf = typeof res.sessionLeafEntryId === "string" ? res.sessionLeafEntryId : "";
+          if (rev > 0 || leaf !== "") {
+            c.recordSessionRevision?.(reqSessionId, rev, gen, leaf, auth);
+            state.syncDaemonSessionRevision(rev, gen, leaf, latestCtx, auth);
+          }
+          if (auth) {
+            const curLeaf = ((state.toPayload(reqWidth) as any)?.branch_proof?.leafEntryId as string) ?? "";
+            const resyncKey = `${reqSessionId}|${curLeaf}|${rev}`;
+            if (resyncKey !== lastResyncKey) {
+              lastResyncKey = resyncKey;
+              dirty = true;
+            }
+          }
         }
         if (reqLayoutGen !== layoutGeneration) {
           supersededByLayoutGen = true;
@@ -426,14 +460,6 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
         initialRenderPending = false;
         hasSettledRender = true;
         if (res && res.ok) {
-          if (typeof res.sessionStateRevision === "number" && res.sessionStateRevision > 0) {
-            state.syncDaemonSessionRevision(
-              res.sessionStateRevision,
-              res.sessionSourceGen ?? 0,
-              res.sessionLeafEntryId ?? "",
-              latestCtx,
-            );
-          }
           cachedLines = res.lines;
           cachedSurface = reqSurface;
           cachedHudNormalHeight = typeof res.hudNormalHeight === "number" ? res.hudNormalHeight : undefined;
@@ -501,7 +527,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
         if ((initialRenderPending && !hasSettledRender) || hasValidEmptyFrame) {
           return [];
         }
-        const modelLabel = state.model.displayName || state.model.id || "agent-hud";
+        const modelLabel = state.getSafeModelDisplayLabel();
         out.push(safeTruncate(modelLabel, width));
       }
       return out;
@@ -594,6 +620,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
       if (uninstalling) return;
       sessionGeneration++;
       layoutGeneration++;
+      lastResyncKey = "";
       cachedLines = [];
       cachedSurface = null;
       cachedHudNormalHeight = undefined;
@@ -700,6 +727,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
     pi.on("session_start", (_event: any, ctx: any) => {
       sessionGeneration++;
       layoutGeneration++;
+      lastResyncKey = "";
       cachedLines = [];
       cachedSurface = null;
       cachedHudNormalHeight = undefined;
@@ -742,6 +770,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
     pi.on("session_tree", (_event: any, ctx: any) => {
       if (!isTuiActive) return;
       sessionGeneration++;
+      lastResyncKey = "";
       inFlight = false;
       clearTimer();
       latestCtx = ctx;

@@ -291,6 +291,7 @@
   "inspect.label.total": "Total",
   "inspect.label.done": "done",
   "inspect.label.ledger": "Ledger",
+  "inspect.ledger.disabled": "Cost tracking disabled (enable via cost.enabled=true)",
   "inspect.label.session_cost": "Session",
   "inspect.label.today": "Today",
   "inspect.label.week": "7-Day",

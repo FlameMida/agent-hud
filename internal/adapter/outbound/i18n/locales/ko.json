@@ -291,6 +291,7 @@
   "inspect.label.total": "전체",
   "inspect.label.done": "완료",
   "inspect.label.ledger": "비용 원장",
+  "inspect.ledger.disabled": "비용 추적이 꺼져 있습니다 (cost.enabled=true로 활성화)",
   "inspect.label.session_cost": "현재 세션",
   "inspect.label.today": "오늘",
   "inspect.label.week": "7일",

@@ -179,9 +179,9 @@ func renderStatus(rc renderCtx) (SegmentNode, bool) {
 
 func renderModel(rc renderCtx) (SegmentNode, bool) {
 	m := rc.state.Model
-	name := m.DisplayName
+	name := EnsureInternalModelSanitized(m.DisplayName, "model")
 	if name == "" {
-		name = m.ID
+		name = EnsureInternalModelSanitized(m.ID, "model")
 	}
 	if name == "" {
 		name = "model:--"

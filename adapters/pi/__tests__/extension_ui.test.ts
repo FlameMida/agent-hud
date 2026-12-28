@@ -435,6 +435,105 @@ test("首次渲染期间原子等待不闪烁单行占位，响应到达后一�
   await hostFail.emit("session_shutdown", { reason: "quit" });
 });
 
+test("offline fallback HUD sanitizes sensitive model displayName and id on initial and reconnect failure", async () => {
+  const vectors: Array<{ label: string; model: { id: string; name?: string }; forbidden: string[] }> = [
+    {
+      label: "api-key-displayName",
+      model: { id: "claude-sonnet-4", name: "sk-ant-dummy123456" },
+      forbidden: ["sk-ant-dummy123456"],
+    },
+    {
+      label: "api-key-id-fallback",
+      model: { id: "sk-ant-dummy123456", name: "" },
+      forbidden: ["sk-ant-dummy123456"],
+    },
+    {
+      label: "bearer-header",
+      model: { id: "Bearer abcd/PRIVATESEG/SECRETTAIL", name: "Bearer abcd/PRIVATESEG/SECRETTAIL" },
+      forbidden: ["abcd", "PRIVATESEG", "SECRETTAIL"],
+    },
+    {
+      label: "embedded-underscore-bearer",
+      model: { id: "vendor__Bearer abcd/PRIVATESEG/SECRETTAIL", name: "vendor__Bearer abcd/PRIVATESEG/SECRETTAIL" },
+      forbidden: ["abcd", "PRIVATESEG", "SECRETTAIL"],
+    },
+    {
+      label: "https-userinfo-url",
+      model: { id: "https://alice:examplePW@10.0.0.8:8443/claude-sonnet-4-5", name: "https://alice:examplePW@10.0.0.8:8443/claude-sonnet-4-5" },
+      forbidden: ["alice", "examplePW", "10.0.0.8"],
+    },
+    {
+      label: "protocol-relative-userinfo-url",
+      model: { id: "//alice:examplePW@10.0.0.8:8443/claude-sonnet-4-5", name: "//alice:examplePW@10.0.0.8:8443/claude-sonnet-4-5" },
+      forbidden: ["alice", "examplePW", "10.0.0.8"],
+    },
+  ];
+
+  for (const vec of vectors) {
+    // 1. Initial render failure
+    const failingClient = {
+      async render() {
+        return null;
+      },
+      disconnect() {},
+      isConnected: () => false,
+      getStatus: () => ({ connected: false, socketPath: "/tmp/fail.sock", version: "", pid: 0, binaryMissing: false }),
+    };
+    const host = makeMockPiHost("tui");
+    host.ctx.model = { provider: "anthropic", id: vec.model.id, name: vec.model.name };
+    const ext = createAgentHudExtension({
+      truncateToWidth: testTruncateToWidth,
+      clientFactory: () => failingClient,
+      resolveBinary: () => "/usr/local/bin/agent-hud",
+    });
+    ext(host.pi);
+    await host.emit("session_start", { reason: "startup" });
+    await new Promise((r) => setTimeout(r, 15));
+    const lines: string[] = host.getFooter().instance.render(120);
+    assert.equal(lines.length, 1, `${vec.label}: expected 1 offline fallback line`);
+    for (const bad of vec.forbidden) {
+      assert.ok(!lines[0]!.includes(bad), `${vec.label} initial failure leaked ${bad}: ${lines[0]}`);
+    }
+    await host.emit("session_shutdown", { reason: "quit" });
+  }
+
+  // 2. Reconnect failure after reload (empty cache) + normal model preservation + valid empty frame preservation
+  let returnEmptyFrame = false;
+  const switchClient = {
+    async render() {
+      if (returnEmptyFrame) {
+        return { ok: true, width: 120, elapsedMs: 1, lines: [] };
+      }
+      return null;
+    },
+    disconnect() {},
+    isConnected: () => false,
+    getStatus: () => ({ connected: false, socketPath: "/tmp/fail.sock", version: "", pid: 0, binaryMissing: false }),
+  };
+  const hostReconn = makeMockPiHost("tui");
+  hostReconn.ctx.model = { provider: "anthropic", id: "sk-ant-dummy123456", name: "sk-ant-dummy123456" };
+  const extReconn = createAgentHudExtension({
+    truncateToWidth: testTruncateToWidth,
+    clientFactory: () => switchClient,
+    resolveBinary: () => "/usr/local/bin/agent-hud",
+  });
+  extReconn(hostReconn.pi);
+  await hostReconn.emit("session_start", { reason: "startup" });
+  await new Promise((r) => setTimeout(r, 15));
+  await hostReconn.runCommand("agent-hud", "reload");
+  await new Promise((r) => setTimeout(r, 15));
+  const reconnLines: string[] = hostReconn.getFooter().instance.render(120);
+  assert.equal(reconnLines.length, 1);
+  assert.ok(!reconnLines[0]!.includes("sk-ant-dummy123456"), `reconnect failure leaked secret: ${reconnLines[0]}`);
+
+  // Valid empty frame MUST remain empty (not replaced with model label)
+  returnEmptyFrame = true;
+  await hostReconn.emit("model_select", { model: { provider: "anthropic", id: "claude-sonnet-4", name: "Sonnet 4" } });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(hostReconn.getFooter().instance.render(120), [], "valid empty frame must stay empty");
+  await hostReconn.emit("session_shutdown", { reason: "quit" });
+});
+
 test("Phase 3: height sync capping, SGR visibleWidth guard, blank SGR setStatus, and empty frame clear", async () => {
   // 1. Height 24 -> 8 (IPC delayed/failed): sync render immediately strips paddingTop and caps <= 2 lines.
   {

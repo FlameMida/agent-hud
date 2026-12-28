@@ -59,9 +59,10 @@ type RenderResponse struct {
 	HudNormalHeight          int      `json:"hudNormalHeight,omitempty"`
 	HudHasNotice             bool     `json:"hudHasNotice,omitempty"`
 	NextActivityExpiryUnixMs int64    `json:"nextActivityExpiryUnixMs,omitempty"`
-	SessionStateRevision     uint64   `json:"sessionStateRevision,omitempty"`
-	SessionSourceGen         uint64   `json:"sessionSourceGen,omitempty"`
-	SessionLeafEntryID       string   `json:"sessionLeafEntryId,omitempty"`
+	SessionStateRevision        uint64   `json:"sessionStateRevision,omitempty"`
+	SessionSourceGen            uint64   `json:"sessionSourceGen,omitempty"`
+	SessionLeafEntryID          string   `json:"sessionLeafEntryId,omitempty"`
+	SessionRevisionResyncNeeded bool     `json:"sessionRevisionResyncNeeded,omitempty"`
 }
 
 // OKResponse acknowledges a control request (such as graceful "shutdown") before acting on it.

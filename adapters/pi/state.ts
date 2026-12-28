@@ -23,37 +23,218 @@ const ALLOWLIST_EXACT = new Set(["retry-after"]);
 
 const RE_CONTROL = /[\x00-\x1f\x7f]/g;
 const RE_ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
-const RE_BEARER = /\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{4,}/gi;
+const RE_URL_USERINFO = /((?:[a-z][a-z0-9+.-]*:)?\/\/)([^/\s@]+)@/gi;
+const RE_BEARER = /(^|[^A-Za-z0-9])(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{4,}/gi;
 const RE_JWT = /eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g;
-const RE_API_KEY = /\b(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|AIza[0-9A-Za-z_-]{8,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{8,}|glpat-[A-Za-z0-9_-]{8,}|npm_[A-Za-z0-9]{8,})\b/g;
+const RE_API_KEY = /(^|[^A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|AIza[0-9A-Za-z_-]{8,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{8,}|glpat-[A-Za-z0-9_-]{8,}|npm_[A-Za-z0-9]{8,})/g;
 const RE_QUERY_KEY = /([?&](?:api[_-]?key|apikey|token|access[_-]?token|secret|password|passwd|auth|key|signature|sig)=)([^&\s'"#]+)/gi;
-const RE_FLAG_SECRET = /((?:--?(?:api[-_]?key|token|secret|password)|\b(?:api_key|auth_token|access_token|secret_key|password))[=\s]+)([^\s'"&#]+)/gi;
+const RE_FLAG_SECRET = /((?:^|[^A-Za-z0-9])(?:--?(?:api[-_]?key|token|secret|password)|(?:api_key|auth_token|access_token|secret_key|password))[=\s]+)([^\s'"&#]+)/gi;
 const RE_EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const RE_AGY_SCOPE = /agy-[0-9a-f]{12}/gi;
+const RE_URL_SCHEME_PREFIX = /^[a-z][a-z0-9+.-]*:\/\//i;
 
-/**
- * Redacts credentials, tokens, URL query secrets, and email addresses before IPC transmission,
- * stripping control/escape sequences and capping output to 48 characters.
- */
-export function redactSensitive(raw: string): string {
+function stripControlsAndAnsi(raw: string): string {
   if (!raw) return "";
-  let s = raw
+  return raw
     .replace(/[\r\n\t]+/g, " ")
     .replace(RE_ANSI, "")
     .replace(RE_CONTROL, "");
-  if (!s) return "";
-  s = s
-    .replace(RE_BEARER, "***")
+}
+
+/**
+ * Redacts credentials, URL userinfo/query secrets, tokens, emails, and agy scopes WITHOUT truncating.
+ */
+export function redactText(raw: string): string {
+  const clean = stripControlsAndAnsi(raw);
+  if (!clean) return "";
+  return clean
+    .replace(RE_URL_USERINFO, "$1***@")
+    .replace(RE_BEARER, "$1***")
     .replace(RE_JWT, "***")
-    .replace(RE_API_KEY, "***")
+    .replace(RE_API_KEY, "$1***")
     .replace(RE_QUERY_KEY, "$1***")
     .replace(RE_FLAG_SECRET, "$1***")
     .replace(RE_EMAIL, "***")
+    .replace(RE_AGY_SCOPE, "agy-***")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+/**
+ * Redacts credentials, tokens, URL userinfo/query secrets, and email addresses before IPC transmission,
+ * stripping control/escape sequences and capping output to 48 characters.
+ */
+export function redactSensitive(raw: string): string {
+  const s = redactText(raw);
+  if (!s) return "";
   if (s.length > REDACT_MAX_LEN) {
     return `${s.slice(0, REDACT_MAX_LEN - 1)}…`;
   }
   return s;
+}
+
+function sha256Hex12(s: string): string {
+  return createHash("sha256").update(s, "utf8").digest("hex").slice(0, 12);
+}
+
+function hasReservedModelPrefix(s: string): boolean {
+  const low = s.toLowerCase();
+  return (
+    low.startsWith("redacted-model-") ||
+    low.startsWith("redacted-provider-") ||
+    low.startsWith("ext-model-") ||
+    low.startsWith("ext-provider-")
+  );
+}
+
+const RE_SAFE_PREFIX_SEG = /^[A-Za-z0-9_-]{1,32}$/;
+const RE_SAFE_TAIL_SEG = /^[A-Za-z0-9._:\-\[\]() ]{1,64}$/;
+
+function isSafeModelPrefixSeg(seg: string): boolean {
+  return Boolean(seg) && !seg.toLowerCase().startsWith("mcp__") && RE_SAFE_PREFIX_SEG.test(seg);
+}
+
+function isSafeModelTailSeg(seg: string): boolean {
+  return Boolean(seg) && !seg.toLowerCase().startsWith("mcp__") && RE_SAFE_TAIL_SEG.test(seg);
+}
+
+function cleanSafeModelLastSeg(seg: string): string {
+  let s = seg.trim();
+  if (!s || s.includes("*")) return "";
+  const atIdx = s.indexOf("@");
+  if (atIdx >= 0) s = s.slice(0, atIdx).trim();
+  if (isSafeModelTailSeg(s)) return s;
+  const colonIdx = s.indexOf(":");
+  if (colonIdx >= 0) {
+    const trimmed = s.slice(0, colonIdx).trim();
+    if (isSafeModelTailSeg(trimmed)) return trimmed;
+  }
+  return "";
+}
+
+function isCleanSafeModelIdent(norm: string): boolean {
+  if (!norm || hasReservedModelPrefix(norm)) return false;
+  if (redactText(norm) !== norm) return false;
+  if (norm.includes("://") || norm.includes("//") || /[?#@=&*]/.test(norm)) return false;
+  for (const seg of norm.split("/")) {
+    if (!seg || seg.toLowerCase().startsWith("mcp__")) return false;
+    if (!/^[A-Za-z0-9._:\-\[\]() ]+$/.test(seg)) return false;
+  }
+  return true;
+}
+
+function stripURLAuthorityFromPath(s: string): { pathPart: string; hadAuthority: boolean } {
+  const m = s.match(RE_URL_SCHEME_PREFIX);
+  if (m) {
+    const rest = s.slice(m[0].length);
+    const slash = rest.indexOf("/");
+    return { pathPart: slash < 0 ? "" : rest.slice(slash + 1), hadAuthority: true };
+  }
+  if (s.startsWith("//")) {
+    const rest = s.slice(2);
+    const slash = rest.indexOf("/");
+    return { pathPart: slash < 0 ? "" : rest.slice(slash + 1), hadAuthority: true };
+  }
+  return { pathPart: s, hadAuthority: false };
+}
+
+function extractSafeChannelAndTail(norm: string): { safeChannel0: string; safeModelSuffix: string } {
+  let masked = redactText(norm);
+  let rawWork = norm;
+  const mq = masked.search(/[?#]/);
+  if (mq >= 0) masked = masked.slice(0, mq);
+  const rq = rawWork.search(/[?#]/);
+  if (rq >= 0) rawWork = rawWork.slice(0, rq);
+
+  const mAuth = stripURLAuthorityFromPath(masked);
+  const rAuth = stripURLAuthorityFromPath(rawWork);
+  const hadAuth = mAuth.hadAuthority || rAuth.hadAuthority;
+  if (!mAuth.pathPart) return { safeChannel0: "", safeModelSuffix: "" };
+
+  const segs = mAuth.pathPart.split("/");
+  const rawSegs = rAuth.pathPart.split("/");
+
+  let safeChannel0 = "";
+  if (
+    !hadAuth &&
+    segs.length >= 2 &&
+    rawSegs.length >= 1 &&
+    !hasReservedModelPrefix(segs[0]!) &&
+    isSafeModelPrefixSeg(segs[0]!) &&
+    rawSegs[0] === segs[0]
+  ) {
+    safeChannel0 = segs[0]!;
+  }
+
+  let lastUnsafe = -1;
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i]!;
+    if (!seg || seg.includes("***") || seg.includes("*") || /[?#=&]/.test(seg) || hasReservedModelPrefix(seg)) {
+      lastUnsafe = i;
+      continue;
+    }
+    if (i < segs.length - 1) {
+      if (!isSafeModelPrefixSeg(seg)) lastUnsafe = i;
+    } else {
+      if (!cleanSafeModelLastSeg(seg)) lastUnsafe = i;
+    }
+  }
+  if (lastUnsafe === segs.length - 1) return { safeChannel0, safeModelSuffix: "" };
+
+  let tailSegs = segs.slice(lastUnsafe + 1);
+  if (tailSegs.length > 3) tailSegs = tailSegs.slice(tailSegs.length - 3);
+  const cleaned: string[] = [];
+  for (let i = 0; i < tailSegs.length; i++) {
+    const seg = tailSegs[i]!;
+    if (i === tailSegs.length - 1) {
+      const c = cleanSafeModelLastSeg(seg);
+      if (!c) return { safeChannel0, safeModelSuffix: "" };
+      cleaned.push(c);
+    } else {
+      if (!isSafeModelPrefixSeg(seg)) return { safeChannel0, safeModelSuffix: "" };
+      cleaned.push(seg);
+    }
+  }
+  return { safeChannel0, safeModelSuffix: cleaned.join("/") };
+}
+
+/**
+ * Mirrors Go layout.SanitizeExternalModelIdentifier bit-for-bit using a positive clean allowlist,
+ * URL authority stripping, decoupled safeChannel0 (-c-), and ext-<kind>-* collision-proof escaping.
+ */
+export function sanitizeExternalModelIdentifier(raw: string, kind: "model" | "provider" = "model"): string {
+  const k = kind === "provider" ? "provider" : "model";
+  const norm = stripControlsAndAnsi(raw).trim();
+  if (!norm) return "";
+
+  if (hasReservedModelPrefix(norm)) {
+    const h12 = sha256Hex12(`ext:${k}:${norm}`);
+    if (k === "model") {
+      const { safeModelSuffix } = extractSafeChannelAndTail(norm);
+      if (safeModelSuffix) return `ext-${k}-${h12}/${safeModelSuffix}`;
+    }
+    return `ext-${k}-${h12}`;
+  }
+
+  if (isCleanSafeModelIdent(norm)) return norm;
+
+  const h12 = sha256Hex12(`${k}:${norm}`);
+  if (k !== "model") return `redacted-${k}-${h12}`;
+
+  const { safeChannel0, safeModelSuffix } = extractSafeChannelAndTail(norm);
+  if (safeModelSuffix) {
+    if (safeChannel0) {
+      const lowTail = safeModelSuffix.toLowerCase();
+      const lowCh = safeChannel0.toLowerCase();
+      const combined =
+        lowTail === lowCh || lowTail.startsWith(`${lowCh}/`)
+          ? safeModelSuffix
+          : `${safeChannel0}/${safeModelSuffix}`;
+      return `redacted-model-c-${h12}/${combined}`;
+    }
+    return `redacted-model-${h12}/${safeModelSuffix}`;
+  }
+  return `redacted-model-${h12}`;
 }
 
 /**
@@ -262,6 +443,7 @@ export class PiSessionState {
 
   // Per-model 10-dim dual-bucket usage (rebuilt solely in refreshUsageFromBranch).
   private modelUsage = new Map<string, ModelTokenUsageEntry>();
+  private modelUsageIncomplete = false;
 
   // Daemon-acknowledged monotonic session revision & forward/reverse branch ancestry proof.
   private baseStateRevision = 0;
@@ -279,26 +461,53 @@ export class PiSessionState {
     this.sessionStartMs = this.nowFn();
   }
 
+  /** Returns a sanitized display label safe for offline fallback HUD rendering. */
+  getSafeModelDisplayLabel(): string {
+    const raw = (this.model.displayName || this.model.id || "").trim();
+    if (!raw) return "agent-hud";
+    return sanitizeExternalModelIdentifier(raw, "model") || "agent-hud";
+  }
+
   /** Synchronizes the daemon-committed monotonic session revision & leaf anchor, rebasing cached branchProof. */
-  syncDaemonSessionRevision(stateRevision: number, sourceGen: number, leafEntryId: string, ctx?: any): void {
+  syncDaemonSessionRevision(
+    stateRevision: number,
+    sourceGen: number,
+    leafEntryId: string,
+    ctx?: any,
+    authoritative = false,
+  ): void {
+    const cleanLeaf = typeof leafEntryId === "string" ? leafEntryId.trim() : "";
     let changed = false;
-    if (typeof stateRevision === "number" && stateRevision > this.baseStateRevision) {
+    if (authoritative) {
+      if (
+        (typeof stateRevision === "number" && stateRevision !== this.baseStateRevision) ||
+        cleanLeaf !== this.baseLeafEntryId
+      ) {
+        if (typeof stateRevision === "number" && stateRevision >= 0) {
+          this.baseStateRevision = stateRevision;
+        }
+        if (typeof sourceGen === "number" && sourceGen > 0) {
+          this.baseSourceGen = sourceGen;
+        }
+        this.baseLeafEntryId = cleanLeaf;
+        changed = true;
+      }
+    } else if (typeof stateRevision === "number" && stateRevision > this.baseStateRevision) {
       this.baseStateRevision = stateRevision;
       changed = true;
       if (typeof sourceGen === "number" && sourceGen > 0) {
         this.baseSourceGen = sourceGen;
       }
-      if (typeof leafEntryId === "string" && leafEntryId.trim() !== "") {
-        this.baseLeafEntryId = leafEntryId.trim();
+      if (cleanLeaf !== "") {
+        this.baseLeafEntryId = cleanLeaf;
       }
     } else if (
       typeof stateRevision === "number" &&
       stateRevision === this.baseStateRevision &&
       this.baseLeafEntryId === "" &&
-      typeof leafEntryId === "string" &&
-      leafEntryId.trim() !== ""
+      cleanLeaf !== ""
     ) {
-      this.baseLeafEntryId = leafEntryId.trim();
+      this.baseLeafEntryId = cleanLeaf;
       changed = true;
       if (typeof sourceGen === "number" && sourceGen > 0) {
         this.baseSourceGen = sourceGen;
@@ -335,6 +544,7 @@ export class PiSessionState {
     this.speedSamples = [];
     this.speedTokSec = 0;
     this.modelUsage.clear();
+    this.modelUsageIncomplete = false;
     this.branchProof = null;
     this.clearRateLimitCache();
 
@@ -580,8 +790,11 @@ export class PiSessionState {
       /* ignore */
     }
 
-    // Cap modelUsage to MAX_MODEL_USAGE_ENTRIES (32) keeping highest-token models and active model.
+    // Cap modelUsage to MAX_MODEL_USAGE_ENTRIES (32) keeping highest-token models and active model,
+    // recording modelUsageIncomplete whenever any entry is dropped.
+    let truncated = false;
     if (nextModelUsage.size > MAX_MODEL_USAGE_ENTRIES) {
+      truncated = true;
       const sorted = Array.from(nextModelUsage.entries()).sort((a, b) => {
         if (a[0] === this.model.id) return -1;
         if (b[0] === this.model.id) return 1;
@@ -602,6 +815,7 @@ export class PiSessionState {
     this.hasCost = hasCost;
     this.compactions = compactions;
     this.modelUsage = nextModelUsage;
+    this.modelUsageIncomplete = truncated;
     this.branchProof = branchProof;
   }
 
@@ -1001,12 +1215,21 @@ export class PiSessionState {
     };
   }
 
-  private serializeModelUsage(maxEntries = MAX_MODEL_USAGE_ENTRIES): Record<string, unknown> | undefined {
-    if (this.modelUsage.size === 0) return undefined;
-    const out: Record<string, unknown> = {};
+  private serializeModelUsage(
+    maxEntries = MAX_MODEL_USAGE_ENTRIES,
+  ): { usage: Record<string, unknown> | undefined; truncated: boolean } {
+    if (this.modelUsage.size === 0) return { usage: undefined, truncated: false };
+    // Null-prototype object ensures special keys like "__proto__" are serialized as own properties.
+    const out: Record<string, unknown> = Object.create(null);
     let count = 0;
-    for (const [modelId, entry] of this.modelUsage.entries()) {
-      if (count >= maxEntries) break;
+    let truncated = false;
+    for (const [rawModelId, entry] of this.modelUsage.entries()) {
+      if (count >= maxEntries) {
+        truncated = true;
+        break;
+      }
+      const modelId = sanitizeExternalModelIdentifier(rawModelId, "model");
+      if (!modelId) continue;
       const obj: Record<string, unknown> = {};
       if (!isTokenVectorZero(entry.normal)) {
         obj.normal = { ...entry.normal };
@@ -1015,11 +1238,37 @@ export class PiSessionState {
         obj.longContext = { ...entry.longContext };
       }
       if (Object.keys(obj).length > 0) {
-        out[modelId] = obj;
-        count++;
+        if (Object.prototype.hasOwnProperty.call(out, modelId)) {
+          const prev = out[modelId] as { normal?: TokenPricingVector; longContext?: TokenPricingVector };
+          if (obj.normal) {
+            const n = obj.normal as TokenPricingVector;
+            const p = prev.normal ?? emptyTokenVector();
+            prev.normal = {
+              uncachedInput: p.uncachedInput + n.uncachedInput,
+              output: p.output + n.output,
+              cacheRead: p.cacheRead + n.cacheRead,
+              cacheWrite5m: p.cacheWrite5m + n.cacheWrite5m,
+              ...(p.cacheWrite1h || n.cacheWrite1h ? { cacheWrite1h: (p.cacheWrite1h ?? 0) + (n.cacheWrite1h ?? 0) } : {}),
+            };
+          }
+          if (obj.longContext) {
+            const l = obj.longContext as TokenPricingVector;
+            const p = prev.longContext ?? emptyTokenVector();
+            prev.longContext = {
+              uncachedInput: p.uncachedInput + l.uncachedInput,
+              output: p.output + l.output,
+              cacheRead: p.cacheRead + l.cacheRead,
+              cacheWrite5m: p.cacheWrite5m + l.cacheWrite5m,
+              ...(p.cacheWrite1h || l.cacheWrite1h ? { cacheWrite1h: (p.cacheWrite1h ?? 0) + (l.cacheWrite1h ?? 0) } : {}),
+            };
+          }
+        } else {
+          out[modelId] = obj;
+          count++;
+        }
       }
     }
-    return Object.keys(out).length > 0 ? out : undefined;
+    return { usage: Object.keys(out).length > 0 ? out : undefined, truncated };
   }
 
   toPayload(
@@ -1044,11 +1293,12 @@ export class PiSessionState {
         active_thinking: this.activeThinking,
       },
       model: {
-        id: this.model.id,
-        display_name: this.model.displayName,
-        provider: this.model.provider,
-        thinking_level: this.model.thinkingLevel,
+        id: sanitizeExternalModelIdentifier(this.model.id, "model"),
+        display_name: sanitizeExternalModelIdentifier(this.model.displayName, "model"),
+        provider: sanitizeExternalModelIdentifier(this.model.provider, "provider"),
+        thinking_level: redactText(this.model.thinkingLevel),
       },
+      sanitized_identifiers: true,
     };
 
     if (layoutMeta?.surface) {
@@ -1090,9 +1340,10 @@ export class PiSessionState {
       payload.speed = speedPayload;
     }
 
-    const modelUsageObj = this.serializeModelUsage(MAX_MODEL_USAGE_ENTRIES);
-    if (modelUsageObj) {
-      payload.model_usage = modelUsageObj;
+    const serializedUsage = this.serializeModelUsage(MAX_MODEL_USAGE_ENTRIES);
+    let usageIncomplete = this.modelUsageIncomplete || serializedUsage.truncated;
+    if (serializedUsage.usage) {
+      payload.model_usage = serializedUsage.usage;
     }
 
     if (this.branchProof) {
@@ -1153,11 +1404,18 @@ export class PiSessionState {
     // Hard <64 KiB payload size guard (trim lowest-priority model_usage entries if ever exceeded).
     if (payload.model_usage && Buffer.byteLength(JSON.stringify(payload), "utf8") > MAX_PAYLOAD_BYTES) {
       for (let cap = 16; cap >= 1; cap = Math.floor(cap / 2)) {
-        payload.model_usage = this.serializeModelUsage(cap);
+        const capped = this.serializeModelUsage(cap);
+        payload.model_usage = capped.usage;
+        if (capped.truncated) {
+          usageIncomplete = true;
+        }
         if (Buffer.byteLength(JSON.stringify(payload), "utf8") <= MAX_PAYLOAD_BYTES) {
           break;
         }
       }
+    }
+    if (usageIncomplete) {
+      payload.model_usage_incomplete = true;
     }
 
     return payload;

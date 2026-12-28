@@ -188,10 +188,14 @@ type CanonicalState struct {
 	BillingMode         string                     `json:"billingMode,omitempty"` // "" | "subscription" | "api"
 	NowUnixMs           int64                      `json:"-"`                     // render-time clock anchor (ms), never persisted
 	QuotaObservedAtUnix int64                      `json:"quotaObservedAtUnix,omitempty"`
-	GatewayHost         string                     `json:"-"` // internal normalized gateway hostname for pricing/channel lookup
-	TranscriptComplete  bool                       `json:"-"` // internal proof that scan covered all complete lines on disk
-	SourceGen           uint64                     `json:"-"` // internal transcript/session source generation for CostResolver
-	BranchProof         *PiBranchProof             `json:"-"` // internal Pi session-tree ancestry proof for CostResolver
+	GatewayHost          string                     `json:"-"` // internal normalized gateway hostname for pricing/channel lookup
+	TranscriptComplete   bool                       `json:"-"` // internal proof that scan covered all complete lines on disk
+	SourceGen            uint64                     `json:"-"` // internal transcript/session source generation for CostResolver
+	CostEnabled          bool                       `json:"-"` // internal read-only cost.enabled hint for collectors
+	PersistedSourceGen   uint64                     `json:"-"` // internal persisted SourceGen hint for evicted-cursor continuity
+	SourceGenUnanchored  bool                       `json:"-"` // internal return marker when transcript rebuilt while cost.enabled=false
+	ModelUsageIncomplete bool                       `json:"modelUsageIncomplete,omitempty"`
+	BranchProof          *PiBranchProof             `json:"-"` // internal Pi session-tree ancestry proof for CostResolver
 	Surface             string                     `json:"-"` // internal host surface slot (e.g. "footer" | "below" | "above")
 	HeightBudget        int                        `json:"-"` // internal terminal height in rows (0 = unknown)
 	NoColor             bool                       `json:"-"` // internal NO_COLOR / TERM=dumb indicator

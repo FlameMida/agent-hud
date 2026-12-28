@@ -253,9 +253,30 @@ func TestSessionSnapshotDedupeDoctorNoPollutionSupplementAndEmptyFallback(t *tes
 	_, _, _ = emptyLedger.RecordAndSummarize("claude:s1", 1.25, time.Now())
 
 	emptyInspect := app.NewInspectService(emptySession, collectors, emptyLedger, emptyQuota)
+	// Verify default cost.enabled=false control skips ledger summary cleanly.
+	disabledFallback, err := emptyInspect.Inspect(ctx, port.InspectRequest{CWD: wsDir})
+	if err != nil {
+		t.Fatalf("default disabled fallback Inspect failed: %v", err)
+	}
+	if disabledFallback.CostEnabled || disabledFallback.Ledger.TodayUSD != 0 || disabledFallback.Ledger.SessionCount != 0 {
+		t.Fatalf("expected default disabled fallback to have CostEnabled=false and zero ledger summary, got enabled=%v ledger=%+v",
+			disabledFallback.CostEnabled, disabledFallback.Ledger)
+	}
+	// Inject real JSONC config enabling cost.enabled=true and verify full fallback ledger summary.
+	emptyCfgDir := filepath.Join(tmp, "empty-cfg")
+	if err := os.MkdirAll(emptyCfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(emptyCfgDir, "config.jsonc"), []byte(`{"cost":{"enabled":true}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	emptyInspect.SetConfigStore(jsonc.NewStore(emptyCfgDir))
 	fallback, err := emptyInspect.Inspect(ctx, port.InspectRequest{CWD: wsDir})
 	if err != nil {
 		t.Fatalf("empty fallback Inspect failed: %v", err)
+	}
+	if !fallback.CostEnabled {
+		t.Fatalf("expected CostEnabled=true with cost.enabled=true config")
 	}
 	if !fallback.FallbackEmpty {
 		t.Fatalf("expected FallbackEmpty=true on empty session store")

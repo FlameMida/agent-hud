@@ -291,6 +291,7 @@
   "inspect.label.total": "總計",
   "inspect.label.done": "已完成",
   "inspect.label.ledger": "費用帳本",
+  "inspect.ledger.disabled": "計費統計已關閉（可透過 cost.enabled=true 開啟）",
   "inspect.label.session_cost": "本次會話",
   "inspect.label.today": "今日",
   "inspect.label.week": "近7日",

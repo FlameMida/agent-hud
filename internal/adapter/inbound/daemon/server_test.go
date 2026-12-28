@@ -257,7 +257,13 @@ func TestDaemonZeroConnIdleAndLastConnDisconnectFlush(t *testing.T) {
 	}
 
 	// Part B: 2 connections -> disconnect 1 stays alive -> disconnect 2 exits & flushes throttled ledger cost.
-	sockB, cacheB, _, renderB, ledgerB := newTestDaemonEnv(t)
+	sockB, cacheB, cfgB, renderB, ledgerB := newTestDaemonEnv(t)
+	if err := os.MkdirAll(cfgB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgB, "config.jsonc"), []byte(`{"cost":{"enabled":true}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	doneB := make(chan error, 1)
 	go func() {
 		srv := daemon.NewServer(daemon.ServerConfig{

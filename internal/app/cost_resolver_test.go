@@ -52,6 +52,7 @@ func TestCostResolverAntiRetroactiveDecoupledWindowAndPiAncestryRules(t *testing
 
 		resolver := app.NewCostResolver(catStore, csStore, ledger)
 		prof, _ := config.PresetProfile("full")
+		prof.Cost.Enabled = boolPtrT02(true)
 		prof.Cost.Source = "catalog"
 		now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
 
@@ -118,6 +119,7 @@ func TestCostResolverAntiRetroactiveDecoupledWindowAndPiAncestryRules(t *testing
 		}
 		resolver := app.NewCostResolver(catStore, cache.NewCostStateStore(dir), cache.NewCostLedger(dir))
 		prof, _ := config.PresetProfile("full")
+		prof.Cost.Enabled = boolPtrT02(true)
 		prof.Pricing.Overrides = map[string]config.PricingOverrideSpec{
 			"gpt-5.4": {ContextWindow: i64Ptr(400_000)}, // ONLY contextWindow, zero price fields!
 		}
@@ -178,6 +180,7 @@ func TestCostResolverAntiRetroactiveDecoupledWindowAndPiAncestryRules(t *testing
 		}
 		resolver := app.NewCostResolver(catStore, csStore, ledger)
 		prof, _ := config.PresetProfile("full")
+		prof.Cost.Enabled = boolPtrT02(true)
 		prof.Cost.Source = "catalog"
 		now := time.Date(2026, 12, 14, 11, 0, 0, 0, time.UTC)
 
@@ -342,6 +345,7 @@ func TestCostResolverAntiRetroactiveDecoupledWindowAndPiAncestryRules(t *testing
 		}
 		resolver := app.NewCostResolver(catStore, csStore, ledger)
 		prof, _ := config.PresetProfile("full")
+		prof.Cost.Enabled = boolPtrT02(true)
 		prof.Cost.Source = "catalog"
 
 		day1 := time.Date(2026, 12, 13, 23, 55, 0, 0, time.UTC)

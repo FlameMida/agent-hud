@@ -61,14 +61,15 @@ type RenderUseCase interface {
 
 // RenderResult carries rendered output bytes together with render-derived scheduling and session revision metadata.
 type RenderResult struct {
-	Output                   []byte
-	NextActivityExpiryUnixMs int64
-	SessionStateRevision     uint64
-	SessionSourceGen         uint64
-	SessionLeafEntryID       string
-	EmitSucceeded            bool
-	HudNormalHeight          int
-	HudHasNotice             bool
+	Output                      []byte
+	NextActivityExpiryUnixMs    int64
+	SessionStateRevision        uint64
+	SessionSourceGen            uint64
+	SessionLeafEntryID          string
+	SessionRevisionResyncNeeded bool
+	EmitSucceeded               bool
+	HudNormalHeight             int
+	HudHasNotice                bool
 }
 
 // RenderWithMetaUseCase is an optional non-breaking extension of RenderUseCase that returns
@@ -80,15 +81,16 @@ type RenderWithMetaUseCase interface {
 // PreparedRender holds a computed HUD frame and a deferred commit callback.
 // Discarding PreparedRender without calling Commit guarantees zero disk writes or ledger updates.
 type PreparedRender struct {
-	Output                   []byte
-	NextActivityExpiryUnixMs int64
-	SessionStateRevision     uint64
-	SessionSourceGen         uint64
-	SessionLeafEntryID       string
-	EmitSucceeded            bool
-	HudNormalHeight          int
-	HudHasNotice             bool
-	Commit                   func()
+	Output                      []byte
+	NextActivityExpiryUnixMs    int64
+	SessionStateRevision        uint64
+	SessionSourceGen            uint64
+	SessionLeafEntryID          string
+	SessionRevisionResyncNeeded bool
+	EmitSucceeded               bool
+	HudNormalHeight             int
+	HudHasNotice                bool
+	Commit                      func()
 }
 
 // DeferredCommitRenderUseCase is an optional extension of RenderUseCase separating read-only
@@ -267,6 +269,7 @@ type CostLedgerSummary struct {
 // InspectReport is the complete unclipped detail view returned by InspectUseCase.
 type InspectReport struct {
 	FallbackEmpty   bool                  `json:"fallbackEmpty"`
+	CostEnabled     bool                  `json:"costEnabled"`
 	CapturedAtUnix  int64                 `json:"capturedAtUnix,omitempty"`
 	AgeSec          int64                 `json:"ageSec,omitempty"`
 	HostID          string                `json:"hostId,omitempty"`

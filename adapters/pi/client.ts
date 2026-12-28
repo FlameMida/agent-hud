@@ -188,6 +188,7 @@ export interface RenderResult {
   sessionStateRevision?: number;
   sessionSourceGen?: number;
   sessionLeafEntryId?: string;
+  sessionRevisionResyncNeeded?: boolean;
 }
 
 export interface DaemonClientStatus {
@@ -302,11 +303,6 @@ export class DaemonClient {
   prewarm(sessionId: string): void {
     if (this.closed || !this.binaryPath) return;
     if (this.isConnected() && this.socket) {
-      if (sessionId && !this.sessionRevisions.has(sessionId)) {
-        void this.sendHello(this.socket, sessionId).catch(() => {
-          /* tolerate background session sync hello failure */
-        });
-      }
       return;
     }
     void this.ensureConnected(sessionId).catch(() => {
@@ -319,11 +315,12 @@ export class DaemonClient {
     stateRevision: number,
     sourceGen: number,
     leafEntryId: string,
+    authoritative = false,
   ): void {
     const sid = (sessionId ?? "").trim();
     if (!sid || (stateRevision <= 0 && !leafEntryId)) return;
     const prev = this.sessionRevisions.get(sid);
-    if (prev && stateRevision < prev.sessionStateRevision) return;
+    if (!authoritative && prev && stateRevision < prev.sessionStateRevision) return;
     this.sessionRevisions.set(sid, {
       sessionStateRevision: stateRevision,
       sessionSourceGen: sourceGen,
@@ -370,9 +367,8 @@ export class DaemonClient {
         const rev = typeof resp.sessionStateRevision === "number" ? resp.sessionStateRevision : 0;
         const gen = typeof resp.sessionSourceGen === "number" ? resp.sessionSourceGen : 0;
         const leaf = typeof resp.sessionLeafEntryId === "string" ? resp.sessionLeafEntryId : "";
-        if (rev > 0 || leaf !== "") {
-          this.recordSessionRevision(req.sessionId, rev, gen, leaf);
-        }
+        const resyncNeeded = resp.sessionRevisionResyncNeeded === true;
+        // Revision cache is NEVER mutated here before extension generation/sessionId validation!
         const result: RenderResult = {
           ok: true,
           lines: resp.lines.filter((l: unknown): l is string => typeof l === "string"),
@@ -383,6 +379,7 @@ export class DaemonClient {
           sessionStateRevision: rev,
           sessionSourceGen: gen,
           sessionLeafEntryId: leaf,
+          sessionRevisionResyncNeeded: resyncNeeded,
         };
         if (typeof resp.hudNormalHeight === "number" && resp.hudNormalHeight >= 0) {
           result.hudNormalHeight = resp.hudNormalHeight;
@@ -580,12 +577,6 @@ export class DaemonClient {
         this.daemonVersion = version;
         this.daemonPid = pid;
         this.daemonCapabilities = capabilities;
-        const rev = typeof resp.sessionStateRevision === "number" ? resp.sessionStateRevision : 0;
-        const gen = typeof resp.sessionSourceGen === "number" ? resp.sessionSourceGen : 0;
-        const leaf = typeof resp.sessionLeafEntryId === "string" ? resp.sessionLeafEntryId : "";
-        if (rev > 0 || leaf !== "") {
-          this.recordSessionRevision(sessionId, rev, gen, leaf);
-        }
         return { version, pid, capabilities };
       }
       return null;

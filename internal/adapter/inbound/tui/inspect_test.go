@@ -37,6 +37,7 @@ func (s *stubInspectUseCase) Inspect(_ context.Context, req port.InspectRequest)
 	}
 	return port.InspectReport{
 		FallbackEmpty: true,
+		CostEnabled:   true,
 		CWD:           req.CWD,
 		State: hud.CanonicalState{
 			Workspace: hud.WorkspaceInfo{CWD: req.CWD, ProjectName: "agent-hud"},

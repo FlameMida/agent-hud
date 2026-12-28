@@ -56,6 +56,12 @@ type ConfigStore interface {
 	SaveDraft(targetProject bool, cwd string, base, draft config.Profile, expectedSHA256 string, force bool) (string, error)
 }
 
+// ConfigSnapshotLoader is an optional non-breaking extension of ConfigStore that computes both
+// effective Profile and pure-disk config domain digest from the exact same file snapshot.
+type ConfigSnapshotLoader interface {
+	LoadEffectiveWithDigest(cwd, overridePath string) (prof config.Profile, warnings []config.SecurityWarning, domainKey string, fileHash string, digestValid bool, err error)
+}
+
 // CacheStore provides atomic local file caching with permission hygiene and pruning.
 type CacheStore interface {
 	Read(bucket, key string) ([]byte, time.Time, bool)
@@ -195,10 +201,11 @@ type Flusher interface {
 
 // HookEvent represents a single allowlisted, redacted host hook lifecycle event.
 type HookEvent struct {
-	HostID          string `json:"hostId"`
-	SessionID       string `json:"sessionId"`
-	Event           string `json:"event"`
-	TimestampUnixMs int64  `json:"timestampUnixMs"`
+	HostID               string `json:"hostId"`
+	SessionID            string `json:"sessionId"`
+	Event                string `json:"event"`
+	TimestampUnixMs      int64  `json:"timestampUnixMs"`
+	IdentifiersSanitized bool   `json:"-"`
 	ToolID          string `json:"toolId,omitempty"`
 	ToolName        string `json:"toolName,omitempty"`
 	Target          string `json:"target,omitempty"`
@@ -297,45 +304,73 @@ type PricingCatalogFetcher interface {
 
 // LedgerOutboxEntry is a persisted causal FIFO outbox commit record inside CostState.
 type LedgerOutboxEntry struct {
-	CommitID         string `json:"commitId"`
-	PrevCommitID     string `json:"prevCommitId,omitempty"`
-	SessionID        string `json:"sessionId"`
-	UTCDay           string `json:"utcDay"`
-	TotalNano        int64  `json:"totalNano"`
-	TrustTier        int    `json:"trustTier"`
-	SourceGen        uint64 `json:"sourceGen"`
-	ConfigDomainKey  string `json:"configDomainKey,omitempty"`
-	ConfigFileHash   string `json:"configFileHash,omitempty"`
-	ConfigSeq        uint64 `json:"configSeq,omitempty"`
-	BoundChannelHost string `json:"boundChannelHost,omitempty"`
-	CreatedAtUnix    int64  `json:"createdAtUnix"`
-	ForceFlush       bool   `json:"forceFlush,omitempty"`
+	CommitID                   string                         `json:"commitId"`
+	PrevCommitID               string                         `json:"prevCommitId,omitempty"`
+	SessionID                  string                         `json:"sessionId"`
+	UTCDay                     string                         `json:"utcDay"`
+	TotalNano                  int64                          `json:"totalNano"`
+	TrustTier                  int                            `json:"trustTier"`
+	SourceGen                  uint64                         `json:"sourceGen"`
+	ConfigDomainKey            string                         `json:"configDomainKey,omitempty"`
+	ConfigFileHash             string                         `json:"configFileHash,omitempty"`
+	PrevConfigFileHash         string                         `json:"prevConfigFileHash,omitempty"`
+	ConfigSeq                  uint64                         `json:"configSeq,omitempty"`
+	BoundChannelHost           string                         `json:"boundChannelHost,omitempty"`
+	RecoveryBaselineVersion    int                            `json:"recoveryBaselineVersion,omitempty"`
+	LockedUsage                map[string]hud.ModelTokenUsage `json:"lockedUsage,omitempty"`
+	HasAuthoritativeModelUsage bool                           `json:"hasAuthoritativeModelUsage,omitempty"`
+	HasLockedBaselineNano      bool                           `json:"hasLockedBaselineNano,omitempty"`
+	LockedBaselineNano         int64                          `json:"lockedBaselineNano,omitempty"`
+	PricingPolicyHash          string                         `json:"pricingPolicyHash,omitempty"`
+	StateRevision              uint64                         `json:"stateRevision,omitempty"`
+	LastLeafEntryID            string                         `json:"lastLeafEntryId,omitempty"`
+	LastBranchDepth            int                            `json:"lastBranchDepth,omitempty"`
+	LastBranchPathHash         string                         `json:"lastBranchPathHash,omitempty"`
+	CreatedAtUnix              int64                          `json:"createdAtUnix"`
+	ForceFlush                 bool                           `json:"forceFlush,omitempty"`
 }
 
 // CostState persists per-session 10-dimensional pricing watermarks, source generation,
 // Pi branch ancestry revision, bound gateway channel, and causal ledger outbox.
 type CostState struct {
-	SchemaVersion        int                            `json:"schemaVersion"`
-	HostID               string                         `json:"hostId"`
-	SessionID            string                         `json:"sessionId"`
-	SourceGen            uint64                         `json:"sourceGen"`
-	StateRevision        uint64                         `json:"stateRevision,omitempty"`
-	LastLeafEntryID      string                         `json:"lastLeafEntryId,omitempty"`
-	LastBranchDepth      int                            `json:"lastBranchDepth,omitempty"`
-	LastBranchPathHash   string                         `json:"lastBranchPathHash,omitempty"`
-	BoundChannelHost     string                         `json:"boundChannelHost,omitempty"`
-	ConfigDomainKey      string                         `json:"configDomainKey,omitempty"`
-	ConfigFileHash       string                         `json:"configFileHash,omitempty"`
-	PricingPolicyHash    string                         `json:"pricingPolicyHash,omitempty"`
-	ConfigSeq            uint64                         `json:"configSeq,omitempty"`
-	LockedUsage          map[string]hud.ModelTokenUsage `json:"lockedUsage,omitempty"`
-	AccumulatedNano      int64                          `json:"accumulatedNano"`
-	HasUnknownModel      bool                           `json:"hasUnknownModel,omitempty"`
-	LastPricingSource    string                         `json:"lastPricingSource,omitempty"`
-	LastTrustTier        int                            `json:"lastTrustTier,omitempty"`
-	LastOutboxCommitID   string                         `json:"lastOutboxCommitId,omitempty"`
-	PendingLedgerCommits []LedgerOutboxEntry            `json:"pendingLedgerCommits,omitempty"`
-	UpdatedAtUnix        int64                          `json:"updatedAtUnix"`
+	SchemaVersion              int                            `json:"schemaVersion"`
+	SanitizationVersion        int                            `json:"sanitizationVersion,omitempty"`
+	CausalProtocolVersion      int                            `json:"causalProtocolVersion,omitempty"`
+	HostID                     string                         `json:"hostId"`
+	SessionID                  string                         `json:"sessionId"`
+	SourceGen                  uint64                         `json:"sourceGen"`
+	StateRevision              uint64                         `json:"stateRevision,omitempty"`
+	LastLeafEntryID            string                         `json:"lastLeafEntryId,omitempty"`
+	LastBranchDepth            int                            `json:"lastBranchDepth,omitempty"`
+	LastBranchPathHash         string                         `json:"lastBranchPathHash,omitempty"`
+	BoundChannelHost           string                         `json:"boundChannelHost,omitempty"`
+	ConfigDomainKey            string                         `json:"configDomainKey,omitempty"`
+	ConfigFileHash             string                         `json:"configFileHash,omitempty"`
+	PricingPolicyHash          string                         `json:"pricingPolicyHash,omitempty"`
+	ConfigSeq                  uint64                         `json:"configSeq,omitempty"`
+	LockedUsage                map[string]hud.ModelTokenUsage `json:"lockedUsage,omitempty"`
+	HasAuthoritativeModelUsage bool                           `json:"hasAuthoritativeModelUsage,omitempty"`
+	HasLockedBaselineNano      bool                           `json:"hasLockedBaselineNano,omitempty"`
+	LockedBaselineNano         int64                          `json:"lockedBaselineNano,omitempty"`
+	LegacyFloorPending         bool                           `json:"legacyFloorPending,omitempty"`
+	AccumulatedNano            int64                          `json:"accumulatedNano"`
+	HasUnknownModel            bool                           `json:"hasUnknownModel,omitempty"`
+	LastPricingSource          string                         `json:"lastPricingSource,omitempty"`
+	LastTrustTier              int                            `json:"lastTrustTier,omitempty"`
+	LastOutboxCommitID         string                         `json:"lastOutboxCommitId,omitempty"`
+	PendingLedgerCommits       []LedgerOutboxEntry            `json:"pendingLedgerCommits,omitempty"`
+	UpdatedAtUnix              int64                          `json:"updatedAtUnix"`
+}
+
+// CostStateBaseline captures the fixed 6-field optimistic CAS baseline plus ABA ledger guard.
+type CostStateBaseline struct {
+	HasDisk                bool
+	UpdatedAtUnix          int64
+	LastOutboxCommitID     string
+	StateRevision          uint64
+	SourceGen              uint64
+	ConfigSeq              uint64
+	ExpectedLedgerCommitID string
 }
 
 // CostStateStore persists and maintains per-session CostState files with outbox protection.
@@ -345,6 +380,13 @@ type CostStateStore interface {
 	AppendOutbox(hostID, sessionID string, entry LedgerOutboxEntry, now time.Time) error
 	AckOutbox(hostID, sessionID string, ackedCommitIDs []string, now time.Time) error
 	Prune(now time.Time) error
+}
+
+// ConditionalCostStateStore is an optional non-breaking extension of CostStateStore supporting
+// in-lock baseline CAS writes and ABA ledger watermark validation.
+type ConditionalCostStateStore interface {
+	CostStateStore
+	SaveIfBaselineMatches(expected CostStateBaseline, next CostState, now time.Time) (saved bool, conflict bool, latest CostState, err error)
 }
 
 // PricingPolicyVerifier re-verifies the current on-disk configuration digest under the ledger lock.
@@ -437,18 +479,59 @@ type ArbitratedQuotaSnapshotStore interface {
 
 // LedgerOutboxCommit is a single causal fixed-point nanoUSD ledger mutation.
 type LedgerOutboxCommit struct {
-	CommitID         string
-	PrevCommitID     string
-	SessionID        string
-	UTCDay           string
-	TotalNano        int64
-	TrustTier        int
-	SourceGen        uint64
-	ConfigDomainKey  string
-	ConfigFileHash   string
-	ConfigSeq        uint64
-	BoundChannelHost string
-	ForceFlush       bool
+	CommitID                   string
+	PrevCommitID               string
+	SessionID                  string
+	UTCDay                     string
+	TotalNano                  int64
+	TrustTier                  int
+	SourceGen                  uint64
+	ConfigDomainKey            string
+	ConfigFileHash             string
+	PrevConfigFileHash         string
+	ConfigSeq                  uint64
+	BoundChannelHost           string
+	RecoveryBaselineVersion    int
+	LockedUsage                map[string]hud.ModelTokenUsage
+	HasAuthoritativeModelUsage bool
+	HasLockedBaselineNano      bool
+	LockedBaselineNano         int64
+	PricingPolicyHash          string
+	StateRevision              uint64
+	LastLeafEntryID            string
+	LastBranchDepth            int
+	LastBranchPathHash         string
+	ForceFlush                 bool
+}
+
+// LedgerSessionWatermark exposes a read-only active or archived session recovery baseline from CostLedger.
+type LedgerSessionWatermark struct {
+	Exists                     bool
+	Archived                   bool
+	TotalNano                  int64
+	TrustTier                  int
+	SourceGen                  uint64
+	ConfigDomainKey            string
+	ConfigSeq                  uint64
+	LastAppliedConfigHash      string
+	BoundChannelHost           string
+	LastAppliedCommitID        string
+	RecoveryBaselineVersion    int
+	LockedUsage                map[string]hud.ModelTokenUsage
+	HasAuthoritativeModelUsage bool
+	HasLockedBaselineNano      bool
+	LockedBaselineNano         int64
+	PricingPolicyHash          string
+	StateRevision              uint64
+	LastLeafEntryID            string
+	LastBranchDepth            int
+	LastBranchPathHash         string
+}
+
+// LedgerSessionReader is an optional non-breaking read-only extension of LedgerStore returning
+// per-session active/archived watermarks and explicit read errors without modifying disk.
+type LedgerSessionReader interface {
+	LookupSessionWatermark(ledgerSessionID string) (LedgerSessionWatermark, bool, error)
 }
 
 // VersionedLedgerStore is an optional non-breaking extension of LedgerStore supporting

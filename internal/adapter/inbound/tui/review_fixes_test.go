@@ -342,9 +342,10 @@ func TestReviewFixesInspectPollGenLocaleFallbackQuotaAndResetText(t *testing.T) 
 		sessions: []port.SessionSummary{{HostID: "claude", SessionID: "s1", AgeSec: 2}},
 		reports: map[string]port.InspectReport{
 			"claude:s1": {
-				HostID:    "claude",
-				SessionID: "s1",
-				AgeSec:    2,
+				HostID:      "claude",
+				SessionID:   "s1",
+				CostEnabled: true,
+				AgeSec:      2,
 				State: hud.CanonicalState{
 					HostID: "claude",
 					Model:  hud.ModelInfo{DisplayName: "Opus 4.6"},

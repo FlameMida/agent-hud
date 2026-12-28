@@ -416,3 +416,271 @@ test("H9: DaemonClient isolates session revision per sessionId, rebases branchPr
   assert.ok(!renderedLines.includes("STALE-OLD-BRANCH"), `stale pre-tree render leaked: ${JSON.stringify(renderedLines)}`);
   await emit("session_shutdown", {});
 });
+
+test("DaemonClient prewarm on already-connected socket does not throw sendHello across sessions", async () => {
+  const { createServer } = await import("node:net");
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { DaemonClient } = await import("../client.ts");
+
+  const dir = mkdtempSync("/tmp/ahud-pw-");
+  const sockPath = join(dir, "d.sock");
+  const sockets = new Set<any>();
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    socket.unref();
+    socket.on("close", () => sockets.delete(socket));
+    let buf = "";
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk: string) => {
+      buf += chunk;
+      let nl = buf.indexOf("\n");
+      while (nl !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (line) {
+          const req = JSON.parse(line);
+          if (req.type === "hello") {
+            socket.write(JSON.stringify({ id: req.id, type: "hello_ok", protocol: 1, version: "2.1.0", pid: 1, capabilities: ["render"] }) + "\n");
+          } else if (req.type === "render") {
+            socket.write(JSON.stringify({ id: req.id, type: "render_result", ok: true, lines: ["OK"], width: req.width, elapsedMs: 1 }) + "\n");
+          }
+        }
+        nl = buf.indexOf("\n");
+      }
+    });
+  });
+
+  server.unref();
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(sockPath, resolve);
+  });
+  const client = new DaemonClient({ binaryPath: "/bin/echo", expectedVersion: "2.1.0", socketPath: sockPath });
+  try {
+    // Establish connection via session A
+    const res = await client.render({ sessionId: "sess-A", width: 120, cwd: "/repo", payload: {} });
+    assert.ok(res?.ok, "initial render must connect client");
+    assert.equal(client.isConnected(), true);
+
+    // Calling prewarm for a new session on an already-connected socket MUST NOT throw (previously called nonexistent this.sendHello)!
+    assert.doesNotThrow(() => {
+      client.prewarm("sess-B");
+    });
+  } finally {
+    client.disconnect();
+    for (const s of sockets) s.destroy();
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("real DaemonClient does not pollute revision cache before extension generation check on stale normal or resync render responses", async () => {
+  const { createServer } = await import("node:net");
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { DaemonClient } = await import("../client.ts");
+
+  const dir = mkdtempSync("/tmp/ahud-rg-");
+  const sockPath = join(dir, "d.sock");
+
+  const pendingRenderSockets: Array<{ req: any; socket: any }> = [];
+  const sockets = new Set<any>();
+  let onRenderArrived: (() => void) | null = null;
+  const server = createServer((socket) => {
+    sockets.add(socket);
+    socket.unref();
+    socket.on("close", () => sockets.delete(socket));
+    let buf = "";
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk: string) => {
+      buf += chunk;
+      let nl = buf.indexOf("\n");
+      while (nl !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (line) {
+          const req = JSON.parse(line);
+          if (req.type === "hello") {
+            socket.write(JSON.stringify({ id: req.id, type: "hello_ok", protocol: 1, version: "2.1.0", pid: 1, capabilities: ["render"] }) + "\n");
+          } else if (req.type === "render") {
+            pendingRenderSockets.push({ req, socket });
+            onRenderArrived?.();
+          }
+        }
+        nl = buf.indexOf("\n");
+      }
+    });
+  });
+
+  server.unref();
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(sockPath, resolve);
+  });
+  let realClient!: InstanceType<typeof DaemonClient>;
+
+  try {
+    const handlers = new Map<string, Array<(ev: any, ctx: any) => any>>();
+    let curBranch = makeLinearBranch(2, "rg");
+    const extCtx: any = {
+      mode: "tui",
+      cwd: "/repo",
+      model: { provider: "anthropic", id: "claude-sonnet-4-5", name: "Sonnet 4.5" },
+      sessionManager: {
+        getSessionId: () => "sess-rev-guard",
+        getBranch: () => curBranch,
+        getHeader: () => ({ timestamp: new Date().toISOString() }),
+      },
+      ui: {
+        setWidget() {},
+        setFooter(factory: any) {
+          if (factory) factory({ requestRender() {} }, {}, { getGitBranch: () => null });
+        },
+        notify() {},
+      },
+    };
+    const pi: any = {
+      on(ev: string, fn: any) {
+        const list = handlers.get(ev) ?? [];
+        list.push(fn);
+        handlers.set(ev, list);
+      },
+      registerCommand() {},
+      getMcpServers: () => [],
+      getThinkingLevel: () => "high",
+    };
+    const emit = async (ev: string, payload: any = {}) => {
+      for (const fn of handlers.get(ev) ?? []) {
+        await fn({ type: ev, ...payload }, extCtx);
+      }
+    };
+
+    createAgentHudExtension({
+      clientFactory: () => {
+        realClient = new DaemonClient({ binaryPath: "/bin/echo", expectedVersion: "2.1.0", socketPath: sockPath });
+        return realClient;
+      },
+      resolveBinary: () => "/bin/echo",
+    })(pi);
+
+    const waitForCount = async (want: number) => {
+      for (let i = 0; i < 60 && pendingRenderSockets.length < want; i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.ok(pendingRenderSockets.length >= want, `expected >=${want} render requests, got ${pendingRenderSockets.length}`);
+    };
+
+    // 1. Start session -> request #1 arrives at mock daemon (held open)
+    await emit("session_start", { reason: "startup" });
+    await waitForCount(1);
+    const first = pendingRenderSockets[0]!;
+
+    // 2. Trigger session_tree -> bumps sessionGeneration; request #2 arrives (held open)
+    curBranch = makeLinearBranch(3, "rg");
+    await emit("session_tree", {});
+    await waitForCount(2);
+    const second = pendingRenderSockets[1]!;
+
+    // 3. Respond to STALE request #1 with normal success rev=77 -> real DaemonClient MUST NOT pollute revision cache!
+    first.socket.write(JSON.stringify({
+      id: first.req.id,
+      type: "render_result",
+      ok: true,
+      lines: ["STALE-NORMAL"],
+      width: 120,
+      elapsedMs: 1,
+      sessionStateRevision: 77,
+      sessionSourceGen: 2,
+      sessionLeafEntryId: "stale-leaf-77",
+    }) + "\n");
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(
+      realClient.getLastSessionRevision("sess-rev-guard"),
+      null,
+      "real DaemonClient must NOT cache session revision from stale normal response before extension generation check",
+    );
+
+    // 4. Bump generation again with session_tree -> request #3 arrives; respond to STALE request #2 with resync rev=88 -> MUST NOT pollute!
+    curBranch = makeLinearBranch(4, "rg");
+    await emit("session_tree", {});
+    await waitForCount(3);
+    const third = pendingRenderSockets[2]!;
+
+    second.socket.write(JSON.stringify({
+      id: second.req.id,
+      type: "render_result",
+      ok: true,
+      lines: ["STALE-RESYNC"],
+      width: 120,
+      elapsedMs: 1,
+      sessionStateRevision: 88,
+      sessionSourceGen: 2,
+      sessionLeafEntryId: "stale-leaf-88",
+      sessionRevisionResyncNeeded: true,
+    }) + "\n");
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(
+      realClient.getLastSessionRevision("sess-rev-guard"),
+      null,
+      "real DaemonClient must NOT cache session revision from stale resync response before extension generation check",
+    );
+
+    // 5. Respond to CURRENT request #3 with rev=5, leaf="rg-4" -> MUST update revision cache!
+    third.socket.write(JSON.stringify({
+      id: third.req.id,
+      type: "render_result",
+      ok: true,
+      lines: ["CURRENT-OK"],
+      width: 120,
+      elapsedMs: 1,
+      sessionStateRevision: 5,
+      sessionSourceGen: 1,
+      sessionLeafEntryId: "rg-4",
+    }) + "\n");
+    await new Promise((r) => setTimeout(r, 30));
+    const cached = realClient.getLastSessionRevision("sess-rev-guard");
+    assert.equal(cached?.sessionStateRevision, 5);
+    assert.equal(cached?.sessionLeafEntryId, "rg-4");
+
+    await emit("session_shutdown", {});
+  } finally {
+    realClient?.disconnect();
+    for (const s of sockets) s.destroy();
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Pi serializeModelUsage preserves __proto__ key and marks 33-model truncation as model_usage_incomplete", () => {
+  const st = new PiSessionState(() => 1_700_000_000_000);
+  const branch: any[] = [
+    {
+      id: "proto-1",
+      type: "message",
+      message: {
+        role: "assistant",
+        model: "__proto__",
+        usage: { input: 5000, output: 100 },
+      },
+    },
+  ];
+  for (let i = 0; i < 33; i++) {
+    branch.push({
+      id: `m-${i}`,
+      type: "message",
+      message: {
+        role: "assistant",
+        model: `model-cap-${String(i).padStart(2, "0")}`,
+        usage: { input: 100 + i, output: 10 },
+      },
+    });
+  }
+  st.refreshUsageFromBranch({ sessionManager: { getBranch: () => branch } });
+  const payload = st.toPayload(120) as any;
+  assert.equal(payload.model_usage_incomplete, true, "33+ models truncation must emit model_usage_incomplete: true");
+  const rawJSON = JSON.stringify(payload);
+  assert.ok(rawJSON.includes('"__proto__"'), `serializeModelUsage must preserve "__proto__" key in JSON: ${rawJSON}`);
+});
