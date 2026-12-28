@@ -271,10 +271,10 @@ func (s *CostStateStore) SaveIfBaselineMatches(
 		if uErr := json.Unmarshal(raw, &cur); uErr == nil {
 			normalizeLoadedCostState(&cur)
 			if !expected.HasDisk ||
-				cur.UpdatedAtUnix != expected.UpdatedAtUnix ||
-				cur.LastOutboxCommitID != expected.LastOutboxCommitID ||
 				cur.StateRevision != expected.StateRevision ||
 				cur.SourceGen != expected.SourceGen ||
+				cur.LastLeafEntryID != expected.LastLeafEntryID ||
+				cur.LastOutboxCommitID != expected.LastOutboxCommitID ||
 				cur.ConfigSeq != expected.ConfigSeq {
 				return false, true, cur, nil
 			}
@@ -294,8 +294,17 @@ func (s *CostStateStore) SaveIfBaselineMatches(
 			if found && wm.Exists {
 				if wm.LastAppliedCommitID != expected.ExpectedLedgerCommitID ||
 					wm.ConfigSeq != expected.ConfigSeq ||
-					wm.StateRevision != expected.StateRevision {
-					return false, true, port.CostState{}, nil
+					wm.StateRevision != expected.StateRevision ||
+					wm.LastLeafEntryID != expected.LastLeafEntryID {
+					latestWM := port.CostState{
+						StateRevision:   wm.StateRevision,
+						SourceGen:       wm.SourceGen,
+						LastLeafEntryID: wm.LastLeafEntryID,
+					}
+					if latestWM.SourceGen == 0 && (latestWM.StateRevision > 0 || latestWM.LastLeafEntryID != "") {
+						latestWM.SourceGen = 1
+					}
+					return false, true, latestWM, nil
 				}
 			} else if expected.ExpectedLedgerCommitID != "" {
 				return false, true, port.CostState{}, nil

@@ -28,7 +28,7 @@ const ALLOWLIST_EXACT = new Set(["retry-after"]);
 
 const RE_CONTROL = /[\x00-\x1f\x7f]/g;
 const RE_ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
-const RE_URL_USERINFO = /((?:[a-z][a-z0-9+.-]*:)?\/\/)([^/\s@]+)@/gi;
+const RE_URL_USERINFO = /((?:[a-z][a-z0-9+.-]*:)?\/\/)([^/\s?#]+)@/gi;
 const RE_BEARER = /(^|[^A-Za-z0-9])(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{4,}/gi;
 const RE_JWT = /eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g;
 const RE_API_KEY = /(^|[^A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|AIza[0-9A-Za-z_-]{8,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{8,}|glpat-[A-Za-z0-9_-]{8,}|npm_[A-Za-z0-9]{8,})/g;
@@ -148,6 +148,7 @@ function hasReservedModelPrefix(s: string): boolean {
 
 const RE_SAFE_PREFIX_SEG = /^[A-Za-z0-9_-]{1,32}$/;
 const RE_SAFE_TAIL_SEG = /^[A-Za-z0-9._:\-\[\]() ]{1,64}$/;
+const RE_SAFE_MODEL_VERSION_AT_SUFFIX = /^(?:[0-9]{6,8}|v?[0-9]+(?:\.[0-9]+)*|latest)$/i;
 
 function isSafeModelPrefixSeg(seg: string): boolean {
   return Boolean(seg) && !seg.toLowerCase().startsWith("mcp__") && RE_SAFE_PREFIX_SEG.test(seg);
@@ -161,7 +162,14 @@ function cleanSafeModelLastSeg(seg: string): string {
   let s = seg.trim();
   if (!s || s.includes("*")) return "";
   const atIdx = s.indexOf("@");
-  if (atIdx >= 0) s = s.slice(0, atIdx).trim();
+  if (atIdx >= 0) {
+    const before = s.slice(0, atIdx).trim();
+    const after = s.slice(atIdx + 1).trim();
+    if (!before || before.includes(":") || !RE_SAFE_MODEL_VERSION_AT_SUFFIX.test(after)) {
+      return "";
+    }
+    s = before;
+  }
   if (isSafeModelTailSeg(s)) return s;
   const colonIdx = s.indexOf(":");
   if (colonIdx >= 0) {

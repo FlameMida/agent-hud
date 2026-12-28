@@ -147,7 +147,7 @@ func (m *StudioModel) ModulePlacement(modID string) (rowIdx int, side string, fo
 	return -1, "", false
 }
 
-// AllPaletteModules returns the 18 built-in module IDs followed by sorted global custom:<name> IDs.
+// AllPaletteModules returns the built-in module IDs followed by sorted global custom:<name> IDs.
 func (m *StudioModel) AllPaletteModules() []string {
 	out := make([]string, 0, len(BuiltInModules)+len(m.draft.CustomSegments))
 	out = append(out, BuiltInModules...)

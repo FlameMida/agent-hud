@@ -377,10 +377,10 @@ type CostState struct {
 // CostStateBaseline captures the fixed 6-field optimistic CAS baseline plus ABA ledger guard.
 type CostStateBaseline struct {
 	HasDisk                bool
-	UpdatedAtUnix          int64
-	LastOutboxCommitID     string
 	StateRevision          uint64
 	SourceGen              uint64
+	LastLeafEntryID        string
+	LastOutboxCommitID     string
 	ConfigSeq              uint64
 	ExpectedLedgerCommitID string
 }

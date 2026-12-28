@@ -264,7 +264,7 @@
         "valueFormat": { "type": "string", "enum": ["percent", "fraction", "both", "none"] },
         "barStyle": { "type": "string", "enum": ["none", "bar", "blocks", "squares"] },
         "barWidth": { "type": "integer", "minimum": 1, "maximum": 40, "default": 8 },
-        "narrowBarWidth": { "type": "integer", "minimum": 1, "maximum": 20 },
+        "narrowBarWidth": { "type": "integer", "minimum": 1, "maximum": 20, "default": 5 },
         "barFilled": { "type": "string" },
         "barEmpty": { "type": "string" }
       }

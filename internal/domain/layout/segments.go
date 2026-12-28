@@ -188,7 +188,9 @@ func renderModel(rc renderCtx) (SegmentNode, bool) {
 		if m.FastMode {
 			text += " [FAST]"
 		} else if m.RouteTag != "" {
-			text += " [" + m.RouteTag + "]"
+			if rt := RedactText(m.RouteTag); rt != "" {
+				text += " [" + rt + "]"
+			}
 		}
 	}
 	return SegmentNode{
@@ -229,7 +231,13 @@ func renderContext(rc renderCtx) (SegmentNode, bool) {
 		Text: rc.hudLabel("hud.ctx", "ctx") + " ",
 		Role: RoleMuted,
 	}}
-	spans = append(spans, node.ApplyRole(role)...)
+	colored := node.ApplyRole(role)
+	for idx := range colored {
+		if colored[idx].Kind == SpanText && colored[idx].Role == role {
+			colored[idx].Bold = true
+		}
+	}
+	spans = append(spans, colored...)
 	return SegmentNode{ID: "context", Spans: spans}, true
 }
 

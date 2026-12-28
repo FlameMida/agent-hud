@@ -304,10 +304,10 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 	if hasDisk {
 		cand.ExpectedBaseline = port.CostStateBaseline{
 			HasDisk:            true,
-			UpdatedAtUnix:      disk.UpdatedAtUnix,
-			LastOutboxCommitID: disk.LastOutboxCommitID,
 			StateRevision:      disk.StateRevision,
 			SourceGen:          maxUint64(1, disk.SourceGen),
+			LastLeafEntryID:    disk.LastLeafEntryID,
+			LastOutboxCommitID: disk.LastOutboxCommitID,
 			ConfigSeq:          disk.ConfigSeq,
 		}
 	} else {
@@ -315,6 +315,8 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 			HasDisk:                false,
 			ExpectedLedgerCommitID: wm.LastAppliedCommitID,
 			StateRevision:          wm.StateRevision,
+			SourceGen:              wm.SourceGen,
+			LastLeafEntryID:        wm.LastLeafEntryID,
 			ConfigSeq:              wm.ConfigSeq,
 		}
 	}
@@ -394,7 +396,7 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 			if len(disk.PendingLedgerCommits) == 0 && disk.LastOutboxCommitID != "" {
 				disk.LastOutboxCommitID = ""
 				legacyReanchored = true
-			} else if len(disk.PendingLedgerCommits) > 0 && disk.PendingLedgerCommits[0].PrevCommitID != "" {
+			} else if len(disk.PendingLedgerCommits) > 0 && !isPendingQueueAnchoredToHead(disk.PendingLedgerCommits, "") {
 				disk.PendingLedgerCommits = nil
 				disk.LastOutboxCommitID = ""
 				legacyReanchored = true
@@ -568,9 +570,7 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 	if prevPolicyHash == "" {
 		prevPolicyHash = disk.ConfigFileHash
 	}
-	policyChanged := hasEffectiveDisk &&
-		((prevPolicyHash != "" && prevPolicyHash != pricingPolicyHash) ||
-			(disk.BoundChannelHost != "" && boundChannel != "" && !strings.EqualFold(disk.BoundChannelHost, boundChannel) && len(prof.Pricing.ChannelMultipliers) > 0))
+	policyChanged := hasEffectiveDisk && prevPolicyHash != "" && prevPolicyHash != pricingPolicyHash
 
 	// 6. Gather current 10-dimensional per-model usage (distinguishing authoritative vs aggregate).
 	curUsage, hasAuthoritativeModelUsage := extractCanonicalModelUsage(state)
@@ -794,9 +794,14 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 				pendingHasStaleDigest = true
 			}
 		}
+		lockedUsageChanged := nextHasAuth && !modelUsageMapsEqual(nextLockedUsage, disk.LockedUsage)
+		lockedBaseChanged := nextHasLockedBase && (!disk.HasLockedBaselineNano || nextLockedBaseNano != disk.LockedBaselineNano)
+		channelBoundChanged := boundChannel != "" && !strings.EqualFold(boundChannel, disk.BoundChannelHost)
 		needsRecoveryCheckpoint := (hasWM && nextRecoveryVer > wm.RecoveryBaselineVersion) ||
 			(nextHasAuth && !disk.HasAuthoritativeModelUsage) ||
-			(nextHasLockedBase && !disk.HasLockedBaselineNano)
+			lockedUsageChanged ||
+			lockedBaseChanged ||
+			channelBoundChanged
 
 		needsNewCommit := !hasEffectiveDisk ||
 			recoveredFromLedger ||
@@ -812,7 +817,7 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 
 		if needsNewCommit {
 			prevID := nextState.LastOutboxCommitID
-			commitID := buildOutboxCommitID(hostID, sessionID, utcDay, sourceGen, stateRev, cand.SessionNano, configFileHash, pricingPolicyHash, prevID, nextRecoveryVer)
+			commitID := buildOutboxCommitID(hostID, sessionID, utcDay, sourceGen, stateRev, cand.SessionNano, configFileHash, pricingPolicyHash, prevID, nextRecoveryVer, nextLockedUsage, nextHasLockedBase, nextLockedBaseNano, boundChannel)
 			forceFlush := isFullRebuild || policyChanged || pendingHasStaleDigest || legacyReanchored ||
 				(hasEffectiveDisk && cand.SessionNano < disk.AccumulatedNano)
 			entry := port.LedgerOutboxEntry{
@@ -927,14 +932,28 @@ func (r *CostResolver) CommitCandidateWithResult(cand CostEvalCandidate, now tim
 		return out, nil
 	}
 
+	resetOutToBaseline := func(c CostEvalCandidate) {
+		if c.ExpectedBaseline.HasDisk {
+			out.SessionStateRevision = c.ExpectedBaseline.StateRevision
+			out.SessionSourceGen = c.ExpectedBaseline.SourceGen
+			out.SessionLeafEntryID = c.ExpectedBaseline.LastLeafEntryID
+		} else {
+			out.SessionStateRevision = 0
+			out.SessionSourceGen = 0
+			out.SessionLeafEntryID = ""
+		}
+	}
+
 	// Acquire a single outer L2 shared cache lease spanning Save -> ApplyOutboxBatch -> AckOutbox.
 	if r.cacheLease != nil {
 		unlock, acquired, lErr := r.cacheLease.TryAcquireCacheSharedLease()
 		if lErr != nil {
 			r.recordPersistenceError("cost_resolver.lease", lErr)
+			resetOutToBaseline(cand)
 			return out, lErr
 		}
 		if !acquired {
+			resetOutToBaseline(cand)
 			return out, nil
 		}
 		defer unlock()
@@ -945,6 +964,7 @@ func (r *CostResolver) CommitCandidateWithResult(cand CostEvalCandidate, now tim
 		// Async policy verifier check BEFORE persisting to disk: abort stale process cleanly!
 		if pv := r.getPolicyVerifier(); pv != nil && cur.ConfigDomainKey != "" && cur.ConfigFileHash != "" {
 			if liveHash, valid := pv.VerifyCurrentFileHash(cur.ConfigDomainKey); !valid || liveHash != cur.ConfigFileHash {
+				resetOutToBaseline(cur)
 				if r.ledger != nil {
 					t, w, _ := r.ledger.Summarize(nowUTC)
 					out.TodayUSD, out.WeekUSD = t, w
@@ -959,18 +979,22 @@ func (r *CostResolver) CommitCandidateWithResult(cand CostEvalCandidate, now tim
 				saved, conflict, latest, sErr := condStore.SaveIfBaselineMatches(cur.ExpectedBaseline, *cur.NextCostState, nowUTC)
 				if sErr != nil {
 					r.recordPersistenceError("cost_state.save", sErr)
+					resetOutToBaseline(cur)
 					return out, sErr
 				}
 				if conflict {
 					if cur.HostID == "pi" {
-						// Pi conflict: NEVER overwrite blindly; report authoritative disk anchor for resync!
+						// Pi conflict: NEVER overwrite blindly or leak unpersisted candidate values;
+						// unconditionally report authoritative disk anchor (zeroing if latest is empty).
 						out.CommitConflict = true
 						out.CostStatePersisted = false
-						if latest.StateRevision > 0 || latest.LastLeafEntryID != "" {
-							out.SessionStateRevision = latest.StateRevision
+						out.SessionStateRevision = latest.StateRevision
+						if latest.StateRevision > 0 || latest.LastLeafEntryID != "" || latest.SourceGen > 0 {
 							out.SessionSourceGen = maxUint64(1, latest.SourceGen)
-							out.SessionLeafEntryID = latest.LastLeafEntryID
+						} else {
+							out.SessionSourceGen = 0
 						}
+						out.SessionLeafEntryID = latest.LastLeafEntryID
 						if r.ledger != nil {
 							t, w, _ := r.ledger.Summarize(nowUTC)
 							out.TodayUSD, out.WeekUSD = t, w
@@ -991,10 +1015,12 @@ func (r *CostResolver) CommitCandidateWithResult(cand CostEvalCandidate, now tim
 						continue
 					}
 					out.CommitConflict = true
+					resetOutToBaseline(cur)
 					return out, nil
 				}
 				if !saved {
 					// Lease not acquired (uninstall in progress): degrade with 0 writes.
+					resetOutToBaseline(cur)
 					return out, nil
 				}
 				out.CostStatePersisted = true
@@ -1004,6 +1030,7 @@ func (r *CostResolver) CommitCandidateWithResult(cand CostEvalCandidate, now tim
 			} else {
 				if sErr := r.costState.Save(*cur.NextCostState, nowUTC); sErr != nil {
 					r.recordPersistenceError("cost_state.save", sErr)
+					resetOutToBaseline(cur)
 					return out, sErr
 				}
 				out.CostStatePersisted = true
@@ -1417,10 +1444,49 @@ func writeOptFloat(b *strings.Builder, p *float64) {
 	b.WriteString(strconv.FormatFloat(*p, 'g', 12, 64))
 }
 
-func buildOutboxCommitID(hostID, sessionID, utcDay string, sourceGen, stateRev uint64, totalNano int64, cfgHash, policyHash, prevID string, recoveryVer int) string {
-	raw := fmt.Sprintf("%s|%s|%s|%d|%d|%d|%s|%s|%s|%d", hostID, sessionID, utcDay, sourceGen, stateRev, totalNano, cfgHash, policyHash, prevID, recoveryVer)
-	sum := sha256.Sum256([]byte(raw))
+func buildOutboxCommitID(
+	hostID, sessionID, utcDay string,
+	sourceGen, stateRev uint64,
+	totalNano int64,
+	cfgHash, policyHash, prevID string,
+	recoveryVer int,
+	lockedUsage map[string]hud.ModelTokenUsage,
+	hasLockedBase bool,
+	lockedBaseNano int64,
+	boundChannel string,
+) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s|%s|%s|%d|%d|%d|%s|%s|%s|%d|%t|%d|%s",
+		hostID, sessionID, utcDay, sourceGen, stateRev, totalNano, cfgHash, policyHash, prevID, recoveryVer,
+		hasLockedBase, lockedBaseNano, boundChannel)
+	if len(lockedUsage) > 0 {
+		keys := make([]string, 0, len(lockedUsage))
+		for k := range lockedUsage {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			u := lockedUsage[k]
+			fmt.Fprintf(&b, "|%s:%d,%d,%d,%d,%d/%d,%d,%d,%d,%d",
+				k,
+				u.Normal.UncachedInput, u.Normal.Output, u.Normal.CacheRead, u.Normal.CacheWrite5m, u.Normal.CacheWrite1h,
+				u.LongContext.UncachedInput, u.LongContext.Output, u.LongContext.CacheRead, u.LongContext.CacheWrite5m, u.LongContext.CacheWrite1h)
+		}
+	}
+	sum := sha256.Sum256([]byte(b.String()))
 	return "c-" + hex.EncodeToString(sum[:10])
+}
+
+func modelUsageMapsEqual(a, b map[string]hud.ModelTokenUsage) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || va != vb {
+			return false
+		}
+	}
+	return true
 }
 
 func cloneModelUsageMap(in map[string]hud.ModelTokenUsage) map[string]hud.ModelTokenUsage {

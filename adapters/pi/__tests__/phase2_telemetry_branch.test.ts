@@ -684,3 +684,37 @@ test("Pi serializeModelUsage preserves __proto__ key and marks 33-model truncati
   const rawJSON = JSON.stringify(payload);
   assert.ok(rawJSON.includes('"__proto__"'), `serializeModelUsage must preserve "__proto__" key in JSON: ${rawJSON}`);
 });
+
+test("Pi sanitizeExternalModelIdentifier and redactText block schemeless user:pass@host and email-as-username URLs", async () => {
+  const { sanitizeExternalModelIdentifier, redactText } = await import("../state.ts");
+
+  const schemelessCases = [
+    { raw: "alice:SecretPass99@10.0.0.8", forbid: ["alice", "SecretPass99", "10.0.0.8"] },
+    { raw: "openrouter/alice:SecretPass99@10.0.0.8:8443", forbid: ["alice", "SecretPass99", "10.0.0.8", "8443"] },
+    { raw: "alice:Secret!@localhost", forbid: ["alice", "Secret!", "localhost"] },
+    { raw: "alice@internal-proxy", forbid: ["alice", "internal-proxy"] },
+  ];
+  for (const tc of schemelessCases) {
+    const got = sanitizeExternalModelIdentifier(tc.raw, "model");
+    assert.ok(got.startsWith("redacted-model-"), `got ${got} for ${tc.raw}`);
+    for (const bad of tc.forbid) {
+      assert.ok(!got.includes(bad), `sanitizeExternalModelIdentifier(${tc.raw}) leaked ${bad} in ${got}`);
+    }
+  }
+
+  // Legitimate version/date @suffix still preserved.
+  assert.ok(sanitizeExternalModelIdentifier("claude-sonnet-4@20250514", "model").endsWith("/claude-sonnet-4"));
+  assert.ok(sanitizeExternalModelIdentifier("openrouter/gemini-2.5-pro@v1.2", "model").endsWith("/gemini-2.5-pro"));
+
+  // Email-as-username URL authority must mask the entire userinfo up to the last @.
+  for (const url of [
+    "https://alice@corp.com:SecretPass99@10.0.0.8:8443/v1/claude-sonnet-4",
+    "//alice@corp.com:SecretPass99@localhost/v1/claude-sonnet-4",
+  ]) {
+    for (const got of [redactText(url), sanitizeExternalModelIdentifier(url, "model")]) {
+      for (const secret of ["SecretPass99", "alice@corp.com", "corp.com"]) {
+        assert.ok(!got.includes(secret), `output ${got} leaked ${secret} for ${url}`);
+      }
+    }
+  }
+});

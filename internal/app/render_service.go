@@ -591,6 +591,7 @@ func (s *RenderService) RenderFallback(req port.RenderRequest) ([]byte, error) {
 	if state.GatewayHost == "" && strings.TrimSpace(req.GatewayHost) != "" {
 		state.GatewayHost = strings.ToLower(strings.TrimSpace(req.GatewayHost))
 	}
+	sanitizeStateModelIdentifiers(&state, hostID == "pi")
 
 	scopeKey := makeProfileScopeKey(hostID, rawCWD, req.ConfigPath)
 	profile, hit := s.loadLastKnownProfile(scopeKey)
@@ -1094,6 +1095,13 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 				}
 				if rErr == nil {
 					profile = reloaded
+					netPolicy = config.ResolveEffectiveNetworkPolicy(profile, config.Profile{}, hostID, req.Env, req.Offline, nil)
+					if strings.TrimSpace(req.ConfigPath) != "" && !req.IsCLIExplicitConfig {
+						netPolicy.PricingAutoRefresh = false
+						netPolicy.AgyAutoSync = false
+						netPolicy.UpdateCheck = false
+						netPolicy.UpdateAutoApply = false
+					}
 					effProfile = config.ResolveForHost(profile, hostID)
 					if s.tr != nil {
 						if req.Env != nil && strings.TrimSpace(req.Env["AGENT_HUD_LOCALE"]) != "" {
@@ -1267,62 +1275,65 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 		pubLeafID = ""
 		resyncNeeded = false
 	} else if s.costResolver != nil {
-		if !skipWrites && evalRes.CostCandidate.ShouldCommit && !evalRes.CostCandidate.RejectedByAncestry && !evalRes.CostCandidate.NeedAuthoritativeResync {
-			candCopy := evalRes.CostCandidate
-			commitCost := func() {
-				if _, cErr := s.costResolver.CommitCandidateWithResult(candCopy, now); cErr != nil {
-					s.recordPersistenceError("cost_resolver.commit_candidate", cErr)
-				}
-			}
-			if deferCommit {
-				// Deferred commit has not yet persisted to disk; publish only pre-existing baseline anchor.
-				if evalRes.CostCandidate.ExpectedBaseline.HasDisk {
-					pubStateRev = evalRes.CostCandidate.ExpectedBaseline.StateRevision
-					pubSourceGen = evalRes.CostCandidate.ExpectedBaseline.SourceGen
-				} else {
-					pubStateRev = 0
-					pubSourceGen = 0
-					pubLeafID = ""
-				}
-				gateByStagedCursor := staging != nil && transcriptUsedStaging
-				deferredCommits = append(deferredCommits, func(context.Context) {
-					if gateByStagedCursor && !stagedCursorCommitted {
-						return
-					}
-					commitCost()
-				})
+		fallbackBaselineAnchor := func() {
+			if evalRes.CostCandidate.ExpectedBaseline.HasDisk {
+				pubStateRev = evalRes.CostCandidate.ExpectedBaseline.StateRevision
+				pubSourceGen = evalRes.CostCandidate.ExpectedBaseline.SourceGen
+				pubLeafID = evalRes.CostCandidate.ExpectedBaseline.LastLeafEntryID
 			} else {
-				cRes, cErr := s.costResolver.CommitCandidateWithResult(candCopy, now)
-				if cErr != nil {
-					s.recordPersistenceError("cost_resolver.commit_candidate", cErr)
-				}
-				if cRes.CommitConflict {
-					resyncNeeded = true
-				}
-				if cRes.CostStatePersisted {
-					pubStateRev = cRes.SessionStateRevision
-					pubSourceGen = cRes.SessionSourceGen
-					pubLeafID = cRes.SessionLeafEntryID
-					if cErr == nil && state.Cost != nil {
-						state.Cost.TodayUSD = cRes.TodayUSD
-						state.Cost.HasToday = true
-						state.Cost.WeekUSD = cRes.WeekUSD
-						state.Cost.HasWeek = true
+				pubStateRev = 0
+				pubSourceGen = 0
+				pubLeafID = ""
+			}
+		}
+		if evalRes.CostCandidate.ShouldCommit && !evalRes.CostCandidate.RejectedByAncestry && !evalRes.CostCandidate.NeedAuthoritativeResync {
+			if skipWrites {
+				// Read-only or post-deadline render did not persist new candidate; publish authoritative baseline only.
+				fallbackBaselineAnchor()
+			} else {
+				candCopy := evalRes.CostCandidate
+				commitCost := func() {
+					if _, cErr := s.costResolver.CommitCandidateWithResult(candCopy, now); cErr != nil {
+						s.recordPersistenceError("cost_resolver.commit_candidate", cErr)
 					}
+				}
+				if deferCommit {
+					// Deferred commit has not yet persisted to disk; publish only pre-existing baseline anchor.
+					fallbackBaselineAnchor()
+					gateByStagedCursor := staging != nil && transcriptUsedStaging
+					deferredCommits = append(deferredCommits, func(context.Context) {
+						if gateByStagedCursor && !stagedCursorCommitted {
+							return
+						}
+						commitCost()
+					})
 				} else {
-					// Not persisted (conflict, stale policy abort, or I/O error): publish authoritative disk anchor only!
-					if cRes.CommitConflict && (cRes.SessionStateRevision > 0 || cRes.SessionLeafEntryID != "") {
+					cRes, cErr := s.costResolver.CommitCandidateWithResult(candCopy, now)
+					if cErr != nil {
+						s.recordPersistenceError("cost_resolver.commit_candidate", cErr)
+					}
+					if cRes.CommitConflict {
+						resyncNeeded = true
+					}
+					if cRes.CostStatePersisted {
 						pubStateRev = cRes.SessionStateRevision
 						pubSourceGen = cRes.SessionSourceGen
 						pubLeafID = cRes.SessionLeafEntryID
-					} else if evalRes.CostCandidate.ExpectedBaseline.HasDisk {
-						pubStateRev = evalRes.CostCandidate.ExpectedBaseline.StateRevision
-						pubSourceGen = evalRes.CostCandidate.ExpectedBaseline.SourceGen
-						pubLeafID = ""
+						if cErr == nil && state.Cost != nil {
+							state.Cost.TodayUSD = cRes.TodayUSD
+							state.Cost.HasToday = true
+							state.Cost.WeekUSD = cRes.WeekUSD
+							state.Cost.HasWeek = true
+						}
+					} else if cRes.CommitConflict {
+						// Pi/CAS conflict: unconditionally publish authoritative conflict anchor (zero if latest empty).
+						pubStateRev = cRes.SessionStateRevision
+						pubSourceGen = cRes.SessionSourceGen
+						pubLeafID = cRes.SessionLeafEntryID
 					} else {
-						pubStateRev = 0
-						pubSourceGen = 0
-						pubLeafID = ""
+						// Non-conflict persistence failure (stale policy abort, lease unavailable, or I/O error):
+						// publish pre-existing disk baseline anchor only.
+						fallbackBaselineAnchor()
 					}
 				}
 			}

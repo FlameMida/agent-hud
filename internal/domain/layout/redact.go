@@ -11,7 +11,7 @@ import (
 const redactMaxCols = 48
 
 var (
-	reURLUserInfo = regexp.MustCompile(`(?i)((?:[a-z][a-z0-9+.-]*:)?//)([^/\s@]+)@`)
+	reURLUserInfo = regexp.MustCompile(`(?i)((?:[a-z][a-z0-9+.-]*:)?//)([^/\s?#]+)@`)
 	reBearerAuth  = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9])(bearer|basic)\s+[A-Za-z0-9._~+/=-]{4,}`)
 	reJWTToken    = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
 	reAPIKeys     = regexp.MustCompile(`(^|[^A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|AIza[0-9A-Za-z_-]{8,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{8,}|glpat-[A-Za-z0-9_-]{8,}|npm_[A-Za-z0-9]{8,})`)
@@ -21,9 +21,10 @@ var (
 	reAgyScope    = regexp.MustCompile(`(?i)agy-[0-9a-f]{12}`)
 	reMultiSpace  = regexp.MustCompile(`\s+`)
 
-	reReservedModelFull       = regexp.MustCompile(`^(?i)(?:redacted|ext)-(?:model|provider)(?:-c)?-[0-9a-f]{12}(?:/.*)?$`)
-	reURLSchemePrefix         = regexp.MustCompile(`(?i)^[a-z][a-z0-9+.-]*://`)
-	reValidInternalToolCallID = regexp.MustCompile(`^(?:__hud_anon:[0-9]+|call-[0-9a-f]{12}|ext-[0-9a-f]{12}|pi-call-[0-9]+-[0-9]+)$`)
+	reReservedModelFull        = regexp.MustCompile(`^(?i)(?:redacted|ext)-(?:model|provider)(?:-c)?-[0-9a-f]{12}(?:/.*)?$`)
+	reURLSchemePrefix          = regexp.MustCompile(`(?i)^[a-z][a-z0-9+.-]*://`)
+	reSafeModelVersionAtSuffix = regexp.MustCompile(`(?i)^(?:[0-9]{6,8}|v?[0-9]+(?:\.[0-9]+)*|latest)$`)
+	reValidInternalToolCallID  = regexp.MustCompile(`^(?:__hud_anon:[0-9]+|call-[0-9a-f]{12}|ext-[0-9a-f]{12}|pi-call-[0-9]+-[0-9]+)$`)
 )
 
 // RedactText strips control/escape sequences and masks credentials, tokens, URL userinfo/query secrets,
@@ -350,7 +351,12 @@ func cleanSafeModelLastSeg(seg string) string {
 		return ""
 	}
 	if idx := strings.Index(seg, "@"); idx >= 0 {
-		seg = strings.TrimSpace(seg[:idx])
+		before := strings.TrimSpace(seg[:idx])
+		after := strings.TrimSpace(seg[idx+1:])
+		if before == "" || strings.Contains(before, ":") || !reSafeModelVersionAtSuffix.MatchString(after) {
+			return ""
+		}
+		seg = before
 	}
 	if isSafeModelTailSeg(seg) {
 		return seg

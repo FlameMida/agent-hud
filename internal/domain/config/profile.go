@@ -81,7 +81,7 @@ type NarrowSpec struct {
 type PathSpec struct {
 	Style     string `json:"style,omitempty"`     // "basename" | "tail" | "fish" | "full"
 	Depth     *int   `json:"depth,omitempty"`     // 1..10, default 2
-	MaxLength *int   `json:"maxLength,omitempty"` // 8..120, default 24
+	MaxLength *int   `json:"maxLength,omitempty"` // 8..120, default 32
 }
 
 // LayoutSpec configures rows, narrow fallback, margins, alignment, and smart path display.
@@ -464,7 +464,7 @@ func (p Profile) EffectiveMinGapForWidth(widthBudget int) int {
 	return DefaultMinGap
 }
 
-// EffectivePathStyle returns the resolved smart path formatting style (default "fish").
+// EffectivePathStyle returns the resolved smart path formatting style (default "full").
 func (p Profile) EffectivePathStyle() string {
 	switch p.Layout.Path.Style {
 	case "basename", "tail", "fish", "full":
@@ -482,7 +482,7 @@ func (p Profile) EffectivePathDepth() int {
 	return DefaultPathDepth
 }
 
-// EffectivePathMaxLength returns the resolved maximum path width budget (default 24).
+// EffectivePathMaxLength returns the resolved maximum path width budget (default 32).
 func (p Profile) EffectivePathMaxLength() int {
 	if p.Layout.Path.MaxLength != nil {
 		return *p.Layout.Path.MaxLength

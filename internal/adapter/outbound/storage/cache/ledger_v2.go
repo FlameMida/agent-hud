@@ -485,9 +485,6 @@ func computeHasLaterCurrentConfigV2(
 		for _, idx := range idxs {
 			c := commits[idx]
 			if idempotentSkip[idx] {
-				if c.CommitID != "" {
-					simHead = c.CommitID
-				}
 				continue
 			}
 			if c.CommitID != "" {
