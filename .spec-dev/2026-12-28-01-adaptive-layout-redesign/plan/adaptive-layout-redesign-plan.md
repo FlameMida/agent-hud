@@ -90,7 +90,7 @@
   - `ActiveSegmentCapabilities(rows []RowSpec) map[string]struct{}` 与 `ActiveSegmentCapabilitiesForProfile(p Profile, hostID string, widthBudget int) map[string]struct{}`
   - `ExpandHiddenSegments(hide []string) map[string]struct{}`（`"quota"` 自动展开覆盖 `quota:primary`/`quota:secondary`）
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - 在 `internal/domain/config/adaptive_layout_config_test.go` 编写：
     1. `TestExplicitRowsCompatMatrixAndSecondaryMergeProvenance`（覆盖 A01/A02/A03 + Scenario `旧配置仅设 layout.rows、config preview 二次合并与 hostOverrides 切预设兼容`）：经 `ApplyGlobalProfile`、`MergeWorkspaceOverlay`、`ResolveForHost`、`CloneProfile` 与已解析 `Profile` 二次合并测试 6 种组合（未配置行、仅显式 `layout.rows`、仅显式 `layout.narrow.rows`、两者均显式、全局 `full` + `hostOverrides.pi.preset="zen"`、已解析内置 `full` 再次经过 `MergeWorkspaceOverlay` 保持 `!ExplicitWideRows && !ExplicitNarrowRows`、显式行再叠加 `--preset zen` 重置三个 `Explicit*`）。
     2. `TestNarrowDefaultMarginsMinGapAndExplicitOverride`：未显式设时 `EffectivePaddingForWidth(120)==(2,2)`、`EffectivePaddingForWidth(80)==(1,1)`、`EffectiveMinGapForWidth(120)==4`、`EffectiveMinGapForWidth(80)==2`；显式 `PaddingLeft=3, PaddingRight=3, MinGap=5` 优先返回显式值；`HorizontalPadding=0` 沿既有语义回退默认。
@@ -100,24 +100,28 @@
   - 在 `internal/adapter/outbound/storage/jsonc/` 新增 `TestJSONCLegacyExplicitWideRowsProvenance` 验证真实 JSONC 仅写 `layout.rows` 后加载出的 `ProvenanceResolved && ExplicitWideRows && !ExplicitNarrowRows`。
   - 在 `internal/adapter/inbound/cli/config_cost_enabled_cli_test.go`（新建，从 T07 前移至真正交付该能力的 T01，关闭 R8-11）编写 `TestConfigCostEnabledCLI`：覆盖真实 CLI `agent-hud config set cost.enabled=true`、`hostOverrides.pi.cost.enabled=false`、`config apply --patch-json '{"set":{"cost.enabled":true,"hostOverrides.pi.cost.enabled":false}}'`、`--patch-stdin`、`--dry-run`、`unset`、`undo` 与非法值 `cost.enabled=maybe` 往返校验。
 
-- [ ] **步骤 2：确认有效红**（以下三条红测命令**分别独立执行**，严禁 `&&` 短路，关闭 R8-11）
+- [x] **步骤 2：确认有效红**（以下三条红测命令**分别独立执行**，严禁 `&&` 短路，关闭 R8-11）
   - 命令 A：`go test -v -count=1 -run "TestExplicitRowsCompatMatrixAndSecondaryMergeProvenance|TestNarrowDefaultMarginsMinGapAndExplicitOverride|TestActiveSegmentCapabilitiesUnionAndHideAlias|TestCostEnabledTriStateValidationAndDiff|TestMaterial3DefaultsAndExplicitOverrides" ./internal/domain/config`
   - 命令 B：`go test -v -count=1 -run TestJSONCLegacyExplicitWideRowsProvenance ./internal/adapter/outbound/storage/jsonc`
   - 命令 C：`go test -v -count=1 -run TestConfigCostEnabledCLI ./internal/adapter/inbound/cli`
   预期：命令 A、B、C 均独立返回非零失败（缺新字段与方法，旧默认断点 `100`、旧分隔符 `" │ "`、空 `Narrow.Rows`，JSONC 尚无 `ProvenanceResolved`/`ExplicitWideRows`，`config_lifecycle_cmd.go` 拒绝 `cost.enabled` 校验与 JSON 布尔值）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 按文件清单实现配置来源追踪、宽/窄兼容矩阵、预设能力并集与隐藏别名、`CostSpec.Enabled` 全链路、`config_lifecycle_cmd.go` 布尔分类、`preview_service.go` 来源保留与重置、`segments.go` 基础槽位兼容分派、`PresetProfile` 宽/窄 4 套预设、`ThemePreset` 双空格默认值、`ConfigService.Get` 与 `schemas/config.schema.json`。
   - 同步既有配置、`ConfigService` 与 `cli/preview_cli_test.go`（`full` 宽/窄行数，保留宽上限与非空检查）基线断言。
 
-- [ ] **步骤 4：确认绿并跑无过滤受影响包全测与快检**
+- [x] **步骤 4：确认绿并跑无过滤受影响包全测与快检**
   运行：`go test -race -count=1 ./internal/domain/config ./internal/domain/layout ./internal/adapter/outbound/storage/jsonc ./internal/adapter/outbound/emitter/ansi ./internal/adapter/inbound/cli ./internal/adapter/inbound/tui ./internal/app && node --test adapters/pi/__tests__/*.test.ts` 和 `go vet ./... && go test -count=1 -run '^TestASTArchitectureBoundaries$' ./internal`
   预期：上述受影响包（含 `internal/domain/layout` 与 `internal/adapter/outbound/emitter/ansi`）**无过滤全量通过**，架构测试真实运行并绿。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T01): add provenance tracking, preset capability union, cost.enabled patch support, and compat dispatch"`
 
 红转绿记录：
+- 独立红测 A（`internal/domain/config`）：`TestExplicitRowsCompatMatrixAndSecondaryMergeProvenance` 等 5 项失败（缺 `ProvenanceResolved`/`Explicit*`/`EffectivePaddingForWidth`/`CostEnabled` 等新字段与方法）。
+- 独立红测 B（`internal/adapter/outbound/storage/jsonc`）：`TestJSONCLegacyExplicitWideRowsProvenance` 失败（缺来源追踪字段）。
+- 独立红测 C（`internal/adapter/inbound/cli`）：`TestConfigCostEnabledCLI` 失败（`config get cost.enabled` 报 key not found）。
+- 转绿验证：上述 3 组新测全绿；`go test -race -count=1` 6 个包 350/350 通过、`node --test adapters/pi/__tests__/*.test.ts` 31/31 通过、`cli` 175 通过（仅 2 个起点 `9f93ffd` 既有版本用例失败，详见执行记录）、`go vet ./...` 与 `TestASTArchitectureBoundaries` 通过。
 
 ---
 
@@ -509,3 +513,6 @@
 - **隔离工作区**：`/Users/maverick/workspace/agent-hud/.worktrees/plan/2026-12-28-01-adaptive-layout-redesign`
 - **分支**：`plan/2026-12-28-01-adaptive-layout-redesign`（起点 `9f93ffd`）
 - **环境**：`go1.27.5 darwin/arm64`、`node v26.8.2`（无额外 npm 安装依赖）
+- **T01 记录**：
+  - **起点既有失败**（已在 `main` 基线 `9f93ffd` 复跑确认）：`internal/adapter/inbound/cli` 下 `TestCLIDoctor_ZeroNetworkUpdateSummaryAndManagedPathStatus` 与 `TestCLIUpdate_MutualExclusionAndE2ESilentUpdate` 因主分支版本已升至 `2.1.0` 而用例硬编码 `2.0.3`/`2.0.2` 在分支起点即失败，本次未改动。
+  - **小偏差**：① `internal/adapter/inbound/cli/pi_render_cli_test.go` 原以 `--width 100` 测宽屏工具名 `bash`，因窄屏断点升至 `110` 同步调为 `120`；② `internal/app/phase3_app_test.go:446`（`TestPreviewServiceWorkspaceInvalidParityAndCLIThemePrecedence`）因新 `full` 预设将 `context` 移至 Row 2、在仅 2 行 HUD 叠 Notice 时被垂直预算替换，改验两路共有的全局 `nord` `project` 色 `#8fbcbb`（`38;2;143;188;187`）与显式 `model` 色 `#FF5500`；③ `internal/domain/config/phase3_config_test.go`、`internal/app/config_service_test.go` 与 `internal/adapter/outbound/emitter/ansi/emitter_test.go:64` 同步新默认分隔符/路径风格与 `ExplicitWideRows=true`。

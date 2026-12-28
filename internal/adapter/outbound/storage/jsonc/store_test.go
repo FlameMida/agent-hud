@@ -656,3 +656,45 @@ func TestStoreRejectsHostOverrideEmptyUpdateObjectAndInvalidTypes(t *testing.T) 
 		t.Fatalf("loaded update = (%q, %d), want (notify, 48)", prof.UpdateModeValue(), prof.UpdateCheckIntervalHoursValue())
 	}
 }
+
+func TestJSONCLegacyExplicitWideRowsProvenance(t *testing.T) {
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "config.jsonc")
+	legacyJSONC := `{
+  // legacy user explicitly configured only layout.rows
+  "layout": {
+    "rows": [["model", "context", "custom:project"]]
+  }
+}
+`
+	if err := os.WriteFile(cfgPath, []byte(legacyJSONC), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store := jsonc.NewStore(cfgDir)
+	prof, _, err := store.LoadEffective("", "")
+	if err != nil {
+		t.Fatalf("LoadEffective legacy rows: %v", err)
+	}
+	if !prof.ProvenanceResolved || !prof.ExplicitWideRows || prof.ExplicitNarrowRows {
+		t.Fatalf("legacy JSONC provenance = resolved:%v wide:%v narrow:%v, want true/true/false",
+			prof.ProvenanceResolved, prof.ExplicitWideRows, prof.ExplicitNarrowRows)
+	}
+	narrowRows := prof.EffectiveRows("claude", 80)
+	if len(narrowRows) != 1 || len(narrowRows[0].Left) != 3 || narrowRows[0].Left[2] != "custom:project" {
+		t.Fatalf("narrow EffectiveRows overwritten by builtin Narrow.Rows: got %+v", narrowRows)
+	}
+
+	// Default config without layout.rows must keep ExplicitWideRows=false and ExplicitNarrowRows=false.
+	if err := os.WriteFile(cfgPath, []byte(`{"preset":"full","locale":"en"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	defProf, _, err := store.LoadEffective("", "")
+	if err != nil {
+		t.Fatalf("LoadEffective default: %v", err)
+	}
+	if !defProf.ProvenanceResolved || defProf.ExplicitWideRows || defProf.ExplicitNarrowRows {
+		t.Fatalf("default JSONC provenance = resolved:%v wide:%v narrow:%v, want true/false/false",
+			defProf.ProvenanceResolved, defProf.ExplicitWideRows, defProf.ExplicitNarrowRows)
+	}
+}

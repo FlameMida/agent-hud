@@ -19,8 +19,8 @@ func TestPreviewPresetsAndInvalidFlagExitCode(t *testing.T) {
 		wantLines int // default paddingTop=0 (no leading blank line)
 		maxWidth  int
 	}{
-		{name: "full wide 120", preset: "full", width: "120", wantLines: 3, maxWidth: 120},
-		{name: "full narrow 80", preset: "full", width: "80", wantLines: 3, maxWidth: 80},
+		{name: "full wide 120", preset: "full", width: "120", wantLines: 4, maxWidth: 120},
+		{name: "full narrow 80", preset: "full", width: "80", wantLines: 5, maxWidth: 80},
 		{name: "compact wide 120", preset: "compact", width: "120", wantLines: 2, maxWidth: 120},
 		{name: "minimal wide 120", preset: "minimal", width: "120", wantLines: 1, maxWidth: 120},
 		{name: "zen wide 120", preset: "zen", width: "120", wantLines: 1, maxWidth: 120},

@@ -58,6 +58,8 @@ func (s *ConfigService) Get(cwd, dotPath string) (string, error) {
 	display.Layout.AlignMode = display.EffectiveAlignMode()
 	display.Layout.MinGap = &minGap
 	display.Layout.Path = display.EffectivePathSpec()
+	costEnabled := display.CostEnabled()
+	display.Cost.Enabled = &costEnabled
 
 	raw, err := json.MarshalIndent(display, "", "  ")
 	if err != nil {
@@ -392,17 +394,18 @@ func (s *ConfigService) PreviewDraft(ctx context.Context, req port.ConfigPreview
 	}
 
 	pReq := port.PreviewRequest{
-		HostID:       hostID,
-		Width:        width,
-		Preset:       req.Preset,
-		Theme:        req.Theme,
-		Locale:       req.Locale,
-		HUDLocale:    req.HUDLocale,
-		Icons:        req.Icons,
-		Format:       format,
-		CWD:          req.CWD,
-		Env:          req.Env,
-		DraftProfile: draftPtr,
+		HostID:        hostID,
+		Width:         width,
+		Preset:        req.Preset,
+		Theme:         req.Theme,
+		Locale:        req.Locale,
+		HUDLocale:     req.HUDLocale,
+		Icons:         req.Icons,
+		Format:        format,
+		CWD:           req.CWD,
+		Env:           req.Env,
+		DraftProfile:  draftPtr,
+		StateOverride: req.StateOverride,
 	}
 
 	rawOut, err := s.previewSvc.Preview(ctx, pReq)

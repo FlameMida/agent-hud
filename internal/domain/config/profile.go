@@ -111,8 +111,9 @@ type ThresholdsSpec struct {
 	Memory  ThresholdPair `json:"memory,omitempty"`
 }
 
-// CostSpec configures currency, pricing source mode, and daily/weekly ledger display.
+// CostSpec configures cost visibility, currency, pricing source mode, and daily/weekly ledger display.
 type CostSpec struct {
+	Enabled    *bool   `json:"enabled,omitempty"`
 	Currency   string  `json:"currency,omitempty"` // "$" | "¥" | "both"
 	FXRateCNY  float64 `json:"fxRateCNY,omitempty"`
 	ShowDaily  *bool   `json:"showDaily,omitempty"`
@@ -167,24 +168,32 @@ const (
 	DefaultUpdateMode = "auto"
 	// DefaultUpdateCheckIntervalHours is the default background update check interval in hours (24).
 	DefaultUpdateCheckIntervalHours = 24
-	// DefaultPaddingLeft is the default left outer margin in terminal columns.
+	// DefaultPaddingLeft is the default left outer margin in terminal columns (wide viewport).
 	DefaultPaddingLeft = 2
-	// DefaultPaddingRight is the default right outer margin in terminal columns.
+	// DefaultPaddingRight is the default right outer margin in terminal columns (wide viewport).
 	DefaultPaddingRight = 2
+	// DefaultNarrowPaddingLeft is the default left outer margin in narrow viewports (<110 cols).
+	DefaultNarrowPaddingLeft = 1
+	// DefaultNarrowPaddingRight is the default right outer margin in narrow viewports (<110 cols).
+	DefaultNarrowPaddingRight = 1
 	// DefaultPaddingTop is the default number of blank lines above the HUD.
 	DefaultPaddingTop = 0
 	// DefaultRowGap is the default number of blank lines between HUD rows.
 	DefaultRowGap = 0
 	// DefaultAlignMode is the default horizontal row alignment mode.
 	DefaultAlignMode = "between"
-	// DefaultMinGap is the default minimum column gap between left and right groups in "between" mode.
+	// DefaultMinGap is the default minimum column gap between left and right groups in "between" mode (wide viewport).
 	DefaultMinGap = 4
+	// DefaultNarrowMinGap is the default minimum column gap in "between" mode for narrow viewports (<110 cols).
+	DefaultNarrowMinGap = 2
+	// DefaultNarrowBreakpoint is the default column threshold separating narrow and wide layouts.
+	DefaultNarrowBreakpoint = 110
 	// DefaultPathStyle is the default smart project path style.
-	DefaultPathStyle = "fish"
+	DefaultPathStyle = "full"
 	// DefaultPathDepth is the default trailing directory depth for "tail" path style.
 	DefaultPathDepth = 2
 	// DefaultPathMaxLength is the default maximum visible column budget for the project path.
-	DefaultPathMaxLength = 24
+	DefaultPathMaxLength = 32
 )
 
 // CustomSegmentSpec defines a user-global custom command segment.
@@ -213,6 +222,10 @@ type Profile struct {
 	CustomSegments       map[string]CustomSegmentSpec `json:"customSegments,omitempty"`
 	HostOverrides        map[string]*Profile          `json:"hostOverrides,omitempty"`
 	PiPaddingTopExplicit bool                         `json:"-"`
+	ProvenanceResolved   bool                         `json:"-"`
+	ExplicitWideRows     bool                         `json:"-"`
+	ExplicitNarrowRows   bool                         `json:"-"`
+	ExplicitHideSegments bool                         `json:"-"`
 }
 
 // DefaultTheme returns the built-in R5 default TrueColor theme.
@@ -235,17 +248,17 @@ func DefaultMetricDisplaySpec() MetricDisplaySpec {
 	return MetricDisplaySpec{
 		ValueFormat:    "both",
 		BarStyle:       "bar",
-		BarWidth:       10,
+		BarWidth:       8,
 		NarrowBarWidth: 5,
 	}
 }
 
-// NarrowBreakpoint returns the effective narrow column breakpoint (defaults to 100).
+// NarrowBreakpoint returns the effective narrow column breakpoint (defaults to 110).
 func (p Profile) NarrowBreakpoint() int {
 	if p.Layout.Narrow.Breakpoint > 0 {
 		return p.Layout.Narrow.Breakpoint
 	}
-	return 100
+	return DefaultNarrowBreakpoint
 }
 
 // IsNarrow reports whether widthBudget falls below the configured narrow breakpoint.
@@ -403,10 +416,50 @@ func (p Profile) EffectiveAlignMode() string {
 	return DefaultAlignMode
 }
 
+// EffectivePaddingForWidth returns left and right outer margins for widthBudget.
+// Explicit paddingLeft/paddingRight and legacy horizontalPadding (>0) always win;
+// unset narrow viewports (< NarrowBreakpoint) default to 1/1 and wide viewports default to 2/2.
+func (p Profile) EffectivePaddingForWidth(widthBudget int) (left int, right int) {
+	narrow := p.IsNarrow(widthBudget)
+	switch {
+	case p.Layout.PaddingLeft != nil:
+		left = *p.Layout.PaddingLeft
+	case p.Layout.HorizontalPadding > 0:
+		left = p.Layout.HorizontalPadding
+	case narrow:
+		left = DefaultNarrowPaddingLeft
+	default:
+		left = DefaultPaddingLeft
+	}
+	switch {
+	case p.Layout.PaddingRight != nil:
+		right = *p.Layout.PaddingRight
+	case p.Layout.HorizontalPadding > 0:
+		right = p.Layout.HorizontalPadding
+	case narrow:
+		right = DefaultNarrowPaddingRight
+	default:
+		right = DefaultPaddingRight
+	}
+	return left, right
+}
+
 // EffectiveMinGap returns the resolved minimum column gap in "between" mode (default 4).
 func (p Profile) EffectiveMinGap() int {
 	if p.Layout.MinGap != nil {
 		return *p.Layout.MinGap
+	}
+	return DefaultMinGap
+}
+
+// EffectiveMinGapForWidth returns the minimum column gap for widthBudget
+// (explicit layout.minGap > narrow default 2 > wide default 4).
+func (p Profile) EffectiveMinGapForWidth(widthBudget int) int {
+	if p.Layout.MinGap != nil {
+		return *p.Layout.MinGap
+	}
+	if p.IsNarrow(widthBudget) {
+		return DefaultNarrowMinGap
 	}
 	return DefaultMinGap
 }
@@ -470,6 +523,11 @@ func (p Profile) EffectiveThresholds() ThresholdsSpec {
 		t.Memory.Critical = p.Thresholds.Memory.Critical
 	}
 	return t
+}
+
+// CostEnabled reports whether HUD cost calculation, ledger persistence, and display are enabled (default false).
+func (p Profile) CostEnabled() bool {
+	return p.Cost.Enabled != nil && *p.Cost.Enabled
 }
 
 // ShowDailyEnabled reports whether daily cost ledger display is enabled (default true).
@@ -560,32 +618,162 @@ func (p Profile) UpdateCheckIntervalHoursValue() int {
 	return *p.Update.CheckIntervalHours
 }
 
+// ExpandHiddenSegments expands hideSegments aliases ("quota" covers "quota:primary" and "quota:secondary").
+func ExpandHiddenSegments(hide []string) map[string]struct{} {
+	if len(hide) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(hide)+2)
+	for _, raw := range hide {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		out[id] = struct{}{}
+		if id == "quota" {
+			out["quota:primary"] = struct{}{}
+			out["quota:secondary"] = struct{}{}
+		}
+	}
+	return out
+}
+
+// ActiveSegmentCapabilities maps row segment IDs to collector capability keys while retaining raw IDs.
+// Both quota:primary and quota:secondary map to "quota"; sandbox maps to "environment".
+func ActiveSegmentCapabilities(rows []RowSpec) map[string]struct{} {
+	caps := make(map[string]struct{})
+	add := func(raw string) {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			return
+		}
+		caps[id] = struct{}{}
+		switch id {
+		case "quota:primary", "quota:secondary":
+			caps["quota"] = struct{}{}
+		case "sandbox":
+			caps["environment"] = struct{}{}
+		}
+	}
+	for _, r := range rows {
+		for _, id := range r.Left {
+			add(id)
+		}
+		for _, id := range r.Right {
+			add(id)
+		}
+	}
+	return caps
+}
+
+// UsesExplicitRowsForWidth reports whether the active layout at widthBudget comes from explicit user rows
+// rather than a built-in preset.
+func (p Profile) UsesExplicitRowsForWidth(hostID string, widthBudget int) bool {
+	eff := p.WithHostOverride(hostID)
+	hasExplicitWide := len(eff.Layout.Rows) > 0
+	hasExplicitNarrow := len(eff.Layout.Narrow.Rows) > 0
+	if eff.ProvenanceResolved {
+		hasExplicitWide = eff.ExplicitWideRows && len(eff.Layout.Rows) > 0
+		hasExplicitNarrow = eff.ExplicitNarrowRows && len(eff.Layout.Narrow.Rows) > 0
+	}
+	if eff.IsNarrow(widthBudget) {
+		return hasExplicitNarrow || hasExplicitWide
+	}
+	return hasExplicitWide
+}
+
+// EffectivePreset returns the normalized built-in preset name for hostID (defaults to "full").
+func (p Profile) EffectivePreset(hostID string) string {
+	eff := p.WithHostOverride(hostID)
+	name := strings.ToLower(strings.TrimSpace(eff.Preset))
+	if name == "" {
+		return "full"
+	}
+	return name
+}
+
+func presetCapabilityUnionSegments(presetName string) []string {
+	switch strings.ToLower(strings.TrimSpace(presetName)) {
+	case "zen":
+		return []string{"status", "model", "context"}
+	case "minimal":
+		// Built-in minimal separates duration display (host DurationSec only) from unconditional
+		// transcript collector triggers (excludes duration, speed, tokens, tools, mcp).
+		return []string{"status", "model", "context", "project", "git", "quota:primary", "cost"}
+	case "compact":
+		return []string{
+			"status", "model", "project", "git", "duration", "cost",
+			"context", "cache", "tokens", "quota:primary", "quota:secondary",
+			"tools", "agents", "tasks", "mcp", "sandbox", "speed",
+		}
+	default: // "full"
+		return []string{
+			"status", "model", "project", "git", "duration", "cost",
+			"context", "cache", "tokens", "quota:primary", "quota:secondary",
+			"tools", "agents", "tasks", "mcp", "environment", "sandbox", "speed",
+		}
+	}
+}
+
+// ActiveSegmentCapabilitiesForProfile computes the active collector capability set for hostID and widthBudget.
+// Explicit user rows compute capabilities strictly from EffectiveRows; built-in presets compute the union
+// across all state branches (aligned with final-hud-v8) minus narrow hideSegments aliases.
+func ActiveSegmentCapabilitiesForProfile(p Profile, hostID string, widthBudget int) map[string]struct{} {
+	eff := p.WithHostOverride(hostID)
+	if eff.UsesExplicitRowsForWidth(hostID, widthBudget) {
+		return ActiveSegmentCapabilities(eff.EffectiveRows(hostID, widthBudget))
+	}
+	segs := presetCapabilityUnionSegments(eff.EffectivePreset(hostID))
+	if eff.IsNarrow(widthBudget) {
+		hidden := ExpandHiddenSegments(eff.Layout.Narrow.HideSegments)
+		if len(hidden) > 0 {
+			segs = filterSegments(segs, hidden)
+		}
+	}
+	return ActiveSegmentCapabilities([]RowSpec{{Left: segs}})
+}
+
 // EffectiveRows computes the active 2D row layout for the given host and terminal width.
 func (p Profile) EffectiveRows(hostID string, widthBudget int) []RowSpec {
 	eff := p.WithHostOverride(hostID)
 
-	rows := eff.Layout.Rows
-	if len(rows) == 0 {
-		presetName := eff.Preset
-		if presetName == "" {
-			presetName = "full"
-		}
-		if base, err := PresetProfile(presetName); err == nil {
-			rows = base.Layout.Rows
-		}
+	presetName := eff.Preset
+	if presetName == "" {
+		presetName = "full"
+	}
+	base, baseErr := PresetProfile(presetName)
+
+	hasExplicitWide := len(eff.Layout.Rows) > 0
+	hasExplicitNarrow := len(eff.Layout.Narrow.Rows) > 0
+	if eff.ProvenanceResolved {
+		hasExplicitWide = eff.ExplicitWideRows && len(eff.Layout.Rows) > 0
+		hasExplicitNarrow = eff.ExplicitNarrowRows && len(eff.Layout.Narrow.Rows) > 0
+	}
+
+	wideRows := eff.Layout.Rows
+	if len(wideRows) == 0 && baseErr == nil {
+		wideRows = base.Layout.Rows
 	}
 
 	if !eff.IsNarrow(widthBudget) {
-		return cloneRows(rows)
+		return cloneRows(wideRows)
 	}
 
-	if len(eff.Layout.Narrow.Rows) > 0 {
+	var rows []RowSpec
+	switch {
+	case hasExplicitNarrow:
 		rows = eff.Layout.Narrow.Rows
+	case hasExplicitWide:
+		rows = wideRows
+	case len(eff.Layout.Narrow.Rows) > 0:
+		rows = eff.Layout.Narrow.Rows
+	case baseErr == nil && len(base.Layout.Narrow.Rows) > 0:
+		rows = base.Layout.Narrow.Rows
+	default:
+		rows = wideRows
 	}
-	hidden := make(map[string]struct{}, len(eff.Layout.Narrow.HideSegments))
-	for _, id := range eff.Layout.Narrow.HideSegments {
-		hidden[strings.TrimSpace(id)] = struct{}{}
-	}
+
+	hidden := ExpandHiddenSegments(eff.Layout.Narrow.HideSegments)
 	if len(hidden) == 0 {
 		return cloneRows(rows)
 	}

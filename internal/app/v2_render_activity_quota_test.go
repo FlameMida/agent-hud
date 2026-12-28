@@ -581,6 +581,7 @@ func TestConditionalTranscriptBackfillRespectsNarrowPruning(t *testing.T) {
 	narrowProf.Layout.Rows = []config.RowSpec{
 		{Left: []string{"model", "context"}},
 	}
+	narrowProf.ExplicitWideRows = true
 	narrowProf.Layout.Narrow = config.NarrowSpec{
 		Breakpoint:   100,
 		HideSegments: []string{"git", "tools", "tokens", "speed", "cache", "duration", "agents", "tasks", "mcp", "session"},

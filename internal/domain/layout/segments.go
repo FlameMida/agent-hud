@@ -65,8 +65,10 @@ func renderSegment(id string, rc renderCtx) (SegmentNode, bool) {
 		return renderProject(rc)
 	case "git":
 		return renderGit(rc)
-	case "quota":
+	case "quota", "quota:primary":
 		return renderQuota(rc)
+	case "quota:secondary", "sandbox":
+		return SegmentNode{}, false
 	case "cache":
 		return renderCache(rc)
 	case "tokens":

@@ -28,7 +28,7 @@ func TestCLIRenderHostPiEndToEnd(t *testing.T) {
 	payload := `{
 		"session_id": "pi-e2e-1",
 		"cwd": ` + strconv.Quote(tmp) + `,
-		"terminal_width": 100,
+		"terminal_width": 120,
 		"status": {"state": "working"},
 		"model": {"provider": "anthropic", "id": "claude-sonnet-4-5", "display_name": "Sonnet 4.5", "thinking_level": "high"},
 		"context": {"used_tokens": 100000, "max_tokens": 1000000, "used_percentage": 10},
@@ -40,7 +40,7 @@ func TestCLIRenderHostPiEndToEnd(t *testing.T) {
 	var out, errBuf bytes.Buffer
 	code := cli.NewDefaultRunner(env).Run(
 		context.Background(),
-		[]string{"render", "--host", "pi", "--width", "100"},
+		[]string{"render", "--host", "pi", "--width", "120"},
 		strings.NewReader(payload),
 		&out,
 		&errBuf,
@@ -56,8 +56,8 @@ func TestCLIRenderHostPiEndToEnd(t *testing.T) {
 		}
 	}
 	for i, line := range strings.Split(strings.TrimRight(plain, "\n"), "\n") {
-		if w := uniseg.StringWidth(line); w > 100 {
-			t.Fatalf("line %d width %d exceeds 100: %q", i, w, line)
+		if w := uniseg.StringWidth(line); w > 120 {
+			t.Fatalf("line %d width %d exceeds 120: %q", i, w, line)
 		}
 	}
 }

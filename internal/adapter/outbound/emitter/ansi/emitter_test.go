@@ -62,6 +62,7 @@ func TestANSISanitizeURLCrossPlatformPercentEncodingAndPrivacyGuard(t *testing.T
 	b := layout.NewBuilder(nil)
 	prof, _ := config.PresetProfile("full")
 	prof.Layout.Rows = []config.RowSpec{{Left: []string{"project"}}}
+	prof.ExplicitWideRows = true
 	prof.Layout.Path = config.PathSpec{Style: "full", MaxLength: intPtr(60)}
 
 	stSpecial := hud.CanonicalState{
@@ -95,7 +96,9 @@ func TestANSISixThemesCustomGlyphsAndCapsuleExact1To4ColBoundaries(t *testing.T)
 	em := ansi.NewEmitter()
 	b := layout.NewBuilder(nil)
 
-	// 1. All 6 built-in themes emit TrueColor SGR and preserve default █░ + " │ "; custom blocks/squares/ascii work.
+	// 1. All 6 built-in themes emit TrueColor SGR and preserve default █░ + double-space "  " (plus explicit " │ ");
+	// use explicit same-side two-segment row [model, context] so the emitted inter-segment separator stays exercised
+	// even after status:"ready" becomes silent in T03.
 	wantModelSGR := map[string]string{
 		"default":          "38;2;122;162;247",
 		"tokyo-night":      "38;2;122;162;247",
@@ -110,26 +113,67 @@ func TestANSISixThemesCustomGlyphsAndCapsuleExact1To4ColBoundaries(t *testing.T)
 		Model:   hud.ModelInfo{DisplayName: "Opus 4.6"},
 		Context: hud.MetricRatio{UsedPct: 40, HasPct: true},
 	}
+	sameSideRows := []config.RowSpec{{Left: []string{"model", "context"}}}
 	for _, name := range config.ThemeNames() {
-		prof, _ := config.PresetProfile("full")
-		prof.Theme.Name = name
-		ir := b.Build(sampleState, prof, 100)
-		out, err := em.Emit(ir, prof.EffectiveTheme(), 100)
-		if err != nil {
-			t.Fatalf("theme %s Emit: %v", name, err)
+		for _, expSep := range []string{"", " │ "} {
+			prof, _ := config.PresetProfile("full")
+			prof.Theme.Name = name
+			prof.Theme.Separator = expSep
+			prof.Layout.Rows = sameSideRows
+			prof.ExplicitWideRows = true
+			ir := b.Build(sampleState, prof, 100)
+			out, err := em.Emit(ir, prof.EffectiveTheme(), 100)
+			if err != nil {
+				t.Fatalf("theme %s (sep=%q) Emit: %v", name, expSep, err)
+			}
+			s := string(out)
+			if !strings.Contains(s, wantModelSGR[name]) {
+				t.Errorf("theme %s (sep=%q) missing TrueColor model SGR %s in %q", name, expSep, wantModelSGR[name], s)
+			}
+			plain := layout.SanitizeText(s)
+			wantSep := "  "
+			if expSep != "" {
+				wantSep = expSep
+			}
+			wantBetween := "Opus 4.6" + wantSep + "ctx"
+			if name == "capsule" {
+				// Capsule theme adds 1-col trailing pill padding after "Opus 4.6".
+				wantBetween = "Opus 4.6 " + wantSep + "ctx"
+			}
+			if !strings.Contains(plain, "█") || !strings.Contains(plain, "░") || !strings.Contains(plain, wantBetween) {
+				t.Errorf("theme %s (sep=%q) should preserve █░ and %q, got plain=%q", name, expSep, wantBetween, plain)
+			}
+			// Verify raw emitted separator between model SGR reset ("\x1b[0m") and next span (never matching outer margin spaces).
+			modelIdx := strings.Index(s, "Opus 4.6")
+			resetIdx := -1
+			if modelIdx >= 0 {
+				if rel := strings.Index(s[modelIdx:], "\x1b[0m"); rel >= 0 {
+					resetIdx = modelIdx + rel + len("\x1b[0m")
+				}
+			}
+			ctxIdx := strings.Index(s, "ctx")
+			if resetIdx < 0 || ctxIdx <= resetIdx {
+				t.Fatalf("theme %s (sep=%q) failed to locate raw inter-segment slice in %q", name, expSep, s)
+			}
+			rawInterSep := layout.SanitizeText(s[resetIdx:ctxIdx])
+			if rawInterSep != wantSep {
+				t.Errorf("theme %s (sep=%q) raw inter-segment separator = %q, want %q (raw=%q)", name, expSep, rawInterSep, wantSep, s[resetIdx:ctxIdx])
+			}
+			if name == "capsule" && !strings.Contains(s, "48;2;") {
+				t.Errorf("capsule theme should emit TrueColor background pill 48;2;..., got %q", s)
+			}
+			assertSGRClosed(t, s)
 		}
-		s := string(out)
-		if !strings.Contains(s, wantModelSGR[name]) {
-			t.Errorf("theme %s missing TrueColor model SGR %s in %q", name, wantModelSGR[name], s)
-		}
-		plain := layout.SanitizeText(s)
-		if !strings.Contains(plain, "█") || !strings.Contains(plain, "░") || !strings.Contains(plain, " │ ") {
-			t.Errorf("theme %s should preserve █░ and ' │ ', got plain=%q", name, plain)
-		}
-		if name == "capsule" && !strings.Contains(s, "48;2;") {
-			t.Errorf("capsule theme should emit TrueColor background pill 48;2;..., got %q", s)
-		}
-		assertSGRClosed(t, s)
+	}
+
+	// Default preset produces separate wide rows for model & context.
+	defProf, _ := config.PresetProfile("full")
+	defOut, err := em.Emit(b.Build(sampleState, defProf, 120), defProf.EffectiveTheme(), 120)
+	if err != nil {
+		t.Fatalf("default preset Emit: %v", err)
+	}
+	if defLines := splitLinesNoTrailingNewline(defOut); len(defLines) != 2 {
+		t.Errorf("default full preset wide with model+context expected 2 lines, got %d (%q)", len(defLines), defLines)
 	}
 
 	// Custom blocks, squares, and ascii glyphs.
@@ -241,16 +285,21 @@ func TestANSIRealBuilderMarginsSingleLineAndFiveLanguages80Col(t *testing.T) {
 		Cost:        &hud.CostInfo{SessionUSD: 0.48, HasSession: true},
 	}
 
-	// 1. Default 2/2 at 100 cols: 0 top blank lines, 2-space left indent, width <= 98 <= 100, no trailing uncolored spaces.
+	// 1. Explicit single-row margin fixture at 100 cols: 0 top blank lines, 2-space left indent, width <= 98 <= 100, no trailing uncolored spaces.
 	prof, _ := config.PresetProfile("full")
-	ir100 := b.Build(state, prof, 100)
-	out100, err := em.Emit(ir100, prof.EffectiveTheme(), 100)
+	singleProf := config.CloneProfile(prof)
+	singleProf.Layout.Rows = []config.RowSpec{
+		{Left: []string{"status", "model", "context", "project", "git"}, Right: []string{"duration", "cost"}},
+	}
+	singleProf.ExplicitWideRows = true
+	ir100 := b.Build(state, singleProf, 100)
+	out100, err := em.Emit(ir100, singleProf.EffectiveTheme(), 100)
 	if err != nil {
 		t.Fatalf("Emit 100: %v", err)
 	}
 	lines100 := splitLinesNoTrailingNewline(out100)
 	if len(lines100) != 1 || lines100[0] == "" {
-		t.Fatalf("100 cols default expected 1 content line without leading blank, got %d lines: %q", len(lines100), lines100)
+		t.Fatalf("100 cols explicit single-row expected 1 content line without leading blank, got %d lines: %q", len(lines100), lines100)
 	}
 	plain100 := layout.SanitizeText(lines100[0])
 	if !strings.HasPrefix(plain100, "  ") {
@@ -264,7 +313,7 @@ func TestANSIRealBuilderMarginsSingleLineAndFiveLanguages80Col(t *testing.T) {
 	}
 
 	// Explicit PaddingTop=1 still emits a leading blank line.
-	top1Prof := config.CloneProfile(prof)
+	top1Prof := config.CloneProfile(singleProf)
 	top1Prof.Layout.PaddingTop = intPtr(1)
 	irTop1 := b.Build(state, top1Prof, 100)
 	outTop1, err := em.Emit(irTop1, top1Prof.EffectiveTheme(), 100)
@@ -277,7 +326,7 @@ func TestANSIRealBuilderMarginsSingleLineAndFiveLanguages80Col(t *testing.T) {
 	}
 
 	// 2. Asymmetric 6/1 at 100 cols: 6-space left indent, width <= 99 <= 100.
-	asymProf := config.CloneProfile(prof)
+	asymProf := config.CloneProfile(singleProf)
 	asymProf.Layout.PaddingLeft = intPtr(6)
 	asymProf.Layout.PaddingRight = intPtr(1)
 	irAsym := b.Build(state, asymProf, 100)
@@ -294,10 +343,10 @@ func TestANSIRealBuilderMarginsSingleLineAndFiveLanguages80Col(t *testing.T) {
 		t.Errorf("asym 6/1 width %d > 99", w)
 	}
 
-	// 3. Extreme narrow 1..16, 21..24, 45 cols: zero splitting, width <= HostWidth.
+	// 3. Extreme narrow 1..16, 21..24, 45 cols (explicit single row): zero splitting, width <= HostWidth.
 	for _, w := range []int{1, 2, 8, 10, 12, 13, 16, 21, 22, 23, 24, 45} {
-		ir := b.Build(state, prof, w)
-		out, err := em.Emit(ir, prof.EffectiveTheme(), w)
+		ir := b.Build(state, singleProf, w)
+		out, err := em.Emit(ir, singleProf.EffectiveTheme(), w)
 		if err != nil {
 			t.Fatalf("Emit(%d): %v", w, err)
 		}
@@ -319,7 +368,7 @@ func TestANSIRealBuilderMarginsSingleLineAndFiveLanguages80Col(t *testing.T) {
 		t.Fatalf("HostWidth=-1 expected empty bytes, got len=%d err=%v", len(outNeg), err)
 	}
 
-	// 5. Real Builder -> ANSI 80-col 5 locales x 4x100% Agy buckets + speed + 76-col cache=1% boundary.
+	// 5. Real Builder -> ANSI 80-col 5 locales x 4x100% Agy buckets + speed (new 5-row narrow full preset).
 	for _, loc := range []string{"en", "zh-CN", "zh-TW", "ja", "ko"} {
 		for _, est := range []bool{false, true} {
 			p, _ := config.PresetProfile("full")
@@ -348,8 +397,8 @@ func TestANSIRealBuilderMarginsSingleLineAndFiveLanguages80Col(t *testing.T) {
 				t.Fatalf("80-col loc=%s Emit: %v", loc, err)
 			}
 			lines80 := splitLinesNoTrailingNewline(out80)
-			if len(lines80) != 3 { // 3 body rows, default paddingTop=0
-				t.Fatalf("80-col loc=%s est=%v expected 3 lines (3 body rows), got %d", loc, est, len(lines80))
+			if len(lines80) != 5 { // 5 narrow body rows, default paddingTop=0
+				t.Fatalf("80-col loc=%s est=%v expected 5 lines (5 narrow body rows), got %d", loc, est, len(lines80))
 			}
 			for i, l := range lines80 {
 				pw := layout.MeasureVisibleWidth(layout.SanitizeText(l))
@@ -357,8 +406,8 @@ func TestANSIRealBuilderMarginsSingleLineAndFiveLanguages80Col(t *testing.T) {
 					t.Errorf("80-col loc=%s est=%v line %d width=%d > 78 (%q)", loc, est, i, pw, layout.SanitizeText(l))
 				}
 			}
-			if !strings.Contains(layout.SanitizeText(lines80[1]), "tok/s") {
-				t.Errorf("80-col loc=%s est=%v missing speed on Row2: %q", loc, est, layout.SanitizeText(lines80[1]))
+			if !strings.Contains(layout.SanitizeText(lines80[4]), "tok/s") {
+				t.Errorf("80-col loc=%s est=%v missing speed on bottom row: %q", loc, est, layout.SanitizeText(lines80[4]))
 			}
 		}
 	}

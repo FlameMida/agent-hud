@@ -107,6 +107,7 @@ func diffProfileAt(prefix string, base, draft Profile, inHostOverride bool, out 
 	diffFloat(prefix+"/thresholds/memory/critical", base.Thresholds.Memory.Critical, draft.Thresholds.Memory.Critical, out)
 
 	// Cost
+	diffBoolPtr(prefix+"/cost/enabled", base.Cost.Enabled, draft.Cost.Enabled, out)
 	diffString(prefix+"/cost/currency", base.Cost.Currency, draft.Cost.Currency, out)
 	diffFloat(prefix+"/cost/fxRateCNY", base.Cost.FXRateCNY, draft.Cost.FXRateCNY, out)
 	diffBoolPtr(prefix+"/cost/showDaily", base.Cost.ShowDaily, draft.Cost.ShowDaily, out)
@@ -372,7 +373,7 @@ func isEmptyProfile(p Profile) bool {
 		p.Thresholds != (ThresholdsSpec{}) {
 		return false
 	}
-	if p.Cost.Currency != "" || p.Cost.FXRateCNY != 0 || p.Cost.ShowDaily != nil || p.Cost.ShowWeekly != nil || p.Cost.Source != "" {
+	if p.Cost.Enabled != nil || p.Cost.Currency != "" || p.Cost.FXRateCNY != 0 || p.Cost.ShowDaily != nil || p.Cost.ShowWeekly != nil || p.Cost.Source != "" {
 		return false
 	}
 	if p.Behavior.ActivityRetentionSec != nil || p.Behavior.Offline != nil {

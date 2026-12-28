@@ -833,7 +833,7 @@ func classifyConfigFieldKind(parts []string) targetFieldKind {
 				return kindString
 			case "fxRateCNY":
 				return kindFloat
-			case "showDaily", "showWeekly":
+			case "enabled", "showDaily", "showWeekly":
 				return kindBool
 			}
 		}

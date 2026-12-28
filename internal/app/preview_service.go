@@ -106,6 +106,10 @@ func (s *PreviewService) Preview(_ context.Context, req port.PreviewRequest) ([]
 		effProf.Preset = p.Preset
 		effProf.Layout.Rows = p.Layout.Rows
 		effProf.Layout.Narrow = p.Layout.Narrow
+		effProf.ProvenanceResolved = true
+		effProf.ExplicitWideRows = false
+		effProf.ExplicitNarrowRows = false
+		effProf.ExplicitHideSegments = false
 	}
 
 	// Apply explicit CLI theme override (supersedes hostOverrides.<host>.theme.name while keeping explicit color slots).

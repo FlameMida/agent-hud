@@ -139,7 +139,14 @@ func TestStudioScopedInheritBaseSwitchLongUiTreeJSONAndTinyViewport16x10(t *test
 	m.Update(pressCode(tea.KeyDown))
 	m.Update(pressCode(tea.KeyDown))
 	m.Update(pressCode(tea.KeyDown))
-	// path.style: default fish -> full
+	// Default effective layout.path.style is "full"; Left -> "fish", then Right -> explicit "full".
+	if got := m.Draft().EffectivePathStyle(); got != "full" {
+		t.Fatalf("expected default effective layout.path.style=full, got %q", got)
+	}
+	m.Update(pressCode(tea.KeyLeft))
+	if got := m.Draft().Layout.Path.Style; got != "fish" {
+		t.Fatalf("expected KeyLeft on path.style to select fish, got %q", got)
+	}
 	m.Update(pressCode(tea.KeyRight))
 
 	d = m.Draft()

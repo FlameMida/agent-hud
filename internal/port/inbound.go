@@ -625,20 +625,21 @@ type ThemeCatalogReport struct {
 
 // ConfigPreviewRequest configures a zero-write draft preview render.
 type ConfigPreviewRequest struct {
-	HostID    string
-	Width     int
-	Format    string
-	Preset    string
-	Theme     string
-	PathStyle string
-	Locale    string
-	HUDLocale string
-	Icons     string
-	Set       map[string]string
-	Unset     []string
-	Project   bool
-	CWD       string
-	Env       map[string]string
+	HostID        string
+	Width         int
+	Format        string
+	Preset        string
+	Theme         string
+	PathStyle     string
+	Locale        string
+	HUDLocale     string
+	Icons         string
+	Set           map[string]string
+	Unset         []string
+	Project       bool
+	CWD           string
+	Env           map[string]string
+	StateOverride *hud.CanonicalState
 }
 
 // ConfigPreviewReport carries redacted preview output and readable plain lines.

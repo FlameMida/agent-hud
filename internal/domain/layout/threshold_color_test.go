@@ -94,6 +94,7 @@ func assertMetricSegmentColor(t *testing.T, ir layout.LayoutIR, segID, wantPctTe
 func metricTestProfile(segID string, thresholds config.ThresholdsSpec) config.Profile {
 	prof, _ := config.PresetProfile("full")
 	prof.Layout.Rows = []config.RowSpec{{Left: []string{segID}}}
+	prof.ExplicitWideRows = true
 	prof.Thresholds = thresholds
 	return prof
 }

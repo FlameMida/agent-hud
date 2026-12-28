@@ -127,6 +127,8 @@ func TestBuilderWideRow1DynamicPathBudgetAndL2GitTrigger(t *testing.T) {
 			Right: []string{"duration", "cost"},
 		},
 	}
+	prof.ExplicitWideRows = true
+	prof.Theme.Separator = " │ "
 	prof.Layout.Narrow.Breakpoint = 80
 	prof.Layout.PaddingLeft = intP(2)
 	prof.Layout.PaddingRight = intP(2)
@@ -266,9 +268,17 @@ func TestBuilderMarginShrinkDeterministicAndExtremeNarrowCoreAllocation(t *testi
 		t.Errorf("asym 6/1 @ 100: got pad=%d/%d content=%d, want 6/1 content=93", irA100.PaddingLeft, irA100.PaddingRight, irA100.ContentWidth)
 	}
 
-	// Extreme narrow 1, 2, 8, 10, 12, 13, 16, and 45 cols: zero overflow, zero row splitting.
+	// Extreme narrow 1, 2, 8, 10, 12, 13, 16, and 45 cols: explicit single row has zero overflow and zero row splitting.
+	singleRowProf := config.CloneProfile(prof)
+	singleRowProf.Layout.Rows = []config.RowSpec{
+		{
+			Left:  []string{"status", "model", "context", "project", "git"},
+			Right: []string{"duration", "cost"},
+		},
+	}
+	singleRowProf.ExplicitWideRows = true
 	for _, w := range []int{1, 2, 8, 10, 12, 13, 16, 45} {
-		ir := b.Build(state, prof, w)
+		ir := b.Build(state, singleRowProf, w)
 		if len(ir.Rows) != 1 {
 			t.Errorf("width=%d expected 1 single row (no splitting), got %d rows", w, len(ir.Rows))
 		}
@@ -291,6 +301,7 @@ func TestBuilderMarginShrinkDeterministicAndExtremeNarrowCoreAllocation(t *testi
 	// Cross-segment VS16 separator guard: ⚠ + "\uFE0F|" + 1s at 4 cols must stay <= 4 cols.
 	vsProf := config.CloneProfile(prof)
 	vsProf.Layout.Rows = []config.RowSpec{{Left: []string{"custom:a", "duration"}}}
+	vsProf.ExplicitWideRows = true
 	vsProf.Layout.PaddingLeft = intP(0)
 	vsProf.Layout.PaddingRight = intP(0)
 	vsProf.Theme.Separator = "\uFE0F|"
@@ -355,15 +366,41 @@ func TestBuilderFiveLanguages80ColFourBucketsL5bAnd76ColCacheBoundary(t *testing
 		}
 	}
 
+	legacyRows := []config.RowSpec{
+		{Left: []string{"status", "model", "context", "project", "git"}, Right: []string{"duration", "cost"}},
+		{Left: []string{"quota", "cache", "tokens"}, Right: []string{"speed"}},
+		{Left: []string{"tools", "agents", "tasks", "mcp"}, Right: []string{"environment", "session"}},
+	}
+
 	locales := []string{"en", "zh-CN", "zh-TW", "ja", "ko"}
 	for _, loc := range locales {
 		for _, est := range []bool{false, true} {
-			// A. Default bar widths (wide=10, narrow=5).
+			// A. Built-in new narrow full preset (5 rows) fits <= 76 cols across all 5 locales and keeps speed on bottom row.
+			profNew, _ := config.PresetProfile("full")
+			profNew.Locale = loc
+			irNew := b.Build(makeLoadedState(est), profNew, 80)
+			if len(irNew.Rows) != 5 {
+				t.Fatalf("loc=%s est=%v default narrow full 80 cols rows=%d, want 5", loc, est, len(irNew.Rows))
+			}
+			if _, ok := findSeg(irNew.Rows[4], "speed"); !ok {
+				t.Fatalf("loc=%s est=%v dropped bottom row speed at 80 cols", loc, est)
+			}
+			for i, r := range irNew.Rows {
+				pw := layout.MeasureVisibleWidth(renderIRRowPlain(r, irNew.Separator, irNew.AlignMode))
+				if pw > 76 {
+					t.Errorf("loc=%s est=%v narrow full row %d width=%d > 76", loc, est, i, pw)
+				}
+			}
+
+			// B. Explicit 3-row fixture preserves L5b quota/speed protection and barWidth=2 non-expansion.
 			prof, _ := config.PresetProfile("full")
 			prof.Locale = loc
+			prof.Layout.Rows = legacyRows
+			prof.ExplicitWideRows = true
+			prof.Theme.Separator = " │ "
 			ir := b.Build(makeLoadedState(est), prof, 80)
 			if len(ir.Rows) != 3 {
-				t.Fatalf("loc=%s est=%v default 80 cols rows=%d, want 3", loc, est, len(ir.Rows))
+				t.Fatalf("loc=%s est=%v explicit 3-row 80 cols rows=%d, want 3", loc, est, len(ir.Rows))
 			}
 			row2 := ir.Rows[1]
 			if _, ok := findSeg(row2, "speed"); !ok {
@@ -385,9 +422,8 @@ func TestBuilderFiveLanguages80ColFourBucketsL5bAnd76ColCacheBoundary(t *testing
 				}
 			}
 
-			// B. Global metrics.default.{barWidth: 2, narrowBarWidth: 20} variant: NEVER expands above 2 cells, all 5 locales keep bar!
-			prof2, _ := config.PresetProfile("full")
-			prof2.Locale = loc
+			// C. Global metrics.default.{barWidth: 2, narrowBarWidth: 20} variant: NEVER expands above 2 cells, all 5 locales keep bar!
+			prof2 := config.CloneProfile(prof)
 			prof2.Metrics.Default.BarWidth = 2
 			prof2.Metrics.Default.NarrowBarWidth = 20
 			ir2 := b.Build(makeLoadedState(est), prof2, 80)
@@ -408,9 +444,12 @@ func TestBuilderFiveLanguages80ColFourBucketsL5bAnd76ColCacheBoundary(t *testing
 		}
 	}
 
-	// Boundary case: en + barWidth=2, narrowBarWidth=20 + tokens=100 + cache=1% + measured 68 tok/s -> 76 <= 76 keeps cache!
+	// Boundary case (explicit 3-row): en + barWidth=2, narrowBarWidth=20 + tokens=100 + cache=1% + measured 68 tok/s -> 76 <= 76 keeps cache!
 	profBound, _ := config.PresetProfile("full")
 	profBound.Locale = "en"
+	profBound.Layout.Rows = legacyRows
+	profBound.ExplicitWideRows = true
+	profBound.Theme.Separator = " │ "
 	profBound.Metrics.Default.BarWidth = 2
 	profBound.Metrics.Default.NarrowBarWidth = 20
 	stBound := makeLoadedState(false)
@@ -549,6 +588,7 @@ func TestApplyVerticalBudgetSevenBoundariesAndDurationDenoise(t *testing.T) {
 	b := layout.NewBuilder(multiLocaleStubTranslator{})
 	prof, _ := config.PresetProfile("full")
 	prof.Layout.Rows = []config.RowSpec{{Left: []string{"duration", "quota"}}}
+	prof.ExplicitWideRows = true
 	durCases := []struct {
 		sec      int64
 		wantDur  string
@@ -595,6 +635,7 @@ func TestWholeLineGuardSingleRightSegmentAndCrossSpanGrapheme(t *testing.T) {
 	profRight.Layout.PaddingLeft = intP(0)
 	profRight.Layout.PaddingRight = intP(0)
 	profRight.Layout.Rows = []config.RowSpec{{Right: []string{"model"}}}
+	profRight.ExplicitWideRows = true
 	irRight := b.Build(hud.CanonicalState{
 		HostID: "claude",
 		Model:  hud.ModelInfo{DisplayName: "Opus 4.6 Extra Long"},
@@ -612,6 +653,7 @@ func TestWholeLineGuardSingleRightSegmentAndCrossSpanGrapheme(t *testing.T) {
 	profCross.Layout.PaddingLeft = intP(0)
 	profCross.Layout.PaddingRight = intP(0)
 	profCross.Layout.Rows = []config.RowSpec{{Left: []string{"context"}}}
+	profCross.ExplicitWideRows = true
 	profCross.Metrics.Default.ValueFormat = "none"
 	profCross.Metrics.Default.BarStyle = "bar"
 	profCross.Metrics.Default.BarWidth = 2

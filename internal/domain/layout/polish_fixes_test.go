@@ -89,10 +89,10 @@ func TestLayoutPolishAgyQuotaGroupingNoDupEffortNarrow80AndMutedColor(t *testing
 		if gIdx < 0 || pIdx < 0 || gIdx >= pIdx {
 			t.Fatalf("expected Gemini group before 3P group, got: %q", quotaRow)
 		}
-		// Between Gemini and 3P should be both 8% (5h) and 62% (weekly) joined by "/", separated from 3P by │!
+		// Between Gemini and 3P should be both 8% (5h) and 62% (weekly) joined by "/", separated from 3P by double-space theme separator.
 		gemPart := quotaRow[gIdx:pIdx]
-		if !strings.Contains(gemPart, "8%") || !strings.Contains(gemPart, "62%") || !strings.Contains(gemPart, " / ") || !strings.Contains(gemPart, "│") {
-			t.Fatalf("expected Gemini 5h (8%%) / Gemini weekly (62%%) before separator │, got: %q", quotaRow)
+		if !strings.Contains(gemPart, "8%") || !strings.Contains(gemPart, "62%") || !strings.Contains(gemPart, " / ") || !strings.HasSuffix(gemPart, "  ") {
+			t.Fatalf("expected Gemini 5h (8%%) / Gemini weekly (62%%) before separator '  ', got: %q", quotaRow)
 		}
 		tpPart := quotaRow[pIdx:]
 		if !strings.Contains(tpPart, "5小时") || !strings.Contains(tpPart, "7天") || !strings.Contains(tpPart, " / ") {
@@ -140,8 +140,16 @@ func TestLayoutPolishAgyQuotaGroupingNoDupEffortNarrow80AndMutedColor(t *testing
 		}
 		ir := b.Build(st, prof, 80)
 		lines := renderPlainRows(ir, 80)
-		if len(lines) != 1 {
-			t.Fatalf("expected Narrow 80 zh-CN Row 1 to stay on 1 single line (not wrap 14m | $0.48), got %d lines:\n%s", len(lines), strings.Join(lines, "\n"))
+		if len(lines) != 2 {
+			t.Fatalf("expected Narrow 80 zh-CN full preset to use 2 narrow rows (identity + path/git/ctx), got %d lines:\n%s", len(lines), strings.Join(lines, "\n"))
+		}
+		if !strings.Contains(lines[0], "14m") || !strings.Contains(lines[0], "$0.48") {
+			t.Fatalf("expected Row 1 to keep right-aligned 14m and $0.48 on single line, got: %q", lines[0])
+		}
+		for i, ln := range lines {
+			if w := layout.MeasureVisibleWidth(ln); w > 80 {
+				t.Fatalf("line %d exceeded 80 cols (w=%d): %q", i, w, ln)
+			}
 		}
 	})
 

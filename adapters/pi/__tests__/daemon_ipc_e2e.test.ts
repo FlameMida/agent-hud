@@ -231,7 +231,7 @@ test("Phase 3: below/above 槽位留白策略与共享在线 Daemon 下双窗口
       assert.ok(resFooterA && resFooterA.ok);
       assert.notEqual(resFooterA.lines[0], "", "footer must default to paddingTop=0 without leading blank line");
       assert.ok(resFooterA.lines.some((l) => l.includes("\x1b[") && l.includes("48;2;")), `Window A must receive colored capsule SGR, got ${JSON.stringify(resFooterA.lines)}`);
-      assert.equal(resFooterA.hudNormalHeight, 1, "footer with default top=0 + 1 row must report hudNormalHeight=1");
+      assert.equal(resFooterA.hudNormalHeight, 2, "footer with default top=0 + 2 rows (model & context) must report hudNormalHeight=2");
 
       // 2. Window B (NO_COLOR=1 + AGENT_HUD_OFFLINE=1) on the SAME daemon PID gets zero SGR and [text] capsule!
       const resFooterB = await clientB.render({
@@ -266,7 +266,7 @@ test("Phase 3: below/above 槽位留白策略与共享在线 Daemon 下双窗口
       });
       assert.ok(resFooterGlobalTop1 && resFooterGlobalTop1.ok);
       assert.equal(resFooterGlobalTop1.lines[0], "", "explicit global layout.paddingTop=1 must add leading blank line on footer");
-      assert.equal(resFooterGlobalTop1.hudNormalHeight, 2, "footer with explicit global top=1 + 1 row must report hudNormalHeight=2");
+      assert.equal(resFooterGlobalTop1.hudNormalHeight, 3, "footer with explicit global top=1 + 2 rows must report hudNormalHeight=3");
 
       const resBelow = await clientA.render({
         sessionId: "p3-slot",
@@ -276,7 +276,7 @@ test("Phase 3: below/above 槽位留白策略与共享在线 Daemon 下双窗口
       });
       assert.ok(resBelow && resBelow.ok);
       assert.notEqual(resBelow.lines[0], "", "below surface must still suppress global layout.paddingTop=1");
-      assert.equal(resBelow.hudNormalHeight, 1, "below surface without explicit pi hostOverride reports hudNormalHeight=1");
+      assert.equal(resBelow.hudNormalHeight, 2, "below surface without explicit pi hostOverride reports hudNormalHeight=2");
 
       // 4. Explicit hostOverrides.pi.layout.paddingTop=1 restores top blank line in below mode.
       writeFileSync(
@@ -298,7 +298,7 @@ test("Phase 3: below/above 槽位留白策略与共享在线 Daemon 下双窗口
       });
       assert.ok(resBelowExplicit && resBelowExplicit.ok);
       assert.equal(resBelowExplicit.lines[0], "", "explicit hostOverrides.pi.layout.paddingTop=1 must restore top blank line in below mode");
-      assert.equal(resBelowExplicit.hudNormalHeight, 2);
+      assert.equal(resBelowExplicit.hudNormalHeight, 3);
       daemonPid = clientA.getStatus().pid;
     } finally {
       daemonPid = daemonPid || clientA.getStatus().pid || clientB.getStatus().pid;

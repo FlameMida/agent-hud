@@ -118,16 +118,15 @@ func TestStudioLiveDraftPreviewFiveLangSingleUseLayoutAndPerModuleMetric(t *test
 		t.Fatalf("expected property path layout.rows in Section 2, got:\n%s", vSec2)
 	}
 
-	// In full preset Row 1 Left = [status, model, context, project, git].
-	// Select "context" (index 2 on Row 1 Left), press 'x' to remove it back to palette.
-	m.Update(pressRune('l')) // focus row chips: start at Row 1 index 0 ("status") -> move to index 1 ("model")
-	m.Update(pressRune('l')) // move to index 2 ("context")
-	m.Update(pressRune('x')) // remove "context" to palette
+	// In full preset Row 2 (index 1) Left = [context, cache, tokens].
+	// Select Row 2 index 0 ("context"), press 'x' to remove it back to palette.
+	m.Update(pressCode(tea.KeyDown)) // move to Row 2 (index 1), chip index 0 ("context")
+	m.Update(pressRune('x'))         // remove "context" to palette
 
-	// Verify "context" is no longer in Row 1.
-	for _, id := range m.Draft().Layout.Rows[0].Left {
+	// Verify "context" is no longer in Row 2.
+	for _, id := range m.Draft().Layout.Rows[1].Left {
 		if id == "context" {
-			t.Fatalf("expected context to be removed from Row 1, rows=%+v", m.Draft().Layout.Rows)
+			t.Fatalf("expected context to be removed from Row 2, rows=%+v", m.Draft().Layout.Rows)
 		}
 	}
 
@@ -136,23 +135,23 @@ func TestStudioLiveDraftPreviewFiveLangSingleUseLayoutAndPerModuleMetric(t *test
 		t.Fatalf("expected duplicate add of already-placed module 'git' to be rejected")
 	}
 
-	// Select Row 2 and re-add "context" from palette -> MUST succeed!
-	m.Update(pressCode(tea.KeyDown)) // move selected row to Row 2
+	// Select Row 3 (index 2) and re-add "context" from palette -> MUST succeed!
+	m.Update(pressCode(tea.KeyDown)) // move selected row to Row 3 (index 2)
 	if !m.TryAddPaletteModule("context") {
-		t.Fatalf("expected removed module 'context' to unlock and add cleanly to Row 2")
+		t.Fatalf("expected removed module 'context' to unlock and add cleanly to Row 3")
 	}
-	foundCtxRow2 := false
+	foundCtxRow3 := false
 	seen := make(map[string]int)
 	for rIdx, r := range m.Draft().Layout.Rows {
 		for _, id := range append(append([]string{}, r.Left...), r.Right...) {
 			seen[id]++
-			if rIdx == 1 && id == "context" {
-				foundCtxRow2 = true
+			if rIdx == 2 && id == "context" {
+				foundCtxRow3 = true
 			}
 		}
 	}
-	if !foundCtxRow2 {
-		t.Fatalf("expected 'context' to be placed in Row 2, rows=%+v", m.Draft().Layout.Rows)
+	if !foundCtxRow3 {
+		t.Fatalf("expected 'context' to be placed in Row 3, rows=%+v", m.Draft().Layout.Rows)
 	}
 	for id, cnt := range seen {
 		if cnt > 1 {

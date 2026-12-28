@@ -121,6 +121,7 @@ func TestPrepareRenderStagingZeroDiskAndDisklessRenderFallback(t *testing.T) {
 	prof.Layout.Rows = []config.RowSpec{
 		{Left: []string{"model", "tokens", "git", "custom:probe"}},
 	}
+	prof.ExplicitWideRows = true
 	prof.CustomSegments = map[string]config.CustomSegmentSpec{
 		"probe": {
 			Command:    fmt.Sprintf("touch %q && echo custom-ok", markerFile),
@@ -366,6 +367,7 @@ func TestConditionalTranscriptPruneHiddenQuotaBYOMFullLineGateAndSWRSingleflight
 		// Profile activating ONLY "model" (quota HIDDEN!).
 		modelOnlyProf, _ := config.PresetProfile("zen")
 		modelOnlyProf.Layout.Rows = []config.RowSpec{{Left: []string{"model"}}}
+		modelOnlyProf.ExplicitWideRows = true
 		autoSyncOn := true
 		modelOnlyProf.Quota.AgyAutoSync = &autoSyncOn
 

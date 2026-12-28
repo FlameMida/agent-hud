@@ -15,9 +15,13 @@ func PresetProfile(preset string) (Profile, error) {
 	}
 
 	base := Profile{
-		Preset:    name,
-		Locale:    "auto",
-		HUDLocale: "inherit",
+		Preset:               name,
+		Locale:               "auto",
+		HUDLocale:            "inherit",
+		ProvenanceResolved:   true,
+		ExplicitWideRows:     false,
+		ExplicitNarrowRows:   false,
+		ExplicitHideSegments: false,
 		Metrics: MetricsConfig{
 			Default: DefaultMetricDisplaySpec(),
 		},
@@ -36,20 +40,46 @@ func PresetProfile(preset string) (Profile, error) {
 		base.Layout = LayoutSpec{
 			Rows: []RowSpec{
 				{
-					Left:  []string{"status", "model", "context", "project", "git"},
+					Left:  []string{"status", "model", "project", "git"},
 					Right: []string{"duration", "cost"},
 				},
 				{
-					Left:  []string{"quota", "cache", "tokens"},
-					Right: []string{"speed"},
+					Left:  []string{"context", "cache", "tokens"},
+					Right: []string{"quota:primary"},
 				},
 				{
-					Left:  []string{"tools", "agents", "tasks", "mcp"},
-					Right: []string{"environment", "session"},
+					Left:  []string{"tools", "agents", "tasks"},
+					Right: []string{"quota:secondary"},
+				},
+				{
+					Left:  []string{"mcp", "environment"},
+					Right: []string{"sandbox", "speed"},
 				},
 			},
 			Narrow: NarrowSpec{
-				Breakpoint:   100,
+				Breakpoint: DefaultNarrowBreakpoint,
+				Rows: []RowSpec{
+					{
+						Left:  []string{"status", "model"},
+						Right: []string{"duration", "cost"},
+					},
+					{
+						Left:  []string{"project", "git"},
+						Right: []string{"context"},
+					},
+					{
+						Left:  []string{"cache", "tokens"},
+						Right: []string{"quota:primary"},
+					},
+					{
+						Left:  []string{"tools", "agents", "tasks"},
+						Right: []string{"quota:secondary"},
+					},
+					{
+						Left:  []string{"mcp", "environment"},
+						Right: []string{"sandbox", "speed"},
+					},
+				},
 				HideSegments: []string{"environment", "session"},
 			},
 		}
@@ -59,15 +89,30 @@ func PresetProfile(preset string) (Profile, error) {
 		base.Layout = LayoutSpec{
 			Rows: []RowSpec{
 				{
-					Left:  []string{"status", "model", "context", "project", "git"},
-					Right: []string{"cost", "duration"},
+					Left:  []string{"status", "model", "project", "git"},
+					Right: []string{"duration", "cost"},
 				},
 				{
-					Left: []string{"quota", "tools", "agents", "tasks"},
+					Left:  []string{"context", "cache"},
+					Right: []string{"quota:primary"},
 				},
 			},
 			Narrow: NarrowSpec{
-				Breakpoint:   100,
+				Breakpoint: DefaultNarrowBreakpoint,
+				Rows: []RowSpec{
+					{
+						Left:  []string{"status", "model"},
+						Right: []string{"duration", "cost"},
+					},
+					{
+						Left:  []string{"project", "git"},
+						Right: []string{"context"},
+					},
+					{
+						Left:  []string{"quota:primary"},
+						Right: []string{"speed"},
+					},
+				},
 				HideSegments: []string{"environment", "session"},
 			},
 		}
@@ -78,11 +123,21 @@ func PresetProfile(preset string) (Profile, error) {
 			Rows: []RowSpec{
 				{
 					Left:  []string{"status", "model", "context", "project", "git"},
-					Right: []string{"quota", "cost"},
+					Right: []string{"quota:primary", "cost"},
 				},
 			},
 			Narrow: NarrowSpec{
-				Breakpoint: 100,
+				Breakpoint: DefaultNarrowBreakpoint,
+				Rows: []RowSpec{
+					{
+						Left:  []string{"status", "model"},
+						Right: []string{"context"},
+					},
+					{
+						Left:  []string{"project", "git"},
+						Right: []string{"quota:primary", "cost"},
+					},
+				},
 			},
 		}
 		return base, nil
@@ -95,7 +150,13 @@ func PresetProfile(preset string) (Profile, error) {
 				},
 			},
 			Narrow: NarrowSpec{
-				Breakpoint: 100,
+				Breakpoint: DefaultNarrowBreakpoint,
+				Rows: []RowSpec{
+					{
+						Left:  []string{"status", "model"},
+						Right: []string{"context"},
+					},
+				},
 			},
 		}
 		return base, nil

@@ -512,7 +512,7 @@ func isKnownPath(parts []string) bool {
 		}
 		return false
 	case "cost":
-		if len(parts) == 2 && (parts[1] == "currency" || parts[1] == "fxRateCNY" || parts[1] == "showDaily" || parts[1] == "showWeekly" || parts[1] == "source") {
+		if len(parts) == 2 && (parts[1] == "enabled" || parts[1] == "currency" || parts[1] == "fxRateCNY" || parts[1] == "showDaily" || parts[1] == "showWeekly" || parts[1] == "source") {
 			return true
 		}
 		return false
@@ -769,7 +769,7 @@ func validatePartsAndCoerce(parts []string, raw string) (any, error) {
 					return nil, fmt.Errorf("cost.fxRateCNY must be > 0")
 				}
 				return f, nil
-			case "showDaily", "showWeekly":
+			case "enabled", "showDaily", "showWeekly":
 				b, err := strconv.ParseBool(raw)
 				if err != nil {
 					return nil, fmt.Errorf("%s must be true or false", strings.Join(parts, "."))

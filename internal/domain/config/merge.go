@@ -209,13 +209,41 @@ func mergeWorkspaceWithRestrictions(global, workspace Profile, hasWorkspaceCusto
 }
 
 func overlayProfileFields(dst *Profile, src Profile) {
-	if src.Preset != "" {
-		dst.Preset = src.Preset
-		if base, err := PresetProfile(src.Preset); err == nil && len(src.Layout.Rows) == 0 {
-			dst.Layout.Rows = cloneRows(base.Layout.Rows)
-			if src.Layout.Narrow.HideSegments == nil && len(src.Layout.Narrow.Rows) == 0 {
-				dst.Layout.Narrow.HideSegments = cloneStringSlice(base.Layout.Narrow.HideSegments)
+	if src.ProvenanceResolved {
+		if src.Preset != "" {
+			dst.Preset = src.Preset
+			if base, err := PresetProfile(src.Preset); err == nil {
+				if !src.ExplicitWideRows {
+					dst.Layout.Rows = cloneRows(base.Layout.Rows)
+					dst.ExplicitWideRows = false
+				}
+				if !src.ExplicitNarrowRows {
+					dst.Layout.Narrow.Rows = cloneRows(base.Layout.Narrow.Rows)
+					dst.ExplicitNarrowRows = false
+				}
+				if !src.ExplicitHideSegments {
+					dst.Layout.Narrow.HideSegments = cloneStringSlice(base.Layout.Narrow.HideSegments)
+					dst.ExplicitHideSegments = false
+				}
 			}
+		}
+		dst.ProvenanceResolved = true
+	} else if src.Preset != "" {
+		dst.Preset = src.Preset
+		if base, err := PresetProfile(src.Preset); err == nil {
+			if len(src.Layout.Rows) == 0 {
+				dst.Layout.Rows = cloneRows(base.Layout.Rows)
+				dst.ExplicitWideRows = false
+			}
+			if len(src.Layout.Narrow.Rows) == 0 {
+				dst.Layout.Narrow.Rows = cloneRows(base.Layout.Narrow.Rows)
+				dst.ExplicitNarrowRows = false
+			}
+			if src.Layout.Narrow.HideSegments == nil {
+				dst.Layout.Narrow.HideSegments = cloneStringSlice(base.Layout.Narrow.HideSegments)
+				dst.ExplicitHideSegments = false
+			}
+			dst.ProvenanceResolved = true
 		}
 	}
 	if src.Locale != "" {
@@ -224,8 +252,17 @@ func overlayProfileFields(dst *Profile, src Profile) {
 	if src.HUDLocale != "" {
 		dst.HUDLocale = src.HUDLocale
 	}
-	if len(src.Layout.Rows) > 0 {
+	if src.ProvenanceResolved {
+		if src.ExplicitWideRows {
+			dst.Layout.Rows = cloneRows(src.Layout.Rows)
+			dst.ExplicitWideRows = true
+		} else if src.Preset == "" && len(src.Layout.Rows) > 0 {
+			dst.Layout.Rows = cloneRows(src.Layout.Rows)
+			dst.ExplicitWideRows = false
+		}
+	} else if len(src.Layout.Rows) > 0 {
 		dst.Layout.Rows = cloneRows(src.Layout.Rows)
+		dst.ExplicitWideRows = true
 	}
 	if src.Layout.HorizontalPadding > 0 {
 		dst.Layout.HorizontalPadding = src.Layout.HorizontalPadding
@@ -267,11 +304,30 @@ func overlayProfileFields(dst *Profile, src Profile) {
 	if src.Layout.Narrow.Breakpoint > 0 {
 		dst.Layout.Narrow.Breakpoint = src.Layout.Narrow.Breakpoint
 	}
-	if len(src.Layout.Narrow.Rows) > 0 {
-		dst.Layout.Narrow.Rows = cloneRows(src.Layout.Narrow.Rows)
-	}
-	if src.Layout.Narrow.HideSegments != nil {
-		dst.Layout.Narrow.HideSegments = cloneStringSlice(src.Layout.Narrow.HideSegments)
+	if src.ProvenanceResolved {
+		if src.ExplicitNarrowRows {
+			dst.Layout.Narrow.Rows = cloneRows(src.Layout.Narrow.Rows)
+			dst.ExplicitNarrowRows = true
+		} else if src.Preset == "" && len(src.Layout.Narrow.Rows) > 0 {
+			dst.Layout.Narrow.Rows = cloneRows(src.Layout.Narrow.Rows)
+			dst.ExplicitNarrowRows = false
+		}
+		if src.ExplicitHideSegments {
+			dst.Layout.Narrow.HideSegments = cloneStringSlice(src.Layout.Narrow.HideSegments)
+			dst.ExplicitHideSegments = true
+		} else if src.Preset == "" && src.Layout.Narrow.HideSegments != nil {
+			dst.Layout.Narrow.HideSegments = cloneStringSlice(src.Layout.Narrow.HideSegments)
+			dst.ExplicitHideSegments = false
+		}
+	} else {
+		if len(src.Layout.Narrow.Rows) > 0 {
+			dst.Layout.Narrow.Rows = cloneRows(src.Layout.Narrow.Rows)
+			dst.ExplicitNarrowRows = true
+		}
+		if src.Layout.Narrow.HideSegments != nil {
+			dst.Layout.Narrow.HideSegments = cloneStringSlice(src.Layout.Narrow.HideSegments)
+			dst.ExplicitHideSegments = true
+		}
 	}
 
 	// Metrics
@@ -301,6 +357,10 @@ func overlayProfileFields(dst *Profile, src Profile) {
 	mergeThresholds(&dst.Thresholds, src.Thresholds)
 
 	// Cost
+	if src.Cost.Enabled != nil {
+		v := *src.Cost.Enabled
+		dst.Cost.Enabled = &v
+	}
 	if src.Cost.Currency != "" {
 		dst.Cost.Currency = src.Cost.Currency
 	}
@@ -481,6 +541,10 @@ func cloneProfile(p Profile) Profile {
 		for k, v := range p.Metrics.Modules {
 			out.Metrics.Modules[k] = v
 		}
+	}
+	if p.Cost.Enabled != nil {
+		v := *p.Cost.Enabled
+		out.Cost.Enabled = &v
 	}
 	if p.Cost.ShowDaily != nil {
 		v := *p.Cost.ShowDaily

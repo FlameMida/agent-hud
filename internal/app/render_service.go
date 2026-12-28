@@ -737,6 +737,9 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 	// 4. Pre-prune: compute active segment IDs for this host and width BEFORE running any collector.
 	effectiveRows := effProfile.EffectiveRows(hostID, widthBudget)
 	activeSet := collectActiveSegments(effectiveRows)
+	if !effProfile.UsesExplicitRowsForWidth(hostID, widthBudget) && effProfile.EffectivePreset(hostID) == "minimal" {
+		delete(activeSet, "duration")
+	}
 
 	// In PrepareRender mode, create ONE request-scoped StagingCacheStore to intercept all collector/custom writes.
 	var staging port.StagingCacheStore
@@ -1770,16 +1773,7 @@ func applyContextWindowFallback(state *hud.CanonicalState) {
 }
 
 func collectActiveSegments(rows []config.RowSpec) map[string]struct{} {
-	set := make(map[string]struct{})
-	for _, r := range rows {
-		for _, id := range r.Left {
-			set[id] = struct{}{}
-		}
-		for _, id := range r.Right {
-			set[id] = struct{}{}
-		}
-	}
-	return set
+	return config.ActiveSegmentCapabilities(rows)
 }
 
 func hasSegmentOverlap(required []string, active map[string]struct{}) bool {

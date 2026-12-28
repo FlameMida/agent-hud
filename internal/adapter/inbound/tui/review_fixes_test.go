@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -73,17 +74,24 @@ func TestReviewFixesStudioViewportModalsRowMoveHostLayerAndCustomCRUD(t *testing
 		m.Update(tea.WindowSizeMsg{Width: 120, Height: 38})
 		m.Update(pressRune('2'))
 
-		// Move Row 1 down ('J') -> former Row 2 ("quota"...) becomes Row 0, former Row 1 ("status"...) becomes Row 1.
+		fullPreset, err := config.PresetProfile("full")
+		if err != nil {
+			t.Fatal(err)
+		}
+		origRow0 := fullPreset.Layout.Rows[0]
+		origRow1 := fullPreset.Layout.Rows[1]
+
+		// Move Row 1 down ('J') -> Row 0 and Row 1 swap cleanly.
 		m.Update(pressRune('J'))
 		rows := m.Draft().Layout.Rows
-		if len(rows) < 2 || len(rows[0].Left) == 0 || rows[0].Left[0] != "quota" || rows[1].Left[0] != "status" {
-			t.Fatalf("expected 'J' to move Row 1 down, got rows=%+v", rows)
+		if len(rows) < 2 || !reflect.DeepEqual(rows[0], origRow1) || !reflect.DeepEqual(rows[1], origRow0) {
+			t.Fatalf("expected 'J' to swap Row 0 and Row 1, got rows=%+v (orig0=%+v orig1=%+v)", rows, origRow0, origRow1)
 		}
 		// Move back up ('K') -> original order restored.
 		m.Update(pressRune('K'))
 		rows = m.Draft().Layout.Rows
-		if rows[0].Left[0] != "status" {
-			t.Fatalf("expected 'K' to move row back up, got rows=%+v", rows)
+		if len(rows) < 2 || !reflect.DeepEqual(rows[0], origRow0) || !reflect.DeepEqual(rows[1], origRow1) {
+			t.Fatalf("expected 'K' to restore original order, got rows=%+v", rows)
 		}
 	})
 

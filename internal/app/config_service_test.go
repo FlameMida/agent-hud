@@ -61,8 +61,16 @@ func TestConfigServiceGetDefaultThemeAndLayoutWithoutPollutingExplicitMask(t *te
 	if err != nil {
 		t.Fatalf("Get(layout.path.style) failed: %v", err)
 	}
-	if pathStyle != "fish" {
-		t.Fatalf("Get(layout.path.style) = %q, want \"fish\"", pathStyle)
+	if pathStyle != "full" {
+		t.Fatalf("Get(layout.path.style) = %q, want \"full\"", pathStyle)
+	}
+
+	costEnabled, err := svc.Get("", "cost.enabled")
+	if err != nil {
+		t.Fatalf("Get(cost.enabled) failed: %v", err)
+	}
+	if costEnabled != "false" {
+		t.Fatalf("Get(cost.enabled) = %q, want \"false\"", costEnabled)
 	}
 
 	// Verify underlying LoadEffective profile is NOT polluted with explicit override flags.

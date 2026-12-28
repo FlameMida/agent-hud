@@ -85,6 +85,7 @@ func TestTwoColumnRightAlignFallsBackOnNarrowTerminal(t *testing.T) {
 			Left: []string{"tools", "agents", "tasks"},
 		},
 	}
+	prof.ExplicitWideRows = true
 	prof.Layout.Narrow = config.NarrowSpec{
 		Breakpoint: 100,
 	}
@@ -153,6 +154,7 @@ func TestRenderSpeedWideCompactASCIIAndEstimatedCostPrefix(t *testing.T) {
 		prof.Layout.Rows = []config.RowSpec{
 			{Left: []string{"speed", "cost"}},
 		}
+		prof.ExplicitWideRows = true
 		prof.Layout.Narrow = config.NarrowSpec{Breakpoint: breakpoint}
 		prof.Theme.Icons = icons
 		return prof
