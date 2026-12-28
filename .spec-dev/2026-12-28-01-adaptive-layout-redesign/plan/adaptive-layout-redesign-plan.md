@@ -505,3 +505,7 @@
 ---
 
 ## 执行记录
+
+- **隔离工作区**：`/Users/maverick/workspace/agent-hud/.worktrees/plan/2026-12-28-01-adaptive-layout-redesign`
+- **分支**：`plan/2026-12-28-01-adaptive-layout-redesign`（起点 `9f93ffd`）
+- **环境**：`go1.27.5 darwin/arm64`、`node v26.8.2`（无额外 npm 安装依赖）
