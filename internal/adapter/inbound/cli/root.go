@@ -58,7 +58,7 @@ const (
 )
 
 // Version is overridden at build time via -ldflags.
-var Version = "2.0.2"
+var Version = "2.1.0"
 
 // Deps holds explicitly injected use cases for the CLI inbound adapter.
 type Deps struct {

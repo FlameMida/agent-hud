@@ -1,4 +1,4 @@
-VERSION ?= 2.0.2
+VERSION ?= 2.1.0
 LDFLAGS := -s -w -X github.com/FlameMida/agent-hud/internal/adapter/inbound/cli.Version=$(VERSION)
 DIST_DIR := dist
 

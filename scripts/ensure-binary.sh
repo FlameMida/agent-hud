@@ -11,7 +11,7 @@ set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 REPO_ROOT="${AGENT_HUD_REPO_ROOT:-$(dirname -- "$SCRIPT_DIR")}"
-VERSION="${AGENT_HUD_VERSION:-2.0.2}"
+VERSION="${AGENT_HUD_VERSION:-2.1.0}"
 
 # Strict fail-closed AGENT_HUD_DATA_DIR validation (preserving trailing spaces, never falling back to $HOME).
 validate_abs_posix_dir() {
@@ -135,6 +135,10 @@ lookup_builtin_sha256() {
     "2.0.2:darwin:arm64") echo "ee14f5a0006d8d8de03c4de3bedaf81d06ae7c5d2da4cd092732f7c7268af4c3" ;;
     "2.0.2:linux:amd64") echo "d69171b8664def7edd06f128bec43f4fe54a67fa35540ee1f61effee432b43ac" ;;
     "2.0.2:linux:arm64") echo "9e1e90b40facedd9356af0731322d93c5a26d02b897333281685ca1b2085a1d8" ;;
+    "2.1.0:darwin:amd64") echo "2851d263b817ef02f36f7c566412a56f5f383a3c46f1d20f843d450689a9fe85" ;;
+    "2.1.0:darwin:arm64") echo "59c05883df5cd29fdb9b070249ae230dbef78c6a079b2b313489fe50d48d814d" ;;
+    "2.1.0:linux:amd64") echo "39f80f27a8a4b036daba04797a6bac49ceb08b61133b7f07b9fc1ac59fca1d18" ;;
+    "2.1.0:linux:arm64") echo "988be9053cd139c97bd4bdc6f70a6ec0c04c18b392bd17b0f4c6dda840de4edd" ;;
     *) echo "" ;;
   esac
 }
@@ -162,6 +166,10 @@ lookup_builtin_archive_sha256() {
     "2.0.2:darwin:arm64") echo "40cc30e31116142ea515858ea5e058de63f845fe24c6c9efe43cabcbe483e72f" ;;
     "2.0.2:linux:amd64") echo "dfd5d4dd2e259c90802678921bd924b1f12072b0dba7b325541fdedb565036aa" ;;
     "2.0.2:linux:arm64") echo "19bc74a55d5fc62ad0d724014b48b0bbe4b7e7fa8646c77b474e89c7c0ddf68f" ;;
+    "2.1.0:darwin:amd64") echo "3fd93b3b43648eaa2181abdc2033fa7ebffd7a7476354cbec61ca9ddfe3e5954" ;;
+    "2.1.0:darwin:arm64") echo "e525b14299419240f97b7d686b14deb78df39efb78cbedf85db24e8305027ba2" ;;
+    "2.1.0:linux:amd64") echo "c42481289519508beae95ad9850ddbae1f2211a21cab99fc77e4dead9a0dfd12" ;;
+    "2.1.0:linux:arm64") echo "9c238e53e779ae1e751ae6296f5c397559c052c32e10c6f9038997b63de76f6f" ;;
     *) echo "" ;;
   esac
 }
