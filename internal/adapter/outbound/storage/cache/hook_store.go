@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
@@ -50,6 +51,7 @@ func effectiveHookLockWaitBudget() time.Duration {
 type HookEventStore struct {
 	cacheDir string
 	hooksDir string
+	locks    [32]sync.Mutex
 }
 
 // NewHookEventStore creates a HookEventStore rooted at <cacheDir>/hooks.
@@ -92,6 +94,9 @@ func (s *HookEventStore) Apply(event port.HookEvent, now time.Time) error {
 	}
 
 	sidecar := s.sidecarPath(host, sid)
+	mu := stripeMutex(&s.locks, sidecar)
+	mu.Lock()
+	defer mu.Unlock()
 	unlock, err := paths.AcquireFileLock(sidecar+".lock", hookLockStaleAge, effectiveHookLockWaitBudget())
 	if err != nil {
 		// Non-blocking contract: drop update on lock contention rather than stalling host.

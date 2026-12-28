@@ -79,36 +79,63 @@ func parseLockPID(token string) (int, bool) {
 }
 
 func removeLockIfUnchanged(lockPath, expectedToken string, expectedInfo os.FileInfo) (bool, error) {
-	curInfo, err := os.Lstat(lockPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+	const retryBudget = 50 * time.Millisecond
+	deadline := time.Now().Add(retryBudget)
+	retrySleep := time.Millisecond
+
+	for {
+		curInfo, err := os.Lstat(lockPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return false, nil
+			}
+			if isTransientLockCreateErr(err) && time.Now().Before(deadline) {
+				time.Sleep(retrySleep)
+				if retrySleep < 5*time.Millisecond {
+					retrySleep *= 2
+				}
+				continue
+			}
+			return false, err
+		}
+		if curInfo.Mode()&os.ModeSymlink != 0 {
 			return false, nil
 		}
-		return false, err
-	}
-	if curInfo.Mode()&os.ModeSymlink != 0 {
-		return false, nil
-	}
-	if expectedInfo != nil && !os.SameFile(expectedInfo, curInfo) {
-		return false, nil
-	}
-	curRaw, err := os.ReadFile(lockPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if expectedInfo != nil && !os.SameFile(expectedInfo, curInfo) {
 			return false, nil
 		}
-		return false, err
-	}
-	if string(curRaw) != expectedToken {
-		return false, nil
-	}
-	if err := os.Remove(lockPath); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		curRaw, err := os.ReadFile(lockPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return false, nil
+			}
+			if isTransientLockCreateErr(err) && time.Now().Before(deadline) {
+				time.Sleep(retrySleep)
+				if retrySleep < 5*time.Millisecond {
+					retrySleep *= 2
+				}
+				continue
+			}
+			return false, err
+		}
+		if string(curRaw) != expectedToken {
 			return false, nil
 		}
-		return false, err
+		if err := os.Remove(lockPath); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return false, nil
+			}
+			if isTransientLockCreateErr(err) && time.Now().Before(deadline) {
+				time.Sleep(retrySleep)
+				if retrySleep < 5*time.Millisecond {
+					retrySleep *= 2
+				}
+				continue
+			}
+			return false, err
+		}
+		return true, nil
 	}
-	return true, nil
 }
 
 func envVal(env map[string]string, key string) string {

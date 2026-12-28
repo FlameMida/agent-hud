@@ -107,3 +107,43 @@ func TestHookStoreConcurrentProcessesNoLostUpdatesAndTombstonePreventsResurrecti
 		}
 	}
 }
+
+func TestHookStoreHighContentionSameSessionPreservesAllUpdates(t *testing.T) {
+	cacheDir := t.TempDir()
+	store := cache.NewHookEventStore(cacheDir)
+	now := time.Unix(1797161000, 0)
+
+	const workers = 16
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 1; i <= workers; i++ {
+		wg.Add(1)
+		id := fmt.Sprintf("burst-tool-%d", i)
+		go func(idx int, toolID string) {
+			defer wg.Done()
+			<-start
+			ev := port.HookEvent{
+				HostID:          "claude",
+				SessionID:       "sess-burst",
+				Event:           "post-tool",
+				TimestampUnixMs: now.UnixMilli() + int64(idx*5),
+				ToolID:          toolID,
+				ToolName:        "Read",
+				Category:        "tool",
+			}
+			if err := store.Apply(ev, now); err != nil {
+				t.Errorf("Apply(%s) failed: %v", toolID, err)
+			}
+		}(i, id)
+	}
+	close(start)
+	wg.Wait()
+
+	st, ok := store.LoadFresh("claude", "sess-burst", now.Add(time.Second))
+	if !ok {
+		t.Fatalf("LoadFresh returned ok=false")
+	}
+	if st.ToolsCompleted != workers {
+		t.Fatalf("ToolsCompleted = %d, want %d (dropped concurrent hook updates)", st.ToolsCompleted, workers)
+	}
+}
