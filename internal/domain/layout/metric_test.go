@@ -59,8 +59,8 @@ func TestContextMetricOrthogonalFormatsAndMissingDenominatorFallback(t *testing.
 		}
 		node := layout.FormatMetric(ctxRatio, spec, false, false)
 		got := node.String()
-		if got != "█░░░░░░░░░ 10% (100k/1M)" {
-			t.Errorf("context both+bar = %q, want %q", got, "█░░░░░░░░░ 10% (100k/1M)")
+		if got != "█░░░░░░░░░ 10% 100k/1M" {
+			t.Errorf("context both+bar = %q, want %q", got, "█░░░░░░░░░ 10% 100k/1M")
 		}
 		spans := node.ApplyRole(layout.RoleOK)
 		if len(spans) < 2 || spans[0].Kind != layout.SpanBar || spans[1].Kind != layout.SpanBar {
@@ -135,8 +135,8 @@ func TestContextMetricUsedUnknownAndPctOnlyFormats(t *testing.T) {
 	barFrac := config.MetricDisplaySpec{ValueFormat: "fraction", BarStyle: "bar", BarWidth: 10}
 	barPct := config.MetricDisplaySpec{ValueFormat: "percent", BarStyle: "bar", BarWidth: 10}
 
-	if got := layout.FormatMetric(unknownWithLimit, barBoth, false, false).String(); got != "░░░░░░░░░░ ? (?/200k)" {
-		t.Errorf("unknown both wide = %q, want %q", got, "░░░░░░░░░░ ? (?/200k)")
+	if got := layout.FormatMetric(unknownWithLimit, barBoth, false, false).String(); got != "░░░░░░░░░░ ? ?/200k" {
+		t.Errorf("unknown both wide = %q, want %q", got, "░░░░░░░░░░ ? ?/200k")
 	}
 	if got := layout.FormatMetric(unknownWithLimit, barBoth, true, false).String(); got != "░░░░░ ?" {
 		t.Errorf("unknown both narrow = %q, want %q", got, "░░░░░ ?")
@@ -156,7 +156,7 @@ func TestContextMetricUsedUnknownAndPctOnlyFormats(t *testing.T) {
 	if got := layout.FormatMetric(pctOnlyUnknownUsed, barFrac, false, false).String(); got != "█████░░░░░ 45%" {
 		t.Errorf("pct-only unknown used (fraction) = %q, want %q", got, "█████░░░░░ 45%")
 	}
-	if got := layout.FormatMetric(explicitZero, barBoth, false, false).String(); got != "░░░░░░░░░░ 0% (0/200k)" {
-		t.Errorf("explicit zero (both) = %q, want %q", got, "░░░░░░░░░░ 0% (0/200k)")
+	if got := layout.FormatMetric(explicitZero, barBoth, false, false).String(); got != "░░░░░░░░░░ 0% 0/200k" {
+		t.Errorf("explicit zero (both) = %q, want %q", got, "░░░░░░░░░░ 0% 0/200k")
 	}
 }

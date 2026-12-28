@@ -239,7 +239,7 @@
   - `renderSandbox(rc renderCtx) (SegmentNode, bool)`、`renderQuotaSlot(slot string, rc renderCtx) (SegmentNode, bool)`
   - 更新后的 `(*Builder).Build`（纯 `LayoutIR` 产出，含完整宽度矩阵守卫）与 T03 基础静态 `sampleState`
 
-- [ ] **步骤 1：写失败测试**（新建 `internal/domain/layout/adaptive_layout_ir_test.go`，严格纯领域零 `adapter` 导入）
+- [x] **步骤 1：写失败测试**（新建 `internal/domain/layout/adaptive_layout_ir_test.go`，严格纯领域零 `adapter` 导入）
   - `TestFourPresetsWideNarrowTinyMatrixAndUnisegWidth`（覆盖 A20 + P1-08 + F06 + Scenarios `80 列与 Claude 76 列窄屏切换独立多行布局且按原型逐预设逐状态保必保核心`、`极窄 60..75 列与 1..45 列渐进降级零超宽零悬空`）：遍历 `full`/`compact`/`minimal`/`zen` × 订阅/3P API × 运行中/空闲态 × `1, 2, 4, 8, 12, 16, 19, 20, 21, 22, 23, 24, 45, 60, 64, 75, 76, 79, 80, 81, 99, 100, 109, 110, 111, 120` 列（含 Claude `HostWidth=76` 标准样例、中/英文、运行中/空闲/待确认），严格按 `final-hud-v8/index.html` 逐预设逐状态真值表断言必保核心与行数（含 `full` 无配额空闲态窄屏为 **3 行**、运行中 4–5 行；`full` 80/76 标准样例保努力度、路径不压缩、Git `[+2 !3 ↑1]`、`420k/1M`、倒计时、`avg`；`compact` 窄屏双族保 `cache·speedShort`/`quota:primary` 与 `活动或mcp`/`quota:secondary`，单族保 `quota:primary | speedShort`，无配额运行中保 `cache·tokShort | sandbox+speed`、无配额空闲 2 行；`minimal` 窄屏仅保 Row 1 `[status, model | ctx]` + Row 2 `[path, git | quota:primary 去倒计时 或 cost/duration]`；`zen` 仅保模型与 ctx），`<76` 启用极窄档，所有行按 `uniseg`（`⚡`=2 列）严格 `<= HostWidth`、零悬空分隔符。
   - `TestSandboxBeforeSpeedAndHideResurrectionGuard`（覆盖 A05 + Scenario `Agy 与 Codex 底行右展示沙箱于速率前，隐藏与老配置兼容无回弹`）：验证默认 `full` 底行右 `sandbox + speed`、老自定义仅 `environment` 仍输出沙箱、同时声明 `environment`+`sandbox` 且窄屏 `hideSegments:["sandbox"]` 时沙箱不复活。
   - `TestThirdPartyAPIPromotesTokensOnlyOnBuiltinPresets`（覆盖 A03 + P1-02 + Scenario `Claude 3P API 与 Agy BYOM 自动填充 Row 2 右侧 Token 明细且尊重显式行`）：验证内置 `full` 无配额时宽屏 Row 2 右升 `tokens (in↑ out↓)`；`ExplicitWideRows=true` 即使行内容与预设相同也不改写；显式 `layout.rows` 含 `custom:project` 且提供 `state.Custom["project"] = "core"` 时 80 列正常渲染该自定义段。
@@ -248,26 +248,31 @@
   - `TestCompactGroupSeparatorWidthTruncationAndFlowBoundary`（覆盖 P1-R3）：验证 3 个紧凑段精确计 2 个 3 列淡点分隔符（而非 2 个 2 列主分隔符）、`truncateSegmentToBudget` 截断后保留 `CompactGroup`、`flow` 模式左右边界使用 `mainSep`、Agy 窄屏 `mcp/agents/tasks` 与 `compact` `cache/speed` 正确分组、首/中段隐藏无悬空 `" · "`、显式 `theme.separator` 保留。
   - `TestSpeedZeroHUDTTFTAndCostDisabledKeepsGitStashDollar`（覆盖 P2-03 + Scenario `四宿主状态栏速率格式一致` IR 层）：验证 `Speed` 含 `TTFTMs=310` 时 IR 文本不含 `TTFT` 且为 `⚡ 74 tok/s · avg 62`；`CostEnabled()==false` 时 IR 不含 `ID=="cost"` 段但 Git `Stashed:2` 仍输出 `$2`；`CostEnabled()==true` 覆盖 `$`/`¥`/`both`。
 
-- [ ] **步骤 2：确认有效红**（以下三条红测命令**分别独立执行**，严禁 `&&` 短路，关闭 R9-08）
+- [x] **步骤 2：确认有效红**（以下三条红测命令**分别独立执行**，严禁 `&&` 短路，关闭 R9-08）
   - 命令 A：`go test -v -count=1 -run "TestFourPresetsWideNarrowTinyMatrixAndUnisegWidth|TestSandboxBeforeSpeedAndHideResurrectionGuard|TestThirdPartyAPIPromotesTokensOnlyOnBuiltinPresets|TestStatusSilentUnlessConfirmAndEmptyFrame|TestCompactGroupSeparatorWidthTruncationAndFlowBoundary|TestSpeedZeroHUDTTFTAndCostDisabledKeepsGitStashDollar" ./internal/domain/layout`
   - 命令 B：`go test -v -count=1 -run TestMCPSilentStatusEmptyFrame ./internal/adapter/inbound/mcp`
   - 命令 C：`go test -v -count=1 -run TestRenderFallbackSilentStatusEmptyFrame ./internal/app`
   预期：命令 A、B、C 均独立返回非零失败（旧窄屏强开 `stripDetails`、仍出 `⚙ WORKING`/`● READY` 致纯 `status` 布局非空、仍出 HUD `TTFT`、`CompactGroup`/`InterSegmentSeparator` 尚未存在）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 按文件清单更新 `ir.go`、`metric.go`、`segments.go`、`builder.go`、`preview_service.go`（基础静态样例）、5 语 JSON，并完成 T03 既有测试迁移矩阵全部 9 处更新（含 `mcp/phase3_mcp_parity_test.go:379-479`、`i18n/translator_test.go:76-85,113-122,381-382` 与 `cli/review_fixes_test.go:91-100`）。
 
-- [ ] **步骤 4：确认绿并跑无过滤受影响包全测与快检**
+- [x] **步骤 4：确认绿并跑无过滤受影响包全测与快检**
   运行：`go test -race -count=1 ./internal/domain/... ./internal/adapter/outbound/i18n ./internal/adapter/outbound/emitter/ansi ./internal/app ./internal/adapter/inbound/mcp ./internal/adapter/inbound/cli` 和 `go vet ./... && go test -count=1 -run '^TestASTArchitectureBoundaries$' ./internal`
   预期：全部受影响包（含 `internal/adapter/inbound/mcp`）**无过滤全量通过**，彻底消除过滤假绿，领域层零违规导入。
 
-- [ ] **步骤 5：还原自查**
+- [x] **步骤 5：还原自查**
   运行 `go run ./cmd/agent-hud preview --host claude --width 120`、`--width 80`、`--host pi`、`--host codex --width 120`、`--width 80`，对照 `spec/assets/final-hud-v8/index.html` 核对材质 3 进度条、无 `⚙ WORKING`、默认关计费、`sandbox` 位置与 76/80 列不超宽（组内淡点 `" · "` 的 ANSI / Codex `UiTree` 真实发射在 T06 闭环并目视核验）。
 
-- [ ] **步骤 6：提交**
+- [x] **步骤 6：提交**
   `git commit -m "feat(T03): implement adaptive state layout matrix, unified compact-group separator, silent status, and sandbox"`
 
 红转绿记录：
+- 独立红测 A（`internal/domain/layout`）：6 个测试全部在目标断言失败（`w=1/2` L5a/L5c 删空产生空行、`sandbox` 未输出且 `environment` 重复输出、3P API 未将 `tokens` 升至 Row 2 右、`working`/`ready` 仍渲染 `status` 且 `confirm` 携带 `AUTO`、`InterSegmentSeparator` 返回 `"  "` 而非 `" · "`、`CostEnabled()==false` 仍输出 `cost`、HUD `speed` 泄露 `TTFT` 且缺 `⚡ 74 tok/s · avg 62`）。
+- 独立红测 B（`internal/adapter/inbound/mcp`）：`TestMCPSilentStatusEmptyFrame` 确认 `confirm` 非空后，在 `working` 下断言失败（返回 `{"type":"row",...}` 而非合法 `"null"`）。
+- 独立红测 C（`internal/app`）：`TestRenderFallbackSilentStatusEmptyFrame` 确认冷启动 0 读盘后，在预热 `[["status"]]` 静默回退下失败（返回非空 `{"type":"row",...}` 而非 `"null"`）。
+- 转绿验证：9 个 Go 受影响包（`./internal/domain/...`、`i18n`、`emitter/ansi`、`app`、`mcp`）`-race` 363/363 全绿，`cli` 175 通过（仅 2 个 `main` `9f93ffd` 既有 2.1.0 版本夹具失败），`go vet ./...` 与 `TestASTArchitectureBoundaries` 通过。
+- 还原自查：运行 `agent-hud preview` 对照 `final-hud-v8/index.html` 核验了 `claude`（120/80/76）、`pi`（120/80）、`codex`（120/80）、`agy`（120/80）共 9 屏；发现并修正 `preview_service.go` 静态样例携带 `Agents.Roles` 导致 Agy 120 Row 3 溢出触发 L4 剥离倒计时的问题；修正后材质 3 进度条、无 `⚙ WORKING`、默认关计费、`sandbox` 位于 `speed` 前、Claude 76 列不压缩路径/Git/ctx 全部吻合（Agy 配额跨行对齐留 T04、具名 MCP 留 T05、双发射器组内 `" · "` 留 T06）。
 
 ---
 
@@ -521,3 +526,5 @@
 - **T01 记录**：
   - **起点既有失败**（已在 `main` 基线 `9f93ffd` 复跑确认）：`internal/adapter/inbound/cli` 下 `TestCLIDoctor_ZeroNetworkUpdateSummaryAndManagedPathStatus` 与 `TestCLIUpdate_MutualExclusionAndE2ESilentUpdate` 因主分支版本已升至 `2.1.0` 而用例硬编码 `2.0.3`/`2.0.2` 在分支起点即失败，本次未改动。
   - **小偏差**：① `internal/adapter/inbound/cli/pi_render_cli_test.go` 原以 `--width 100` 测宽屏工具名 `bash`，因窄屏断点升至 `110` 同步调为 `120`；② `internal/app/phase3_app_test.go:446`（`TestPreviewServiceWorkspaceInvalidParityAndCLIThemePrecedence`）因新 `full` 预设将 `context` 移至 Row 2、在仅 2 行 HUD 叠 Notice 时被垂直预算替换，改验两路共有的全局 `nord` `project` 色 `#8fbcbb`（`38;2;143;188;187`）与显式 `model` 色 `#FF5500`；③ `internal/domain/config/phase3_config_test.go`、`internal/app/config_service_test.go` 与 `internal/adapter/outbound/emitter/ansi/emitter_test.go:64` 同步新默认分隔符/路径风格与 `ExplicitWideRows=true`。
+- **T03 记录**：
+  - **小偏差**：① 顺带迁移了两处因静默状态和默认关计费受影响的既有预览用例（`internal/adapter/inbound/cli/config_lifecycle_cli_test.go:445-548` 改用 `cost.enabled: true` + `hud.cache` 外部语言包检验中文基线与密钥脱敏；`internal/app/preview_draft_and_inspect_test.go:57` 为草稿 `Cost` 显式置 `Enabled: true`）；② `internal/domain/layout/phase3_layout_test.go:625` 先同步去括号 `" 0m"`（T04 升级为 `"<1m"`）；③ `buildSingleRow` L5a/L5c 删空所有非核心段时直接返回 `false` 折叠空行，防止极端 `w=1/2` 产出空 `RowNode`；④ 还原自查发现并移除了 `preview_service.go` 静态样例中多余的 `Agents.Roles`，对齐 `final-hud-v8`。

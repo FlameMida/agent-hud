@@ -49,7 +49,7 @@ func formatMetricEx(ratio hud.MetricRatio, spec config.MetricDisplaySpec, compac
 	if barStyle != "none" {
 		cells := spec.BarWidth
 		if cells <= 0 {
-			cells = 10
+			cells = 8
 		}
 		if compactBars {
 			narrowCells := spec.NarrowBarWidth
@@ -121,12 +121,12 @@ func formatMetricEx(ratio hud.MetricRatio, spec config.MetricDisplaySpec, compac
 		if unknownState {
 			node.ValueText = "?"
 			if hasLimit && !omitExtra {
-				node.ExtraText = "(?/" + FormatCompactCount(ratio.Limit) + ")"
+				node.ExtraText = "?/" + FormatCompactCount(ratio.Limit)
 			}
 		} else if hasFrac {
 			node.ValueText = pctStr
 			if !omitExtra {
-				node.ExtraText = "(" + fracStr + ")"
+				node.ExtraText = fracStr
 			}
 		} else if hasPct {
 			node.ValueText = pctStr

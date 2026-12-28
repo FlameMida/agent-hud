@@ -140,7 +140,8 @@ func TestRenderServiceRealWidthPiSlotAndRenderFallbackZeroDiskZeroAppLock(t *tes
 		"context_window": {"context_window_size": 200000, "used_percentage": 40}
 	}`)
 
-	// 1. Real width parity: Claude COLUMNS=104 vs WidthOverride=100 must match geometry (top=0, padL=2, <=98 <= 100).
+	// 1. Real width parity: Claude COLUMNS=104 vs WidthOverride=100 (<110 narrow -> top=0, padL=1, w<=99 <= 100),
+	//    and wide COLUMNS=124 (120 >= 110 -> padL=2, w<=118 <= 120).
 	resCols, err := svc.RenderWithMeta(ctx, port.RenderRequest{
 		HostID:       "claude",
 		RawStdin:     claudeStdin,
@@ -169,12 +170,32 @@ func TestRenderServiceRealWidthPiSlotAndRenderFallbackZeroDiskZeroAppLock(t *tes
 	if len(lines100) < 1 || lines100[0] == "" {
 		t.Fatalf("expected default paddingTop=0 content on first line without leading blank, got lines=%q", lines100)
 	}
-	if !strings.HasPrefix(lines100[0], "  ") {
-		t.Fatalf("expected 2-space left indent, got %q", lines100[0])
+	if !strings.HasPrefix(lines100[0], " ") || strings.HasPrefix(lines100[0], "  ") {
+		t.Fatalf("expected 1-space narrow left indent at 100 cols (<110), got %q", lines100[0])
 	}
 	for _, l := range lines100 {
-		if w := uniseg.StringWidth(l); w > 98 {
-			t.Fatalf("line width %d > 98 (100 - padR=2): %q", w, l)
+		if w := uniseg.StringWidth(l); w > 99 {
+			t.Fatalf("line width %d > 99 (100 - padR=1): %q", w, l)
+		}
+	}
+
+	resWide120, err := svc.RenderWithMeta(ctx, port.RenderRequest{
+		HostID:       "claude",
+		RawStdin:     claudeStdin,
+		Env:          map[string]string{"COLUMNS": "124"},
+		SkipSnapshot: true,
+		ReadOnly:     true,
+	})
+	if err != nil || !resWide120.EmitSucceeded {
+		t.Fatalf("Render COLUMNS=124 failed: err=%v emitOK=%v", err, resWide120.EmitSucceeded)
+	}
+	lines120 := strings.Split(strings.TrimSuffix(stripPhase3ANSI(string(resWide120.Output)), "\n"), "\n")
+	if len(lines120) < 1 || !strings.HasPrefix(lines120[0], "  ") {
+		t.Fatalf("expected 2-space wide left indent at 120 cols (>=110), got %q", lines120)
+	}
+	for _, l := range lines120 {
+		if w := uniseg.StringWidth(l); w > 118 {
+			t.Fatalf("wide line width %d > 118 (120 - padR=2): %q", w, l)
 		}
 	}
 

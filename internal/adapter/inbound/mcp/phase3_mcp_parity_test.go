@@ -24,10 +24,10 @@ import (
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
-func buildCodexReadJSONRPC(t *testing.T, id int, threadID string, hasCWD bool, cwd string, model string) []byte {
+func buildCodexReadJSONRPCWithAgentState(t *testing.T, id int, threadID string, hasCWD bool, cwd string, model string, agentState string) []byte {
 	t.Helper()
 	thread := map[string]any{
-		"agent": map[string]any{"state": "working"},
+		"agent": map[string]any{"state": agentState},
 		"model": map[string]any{"id": model, "display_name": model, "provider": "openai"},
 		"usage": map[string]any{"context": map[string]any{"context_window_size": 200000, "used_tokens": 10000, "used_percentage": 5}},
 	}
@@ -58,6 +58,10 @@ func buildCodexReadJSONRPC(t *testing.T, id int, threadID string, hasCWD bool, c
 		t.Fatalf("marshal rpc: %v", err)
 	}
 	return b
+}
+
+func buildCodexReadJSONRPC(t *testing.T, id int, threadID string, hasCWD bool, cwd string, model string) []byte {
+	return buildCodexReadJSONRPCWithAgentState(t, id, threadID, hasCWD, cwd, model, "working")
 }
 
 func extractReadResultText(t *testing.T, rawResp []byte) string {
@@ -433,21 +437,21 @@ func TestMCPMissingWorkspaceIsolationUnderNonEmptyBaseEnvPWDAndCustomNoLeak(t *t
 			RenderTimeout: 2 * time.Second,
 		})
 
-		// Missing workspace.cwd -> effEnv MUST NOT have PWD, req.CWD == "", snapshot NoWorkspace == true, output English ("ctx", NOT Japanese "文脈").
-		respMissing := srv.HandleJSONRPC(context.Background(), buildCodexReadJSONRPC(t, 1, "thr-no-ws", false, "", "GPT-5.4"))
+		// Missing workspace.cwd -> effEnv MUST NOT have PWD, req.CWD == "", snapshot NoWorkspace == true, output English ("CONFIRM", NOT Japanese "承認待ち").
+		respMissing := srv.HandleJSONRPC(context.Background(), buildCodexReadJSONRPCWithAgentState(t, 1, "thr-no-ws", false, "", "GPT-5.4", "waiting"))
 		txtMissing := extractReadResultText(t, respMissing)
-		if strings.Contains(txtMissing, "文脈") {
+		if strings.Contains(txtMissing, "承認待ち") {
 			t.Fatalf("missing workspace.cwd read local .agent-hud.jsonc (ja): %s", txtMissing)
 		}
-		if !strings.Contains(txtMissing, "ctx") {
-			t.Fatalf("missing workspace.cwd expected global en 'ctx': %s", txtMissing)
+		if !strings.Contains(txtMissing, "CONFIRM") {
+			t.Fatalf("missing workspace.cwd expected global en 'CONFIRM': %s", txtMissing)
 		}
 
 		// Explicit workspace.cwd = "." -> DOES read wsDot ja!
-		respDot := srv.HandleJSONRPC(context.Background(), buildCodexReadJSONRPC(t, 2, "thr-dot", true, ".", "GPT-5.4"))
+		respDot := srv.HandleJSONRPC(context.Background(), buildCodexReadJSONRPCWithAgentState(t, 2, "thr-dot", true, ".", "GPT-5.4", "waiting"))
 		txtDot := extractReadResultText(t, respDot)
-		if !strings.Contains(txtDot, "文脈") {
-			t.Fatalf("explicit cwd='.' expected wsDot ja '文脈': %s", txtDot)
+		if !strings.Contains(txtDot, "承認待ち") {
+			t.Fatalf("explicit cwd='.' expected wsDot ja '承認待ち': %s", txtDot)
 		}
 
 		// Trailing space "/tmp/repo " vs "/tmp/repo" preserved verbatim in RenderRequest.CWD!

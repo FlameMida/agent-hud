@@ -48,7 +48,7 @@ func TestDecoupledHudLocaleWithCJKWidthAndExternalPackFallback(t *testing.T) {
 
 	state := hud.CanonicalState{
 		HostID: "claude",
-		Status: hud.AgentStatus{State: "working"},
+		Status: hud.AgentStatus{State: "confirm", PendingCount: 1},
 		Model:  hud.ModelInfo{DisplayName: "Opus 4.6"},
 		Context: hud.MetricRatio{
 			Used:     100_000,
@@ -76,13 +76,13 @@ func TestDecoupledHudLocaleWithCJKWidthAndExternalPackFallback(t *testing.T) {
 	cases := []struct {
 		hudLocale   string
 		wantCtx     string
-		wantTok     string
-		wantWorking string
+		wantCache   string
+		wantConfirm string
 	}{
-		{hudLocale: "en", wantCtx: "ctx", wantTok: "tok", wantWorking: "WORKING"},
-		{hudLocale: "ja", wantCtx: "文脈", wantTok: "トークン", wantWorking: "実行中"},
-		{hudLocale: "ko", wantCtx: "컨텍스트", wantTok: "토큰", wantWorking: "실행중"},
-		{hudLocale: "pt-BR", wantCtx: "contexto", wantTok: "tok", wantWorking: "WORKING"},
+		{hudLocale: "en", wantCtx: "ctx", wantCache: "cache", wantConfirm: "CONFIRM"},
+		{hudLocale: "ja", wantCtx: "ctx", wantCache: "キャッシュ", wantConfirm: "承認待ち"},
+		{hudLocale: "ko", wantCtx: "ctx", wantCache: "캐시", wantConfirm: "승인대기"},
+		{hudLocale: "pt-BR", wantCtx: "contexto", wantCache: "cache", wantConfirm: "CONFIRM"},
 	}
 
 	builder := layout.NewBuilder(tr)
@@ -114,11 +114,28 @@ func TestDecoupledHudLocaleWithCJKWidthAndExternalPackFallback(t *testing.T) {
 			if !strings.Contains(plain, tc.wantCtx) {
 				t.Errorf("hudLocale=%s: expected ctx label %q in output:\n%s", tc.hudLocale, tc.wantCtx, plain)
 			}
-			if !strings.Contains(plain, tc.wantTok) {
-				t.Errorf("hudLocale=%s: expected tok label %q in output:\n%s", tc.hudLocale, tc.wantTok, plain)
+			if !strings.Contains(plain, "142.5k") {
+				t.Errorf("hudLocale=%s: expected label-free token value 142.5k in output:\n%s", tc.hudLocale, plain)
 			}
-			if !strings.Contains(plain, tc.wantWorking) {
-				t.Errorf("hudLocale=%s: expected working label %q in output:\n%s", tc.hudLocale, tc.wantWorking, plain)
+			if !strings.Contains(plain, tc.wantCache) {
+				t.Errorf("hudLocale=%s: expected cache label %q in output:\n%s", tc.hudLocale, tc.wantCache, plain)
+			}
+			if !strings.Contains(plain, tc.wantConfirm) {
+				t.Errorf("hudLocale=%s: expected confirm label %q in output:\n%s", tc.hudLocale, tc.wantConfirm, plain)
+			}
+
+			// Verify working status stays silent in rendered HUD.
+			workingState := state
+			workingState.Status = hud.AgentStatus{State: "working"}
+			wOut, err := emitter.Emit(builder.Build(workingState, prof, 80), prof.EffectiveTheme(), 80)
+			if err != nil {
+				t.Fatalf("Emit working: %v", err)
+			}
+			wPlain := ansiRE.ReplaceAllString(string(wOut), "")
+			for _, noisy := range []string{"WORKING", "実行中", "실행중", "运行中"} {
+				if strings.Contains(wPlain, noisy) {
+					t.Errorf("hudLocale=%s: silent working status leaked %q:\n%s", tc.hudLocale, noisy, wPlain)
+				}
 			}
 
 			// 3. Every line visible width (with CJK double-wide chars) must be <= 80.
@@ -373,13 +390,13 @@ func TestMemoryOnlyTranslatorZeroWaitWhileCustomPackBlocks(t *testing.T) {
 	memRes := make(chan string, 1)
 	go func() {
 		memTr := memCap.MemoryOnlyView()
-		memRes <- memTr.Text("ja", "hud.ctx", nil) + "|" + memTr.HUD("en", "zh-CN", "hud.ctx", nil)
+		memRes <- memTr.Text("ja", "hud.ctx", nil) + "|" + memTr.HUD("en", "zh-CN", "hud.ctx", nil) + "|" + memTr.Text("ja", "hud.cache", nil) + "|" + memTr.HUD("en", "zh-CN", "hud.cache", nil)
 	}()
 
 	select {
 	case got := <-memRes:
-		if got != "文脈|上下文" {
-			t.Fatalf("MemoryOnlyView while custom blocked = %q, want %q", got, "文脈|上下文")
+		if got != "ctx|ctx|キャッシュ|缓存" {
+			t.Fatalf("MemoryOnlyView while custom blocked = %q, want %q", got, "ctx|ctx|キャッシュ|缓存")
 		}
 	case <-time.After(150 * time.Millisecond):
 		close(release)

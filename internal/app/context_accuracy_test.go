@@ -87,8 +87,8 @@ func TestAgyLiveRealTranscriptOverridesHostCompactionPctAndFallbackShowsPctOnly(
 		t.Fatalf("Render Scenario A failed: %v", err)
 	}
 	plainA := stripTestANSI(string(outA))
-	if !strings.Contains(plainA, "24% (250.3k/1M)") {
-		t.Fatalf("Agy with transcript MUST show real 24%% (250.3k/1M), got:\n%s", plainA)
+	if !strings.Contains(plainA, "24% 250.3k/1M") {
+		t.Fatalf("Agy with transcript MUST show real 24%% 250.3k/1M, got:\n%s", plainA)
 	}
 	if strings.Contains(plainA, "45%") || strings.Contains(plainA, "471") || strings.Contains(plainA, "472") {
 		t.Fatalf("Agy with transcript leaked bogus 45%%/472k: %s", plainA)
@@ -203,8 +203,8 @@ func TestAgyCurrentUsageDerivesPctInsteadOfHostCompactionPct(t *testing.T) {
 		t.Fatalf("Render Case A failed: %v", err)
 	}
 	plainA := stripTestANSI(string(outA))
-	if !strings.Contains(plainA, "28% (289.4k/1M)") {
-		t.Fatalf("Agy with current_usage MUST show 28%% (289.4k/1M), got:\n%s", plainA)
+	if !strings.Contains(plainA, "28% 289.4k/1M") {
+		t.Fatalf("Agy with current_usage MUST show 28%% 289.4k/1M, got:\n%s", plainA)
 	}
 	if strings.Contains(plainA, "61%") {
 		t.Fatalf("Agy with current_usage leaked compaction ceiling 61%%:\n%s", plainA)
@@ -258,8 +258,8 @@ func TestAgyCurrentUsageDerivesPctInsteadOfHostCompactionPct(t *testing.T) {
 		t.Fatalf("Render Case B failed: %v", err)
 	}
 	plainB := stripTestANSI(string(outB))
-	if !strings.Contains(plainB, "29% (289.4k/1M)") || strings.Contains(plainB, "61%") {
-		t.Fatalf("Agy zero-limit with CostResolver MUST recalculate to 29%% (289.4k/1M), got:\n%s", plainB)
+	if !strings.Contains(plainB, "29% 289.4k/1M") || strings.Contains(plainB, "61%") {
+		t.Fatalf("Agy zero-limit with CostResolver MUST recalculate to 29%% 289.4k/1M, got:\n%s", plainB)
 	}
 
 	// Case C: Same zero-limit payload WITHOUT CostResolver (transcript + applyContextWindowFallback only).
@@ -283,8 +283,8 @@ func TestAgyCurrentUsageDerivesPctInsteadOfHostCompactionPct(t *testing.T) {
 		t.Fatalf("Render Case C failed: %v", err)
 	}
 	plainC := stripTestANSI(string(outC))
-	if !strings.Contains(plainC, "29% (289.4k/1M)") || strings.Contains(plainC, "61%") {
-		t.Fatalf("Agy zero-limit without CostResolver MUST recalculate to 29%% (289.4k/1M), got:\n%s", plainC)
+	if !strings.Contains(plainC, "29% 289.4k/1M") || strings.Contains(plainC, "61%") {
+		t.Fatalf("Agy zero-limit without CostResolver MUST recalculate to 29%% 289.4k/1M, got:\n%s", plainC)
 	}
 
 	// Case D: Unknown model + context_window_size=0 + current_usage + used_percentage=61.0
@@ -383,8 +383,8 @@ func TestAgyProvisional512kStartupWindowResolvesToRealModelWindowImmediately(t *
 		t.Fatalf("Render Case A failed: %v", err)
 	}
 	plainA := stripTestANSI(string(outA))
-	if !strings.Contains(plainA, "24% (252k/1M)") || strings.Contains(plainA, "512k") || strings.Contains(plainA, "49%") {
-		t.Fatalf("Agy cold-start 512k with catalog MUST show 24%% (252k/1M), got:\n%s", plainA)
+	if !strings.Contains(plainA, "24% 252k/1M") || strings.Contains(plainA, "512k") || strings.Contains(plainA, "49%") {
+		t.Fatalf("Agy cold-start 512k with catalog MUST show 24%% 252k/1M, got:\n%s", plainA)
 	}
 	snap, ok := snapStore.LoadLatest("agy", "agy-cold-512k")
 	if !ok {
@@ -418,8 +418,8 @@ func TestAgyProvisional512kStartupWindowResolvesToRealModelWindowImmediately(t *
 		t.Fatalf("Render Case B failed: %v", err)
 	}
 	plainB := stripTestANSI(string(outB))
-	if !strings.Contains(plainB, "25% (252k/1M)") || strings.Contains(plainB, "512k") {
-		t.Fatalf("Agy cold-start 512k offline MUST expand via builtin to 25%% (252k/1M), got:\n%s", plainB)
+	if !strings.Contains(plainB, "25% 252k/1M") || strings.Contains(plainB, "512k") {
+		t.Fatalf("Agy cold-start 512k offline MUST expand via builtin to 25%% 252k/1M, got:\n%s", plainB)
 	}
 
 	// Case C: Offline without catalog for Claude model whose builtin fallback is 200k (< 512k) -> MUST NOT shrink 512k to 200k!
@@ -444,7 +444,7 @@ func TestAgyProvisional512kStartupWindowResolvesToRealModelWindowImmediately(t *
 		t.Fatalf("Render Case C failed: %v", err)
 	}
 	plainC := stripTestANSI(string(outC))
-	if !strings.Contains(plainC, "49% (252k/512k)") || strings.Contains(plainC, "200k") {
+	if !strings.Contains(plainC, "49% 252k/512k") || strings.Contains(plainC, "200k") {
 		t.Fatalf("Agy provisional 512k MUST NOT shrink to coarse 200k builtin, got:\n%s", plainC)
 	}
 
@@ -470,8 +470,8 @@ func TestAgyProvisional512kStartupWindowResolvesToRealModelWindowImmediately(t *
 		t.Fatalf("Render Case D failed: %v", err)
 	}
 	plainD := stripTestANSI(string(outD))
-	if !strings.Contains(plainD, "49% (252k/512k)") {
-		t.Fatalf("Agy unknown 512k model MUST preserve 49%% (252k/512k), got:\n%s", plainD)
+	if !strings.Contains(plainD, "49% 252k/512k") {
+		t.Fatalf("Agy unknown 512k model MUST preserve 49%% 252k/512k, got:\n%s", plainD)
 	}
 
 	// Case E: RenderService without CostResolver -> applyContextWindowFallback still expands provisional 512k to 1M.
@@ -495,8 +495,8 @@ func TestAgyProvisional512kStartupWindowResolvesToRealModelWindowImmediately(t *
 		t.Fatalf("Render Case E failed: %v", err)
 	}
 	plainE := stripTestANSI(string(outE))
-	if !strings.Contains(plainE, "25% (252k/1M)") || strings.Contains(plainE, "512k") {
-		t.Fatalf("Agy cold-start without CostResolver MUST expand provisional 512k to 25%% (252k/1M), got:\n%s", plainE)
+	if !strings.Contains(plainE, "25% 252k/1M") || strings.Contains(plainE, "512k") {
+		t.Fatalf("Agy cold-start without CostResolver MUST expand provisional 512k to 25%% 252k/1M, got:\n%s", plainE)
 	}
 }
 
@@ -550,8 +550,8 @@ func TestContextWindowOverrideRecalculatesHostPercentage(t *testing.T) {
 		t.Fatalf("Render failed: %v", err)
 	}
 	plain := stripTestANSI(string(out))
-	if !strings.Contains(plain, "10% (100k/1M)") {
-		t.Fatalf("contextWindow override failed to recalculate host percentage: want 10%% (100k/1M), got:\n%s", plain)
+	if !strings.Contains(plain, "10% 100k/1M") {
+		t.Fatalf("contextWindow override failed to recalculate host percentage: want 10%% 100k/1M, got:\n%s", plain)
 	}
 	if strings.Contains(plain, "50%") {
 		t.Fatalf("stale host 50%% leaked despite 1M override:\n%s", plain)
@@ -618,7 +618,7 @@ func TestTranscriptBuiltinLimitDoesNotBlockCatalogOrModelTag(t *testing.T) {
 		t.Fatalf("Render failed: %v", err)
 	}
 	plain := stripTestANSI(string(out))
-	if !strings.Contains(plain, "10% (100k/1M)") {
+	if !strings.Contains(plain, "10% 100k/1M") {
 		t.Fatalf("transcript builtin fallback blocked catalog 1M limit! got:\n%s", plain)
 	}
 }
@@ -679,8 +679,8 @@ func TestMinimalLayoutBackfillsContextForCodexAndClaudeAndPiUnknownRendersQuesti
 	if err != nil {
 		t.Fatalf("Codex minimal render failed: %v", err)
 	}
-	if plain := stripTestANSI(string(outCodex)); !strings.Contains(plain, "25% (64.6k/258.4k)") {
-		t.Fatalf("Codex minimal layout failed to backfill rollout context (want 25%% (64.6k/258.4k)), got:\n%s", plain)
+	if plain := stripTestANSI(string(outCodex)); !strings.Contains(plain, "25% 64.6k/258.4k") {
+		t.Fatalf("Codex minimal layout failed to backfill rollout context (want 25%% 64.6k/258.4k), got:\n%s", plain)
 	}
 
 	// 2. Claude minimal layout with context_window_size=200000 and null current_usage/used_percentage -> backfills 80k/200k = 40%.
@@ -699,8 +699,8 @@ func TestMinimalLayoutBackfillsContextForCodexAndClaudeAndPiUnknownRendersQuesti
 	if err != nil {
 		t.Fatalf("Claude minimal render failed: %v", err)
 	}
-	if plain := stripTestANSI(string(outClaude)); !strings.Contains(plain, "40% (80k/200k)") {
-		t.Fatalf("Claude minimal layout failed to backfill transcript context (want 40%% (80k/200k)), got:\n%s", plain)
+	if plain := stripTestANSI(string(outClaude)); !strings.Contains(plain, "40% 80k/200k") {
+		t.Fatalf("Claude minimal layout failed to backfill transcript context (want 40%% 80k/200k), got:\n%s", plain)
 	}
 
 	// 3. Pi post-compaction null context -> renders ? (?/200k), NOT 0% (0/200k).
@@ -715,11 +715,11 @@ func TestMinimalLayoutBackfillsContextForCodexAndClaudeAndPiUnknownRendersQuesti
 		t.Fatalf("Pi post-compaction render failed: %v", err)
 	}
 	plainPi := stripTestANSI(string(outPi))
-	if !strings.Contains(plainPi, "? (?/200k)") {
-		t.Fatalf("Pi post-compaction null context MUST render ? (?/200k), got:\n%s", plainPi)
+	if !strings.Contains(plainPi, "? ?/200k") {
+		t.Fatalf("Pi post-compaction null context MUST render ? ?/200k, got:\n%s", plainPi)
 	}
-	if strings.Contains(plainPi, "0% (0/200k)") {
-		t.Fatalf("Pi post-compaction null context wrongly rendered 0%% (0/200k):\n%s", plainPi)
+	if strings.Contains(plainPi, "0% 0/200k") {
+		t.Fatalf("Pi post-compaction null context wrongly rendered 0%% 0/200k:\n%s", plainPi)
 	}
 
 	// Keep hud import used for sanity check on LimitSource serialization round-trip.

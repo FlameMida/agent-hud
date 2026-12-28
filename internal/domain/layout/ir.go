@@ -94,8 +94,22 @@ func firstGraphemeWidth(s string) int {
 
 // SegmentNode represents a single rendered HUD module.
 type SegmentNode struct {
-	ID    string
-	Spans []Span
+	ID           string
+	Spans        []Span
+	CompactGroup string
+}
+
+// InterSegmentSeparator returns the single authoritative separator between two adjacent
+// segments on the same side of a row. Adjacent segments sharing a non-empty CompactGroup
+// use the muted dot separator (" · " in Unicode, " . " in ASCII); all other pairs use mainSep.
+func InterSegmentSeparator(prev, next SegmentNode, mainSep string, ascii bool) string {
+	if prev.CompactGroup != "" && prev.CompactGroup == next.CompactGroup {
+		if ascii {
+			return " . "
+		}
+		return " · "
+	}
+	return mainSep
 }
 
 // MetricNode represents the formatted output of a ratio/capacity metric.

@@ -55,6 +55,7 @@ func TestPreviewDraftZeroDiskWriteCoversAll18ModulesAndCustom(t *testing.T) {
 			},
 		},
 		Cost: config.CostSpec{
+			Enabled:    boolPtr(true),
 			Currency:   "$",
 			ShowDaily:  boolPtr(true),
 			ShowWeekly: boolPtr(true),

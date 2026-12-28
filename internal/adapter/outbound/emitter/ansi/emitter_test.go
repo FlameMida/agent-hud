@@ -285,7 +285,7 @@ func TestANSIRealBuilderMarginsSingleLineAndFiveLanguages80Col(t *testing.T) {
 		Cost:        &hud.CostInfo{SessionUSD: 0.48, HasSession: true},
 	}
 
-	// 1. Explicit single-row margin fixture at 100 cols: 0 top blank lines, 2-space left indent, width <= 98 <= 100, no trailing uncolored spaces.
+	// 1. Explicit single-row margin fixture at 100 cols (<110 narrow): 0 top blank lines, 1-space left indent, width <= 99 <= 100, no trailing uncolored spaces.
 	prof, _ := config.PresetProfile("full")
 	singleProf := config.CloneProfile(prof)
 	singleProf.Layout.Rows = []config.RowSpec{
@@ -302,14 +302,32 @@ func TestANSIRealBuilderMarginsSingleLineAndFiveLanguages80Col(t *testing.T) {
 		t.Fatalf("100 cols explicit single-row expected 1 content line without leading blank, got %d lines: %q", len(lines100), lines100)
 	}
 	plain100 := layout.SanitizeText(lines100[0])
-	if !strings.HasPrefix(plain100, "  ") {
-		t.Errorf("100 cols missing 2-space left margin: %q", plain100)
+	if !strings.HasPrefix(plain100, " ") || strings.HasPrefix(plain100, "  ") {
+		t.Errorf("100 cols expected 1-space narrow left margin (<110): %q", plain100)
 	}
 	if strings.HasSuffix(plain100, " ") {
 		t.Errorf("100 cols has uncolored trailing space: %q", plain100)
 	}
-	if w := layout.MeasureVisibleWidth(plain100); w > 98 {
-		t.Errorf("100 cols width %d > 98 (%q)", w, plain100)
+	if w := layout.MeasureVisibleWidth(plain100); w > 99 {
+		t.Errorf("100 cols width %d > 99 (%q)", w, plain100)
+	}
+
+	// Wide 120 cols (>=110) retains 2-space left indent and width <= 118.
+	ir120 := b.Build(state, singleProf, 120)
+	out120, err := em.Emit(ir120, singleProf.EffectiveTheme(), 120)
+	if err != nil {
+		t.Fatalf("Emit 120: %v", err)
+	}
+	lines120 := splitLinesNoTrailingNewline(out120)
+	if len(lines120) != 1 {
+		t.Fatalf("120 cols expected 1 content line, got %d", len(lines120))
+	}
+	plain120 := layout.SanitizeText(lines120[0])
+	if !strings.HasPrefix(plain120, "  ") {
+		t.Errorf("120 cols missing 2-space wide left margin: %q", plain120)
+	}
+	if w := layout.MeasureVisibleWidth(plain120); w > 118 {
+		t.Errorf("120 cols width %d > 118 (%q)", w, plain120)
 	}
 
 	// Explicit PaddingTop=1 still emits a leading blank line.
@@ -402,8 +420,8 @@ func TestANSIRealBuilderMarginsSingleLineAndFiveLanguages80Col(t *testing.T) {
 			}
 			for i, l := range lines80 {
 				pw := layout.MeasureVisibleWidth(layout.SanitizeText(l))
-				if pw > 78 {
-					t.Errorf("80-col loc=%s est=%v line %d width=%d > 78 (%q)", loc, est, i, pw, layout.SanitizeText(l))
+				if pw > 79 {
+					t.Errorf("80-col loc=%s est=%v line %d width=%d > 79 (%q)", loc, est, i, pw, layout.SanitizeText(l))
 				}
 			}
 			if !strings.Contains(layout.SanitizeText(lines80[4]), "tok/s") {

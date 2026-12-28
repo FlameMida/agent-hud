@@ -63,7 +63,7 @@ func TestLayoutPolishAgyQuotaGroupingNoDupEffortNarrow80AndMutedColor(t *testing
 		}
 	})
 
-	t.Run("Agy Gemini 5h+weekly grouped together and 3P 5h+weekly grouped together", func(t *testing.T) {
+	t.Run("Agy Gemini 5h+weekly on Row 2 and 3P 5h+weekly on Row 3 without parens", func(t *testing.T) {
 		prof, _ := config.PresetProfile("full")
 		prof.Locale = "zh-CN"
 		prof.Metrics.Modules = map[string]config.MetricDisplaySpec{
@@ -80,30 +80,23 @@ func TestLayoutPolishAgyQuotaGroupingNoDupEffortNarrow80AndMutedColor(t *testing
 		}
 		ir := b.Build(st, prof, 120)
 		rows := renderPlainRows(ir, 120)
-		if len(rows) < 2 {
-			t.Fatalf("expected 2 rows (Row 1 + Row 2 quotas), got %v", rows)
+		if len(rows) < 3 {
+			t.Fatalf("expected >= 3 rows (Row 1 + Row 2 Gemini + Row 3 3P), got %v", rows)
 		}
-		quotaRow := rows[1]
-		gIdx := strings.Index(quotaRow, "Gemini")
-		pIdx := strings.Index(quotaRow, "3P")
-		if gIdx < 0 || pIdx < 0 || gIdx >= pIdx {
-			t.Fatalf("expected Gemini group before 3P group, got: %q", quotaRow)
+		if !strings.Contains(rows[1], "Gemini") || !strings.Contains(rows[1], "8% 4h41m") || !strings.Contains(rows[1], "62% 4d") {
+			t.Fatalf("expected Gemini 5h (8%% 4h41m) and weekly (62%% 4d) on Row 2 without parens, got: %q", rows[1])
 		}
-		// Between Gemini and 3P should be both 8% (5h) and 62% (weekly) joined by "/", separated from 3P by double-space theme separator.
-		gemPart := quotaRow[gIdx:pIdx]
-		if !strings.Contains(gemPart, "8%") || !strings.Contains(gemPart, "62%") || !strings.Contains(gemPart, " / ") || !strings.HasSuffix(gemPart, "  ") {
-			t.Fatalf("expected Gemini 5h (8%%) / Gemini weekly (62%%) before separator '  ', got: %q", quotaRow)
+		if !strings.Contains(rows[2], "3P") || !strings.Contains(rows[2], "5小时") || !strings.Contains(rows[2], "7天") {
+			t.Fatalf("expected 3P 5小时 and 7天 on Row 3, got: %q", rows[2])
 		}
-		tpPart := quotaRow[pIdx:]
-		if !strings.Contains(tpPart, "5小时") || !strings.Contains(tpPart, "7天") || !strings.Contains(tpPart, " / ") {
-			t.Fatalf("expected 3P 5小时 / 7天 grouped with '/', got: %q", tpPart)
-		}
-		if gotW := layout.MeasureVisibleWidth(quotaRow); gotW > 120 {
-			t.Fatalf("expected grouped 4-bucket Agy quota row <= 120 cols, got %d: %q", gotW, quotaRow)
+		for i, r := range rows {
+			if gotW := layout.MeasureVisibleWidth(r); gotW > 120 {
+				t.Fatalf("expected Agy row %d <= 120 cols, got %d: %q", i, gotW, r)
+			}
 		}
 	})
 
-	t.Run("Claude/Pi/Codex 5h and 7d quotas are separated by /", func(t *testing.T) {
+	t.Run("Claude/Pi/Codex 5h and 7d quotas are separated by double space without parens", func(t *testing.T) {
 		prof, _ := config.PresetProfile("full")
 		prof.Locale = "en"
 		st := hud.CanonicalState{
@@ -118,14 +111,15 @@ func TestLayoutPolishAgyQuotaGroupingNoDupEffortNarrow80AndMutedColor(t *testing
 		if len(rows) < 2 {
 			t.Fatalf("expected 2 rows, got %v", rows)
 		}
-		if !strings.Contains(rows[1], "(3h12m) / 7d ") {
-			t.Fatalf("expected ' / ' between 5h and 7d quotas, got: %q", rows[1])
+		if !strings.Contains(rows[1], "3h12m  7d ") || strings.Contains(rows[1], "(3h12m)") {
+			t.Fatalf("expected '3h12m  7d ' without parens between 5h and 7d quotas, got: %q", rows[1])
 		}
 	})
 
 	t.Run("zh-CN full preset Narrow 80 Row 1 fits on a single right-aligned line without stacking", func(t *testing.T) {
 		prof, _ := config.PresetProfile("full")
 		prof.Locale = "zh-CN"
+		prof.Cost.Enabled = boolPtrT03(true)
 		st := hud.CanonicalState{
 			HostID: "claude",
 			Status: hud.AgentStatus{State: "working"},

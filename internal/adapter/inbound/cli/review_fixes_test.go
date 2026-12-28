@@ -88,15 +88,15 @@ func TestPreviewAndDoctorRespectConfigLocaleAndDecoupledHudLocale(t *testing.T) 
 		"PWD":             t.TempDir(),
 	}
 
-	// 1. preview --width 80 must pick up hudLocale="pt-BR" from config.jsonc -> "contexto" + fallback "tok".
+	// 1. preview --width 80 must pick up hudLocale="pt-BR" from config.jsonc -> "contexto" + English fallback "cache" (not zh-CN "缓存").
 	var pOut, pErr bytes.Buffer
 	pCode := cli.Run(context.Background(), []string{"preview", "--width", "80"}, strings.NewReader(""), &pOut, &pErr, env)
 	if pCode != 0 {
 		t.Fatalf("preview failed: %d stderr=%q", pCode, pErr.String())
 	}
 	plainPreview := stripANSI(pOut.String())
-	if !strings.Contains(plainPreview, "contexto") || !strings.Contains(plainPreview, "tok") {
-		t.Errorf("preview did not honor config.jsonc hudLocale=pt-BR:\n%s", plainPreview)
+	if !strings.Contains(plainPreview, "contexto") || !strings.Contains(plainPreview, "cache") || strings.Contains(plainPreview, "缓存") {
+		t.Errorf("preview did not honor config.jsonc hudLocale=pt-BR with English fallback:\n%s", plainPreview)
 	}
 
 	// 2. doctor must pick up locale="zh-CN" from config.jsonc -> Simplified Chinese title/summary.

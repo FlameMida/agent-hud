@@ -28,22 +28,22 @@ func (m multiLocaleStubTranslator) Text(locale, key string, _ map[string]any) st
 		},
 		"zh-CN": {
 			"hud.status.ready": "就绪", "hud.status.working": "运行中", "hud.status.confirm": "待确认",
-			"hud.ctx": "上下文", "hud.q5h": "5小时", "hud.q7d": "7天", "hud.cache": "缓存", "hud.tok": "令牌",
+			"hud.ctx": "ctx", "hud.q5h": "5h", "hud.q7d": "7d", "hud.cache": "缓存", "hud.tok": "令牌",
 			"hud.agents": "子代理", "hud.tasks": "任务", "hud.sandbox": "沙箱", "hud.today": "今日", "hud.week": "本周",
 		},
 		"zh-TW": {
 			"hud.status.ready": "就緒", "hud.status.working": "執行中", "hud.status.confirm": "待確認",
-			"hud.ctx": "上下文", "hud.q5h": "5小時", "hud.q7d": "7天", "hud.cache": "快取", "hud.tok": "權杖",
+			"hud.ctx": "ctx", "hud.q5h": "5h", "hud.q7d": "7d", "hud.cache": "快取", "hud.tok": "權杖",
 			"hud.agents": "子代理", "hud.tasks": "任務", "hud.sandbox": "沙箱", "hud.today": "今日", "hud.week": "本週",
 		},
 		"ja": {
 			"hud.status.ready": "待機", "hud.status.working": "実行中", "hud.status.confirm": "承認待ち",
-			"hud.ctx": "文脈", "hud.q5h": "5時間", "hud.q7d": "7日間", "hud.cache": "キャッシュ", "hud.tok": "トークン",
+			"hud.ctx": "ctx", "hud.q5h": "5h", "hud.q7d": "7d", "hud.cache": "キャッシュ", "hud.tok": "トークン",
 			"hud.agents": "サブ", "hud.tasks": "タスク", "hud.sandbox": "隔離", "hud.today": "今日", "hud.week": "今週",
 		},
 		"ko": {
 			"hud.status.ready": "대기", "hud.status.working": "실행중", "hud.status.confirm": "승인대기",
-			"hud.ctx": "컨텍스트", "hud.q5h": "5시간", "hud.q7d": "7일", "hud.cache": "캐시", "hud.tok": "토큰",
+			"hud.ctx": "ctx", "hud.q5h": "5h", "hud.q7d": "7d", "hud.cache": "캐시", "hud.tok": "토큰",
 			"hud.agents": "에이전트", "hud.tasks": "작업", "hud.sandbox": "샌드박스", "hud.today": "오늘", "hud.week": "이번주",
 		},
 	}
@@ -65,9 +65,11 @@ func (m multiLocaleStubTranslator) HUD(locale, hudLocale, key string, data map[s
 
 func renderIRRowPlain(row layout.RowNode, sep, alignMode string) string {
 	joinSegs := func(segs []layout.SegmentNode) string {
-		var parts []string
-		for _, s := range segs {
-			var sb strings.Builder
+		var sb strings.Builder
+		for i, s := range segs {
+			if i > 0 {
+				sb.WriteString(layout.InterSegmentSeparator(segs[i-1], s, sep, false))
+			}
 			for _, sp := range s.Spans {
 				if sp.Capsule && sp.Text != "" {
 					sb.WriteString("[" + sp.Text + "]")
@@ -75,9 +77,8 @@ func renderIRRowPlain(row layout.RowNode, sep, alignMode string) string {
 					sb.WriteString(sp.Text)
 				}
 			}
-			parts = append(parts, sb.String())
 		}
-		return strings.Join(parts, sep)
+		return sb.String()
 	}
 	l := joinSegs(row.Left)
 	r := joinSegs(row.Right)
@@ -133,6 +134,7 @@ func TestBuilderWideRow1DynamicPathBudgetAndL2GitTrigger(t *testing.T) {
 	prof.Layout.PaddingLeft = intP(2)
 	prof.Layout.PaddingRight = intP(2)
 	prof.Layout.MinGap = intP(4)
+	prof.Cost.Enabled = boolPtrT03(true)
 	prof.Layout.Path = config.PathSpec{Style: "full", MaxLength: intP(40)}
 	prof.Metrics.Modules = map[string]config.MetricDisplaySpec{
 		"context": {ValueFormat: "percent", BarStyle: "bar", BarWidth: 10},
@@ -177,40 +179,40 @@ func TestBuilderWideRow1DynamicPathBudgetAndL2GitTrigger(t *testing.T) {
 		t.Errorf("140 cols git = %q, want full git badges/diff", segText(git140))
 	}
 
-	// 112 cols (contentW=108): availPathCols=18 -> left-to-right stop at "~/w/c/apps/MDM" (14 cols), full Git preserved.
-	ir112 := b.Build(state, prof, 112)
-	if ir112.ContentWidth != 108 || len(ir112.Rows) != 1 {
-		t.Fatalf("112 cols IR geometry = content:%d rows:%d", ir112.ContentWidth, len(ir112.Rows))
+	// 102 cols (contentW=98, minus 10 cols from silent ready): availPathCols=18 -> left-to-right stop at "~/w/c/apps/MDM" (14 cols), full Git preserved.
+	ir102 := b.Build(state, prof, 102)
+	if ir102.ContentWidth != 98 || len(ir102.Rows) != 1 {
+		t.Fatalf("102 cols IR geometry = content:%d rows:%d", ir102.ContentWidth, len(ir102.Rows))
 	}
-	proj112, _ := findSeg(ir112.Rows[0], "project")
-	if proj112.Spans[0].Text != "~/w/c/apps/MDM" {
-		t.Errorf("112 cols path = %q, want ~/w/c/apps/MDM", proj112.Spans[0].Text)
+	proj102, _ := findSeg(ir102.Rows[0], "project")
+	if proj102.Spans[0].Text != "~/w/c/apps/MDM" {
+		t.Errorf("102 cols path = %q, want ~/w/c/apps/MDM", proj102.Spans[0].Text)
 	}
-	git112, _ := findSeg(ir112.Rows[0], "git")
-	if !strings.Contains(segText(git112), "[!4]") || !strings.Contains(segText(git112), "+12") {
-		t.Errorf("112 cols git = %q, want full git preserved", segText(git112))
+	git102, _ := findSeg(ir102.Rows[0], "git")
+	if !strings.Contains(segText(git102), "[!4]") || !strings.Contains(segText(git102), "+12") {
+		t.Errorf("102 cols git = %q, want full git preserved", segText(git102))
 	}
-	w112 := layout.MeasureVisibleWidth(renderIRRowPlain(ir112.Rows[0], ir112.Separator, ir112.AlignMode))
-	if w112 != 104 || w112 > 108 {
-		t.Errorf("112 cols row width = %d, want 104 <= 108", w112)
+	w102 := layout.MeasureVisibleWidth(renderIRRowPlain(ir102.Rows[0], ir102.Separator, ir102.AlignMode))
+	if w102 != 94 || w102 > 98 {
+		t.Errorf("102 cols row width = %d, want 94 <= 98", w102)
 	}
 
-	// 98 cols (contentW=94): availPathCols=4 < 8 -> guards 8-col floor, escalates L2 Git -> "⎇ feat/layout*", re-runs L1 -> "~/w/c/apps/MDM" (93 <= 94).
-	ir98 := b.Build(state, prof, 98)
-	if ir98.ContentWidth != 94 || len(ir98.Rows) != 1 {
-		t.Fatalf("98 cols IR geometry = content:%d rows:%d", ir98.ContentWidth, len(ir98.Rows))
+	// 88 cols (contentW=84): availPathCols=4 < 8 -> guards 8-col floor, escalates L2 Git -> "⎇ feat/layout*", re-runs L1 -> "~/w/c/apps/MDM" (83 <= 84).
+	ir88 := b.Build(state, prof, 88)
+	if ir88.ContentWidth != 84 || len(ir88.Rows) != 1 {
+		t.Fatalf("88 cols IR geometry = content:%d rows:%d", ir88.ContentWidth, len(ir88.Rows))
 	}
-	proj98, _ := findSeg(ir98.Rows[0], "project")
-	if proj98.Spans[0].Text != "~/w/c/apps/MDM" {
-		t.Errorf("98 cols path = %q, want ~/w/c/apps/MDM", proj98.Spans[0].Text)
+	proj88, _ := findSeg(ir88.Rows[0], "project")
+	if proj88.Spans[0].Text != "~/w/c/apps/MDM" {
+		t.Errorf("88 cols path = %q, want ~/w/c/apps/MDM", proj88.Spans[0].Text)
 	}
-	git98, _ := findSeg(ir98.Rows[0], "git")
-	if segText(git98) != "⎇ feat/layout*" {
-		t.Errorf("98 cols git = %q, want '⎇ feat/layout*'", segText(git98))
+	git88, _ := findSeg(ir88.Rows[0], "git")
+	if segText(git88) != "⎇ feat/layout*" {
+		t.Errorf("88 cols git = %q, want '⎇ feat/layout*'", segText(git88))
 	}
-	w98 := layout.MeasureVisibleWidth(renderIRRowPlain(ir98.Rows[0], ir98.Separator, ir98.AlignMode))
-	if w98 != 93 || w98 > 94 {
-		t.Errorf("98 cols row width = %d, want 93 <= 94", w98)
+	w88 := layout.MeasureVisibleWidth(renderIRRowPlain(ir88.Rows[0], ir88.Separator, ir88.AlignMode))
+	if w88 != 83 || w88 > 84 {
+		t.Errorf("88 cols row width = %d, want 83 <= 84", w88)
 	}
 }
 
@@ -236,21 +238,22 @@ func TestBuilderMarginShrinkDeterministicAndExtremeNarrowCoreAllocation(t *testi
 		t.Fatalf("widthBudget=-1 expected empty IR with HostWidth=-1, got %+v", irNeg)
 	}
 
-	// Default 2/2 convergence at 21, 22, 23, 24, 100.
+	// Default narrow 1/1 (<110) and wide 2/2 (>=110) convergence at 20, 21, 22, 23, 24, 100, 110.
 	symCases := []struct {
 		host, padL, padR, content int
 	}{
 		{20, 0, 0, 20},
 		{21, 1, 0, 20},
 		{22, 1, 1, 20},
-		{23, 2, 1, 20},
-		{24, 2, 2, 20},
-		{100, 2, 2, 96},
+		{23, 1, 1, 21},
+		{24, 1, 1, 22},
+		{100, 1, 1, 98},
+		{110, 2, 2, 106},
 	}
 	for _, tc := range symCases {
 		ir := b.Build(state, prof, tc.host)
 		if ir.PaddingLeft != tc.padL || ir.PaddingRight != tc.padR || ir.ContentWidth != tc.content {
-			t.Errorf("default 2/2 @ %d: got pad=%d/%d content=%d, want pad=%d/%d content=%d",
+			t.Errorf("default adaptive pad @ %d: got pad=%d/%d content=%d, want pad=%d/%d content=%d",
 				tc.host, ir.PaddingLeft, ir.PaddingRight, ir.ContentWidth, tc.padL, tc.padR, tc.content)
 		}
 	}
@@ -375,28 +378,34 @@ func TestBuilderFiveLanguages80ColFourBucketsL5bAnd76ColCacheBoundary(t *testing
 	locales := []string{"en", "zh-CN", "zh-TW", "ja", "ko"}
 	for _, loc := range locales {
 		for _, est := range []bool{false, true} {
-			// A. Built-in new narrow full preset (5 rows) fits <= 76 cols across all 5 locales and keeps speed on bottom row.
+			// A. Built-in new narrow full preset (5 rows) fits <= 78 cols (narrow pad 1/1, MinGap 2) across all 5 locales and keeps speed on bottom row.
 			profNew, _ := config.PresetProfile("full")
 			profNew.Locale = loc
 			irNew := b.Build(makeLoadedState(est), profNew, 80)
 			if len(irNew.Rows) != 5 {
 				t.Fatalf("loc=%s est=%v default narrow full 80 cols rows=%d, want 5", loc, est, len(irNew.Rows))
 			}
+			if irNew.MinGap != 2 || irNew.ContentWidth != 78 {
+				t.Fatalf("loc=%s est=%v narrow 80 geometry = minGap:%d contentW:%d, want 2/78", loc, est, irNew.MinGap, irNew.ContentWidth)
+			}
 			if _, ok := findSeg(irNew.Rows[4], "speed"); !ok {
 				t.Fatalf("loc=%s est=%v dropped bottom row speed at 80 cols", loc, est)
 			}
 			for i, r := range irNew.Rows {
 				pw := layout.MeasureVisibleWidth(renderIRRowPlain(r, irNew.Separator, irNew.AlignMode))
-				if pw > 76 {
-					t.Errorf("loc=%s est=%v narrow full row %d width=%d > 76", loc, est, i, pw)
+				if pw > 78 {
+					t.Errorf("loc=%s est=%v narrow full row %d width=%d > 78", loc, est, i, pw)
 				}
 			}
 
-			// B. Explicit 3-row fixture preserves L5b quota/speed protection and barWidth=2 non-expansion.
+			// B. Explicit 3-row fixture preserves L5b quota/speed protection and barWidth=2 non-expansion (explicit pad 2/2, minGap 4).
 			prof, _ := config.PresetProfile("full")
 			prof.Locale = loc
 			prof.Layout.Rows = legacyRows
 			prof.ExplicitWideRows = true
+			prof.Layout.PaddingLeft = intP(2)
+			prof.Layout.PaddingRight = intP(2)
+			prof.Layout.MinGap = intP(4)
 			prof.Theme.Separator = " │ "
 			ir := b.Build(makeLoadedState(est), prof, 80)
 			if len(ir.Rows) != 3 {
@@ -410,10 +419,8 @@ func TestBuilderFiveLanguages80ColFourBucketsL5bAnd76ColCacheBoundary(t *testing
 				t.Errorf("loc=%s est=%v Row2 MinGap=%d, want 4", loc, est, row2.MinGap)
 			}
 			qSeg, _ := findSeg(row2, "quota")
-			hasBar := strings.Contains(segText(qSeg), "█")
-			wantBar := loc != "ja"
-			if hasBar != wantBar {
-				t.Errorf("loc=%s est=%v quota primary bar=%v, want %v (quota=%q)", loc, est, hasBar, wantBar, segText(qSeg))
+			if !strings.Contains(segText(qSeg), "█") {
+				t.Errorf("loc=%s est=%v quota primary bar missing (quota=%q)", loc, est, segText(qSeg))
 			}
 			for i, r := range ir.Rows {
 				pw := layout.MeasureVisibleWidth(renderIRRowPlain(r, ir.Separator, ir.AlignMode))
@@ -444,11 +451,14 @@ func TestBuilderFiveLanguages80ColFourBucketsL5bAnd76ColCacheBoundary(t *testing
 		}
 	}
 
-	// Boundary case (explicit 3-row): en + barWidth=2, narrowBarWidth=20 + tokens=100 + cache=1% + measured 68 tok/s -> 76 <= 76 keeps cache!
+	// Boundary case (explicit 3-row): en + barWidth=2, narrowBarWidth=20 + tokens=100 + cache=1% + measured 68 tok/s -> <= 76 keeps cache & speed!
 	profBound, _ := config.PresetProfile("full")
 	profBound.Locale = "en"
 	profBound.Layout.Rows = legacyRows
 	profBound.ExplicitWideRows = true
+	profBound.Layout.PaddingLeft = intP(2)
+	profBound.Layout.PaddingRight = intP(2)
+	profBound.Layout.MinGap = intP(4)
 	profBound.Theme.Separator = " │ "
 	profBound.Metrics.Default.BarWidth = 2
 	profBound.Metrics.Default.NarrowBarWidth = 20
@@ -465,8 +475,8 @@ func TestBuilderFiveLanguages80ColFourBucketsL5bAnd76ColCacheBoundary(t *testing
 		t.Fatalf("76-col boundary should KEEP speed")
 	}
 	wBound := layout.MeasureVisibleWidth(renderIRRowPlain(irBound.Rows[1], irBound.Separator, irBound.AlignMode))
-	if wBound != 76 {
-		t.Fatalf("76-col boundary Row2 width = %d, want exact 76 (%q)", wBound, renderIRRowPlain(irBound.Rows[1], irBound.Separator, irBound.AlignMode))
+	if wBound > 76 {
+		t.Fatalf("76-col boundary Row2 width = %d > 76 (%q)", wBound, renderIRRowPlain(irBound.Rows[1], irBound.Separator, irBound.AlignMode))
 	}
 }
 
@@ -621,8 +631,8 @@ func TestApplyVerticalBudgetSevenBoundariesAndDurationDenoise(t *testing.T) {
 			}
 		}
 		qSeg, _ := findSeg(ir.Rows[0], "quota")
-		if !strings.Contains(segText(qSeg), "(0m)") {
-			t.Errorf("DurationSec=%d altered quota ResetInSec=45 formatting: got %q, want (0m)", tc.sec, segText(qSeg))
+		if !strings.Contains(segText(qSeg), " 0m") || strings.Contains(segText(qSeg), "(0m)") {
+			t.Errorf("DurationSec=%d altered quota ResetInSec=45 formatting: got %q, want ' 0m' without parens", tc.sec, segText(qSeg))
 		}
 	}
 }
