@@ -33,7 +33,7 @@ import (
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
-func boolPtrT02(v bool) *bool    { return &v }
+func boolPtrT02(v bool) *bool      { return &v }
 func f64PtrT02(v float64) *float64 { return &v }
 
 // ── Spy implementations strictly conforming to real port interfaces ──
@@ -791,10 +791,10 @@ func TestPiSameLeafSameRevDifferentLeafTriggersAuthoritativeResync(t *testing.T)
 	tr, _ := i18n.NewEmbedTranslator("")
 
 	cases := []struct {
-		name        string
-		baseRev     uint64
-		baseLeaf    string
-		targetLeaf  string
+		name       string
+		baseRev    uint64
+		baseLeaf   string
+		targetLeaf string
 	}{
 		{
 			name:       "same_rev_different_base_leaf",

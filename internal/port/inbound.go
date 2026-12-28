@@ -107,6 +107,7 @@ type DeferredCommitRenderUseCase interface {
 type PreviewRequest struct {
 	HostID        string
 	Width         int
+	HeightBudget  int // Optional vertical HUD line capacity (0 = unbounded)
 	Preset        string
 	Theme         string
 	Locale        string

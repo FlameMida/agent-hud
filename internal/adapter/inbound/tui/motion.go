@@ -85,31 +85,106 @@ func (a LoadAnimator) BuildStateOverride(hostID string, width int) *hud.Canonica
 
 	modelName := "Opus 4.6"
 	provider := "anthropic"
+	effort := "high"
+	fastMode := false
 	hostVersion := ""
 	switch hostID {
 	case "agy":
-		modelName = "Gemini 4 Carbon"
+		modelName = "Gemini 3 Pro"
 		provider = ""
+		effort = "xhigh"
 	case "pi":
 		modelName = "Sonnet 4.5"
+		provider = "anthropic"
+		effort = "high"
 	case "codex":
 		modelName = "GPT-5.4"
 		provider = "openai"
+		effort = "xhigh"
+		fastMode = true
 		hostVersion = "0.174.0"
+	}
+
+	quotas := []hud.QuotaBucket{
+		{ID: "5h", Label: "5h", Ratio: hud.MetricRatio{UsedPct: quotaPct, HasPct: true}, ResetText: "1h42m"},
+		{ID: "7d", Label: "7d", Ratio: hud.MetricRatio{UsedPct: 31 + wave*20, HasPct: true}, ResetText: "4d"},
+	}
+	if hostID == "agy" {
+		quotas = []hud.QuotaBucket{
+			{ID: "gemini-5h", Label: "gemini-5h", Ratio: hud.MetricRatio{UsedPct: quotaPct, HasPct: true}, ResetText: "1h47m"},
+			{ID: "gemini-weekly", Label: "gemini-weekly", Ratio: hud.MetricRatio{UsedPct: 55 + wave*35, HasPct: true}, ResetText: "4d"},
+			{ID: "3p-5h", Label: "3p-5h", Ratio: hud.MetricRatio{UsedPct: 12 + wave*25, HasPct: true}, ResetText: "3h15m"},
+			{ID: "3p-weekly", Label: "3p-weekly", Ratio: hud.MetricRatio{UsedPct: 24 + wave*30, HasPct: true}, ResetText: "5d"},
+		}
+	} else if hostID == "codex" {
+		quotas[1].ResetText = "2d4h"
+	}
+
+	envInfo := &hud.EnvInfo{
+		SandboxKnown: false,
+		SandboxOn:    false,
+		RuleFiles:    2,
+		HookCount:    1,
+	}
+	switch hostID {
+	case "agy":
+		envInfo.SandboxKnown = true
+		envInfo.SandboxOn = true
+	case "codex":
+		envInfo.SandboxKnown = true
+		envInfo.SandboxOn = false
+	}
+
+	nowAnchor := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC).UnixMilli()
+	curTokSec := 55 + wave*35
+	avgTokSec := 62.0
+	mcpInfo := &hud.MCPInfo{
+		ServerCount:       2,
+		UsedServers:       []string{"context7", "blender"},
+		ConfiguredServers: []string{"context7", "blender"},
+	}
+	tools := []hud.ToolChip{
+		{ID: "motion-bash", Name: "Bash", Target: "go test ./...", Running: true, DurationMs: 1200, StartedAtUnixMs: nowAnchor - 1200, Category: "tool"},
+	}
+	switch hostID {
+	case "agy":
+		avgTokSec = 78
+		mcpInfo.UsedServers = []string{"codegraph", "blender"}
+		mcpInfo.ConfiguredServers = []string{"blender", "context7"}
+		tools = []hud.ToolChip{
+			{ID: "motion-read", Name: "read_file", Target: "builder.go", Running: true, DurationMs: 400, StartedAtUnixMs: nowAnchor - 400, Category: "tool"},
+		}
+	case "pi":
+		avgTokSec = 62
+		mcpInfo.UsedServers = []string{"codegraph"}
+		mcpInfo.ConfiguredServers = []string{"codegraph", "context7"}
+		tools = []hud.ToolChip{
+			{ID: "motion-edit", Name: "edit", Target: "presets.go", Running: true, DurationMs: 600, StartedAtUnixMs: nowAnchor - 600, Category: "tool"},
+			{ID: "motion-mcp", Name: "mcp:codegraph", Running: true, StartedAtUnixMs: nowAnchor - 300, IsMCP: true, Category: "mcp"},
+		}
+	case "codex":
+		avgTokSec = 71
+		mcpInfo.ServerCount = 1
+		mcpInfo.UsedServers = []string{"blender"}
+		mcpInfo.ConfiguredServers = []string{"blender"}
+		// Retain real Codex tool + MCP capability example in live motion mode.
+		tools = []hud.ToolChip{
+			{ID: "motion-codex-exec", Name: "exec_command", Target: "go test ./...", Running: true, DurationMs: 800, StartedAtUnixMs: nowAnchor - 800, Category: "tool"},
+		}
 	}
 
 	return &hud.CanonicalState{
 		HostID:      hostID,
 		WidthBudget: width,
+		NowUnixMs:   nowAnchor,
 		Status: hud.AgentStatus{
-			State:     "working",
-			CycleMode: "PLAN",
-			VimMode:   "N",
+			State: "working",
 		},
 		Model: hud.ModelInfo{
 			DisplayName: modelName,
 			Provider:    provider,
-			Effort:      "high",
+			Effort:      effort,
+			FastMode:    fastMode,
 		},
 		Context: hud.MetricRatio{
 			Used:     int64(ctxPct * 10_000),
@@ -118,27 +193,33 @@ func (a LoadAnimator) BuildStateOverride(hostID string, width int) *hud.Canonica
 			UsedPct:  ctxPct,
 			HasPct:   true,
 		},
-		Workspace: hud.WorkspaceInfo{ProjectName: "agent-hud"},
+		Workspace: hud.WorkspaceInfo{
+			CWD:         "/Users/dev/workspace/agent-hud",
+			ProjectDir:  "/Users/dev/workspace/agent-hud",
+			ProjectName: "agent-hud",
+			HomeDir:     "/Users/dev",
+		},
 		Git: &hud.GitInfo{
-			Branch:     "feat/tui-configurator",
-			Staged:     2,
-			Modified:   3,
-			Ahead:      1,
-			AddedLines: 48,
-			DelLines:   12,
-			Dirty:      true,
+			Branch:   "feat/layout-v3",
+			Staged:   2,
+			Modified: 3,
+			Ahead:    1,
+			Dirty:    true,
 		},
-		Quotas: []hud.QuotaBucket{
-			{ID: "5h", Label: "5h", Ratio: hud.MetricRatio{UsedPct: quotaPct, HasPct: true}, ResetText: "1h42m"},
-			{ID: "7d", Label: "7d", Ratio: hud.MetricRatio{UsedPct: 31 + wave*20, HasPct: true}, ResetText: "4d"},
-		},
+		Quotas: quotas,
 		Tokens: &hud.TokenStats{
 			Total:       142_500 + int64(a.Step*250),
 			Input:       118_000,
 			Output:      24_500 + int64(a.Step*250),
-			SpeedTokSec: 55 + wave*35,
+			SpeedTokSec: curTokSec,
 			CacheHot:    true,
 			CacheRatio:  &hud.MetricRatio{UsedPct: 88, HasPct: true},
+		},
+		Speed: &hud.SpeedInfo{
+			CurrentTokSec:     curTokSec,
+			CurrentProvenance: hud.SpeedProvenanceMeasured,
+			SessionAvgTokSec:  avgTokSec,
+			SampleCount:       4,
 		},
 		Cost: &hud.CostInfo{
 			SessionUSD: 0.48 + wave*0.40,
@@ -149,21 +230,18 @@ func (a LoadAnimator) BuildStateOverride(hostID string, width int) *hud.Canonica
 			HasWeek:    true,
 		},
 		DurationSec: 840 + int64(a.Step),
-		Tools: []hud.ToolChip{
-			{Name: "Bash", Target: "go test ./...", Running: true, DurationMs: 1200},
-			{Name: "Read", Target: "studio.go", Running: false, Count: 4},
-		},
+		Tools:       tools,
+		Activity:    &hud.ActivitySummary{ToolsCompleted: 4},
 		Agents: &hud.AgentCounts{
 			Running: 2,
 			Total:   3,
-			Roles:   []string{"researcher", "reviewer"},
 		},
 		Tasks: &hud.TaskCounts{
 			Done:  3,
 			Total: 5,
 		},
-		MCP: &hud.MCPInfo{ServerCount: 3},
-		Env: &hud.EnvInfo{SandboxKnown: true, SandboxOn: true, RuleFiles: 2, HookCount: 1},
+		MCP: mcpInfo,
+		Env: envInfo,
 		Memory: &hud.MetricRatio{
 			Used:     int64(memPct * 160),
 			Limit:    16_000,

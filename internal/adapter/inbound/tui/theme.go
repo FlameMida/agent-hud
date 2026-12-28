@@ -23,12 +23,12 @@ type Deps struct {
 	Translator port.Translator
 }
 
-// BuiltInModules lists all 18 built-in HUD segment IDs in canonical order.
+// BuiltInModules lists all built-in HUD segment IDs in canonical order.
 var BuiltInModules = []string{
 	"status", "model", "context", "project", "git",
-	"duration", "cost", "quota", "cache", "tokens",
-	"speed", "tools", "agents", "tasks", "mcp",
-	"environment", "session", "memory",
+	"duration", "cost", "quota", "quota:primary", "quota:secondary",
+	"cache", "tokens", "speed", "tools", "agents", "tasks",
+	"mcp", "sandbox", "environment", "session", "memory",
 }
 
 // ColorSlots lists all 10 semantic color slot names in canonical order.
@@ -71,7 +71,7 @@ var PathStyleOptions = []string{"basename", "tail", "fish", "full"}
 var CurrencyOptions = []string{"$", "¥", "both"}
 
 // SeparatorPresets lists common segment separator choices.
-var SeparatorPresets = []string{" │ ", " · ", " / ", " | "}
+var SeparatorPresets = []string{"  ", " │ ", " · ", " / ", " | "}
 
 // ColorPresets lists quick ANSI/hex choices for color slot cycling.
 var ColorPresets = []string{

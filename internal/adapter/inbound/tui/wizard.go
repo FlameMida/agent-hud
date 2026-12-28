@@ -61,6 +61,7 @@ type WizardModel struct {
 	valueFmtVal    string
 	barStyleVal    string
 	iconsVal       string
+	costEnabledVal bool
 	currencyVal    string
 	selectedHosts  []string
 
@@ -115,6 +116,7 @@ func NewWizardModel(deps Deps, opts WizardOptions) *WizardModel {
 	if deps.Config != nil {
 		if ed, err := deps.Config.LoadEditable(opts.CWD, false); err == nil {
 			m.globalBaseline = config.CloneProfile(ed.Profile)
+			m.costEnabledVal = m.globalBaseline.CostEnabled()
 		}
 	}
 
@@ -230,7 +232,7 @@ func (m *WizardModel) buildHuhFormAtGroup(targetGroup int) {
 		Options(bsOpts...).
 		Value(&m.barStyleVal)
 
-	// Step 4: Icons & Cost Currency (theme.icons, cost.currency)
+	// Step 4: Icons & Cost Currency (theme.icons, cost.currency) + inline [c] cost.enabled toggle.
 	icOpts := make([]huh.Option[string], 0, len(IconOptions))
 	for _, ic := range IconOptions {
 		icOpts = append(icOpts, huh.NewOption(
@@ -245,9 +247,14 @@ func (m *WizardModel) buildHuhFormAtGroup(targetGroup int) {
 		Options(icOpts...).
 		Value(&m.iconsVal)
 
+	costState := tText(tr, loc, "tui.opt.bool.off", "Disabled") + " (false)"
+	if m.costEnabledVal {
+		costState = tText(tr, loc, "tui.opt.bool.on", "Enabled") + " (true)"
+	}
 	currencySelect := huh.NewSelect[string]().
 		Key("currency").
 		Title(tText(tr, loc, "tui.field.currency", "Display Currency")+"  [cost.currency]").
+		Description(fmt.Sprintf("%s [cost.enabled]: %s  ([c] toggle)", tText(tr, loc, "tui.field.cost_enabled", "Cost Tracking"), costState)).
 		Options(
 			huh.NewOption(tText(tr, loc, "tui.opt.currency.usd", "USD ($)"), "$"),
 			huh.NewOption(tText(tr, loc, "tui.opt.currency.cny", "CNY (¥)"), "¥"),
@@ -328,6 +335,10 @@ func (m *WizardModel) buildDraftProfile() config.Profile {
 	draft.Metrics.Default.ValueFormat = m.valueFmtVal
 	draft.Metrics.Default.BarStyle = m.barStyleVal
 	draft.Theme.Icons = m.iconsVal
+	if m.costEnabledVal != draft.CostEnabled() {
+		v := m.costEnabledVal
+		draft.Cost.Enabled = &v
+	}
 	draft.Cost.Currency = m.currencyVal
 	return draft
 }
@@ -435,6 +446,12 @@ func (m *WizardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
+		// Shortcut 'c' on Step 4 toggles cost.enabled live without changing the 7-field form structure.
+		if !isFiltering && key == "c" && m.stepIdx == 3 {
+			m.costEnabledVal = !m.costEnabledVal
+			m.buildHuhFormAtGroup(3)
+			return m, m.formInit
+		}
 		// Shortcut 'g': skip directly to full Config Studio without saving config.
 		if !isFiltering && key == "g" {
 			m.result.OpenStudio = true
@@ -485,7 +502,7 @@ func (m *WizardModel) syncStepAndLiveLocale(prevLoc string) tea.Cmd {
 			m.stepIdx = 1
 		case "valueFormat", "barStyle":
 			m.stepIdx = 2
-		case "icons", "currency":
+		case "icons", "costEnabled", "currency":
 			m.stepIdx = 3
 		case "hosts":
 			m.stepIdx = 4
@@ -582,6 +599,10 @@ func (m *WizardModel) finalizeAndSave(allowForeignReplace bool) error {
 		merged.Metrics.Default.ValueFormat = draft.Metrics.Default.ValueFormat
 		merged.Metrics.Default.BarStyle = draft.Metrics.Default.BarStyle
 		merged.Theme.Icons = draft.Theme.Icons
+		if draft.Cost.Enabled != nil {
+			v := *draft.Cost.Enabled
+			merged.Cost.Enabled = &v
+		}
 		merged.Cost.Currency = draft.Cost.Currency
 
 		if _, err := m.deps.Config.SaveDraft(m.opts.CWD, false, ed.Profile, merged, ed.RawSHA256, false); err != nil {

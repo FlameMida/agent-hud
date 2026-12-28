@@ -219,7 +219,15 @@ func (m *StudioModel) handleSection1Key(key string) bool {
 				cur = "full"
 			}
 			next := cycleOption(PresetOptions, cur, delta)
-			m.mutateEditTarget(func(p *config.Profile) { p.Preset = next })
+			m.mutateEditTarget(func(p *config.Profile) {
+				p.Preset = next
+				p.Layout.Rows = nil
+				p.Layout.Narrow.Rows = nil
+				p.Layout.Narrow.HideSegments = nil
+				p.ExplicitWideRows = false
+				p.ExplicitNarrowRows = false
+				p.ExplicitHideSegments = false
+			})
 			return true
 		case 1: // locale
 			cur := eff.Locale
@@ -749,6 +757,7 @@ func (m *StudioModel) renderSection5(editorW int) string {
 	tr := m.deps.Translator
 	loc := m.locale
 	eff := m.effectiveEditProfile()
+	rawTarget := m.readEditTarget()
 	effTh := eff.EffectiveThresholds()
 
 	curCurrency := eff.Cost.Currency
@@ -771,6 +780,19 @@ func (m *StudioModel) renderSection5(editorW int) string {
 	}
 	onLbl := tText(tr, loc, "tui.opt.bool.on", "Enabled") + " (true)"
 	offLbl := tText(tr, loc, "tui.opt.bool.off", "Disabled") + " (false)"
+	inheritLbl := tText(tr, loc, "tui.opt.inherit", "Inherit Global")
+	effCostStr := "false"
+	if eff.CostEnabled() {
+		effCostStr = "true"
+	}
+	costEnabledChips := []string{
+		m.chipStyled(fmt.Sprintf("%s (→ %s)", inheritLbl, effCostStr), rawTarget.Cost.Enabled == nil),
+		m.chipStyled(onLbl, rawTarget.Cost.Enabled != nil && *rawTarget.Cost.Enabled),
+		m.chipStyled(offLbl, rawTarget.Cost.Enabled != nil && !*rawTarget.Cost.Enabled),
+	}
+	if m.fieldIdx == 6 {
+		costEnabledChips = append(costEnabledChips, m.chipStyled(tText(tr, loc, "tui.opt.reset_inherit", "[Backspace/u] Inherit"), false))
+	}
 
 	return strings.Join([]string{
 		m.renderFormRow(tText(tr, loc, "tui.field.thresh_context_warn", "Context Warn %"), m.propPath("thresholds.context.warn"),
@@ -785,13 +807,14 @@ func (m *StudioModel) renderSection5(editorW int) string {
 			[]string{m.chipStyled(fmt.Sprintf("%.0f%% [←/→]", effTh.Memory.Warn), m.fieldIdx == 4)}, editorW, m.fieldIdx == 4),
 		m.renderFormRow(tText(tr, loc, "tui.field.thresh_memory_crit", "Memory Critical %"), m.propPath("thresholds.memory.critical"),
 			[]string{m.chipStyled(fmt.Sprintf("%.0f%% [←/→]", effTh.Memory.Critical), m.fieldIdx == 5)}, editorW, m.fieldIdx == 5),
-		m.renderFormRow(tText(tr, loc, "tui.field.currency", "Currency"), m.propPath("cost.currency"), currChips, editorW, m.fieldIdx == 6),
+		m.renderFormRow(tText(tr, loc, "tui.field.cost_enabled", "Cost Tracking"), m.propPath("cost.enabled"), costEnabledChips, editorW, m.fieldIdx == 6),
+		m.renderFormRow(tText(tr, loc, "tui.field.currency", "Currency"), m.propPath("cost.currency"), currChips, editorW, m.fieldIdx == 7),
 		m.renderFormRow(tText(tr, loc, "tui.field.fx_rate", "USD -> CNY Rate"), m.propPath("cost.fxRateCNY"),
-			[]string{m.chipStyled(fmt.Sprintf("%.2f [←/→ · Enter]", fx), m.fieldIdx == 7)}, editorW, m.fieldIdx == 7),
+			[]string{m.chipStyled(fmt.Sprintf("%.2f [←/→ · Enter]", fx), m.fieldIdx == 8)}, editorW, m.fieldIdx == 8),
 		m.renderFormRow(tText(tr, loc, "tui.field.show_daily", "Show Daily Spend"), m.propPath("cost.showDaily"),
-			[]string{m.chipStyled(onLbl, eff.ShowDailyEnabled()), m.chipStyled(offLbl, !eff.ShowDailyEnabled())}, editorW, m.fieldIdx == 8),
+			[]string{m.chipStyled(onLbl, eff.ShowDailyEnabled()), m.chipStyled(offLbl, !eff.ShowDailyEnabled())}, editorW, m.fieldIdx == 9),
 		m.renderFormRow(tText(tr, loc, "tui.field.show_weekly", "Show Weekly Spend"), m.propPath("cost.showWeekly"),
-			[]string{m.chipStyled(onLbl, eff.ShowWeeklyEnabled()), m.chipStyled(offLbl, !eff.ShowWeeklyEnabled())}, editorW, m.fieldIdx == 9),
+			[]string{m.chipStyled(onLbl, eff.ShowWeeklyEnabled()), m.chipStyled(offLbl, !eff.ShowWeeklyEnabled())}, editorW, m.fieldIdx == 10),
 	}, "")
 }
 
@@ -833,10 +856,16 @@ func (m *StudioModel) handleSection5Key(key string) bool {
 		}
 		return true
 	case "down", "j":
-		if m.fieldIdx < 9 {
+		if m.fieldIdx < 10 {
 			m.fieldIdx++
 		}
 		return true
+	case "backspace", "u":
+		if m.fieldIdx == 6 {
+			m.mutateEditTarget(func(p *config.Profile) { p.Cost.Enabled = nil })
+			return true
+		}
+		return false
 	case "left", "right", "enter", " ", "space":
 		delta := 1
 		if key == "left" {
@@ -875,7 +904,30 @@ func (m *StudioModel) handleSection5Key(key string) bool {
 				m.adjustThreshold(&p.Thresholds.Memory, eff.Memory, true, float64(delta*5))
 			})
 			return true
-		case 6:
+		case 6: // cost.enabled tri-state: inherit (nil) <-> true <-> false
+			cur := ""
+			if raw := m.readEditTarget().Cost.Enabled; raw != nil {
+				if *raw {
+					cur = "true"
+				} else {
+					cur = "false"
+				}
+			}
+			next := cycleOption([]string{"", "true", "false"}, cur, delta)
+			m.mutateEditTarget(func(p *config.Profile) {
+				switch next {
+				case "true":
+					v := true
+					p.Cost.Enabled = &v
+				case "false":
+					v := false
+					p.Cost.Enabled = &v
+				default:
+					p.Cost.Enabled = nil
+				}
+			})
+			return true
+		case 7:
 			cur := effProf.Cost.Currency
 			if cur == "" {
 				cur = "$"
@@ -883,7 +935,7 @@ func (m *StudioModel) handleSection5Key(key string) bool {
 			next := cycleOption(CurrencyOptions, cur, delta)
 			m.mutateEditTarget(func(p *config.Profile) { p.Cost.Currency = next })
 			return true
-		case 7:
+		case 8:
 			if key == "enter" {
 				fx := effProf.Cost.FXRateCNY
 				if fx <= 0 {
@@ -902,11 +954,11 @@ func (m *StudioModel) handleSection5Key(key string) bool {
 			}
 			m.mutateEditTarget(func(p *config.Profile) { p.Cost.FXRateCNY = fx })
 			return true
-		case 8:
+		case 9:
 			v := !effProf.ShowDailyEnabled()
 			m.mutateEditTarget(func(p *config.Profile) { p.Cost.ShowDaily = &v })
 			return true
-		case 9:
+		case 10:
 			v := !effProf.ShowWeeklyEnabled()
 			m.mutateEditTarget(func(p *config.Profile) { p.Cost.ShowWeekly = &v })
 			return true
@@ -1053,6 +1105,12 @@ func (m *StudioModel) handleSection6Key(key string) bool {
 		case 1:
 			ov := m.ensureHostOverride(host)
 			ov.Preset = cycleOption(append([]string{""}, PresetOptions...), ov.Preset, delta)
+			ov.Layout.Rows = nil
+			ov.Layout.Narrow.Rows = nil
+			ov.Layout.Narrow.HideSegments = nil
+			ov.ExplicitWideRows = false
+			ov.ExplicitNarrowRows = false
+			ov.ExplicitHideSegments = false
 			m.cleanupHostOverride(host)
 			m.preview.SetHost(host)
 			m.recomputeDirty()

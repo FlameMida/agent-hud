@@ -33,11 +33,11 @@ const (
 // CostStateStore persists per-session 10-dimensional token watermarks, SourceGen,
 // Pi branch ancestry revision, BoundChannelHost, and causal FIFO ledger Outbox.
 type CostStateStore struct {
-	cacheDir                string
-	locks                   [32]sync.Mutex
-	metaMu                  sync.RWMutex
-	ledgerReader            port.LedgerSessionReader
-	testBeforePruneHook     func(path string)
+	cacheDir            string
+	locks               [32]sync.Mutex
+	metaMu              sync.RWMutex
+	ledgerReader        port.LedgerSessionReader
+	testBeforePruneHook func(path string)
 }
 
 // NewCostStateStore constructs a CostStateStore rooted under <cacheDir>/cost-state/.

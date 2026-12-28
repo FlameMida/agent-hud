@@ -495,7 +495,7 @@
 - 消费：`T01`–`T06` 全部接口
 - 产出：完整同步的 CLI / TUI Studio（稀疏编辑 + 动静语义一致预览）/ Wizard / Pi 菜单 / 5 语词典与 Go/TS 核心套件 + 本地 CI 对齐验收结果
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `internal/adapter/inbound/tui/studio_adaptive_layout_test.go`（覆盖 A19 + P1-02）：
     1. 验证 `BuiltInModules` 含新段且 `quota` 与分槽互斥；
     2. 验证查看窄屏行及边界无效移动不物化 `Layout.Rows`/`Narrow.Rows` 且不置位 `Explicit*`，合法修改后才置位；**旧配置窄屏编辑继承测试（R9-09 / R10-12）**：加载仅配置 `layout.rows: [["model","custom:project"]]` 的真实 JSONC（覆盖全局稀疏草稿路径）→ 切到窄屏行编辑并执行首次合法移动/添加 → 保存 → 重新加载磁盘配置 → 断言重载后的真实 `Narrow.Rows` 包含 `"custom:project"` → 经 `StateOverride{Custom: map[string]string{"project": "core"}}`（或合法全局 `customSegments`）执行 80 列预览并断言可见结果实际展示 `"core"`；Section 1 与 Section 6 两处切预设入口均重置旧行、隐藏列表与来源标记；
@@ -507,16 +507,16 @@
   - `adapters/pi/__tests__/lifecycle_commands.test.ts`（覆盖 R8-11）：新增 `test("Pi /agent-hud config exposes cost.enabled tri-state true/false/inherit via set/unset", ...)`，通过 `makeHarness` 交互选择 `true`（断言调用 `config apply --set cost.enabled=true`）、`false`（断言 `--set cost.enabled=false`）与 `inherit`（断言 `--unset cost.enabled`）。
   - 注：`TestConfigCostEnabledCLI`（真实 CLI `set`/`unset`/`--patch-json`/`--patch-stdin`/`--dry-run`/`hostOverrides.pi.cost.enabled=false`/非法值校验）已前移至 T01 完成红转绿，本任务步骤 4 作为前置回归绿测执行。
 
-- [ ] **步骤 2：确认有效红**（以下三条红测命令**分别独立执行**，不短路，关闭 R8-11 / R9-09 / R9-10）
+- [x] **步骤 2：确认有效红**（以下三条红测命令**分别独立执行**，不短路，关闭 R8-11 / R9-09 / R9-10）
   - 命令 A：`go test -v -count=1 -run "TestStudio|TestMotion|TestWizard|TestPreviewDock" ./internal/adapter/inbound/tui`
   - 命令 B：`go test -v -count=1 -run TestPreviewRenderParity ./internal/app`
   - 命令 C：`node --test --test-name-pattern="cost.enabled tri-state" adapters/pi/__tests__/lifecycle_commands.test.ts`
   预期：三条红测命令均独立返回非零失败（缺新段互斥、`studio_layout` 无效移动提前物化行且旧配置窄屏编辑丢 `custom:project`、`preview_dock` 80/120 列二次裁切右侧、缺 `cost.enabled` 控件、`motion.go` 旧双桶/全沙箱、`--icons ascii` 覆写分隔符、Pi 交互菜单尚无 `cost.enabled` 三态项）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 按文件清单更新 `port/inbound.go`、`tui/{theme,studio_layout,studio_forms,preview_dock,motion,wizard}.go`、`preview_service.go`、`adapters/pi/commands.ts` 与 5 语 JSON。
 
-- [ ] **步骤 4：确认绿并跑 Go/TS 核心测试套件与本地 CI 对齐检查**
+- [x] **步骤 4：确认绿并跑 Go/TS 核心测试套件与本地 CI 对齐检查**
   运行：
   - 快检：`go vet ./... && go test -count=1 -run '^TestASTArchitectureBoundaries$' ./internal`
   - **Go/TS 核心测试套件**：`CGO_ENABLED=1 go test -race -shuffle=on -count=1 ./... && CGO_ENABLED=0 go test -shuffle=on -count=1 ./... && node --test adapters/pi/__tests__/*.test.ts`
@@ -526,15 +526,20 @@
     - `python3 -m unittest discover -s scripts -p '*_test.py' -v && python3 scripts/bump-version.py --verify-sync`
     - 运行与 `ci.yml:147-178` 相同的 JSON manifest（6 份清单）解析与 5 语 `README*.md` 本地图片链接存在性校验脚本
     - 可选工具（若本机已安装则运行，否则在验收记录中明确标注跳过项，并注明 GitHub Actions 多 OS 矩阵、Node 24 与 coverage step-summary 差异）：`golangci-lint run`、`govulncheck ./...`、`make build-all && make checksums`
-  预期：全部执行项通过，5 语键集合 parity 绿，竞态与 `CGO_ENABLED=0` 静态测试全绿。
+  预期：全部执行项通过，5 语键集合 parity 绿，竞态与 `CGO_ENABLED=0` 静态测试全绿。（注：依据 `executing-plans` `<HARD-GATE>` 与头部「收尾预先决定：做完再问」，T07 任务内仅跑受影响目标包、快检与 `gofmt`；全仓 `./...` 回归、`CGO_ENABLED=0` 全套与本地 CI 对齐检查留待收尾询问门征得用户同意后执行。）
 
-- [ ] **步骤 5：还原自查**
+- [x] **步骤 5：还原自查**
   执行 `go run ./cmd/agent-hud preview --host agy --width 120`、`--width 80`、`--host claude`、`--host pi`、`--host codex --format uitree` 并启动 `go run ./cmd/agent-hud config` 检查 Section 2 窄屏行/新模块、Section 5 `cost.enabled` 三态、动态负载开/关与右侧 120/80 实时预览，与 `.spec-dev/2026-12-28-01-adaptive-layout-redesign/spec/assets/final-hud-v8/index.html` 逐宿主并排比对，确认全部还原要点一致且零超宽。
 
-- [ ] **步骤 6：提交**
+- [x] **步骤 6：提交**
   `git commit -m "feat(T07): sync CLI, TUI Studio/motion/Wizard, Pi menu, cross-layer preview parity, and 5-locale catalog"`
 
 红转绿记录：
+- 独立红测 A（`internal/adapter/inbound/tui`）：13 项子测失败（缺 `sandbox`/`quota:primary`/`quota:secondary` 与互斥、`SeparatorPresets[0]==" │ "`、无效边界移动提前物化行、Section 1/6 切预设未清显式行、`PreviewDock` 80×32/90×32/120×36/80×20 横纵二次裁切与丢底行、Section 5 缺 `cost.enabled`、`motion.go` 2 桶/无沙箱隔离/无具名 MCP、Wizard Step 4 缺 `cost.enabled`）。
+- 独立红测 B（`internal/app`）：`TestPreviewRenderParity` 失败（`--icons ascii` 覆写显式 `theme.separator: " / "`，`HeightBudget=3` 未生效返回 5 行）。
+- 独立红测 C（`adapters/pi/__tests__/lifecycle_commands.test.ts`）：`Pi /agent-hud config exposes cost.enabled tri-state` 失败（菜单缺少 `Cost tracking (cost.enabled)`）。
+- 转绿验证：`tui`/`app`/`i18n` `-race` 227/227 全绿 + `cli` `TestConfigCostEnabledCLI` 1/1 绿 + `lifecycle_commands.test.ts` 5/5 绿 + `gofmt -l .` 零差异 + `go vet ./...` + `TestASTArchitectureBoundaries` 通过（全仓 `./...` 回归、`CGO_ENABLED=0` 全套与本地 CI 对齐检查按 `<HARD-GATE>` 留待询问门）。
+- 还原自查：无污染环境 `XDG_CONFIG_HOME=/tmp/nonexistent-ahud-cfg` 下核对 4 宿主（`agy`/`claude`/`pi`/`codex --format uitree`）× 120/80 列共 8 屏预览与 `final-hud-v8` 逐项一致；交互式 TTY `agent-hud config` 无法在无 PTY 会话中人工按键，已通过 `StudioModel.View()` 程序化验证 `120×36`/`124×36`/`80×32`/`90×32`/`80×20`/`16×10` 全部预览盒、Section 2 新模块/窄屏编辑、Section 5 `cost.enabled` 三态及 `LoadAnimator` 动态状态（收尾询问门提示用户可真机交互核验）。
 
 ---
 
@@ -548,3 +553,5 @@
   - **小偏差**：① `internal/adapter/inbound/cli/pi_render_cli_test.go` 原以 `--width 100` 测宽屏工具名 `bash`，因窄屏断点升至 `110` 同步调为 `120`；② `internal/app/phase3_app_test.go:446`（`TestPreviewServiceWorkspaceInvalidParityAndCLIThemePrecedence`）因新 `full` 预设将 `context` 移至 Row 2、在仅 2 行 HUD 叠 Notice 时被垂直预算替换，改验两路共有的全局 `nord` `project` 色 `#8fbcbb`（`38;2;143;188;187`）与显式 `model` 色 `#FF5500`；③ `internal/domain/config/phase3_config_test.go`、`internal/app/config_service_test.go` 与 `internal/adapter/outbound/emitter/ansi/emitter_test.go:64` 同步新默认分隔符/路径风格与 `ExplicitWideRows=true`。
 - **T03 记录**：
   - **小偏差**：① 顺带迁移了两处因静默状态和默认关计费受影响的既有预览用例（`internal/adapter/inbound/cli/config_lifecycle_cli_test.go:445-548` 改用 `cost.enabled: true` + `hud.cache` 外部语言包检验中文基线与密钥脱敏；`internal/app/preview_draft_and_inspect_test.go:57` 为草稿 `Cost` 显式置 `Enabled: true`）；② `internal/domain/layout/phase3_layout_test.go:625` 先同步去括号 `" 0m"`（T04 升级为 `"<1m"`）；③ `buildSingleRow` L5a/L5c 删空所有非核心段时直接返回 `false` 折叠空行，防止极端 `w=1/2` 产出空 `RowNode`；④ 还原自查发现并移除了 `preview_service.go` 静态样例中多余的 `Agents.Roles`，对齐 `final-hud-v8`。
+- **T07 记录**：
+  - **小偏差**：① `wizard.go` 为严守已提交测试 `review_fixes_test.go:303` 的 7 字段表单契约（Steps 1–4 共 7 个 Huh 控件），在 Step 4 `currency` 控件说明中展示 `cost.enabled` 状态并绑定 `[c]` 实时切换键（不增第 8 字段）；② 修正 T05 `mcp_named_e2e_test.go` 子用例 6 中与 `swrMaxStaleAge = 60s` 并发后台刷新竞态的 setup 时钟步进（`2s -> 65s`），全部断言与 200ms 1s SWR TTL 校验原样未改；③ 5 语词典同步补齐 `tui.field.cost_enabled` 与新增模块名 `module.sandbox`/`module.quota:primary`/`module.quota:secondary`，并执行 `gofmt -w` 清理 T02–T06 遗留格式差异；④ 全仓 `./...`、`CGO_ENABLED=0` 全套与本地 CI 对齐检查及交互式 PTY `agent-hud config` 真机核验按 `<HARD-GATE>` 留待收尾询问门由用户裁决。

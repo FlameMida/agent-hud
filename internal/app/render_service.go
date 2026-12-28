@@ -82,37 +82,37 @@ type updateStatePathProvider interface {
 
 // RenderService orchestrates host normalization, lazy collector scheduling, layout building, and emission.
 type RenderService struct {
-	hosts               map[string]port.HostNormalizer
-	cfgStore            port.ConfigStore
-	collectors          []port.Collector
-	customRunner        port.CustomSegmentRunner
-	ledger              port.LedgerStore
-	quotaSnap           port.QuotaSnapshotStore
-	sessionSnap         port.SessionSnapshotStore
-	hookStore           port.HookEventStore
-	swr                 *SWRCoordinator
-	costResolver        *CostResolver
-	syncTrigger         port.BackgroundSyncTrigger
-	binaryVersion       string
-	updateState         port.UpdateStateStore
-	updateTrigger       port.BackgroundUpdateTrigger
-	updateCacheMu       sync.Mutex
-	updateCacheLoaded   bool
-	updateCacheInfo     os.FileInfo
-	updateCacheMtime    int64
-	updateCacheSize     int64
-	updateCacheValid    bool
-	updateCacheState    port.UpdateState
-	updateTriggerMu     sync.Mutex
-	lastUpdateTriggerAt time.Time
-	commitQueue         port.AsyncCommitQueue
-	stagingFactory      func() port.StagingCacheStore
-	persistenceErrors   port.PersistenceErrorRecorder
-	builder             *layout.Builder
-	emitter             port.TargetEmitter
-	namedEmitters       map[string]port.TargetEmitter
-	tr                  port.Translator
-	nowFn               func() time.Time
+	hosts                map[string]port.HostNormalizer
+	cfgStore             port.ConfigStore
+	collectors           []port.Collector
+	customRunner         port.CustomSegmentRunner
+	ledger               port.LedgerStore
+	quotaSnap            port.QuotaSnapshotStore
+	sessionSnap          port.SessionSnapshotStore
+	hookStore            port.HookEventStore
+	swr                  *SWRCoordinator
+	costResolver         *CostResolver
+	syncTrigger          port.BackgroundSyncTrigger
+	binaryVersion        string
+	updateState          port.UpdateStateStore
+	updateTrigger        port.BackgroundUpdateTrigger
+	updateCacheMu        sync.Mutex
+	updateCacheLoaded    bool
+	updateCacheInfo      os.FileInfo
+	updateCacheMtime     int64
+	updateCacheSize      int64
+	updateCacheValid     bool
+	updateCacheState     port.UpdateState
+	updateTriggerMu      sync.Mutex
+	lastUpdateTriggerAt  time.Time
+	commitQueue          port.AsyncCommitQueue
+	stagingFactory       func() port.StagingCacheStore
+	persistenceErrors    port.PersistenceErrorRecorder
+	builder              *layout.Builder
+	emitter              port.TargetEmitter
+	namedEmitters        map[string]port.TargetEmitter
+	tr                   port.Translator
+	nowFn                func() time.Time
 	profileWriteMu       sync.Mutex
 	profileWriteSeq      uint64
 	lastKnownProfiles    atomic.Pointer[profileSnapshot]

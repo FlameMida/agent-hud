@@ -2,6 +2,8 @@ package tui
 
 import (
 	"context"
+	"fmt"
+	"strconv"
 	"strings"
 
 	"charm.land/lipgloss/v2"
@@ -155,35 +157,35 @@ func (d PreviewDock) Render(
 		return ""
 	}
 
-	renderBox := func(boxStyle lipgloss.Style, boxW, boxMaxH int, targetHost string, reqWidth int, format string) string {
+	fetchRaw := func(targetHost string, effW, heightBudget int, format string) string {
+		if previewSvc == nil {
+			return styles.Muted.Render("(preview unavailable)")
+		}
+		pCopy := config.CloneProfile(draft)
+		req := port.PreviewRequest{
+			HostID:        targetHost,
+			Width:         effW,
+			HeightBudget:  heightBudget,
+			Format:        format,
+			DraftProfile:  &pCopy,
+			StateOverride: d.Animator.BuildStateOverride(targetHost, effW),
+			Env:           env,
+		}
+		out, err := previewSvc.Preview(ctx, req)
+		if err != nil {
+			return styles.Critical.Render("preview error: " + err.Error())
+		}
+		return strings.TrimRight(string(out), "\n")
+	}
+
+	renderRawInBox := func(boxStyle lipgloss.Style, boxW, boxMaxH int, raw, format string) string {
 		if boxW > termWidth {
 			boxW = termWidth
 		}
 		canvasW := boxW - boxStyle.GetHorizontalFrameSize()
 		maxContentLines := boxMaxH - boxStyle.GetVerticalFrameSize()
-		if canvasW <= 0 || maxContentLines <= 0 || reqWidth <= 0 {
+		if canvasW <= 0 || maxContentLines <= 0 {
 			return ""
-		}
-
-		var raw string
-		if previewSvc == nil {
-			raw = styles.Muted.Render("(preview unavailable)")
-		} else {
-			pCopy := config.CloneProfile(draft)
-			req := port.PreviewRequest{
-				HostID:        targetHost,
-				Width:         reqWidth,
-				Format:        format,
-				DraftProfile:  &pCopy,
-				StateOverride: d.Animator.BuildStateOverride(targetHost, reqWidth),
-				Env:           env,
-			}
-			out, err := previewSvc.Preview(ctx, req)
-			if err != nil {
-				raw = styles.Critical.Render("preview error: " + err.Error())
-			} else {
-				raw = strings.TrimRight(string(out), "\n")
-			}
 		}
 
 		var contentLines []string
@@ -205,9 +207,6 @@ func (d PreviewDock) Render(
 		} else {
 			rawLines := strings.Split(raw, "\n")
 			if len(rawLines) > maxContentLines {
-				// Preserve configured leading paddingTop blank lines whenever at least one
-				// non-empty HUD row still fits within maxContentLines; only trim excess
-				// leading blanks when the box would otherwise appear completely empty.
 				firstNonEmpty := -1
 				for i, ln := range rawLines {
 					if strings.TrimSpace(stripANSISeq(ln)) != "" {
@@ -238,13 +237,40 @@ func (d PreviewDock) Render(
 		return strings.Join(lines, "\n")
 	}
 
+	renderBox := func(boxStyle lipgloss.Style, boxW, boxMaxH int, targetHost string, reqWidth int, format string) string {
+		if boxW > termWidth {
+			boxW = termWidth
+		}
+		canvasW := boxW - boxStyle.GetHorizontalFrameSize()
+		maxContentLines := boxMaxH - boxStyle.GetVerticalFrameSize()
+		if canvasW <= 0 || maxContentLines <= 0 || reqWidth <= 0 {
+			return ""
+		}
+		effReqW := reqWidth
+		heightBudget := 0
+		if format != "uitree" {
+			// Tighten logical layout width to the physical inner canvas width so right-anchored
+			// segments (avg speed, quota reset, context denominator) are never secondarily clipped.
+			effReqW = minInt(reqWidth, canvasW)
+			heightBudget = maxContentLines
+		}
+		raw := fetchRaw(targetHost, effReqW, heightBudget, format)
+		return renderRawInBox(boxStyle, boxW, boxMaxH, raw, format)
+	}
+
 	boxW := termWidth
 	narrowBoxW := minInt(termWidth, 80+styles.PreviewNarrow.GetHorizontalFrameSize())
+	wideCanvasW := boxW - styles.PreviewBox.GetHorizontalFrameSize()
+	narrowCanvasW := narrowBoxW - styles.PreviewNarrow.GetHorizontalFrameSize()
+	effWideW := minInt(120, maxInt(0, wideCanvasW))
+	effNarrowW := minInt(80, maxInt(0, narrowCanvasW))
+	wideLabel := previewWidthLabel(tr, locale, "tui.preview.wide", "Wide 120", 120, effWideW)
+	narrowLabel := previewWidthLabel(tr, locale, "tui.preview.narrow", "Narrow 80", 80, effNarrowW)
 
 	renderCompactSingleTab := func(availH int) string {
 		tabs := []string{
-			tText(tr, locale, "tui.preview.wide", "Wide 120"),
-			tText(tr, locale, "tui.preview.narrow", "Narrow 80"),
+			wideLabel,
+			narrowLabel,
 			tText(tr, locale, "tui.preview.uitree", "UiTree JSON"),
 		}
 		var tabLine string
@@ -302,35 +328,55 @@ func (d PreviewDock) Render(
 		return strings.Join([]string{metaLine, lbl, box}, "\n")
 	}
 
-	// Dual-width ANSI preview (Wide 120 + Narrow 80). Need room for 2 labels + 2 boxes (>= 2 + 2*(frame+1)).
-	minDualH := 2 + styles.PreviewBox.GetVerticalFrameSize() + 1 + styles.PreviewNarrow.GetVerticalFrameSize() + 1
-	if remH < minDualH {
+	// Dual-width ANSI preview: probe natural content height of Wide + Narrow at their tightened
+	// logical widths BEFORE committing to dual-panel layout. If remH < requiredDualH, automatically
+	// switch to single-panel Tab mode so neither panel loses rows to vertical clipping.
+	if wideCanvasW <= 0 || narrowCanvasW <= 0 {
+		return renderCompactSingleTab(remH)
+	}
+	wideRaw := fetchRaw(host, effWideW, 0, "ansi")
+	narrowRaw := fetchRaw(host, effNarrowW, 0, "ansi")
+	wideContentH := maxInt(1, len(strings.Split(wideRaw, "\n")))
+	narrowContentH := maxInt(1, len(strings.Split(narrowRaw, "\n")))
+	wideBoxH := wideContentH + styles.PreviewBox.GetVerticalFrameSize()
+	narrowBoxH := narrowContentH + styles.PreviewNarrow.GetVerticalFrameSize()
+	requiredDualH := 2 + wideBoxH + narrowBoxH
+	if remH < requiredDualH {
 		return renderCompactSingleTab(remH)
 	}
 
-	boxesBudget := remH - 2
-	wideBudget := (boxesBudget + 1) / 2
-	wideBox := renderBox(styles.PreviewBox, boxW, wideBudget, host, 120, "ansi")
+	wideBox := renderRawInBox(styles.PreviewBox, boxW, wideBoxH, wideRaw, "ansi")
 	if wideBox == "" {
 		return ""
 	}
-	narrowBudget := boxesBudget - blockLines(wideBox)
-	narrowBox := renderBox(styles.PreviewNarrow, narrowBoxW, narrowBudget, host, 80, "ansi")
+	narrowBox := renderRawInBox(styles.PreviewNarrow, narrowBoxW, narrowBoxH, narrowRaw, "ansi")
 	if narrowBox == "" {
 		return strings.Join([]string{
 			metaLine,
-			clipLineVisible(styles.Muted.Render(tText(tr, locale, "tui.preview.wide", "Wide 120")), termWidth),
+			clipLineVisible(styles.Muted.Render(wideLabel), termWidth),
 			wideBox,
 		}, "\n")
 	}
 
 	return strings.Join([]string{
 		metaLine,
-		clipLineVisible(styles.Muted.Render(tText(tr, locale, "tui.preview.wide", "Wide 120")), termWidth),
+		clipLineVisible(styles.Muted.Render(wideLabel), termWidth),
 		wideBox,
-		clipLineVisible(styles.Muted.Render(tText(tr, locale, "tui.preview.narrow", "Narrow 80")), termWidth),
+		clipLineVisible(styles.Muted.Render(narrowLabel), termWidth),
 		narrowBox,
 	}, "\n")
+}
+
+func previewWidthLabel(tr port.Translator, locale, key, fallback string, reqW, effW int) string {
+	base := tText(tr, locale, key, fallback)
+	if effW <= 0 || effW >= reqW {
+		return base
+	}
+	reqStr := strconv.Itoa(reqW)
+	if strings.HasSuffix(base, reqStr) {
+		return strings.TrimSuffix(base, reqStr) + fmt.Sprintf("%d (%d)", effW, reqW)
+	}
+	return fmt.Sprintf("%s (%d/%d)", base, effW, reqW)
 }
 
 func minInt(a, b int) int {

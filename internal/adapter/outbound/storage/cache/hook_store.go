@@ -23,18 +23,18 @@ const (
 	hookSidecarSchemaVersion   = 1
 	hookSidecarSanitizationVer = 1
 	hookLockStaleAge           = 2 * time.Second
-	hookLockWaitBudget       = 50 * time.Millisecond
-	hookSidecarFreshTTL      = 30 * time.Minute
-	hookSidecarMaxFiles      = 50
-	hookSidecarMaxAge        = 24 * time.Hour
-	hookMaxActiveItems       = 32
-	hookMaxCompletedEvents   = 256
-	hookMaxTombstones        = 512
-	hookMaxInvocations       = 128
-	hookMaxMatchedOutOfOrder = 64
-	hookPermanentGapLookback = 32
-	hookTombstoneTTLMs       = int64(10 * time.Minute / time.Millisecond)
-	hookPendingConfirmTTLMs  = int64(5 * time.Minute / time.Millisecond)
+	hookLockWaitBudget         = 50 * time.Millisecond
+	hookSidecarFreshTTL        = 30 * time.Minute
+	hookSidecarMaxFiles        = 50
+	hookSidecarMaxAge          = 24 * time.Hour
+	hookMaxActiveItems         = 32
+	hookMaxCompletedEvents     = 256
+	hookMaxTombstones          = 512
+	hookMaxInvocations         = 128
+	hookMaxMatchedOutOfOrder   = 64
+	hookPermanentGapLookback   = 32
+	hookTombstoneTTLMs         = int64(10 * time.Minute / time.Millisecond)
+	hookPendingConfirmTTLMs    = int64(5 * time.Minute / time.Millisecond)
 )
 
 func effectiveHookLockWaitBudget() time.Duration {

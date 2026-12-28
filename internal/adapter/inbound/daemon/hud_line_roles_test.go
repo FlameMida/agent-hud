@@ -59,14 +59,14 @@ func TestDaemonHudLineRolesPropagation(t *testing.T) {
 
 	// 1. Wide 120-col Pi busy payload -> [blank, identity, metrics, activity, bottom].
 	widePayload := map[string]any{
-		"session_id":      "roles-wide",
-		"cwd":             cfgDir,
-		"terminal_width":  120,
-		"terminal_height": 24,
-		"surface":         "footer",
-		"status":          map[string]any{"state": "working"},
-		"model":           map[string]any{"provider": "anthropic", "id": "claude-sonnet-4-5", "display_name": "Sonnet 4.5"},
-		"context":         map[string]any{"used_tokens": 200000, "max_tokens": 1000000, "used_percentage": 20},
+		"session_id":        "roles-wide",
+		"cwd":               cfgDir,
+		"terminal_width":    120,
+		"terminal_height":   24,
+		"surface":           "footer",
+		"status":            map[string]any{"state": "working"},
+		"model":             map[string]any{"provider": "anthropic", "id": "claude-sonnet-4-5", "display_name": "Sonnet 4.5"},
+		"context":           map[string]any{"used_tokens": 200000, "max_tokens": 1000000, "used_percentage": 20},
 		"rate_limit_status": 200,
 		"rate_limit_headers": map[string]any{
 			"anthropic-ratelimit-unified-5h-utilization": "0.42",

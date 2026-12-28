@@ -217,21 +217,21 @@ type HookEvent struct {
 	Event                string `json:"event"`
 	TimestampUnixMs      int64  `json:"timestampUnixMs"`
 	IdentifiersSanitized bool   `json:"-"`
-	ToolID          string `json:"toolId,omitempty"`
-	ToolName        string `json:"toolName,omitempty"`
-	Target          string `json:"target,omitempty"`
-	Category        string `json:"category,omitempty"` // "tool" | "mcp" | "agent"
-	IsMCP           bool   `json:"isMcp,omitempty"`
-	HasError        bool   `json:"hasError,omitempty"`
-	AgentID         string `json:"agentId,omitempty"`
-	AgentRole       string `json:"agentRole,omitempty"`
-	FullyIdle       *bool  `json:"fullyIdle,omitempty"`
-	CWD             string `json:"cwd,omitempty"`
-	TranscriptPath  string `json:"transcriptPath,omitempty"`
-	ModelName       string `json:"modelName,omitempty"`
-	InvocationNum   *int   `json:"invocationNum,omitempty"`
-	InitialNumSteps *int   `json:"initialNumSteps,omitempty"`
-	StepIdx         *int   `json:"stepIdx,omitempty"`
+	ToolID               string `json:"toolId,omitempty"`
+	ToolName             string `json:"toolName,omitempty"`
+	Target               string `json:"target,omitempty"`
+	Category             string `json:"category,omitempty"` // "tool" | "mcp" | "agent"
+	IsMCP                bool   `json:"isMcp,omitempty"`
+	HasError             bool   `json:"hasError,omitempty"`
+	AgentID              string `json:"agentId,omitempty"`
+	AgentRole            string `json:"agentRole,omitempty"`
+	FullyIdle            *bool  `json:"fullyIdle,omitempty"`
+	CWD                  string `json:"cwd,omitempty"`
+	TranscriptPath       string `json:"transcriptPath,omitempty"`
+	ModelName            string `json:"modelName,omitempty"`
+	InvocationNum        *int   `json:"invocationNum,omitempty"`
+	InitialNumSteps      *int   `json:"initialNumSteps,omitempty"`
+	StepIdx              *int   `json:"stepIdx,omitempty"`
 }
 
 // HookCompletedRecord records one completed tool/MCP/agent event for watermark deduplication.

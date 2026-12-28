@@ -558,11 +558,16 @@ func TestCompetingFullRebuildRejectedStagedCursorSkipsCostCommit(t *testing.T) {
 
 		// Juxtaposed check: a genuinely anchored late Gen1 candidate MUST STILL be rejected by low-gen guard!
 		lateCand := costResolver.EvaluateReadOnly(&hud.CanonicalState{
-			HostID:      "claude",
-			SourceGen:   1,
-			Workspace:   hud.WorkspaceInfo{SessionID: "s-evict"},
-			ModelUsage:  map[string]hud.ModelTokenUsage{"claude-sonnet-4-5": {Normal: hud.TokenPricingVector{UncachedInput: 9_000_000}}},
-		}, func() (p config.Profile) { p, _ = config.PresetProfile("full"); tVal := true; p.Cost.Enabled = &tVal; return p }(), time.Now())
+			HostID:     "claude",
+			SourceGen:  1,
+			Workspace:  hud.WorkspaceInfo{SessionID: "s-evict"},
+			ModelUsage: map[string]hud.ModelTokenUsage{"claude-sonnet-4-5": {Normal: hud.TokenPricingVector{UncachedInput: 9_000_000}}},
+		}, func() (p config.Profile) {
+			p, _ = config.PresetProfile("full")
+			tVal := true
+			p.Cost.Enabled = &tVal
+			return p
+		}(), time.Now())
 		if lateCand.ShouldCommit {
 			t.Fatalf("anchored late Gen1 candidate must be rejected when CostState is at Gen2!")
 		}
@@ -582,7 +587,7 @@ func TestCompetingFullRebuildRejectedStagedCursorSkipsCostCommit(t *testing.T) {
 		svc.SetNowFn(clockFn)
 		_, _ = svc.Render(context.Background(), makeReq("s-cal", wsDir, txPath))
 		_ = os.WriteFile(txPath, []byte(makeLine("m2", 2_000_000)), 0o600)
-		clockNano.Add(int64(2 * time.Second))
+		clockNano.Add(int64(65 * time.Second))
 		_, _ = svc.Render(context.Background(), makeReq("s-cal", wsDir, txPath))
 
 		// Disable cost, evict cursor, write partial line (offset=0 same inode) then complete line on same inode, and render off-cost!
@@ -591,13 +596,13 @@ func TestCompetingFullRebuildRejectedStagedCursorSkipsCostCommit(t *testing.T) {
 		f, _ := os.OpenFile(txPath, os.O_WRONLY|os.O_TRUNC, 0o600)
 		_, _ = f.WriteString(`{"partial":`)
 		_ = f.Close()
-		clockNano.Add(int64(2 * time.Second))
+		clockNano.Add(int64(65 * time.Second))
 		_, _ = svc.Render(context.Background(), makeReq("s-cal", wsDir, txPath))
 		// Same inode now completes m2 + m3 (offset 0 -> full complete lines without inode replacement!).
 		f2, _ := os.OpenFile(txPath, os.O_WRONLY|os.O_TRUNC, 0o600)
 		_, _ = f2.WriteString(makeLine("m2", 2_000_000) + makeLine("m3", 1_000_000))
 		_ = f2.Close()
-		clockNano.Add(int64(2 * time.Second))
+		clockNano.Add(int64(65 * time.Second))
 		_, _ = svc.Render(context.Background(), makeReq("s-cal", wsDir, txPath))
 
 		// Raise catalog price to $10/M and re-enable cost ONLY 200ms later (INSIDE 1s SWR TTL, file unchanged!).
@@ -618,11 +623,11 @@ func TestCompetingFullRebuildRejectedStagedCursorSkipsCostCommit(t *testing.T) {
 		// Scenario 7 & 8b: Disable cost -> evict cursor -> scan offset>0 -> REAL file replacement (UnanchoredSawRebuild=true) -> re-enable within 1s SWR TTL -> promotes to Gen3 full recompute!
 		_ = os.WriteFile(filepath.Join(cfgDir, "config.jsonc"), []byte(`{"cost":{"enabled":false}}`), 0o600)
 		_ = os.RemoveAll(filepath.Join(cacheDir, "buckets", "transcript"))
-		clockNano.Add(int64(2 * time.Second))
+		clockNano.Add(int64(65 * time.Second))
 		_, _ = svc.Render(context.Background(), makeReq("s-cal", wsDir, txPath))
 		// Real file replacement while off-cost (disk.Offset > 0 -> sets UnanchoredSawRebuild = true!).
 		_ = os.WriteFile(txPath, []byte(makeLine("m-replaced", 500_000)), 0o600)
-		clockNano.Add(int64(2 * time.Second))
+		clockNano.Add(int64(65 * time.Second))
 		_, _ = svc.Render(context.Background(), makeReq("s-cal", wsDir, txPath))
 
 		// Re-enable cost within 200ms (SWR 1s TTL!) -> MUST bypass unanchored cache, promote SourceGen to Gen3, and authorize full recompute ($5.00 = 500k * $10/M)!

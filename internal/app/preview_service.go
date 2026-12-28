@@ -135,7 +135,7 @@ func (s *PreviewService) Preview(_ context.Context, req port.PreviewRequest) ([]
 		switch strings.ToLower(req.Icons) {
 		case "nerd", "unicode", "ascii":
 			effProf.Theme.Icons = strings.ToLower(req.Icons)
-			if effProf.Theme.Icons == "ascii" {
+			if effProf.Theme.Icons == "ascii" && effProf.Theme.Separator == "" {
 				effProf.Theme.Separator = " | "
 			}
 		default:
@@ -178,6 +178,9 @@ func (s *PreviewService) Preview(_ context.Context, req port.PreviewRequest) ([]
 		state.Custom = clonedCustom
 	}
 	ir := s.builder.Build(state, effProf, width)
+	if req.HeightBudget > 0 {
+		layout.ApplyVerticalBudgetWithCapacity(&ir, req.HeightBudget)
+	}
 	return targetEmitter.Emit(ir, effProf.EffectiveTheme(), width)
 }
 
@@ -461,7 +464,7 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 		Agents:      agents,
 		Tasks:       tasks,
 		MCP:         mcpInfo,
-		Env: envInfo,
+		Env:         envInfo,
 		Memory: &hud.MetricRatio{
 			Used:     10_000,
 			Limit:    16_000,
