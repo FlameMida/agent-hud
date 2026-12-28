@@ -1,0 +1,1350 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head><script>window.__PREVIEW_ARCHIVED__=true;</script>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-hud v3 布局重设计定稿（final-hud-v8）</title>
+<style>
+  :root {
+    --bg: #0e1118;
+    --surface: #161b26;
+    --surface-2: #1c2231;
+    --border: #2a334a;
+    --text: #e6ebf5;
+    --muted: #8b95b5;
+    --accent: #7aa2f7;
+    --ok: #9ece6a;
+    --warn: #e0af68;
+    --crit: #f7768e;
+  }
+  html[data-theme="light"] {
+    --bg: #f3f6fb;
+    --surface: #ffffff;
+    --surface-2: #eef2fa;
+    --border: #d2dbe9;
+    --text: #1b2234;
+    --muted: #5a647e;
+    --accent: #2f5bd3;
+    --ok: #2e7d32;
+    --warn: #b26a00;
+    --crit: #c62828;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 20px 26px 56px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
+    font-size: 13.5px;
+    line-height: 1.55;
+  }
+  .page { max-width: 1320px; margin: 0 auto; }
+  header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 16px;
+    flex-wrap: wrap;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 16px;
+  }
+  h1 { margin: 0 0 4px; font-size: 20px; }
+  h2 { margin: 22px 0 8px; font-size: 16px; }
+  h3 { margin: 0 0 6px; font-size: 14px; }
+  .sub { margin: 0; color: var(--muted); font-size: 12.5px; }
+  .header-actions { display: flex; gap: 8px; align-items: center; }
+  .btn-toggle {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    padding: 6px 12px;
+    border-radius: 7px;
+    cursor: pointer;
+    font-size: 12px;
+    font-family: inherit;
+  }
+  .btn-toggle:hover { border-color: var(--accent); }
+
+  .toolbar {
+    position: sticky;
+    top: 8px;
+    z-index: 30;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 14px;
+    align-items: center;
+    padding: 10px 14px;
+    border-radius: 10px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.14);
+    margin-bottom: 14px;
+  }
+  .ctrl { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; }
+  .ctrl-label { color: var(--muted); font-weight: 600; white-space: nowrap; }
+  .pills {
+    display: inline-flex;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 7px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .pill {
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    padding: 4px 9px;
+    border-radius: 5px;
+    cursor: pointer;
+    font-size: 11.5px;
+    font-family: inherit;
+    outline: none;
+  }
+  .pill:hover { color: var(--text); }
+  .pill.is-active { background: #335599; color: #ffffff; font-weight: 600; }
+
+  .slider-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 3px 10px;
+    border-radius: 7px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+  }
+  .slider-wrap input[type="range"] { width: 140px; accent-color: #7aa2f7; }
+  .mode-badge {
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-weight: 600;
+  }
+  .mode-badge.wide { background: rgba(122, 162, 247, 0.18); color: #7aa2f7; }
+  .mode-badge.narrow { background: rgba(224, 175, 104, 0.2); color: #e0af68; }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px 16px;
+    margin-bottom: 16px;
+  }
+  .card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+  .tag {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--muted);
+  }
+  .tag.accent { border-color: rgba(122, 162, 247, 0.55); color: var(--accent); font-weight: 600; }
+
+  .term-stack { display: flex; flex-direction: column; gap: 10px; }
+  .term-scroller { overflow-x: auto; padding-bottom: 2px; }
+  .term-outer { display: inline-flex; align-items: stretch; gap: 10px; }
+  .term-frame {
+    box-sizing: content-box;
+    border-radius: 8px;
+    overflow: hidden;
+    border: 1px solid #2b344d;
+    background: #131722;
+    color: #dbe4f8;
+    font-family: "JetBrains Mono", "SF Mono", "Cascadia Mono", Menlo, Monaco, Consolas, "PingFang SC", "Noto Sans Mono CJK SC", monospace;
+    font-size: 12px;
+    line-height: 1.55;
+  }
+  .term-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 4px 10px;
+    background: #1b2131;
+    border-bottom: 1px solid #262e44;
+    font-size: 11px;
+    color: #8b95b5;
+  }
+  .term-bar .left-meta { display: inline-flex; align-items: center; gap: 8px; }
+  .term-dots { display: inline-flex; gap: 4px; }
+  .term-dots i { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #3a4460; }
+  .term-body { padding: 6px 0 8px; }
+  .term-prompt {
+    color: #5b6582;
+    border-bottom: 1px solid #262e44;
+    padding: 0 2ch 4px;
+    margin-bottom: 5px;
+    font-size: 11px;
+    white-space: pre;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .term-rows { display: flex; flex-direction: column; gap: 1px; }
+  .hud-line {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    white-space: pre;
+    font-variant-ligatures: none;
+    box-sizing: border-box;
+    width: 100%;
+    overflow: hidden;
+  }
+  .hud-left, .hud-right { display: inline-block; white-space: pre; }
+  .hud-right { text-align: right; }
+  .term-footer-chrome {
+    margin-top: 5px;
+    padding: 4px 2ch 0;
+    border-top: 1px solid #1e2436;
+    color: #5e6886;
+    font-size: 11px;
+    white-space: pre;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .meter-col {
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-start;
+    padding-top: 52px;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .col-pill {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    background: #1b2824;
+    color: #8fd18b;
+    border: 1px solid #2b4437;
+    white-space: nowrap;
+  }
+  .col-pill.tight { background: #2e2618; color: #e0af68; border-color: #4f3e20; }
+  .col-pill.over  { background: #351b24; color: #f7768e; border-color: #5e2939; }
+
+  .matrix-tabs { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; align-items: center; }
+  .matrix-grid { display: flex; flex-direction: column; gap: 12px; }
+  .matrix-item-title { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 5px; }
+
+  .spec-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 12px;
+  }
+  .spec-box {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-size: 12.5px;
+  }
+  .spec-box h4 { margin: 0 0 6px; font-size: 13px; color: var(--accent); }
+  .spec-box ul { margin: 0; padding-left: 16px; color: var(--muted); }
+  .spec-box li { margin-bottom: 3px; }
+  .spec-box code { color: var(--text); font-size: 11.5px; }
+</style>
+</head>
+<body>
+<div class="page">
+  <header>
+    <div>
+      <h1>agent-hud v3 布局重设计定稿（final-hud-v8）</h1>
+      <p class="sub">极简零噪四端统一布局：<strong>去除 <code>⚙ WORKING / ● READY</code>，仅待确认时亮起 <code>⚠ 待确认 (+1)</code></strong>；<strong>计费默认关闭</strong>（<code>cost.enabled: false</code>，可随时手动开启）；<strong>MCP 展示具体正在使用/已用/已配的服务器名</strong>（如 <code>▸ mcp:codegraph</code> / <code>mcp:context7, blender</code> / <code>⚠ mcp:blender err</code>）；右下角统一 <code>[沙箱 ON/OFF]  ⚡ N tok/s · avg M</code>。</p>
+    </div>
+    <div class="header-actions">
+      <button type="button" class="btn-toggle" id="themeToggleBtn">切换浅色/深色页面</button>
+    </div>
+  </header>
+
+  <div class="toolbar" id="toolbar">
+    <div class="ctrl">
+      <span class="ctrl-label">宿主</span>
+      <div class="pills" data-group="host">
+        <button type="button" class="pill is-active" data-val="agy">Antigravity (agy)</button>
+        <button type="button" class="pill" data-val="claude">Claude Code</button>
+        <button type="button" class="pill" data-val="pi">Pi</button>
+        <button type="button" class="pill" data-val="codex">Codex (UiTree)</button>
+      </div>
+    </div>
+    <div class="ctrl">
+      <span class="ctrl-label">接入</span>
+      <div class="pills" data-group="billing">
+        <button type="button" class="pill is-active" data-val="sub">官方订阅</button>
+        <button type="button" class="pill" data-val="api">第三方 API / BYOM</button>
+      </div>
+    </div>
+    <div class="ctrl">
+      <span class="ctrl-label">计费</span>
+      <div class="pills" data-group="costMode">
+        <button type="button" class="pill is-active" data-val="off">默认关闭</button>
+        <button type="button" class="pill" data-val="on">手动开启</button>
+      </div>
+    </div>
+    <div class="ctrl">
+      <span class="ctrl-label">预设</span>
+      <div class="pills" data-group="preset">
+        <button type="button" class="pill is-active" data-val="full">full</button>
+        <button type="button" class="pill" data-val="compact">compact</button>
+        <button type="button" class="pill" data-val="minimal">minimal</button>
+        <button type="button" class="pill" data-val="zen">zen</button>
+      </div>
+    </div>
+    <div class="ctrl">
+      <span class="ctrl-label">状态</span>
+      <div class="pills" data-group="scenario">
+        <button type="button" class="pill is-active" data-val="busy">运行中</button>
+        <button type="button" class="pill" data-val="idle">空闲态</button>
+        <button type="button" class="pill" data-val="alert">高水位告警</button>
+        <button type="button" class="pill" data-val="confirm">待确认 + MCP 错</button>
+        <button type="button" class="pill" data-val="notice">配置降级 Notice</button>
+      </div>
+    </div>
+    <div class="ctrl">
+      <span class="ctrl-label">主题</span>
+      <div class="pills" data-group="theme">
+        <button type="button" class="pill is-active" data-val="default">default</button>
+        <button type="button" class="pill" data-val="tokyo-night">tokyo-night</button>
+        <button type="button" class="pill" data-val="catppuccin-mocha">catppuccin</button>
+        <button type="button" class="pill" data-val="nord">nord</button>
+        <button type="button" class="pill" data-val="minimal-mono">mono</button>
+        <button type="button" class="pill" data-val="capsule">capsule</button>
+      </div>
+    </div>
+    <div class="ctrl">
+      <span class="ctrl-label">语言</span>
+      <div class="pills" data-group="lang">
+        <button type="button" class="pill is-active" data-val="zh">简体中文</button>
+        <button type="button" class="pill" data-val="en">English</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Section 1: Dual Viewport -->
+  <div class="card">
+    <div class="card-head">
+      <div>
+        <h3>1. 宽屏 120 列 &amp; 窄屏 80 列同屏定稿预览</h3>
+        <p class="sub" id="scenarioDesc"></p>
+      </div>
+      <span class="tag accent">断点 110 列 · 宽屏 pad 2/2 · 窄屏 pad 1/1</span>
+    </div>
+    <div class="term-stack" id="dualPreview"></div>
+  </div>
+
+  <!-- Section 2: Dynamic Width Slider -->
+  <div class="card">
+    <div class="card-head">
+      <div>
+        <h3>2. 实时列宽响应验证（拖动跨过 110 列断点，核对宽/窄无缝切换与极窄降级）</h3>
+        <p class="sub">验证 <code>&gt;=110</code> 宽屏版式、<code>80..109</code> 窄屏独立多行零缺失版式，以及 <code>60..79</code> 极窄屏单行渐进降级（绝不折行）。</p>
+      </div>
+      <div class="ctrl">
+        <div class="slider-wrap">
+          <input type="range" id="widthSlider" min="60" max="140" value="96" step="2">
+          <strong id="widthLabel">96 cols</strong>
+          <span class="mode-badge narrow" id="widthModeBadge">窄屏布局</span>
+        </div>
+        <div class="pills" id="quickWidths">
+          <button type="button" class="pill" data-w="140">140</button>
+          <button type="button" class="pill" data-w="110">110</button>
+          <button type="button" class="pill is-active" data-w="96">96</button>
+          <button type="button" class="pill" data-w="80">80</button>
+          <button type="button" class="pill" data-w="64">64 极窄</button>
+        </div>
+      </div>
+    </div>
+    <div class="term-stack" id="sliderPreview"></div>
+  </div>
+
+  <!-- Section 3: All 4 Hosts Simultaneous Comparison Matrix -->
+  <div class="card">
+    <div class="card-head">
+      <div>
+        <h3>3. 四宿主一致性对照矩阵（当前预设 / 计费开关 / 主题 / 状态 / 语言）</h3>
+        <p class="sub">默认状态下无 <code>⚙ WORKING</code> 噪音、无默认费用数字，行 1 直接突出模型+路径+Git；左下角展示具体在用/已配的 <code>mcp:&lt;server&gt;</code>，右下角统一 <code>[沙箱 ON/OFF]  ⚡ N tok/s · avg M</code>。切换上方「状态 → 待确认 + MCP 错」可看 <code>⚠ 待确认 (+1)</code> 与 <code>⚠ mcp:blender err</code> 亮起效果。</p>
+      </div>
+      <div class="matrix-tabs">
+        <div class="pills" id="matrixViewport">
+          <button type="button" class="pill is-active" data-mv="120">宽屏 120 列</button>
+          <button type="button" class="pill" data-mv="80">窄屏 80 列</button>
+        </div>
+        <div class="pills" id="matrixBilling">
+          <button type="button" class="pill is-active" data-mb="sub">官方订阅</button>
+          <button type="button" class="pill" data-mb="api">第三方 API / BYOM</button>
+        </div>
+      </div>
+    </div>
+    <div class="matrix-grid" id="matrixGrid"></div>
+  </div>
+
+  <!-- Section 4: Frozen Design Rules & Simulation Boundary -->
+  <div class="card">
+    <div class="card-head">
+      <h3>4. 还原要点与模拟边界</h3>
+      <span class="tag">静态离线定稿 v8 · 零外部依赖</span>
+    </div>
+    <div class="spec-grid">
+      <div class="spec-box">
+        <h4>统一 4 锚点骨架（full 宽屏）</h4>
+        <ul>
+          <li><code>Row 1</code>：<code>[⚠ 待确认] model project git</code> ⟷ <code>duration [cost]</code>（状态仅待确认时出现；<code>cost.enabled</code> 默认 <code>false</code>，手动开启后即刻出现在 Row 1 右）</li>
+          <li><code>Row 2</code>：<code>context cache [tokens]</code> ⟷ <code>quota:primary</code>（第三方 API 无配额时右侧显示 <code>tokens (↑ ↓)</code> 明细）</li>
+          <li><code>Row 3</code>：<code>tools agents tasks</code> ⟷ <code>quota:secondary</code>（Agy 3P 与 Row 2 Gemini 垂直齐平、末项零尾空；无活动且无次配额自动折叠）</li>
+          <li><code>Row 4</code>：<code>mcp environment</code>（具体 MCP 名 + <code>rules/hooks</code>）⟷ <strong><code>sandbox speed</code></strong>（<code>[沙箱 ON/OFF]  ⚡ N tok/s · avg M</code>；状态栏不显 TTFT，TTFT 保留于 <code>agent-hud -p</code>）</li>
+        </ul>
+      </div>
+      <div class="spec-box">
+        <h4>MCP 具名显示、静默状态与默认关计费</h4>
+        <ul>
+          <li><strong>MCP 优先级</strong>：报错 <code>⚠ mcp:&lt;srv&gt; err</code>（红粗）&gt; 正在调用 <code>▸ mcp:&lt;srv&gt;</code>（高亮粗）&gt; 本会话已用 / 已配置 <code>mcp:&lt;srv1&gt;, &lt;srv2&gt;</code>（宽最多 2 个 <code>+N</code>，窄最多 1 个 <code>+N</code>；仅知数量时兜底 <code>mcp:N</code>）。</li>
+          <li><strong>状态静默</strong>：去除 <code>⚙ 运行中 / ● 就绪 / AUTO</code> 常规噪音，仅在 <code>confirm</code>（等待用户批准）时于行首高亮 <code>⚠ 待确认 (+N)</code>（保留显式 Vim <code>[N]</code> 模式）。</li>
+          <li><strong>计费默认关闭</strong>：<code>cost.enabled</code> 默认 <code>false</code>（跳过 HUD 展示与计费账本写入，仍保留解耦上下文窗口解析）；显式设为 <code>true</code> 后自动走 4 层定价并展示。</li>
+        </ul>
+      </div>
+      <div class="spec-box">
+        <h4>模拟边界与已知偏差</h4>
+        <ul>
+          <li><strong>已知偏差 1</strong>：浏览器 CSS 等宽字距与真实终端模拟器存在字体级像素差异。</li>
+          <li><strong>已知偏差 2</strong>：Codex MCP 快照无实时终端列宽，按 <code>COLUMNS</code>/120 逻辑预算渲染；未显式设主题时继续映射 Codex 原生语义色。</li>
+          <li><strong>模拟边界</strong>：本页模型、配额、MCP 服务器名、费用、速率与工具均为静态仿真样例；真实数据由 Go 归一化器、Hook/Transcript/Workspace 采集器与仲裁引擎提供。</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  const THEMES = {
+    "default":          { ok:"#9ece6a", warn:"#e0af68", crit:"#f7768e", model:"#7aa2f7", proj:"#73daca", git:"#bb9af7", muted:"#8b95b5", accent:"#7dcfff", sep:"#454e6b", num:"#eef2ff", capsule:false },
+    "tokyo-night":      { ok:"#9ece6a", warn:"#e0af68", crit:"#f7768e", model:"#7aa2f7", proj:"#7dcfff", git:"#bb9af7", muted:"#787c99", accent:"#2ac3de", sep:"#3b4261", num:"#c0caf5", capsule:false },
+    "catppuccin-mocha": { ok:"#a6e3a1", warn:"#f9e2af", crit:"#f38ba8", model:"#cba6f7", proj:"#94e2d5", git:"#f5c2e7", muted:"#9399b2", accent:"#89dceb", sep:"#45475a", num:"#cdd6f4", capsule:false },
+    "nord":             { ok:"#a3be8c", warn:"#ebcb8b", crit:"#bf616a", model:"#81a1c1", proj:"#8fbcbb", git:"#b48ead", muted:"#8891a6", accent:"#88c0d0", sep:"#4c566a", num:"#eceff4", capsule:false },
+    "minimal-mono":     { ok:"#9ece6a", warn:"#e0af68", crit:"#f7768e", model:"#eceff4", proj:"#a9b1c3", git:"#939bb0", muted:"#6e7688", accent:"#d4d8e2", sep:"#3a3f4b", num:"#e2e6f0", capsule:false },
+    "capsule":          { ok:"#9ece6a", warn:"#f2c16b", crit:"#ff7a93", model:"#9ab8ff", proj:"#73daca", git:"#c9a8ff", muted:"#7c87a6", accent:"#7dcfff", sep:"#3a4563", num:"#eef2ff", capsule:true  },
+  };
+
+  const state = {
+    host: "agy",
+    billing: "sub",
+    costMode: "off",
+    preset: "full",
+    scenario: "busy",
+    theme: "default",
+    lang: "zh",
+    sliderWidth: 96,
+    matrixViewport: 120,
+    matrixBilling: "sub",
+  };
+
+  const BREAKPOINT = 110;
+
+  function visWidth(str) {
+    let w = 0;
+    for (const ch of Array.from(str)) {
+      const cp = ch.codePointAt(0);
+      if (cp < 0x20 || (cp >= 0x7f && cp < 0xa0)) continue;
+      if (
+        (cp >= 0x1100 && cp <= 0x115f) ||
+        (cp >= 0x2e80 && cp <= 0xa4cf) ||
+        (cp >= 0xac00 && cp <= 0xd7a3) ||
+        (cp >= 0xf900 && cp <= 0xfaff) ||
+        (cp >= 0xfe10 && cp <= 0xfe6f) ||
+        (cp >= 0xff00 && cp <= 0xff60) ||
+        (cp >= 0xffe0 && cp <= 0xffe6) ||
+        (cp >= 0x1f300 && cp <= 0x1faff)
+      ) w += 2;
+      else w += 1;
+    }
+    return w;
+  }
+
+  function truncateVis(str, maxCols) {
+    if (maxCols <= 0 || !str) return "";
+    if (visWidth(str) <= maxCols) return str;
+    if (maxCols === 1) return Array.from(str)[0] || "…";
+    let out = "", w = 0;
+    for (const ch of Array.from(str)) {
+      const cw = visWidth(ch);
+      if (w + cw > maxCols - 1) break;
+      out += ch;
+      w += cw;
+    }
+    return out + "…";
+  }
+
+  function esc(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+  function sp(text, role, opts) {
+    return { text: String(text), role: role || "", bold: Boolean(opts && opts.bold), link: Boolean(opts && opts.link), capsule: Boolean(opts && opts.capsule) };
+  }
+
+  function spanW(s) { return visWidth(s.text) + (s.capsule && s.text ? 2 : 0); }
+  function segW(spans) { let w = 0; for (const s of spans) w += spanW(s); return w; }
+
+  function capsuleBg(hex) {
+    const r = parseInt(hex.slice(1, 3), 16), g = parseInt(hex.slice(3, 5), 16), b = parseInt(hex.slice(5, 7), 16);
+    return `rgb(${Math.floor((15 * 84 + r * 16) / 100)},${Math.floor((19 * 84 + g * 16) / 100)},${Math.floor((29 * 84 + b * 16) / 100)})`;
+  }
+
+  function renderSpans(spans, theme, isCodex) {
+    return spans.map(s => {
+      const color = theme[s.role] || "";
+      const styles = [];
+      if (color) styles.push(`color:${color}`);
+      if (s.bold || s.capsule) styles.push("font-weight:600");
+      if (s.link && !isCodex) styles.push("text-decoration:underline;text-decoration-style:dotted;text-underline-offset:2px");
+      let txt = s.text;
+      if (s.capsule) {
+        if (isCodex) txt = "[" + txt + "]";
+        else styles.push(`background:${capsuleBg(color || "#7aa2f7")};padding:0 1ch;border-radius:3px`);
+      }
+      if (!styles.length) return esc(txt);
+      return `<span style="${styles.join(";")}">${esc(txt)}</span>`;
+    }).join("");
+  }
+
+  function bar(pct, cells, role) {
+    const f = Math.max(0, Math.min(cells, Math.round((pct / 100) * cells)));
+    const e = cells - f;
+    const out = [];
+    if (f > 0) out.push(sp("█".repeat(f), role));
+    if (e > 0) out.push(sp("░".repeat(e), "sep"));
+    return out;
+  }
+
+  function roleForPct(pct, warn, crit) {
+    const p = Math.round(pct);
+    if (p >= crit) return "crit";
+    if (p >= warn) return "warn";
+    return "ok";
+  }
+
+  function joinSegs(segs, sepSpan) {
+    const out = [];
+    const list = segs.filter(s => s && s.length > 0);
+    list.forEach((seg, i) => {
+      if (i > 0 && sepSpan) out.push(sepSpan);
+      out.push(...seg);
+    });
+    return out;
+  }
+
+  function formatSmartPath(raw, limit) {
+    if (visWidth(raw) <= limit) return raw;
+    const parts = raw.split("/").filter(Boolean);
+    if (parts.length >= 2) {
+      const cur = parts.slice();
+      for (let i = 1; i < cur.length - 1; i++) {
+        cur[i] = cur[i][0];
+        const cand = cur.join("/");
+        if (visWidth(cand) <= limit) return cand;
+      }
+      const leaf = parts[parts.length - 1];
+      if (visWidth(leaf) <= limit) return leaf;
+      return truncateVis(leaf, limit);
+    }
+    return truncateVis(raw, limit);
+  }
+
+  function formatMcpNames(names, maxItems, maxEachCols) {
+    if (!names || names.length === 0) return "";
+    const shown = names.slice(0, maxItems).map(n => truncateVis(n, maxEachCols));
+    const rem = names.length - shown.length;
+    return shown.join(", ") + (rem > 0 ? ` +${rem}` : "");
+  }
+
+  function renderMcpSegment(d, isNarrow, isTiny) {
+    const maxItems = isNarrow ? 1 : 2;
+    const maxEach = isTiny ? 10 : isNarrow ? 12 : 16;
+    // Priority 1: Visible MCP error -> named critical badge
+    if (d.mcpErrServers && d.mcpErrServers.length > 0) {
+      const label = formatMcpNames(d.mcpErrServers, 1, maxEach);
+      return [sp(`⚠ mcp:${label} err`, "crit", { bold: true })];
+    }
+    // Priority 2: Actively running MCP server right now -> accented active badge
+    if (d.mcpActiveServers && d.mcpActiveServers.length > 0) {
+      const label = formatMcpNames(d.mcpActiveServers, maxItems, maxEach);
+      return [sp(`▸ mcp:${label}`, "accent", { bold: true })];
+    }
+    // Priority 3: Recently used in session -> named muted-num badge
+    if (d.mcpUsedServers && d.mcpUsedServers.length > 0) {
+      const label = formatMcpNames(d.mcpUsedServers, maxItems, maxEach);
+      return [sp("mcp:", "muted"), sp(label, "num")];
+    }
+    // Priority 4: Configured MCP servers (e.g. .mcp.json / pi.getMcpServers)
+    if (d.mcpConfiguredServers && d.mcpConfiguredServers.length > 0) {
+      const label = formatMcpNames(d.mcpConfiguredServers, maxItems, maxEach);
+      return [sp(`mcp:${label}`, "muted")];
+    }
+    // Fallback: count-only when host reports count without names
+    if (d.mcpCount > 0) {
+      return [sp(`mcp:${d.mcpCount}`, "muted")];
+    }
+    return [];
+  }
+
+  function computeQuotaAlign(g1, g2) {
+    if (!g1 || !g2) return null;
+    const famW = Math.max(visWidth(g1.fam || ""), visWidth(g2.fam || ""));
+    const maxLen = Math.max(g1.items.length, g2.items.length);
+    const pctW = [], resetW = [];
+    for (let i = 0; i < maxLen; i++) {
+      const a = g1.items[i], b = g2.items[i];
+      pctW.push(Math.max(a ? String(a.pct).length : 0, b ? String(b.pct).length : 0));
+      resetW.push(Math.max(a && a.reset ? visWidth(a.reset) : 0, b && b.reset ? visWidth(b.reset) : 0));
+    }
+    return { famW, pctW, resetW };
+  }
+
+  function renderQuotaGroup(group, barCells, alignCols, isNarrow) {
+    if (!group) return [];
+    const out = [];
+    if (group.fam) {
+      const famTxt = alignCols ? group.fam.padStart(alignCols.famW, " ") : group.fam;
+      out.push(sp(famTxt + (isNarrow ? " " : "  "), "accent", { bold: true }));
+    }
+    group.items.forEach((it, idx) => {
+      const isLast = idx === group.items.length - 1;
+      if (idx > 0) out.push(sp("  ", "sep"));
+      const rc = roleForPct(it.pct, 60, 90);
+      out.push(sp(it.w + " ", "muted"));
+      if (barCells > 0) out.push(...bar(it.pct, barCells, rc), sp(" ", ""));
+      const pw = alignCols ? alignCols.pctW[idx] : 0;
+      const pctTxt = (pw ? String(it.pct).padStart(pw, " ") : String(it.pct)) + "%";
+      out.push(sp(pctTxt, rc, { bold: true }));
+      if (it.reset) {
+        const rw = alignCols ? alignCols.resetW[idx] : 0;
+        const resTxt = rw ? (isLast ? it.reset.padStart(rw, " ") : it.reset.padEnd(rw, " ")) : it.reset;
+        out.push(sp(" " + resTxt, "muted"));
+      }
+    });
+    return out;
+  }
+
+  function getDataset(host, billing, scenario, lang, costMode) {
+    const zh = lang === "zh";
+    const sub = billing === "sub";
+    const costEnabled = costMode === "on";
+    const isIdle = scenario === "idle";
+    const isAlert = scenario === "alert";
+    const isConfirm = scenario === "confirm";
+    const isNotice = scenario === "notice";
+    const busy = !isIdle;
+
+    const L = zh ? {
+      confirm: "待确认 (+1)",
+      ctx: "ctx", q5h: "5h", q7d: "7d", cache: "缓存", today: "今日",
+      agents: "子代理", tasks: "任务", sandbox: "沙箱",
+      notice: "配置文件语法有误，已回退默认布局。输入 /agent-hud 修复。",
+    } : {
+      confirm: "CONFIRM (+1)",
+      ctx: "ctx", q5h: "5h", q7d: "7d", cache: "cache", today: "Today",
+      agents: "agents", tasks: "tasks", sandbox: "sandbox",
+      notice: "Config error, using defaults. Type /agent-hud to fix config.",
+    };
+
+    const ctxPct = isAlert ? 88 : isIdle ? 4 : 42;
+    const ctxFrac = isAlert ? "880k/1M" : isIdle ? "40k/1M" : "420k/1M";
+    const qHi = isAlert ? 92 : 62;
+
+    // Status ONLY renders when confirm is pending (zero ⚙ WORKING / zero ● READY noise!)
+    const statusText = isConfirm ? `⚠ ${L.confirm}` : "";
+    const statusRole = isConfirm ? "warn" : "";
+
+    const base = {
+      L, host, isCodex: host === "codex", sub, busy, isAlert, isConfirm, isNotice,
+      statusText, statusRole,
+      ctxPct, ctxFrac,
+      pathFull: "~/workspace/agent-hud",
+      gitBranch: busy ? "feat/layout-v3" : "main",
+      gitStats: busy ? "+2 !3 ↑1" : "",
+      duration: busy ? "14m" : "1m",
+      cachePct: busy ? 88 : 0,
+      tokTotal: busy ? "142.5k" : "",
+      tokDetail: busy ? "118k↑ 24.5k↓" : "",
+      mcpCount: 2,
+      mcpErrServers: isConfirm ? ["blender"] : [],
+      rulesCount: 2,
+      hooksCount: 1,
+      notice: isNotice ? L.notice : "",
+    };
+
+    if (host === "agy") {
+      return {
+        ...base,
+        hostTitle: "Antigravity CLI (agy)",
+        prompt: "❯ Auto mode: edits & safe commands auto-approved",
+        footerChrome: "",
+        model: sub ? "Gemini 3 Pro (XHigh)" : "deepseek-r1 [BYOM]",
+        hasCost: costEnabled && busy,
+        costEstimated: true,
+        costSession: isAlert ? "$5.40" : "$0.26",
+        costToday: isAlert ? "$12.80" : "$1.84",
+        costCrit: isAlert,
+        quotaGroup1: sub ? { fam: "Gemini", items: [{ w: L.q5h, pct: qHi, reset: "1h47m" }, { w: L.q7d, pct: isAlert ? 90 : 75, reset: "4d" }] } : null,
+        quotaGroup2: sub ? { fam: "3P", items: [{ w: L.q5h, pct: 12, reset: "3h15m" }, { w: L.q7d, pct: 24, reset: "5d" }] } : null,
+        speedNow: busy ? "92 tok/s" : "",
+        speedShort: busy ? "92/s" : "",
+        speedAvg: busy ? "avg 78" : "",
+        toolsWide: busy ? "▸ read_file(builder.go) 0.4s · tools×6" : "",
+        toolsNarrow: busy ? "▸ builder.go · tools×6" : "",
+        agents: busy ? `${L.agents} 2/3` : "",
+        tasks: busy ? `${L.tasks} 3/5` : "",
+        mcpActiveServers: busy && !isConfirm ? ["codegraph"] : [],
+        mcpUsedServers: busy ? ["codegraph", "blender"] : [],
+        mcpConfiguredServers: ["blender", "context7"],
+        sandboxKnown: true,
+        sandboxOn: true,
+        desc: sub
+          ? `Agy 官方订阅（计费${costEnabled ? "已手动开启" : "默认关闭"}）：无 ⚙ 运行中噪音；底行左显示正在调用的 ▸ mcp:codegraph · rules:2 hooks:1 ⟷ 右 沙箱 ON  ⚡ 92 tok/s · avg 78。`
+          : `Agy 第三方 BYOM / API（计费${costEnabled ? "已手动开启" : "默认关闭"}）：无订阅配额，Row 2 右展示完整 Token 明细（↑/↓），底行左 ▸ mcp:codegraph ⟷ 右 沙箱 ON  ⚡ 92 tok/s · avg 78。`,
+      };
+    }
+
+    if (host === "claude") {
+      return {
+        ...base,
+        hostTitle: "Claude Code",
+        prompt: "❯ _",
+        footerChrome: "▸▸ bypass permissions on (shift+tab) · xhigh · /effort",
+        model: sub ? "Opus 4.6 (high)" : "GLM-5.4 · CPA (xhigh)",
+        hasCost: costEnabled && busy,
+        costEstimated: !sub,
+        costSession: isAlert ? "$5.82" : sub ? "$0.48" : "$0.32",
+        costToday: isAlert ? "$14.60" : sub ? "$3.20" : "$2.15",
+        costCrit: isAlert,
+        quotaGroup1: sub ? { fam: "", items: [{ w: L.q5h, pct: isAlert ? 91 : 75, reset: "1h42m" }, { w: L.q7d, pct: 31, reset: "4d" }] } : null,
+        quotaGroup2: null,
+        speedNow: busy ? "68 tok/s" : "",
+        speedShort: busy ? "68/s" : "",
+        speedAvg: busy ? "avg 54" : "",
+        toolsWide: busy ? "▸ Bash(go test ./...) 1.2s · tools×4" : "",
+        toolsNarrow: busy ? "▸ go test ./… · tools×4" : "",
+        agents: busy ? `${L.agents} 2/3` : "",
+        tasks: busy ? `${L.tasks} 3/5` : "",
+        mcpActiveServers: [],
+        mcpUsedServers: busy ? ["context7", "blender"] : [],
+        mcpConfiguredServers: ["context7", "blender"],
+        sandboxKnown: false,
+        sandboxOn: false,
+        desc: sub
+          ? `Claude Code 官方订阅（计费${costEnabled ? "已手动开启" : "默认关闭"}）：无 ⚙ 运行中噪音；底行左显示本会话已用 mcp:context7, blender · rules:2 hooks:1 ⟷ 右 ⚡ 68 tok/s · avg 54。`
+          : `Claude Code 第三方 API（计费${costEnabled ? "已手动开启" : "默认关闭"}）：Row 2 右展示 Token 明细，底行左 mcp:context7, blender ⟷ 右 ⚡ 68 tok/s · avg 54。`,
+      };
+    }
+
+    if (host === "pi") {
+      return {
+        ...base,
+        hostTitle: "Pi Coding Agent",
+        prompt: "────────────────────────────────────────────────────────",
+        footerChrome: "",
+        model: sub ? "Sonnet 4.5 (high)" : "z.ai/glm-5.3 (high)",
+        hasCost: costEnabled && busy,
+        costEstimated: !sub,
+        costSession: isAlert ? "$5.15" : sub ? "$0.41" : "$0.19",
+        costToday: isAlert ? "$11.20" : sub ? "$2.85" : "$1.12",
+        costCrit: isAlert,
+        quotaGroup1: sub ? { fam: "", items: [{ w: L.q5h, pct: isAlert ? 90 : 34, reset: "2h45m" }, { w: L.q7d, pct: 19, reset: "5d" }] } : null,
+        quotaGroup2: null,
+        speedNow: busy ? "74 tok/s" : "",
+        speedShort: busy ? "74/s" : "",
+        speedAvg: busy ? "avg 62" : "",
+        toolsWide: busy ? "▸ edit(presets.go) 0.6s · tools×5" : "",
+        toolsNarrow: busy ? "▸ presets.go · tools×5" : "",
+        agents: "",
+        tasks: "",
+        mcpActiveServers: busy && !isConfirm ? ["codegraph"] : [],
+        mcpUsedServers: busy ? ["codegraph"] : [],
+        mcpConfiguredServers: ["codegraph", "context7"],
+        sandboxKnown: false,
+        sandboxOn: false,
+        desc: sub
+          ? `Pi 官方 Provider（计费${costEnabled ? "已手动开启" : "默认关闭"}）：底行左显示正在调用的 ▸ mcp:codegraph · rules:2 hooks:1 ⟷ 右 ⚡ 74 tok/s · avg 62（实测 TTFT 保留在 agent-hud -p）。`
+          : `Pi 第三方 Provider（计费${costEnabled ? "已手动开启" : "默认关闭"}）：Row 2 右 Token 明细，底行左 ▸ mcp:codegraph ⟷ 右 ⚡ 74 tok/s · avg 62。`,
+      };
+    }
+
+    return {
+      ...base,
+      hostTitle: "Codex CLI (MCP UiTree)",
+      prompt: "❯ Ask Codex to do anything",
+      footerChrome: "← for agents · ? for shortcuts   [UiTree 256 节点上限 / 语义色自适应]",
+      model: sub ? "GPT-5.4 (xhigh) [FAST]" : "gpt-5.4 · openrouter",
+      hasCost: costEnabled && busy,
+      costEstimated: sub,
+      costSession: isAlert ? "$5.25" : "$0.37",
+      costToday: isAlert ? "$10.90" : "$2.40",
+      costCrit: isAlert,
+      quotaGroup1: sub ? { fam: "", items: [{ w: L.q5h, pct: isAlert ? 93 : 48, reset: "3h10m" }, { w: L.q7d, pct: 55, reset: "2d4h" }] } : null,
+      quotaGroup2: null,
+      speedNow: busy ? "84 tok/s" : "",
+      speedShort: busy ? "84/s" : "",
+      speedAvg: busy ? "avg 71" : "",
+      toolsWide: "",
+      toolsNarrow: "",
+      agents: "",
+      tasks: "",
+      mcpActiveServers: [],
+      mcpUsedServers: busy ? ["blender"] : [],
+      mcpConfiguredServers: ["blender"],
+      sandboxKnown: true,
+      sandboxOn: false,
+      desc: sub
+        ? `Codex CLI 官方订阅（MCP UiTree，计费${costEnabled ? "已手动开启" : "默认关闭"}）：无 ⚙ 运行中噪音；底行左 mcp:blender · rules:2 hooks:1 ⟷ 右 沙箱 OFF  ⚡ 84 tok/s · avg 71。`
+        : `Codex CLI 第三方 / OpenAI API（MCP UiTree，计费${costEnabled ? "已手动开启" : "默认关闭"}）：Row 2 右 Token 明细，底行左 mcp:blender ⟷ 右 沙箱 OFF  ⚡ 84 tok/s · avg 71。`,
+    };
+  }
+
+  function buildRows(d, preset, cols, theme) {
+    const isNarrow = cols < BREAKPOINT;
+    const isTiny = cols < 76;
+    const pad = isNarrow ? (cols <= 20 ? 0 : 1) : 2;
+    const contentW = cols - pad * 2;
+    const useCap = Boolean(theme.capsule);
+    const gap2 = sp("  ", "");
+    const dot = sp(" · ", "sep");
+    const L = d.L;
+
+    const makeProjSeg = (limit) => [sp(formatSmartPath(d.pathFull, limit), "proj", { link: true })];
+    const basePathLimit = isTiny ? 14 : isNarrow ? 24 : 32;
+    const projSeg = makeProjSeg(basePathLimit);
+
+    const statusSeg = d.statusText ? [sp(d.statusText, d.statusRole, { bold: true, capsule: useCap })] : [];
+    const modelTxt = isTiny ? d.model.replace(/\s*\([^)]+\)/, "") : d.model;
+    const modelSeg = [sp(modelTxt, "model", { bold: true, capsule: useCap })];
+
+    const gitBranchTxt = isTiny ? truncateVis(d.gitBranch, 11) + (d.busy ? "*" : "") : d.gitBranch;
+    const gitSeg = [
+      sp(`⎇ ${gitBranchTxt}`, "git"),
+      ...(!isTiny && d.gitStats ? [sp(` ${d.gitStats}`, "muted")] : []),
+    ];
+
+    const durSeg = [sp(d.duration, "muted")];
+    const costRole = d.costCrit ? "crit" : "warn";
+    const costPrefix = d.costEstimated ? "~" : "";
+    const costWide = d.hasCost ? [sp(costPrefix + d.costSession, costRole, { bold: true }), sp(` · ${L.today} ${d.costToday}`, "muted")] : [];
+    const costNarrow = d.hasCost ? [sp(costPrefix + d.costSession, costRole, { bold: true }), ...(isTiny ? [] : [sp(`/${d.costToday}`, "muted")])] : [];
+
+    const buildWideRow1Left = (rightSpans) => {
+      let left = joinSegs([statusSeg, modelSeg, projSeg, gitSeg], gap2);
+      const rw = segW(rightSpans);
+      const minGap = rw > 0 ? 2 : 0;
+      if (segW(left) + minGap + rw > contentW) {
+        const compressedProj = makeProjSeg(14);
+        left = joinSegs([statusSeg, modelSeg, compressedProj, gitSeg], gap2);
+      }
+      return left;
+    };
+
+    const ctxR = roleForPct(d.ctxPct, 60, 85);
+    const ctxWide = [sp(L.ctx + " ", "muted"), ...bar(d.ctxPct, 8, ctxR), sp(` ${d.ctxPct}%`, ctxR, { bold: true }), sp(` ${d.ctxFrac}`, "muted")];
+    const ctxNarrow = isTiny
+      ? [sp(L.ctx + " ", "muted"), ...bar(d.ctxPct, 4, ctxR), sp(` ${d.ctxPct}%`, ctxR, { bold: true })]
+      : [sp(L.ctx + " ", "muted"), ...bar(d.ctxPct, 5, ctxR), sp(` ${d.ctxPct}%`, ctxR, { bold: true }), sp(` ${d.ctxFrac}`, "muted")];
+
+    const cacheSeg = d.cachePct ? [sp(`${L.cache} `, "muted"), sp(`${d.cachePct}%`, "ok")] : [];
+    const tokShort = d.tokTotal ? [sp(d.tokTotal, "num", { bold: true })] : [];
+    const tokFull = d.tokTotal ? [sp(d.tokTotal, "num", { bold: true }), ...(isTiny ? [] : [sp(` (${d.tokDetail})`, "muted")])] : [];
+
+    const speedWide = d.speedNow ? [sp(`⚡ ${d.speedNow}`, "accent"), ...(d.speedAvg ? [sp(` · ${d.speedAvg}`, "muted")] : [])] : [];
+    const speedNarrow = d.speedNow ? (isTiny ? [sp(`⚡ ${d.speedShort}`, "accent")] : [sp(`⚡ ${d.speedNow}`, "accent"), ...(d.speedAvg ? [sp(` · ${d.speedAvg}`, "muted")] : [])]) : [];
+    const speedShort = d.speedNow ? [sp(`⚡ ${d.speedShort}`, "accent")] : [];
+
+    const sandboxSeg = d.sandboxKnown
+      ? [sp(`${L.sandbox} `, "muted"), sp(d.sandboxOn ? "ON" : "OFF", d.sandboxOn ? "ok" : "warn", { bold: true })]
+      : [];
+    const bottomRightWide = joinSegs([sandboxSeg, speedWide], gap2);
+    const bottomRightNarrow = joinSegs([sandboxSeg, speedNarrow], gap2);
+
+    const mcpSeg = renderMcpSegment(d, isNarrow, isTiny);
+    const envMetaSeg = joinSegs([mcpSeg, [sp(`rules:${d.rulesCount} hooks:${d.hooksCount}`, "muted")]], dot);
+    const qAlign = computeQuotaAlign(d.quotaGroup1, d.quotaGroup2);
+
+    const toolsAgentsTasksWide = joinSegs([
+      d.toolsWide ? [sp(d.toolsWide, "accent")] : [],
+      d.agents ? [sp(d.agents, "num", { bold: true })] : [],
+      d.tasks ? [sp(d.tasks, "num", { bold: true })] : [],
+    ], dot);
+    const toolsAgentsTasksNarrow = joinSegs([
+      d.toolsNarrow ? [sp(d.toolsNarrow, "accent")] : [],
+      d.agents ? [sp(d.agents, "num", { bold: true })] : [],
+      d.tasks ? [sp(d.tasks, "num", { bold: true })] : [],
+    ], dot);
+
+    let rows = [];
+
+    if (preset === "zen") {
+      rows = isNarrow
+        ? [{ left: joinSegs([statusSeg, modelSeg], gap2), right: ctxNarrow }]
+        : [{ left: joinSegs([statusSeg, modelSeg, ctxWide], gap2), right: [] }];
+    } else if (preset === "minimal") {
+      if (!isNarrow) {
+        const rRight = d.quotaGroup1
+          ? renderQuotaGroup({ ...d.quotaGroup1, items: [d.quotaGroup1.items[0]] }, 0, null, false)
+          : (costNarrow.length ? costNarrow : durSeg);
+        rows = [{
+          left: joinSegs([statusSeg, modelSeg, ctxWide, projSeg, gitSeg], gap2),
+          right: rRight,
+        }];
+      } else {
+        rows = [
+          { left: joinSegs([statusSeg, modelSeg], gap2), right: ctxNarrow },
+          {
+            left: joinSegs([projSeg, gitSeg], gap2),
+            right: d.quotaGroup1
+              ? renderQuotaGroup({ ...d.quotaGroup1, items: d.quotaGroup1.items.map(it => ({ ...it, reset: "" })) }, 0, null, true)
+              : (costNarrow.length ? costNarrow : durSeg),
+          },
+        ];
+      }
+    } else if (preset === "compact") {
+      if (!isNarrow) {
+        const r1Right = joinSegs([durSeg, costWide], gap2);
+        rows = [
+          { left: buildWideRow1Left(r1Right), right: r1Right },
+          {
+            left: joinSegs([ctxWide, cacheSeg], gap2),
+            right: d.quotaGroup1 ? renderQuotaGroup(d.quotaGroup1, 5, qAlign, false) : bottomRightWide,
+          },
+        ];
+        if (d.quotaGroup2) {
+          rows.push({ left: toolsAgentsTasksWide.length ? toolsAgentsTasksWide : bottomRightWide, right: renderQuotaGroup(d.quotaGroup2, 5, qAlign, false) });
+        }
+      } else {
+        rows = [
+          { left: joinSegs([statusSeg, modelSeg], gap2), right: joinSegs([durSeg, costNarrow], gap2) },
+          { left: joinSegs([projSeg, gitSeg], gap2), right: ctxNarrow },
+        ];
+        if (d.quotaGroup2) {
+          rows.push({ left: joinSegs([cacheSeg, speedShort], dot), right: renderQuotaGroup(d.quotaGroup1, 0, qAlign, true) });
+          rows.push({ left: toolsAgentsTasksNarrow.length ? toolsAgentsTasksNarrow : mcpSeg, right: renderQuotaGroup(d.quotaGroup2, 0, qAlign, true) });
+        } else if (d.quotaGroup1) {
+          rows.push({ left: renderQuotaGroup(d.quotaGroup1, isTiny ? 0 : 4, null, true), right: speedShort });
+        } else if (d.busy) {
+          rows.push({ left: joinSegs([cacheSeg, tokShort], dot), right: bottomRightNarrow });
+        }
+      }
+    } else {
+      // FULL preset — Clean Zero-Noise 4-Corner Anchor Model
+      if (!isNarrow) {
+        const r1Right = joinSegs([durSeg, costWide], gap2);
+        rows.push({ left: buildWideRow1Left(r1Right), right: r1Right });
+        if (d.quotaGroup1) {
+          rows.push({ left: joinSegs([ctxWide, cacheSeg, tokShort], gap2), right: renderQuotaGroup(d.quotaGroup1, 5, qAlign, false) });
+        } else {
+          rows.push({ left: joinSegs([ctxWide, cacheSeg], gap2), right: tokFull });
+        }
+        const q2Spans = d.quotaGroup2 ? renderQuotaGroup(d.quotaGroup2, 5, qAlign, false) : [];
+        if (toolsAgentsTasksWide.length === 0 && bottomRightWide.length === 0 && q2Spans.length > 0) {
+          rows.push({ left: envMetaSeg, right: q2Spans });
+        } else {
+          if (toolsAgentsTasksWide.length > 0 || q2Spans.length > 0) {
+            rows.push({ left: toolsAgentsTasksWide, right: q2Spans });
+          }
+          if (envMetaSeg.length > 0 || bottomRightWide.length > 0) {
+            rows.push({ left: envMetaSeg, right: bottomRightWide });
+          }
+        }
+      } else {
+        rows.push({ left: joinSegs([statusSeg, modelSeg], gap2), right: joinSegs([durSeg, costNarrow], gap2) });
+        rows.push({ left: joinSegs([projSeg, gitSeg], gap2), right: ctxNarrow });
+        const hasLiveNarrow = toolsAgentsTasksNarrow.length > 0;
+
+        if (d.quotaGroup2) {
+          rows.push({
+            left: d.busy ? joinSegs([cacheSeg, isTiny ? [] : tokShort], dot) : [],
+            right: renderQuotaGroup(d.quotaGroup1, 0, isTiny ? null : qAlign, true),
+          });
+          rows.push({
+            left: d.toolsNarrow ? [sp(d.toolsNarrow, "accent")] : [],
+            right: renderQuotaGroup(d.quotaGroup2, 0, isTiny ? null : qAlign, true),
+          });
+          const narrowBottomLeft = joinSegs([
+            mcpSeg,
+            !isTiny && d.agents ? [sp(d.agents, "num", { bold: true })] : [],
+            !isTiny && d.tasks ? [sp(d.tasks, "num", { bold: true })] : [],
+          ], dot);
+          rows.push({ left: narrowBottomLeft, right: bottomRightNarrow });
+        } else if (d.quotaGroup1) {
+          rows.push({
+            left: renderQuotaGroup(d.quotaGroup1, isTiny ? 0 : 4, null, true),
+            right: joinSegs([isTiny ? [] : cacheSeg, tokShort], dot),
+          });
+          if (hasLiveNarrow) {
+            rows.push({ left: toolsAgentsTasksNarrow, right: [] });
+          }
+          rows.push({ left: mcpSeg, right: bottomRightNarrow });
+        } else {
+          if (d.busy) {
+            rows.push({ left: cacheSeg, right: tokFull });
+            if (hasLiveNarrow) {
+              rows.push({ left: toolsAgentsTasksNarrow, right: [] });
+            }
+          }
+          rows.push({ left: mcpSeg, right: bottomRightNarrow });
+        }
+      }
+    }
+
+    rows = rows.filter(r => (r.left && r.left.length) || (r.right && r.right.length)).map(r => {
+      let left = r.left || [], right = r.right || [];
+      const lw = segW(left), rw = segW(right);
+      const minGap = (lw > 0 && rw > 0) ? 2 : 0;
+      if (lw + minGap + rw > contentW) {
+        const availL = Math.max(8, contentW - rw - minGap);
+        if (lw > availL) {
+          let acc = [], w = 0;
+          for (const s of left) {
+            const sw = spanW(s);
+            if (w + sw <= availL) { acc.push(s); w += sw; }
+            else {
+              const rem = availL - w;
+              if (rem >= 2) acc.push({ ...s, text: truncateVis(s.text, rem), capsule: false });
+              break;
+            }
+          }
+          left = acc;
+        }
+      }
+      return { left, right };
+    });
+
+    if (d.notice) {
+      rows.push({ left: [sp(truncateVis("⚠ " + d.notice, contentW), "warn")], right: [] });
+    }
+    return { rows, pad, contentW };
+  }
+
+  function renderTermBox(title, cols, d, preset, theme) {
+    const { rows, pad, contentW } = buildRows(d, preset, cols, theme);
+    const linesHtml = [], pillsHtml = [];
+    rows.forEach(r => {
+      const lw = segW(r.left), rw = segW(r.right);
+      const hasBoth = lw > 0 && rw > 0;
+      const usedW = hasBoth ? lw + 2 + rw : lw + rw;
+      let pillCls = "col-pill", sym = "✓";
+      if (usedW > contentW) { pillCls = "col-pill over"; sym = "超宽!"; }
+      else if (usedW > contentW - 4) { pillCls = "col-pill tight"; sym = "紧"; }
+      pillsHtml.push(`<span class="${pillCls}">${usedW}/${contentW}列 ${sym}</span>`);
+      linesHtml.push(`<div class="hud-line" style="padding:0 ${pad}ch"><span class="hud-left">${renderSpans(r.left, theme, d.isCodex)}</span><span class="hud-right">${renderSpans(r.right, theme, d.isCodex)}</span></div>`);
+    });
+    return `<div class="term-scroller"><div class="term-outer"><div class="term-frame" style="width:${cols}ch"><div class="term-bar"><span class="left-meta"><span class="term-dots"><i></i><i></i><i></i></span><span>${esc(d.hostTitle)} · ${esc(title)}</span></span><span>${cols} cols (${cols < BREAKPOINT ? "Narrow" : "Wide"})</span></div><div class="term-body"><div class="term-prompt">${esc(d.prompt)}</div><div class="term-rows">${linesHtml.join("")}</div>${d.footerChrome ? `<div class="term-footer-chrome">${esc(d.footerChrome)}</div>` : ""}</div></div><div class="meter-col">${pillsHtml.join("")}</div></div></div>`;
+  }
+
+  function renderAll() {
+    const theme = THEMES[state.theme] || THEMES.default;
+    const d = getDataset(state.host, state.billing, state.scenario, state.lang, state.costMode);
+    document.getElementById("scenarioDesc").textContent = d.desc;
+
+    document.getElementById("dualPreview").innerHTML =
+      renderTermBox(`宽屏 120 列 · ${state.preset} · ${state.theme}`, 120, d, state.preset, theme) +
+      renderTermBox(`窄屏 80 列 · ${state.preset} · ${state.theme}`, 80, d, state.preset, theme);
+
+    const sw = state.sliderWidth;
+    document.getElementById("widthLabel").textContent = `${sw} cols`;
+    const badge = document.getElementById("widthModeBadge");
+    if (sw < BREAKPOINT) {
+      badge.textContent = "窄屏独立布局 (<110)";
+      badge.className = "mode-badge narrow";
+    } else {
+      badge.textContent = "宽屏布局 (>=110)";
+      badge.className = "mode-badge wide";
+    }
+    document.getElementById("sliderPreview").innerHTML =
+      renderTermBox(`动态列宽 ${sw} 列 · ${state.preset}`, sw, d, state.preset, theme);
+
+    const hosts = [
+      { id: "agy", label: "Antigravity CLI (agy)" },
+      { id: "claude", label: "Claude Code" },
+      { id: "pi", label: "Pi Coding Agent" },
+      { id: "codex", label: "Codex CLI (MCP UiTree)" },
+    ];
+    document.getElementById("matrixGrid").innerHTML = hosts.map(h => {
+      const hd = getDataset(h.id, state.matrixBilling, state.scenario, state.lang, state.costMode);
+      const mbText = state.matrixBilling === "sub" ? "官方订阅" : "第三方 API / BYOM";
+      const cmText = state.costMode === "on" ? "计费开" : "计费关(默认)";
+      return `<div><div class="matrix-item-title">${esc(h.label)} · ${mbText} · ${cmText} · ${state.matrixViewport} 列</div>${renderTermBox(`${mbText}`, state.matrixViewport, hd, state.preset, theme)}</div>`;
+    }).join("");
+  }
+
+  document.querySelectorAll("#toolbar .pills").forEach(group => {
+    const key = group.dataset.group;
+    group.querySelectorAll(".pill").forEach(btn => {
+      btn.addEventListener("click", () => {
+        state[key] = btn.dataset.val;
+        group.querySelectorAll(".pill").forEach(b => b.classList.toggle("is-active", b === btn));
+        renderAll();
+      });
+    });
+  });
+
+  const slider = document.getElementById("widthSlider");
+  slider.addEventListener("input", () => {
+    state.sliderWidth = parseInt(slider.value, 10);
+    document.querySelectorAll("#quickWidths .pill").forEach(b => b.classList.toggle("is-active", parseInt(b.dataset.w, 10) === state.sliderWidth));
+    renderAll();
+  });
+  document.querySelectorAll("#quickWidths .pill").forEach(btn => {
+    btn.addEventListener("click", () => {
+      state.sliderWidth = parseInt(btn.dataset.w, 10);
+      slider.value = String(state.sliderWidth);
+      document.querySelectorAll("#quickWidths .pill").forEach(b => b.classList.toggle("is-active", b === btn));
+      renderAll();
+    });
+  });
+
+  document.querySelectorAll("#matrixViewport .pill").forEach(btn => {
+    btn.addEventListener("click", () => {
+      state.matrixViewport = parseInt(btn.dataset.mv, 10);
+      document.querySelectorAll("#matrixViewport .pill").forEach(b => b.classList.toggle("is-active", b === btn));
+      renderAll();
+    });
+  });
+  document.querySelectorAll("#matrixBilling .pill").forEach(btn => {
+    btn.addEventListener("click", () => {
+      state.matrixBilling = btn.dataset.mb;
+      document.querySelectorAll("#matrixBilling .pill").forEach(b => b.classList.toggle("is-active", b === btn));
+      renderAll();
+    });
+  });
+
+  document.getElementById("themeToggleBtn").addEventListener("click", () => {
+    const cur = document.documentElement.getAttribute("data-theme") || "dark";
+    document.documentElement.setAttribute("data-theme", cur === "dark" ? "light" : "dark");
+  });
+
+  renderAll();
+})();
+</script>
+<script id="preview-context" type="application/json">{"screen_file":"final-hud-v8.html","screen_sha256":"8278d758d84df5c61f2462727f1028d2ea3abb20399df1213b378a8635e9a795","render_sha256":"8278d758d84df5c61f2462727f1028d2ea3abb20399df1213b378a8635e9a795","archived":true}</script>
+<script>
+(function() {
+  const MIN_RECONNECT_MS = 500;
+  const MAX_RECONNECT_MS = 30000;
+  const TOMBSTONE_AFTER_MS = 15000; // show the "paused" overlay after this long disconnected
+
+  // Pure: next backoff delay (doubles, capped). Exported for unit tests.
+  function nextReconnectDelay(current, max) {
+    return Math.min(current * 2, max);
+  }
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = { nextReconnectDelay, MIN_RECONNECT_MS, MAX_RECONNECT_MS, TOMBSTONE_AFTER_MS };
+  }
+
+  // Everything below is browser-only; bail out when loaded in Node (tests).
+  if (typeof window === 'undefined') return;
+  let screenContext = {};
+  try {
+    screenContext = JSON.parse(document.getElementById('preview-context')?.textContent || '{}');
+  } catch (e) { /* Missing/invalid metadata remains explicitly unbound. */ }
+
+  let ws = null;
+  let eventQueue = [];
+  let reconnectDelay = MIN_RECONNECT_MS;
+  let reconnectTimer = null;
+  let disconnectedSince = null;
+  let everConnected = false;
+  let tombstoneShown = false;
+
+  function sessionKey() {
+    try {
+      return window.sessionStorage && window.sessionStorage.getItem('brainstorm-session-key');
+    } catch (e) {}
+    return null;
+  }
+
+  function websocketUrl() {
+    const key = sessionKey();
+    const proto = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
+    return proto + window.location.host + (key ? '/?key=' + encodeURIComponent(key) : '');
+  }
+
+  function reloadAfterRecovery() {
+    const key = sessionKey();
+    if (key) {
+      window.location.replace('/?key=' + encodeURIComponent(key));
+    } else {
+      window.location.reload();
+    }
+  }
+
+  // Reflect connection state in the frame's status pill (absent on full-doc screens).
+  function setStatus(state) {
+    const el = document.querySelector('.status');
+    if (!el) return;
+    const map = {
+      connecting:   ['连接中…',   'var(--text-tertiary)'],
+      connected:    ['已连接',    'var(--success)'],
+      reconnecting: ['重连中…',   'var(--warning)'],
+      disconnected: ['已断开',    'var(--error)']
+    };
+    const [text, color] = map[state] || map.disconnected;
+    el.textContent = text;
+    el.style.setProperty('--status-color', color);
+  }
+
+  // Self-styled so it works on framed and full-document screens alike.
+  function showTombstone() {
+    if (tombstoneShown) return;
+    tombstoneShown = true;
+    const el = document.createElement('div');
+    el.id = 'bs-tombstone';
+    el.style.cssText = 'position:fixed;inset:0;z-index:99999;display:flex;' +
+      'align-items:center;justify-content:center;padding:2rem;text-align:center;' +
+      'background:rgba(20,20,22,0.92);color:#f5f5f7;font-family:system-ui,sans-serif';
+    el.innerHTML = '<div style="max-width:480px">' +
+      '<h2 style="margin:0 0 .5rem;font-weight:600">预览已暂停</h2>' +
+      '<p style="margin:0;opacity:.85">可视化预览服务已停止。' +
+      '让你的 coding agent 重新启动它——本页面会自动重连。</p></div>';
+    if (document.body) document.body.appendChild(el);
+  }
+
+  function connect() {
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    setStatus(everConnected ? 'reconnecting' : 'connecting');
+    ws = new WebSocket(websocketUrl());
+
+    ws.onopen = () => {
+      const recovered = tombstoneShown;
+      everConnected = true;
+      disconnectedSince = null;
+      reconnectDelay = MIN_RECONNECT_MS;
+      tombstoneShown = false;
+      setStatus('connected');
+      eventQueue.forEach(e => ws.send(JSON.stringify(e)));
+      eventQueue = [];
+      // Recovered from a tombstoned outage (e.g. the server restarted on the same
+      // port) — reload through the keyed bootstrap when possible so the cookie is
+      // refreshed before the visible URL returns to bare /.
+      if (recovered) reloadAfterRecovery();
+    };
+
+    ws.onmessage = (msg) => {
+      let data;
+      try { data = JSON.parse(msg.data); } catch (e) { return; }
+      if (data.type === 'reload') {
+        // On a history page the user is deliberately looking at an old screen —
+        // notify the frame UI instead of yanking them to the latest one.
+        if (window.location.pathname.indexOf('/screen/') === 0) {
+          window.dispatchEvent(new CustomEvent('bs-new-screen'));
+        } else {
+          window.location.reload();
+        }
+      }
+    };
+
+    ws.onclose = () => {
+      ws = null;
+      if (disconnectedSince === null) disconnectedSince = Date.now();
+      if (Date.now() - disconnectedSince >= TOMBSTONE_AFTER_MS) {
+        setStatus('disconnected');
+        showTombstone();
+      } else {
+        setStatus('reconnecting');
+      }
+      reconnectTimer = setTimeout(connect, reconnectDelay);
+      reconnectDelay = nextReconnectDelay(reconnectDelay, MAX_RECONNECT_MS);
+    };
+
+    // Let onclose own reconnection so we don't schedule it twice.
+    ws.onerror = () => { try { ws.close(); } catch (e) {} };
+  }
+
+  function sendEvent(event) {
+    if (screenContext.archived) return;
+    // Event producers cannot relabel feedback from an old tab as the newest screen.
+    event = {...event, screen_file: screenContext.screen_file,
+      screen_sha256: screenContext.screen_sha256, render_sha256: screenContext.render_sha256};
+    event.timestamp = Date.now();
+    if (!event.screen) event.screen = window.location.pathname;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(event));
+    } else {
+      eventQueue.push(event);
+    }
+  }
+
+  // Capture clicks on choice elements. This listener runs in the bubble phase,
+  // after inline toggleSelect handlers, so `selected` reflects the post-toggle
+  // state — distinguishing "selected A" from "deselected A" in multiselect.
+  document.addEventListener('click', (e) => {
+    const target = e.target.closest('[data-choice]');
+    if (!target) return;
+
+    sendEvent({
+      type: 'click',
+      text: target.textContent.trim(),
+      choice: target.dataset.choice,
+      selected: target.classList.contains('selected'),
+      id: target.id || null
+    });
+
+  });
+
+  // Keyboard accessibility: choice elements are plain divs — make them
+  // focusable and let Enter/Space activate them like buttons.
+  function initChoiceA11y() {
+    document.querySelectorAll('[data-choice]').forEach((el) => {
+      if (!el.hasAttribute('role')) el.setAttribute('role', 'button');
+      if (!el.hasAttribute('tabindex')) el.setAttribute('tabindex', '0');
+    });
+  }
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const target = e.target.closest && e.target.closest('[data-choice]');
+    if (!target) return;
+    e.preventDefault();
+    target.click();
+  });
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initChoiceA11y);
+  } else {
+    initChoiceA11y();
+  }
+
+  // Frame UI: selection tracking
+  window.selectedChoice = null;
+
+  window.toggleSelect = function(el) {
+    const container = el.closest('.options') || el.closest('.cards');
+    const multi = container && container.dataset.multiselect !== undefined;
+    if (container && !multi) {
+      container.querySelectorAll('.option, .card').forEach(o => o.classList.remove('selected'));
+    }
+    if (multi) {
+      el.classList.toggle('selected');
+    } else {
+      el.classList.add('selected');
+    }
+    window.selectedChoice = el.dataset.choice;
+  };
+
+  // Expose API for explicit use
+  window.brainstorm = {
+    send: sendEvent,
+    choice: (value, metadata = {}) => sendEvent({ type: 'choice', value, ...metadata })
+  };
+
+  if (!screenContext.archived) connect();
+})();
+
+</script>
+</body>
+</html>
