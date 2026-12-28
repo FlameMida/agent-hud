@@ -56,8 +56,9 @@ type RenderResponse struct {
 	Lines                    []string `json:"lines"`
 	Width                    int      `json:"width"`
 	ElapsedMs                int64    `json:"elapsedMs"`
-	HudNormalHeight          int      `json:"hudNormalHeight,omitempty"`
-	HudHasNotice             bool     `json:"hudHasNotice,omitempty"`
+	HudNormalHeight             int      `json:"hudNormalHeight,omitempty"`
+	HudHasNotice                bool     `json:"hudHasNotice,omitempty"`
+	HudLineRoles                []string `json:"hudLineRoles,omitempty"`
 	NextActivityExpiryUnixMs int64    `json:"nextActivityExpiryUnixMs,omitempty"`
 	SessionStateRevision        uint64   `json:"sessionStateRevision,omitempty"`
 	SessionSourceGen            uint64   `json:"sessionSourceGen,omitempty"`

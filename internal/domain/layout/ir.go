@@ -120,11 +120,24 @@ type MetricNode struct {
 	Spans     []Span
 }
 
+// RowRole identifies the semantic role of a body row for priority-aware vertical budgeting.
+type RowRole string
+
+const (
+	RowRoleIdentity       RowRole = "identity"
+	RowRoleMetrics        RowRole = "metrics"
+	RowRolePrimaryQuota   RowRole = "primary_quota"
+	RowRoleSecondaryQuota RowRole = "secondary_quota"
+	RowRoleActivity       RowRole = "activity"
+	RowRoleBottom         RowRole = "bottom"
+)
+
 // RowNode represents a horizontal line split into left- and right-aligned segments.
 type RowNode struct {
 	Left   []SegmentNode
 	Right  []SegmentNode
 	MinGap int
+	Role   RowRole
 }
 
 // LayoutIR is the emitter-agnostic intermediate layout tree.

@@ -22,19 +22,34 @@ const (
 	roleNotice
 )
 
+const (
+	prioSeparator      = 0
+	prioActivity       = 10
+	prioSecondaryQuota = 20
+	prioEnvironment    = 25
+	prioPrimaryQuota   = 30
+	prioSupporting     = 35
+	prioMetrics        = 40
+	prioNotice         = 45
+	prioBottom         = 50
+	prioBottomCore     = 55
+	prioIdentity       = 60
+)
+
 type uiChild struct {
 	text string
 	elem *element
 }
 
 type element struct {
-	Type      string
-	Role      elemRole
-	RowProps  *rowProps
-	ColProps  *colProps
-	TextProps *textProps
-	LinkProps *linkProps
-	Children  []uiChild
+	Type          string
+	Role          elemRole
+	PrunePriority int // internal non-serialized priority for limit enforcement
+	RowProps      *rowProps
+	ColProps      *colProps
+	TextProps     *textProps
+	LinkProps     *linkProps
+	Children      []uiChild
 }
 
 type rowProps struct {
@@ -110,7 +125,7 @@ func (e *Emitter) Emit(ir layout.LayoutIR, theme config.ThemeSpec, widthBudget i
 	} else if ascii {
 		sep = " | "
 	} else {
-		sep = " │ "
+		sep = "  "
 	}
 	sc := classifySeparator(sep)
 
@@ -131,9 +146,9 @@ func (e *Emitter) Emit(ir layout.LayoutIR, theme config.ThemeSpec, widthBudget i
 
 	var rows []*element
 	for _, r := range ir.Rows {
-		leftKids := buildSideChildren(r.Left, sc, theme)
-		rightKids := buildSideChildren(r.Right, sc, theme)
-		if len(leftKids) == 0 && len(rightKids) == 0 {
+		leftSide, hasLeft := buildSideElement(r.Left, sep, sc, ascii, theme)
+		rightSide, hasRight := buildSideElement(r.Right, sep, sc, ascii, theme)
+		if !hasLeft && !hasRight {
 			continue
 		}
 
@@ -144,60 +159,50 @@ func (e *Emitter) Emit(ir layout.LayoutIR, theme config.ThemeSpec, widthBudget i
 		if rowMinGap <= 0 {
 			rowMinGap = config.DefaultMinGap
 		}
+		rPrio := rowPrunePriority(r)
 
 		switch {
-		case len(leftKids) > 0 && len(rightKids) > 0:
+		case hasLeft && hasRight:
 			if alignMode == "flow" {
-				combined := make([]uiChild, 0, len(leftKids)+1+len(rightKids))
-				combined = append(combined, leftKids...)
+				combined := make([]uiChild, 0, len(leftSide.Children)+1+len(rightSide.Children))
+				if leftSide.RowProps.Gap == sc.gap {
+					combined = append(combined, leftSide.Children...)
+				} else {
+					combined = append(combined, uiChild{elem: leftSide})
+				}
 				if sc.sepText != "" {
 					combined = append(combined, makeSeparatorChild(sc.sepText, theme))
 				}
-				combined = append(combined, rightKids...)
+				if rightSide.RowProps.Gap == sc.gap {
+					combined = append(combined, rightSide.Children...)
+				} else {
+					combined = append(combined, uiChild{elem: rightSide})
+				}
 				rows = append(rows, &element{
-					Type:     "row",
-					Role:     roleSide,
-					RowProps: &rowProps{Gap: sc.gap, Wrap: "wrap"},
-					Children: combined,
+					Type:          "row",
+					Role:          roleSide,
+					PrunePriority: rPrio,
+					RowProps:      &rowProps{Gap: sc.gap, Wrap: "wrap"},
+					Children:      combined,
 				})
 			} else {
-				leftRow := &element{
-					Type:     "row",
-					Role:     roleSide,
-					RowProps: &rowProps{Gap: sc.gap, Wrap: "wrap"},
-					Children: leftKids,
-				}
-				rightRow := &element{
-					Type:     "row",
-					Role:     roleSide,
-					RowProps: &rowProps{Gap: sc.gap, Wrap: "wrap"},
-					Children: rightKids,
-				}
 				rows = append(rows, &element{
-					Type:     "row",
-					Role:     roleRow,
-					RowProps: &rowProps{Gap: rowMinGap, Justify: "between", Wrap: "wrap"},
-					Children: []uiChild{{elem: leftRow}, {elem: rightRow}},
+					Type:          "row",
+					Role:          roleRow,
+					PrunePriority: rPrio,
+					RowProps:      &rowProps{Gap: rowMinGap, Justify: "between", Wrap: "wrap"},
+					Children:      []uiChild{{elem: leftSide}, {elem: rightSide}},
 				})
 			}
-		case len(rightKids) > 0:
-			justify := "end"
-			if alignMode == "flow" {
-				justify = ""
+		case hasRight:
+			if alignMode != "flow" {
+				rightSide.RowProps.Justify = "end"
 			}
-			rows = append(rows, &element{
-				Type:     "row",
-				Role:     roleSide,
-				RowProps: &rowProps{Gap: sc.gap, Justify: justify, Wrap: "wrap"},
-				Children: rightKids,
-			})
+			rightSide.PrunePriority = rPrio
+			rows = append(rows, rightSide)
 		default:
-			rows = append(rows, &element{
-				Type:     "row",
-				Role:     roleSide,
-				RowProps: &rowProps{Gap: sc.gap, Wrap: "wrap"},
-				Children: leftKids,
-			})
+			leftSide.PrunePriority = rPrio
+			rows = append(rows, leftSide)
 		}
 	}
 
@@ -208,16 +213,18 @@ func (e *Emitter) Emit(ir layout.LayoutIR, theme config.ThemeSpec, widthBudget i
 			tp = &textProps{Color: noticeColor}
 		}
 		noticeElem := &element{
-			Type:      "text",
-			Role:      roleNotice,
-			TextProps: tp,
-			Children:  []uiChild{{text: noticeLine}},
+			Type:          "text",
+			Role:          roleNotice,
+			PrunePriority: prioNotice,
+			TextProps:     tp,
+			Children:      []uiChild{{text: noticeLine}},
 		}
 		rows = append(rows, &element{
-			Type:     "row",
-			Role:     roleRow,
-			RowProps: &rowProps{Gap: 0, Wrap: "wrap"},
-			Children: []uiChild{{elem: noticeElem}},
+			Type:          "row",
+			Role:          roleRow,
+			PrunePriority: prioNotice,
+			RowProps:      &rowProps{Gap: 0, Wrap: "wrap"},
+			Children:      []uiChild{{elem: noticeElem}},
 		})
 	}
 
@@ -257,6 +264,70 @@ func (e *Emitter) Emit(ir layout.LayoutIR, theme config.ThemeSpec, widthBudget i
 	return enforceLimits(root, ellipsis, effWidth)
 }
 
+func segmentPrunePriority(id string) int {
+	switch id {
+	case "status", "model":
+		return prioIdentity
+	case "sandbox", "speed":
+		return prioBottomCore
+	case "mcp":
+		return prioBottom
+	case "context":
+		return prioMetrics
+	case "project", "git", "duration", "cost", "cache", "tokens":
+		return prioSupporting
+	case "quota", "quota:primary":
+		return prioPrimaryQuota
+	case "environment":
+		return prioEnvironment
+	case "quota:secondary":
+		return prioSecondaryQuota
+	default:
+		return prioActivity
+	}
+}
+
+func rowPrunePriority(r layout.RowNode) int {
+	switch r.Role {
+	case layout.RowRoleIdentity:
+		return prioIdentity
+	case layout.RowRoleBottom:
+		return prioBottomCore
+	case layout.RowRoleMetrics:
+		return prioMetrics
+	case layout.RowRolePrimaryQuota:
+		return prioPrimaryQuota
+	case layout.RowRoleSecondaryQuota:
+		return prioSecondaryQuota
+	case layout.RowRoleActivity:
+		return prioActivity
+	}
+	best := prioActivity
+	for _, s := range r.Left {
+		if p := segmentPrunePriority(s.ID); p > best {
+			best = p
+		}
+	}
+	for _, s := range r.Right {
+		if p := segmentPrunePriority(s.ID); p > best {
+			best = p
+		}
+	}
+	return best
+}
+
+func propagatePriority(el *element, prio int) {
+	if el == nil {
+		return
+	}
+	el.PrunePriority = prio
+	for _, c := range el.Children {
+		if c.elem != nil {
+			propagatePriority(c.elem, prio)
+		}
+	}
+}
+
 func makeSeparatorChild(sepText string, theme config.ThemeSpec) uiChild {
 	sepColor := resolveColor(layout.RoleSeparator, theme)
 	var tp *textProps
@@ -266,27 +337,127 @@ func makeSeparatorChild(sepText string, theme config.ThemeSpec) uiChild {
 	// Always emit an explicit element node (never bare string) so row(gap > 0) never merges children.
 	return uiChild{
 		elem: &element{
-			Type:      "text",
-			Role:      roleSeparator,
-			TextProps: tp,
-			Children:  []uiChild{{text: sepText}},
+			Type:          "text",
+			Role:          roleSeparator,
+			PrunePriority: prioSeparator,
+			TextProps:     tp,
+			Children:      []uiChild{{text: sepText}},
 		},
 	}
 }
 
-func buildSideChildren(segs []layout.SegmentNode, sc sepClass, theme config.ThemeSpec) []uiChild {
-	var out []uiChild
-	first := true
+type builtSegItem struct {
+	seg layout.SegmentNode
+	el  *element
+}
+
+func buildSideElement(segs []layout.SegmentNode, mainSep string, mainSC sepClass, ascii bool, theme config.ThemeSpec) (*element, bool) {
+	items := make([]builtSegItem, 0, len(segs))
+	maxPrio := prioActivity
 	for _, seg := range segs {
 		el, ok := segmentToElement(seg, theme)
 		if !ok {
 			continue
 		}
-		if !first && sc.sepText != "" {
+		if el.PrunePriority > maxPrio {
+			maxPrio = el.PrunePriority
+		}
+		items = append(items, builtSegItem{seg: seg, el: el})
+	}
+	if len(items) == 0 {
+		return nil, false
+	}
+
+	// Fast path: when all non-empty items on this side belong to a single compact group (>= 2 items),
+	// emit the compact group separator directly on the side row (zero extra wrapper depth).
+	if len(items) >= 2 && items[0].seg.CompactGroup != "" {
+		allSameGroup := true
+		for i := 1; i < len(items); i++ {
+			if items[i].seg.CompactGroup != items[0].seg.CompactGroup {
+				allSameGroup = false
+				break
+			}
+		}
+		if allSameGroup {
+			groupSep := layout.InterSegmentSeparator(items[0].seg, items[1].seg, mainSep, ascii)
+			groupSC := classifySeparator(groupSep)
+			kids := joinBuiltItems(items, groupSC, theme)
+			return &element{
+				Type:          "row",
+				Role:          roleSide,
+				PrunePriority: maxPrio,
+				RowProps:      &rowProps{Gap: groupSC.gap, Wrap: "wrap"},
+				Children:      kids,
+			}, true
+		}
+	}
+
+	// General path: partition contiguous runs of identical non-empty CompactGroup (len >= 2)
+	// into inner gap=1 dot-separated side rows while keeping main segments on the outer gap=mainSC.gap row.
+	var outerKids []uiChild
+	for i := 0; i < len(items); {
+		var childElem *element
+		grp := items[i].seg.CompactGroup
+		j := i + 1
+		if grp != "" {
+			for j < len(items) && items[j].seg.CompactGroup == grp {
+				j++
+			}
+		}
+		if j-i >= 2 {
+			run := items[i:j]
+			groupSep := layout.InterSegmentSeparator(run[0].seg, run[1].seg, mainSep, ascii)
+			groupSC := classifySeparator(groupSep)
+			if groupSC == mainSC {
+				for _, it := range run {
+					if len(outerKids) > 0 && mainSC.sepText != "" {
+						outerKids = append(outerKids, makeSeparatorChild(mainSC.sepText, theme))
+					}
+					outerKids = append(outerKids, uiChild{elem: it.el})
+				}
+				i = j
+				continue
+			}
+			runMaxPrio := prioActivity
+			for _, it := range run {
+				if it.el.PrunePriority > runMaxPrio {
+					runMaxPrio = it.el.PrunePriority
+				}
+			}
+			childElem = &element{
+				Type:          "row",
+				Role:          roleSide,
+				PrunePriority: runMaxPrio,
+				RowProps:      &rowProps{Gap: groupSC.gap, Wrap: "wrap"},
+				Children:      joinBuiltItems(run, groupSC, theme),
+			}
+		} else {
+			childElem = items[i].el
+		}
+
+		if len(outerKids) > 0 && mainSC.sepText != "" {
+			outerKids = append(outerKids, makeSeparatorChild(mainSC.sepText, theme))
+		}
+		outerKids = append(outerKids, uiChild{elem: childElem})
+		i = j
+	}
+
+	return &element{
+		Type:          "row",
+		Role:          roleSide,
+		PrunePriority: maxPrio,
+		RowProps:      &rowProps{Gap: mainSC.gap, Wrap: "wrap"},
+		Children:      outerKids,
+	}, true
+}
+
+func joinBuiltItems(items []builtSegItem, sc sepClass, theme config.ThemeSpec) []uiChild {
+	out := make([]uiChild, 0, len(items)*2)
+	for i, it := range items {
+		if i > 0 && sc.sepText != "" {
 			out = append(out, makeSeparatorChild(sc.sepText, theme))
 		}
-		out = append(out, uiChild{elem: el})
-		first = false
+		out = append(out, uiChild{elem: it.el})
 	}
 	return out
 }
@@ -341,8 +512,11 @@ func segmentToElement(seg layout.SegmentNode, theme config.ThemeSpec) (*element,
 	if len(runs) == 0 {
 		return nil, false
 	}
+	prio := segmentPrunePriority(seg.ID)
 	if len(runs) == 1 {
-		return runToExplicitElement(runs[0], roleSegment), true
+		el := runToExplicitElement(runs[0], roleSegment)
+		propagatePriority(el, prio)
+		return el, true
 	}
 
 	kids := make([]uiChild, 0, len(runs))
@@ -375,14 +549,17 @@ func segmentToElement(seg layout.SegmentNode, theme config.ThemeSpec) (*element,
 
 	if len(kids) == 1 && kids[0].elem != nil {
 		kids[0].elem.Role = roleSegment
+		propagatePriority(kids[0].elem, prio)
 		return kids[0].elem, true
 	}
-	return &element{
+	segEl := &element{
 		Type:     "row",
 		Role:     roleSegment,
 		RowProps: &rowProps{Gap: 0},
 		Children: kids,
-	}, true
+	}
+	propagatePriority(segEl, prio)
+	return segEl, true
 }
 
 func runToExplicitElement(r styledRun, role elemRole) *element {

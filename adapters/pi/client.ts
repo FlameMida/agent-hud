@@ -184,6 +184,7 @@ export interface RenderResult {
   elapsedMs: number;
   hudNormalHeight?: number;
   hudHasNotice?: boolean;
+  hudLineRoles?: string[];
   nextActivityExpiryUnixMs?: number;
   sessionStateRevision?: number;
   sessionSourceGen?: number;
@@ -386,6 +387,9 @@ export class DaemonClient {
         }
         if (typeof resp.hudHasNotice === "boolean") {
           result.hudHasNotice = resp.hudHasNotice;
+        }
+        if (Array.isArray(resp.hudLineRoles)) {
+          result.hudLineRoles = resp.hudLineRoles.filter((r: unknown): r is string => typeof r === "string");
         }
         return result;
       }

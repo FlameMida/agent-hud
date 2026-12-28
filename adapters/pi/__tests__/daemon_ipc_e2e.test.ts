@@ -7,6 +7,7 @@ import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { DaemonClient, resolveSocketPath } from "../client.ts";
+import { createAgentHudExtension } from "../extension.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, "../../..");
@@ -317,4 +318,289 @@ test("Phase 3: below/above 槽位留白策略与共享在线 Daemon 下双窗口
     }
     rmSync(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
+});
+
+test("T06: hudLineRoles 经真实 Go Daemon IPC 1:1 透传", async () => {
+  if (process.platform === "win32") {
+    return;
+  }
+  const workDir = mkdtempSync(join(tmpdir(), "ahud-roles-e2e-"));
+  const sockDir = mkdtempSync("/tmp/ahud-r-");
+  let daemonPid = 0;
+  try {
+    const binPath = join(workDir, "agent-hud");
+    execFileSync("go", ["build", "-o", binPath, "./cmd/agent-hud"], {
+      cwd: repoRoot,
+      env: { ...process.env, CGO_ENABLED: "0" },
+      stdio: "pipe",
+    });
+
+    const cfgDir = join(workDir, "cfg", "agent-hud");
+    mkdirSync(cfgDir, { recursive: true });
+    writeFileSync(
+      join(cfgDir, "config.jsonc"),
+      JSON.stringify({
+        layout: { paddingTop: 1 },
+        pricing: { autoRefresh: false },
+        update: { mode: "off" },
+      }),
+      "utf8",
+    );
+
+    const sockPath = join(sockDir, "d.sock");
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: workDir,
+      XDG_CONFIG_HOME: join(workDir, "cfg"),
+      XDG_CACHE_HOME: join(workDir, "cache"),
+      XDG_DATA_HOME: join(workDir, "data"),
+      AGENT_HUD_DAEMON_IDLE_TIMEOUT: "400ms",
+      AGENT_HUD_OFFLINE: "1",
+    };
+
+    const client = new DaemonClient({
+      binaryPath: binPath,
+      socketPath: sockPath,
+      idleTimeout: "400ms",
+      env,
+    });
+    try {
+      const wide = await client.render({
+        sessionId: "roles-e2e",
+        width: 120,
+        cwd: workDir,
+        payload: {
+          session_id: "roles-e2e",
+          cwd: workDir,
+          terminal_width: 120,
+          terminal_height: 24,
+          surface: "footer",
+          status: { state: "working" },
+          model: { provider: "anthropic", id: "claude-sonnet-4-5", display_name: "Sonnet 4.5" },
+          context: { used_tokens: 100000, max_tokens: 1000000, used_percentage: 10 },
+          rate_limit_status: 200,
+          rate_limit_headers: { "anthropic-ratelimit-unified-5h-utilization": "0.35" },
+          tools: [{ id: "t1", name: "read_file", target: "a.go", running: true, duration_ms: 150 }],
+          activity: { tools_completed: 2 },
+          mcp: { server_count: 1, used_servers: ["codegraph"] },
+          speed: { current_tok_sec: 74, session_avg_tok_sec: 62, sample_count: 2 },
+        },
+      });
+      assert.ok(wide && wide.ok, `expected successful render, got ${JSON.stringify(wide)}`);
+      assert.ok(Array.isArray(wide.hudLineRoles), `expected hudLineRoles array, got ${JSON.stringify(wide)}`);
+      assert.equal(wide.hudLineRoles.length, wide.lines.length, "hudLineRoles must match lines 1:1");
+      assert.deepEqual(wide.hudLineRoles, ["blank", "identity", "metrics", "activity", "bottom"]);
+      daemonPid = client.getStatus().pid;
+    } finally {
+      daemonPid = daemonPid || client.getStatus().pid;
+      client.disconnect();
+    }
+  } finally {
+    await waitForPidExit(daemonPid, 2500);
+    if (daemonPid > 0) {
+      try {
+        process.kill(daemonPid, "SIGKILL");
+      } catch {
+        // already exited
+      }
+      await waitForPidExit(daemonPid, 1000);
+    }
+    rmSync(sockDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    rmSync(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+test("T06: capCachedLinesForSync 严格对齐 Go 4/5 行真值表且优雅兼容旧 Daemon", async () => {
+  async function runSyncCapScenario(opts: {
+    lines: string[];
+    roles?: string[];
+    hudNormalHeight?: number;
+    hudHasNotice?: boolean;
+    dropToHeight: number;
+    extVisible?: boolean;
+  }): Promise<string[]> {
+    let termRows = 30;
+    let firstDone = false;
+    const handlers = new Map<string, Array<(ev: any, ctx: any) => any>>();
+    const extStatuses = new Map<string, string>();
+    let footerComp: any = null;
+    const tui = {
+      terminal: {
+        get rows() {
+          return termRows;
+        },
+      },
+      requestRender() {},
+    };
+    const ctx: any = {
+      mode: "tui",
+      cwd: "/tmp/proj",
+      sessionManager: { getSessionId: () => "cap-test", getBranch: () => [], getLeafEntry: () => null },
+      ui: {
+        setWidget() {},
+        setFooter(factory: any) {
+          footerComp = factory
+            ? factory(tui, {}, {
+                getGitBranch: () => "main",
+                getExtensionStatuses: () => extStatuses,
+                onBranchChange: () => () => {},
+              })
+            : null;
+        },
+        notify() {},
+      },
+    };
+    const pi = {
+      on(ev: string, fn: (e: any, c: any) => any) {
+        const list = handlers.get(ev) ?? [];
+        list.push(fn);
+        handlers.set(ev, list);
+      },
+      registerCommand() {},
+    };
+    const client = {
+      async render(req: any) {
+        if (!firstDone) {
+          firstDone = true;
+          const res: any = {
+            ok: true,
+            width: req.width,
+            elapsedMs: 1,
+            lines: opts.lines,
+            hudNormalHeight: opts.hudNormalHeight,
+            hudHasNotice: opts.hudHasNotice ?? false,
+          };
+          if (opts.roles !== undefined) {
+            res.hudLineRoles = opts.roles;
+          }
+          return res;
+        }
+        return await new Promise(() => {});
+      },
+      disconnect() {},
+      isConnected: () => true,
+      getStatus: () => ({ connected: true, socketPath: "/tmp/s", version: "2.1.0", pid: 1, binaryMissing: false }),
+    };
+
+    const ext = createAgentHudExtension({
+      clientFactory: () => client,
+      resolveBinary: () => "/bin/agent-hud",
+      env: { ...process.env, AGENT_HUD_PI_SURFACE: "footer" },
+    });
+    ext(pi);
+    for (const fn of handlers.get("session_start") ?? []) {
+      await fn({ reason: "startup" }, ctx);
+    }
+    await new Promise((r) => setTimeout(r, 25));
+    assert.ok(footerComp, "footer component must be mounted");
+
+    termRows = opts.dropToHeight;
+    if (opts.extVisible) {
+      extStatuses.set("ext", "EXT");
+    }
+    const rendered: string[] = footerComp.render(120);
+    for (const fn of handlers.get("session_shutdown") ?? []) {
+      await fn({ reason: "quit" }, ctx);
+    }
+    return rendered;
+  }
+
+  // Helper: map desired hudCapacity (when extVisible=false, surface=footer reserved=6) to terminal height H.
+  // For H >= 20: hardMax = H - 6. For H < 20: hardMax = min(H - 6, floor(H / 4)).
+  // Exact reachable heights:
+  // cap=1 -> H=7 (hardMax=1); cap=2 -> H=8 (hardMax=2); cap=3 -> H=12 (hardMax=3); cap=4 -> H=16 (hardMax=4); cap=5 -> H=20? (20-6=14), use hudNormalHeight=5+extVisible or H=20 with stableMax!
+  const agy5Lines = ["R1-id", "R2-ctx", "R3-gemini", "R4-3p", "R5-bottom"];
+  const agy5Roles = ["identity", "metrics", "primary_quota", "secondary_quota", "bottom"];
+
+  // 1. 5-row Agy narrow: hudCap=4 (H=16, no Notice) -> drops R4(secondary_quota), keeps [R1, R2, R3, R5]!
+  assert.deepEqual(
+    await runSyncCapScenario({
+      lines: agy5Lines,
+      roles: agy5Roles,
+      hudNormalHeight: 5,
+      hudHasNotice: false,
+      dropToHeight: 16,
+    }),
+    ["R1-id", "R2-ctx", "R3-gemini", "R5-bottom"],
+    "5-row Agy hudCap=4 must drop R4(secondary_quota) and keep R5(bottom)",
+  );
+
+  // 2. 5-row Agy narrow: hudCap=3 (H=12, no Notice) -> drops R4+R3, keeps [R1, R2, R5]!
+  assert.deepEqual(
+    await runSyncCapScenario({
+      lines: agy5Lines,
+      roles: agy5Roles,
+      hudNormalHeight: 5,
+      hudHasNotice: false,
+      dropToHeight: 12,
+    }),
+    ["R1-id", "R2-ctx", "R5-bottom"],
+    "5-row Agy hudCap=3 must drop R4+R3 and keep R5(bottom)",
+  );
+
+  // 3. 5-row Agy narrow + Notice: hudCap=4 (H=16) -> bodyCap=3 -> drops R4+R3, keeps [R1, R2, R5, Notice]!
+  assert.deepEqual(
+    await runSyncCapScenario({
+      lines: [...agy5Lines, "⚠ Notice"],
+      roles: [...agy5Roles, "notice"],
+      hudNormalHeight: 5,
+      hudHasNotice: true,
+      dropToHeight: 16,
+    }),
+    ["R1-id", "R2-ctx", "R5-bottom", "⚠ Notice"],
+    "5-row Agy + Notice hudCap=4 must keep [R1, R2, R5, Notice]",
+  );
+
+  // 4. 5-row Agy narrow + Notice: hudCap=5 (H=24, stableMax=5) -> bodyCap=4 -> drops R4, keeps [R1, R2, R3, R5, Notice]!
+  assert.deepEqual(
+    await runSyncCapScenario({
+      lines: [...agy5Lines, "⚠ Notice"],
+      roles: [...agy5Roles, "notice"],
+      hudNormalHeight: 5,
+      hudHasNotice: true,
+      dropToHeight: 24,
+    }),
+    ["R1-id", "R2-ctx", "R3-gemini", "R5-bottom", "⚠ Notice"],
+    "5-row Agy + Notice hudCap=5 must drop R4 and keep [R1, R2, R3, R5, Notice]",
+  );
+
+  // 5. 4-row wide + extVisible (H=24, stableMax=4, extRows=1 -> hudCap=3) -> drops R3(activity), keeps [R1, R2, R4(bottom), EXT]!
+  assert.deepEqual(
+    await runSyncCapScenario({
+      lines: ["R1-id", "R2-ctx", "R3-act", "R4-bottom"],
+      roles: ["identity", "metrics", "activity", "bottom"],
+      hudNormalHeight: 4,
+      hudHasNotice: false,
+      dropToHeight: 24,
+      extVisible: true,
+    }),
+    ["R1-id", "R2-ctx", "R4-bottom", "EXT"],
+    "4-row wide with ext must drop R3(activity) and protect R4(bottom)",
+  );
+
+  // 6. hudCap=1 with Notice (H=7) -> drops Notice and keeps R1-id only!
+  assert.deepEqual(
+    await runSyncCapScenario({
+      lines: ["R1-id", "R2-ctx", "R3-act", "R4-bottom", "⚠ Notice"],
+      roles: ["identity", "metrics", "activity", "bottom", "notice"],
+      hudNormalHeight: 4,
+      hudHasNotice: true,
+      dropToHeight: 7,
+    }),
+    ["R1-id"],
+    "hudCap=1 must keep R1 only and drop Notice",
+  );
+
+  // 7. Legacy daemon omitting hudLineRoles -> degrades gracefully without throwing.
+  assert.deepEqual(
+    await runSyncCapScenario({
+      lines: ["R1-id", "R2-ctx", "R3-act", "R4-bottom"],
+      roles: undefined,
+      hudNormalHeight: 4,
+      hudHasNotice: false,
+      dropToHeight: 12,
+    }),
+    ["R1-id", "R2-ctx", "R3-act"],
+    "legacy daemon omitting hudLineRoles must fall back safely",
+  );
 });

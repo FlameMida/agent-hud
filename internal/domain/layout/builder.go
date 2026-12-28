@@ -112,6 +112,7 @@ func (b *Builder) Build(state hud.CanonicalState, profile config.Profile, widthB
 			}
 			rowPlans = append(rowPlans, adaptiveRowPlan{
 				RowSpec:       rs,
+				role:          inferRowRole(len(rowPlans), rs),
 				compactGroups: cg,
 			})
 		}
@@ -134,6 +135,12 @@ func (b *Builder) Build(state hud.CanonicalState, profile config.Profile, widthB
 	if hasDualQuotaPair {
 		builtRows[primaryIdx], builtOK[primaryIdx], builtRows[secondaryIdx], builtOK[secondaryIdx] =
 			buildDualQuotaRowsConverged(rowPlans[primaryIdx], rowPlans[secondaryIdx], baseRC, fams, contentWidth, alignMode, minGap, ellipsis)
+		if builtOK[primaryIdx] {
+			builtRows[primaryIdx].Role = rowPlans[primaryIdx].role
+		}
+		if builtOK[secondaryIdx] {
+			builtRows[secondaryIdx].Role = rowPlans[secondaryIdx].role
+		}
 	}
 
 	for i, rp := range rowPlans {
@@ -142,6 +149,9 @@ func (b *Builder) Build(state hud.CanonicalState, profile config.Profile, widthB
 		}
 		rowRC := makeRowRenderCtx(baseRC, rp)
 		row, _, ok := buildSingleRowWithDiag(rp.RowSpec, rowRC, contentWidth, alignMode, minGap, ellipsis)
+		if ok {
+			row.Role = rp.role
+		}
 		builtRows[i] = row
 		builtOK[i] = ok
 	}
@@ -213,6 +223,7 @@ type layoutStateFacts struct {
 
 type adaptiveRowPlan struct {
 	config.RowSpec
+	role                  RowRole
 	compactGroups         map[string]string
 	tokensShortOnly       bool
 	speedShort            bool
@@ -220,6 +231,29 @@ type adaptiveRowPlan struct {
 	quotaForcePercentOnly bool
 	quotaOmitReset        bool
 	quotaFirstOnly        bool
+}
+
+func inferRowRole(rowIdx int, rs config.RowSpec) RowRole {
+	if rowIdx == 0 {
+		return RowRoleIdentity
+	}
+	hasContext := rowSpecContains(rs, "context")
+	if hasContext {
+		return RowRoleMetrics
+	}
+	hasSecQuota := rowSpecContains(rs, "quota:secondary")
+	hasPriQuota := rowSpecContains(rs, "quota:primary") || rowSpecContains(rs, "quota")
+	hasBottom := rowSpecContains(rs, "mcp") || rowSpecContains(rs, "sandbox") || rowSpecContains(rs, "speed")
+	if hasSecQuota {
+		return RowRoleSecondaryQuota
+	}
+	if hasPriQuota {
+		return RowRolePrimaryQuota
+	}
+	if hasBottom {
+		return RowRoleBottom
+	}
+	return RowRoleActivity
 }
 
 func hasHiddenSegment(hidden map[string]struct{}, id string) bool {
@@ -340,11 +374,11 @@ func resolveAdaptivePresetRows(presetName string, narrow, tiny bool, facts layou
 	case "zen":
 		if !narrow {
 			raw = []adaptiveRowPlan{
-				{RowSpec: config.RowSpec{Left: []string{"status", "model", "context"}}},
+				{RowSpec: config.RowSpec{Left: []string{"status", "model", "context"}}, role: RowRoleIdentity},
 			}
 		} else {
 			raw = []adaptiveRowPlan{
-				{RowSpec: config.RowSpec{Left: []string{"status", "model"}, Right: []string{"context"}}},
+				{RowSpec: config.RowSpec{Left: []string{"status", "model"}, Right: []string{"context"}}, role: RowRoleIdentity},
 			}
 		}
 
@@ -361,6 +395,7 @@ func resolveAdaptivePresetRows(presetName string, narrow, tiny bool, facts layou
 			raw = []adaptiveRowPlan{
 				{
 					RowSpec:               config.RowSpec{Left: []string{"status", "model", "context", "project", "git"}, Right: rightChoice},
+					role:                  RowRoleIdentity,
 					costCompact:           costCompact,
 					quotaForcePercentOnly: true,
 					quotaFirstOnly:        true,
@@ -368,9 +403,10 @@ func resolveAdaptivePresetRows(presetName string, narrow, tiny bool, facts layou
 			}
 		} else {
 			raw = []adaptiveRowPlan{
-				{RowSpec: config.RowSpec{Left: []string{"status", "model"}, Right: []string{"context"}}},
+				{RowSpec: config.RowSpec{Left: []string{"status", "model"}, Right: []string{"context"}}, role: RowRoleIdentity},
 				{
 					RowSpec:               config.RowSpec{Left: []string{"project", "git"}, Right: rightChoice},
+					role:                  RowRoleMetrics,
 					costCompact:           costCompact,
 					quotaForcePercentOnly: true,
 					quotaOmitReset:        true,
@@ -382,37 +418,43 @@ func resolveAdaptivePresetRows(presetName string, narrow, tiny bool, facts layou
 		if !narrow {
 			raw = append(raw, adaptiveRowPlan{
 				RowSpec: config.RowSpec{Left: []string{"status", "model", "project", "git"}, Right: []string{"duration", "cost"}},
+				role:    RowRoleIdentity,
 			})
 			if facts.HasQuota {
 				raw = append(raw, adaptiveRowPlan{
 					RowSpec: config.RowSpec{Left: []string{"context", "cache"}, Right: []string{"quota:primary"}},
+					role:    RowRoleMetrics,
 				})
 			} else {
 				raw = append(raw, adaptiveRowPlan{
 					RowSpec: config.RowSpec{Left: []string{"context", "cache"}, Right: []string{"sandbox", "speed"}},
+					role:    RowRoleMetrics,
 				})
 			}
 			if facts.QuotaFamilyCount >= 2 {
 				if hasActivity {
 					raw = append(raw, adaptiveRowPlan{
 						RowSpec:       config.RowSpec{Left: []string{"tools", "agents", "tasks"}, Right: []string{"quota:secondary"}},
+						role:          RowRoleSecondaryQuota,
 						compactGroups: actGroup,
 					})
 				} else {
 					raw = append(raw, adaptiveRowPlan{
 						RowSpec: config.RowSpec{Left: []string{"sandbox", "speed"}, Right: []string{"quota:secondary"}},
+						role:    RowRoleSecondaryQuota,
 					})
 				}
 			}
 		} else {
 			raw = append(raw,
-				adaptiveRowPlan{RowSpec: config.RowSpec{Left: []string{"status", "model"}, Right: []string{"duration", "cost"}}},
-				adaptiveRowPlan{RowSpec: config.RowSpec{Left: []string{"project", "git"}, Right: []string{"context"}}},
+				adaptiveRowPlan{RowSpec: config.RowSpec{Left: []string{"status", "model"}, Right: []string{"duration", "cost"}}, role: RowRoleIdentity},
+				adaptiveRowPlan{RowSpec: config.RowSpec{Left: []string{"project", "git"}, Right: []string{"context"}}, role: RowRoleMetrics},
 			)
 			switch {
 			case facts.QuotaFamilyCount >= 2:
 				raw = append(raw, adaptiveRowPlan{
 					RowSpec:               config.RowSpec{Left: []string{"cache", "speed"}, Right: []string{"quota:primary"}},
+					role:                  RowRolePrimaryQuota,
 					compactGroups:         metricGroup,
 					speedShort:            true,
 					quotaForcePercentOnly: true,
@@ -420,24 +462,28 @@ func resolveAdaptivePresetRows(presetName string, narrow, tiny bool, facts layou
 				if hasActivity {
 					raw = append(raw, adaptiveRowPlan{
 						RowSpec:               config.RowSpec{Left: []string{"tools", "agents", "tasks"}, Right: []string{"quota:secondary"}},
+						role:                  RowRoleSecondaryQuota,
 						compactGroups:         actGroup,
 						quotaForcePercentOnly: true,
 					})
 				} else {
 					raw = append(raw, adaptiveRowPlan{
 						RowSpec:               config.RowSpec{Left: []string{"mcp"}, Right: []string{"quota:secondary"}},
+						role:                  RowRoleSecondaryQuota,
 						quotaForcePercentOnly: true,
 					})
 				}
 			case facts.QuotaFamilyCount == 1:
 				raw = append(raw, adaptiveRowPlan{
 					RowSpec:               config.RowSpec{Left: []string{"quota:primary"}, Right: []string{"speed"}},
+					role:                  RowRolePrimaryQuota,
 					speedShort:            true,
 					quotaForcePercentOnly: tiny,
 				})
 			case isBusy:
 				raw = append(raw, adaptiveRowPlan{
 					RowSpec:         config.RowSpec{Left: []string{"cache", "tokens"}, Right: []string{"sandbox", "speed"}},
+					role:            RowRoleBottom,
 					compactGroups:   metricGroup,
 					tokensShortOnly: true,
 				})
@@ -448,38 +494,48 @@ func resolveAdaptivePresetRows(presetName string, narrow, tiny bool, facts layou
 		if !narrow {
 			raw = append(raw, adaptiveRowPlan{
 				RowSpec: config.RowSpec{Left: []string{"status", "model", "project", "git"}, Right: []string{"duration", "cost"}},
+				role:    RowRoleIdentity,
 			})
 			if facts.HasQuota {
 				raw = append(raw, adaptiveRowPlan{
 					RowSpec:         config.RowSpec{Left: []string{"context", "cache", "tokens"}, Right: []string{"quota:primary"}},
+					role:            RowRoleMetrics,
 					tokensShortOnly: true,
 				})
 			} else {
 				raw = append(raw, adaptiveRowPlan{
 					RowSpec: config.RowSpec{Left: []string{"context", "cache"}, Right: []string{"tokens"}},
+					role:    RowRoleMetrics,
 				})
 			}
 			if !hasActivity && !hasBottomRight && facts.QuotaFamilyCount >= 2 {
 				raw = append(raw, adaptiveRowPlan{
 					RowSpec:       config.RowSpec{Left: []string{"mcp", "environment"}, Right: []string{"quota:secondary"}},
+					role:          RowRoleBottom,
 					compactGroups: botLeftGroup,
 				})
 			} else {
 				if hasActivity || facts.QuotaFamilyCount >= 2 {
+					r3Role := RowRoleActivity
+					if facts.QuotaFamilyCount >= 2 {
+						r3Role = RowRoleSecondaryQuota
+					}
 					raw = append(raw, adaptiveRowPlan{
 						RowSpec:       config.RowSpec{Left: []string{"tools", "agents", "tasks"}, Right: []string{"quota:secondary"}},
+						role:          r3Role,
 						compactGroups: actGroup,
 					})
 				}
 				raw = append(raw, adaptiveRowPlan{
 					RowSpec:       config.RowSpec{Left: []string{"mcp", "environment"}, Right: []string{"sandbox", "speed"}},
+					role:          RowRoleBottom,
 					compactGroups: botLeftGroup,
 				})
 			}
 		} else {
 			raw = append(raw,
-				adaptiveRowPlan{RowSpec: config.RowSpec{Left: []string{"status", "model"}, Right: []string{"duration", "cost"}}},
-				adaptiveRowPlan{RowSpec: config.RowSpec{Left: []string{"project", "git"}, Right: []string{"context"}}},
+				adaptiveRowPlan{RowSpec: config.RowSpec{Left: []string{"status", "model"}, Right: []string{"duration", "cost"}}, role: RowRoleIdentity},
+				adaptiveRowPlan{RowSpec: config.RowSpec{Left: []string{"project", "git"}, Right: []string{"context"}}, role: RowRoleMetrics},
 			)
 			switch {
 			case facts.QuotaFamilyCount >= 2:
@@ -489,12 +545,14 @@ func resolveAdaptivePresetRows(presetName string, narrow, tiny bool, facts layou
 				}
 				raw = append(raw, adaptiveRowPlan{
 					RowSpec:               config.RowSpec{Left: r3Left, Right: []string{"quota:primary"}},
+					role:                  RowRolePrimaryQuota,
 					compactGroups:         metricGroup,
 					tokensShortOnly:       true,
 					quotaForcePercentOnly: true,
 				})
 				raw = append(raw, adaptiveRowPlan{
 					RowSpec:               config.RowSpec{Left: []string{"tools"}, Right: []string{"quota:secondary"}},
+					role:                  RowRoleSecondaryQuota,
 					quotaForcePercentOnly: true,
 				})
 				botLeft := []string{"mcp", "agents", "tasks"}
@@ -503,6 +561,7 @@ func resolveAdaptivePresetRows(presetName string, narrow, tiny bool, facts layou
 				}
 				raw = append(raw, adaptiveRowPlan{
 					RowSpec:       config.RowSpec{Left: botLeft, Right: []string{"sandbox", "speed"}},
+					role:          RowRoleBottom,
 					compactGroups: agyBotLeftGroup,
 				})
 			case facts.QuotaFamilyCount == 1:
@@ -512,6 +571,7 @@ func resolveAdaptivePresetRows(presetName string, narrow, tiny bool, facts layou
 				}
 				raw = append(raw, adaptiveRowPlan{
 					RowSpec:               config.RowSpec{Left: []string{"quota:primary"}, Right: r3Right},
+					role:                  RowRolePrimaryQuota,
 					compactGroups:         metricGroup,
 					tokensShortOnly:       true,
 					quotaForcePercentOnly: tiny,
@@ -519,26 +579,31 @@ func resolveAdaptivePresetRows(presetName string, narrow, tiny bool, facts layou
 				if hasActivity {
 					raw = append(raw, adaptiveRowPlan{
 						RowSpec:       config.RowSpec{Left: []string{"tools", "agents", "tasks"}},
+						role:          RowRoleActivity,
 						compactGroups: actGroup,
 					})
 				}
 				raw = append(raw, adaptiveRowPlan{
 					RowSpec: config.RowSpec{Left: []string{"mcp"}, Right: []string{"sandbox", "speed"}},
+					role:    RowRoleBottom,
 				})
 			default:
 				if isBusy {
 					raw = append(raw, adaptiveRowPlan{
 						RowSpec: config.RowSpec{Left: []string{"cache"}, Right: []string{"tokens"}},
+						role:    RowRoleActivity,
 					})
 					if hasActivity {
 						raw = append(raw, adaptiveRowPlan{
 							RowSpec:       config.RowSpec{Left: []string{"tools", "agents", "tasks"}},
+							role:          RowRoleActivity,
 							compactGroups: actGroup,
 						})
 					}
 				}
 				raw = append(raw, adaptiveRowPlan{
 					RowSpec: config.RowSpec{Left: []string{"mcp"}, Right: []string{"sandbox", "speed"}},
+					role:    RowRoleBottom,
 				})
 			}
 		}
@@ -1222,6 +1287,28 @@ func ApplyVerticalBudget(ir *LayoutIR, heightBudget, hostReservedLines int, hasV
 	}
 
 	hudCapacity := max(0, targetMax-extRows)
+	ApplyVerticalBudgetWithCapacity(ir, hudCapacity)
+}
+
+// ApplyVerticalBudgetWithCapacity enforces a direct HUD line capacity budget on ir,
+// stripping PaddingTop and RowGap first, then dropping body rows strictly in semantic priority order:
+// activity -> secondary_quota -> primary_quota -> bottom -> metrics (preserving identity last).
+func ApplyVerticalBudgetWithCapacity(ir *LayoutIR, hudCapacity int) {
+	if ir == nil {
+		return
+	}
+	if hudCapacity < 0 {
+		hudCapacity = 0
+	}
+	hasNotice := strings.TrimSpace(SanitizeText(ir.Notice)) != ""
+	noticeRows := 0
+	if hasNotice {
+		noticeRows = 1
+	}
+	if len(ir.Rows) == 0 {
+		ir.PaddingTop = 0
+		ir.RowGap = 0
+	}
 	switch hudCapacity {
 	case 0:
 		ir.Rows = nil
@@ -1232,7 +1319,9 @@ func ApplyVerticalBudget(ir *LayoutIR, heightBudget, hostReservedLines int, hasV
 		ir.PaddingTop = 0
 		ir.RowGap = 0
 		if len(ir.Rows) > 0 {
-			ir.Rows = ir.Rows[:1]
+			for len(ir.Rows) > 1 {
+				ir.Rows = dropLowestPriorityRow(ir.Rows)
+			}
 			ir.Notice = ""
 		}
 	default: // hudCapacity >= 2
@@ -1250,9 +1339,50 @@ func ApplyVerticalBudget(ir *LayoutIR, heightBudget, hostReservedLines int, hasV
 			ir.RowGap--
 		}
 		for hudLines() > hudCapacity && len(ir.Rows) > 1 {
-			ir.Rows = ir.Rows[:len(ir.Rows)-1]
+			ir.Rows = dropLowestPriorityRow(ir.Rows)
 		}
 	}
+}
+
+func verticalDropRank(role RowRole, idx int) int {
+	switch role {
+	case RowRoleActivity:
+		return 1
+	case RowRoleSecondaryQuota:
+		return 2
+	case RowRolePrimaryQuota:
+		return 3
+	case RowRoleBottom:
+		return 4
+	case RowRoleMetrics:
+		return 5
+	case RowRoleIdentity:
+		return 6
+	default:
+		if idx == 0 {
+			return 6
+		}
+		return 1
+	}
+}
+
+func dropLowestPriorityRow(rows []RowNode) []RowNode {
+	if len(rows) <= 1 {
+		return rows
+	}
+	dropIdx := len(rows) - 1
+	minRank := verticalDropRank(rows[dropIdx].Role, dropIdx)
+	for i := len(rows) - 2; i >= 0; i-- {
+		rank := verticalDropRank(rows[i].Role, i)
+		if rank < minRank {
+			minRank = rank
+			dropIdx = i
+		}
+	}
+	out := make([]RowNode, 0, len(rows)-1)
+	out = append(out, rows[:dropIdx]...)
+	out = append(out, rows[dropIdx+1:]...)
+	return out
 }
 
 func renderSegmentList(ids []string, rc renderCtx) []SegmentNode {

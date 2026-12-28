@@ -434,14 +434,14 @@
 - 消费：`T03` `SegmentNode.CompactGroup`/`InterSegmentSeparator`、`T04` 共享配额对齐 `LayoutIR`
 - 产出：双发射器零漂移渲染（ANSI + Codex `UiTree` + `limits.go` 全 4 路径底行保护）、冻结 4/5 行 `RowNode.Role` + 导出 `layout.ApplyVerticalBudgetWithCapacity`、`HudLineRoles` 跨 Go↔TS 协议契约
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `internal/adapter/outbound/emitter/ansi/adaptive_layout_ansi_test.go`：验证默认 `"  "` + 组内 `" · "`（含首/中段隐藏零悬空点）、Agy 4 桶 120/80 列真实 ANSI 剥离后行末零尾空（但自定义末段含合法尾随空格的路径不被破坏）、单行不折行与显式 `theme.separator` 优先。
   - `internal/adapter/outbound/emitter/uitree/adaptive_layout_uitree_test.go`（覆盖 A17 + P1-04 + F07）：分层检查同侧主段 `gap==2` 无多余分隔节点、段内 `gap==0`、组内 `gap==1` + `"·"`、`SupportsCol==true`（`0.174.0`）多行零折行；构造 **4 类独立真实包含目标底行 `mcp`/`sandbox`/`speed` 的超限夹具**：① 255/256/257 节点边界；② 节点数 `<=256` 但前部活动文本致叶字节 `>16 KiB`；③ JSON 字节超限；④ **前部低优先级节点超限触发真实裁剪（`>256` 节点或 `>MaxJSONBytes`）同时目标底行恰好占满 `effWidth`**（并在 `package uitree` 白盒直接测试 `applyWidthAwareEllipsis` 确认必然进入省略号路径） —— 全部断言完整速率数值与沙箱状态存活、零孤立分隔符、四项硬上限全通过且 JSON 零非协议属性；`SupportsCol==false`（`<0.174.0` 与版本未知）走 `row(wrap:"wrap", gap:3)`；纯静默布局输出 `"null"`。
   - `internal/domain/layout/vertical_budget_priority_test.go`（覆盖 A10 + P1-05 + R12-08）：① 通过导出 `layout.ApplyVerticalBudgetWithCapacity` 测试 4 行宽屏与 5 行 Agy 窄屏（R1=`identity`/R2=`metrics`/R3=`primary_quota`/R4=`secondary_quota`/R5=`bottom`）的完整 `hudCapacity = 0..5` × `{无, 含 Notice}` 真值表（含 `bodyCap=4` 5 行 Agy 删 `R4` 保留 `[R1, R2, R3, R5]`、`bodyCap=3` 删 `R4+R3` 保留 `[R1, R2, R5]`）；② 通过公开 `ApplyVerticalBudget` 测试真实可达的 `heightBudget`/`Notice`/`ExtStatus` 组合。
   - `internal/adapter/inbound/daemon/`（`TestDaemonHudLineRolesPropagation`）与 `adapters/pi/__tests__/daemon_ipc_e2e.test.ts`：真实 Daemon IPC 协议测试验证 `hudLineRoles` 透传，Pi `capCachedLinesForSync` 与 Go 真值表 100% 一致（含 5 行 Agy 与 4 行宽屏），且旧 Daemon 不返 `hudLineRoles` 时优雅降级不崩。
   - 注：`TestMCPSilentStatusEmptyFrame` 与 `TestRenderFallbackSilentStatusEmptyFrame`（覆盖 A18 合法空帧）已前移至真正交付 `status` 静默化的 T03 完成红转绿，本任务步骤 4 作为前置回归绿测执行（关闭 R9-08）。
 
-- [ ] **步骤 2：确认有效红**（以下五条红测命令**分别独立执行**，不短路，覆盖双发射器/垂直预算/Daemon/Pi 全部新增红测，关闭 R8-11 / R9-08）
+- [x] **步骤 2：确认有效红**（以下五条红测命令**分别独立执行**，不短路，覆盖双发射器/垂直预算/Daemon/Pi 全部新增红测，关闭 R8-11 / R9-08）
   - 命令 A：`go test -v -count=1 -run TestAdaptive ./internal/adapter/outbound/emitter/ansi`
   - 命令 B：`go test -v -count=1 -run TestAdaptive ./internal/adapter/outbound/emitter/uitree`
   - 命令 C：`go test -v -count=1 -run TestVerticalBudgetPriority ./internal/domain/layout`
@@ -449,20 +449,27 @@
   - 命令 E：`node --test --test-name-pattern="hudLineRoles|capCachedLinesForSync" adapters/pi/__tests__/daemon_ipc_e2e.test.ts`
   预期：五条红测命令均独立返回非零失败（`ansi`/`uitree` 尚未消费 `InterSegmentSeparator`、`limits.go` 节点/叶字节/JSON 路径裁掉底行或破坏速率值、`ApplyVerticalBudget`/Daemon/Pi 尚无 4/5 行角色语义与 `hudLineRoles`）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 按文件清单修改 `ir.go`、`builder.go`、`port/inbound.go`、`render_service.go`、`ansi/emitter.go`、`uitree/{emitter,limits}.go`、`daemon/{protocol,server}.go` 与 `adapters/pi/{client,extension}.ts`。
 
-- [ ] **步骤 4：确认绿并跑无过滤受影响包全测与快检**
+- [x] **步骤 4：确认绿并跑无过滤受影响包全测与快检**
   运行：`go test -race -count=1 ./internal/domain/layout ./internal/app ./internal/adapter/outbound/emitter/... ./internal/adapter/inbound/daemon ./internal/adapter/inbound/mcp && node --test adapters/pi/__tests__/*.test.ts` 和 `go vet ./... && go test -count=1 -run '^TestASTArchitectureBoundaries$' ./internal`
   预期：全部受影响包**无过滤全量通过**。
 
-- [ ] **步骤 5：还原自查**
+- [x] **步骤 5：还原自查**
   运行 `go run ./cmd/agent-hud preview --host codex --format uitree --width 120`、`--width 80` 与 `go run ./cmd/agent-hud preview --host agy --width 120`、`--width 80`、`--host claude --width 120`、`--width 80`，核对真实 `UiTree` JSON 分层 `gap`、零冗余节点、以及双发射器中组内淡点 `" · "` 与 `spec/assets/final-hud-v8/index.html` 的一致性。
 
-- [ ] **步骤 6：提交**
+- [x] **步骤 6：提交**
   `git commit -m "feat(T06): align ANSI/UiTree compact groups, all-limit bottom-row pruning, frozen 4/5-row vertical budget, and Pi HudLineRoles"`
 
 红转绿记录：
+- 独立红测 A（`internal/adapter/outbound/emitter/ansi`）：`TestAdaptiveANSICompactGroupsZeroTrailingSpaceAndExplicitSep` 在空主题默认回退（`" │ "` vs `"  "`）与紧凑组分隔符（`"  "`/`" | "` vs `" · "`/`" . "`）失败。
+- 独立红测 B（`internal/adapter/outbound/emitter/uitree`）：`TestAdaptiveUiTreeCompactGroupsAndVersionGate`（空主题 `gap=1` vs `2`、紧凑组 `gap=2` vs `1`）、`TestAdaptiveUiTreeFourHardLimitPathsProtectBottomRow`（257 节点/16KiB 叶字节/64KiB JSON/精确 `effWidth` 4 条路径均丢失底行 `mcp`/`sandbox`/`speed`）与白盒 `TestAdaptiveUiTreeApplyWidthAwareEllipsisWhiteBoxProtectsBottomRow`（省略号截断速率数值）均独立失败。
+- 独立红测 C（`internal/domain/layout`）：`TestVerticalBudgetPriorityTruthTableAndPublicApply` 失败（4 行宽屏基础角色为空 `[   ]`，期望 `[identity metrics activity bottom]`）。
+- 独立红测 D（`internal/adapter/inbound/daemon`）：`TestDaemonHudLineRolesPropagation` 失败（`wide hudLineRoles = [] (lines=5)`）。
+- 独立红测 E（`adapters/pi/__tests__/daemon_ipc_e2e.test.ts`）：真实 Daemon IPC 缺 `hudLineRoles` 且 `capCachedLinesForSync` 5 行 Agy `hudCap=4` 错留 `R4-3p` 丢 `R5-bottom`。
+- 转绿验证：6 个 Go 包 `-race` 369/369 全绿 + `adapters/pi/__tests__/*.test.ts` 40/40 全绿 + `go vet ./...` + `TestASTArchitectureBoundaries` 通过。
+- 还原自查：核对 `preview --host codex --format uitree`（120/80 列）与 `agy`/`claude` ANSI（120/80 列）共 6 屏，确认 Codex 主段 `row(gap:2)` 零分隔节点、段内 `gap:0`、组内 `gap:1` + `"·"`，Agy/Claude 组内 `" · "` 与 4/5 行右对齐零尾空与 `final-hud-v8` 一致。
 
 ---
 

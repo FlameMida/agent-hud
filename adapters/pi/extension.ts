@@ -191,6 +191,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
     let cachedSurface: SurfaceMode | null = null;
     let cachedHudNormalHeight: number | undefined = undefined;
     let cachedHudHasNotice = false;
+    let cachedHudLineRoles: string[] | undefined = undefined;
 
     let lastWidth =
       process.stdout?.isTTY && typeof process.stdout.columns === "number" && process.stdout.columns > 0
@@ -249,6 +250,39 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
       return { hasVisible: true, line: parts.join(" · ") };
     }
 
+    function verticalDropRank(role: string, idx: number): number {
+      switch (role) {
+        case "activity":
+          return 1;
+        case "secondary_quota":
+          return 2;
+        case "primary_quota":
+          return 3;
+        case "bottom":
+          return 4;
+        case "metrics":
+          return 5;
+        case "identity":
+          return 6;
+        default:
+          return idx === 0 ? 6 : 1;
+      }
+    }
+
+    function dropLowestPriorityEntry(entries: Array<{ line: string; role: string }>): void {
+      if (entries.length <= 1) return;
+      let dropIdx = entries.length - 1;
+      let minRank = verticalDropRank(entries[dropIdx]!.role, dropIdx);
+      for (let i = entries.length - 2; i >= 0; i--) {
+        const rank = verticalDropRank(entries[i]!.role, i);
+        if (rank < minRank) {
+          minRank = rank;
+          dropIdx = i;
+        }
+      }
+      entries.splice(dropIdx, 1);
+    }
+
     function capCachedLinesForSync(lines: string[], height: number, curSurface: SurfaceMode, extRows: number): string[] {
       if (lines.length === 0) return [];
       let syncTargetMax = Number.POSITIVE_INFINITY;
@@ -280,28 +314,70 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
         return [];
       }
 
-      const work = [...lines];
+      const hasRoles = Array.isArray(cachedHudLineRoles) && cachedHudLineRoles.length === lines.length;
+      const entries = lines.map((line, i) => ({
+        line,
+        role: hasRoles ? (cachedHudLineRoles![i] ?? "") : "",
+      }));
+      const isBlank = (e: { line: string; role: string }) =>
+        hasRoles ? e.role === "blank" : !hasVisibleText(e.line);
+
       // 1. Strip leading paddingTop blank lines first.
-      while (work.length > syncHudCap && work.length > 0 && !hasVisibleText(work[0]!)) {
-        work.shift();
+      while (entries.length > syncHudCap && entries.length > 0 && isBlank(entries[0]!)) {
+        entries.shift();
       }
       // 2. Strip internal rowGap blank lines next.
-      for (let i = work.length - 1; i >= 0 && work.length > syncHudCap; i--) {
-        if (!hasVisibleText(work[i]!)) {
-          work.splice(i, 1);
+      for (let i = entries.length - 1; i >= 0 && entries.length > syncHudCap; i--) {
+        if (isBlank(entries[i]!)) {
+          entries.splice(i, 1);
         }
       }
-      if (work.length <= syncHudCap) {
-        return work;
+      if (entries.length <= syncHudCap) {
+        return entries.map((e) => e.line);
       }
-      // 3. Truncate body rows while keeping trailing Notice when syncHudCap >= 2 && cachedHudHasNotice.
+
+      // 3. Legacy daemon compatibility path when hudLineRoles is omitted.
+      if (!hasRoles) {
+        if (syncHudCap === 1) {
+          return [entries[0]!.line];
+        }
+        if (syncHudCap >= 2 && cachedHudHasNotice && entries.length >= 2) {
+          return [...entries.slice(0, syncHudCap - 1).map((e) => e.line), entries[entries.length - 1]!.line];
+        }
+        return entries.slice(0, syncHudCap).map((e) => e.line);
+      }
+
+      // 4. Semantic priority-aware vertical budget matching Go layout.ApplyVerticalBudgetWithCapacity:
+      //    activity -> secondary_quota -> primary_quota -> bottom -> metrics (identity survives last).
+      let noticeEntry: { line: string; role: string } | undefined;
+      const body: Array<{ line: string; role: string }> = [];
+      for (const e of entries) {
+        if (e.role === "notice") {
+          noticeEntry = e;
+        } else if (e.role !== "blank") {
+          body.push(e);
+        }
+      }
+
       if (syncHudCap === 1) {
-        return [work[0]!];
+        if (body.length > 0) {
+          while (body.length > 1) {
+            dropLowestPriorityEntry(body);
+          }
+          return [body[0]!.line];
+        }
+        return noticeEntry ? [noticeEntry.line] : [];
       }
-      if (syncHudCap >= 2 && cachedHudHasNotice && work.length >= 2) {
-        return [...work.slice(0, syncHudCap - 1), work[work.length - 1]!];
+
+      const bodyCap = noticeEntry ? syncHudCap - 1 : syncHudCap;
+      while (body.length > bodyCap && body.length > 1) {
+        dropLowestPriorityEntry(body);
       }
-      return work.slice(0, syncHudCap);
+      const out = body.map((e) => e.line);
+      if (noticeEntry) {
+        out.push(noticeEntry.line);
+      }
+      return out;
     }
 
     function clearTimer(): void {
@@ -464,6 +540,10 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
           cachedSurface = reqSurface;
           cachedHudNormalHeight = typeof res.hudNormalHeight === "number" ? res.hudNormalHeight : undefined;
           cachedHudHasNotice = Boolean(res.hudHasNotice);
+          cachedHudLineRoles =
+            Array.isArray(res.hudLineRoles) && res.hudLineRoles.length === res.lines.length
+              ? res.hudLineRoles
+              : undefined;
           hasValidEmptyFrame = res.lines.length === 0;
           scheduleExpiryRedraw(res.nextActivityExpiryUnixMs ?? 0, reqGen);
           activeTui?.requestRender?.();
@@ -625,6 +705,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
       cachedSurface = null;
       cachedHudNormalHeight = undefined;
       cachedHudHasNotice = false;
+      cachedHudLineRoles = undefined;
       hasValidEmptyFrame = false;
       inFlight = false;
       disconnectClient();
@@ -659,6 +740,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
       cachedSurface = null;
       cachedHudNormalHeight = undefined;
       cachedHudHasNotice = false;
+      cachedHudLineRoles = undefined;
       hasValidEmptyFrame = false;
       inFlight = false;
       dirty = false;
@@ -732,6 +814,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
       cachedSurface = null;
       cachedHudNormalHeight = undefined;
       cachedHudHasNotice = false;
+      cachedHudLineRoles = undefined;
       hasValidEmptyFrame = false;
       inFlight = false;
       clearTimer();

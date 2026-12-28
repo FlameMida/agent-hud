@@ -360,6 +360,7 @@ func (s *RenderService) RenderWithMeta(ctx context.Context, req port.RenderReque
 		EmitSucceeded:               prep.EmitSucceeded,
 		HudNormalHeight:             prep.HudNormalHeight,
 		HudHasNotice:                prep.HudHasNotice,
+		HudLineRoles:                prep.HudLineRoles,
 		NextActivityExpiryUnixMs:    prep.NextActivityExpiryUnixMs,
 		SessionStateRevision:        prep.SessionStateRevision,
 		SessionSourceGen:            prep.SessionSourceGen,
@@ -1579,13 +1580,111 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 	if targetEmitter == nil {
 		return prep, nil
 	}
-	out, err := targetEmitter.Emit(ir, effProfile.EffectiveTheme(), widthBudget)
+	effTheme := effProfile.EffectiveTheme()
+	out, err := targetEmitter.Emit(ir, effTheme, widthBudget)
 	if err != nil {
 		return prep, nil
 	}
 	prep.Output = out
 	prep.EmitSucceeded = true
+	if len(out) > 0 && !s.isUiTreeTarget(hostID, req.Format) {
+		ascii := strings.EqualFold(effTheme.Icons, "ascii")
+		prep.HudLineRoles = computeHudLineRoles(ir, ascii, widthBudget)
+	}
 	return prep, nil
+}
+
+func (s *RenderService) isUiTreeTarget(hostID, format string) bool {
+	if strings.EqualFold(strings.TrimSpace(format), "uitree") {
+		return true
+	}
+	return strings.TrimSpace(format) == "" && strings.EqualFold(strings.TrimSpace(hostID), "codex")
+}
+
+func computeHudLineRoles(ir layout.LayoutIR, ascii bool, widthBudget int) []string {
+	if ir.HostWidth < 0 || widthBudget < 0 {
+		return nil
+	}
+	var blockRoles []string
+	for idx, row := range ir.Rows {
+		if !rowHasEmittableText(row) {
+			continue
+		}
+		role := string(row.Role)
+		if role == "" {
+			if idx == 0 {
+				role = string(layout.RowRoleIdentity)
+			} else {
+				role = string(layout.RowRoleActivity)
+			}
+		}
+		blockRoles = append(blockRoles, role)
+	}
+
+	padL := ir.PaddingLeft
+	if padL < 0 {
+		padL = 0
+	}
+	hostLimit := ir.HostWidth
+	if hostLimit == 0 && widthBudget > 0 {
+		hostLimit = widthBudget
+	}
+	if hostLimit > 0 && padL > hostLimit {
+		padL = 0
+	}
+	effNoticeW := ir.ContentWidth
+	if effNoticeW == 0 && widthBudget > 0 {
+		effNoticeW = widthBudget
+	}
+	if hostLimit > 0 && effNoticeW > hostLimit-padL {
+		effNoticeW = hostLimit - padL
+	}
+	if layout.FormatNoticeLine(ir.Notice, ascii, effNoticeW) != "" {
+		blockRoles = append(blockRoles, "notice")
+	}
+	if len(blockRoles) == 0 {
+		return nil
+	}
+
+	padTop := ir.PaddingTop
+	if padTop < 0 {
+		padTop = 0
+	}
+	rowGap := ir.RowGap
+	if rowGap < 0 {
+		rowGap = 0
+	}
+	roles := make([]string, 0, padTop+len(blockRoles)+(len(blockRoles)-1)*rowGap)
+	for i := 0; i < padTop; i++ {
+		roles = append(roles, "blank")
+	}
+	for i, role := range blockRoles {
+		if i > 0 {
+			for g := 0; g < rowGap; g++ {
+				roles = append(roles, "blank")
+			}
+		}
+		roles = append(roles, role)
+	}
+	return roles
+}
+
+func rowHasEmittableText(row layout.RowNode) bool {
+	for _, seg := range row.Left {
+		for _, sp := range seg.Spans {
+			if layout.SanitizeText(sp.Text) != "" {
+				return true
+			}
+		}
+	}
+	for _, seg := range row.Right {
+		for _, sp := range seg.Spans {
+			if layout.SanitizeText(sp.Text) != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *RenderService) applyQuotaAccessMatrix(

@@ -70,6 +70,7 @@ type RenderResult struct {
 	EmitSucceeded               bool
 	HudNormalHeight             int
 	HudHasNotice                bool
+	HudLineRoles                []string
 }
 
 // RenderWithMetaUseCase is an optional non-breaking extension of RenderUseCase that returns
@@ -90,6 +91,7 @@ type PreparedRender struct {
 	EmitSucceeded               bool
 	HudNormalHeight             int
 	HudHasNotice                bool
+	HudLineRoles                []string
 	Commit                      func()
 }
 

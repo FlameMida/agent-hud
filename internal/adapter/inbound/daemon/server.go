@@ -637,6 +637,7 @@ func (s *Server) executeRender(ctx context.Context, req Request) RenderResponse 
 		out = res.Output
 		resp.HudNormalHeight = res.HudNormalHeight
 		resp.HudHasNotice = res.HudHasNotice
+		resp.HudLineRoles = res.HudLineRoles
 		resp.NextActivityExpiryUnixMs = res.NextActivityExpiryUnixMs
 		resp.SessionStateRevision = res.SessionStateRevision
 		resp.SessionSourceGen = res.SessionSourceGen

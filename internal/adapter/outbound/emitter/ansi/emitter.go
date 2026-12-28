@@ -43,7 +43,7 @@ func (e *Emitter) Emit(ir layout.LayoutIR, theme config.ThemeSpec, widthBudget i
 	} else if ascii {
 		sep = " | "
 	} else {
-		sep = " │ "
+		sep = "  "
 	}
 
 	padL := ir.PaddingLeft
@@ -73,8 +73,8 @@ func (e *Emitter) Emit(ir layout.LayoutIR, theme config.ThemeSpec, widthBudget i
 
 	var blocks []string
 	for _, row := range ir.Rows {
-		leftSpans := joinSegments(row.Left, sep)
-		rightSpans := joinSegments(row.Right, sep)
+		leftSpans := joinSegments(row.Left, sep, ascii)
+		rightSpans := joinSegments(row.Right, sep, ascii)
 		if len(leftSpans) == 0 && len(rightSpans) == 0 {
 			continue
 		}
@@ -185,9 +185,10 @@ func enforceLineWidthGuard(line string, hostLimit int, ellipsis string) string {
 	return layout.TruncateVisible(plain, hostLimit, ellipsis)
 }
 
-func joinSegments(segs []layout.SegmentNode, sep string) []layout.Span {
+func joinSegments(segs []layout.SegmentNode, sep string, ascii bool) []layout.Span {
 	var out []layout.Span
-	first := true
+	var prevSeg layout.SegmentNode
+	hasPrev := false
 	for _, seg := range segs {
 		var cleaned []layout.Span
 		for _, sp := range seg.Spans {
@@ -202,15 +203,19 @@ func joinSegments(segs []layout.SegmentNode, sep string) []layout.Span {
 		if len(cleaned) == 0 {
 			continue
 		}
-		if !first && sep != "" {
-			out = append(out, layout.Span{
-				Kind: layout.SpanText,
-				Text: sep,
-				Role: layout.RoleSeparator,
-			})
+		if hasPrev {
+			interSep := layout.InterSegmentSeparator(prevSeg, seg, sep, ascii)
+			if interSep != "" {
+				out = append(out, layout.Span{
+					Kind: layout.SpanText,
+					Text: interSep,
+					Role: layout.RoleSeparator,
+				})
+			}
 		}
 		out = append(out, cleaned...)
-		first = false
+		prevSeg = seg
+		hasPrev = true
 	}
 	return out
 }
