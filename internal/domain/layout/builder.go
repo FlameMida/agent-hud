@@ -122,21 +122,35 @@ func (b *Builder) Build(state hud.CanonicalState, profile config.Profile, widthB
 		rowPlans = resolveAdaptivePresetRows(presetName, narrow, tiny, facts, hidden)
 	}
 
-	var rows []RowNode
-	for _, rp := range rowPlans {
-		rowRC := baseRC
-		rowRC.compactGroups = rp.compactGroups
-		rowRC.tokensShortOnly = rp.tokensShortOnly
-		rowRC.speedShort = rp.speedShort
-		rowRC.costCompact = rp.costCompact
-		rowRC.quotaForcePercentOnly = rp.quotaForcePercentOnly
-		rowRC.quotaOmitReset = rp.quotaOmitReset
-		rowRC.quotaFirstOnly = rp.quotaFirstOnly
-		row, ok := buildSingleRow(rp.RowSpec, rowRC, contentWidth, alignMode, minGap, ellipsis)
-		if !ok {
+	// Identify dual-row quota pair (quota:primary + quota:secondary on two distinct rows) for
+	// bounded <=3-step shared degradation convergence and cross-row window-semantic alignment.
+	primaryIdx, secondaryIdx := findDualQuotaRowIndices(rowPlans)
+	fams := splitQuotaFamilies(state.Quotas, baseRC)
+	hasDualQuotaPair := primaryIdx >= 0 && secondaryIdx >= 0 && primaryIdx != secondaryIdx && len(fams) >= 2
+
+	builtRows := make([]RowNode, len(rowPlans))
+	builtOK := make([]bool, len(rowPlans))
+
+	if hasDualQuotaPair {
+		builtRows[primaryIdx], builtOK[primaryIdx], builtRows[secondaryIdx], builtOK[secondaryIdx] =
+			buildDualQuotaRowsConverged(rowPlans[primaryIdx], rowPlans[secondaryIdx], baseRC, fams, contentWidth, alignMode, minGap, ellipsis)
+	}
+
+	for i, rp := range rowPlans {
+		if hasDualQuotaPair && (i == primaryIdx || i == secondaryIdx) {
 			continue
 		}
-		rows = append(rows, row)
+		rowRC := makeRowRenderCtx(baseRC, rp)
+		row, _, ok := buildSingleRowWithDiag(rp.RowSpec, rowRC, contentWidth, alignMode, minGap, ellipsis)
+		builtRows[i] = row
+		builtOK[i] = ok
+	}
+
+	var rows []RowNode
+	for i := range builtRows {
+		if builtOK[i] {
+			rows = append(rows, builtRows[i])
+		}
 	}
 
 	hostVersion := ""
@@ -552,7 +566,128 @@ var (
 	}
 )
 
+type sharedQuotaMode uint8
+
+const (
+	sharedQuotaFull sharedQuotaMode = iota
+	sharedQuotaPercentWithReset
+	sharedQuotaPercentNoReset
+	sharedQuotaUnalignedCompact
+)
+
+func makeRowRenderCtx(baseRC renderCtx, rp adaptiveRowPlan) renderCtx {
+	rc := baseRC
+	rc.compactGroups = rp.compactGroups
+	rc.tokensShortOnly = rp.tokensShortOnly
+	rc.speedShort = rp.speedShort
+	rc.costCompact = rp.costCompact
+	rc.quotaForcePercentOnly = rp.quotaForcePercentOnly
+	rc.quotaOmitReset = rp.quotaOmitReset
+	rc.quotaFirstOnly = rp.quotaFirstOnly
+	return rc
+}
+
+func rowSpecContains(rs config.RowSpec, id string) bool {
+	for _, s := range rs.Left {
+		if s == id {
+			return true
+		}
+	}
+	for _, s := range rs.Right {
+		if s == id {
+			return true
+		}
+	}
+	return false
+}
+
+func findDualQuotaRowIndices(plans []adaptiveRowPlan) (primaryIdx, secondaryIdx int) {
+	primaryIdx, secondaryIdx = -1, -1
+	for i, rp := range plans {
+		if primaryIdx < 0 && rowSpecContains(rp.RowSpec, "quota:primary") {
+			primaryIdx = i
+		}
+		if secondaryIdx < 0 && rowSpecContains(rp.RowSpec, "quota:secondary") {
+			secondaryIdx = i
+		}
+	}
+	return primaryIdx, secondaryIdx
+}
+
+func applySharedQuotaModeToRC(rc *renderCtx, mode sharedQuotaMode) {
+	switch mode {
+	case sharedQuotaFull:
+		rc.sharedQuotaLock = true
+	case sharedQuotaPercentWithReset:
+		rc.sharedQuotaLock = true
+		rc.quotaForcePercentOnly = true
+	case sharedQuotaPercentNoReset:
+		rc.sharedQuotaLock = true
+		rc.quotaForcePercentOnly = true
+		rc.quotaOmitReset = true
+	case sharedQuotaUnalignedCompact:
+		rc.sharedQuotaLock = false
+		rc.quotaForcePercentOnly = true
+		rc.quotaOmitReset = true
+	}
+}
+
+func buildDualQuotaRowsConverged(
+	pPlan, sPlan adaptiveRowPlan,
+	baseRC renderCtx,
+	fams [][]hud.QuotaBucket,
+	contentWidth int,
+	alignMode string,
+	minGap int,
+	ellipsis string,
+) (pRow RowNode, pOK bool, sRow RowNode, sOK bool) {
+	mode := sharedQuotaFull
+	if baseRC.tiny {
+		mode = sharedQuotaPercentNoReset
+	} else if pPlan.quotaForcePercentOnly || sPlan.quotaForcePercentOnly {
+		mode = sharedQuotaPercentWithReset
+		if pPlan.quotaOmitReset || sPlan.quotaOmitReset {
+			mode = sharedQuotaPercentNoReset
+		}
+	}
+
+	// Strictly bounded convergence: at most 3 step-down transitions (0 -> 1 -> 2 -> 3).
+	for step := 0; step <= 3; step++ {
+		pRC := makeRowRenderCtx(baseRC, pPlan)
+		sRC := makeRowRenderCtx(baseRC, sPlan)
+		applySharedQuotaModeToRC(&pRC, mode)
+		applySharedQuotaModeToRC(&sRC, mode)
+
+		if mode < sharedQuotaUnalignedCompact {
+			alignRC := pRC
+			alignRC.quotaForcePercentOnly = pRC.quotaForcePercentOnly || sRC.quotaForcePercentOnly
+			alignRC.quotaOmitReset = pRC.quotaOmitReset || sRC.quotaOmitReset
+			alignSpec := computeQuotaAlignSpec(fams, alignRC)
+			pRC.quotaAlign = alignSpec
+			sRC.quotaAlign = alignSpec
+		} else {
+			pRC.quotaAlign = nil
+			sRC.quotaAlign = nil
+		}
+
+		var pNeedStepDown, sNeedStepDown bool
+		pRow, pNeedStepDown, pOK = buildSingleRowWithDiag(pPlan.RowSpec, pRC, contentWidth, alignMode, minGap, ellipsis)
+		sRow, sNeedStepDown, sOK = buildSingleRowWithDiag(sPlan.RowSpec, sRC, contentWidth, alignMode, minGap, ellipsis)
+
+		if contentWidth <= 0 || mode >= sharedQuotaUnalignedCompact || (!pNeedStepDown && !sNeedStepDown) {
+			return pRow, pOK, sRow, sOK
+		}
+		mode++
+	}
+	return pRow, pOK, sRow, sOK
+}
+
 func buildSingleRow(rs config.RowSpec, baseRC renderCtx, contentWidth int, alignMode string, minGap int, ellipsis string) (RowNode, bool) {
+	row, _, ok := buildSingleRowWithDiag(rs, baseRC, contentWidth, alignMode, minGap, ellipsis)
+	return row, ok
+}
+
+func buildSingleRowWithDiag(rs config.RowSpec, baseRC renderCtx, contentWidth int, alignMode string, minGap int, ellipsis string) (RowNode, bool, bool) {
 	ds := degradeState{
 		rowMinGap: minGap,
 	}
@@ -575,10 +710,10 @@ func buildSingleRow(rs config.RowSpec, baseRC renderCtx, contentWidth int, align
 
 	leftSegs, rightSegs := renderWith(ds)
 	if len(leftSegs) == 0 && len(rightSegs) == 0 {
-		return RowNode{}, false
+		return RowNode{}, false, false
 	}
 	if contentWidth <= 0 {
-		return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+		return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 	}
 
 	sep := baseRC.sep
@@ -587,7 +722,7 @@ func buildSingleRow(rs config.RowSpec, baseRC renderCtx, contentWidth int, align
 		return rowEffectiveWidth(leftSegs, rightSegs, sep, alignMode, ds.rowMinGap, ascii) <= contentWidth
 	}
 	if fits() {
-		return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+		return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 	}
 
 	// Helper for L1 dynamic path compression (with 8-col floor and L2 git escalation guard).
@@ -628,7 +763,7 @@ func buildSingleRow(rs config.RowSpec, baseRC renderCtx, contentWidth int, align
 
 	// L1: Dynamic path compression.
 	if runL1() {
-		return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+		return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 	}
 
 	// L2: Git compact (without prematurely shrinking bars or stripping details), then re-run L1 once.
@@ -637,10 +772,10 @@ func buildSingleRow(rs config.RowSpec, baseRC renderCtx, contentWidth int, align
 		ds.pathBudget = 0
 		leftSegs, rightSegs = renderWith(ds)
 		if fits() {
-			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 		}
 		if runL1() {
-			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 		}
 	}
 
@@ -649,7 +784,7 @@ func buildSingleRow(rs config.RowSpec, baseRC renderCtx, contentWidth int, align
 		ds.compactBars = true
 		leftSegs, rightSegs = renderWith(ds)
 		if fits() {
-			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 		}
 	}
 
@@ -659,11 +794,18 @@ func buildSingleRow(rs config.RowSpec, baseRC renderCtx, contentWidth int, align
 		ds.pathBudget = 0
 		leftSegs, rightSegs = renderWith(ds)
 		if fits() {
-			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 		}
 		if runL1() {
-			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 		}
+	}
+
+	// Dual-row shared quota convergence hook: when quota format is locked by sharedQuotaMode
+	// and the row still overflows after L1..L4, signal the dual-row coordinator to step down
+	// BOTH rows symmetrically before dropping segments on only one row.
+	if baseRC.sharedQuotaLock && !fits() {
+		return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true, true
 	}
 
 	// L5a: Low-priority segment drop (first fit stops immediately; empty row collapses).
@@ -671,37 +813,37 @@ func buildSingleRow(rs config.RowSpec, baseRC renderCtx, contentWidth int, align
 		if target == "custom:*" {
 			for removeOneCustomSegment(&leftIDs, &rightIDs, &leftSegs, &rightSegs) {
 				if len(leftSegs) == 0 && len(rightSegs) == 0 {
-					return RowNode{}, false
+					return RowNode{}, false, false
 				}
 				if fits() {
-					return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+					return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 				}
 			}
 			continue
 		}
 		if removeSegmentByID(&leftIDs, &rightIDs, &leftSegs, &rightSegs, target) {
 			if len(leftSegs) == 0 && len(rightSegs) == 0 {
-				return RowNode{}, false
+				return RowNode{}, false, false
 			}
 			if fits() {
-				return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+				return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 			}
 		}
 	}
 
-	// L5b: Row2 right-anchor speed protection when both quota and speed are present.
-	if hasSegmentNode(leftSegs, rightSegs, "speed") && hasSegmentNode(leftSegs, rightSegs, "quota") && !fits() {
+	// L5b: Quota/speed protection across all quota capability slots (quota, quota:primary, quota:secondary).
+	if hasSegmentNode(leftSegs, rightSegs, "speed") && hasQuotaSegmentNode(leftSegs, rightSegs) && !fits() {
 		if !ds.quotaPrimaryPercentOnly {
 			ds.quotaPrimaryPercentOnly = true
 			leftSegs, rightSegs = renderWith(ds)
 			if fits() {
-				return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+				return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 			}
 		}
 		if alignMode == "between" && len(leftSegs) > 0 && len(rightSegs) > 0 && ds.rowMinGap > 1 {
 			ds.rowMinGap = 1
 			if fits() {
-				return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+				return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 			}
 		}
 	}
@@ -710,17 +852,17 @@ func buildSingleRow(rs config.RowSpec, baseRC renderCtx, contentWidth int, align
 	for _, target := range l5cDropOrder {
 		if removeSegmentByID(&leftIDs, &rightIDs, &leftSegs, &rightSegs, target) {
 			if len(leftSegs) == 0 && len(rightSegs) == 0 {
-				return RowNode{}, false
+				return RowNode{}, false, false
 			}
 			if fits() {
-				return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+				return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 			}
 		}
 	}
 	if alignMode == "between" && len(leftSegs) > 0 && len(rightSegs) > 0 && ds.rowMinGap > 1 {
 		ds.rowMinGap = 1
 		if fits() {
-			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 		}
 	}
 
@@ -729,7 +871,7 @@ func buildSingleRow(rs config.RowSpec, baseRC renderCtx, contentWidth int, align
 		ds.contextPercentOnly = true
 		leftSegs, rightSegs = renderWith(ds)
 		if fits() {
-			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 		}
 	}
 
@@ -738,7 +880,7 @@ func buildSingleRow(rs config.RowSpec, baseRC renderCtx, contentWidth int, align
 	leftSegs = pruneEmptySegments(leftSegs)
 	rightSegs = pruneEmptySegments(rightSegs)
 	if len(leftSegs) == 0 && len(rightSegs) == 0 {
-		return RowNode{}, false
+		return RowNode{}, false, false
 	}
 
 	// Final whole-line plain-text re-measure guard (catches any cross-segment grapheme inflation).
@@ -746,9 +888,9 @@ func buildSingleRow(rs config.RowSpec, baseRC renderCtx, contentWidth int, align
 	leftSegs = pruneEmptySegments(leftSegs)
 	rightSegs = pruneEmptySegments(rightSegs)
 	if len(leftSegs) == 0 && len(rightSegs) == 0 {
-		return RowNode{}, false
+		return RowNode{}, false, false
 	}
-	return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+	return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 }
 
 func pruneEmptySegments(segs []SegmentNode) []SegmentNode {
@@ -1240,6 +1382,12 @@ func findSegmentNode(left, right []SegmentNode, id string) (SegmentNode, bool) {
 func hasSegmentNode(left, right []SegmentNode, id string) bool {
 	_, ok := findSegmentNode(left, right, id)
 	return ok
+}
+
+func hasQuotaSegmentNode(left, right []SegmentNode) bool {
+	return hasSegmentNode(left, right, "quota") ||
+		hasSegmentNode(left, right, "quota:primary") ||
+		hasSegmentNode(left, right, "quota:secondary")
 }
 
 func removeSegmentByID(leftIDs, rightIDs *[]string, leftSegs, rightSegs *[]SegmentNode, id string) bool {

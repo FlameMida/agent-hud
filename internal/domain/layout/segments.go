@@ -37,6 +37,8 @@ type renderCtx struct {
 	quotaForcePercentOnly bool
 	quotaOmitReset        bool
 	quotaFirstOnly        bool
+	sharedQuotaLock       bool
+	quotaAlign            *quotaAlignSpec
 	degrade               degradeState
 	tr                    Translator
 }
@@ -384,13 +386,110 @@ func renderGit(rc renderCtx) (SegmentNode, bool) {
 	return SegmentNode{ID: "git", Spans: spans}, true
 }
 
+type quotaAlignSpec struct {
+	famW   int
+	winW   map[string]int
+	valW   map[string]int
+	resetW map[string]int
+}
+
+func splitQuotaTokens(raw string) []string {
+	return strings.FieldsFunc(strings.ToLower(strings.TrimSpace(raw)), func(r rune) bool {
+		return r == '-' || r == '_' || r == '/' || r == ':' || r == '.' || r == ' ' || r == '\t'
+	})
+}
+
+func quotaHasToken(tokens []string, want string) bool {
+	for _, tok := range tokens {
+		if tok == want {
+			return true
+		}
+	}
+	return false
+}
+
+func quotaHasAdjTokens(tokens []string, a, b string) bool {
+	for i := 0; i+1 < len(tokens); i++ {
+		if tokens[i] == a && tokens[i+1] == b {
+			return true
+		}
+	}
+	return false
+}
+
+func isStd5hTokens(tokens []string) bool {
+	return quotaHasToken(tokens, "5h") || quotaHasAdjTokens(tokens, "five", "hour")
+}
+
+func isStd7dTokens(tokens []string) bool {
+	return quotaHasToken(tokens, "7d") || quotaHasToken(tokens, "weekly") || quotaHasToken(tokens, "week") || quotaHasAdjTokens(tokens, "seven", "day")
+}
+
+func stripFamilyPrefixWindow(raw, famTok string) string {
+	trimmed := strings.TrimSpace(raw)
+	low := strings.ToLower(trimmed)
+	for _, sep := range []string{"-", "_", "/", ":", " "} {
+		prefix := famTok + sep
+		if strings.HasPrefix(low, prefix) && len(trimmed) > len(prefix) {
+			return strings.TrimSpace(trimmed[len(prefix):])
+		}
+	}
+	return trimmed
+}
+
+func classifyQuotaBucket(q hud.QuotaBucket, rc renderCtx) (family string, windowSlot string, displayWindow string) {
+	rawID := strings.TrimSpace(q.ID)
+	rawLabel := strings.TrimSpace(q.Label)
+	tokens := splitQuotaTokens(rawID)
+	q5h := rc.hudLabel("hud.q5h", "5h")
+	q7d := rc.hudLabel("hud.q7d", "7d")
+
+	isGemini := quotaHasToken(tokens, "gemini")
+	is3P := quotaHasToken(tokens, "3p") || quotaHasToken(tokens, "thirdparty") || quotaHasAdjTokens(tokens, "third", "party")
+	is5h := isStd5hTokens(tokens)
+	is7d := isStd7dTokens(tokens)
+
+	switch {
+	case isGemini && is5h:
+		return "Gemini", "5h", q5h
+	case isGemini && is7d:
+		return "Gemini", "7d", q7d
+	case isGemini:
+		win := rawLabel
+		if win == "" || strings.EqualFold(win, rawID) {
+			win = stripFamilyPrefixWindow(rawID, "gemini")
+		}
+		return "Gemini", strings.ToLower(win), win
+	case is3P && is5h:
+		return "3P", "5h", q5h
+	case is3P && is7d:
+		return "3P", "7d", q7d
+	case is3P:
+		win := rawLabel
+		if win == "" || strings.EqualFold(win, rawID) {
+			win = stripFamilyPrefixWindow(rawID, "3p")
+		}
+		return "3P", strings.ToLower(win), win
+	case is5h && (len(tokens) == 1 || (len(tokens) == 2 && quotaHasAdjTokens(tokens, "five", "hour"))):
+		return "", "5h", q5h
+	case is7d && (len(tokens) == 1 || (len(tokens) == 2 && quotaHasAdjTokens(tokens, "seven", "day"))):
+		return "", "7d", q7d
+	default:
+		win := rawLabel
+		if win == "" {
+			win = rawID
+		}
+		return "", strings.ToLower(win), win
+	}
+}
+
 func splitQuotaFamilies(in []hud.QuotaBucket, rc renderCtx) [][]hud.QuotaBucket {
 	if len(in) == 0 {
 		return nil
 	}
 	hasFamily := false
 	for _, q := range in {
-		if fam, _ := quotaFamilyAndWindow(q, rc); fam != "" {
+		if fam, _, _ := classifyQuotaBucket(q, rc); fam != "" {
 			hasFamily = true
 			break
 		}
@@ -398,25 +497,37 @@ func splitQuotaFamilies(in []hud.QuotaBucket, rc renderCtx) [][]hud.QuotaBucket 
 	if !hasFamily {
 		return [][]hud.QuotaBucket{in}
 	}
-	var gemini5h, gemini7d, third5h, third7d, rest []hud.QuotaBucket
+	var gemini5h, gemini7d, geminiOther []hud.QuotaBucket
+	var third5h, third7d, thirdOther []hud.QuotaBucket
+	var rest []hud.QuotaBucket
 	for _, q := range in {
-		low := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(q.ID)), "_", "-")
-		switch {
-		case strings.Contains(low, "gemini") && strings.Contains(low, "5h"):
-			gemini5h = append(gemini5h, q)
-		case strings.Contains(low, "gemini") && (strings.Contains(low, "weekly") || strings.Contains(low, "7d")):
-			gemini7d = append(gemini7d, q)
-		case strings.Contains(low, "3p") && strings.Contains(low, "5h"):
-			third5h = append(third5h, q)
-		case strings.Contains(low, "3p") && (strings.Contains(low, "weekly") || strings.Contains(low, "7d")):
-			third7d = append(third7d, q)
+		fam, slot, _ := classifyQuotaBucket(q, rc)
+		switch fam {
+		case "Gemini":
+			switch slot {
+			case "5h":
+				gemini5h = append(gemini5h, q)
+			case "7d":
+				gemini7d = append(gemini7d, q)
+			default:
+				geminiOther = append(geminiOther, q)
+			}
+		case "3P":
+			switch slot {
+			case "5h":
+				third5h = append(third5h, q)
+			case "7d":
+				third7d = append(third7d, q)
+			default:
+				thirdOther = append(thirdOther, q)
+			}
 		default:
 			rest = append(rest, q)
 		}
 	}
 	var fams [][]hud.QuotaBucket
-	gem := append(gemini5h, gemini7d...)
-	tp := append(third5h, third7d...)
+	gem := append(append(gemini5h, gemini7d...), geminiOther...)
+	tp := append(append(third5h, third7d...), thirdOther...)
 	if len(gem) > 0 {
 		fams = append(fams, gem)
 	}
@@ -431,6 +542,94 @@ func splitQuotaFamilies(in []hud.QuotaBucket, rc renderCtx) [][]hud.QuotaBucket 
 		}
 	}
 	return fams
+}
+
+func resolveQuotaMetricSpec(bucketsLen int, rc renderCtx) (config.MetricDisplaySpec, bool) {
+	spec := rc.profile.MetricSpecFor("quota")
+	explicitQuotaBarW := rc.profile.Metrics.Modules != nil && rc.profile.Metrics.Modules["quota"].BarWidth > 0
+	if !explicitQuotaBarW {
+		targetMax := 5
+		if rc.narrow {
+			targetMax = 4
+		}
+		if spec.BarWidth <= 0 || spec.BarWidth > targetMax {
+			spec.BarWidth = targetMax
+		}
+		if spec.NarrowBarWidth <= 0 || spec.NarrowBarWidth > targetMax {
+			spec.NarrowBarWidth = targetMax
+		}
+	}
+	useCompactBar := rc.narrow || rc.degrade.compactBars
+	if !useCompactBar && bucketsLen >= 3 && !explicitQuotaBarW {
+		useCompactBar = true
+	}
+	return spec, useCompactBar
+}
+
+func resolveQuotaResetText(q hud.QuotaBucket, omitReset bool) string {
+	if omitReset {
+		return ""
+	}
+	resetStr := strings.TrimSpace(q.ResetText)
+	if resetStr == "" && q.ResetInSec > 0 {
+		resetStr = formatQuotaReset(q.ResetInSec)
+	}
+	return resetStr
+}
+
+func computeQuotaAlignSpec(fams [][]hud.QuotaBucket, rc renderCtx) *quotaAlignSpec {
+	if len(fams) < 2 {
+		return nil
+	}
+	align := &quotaAlignSpec{
+		winW:   make(map[string]int),
+		valW:   make(map[string]int),
+		resetW: make(map[string]int),
+	}
+	omitReset := rc.quotaOmitReset || (!rc.sharedQuotaLock && (rc.degrade.stripDetails || rc.tiny))
+	for _, famBuckets := range fams[:2] {
+		spec, useCompactBar := resolveQuotaMetricSpec(len(famBuckets), rc)
+		for i, q := range famBuckets {
+			fam, slotKey, win := classifyQuotaBucket(q, rc)
+			if fw := MeasureVisibleWidth(fam); fw > align.famW {
+				align.famW = fw
+			}
+			if ww := MeasureVisibleWidth(win); ww > align.winW[slotKey] {
+				align.winW[slotKey] = ww
+			}
+			qSpec := spec
+			if rc.quotaForcePercentOnly || (!rc.sharedQuotaLock && (rc.tiny || (i == 0 && rc.degrade.quotaPrimaryPercentOnly) || (i > 0 && (rc.degrade.compactBars || rc.degrade.quotaPrimaryPercentOnly)))) {
+				qSpec.BarStyle = "none"
+				qSpec.ValueFormat = "percent"
+			}
+			node := formatMetricEx(q.Ratio, qSpec, useCompactBar, omitReset, rc.ascii)
+			valTxt := strings.TrimSpace(node.ValueText)
+			if vw := MeasureVisibleWidth(valTxt); vw > align.valW[slotKey] {
+				align.valW[slotKey] = vw
+			}
+			resetStr := resolveQuotaResetText(q, omitReset)
+			if rw := MeasureVisibleWidth(resetStr); rw > align.resetW[slotKey] {
+				align.resetW[slotKey] = rw
+			}
+		}
+	}
+	return align
+}
+
+func padLeftVisible(s string, targetCols int) string {
+	w := MeasureVisibleWidth(s)
+	if w >= targetCols {
+		return s
+	}
+	return strings.Repeat(" ", targetCols-w) + s
+}
+
+func padRightVisible(s string, targetCols int) string {
+	w := MeasureVisibleWidth(s)
+	if w >= targetCols {
+		return s
+	}
+	return s + strings.Repeat(" ", targetCols-w)
 }
 
 func renderQuotaSlot(slot string, rc renderCtx) (SegmentNode, bool) {
@@ -465,31 +664,16 @@ func renderQuotaBuckets(segID string, buckets []hud.QuotaBucket, rc renderCtx) (
 		buckets = buckets[:1]
 	}
 
-	spec := rc.profile.MetricSpecFor("quota")
-	explicitQuotaBarW := rc.profile.Metrics.Modules != nil && rc.profile.Metrics.Modules["quota"].BarWidth > 0
-	if !explicitQuotaBarW {
-		targetMax := 5
-		if rc.narrow {
-			targetMax = 4
-		}
-		if spec.BarWidth <= 0 || spec.BarWidth > targetMax {
-			spec.BarWidth = targetMax
-		}
-		if spec.NarrowBarWidth <= 0 || spec.NarrowBarWidth > targetMax {
-			spec.NarrowBarWidth = targetMax
-		}
-	}
-
-	useCompactBar := rc.narrow || rc.degrade.compactBars
-	if !useCompactBar && len(buckets) >= 3 && !explicitQuotaBarW {
-		useCompactBar = true
-	}
+	spec, useCompactBar := resolveQuotaMetricSpec(len(buckets), rc)
+	omitReset := rc.quotaOmitReset || (!rc.sharedQuotaLock && (rc.degrade.stripDetails || rc.tiny))
+	align := rc.quotaAlign
 
 	sep := rc.sep
 	var spans []Span
 	prevFamily := ""
 	for i, q := range buckets {
-		fam, win := quotaFamilyAndWindow(q, rc)
+		isLast := i == len(buckets)-1
+		fam, slotKey, win := classifyQuotaBucket(q, rc)
 		sameFamily := i > 0 && fam == prevFamily
 
 		if i > 0 {
@@ -505,33 +689,54 @@ func renderQuotaBuckets(segID string, buckets []hud.QuotaBucket, rc renderCtx) (
 			if rc.narrow {
 				famGap = " "
 			}
-			spans = append(spans, Span{Kind: SpanText, Text: fam + famGap, Role: RoleAccent, Bold: true})
+			famTxt := fam
+			if align != nil && align.famW > 0 {
+				famTxt = padLeftVisible(famTxt, align.famW)
+			}
+			spans = append(spans, Span{Kind: SpanText, Text: famTxt + famGap, Role: RoleAccent, Bold: true})
 		}
-		spans = append(spans, Span{Kind: SpanText, Text: win + " ", Role: RoleMuted})
+
+		winTxt := win
+		if align != nil && align.winW[slotKey] > 0 {
+			winTxt = padRightVisible(winTxt, align.winW[slotKey])
+		}
+		spans = append(spans, Span{Kind: SpanText, Text: winTxt + " ", Role: RoleMuted})
 		role := thresholdColor(effectiveRatioPct(q.Ratio), rc.thresholds.Quota)
 
 		qSpec := spec
-		if rc.quotaForcePercentOnly || rc.tiny || (i == 0 && rc.degrade.quotaPrimaryPercentOnly) || (i > 0 && (rc.degrade.compactBars || rc.degrade.quotaPrimaryPercentOnly)) {
+		if rc.quotaForcePercentOnly || (!rc.sharedQuotaLock && (rc.tiny || (i == 0 && rc.degrade.quotaPrimaryPercentOnly) || (i > 0 && (rc.degrade.compactBars || rc.degrade.quotaPrimaryPercentOnly)))) {
 			qSpec.BarStyle = "none"
 			qSpec.ValueFormat = "percent"
 		}
-		node := formatMetricEx(q.Ratio, qSpec, useCompactBar, rc.degrade.stripDetails || rc.tiny, rc.ascii)
+		node := formatMetricEx(q.Ratio, qSpec, useCompactBar, omitReset, rc.ascii)
 		colored := node.ApplyRole(role)
 		for idx := range colored {
 			if colored[idx].Kind == SpanText && colored[idx].Role == role {
+				valTxt := strings.TrimSpace(colored[idx].Text)
+				if align != nil && align.valW[slotKey] > 0 {
+					valTxt = padLeftVisible(valTxt, align.valW[slotKey])
+				}
+				colored[idx].Text = valTxt
 				colored[idx].Bold = true
 			}
 		}
 		spans = append(spans, colored...)
 
-		if !rc.degrade.stripDetails && !rc.tiny && !rc.quotaOmitReset {
-			resetStr := q.ResetText
-			if resetStr == "" && q.ResetInSec > 0 {
-				resetStr = formatDurationShort(q.ResetInSec)
+		resetStr := resolveQuotaResetText(q, omitReset)
+		if resetStr != "" {
+			if align != nil && align.resetW[slotKey] > 0 {
+				if isLast {
+					// Last item: left-pad reset so both rows align flush on the right edge with zero trailing spaces.
+					resetStr = padLeftVisible(resetStr, align.resetW[slotKey])
+				} else {
+					// Non-last item: right-pad reset so subsequent bucket column aligns vertically.
+					resetStr = padRightVisible(resetStr, align.resetW[slotKey])
+				}
 			}
-			if resetStr != "" {
-				spans = append(spans, Span{Kind: SpanText, Text: " " + resetStr, Role: RoleMuted})
-			}
+			spans = append(spans, Span{Kind: SpanText, Text: " " + resetStr, Role: RoleMuted})
+		} else if !isLast && align != nil && align.resetW[slotKey] > 0 {
+			// Missing reset on non-last bucket only: pad internal column so following bucket aligns (never trailing).
+			spans = append(spans, Span{Kind: SpanText, Text: strings.Repeat(" ", 1+align.resetW[slotKey]), Role: RoleMuted})
 		}
 		prevFamily = fam
 	}
@@ -539,64 +744,19 @@ func renderQuotaBuckets(segID string, buckets []hud.QuotaBucket, rc renderCtx) (
 }
 
 func quotaFamilyAndWindow(q hud.QuotaBucket, rc renderCtx) (family string, window string) {
-	low := strings.ToLower(strings.TrimSpace(q.ID))
-	norm := strings.ReplaceAll(low, "_", "-")
-	q5h := rc.hudLabel("hud.q5h", "5h")
-	q7d := rc.hudLabel("hud.q7d", "7d")
-	switch {
-	case strings.Contains(norm, "gemini") && strings.Contains(norm, "5h"):
-		return "Gemini", q5h
-	case strings.Contains(norm, "gemini") && (strings.Contains(norm, "weekly") || strings.Contains(norm, "7d")):
-		return "Gemini", q7d
-	case strings.Contains(norm, "3p") && strings.Contains(norm, "5h"):
-		return "3P", q5h
-	case strings.Contains(norm, "3p") && (strings.Contains(norm, "weekly") || strings.Contains(norm, "7d")):
-		return "3P", q7d
-	case low == "5h" || low == "five_hour":
-		return "", q5h
-	case low == "7d" || low == "seven_day":
-		return "", q7d
-	default:
-		if q.Label != "" {
-			return "", q.Label
-		}
-		return "", q.ID
-	}
+	fam, _, win := classifyQuotaBucket(q, rc)
+	return fam, win
 }
 
 func groupQuotasByFamily(in []hud.QuotaBucket, rc renderCtx) []hud.QuotaBucket {
-	hasFamily := false
-	for _, q := range in {
-		if fam, _ := quotaFamilyAndWindow(q, rc); fam != "" {
-			hasFamily = true
-			break
-		}
-	}
-	if !hasFamily {
+	fams := splitQuotaFamilies(in, rc)
+	if len(fams) <= 1 {
 		return in
 	}
-	var gemini5h, gemini7d, third5h, third7d, rest []hud.QuotaBucket
-	for _, q := range in {
-		low := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(q.ID)), "_", "-")
-		switch {
-		case strings.Contains(low, "gemini") && strings.Contains(low, "5h"):
-			gemini5h = append(gemini5h, q)
-		case strings.Contains(low, "gemini") && (strings.Contains(low, "weekly") || strings.Contains(low, "7d")):
-			gemini7d = append(gemini7d, q)
-		case strings.Contains(low, "3p") && strings.Contains(low, "5h"):
-			third5h = append(third5h, q)
-		case strings.Contains(low, "3p") && (strings.Contains(low, "weekly") || strings.Contains(low, "7d")):
-			third7d = append(third7d, q)
-		default:
-			rest = append(rest, q)
-		}
-	}
 	out := make([]hud.QuotaBucket, 0, len(in))
-	out = append(out, gemini5h...)
-	out = append(out, gemini7d...)
-	out = append(out, third5h...)
-	out = append(out, third7d...)
-	out = append(out, rest...)
+	for _, f := range fams {
+		out = append(out, f...)
+	}
 	return out
 }
 
@@ -806,6 +966,32 @@ func formatSessionDuration(sec int64) (string, bool) {
 		return fmt.Sprintf("%ds", sec), true
 	}
 	return formatDurationShort(sec), true
+}
+
+func formatQuotaReset(sec int64) string {
+	if sec <= 0 {
+		return ""
+	}
+	if sec < 60 {
+		return "<1m"
+	}
+	if sec >= 86400 {
+		days := sec / 86400
+		hrs := (sec % 86400) / 3600
+		if hrs > 0 {
+			return fmt.Sprintf("%dd%dh", days, hrs)
+		}
+		return fmt.Sprintf("%dd", days)
+	}
+	hrs := sec / 3600
+	mins := (sec % 3600) / 60
+	if hrs > 0 {
+		if mins > 0 {
+			return fmt.Sprintf("%dh%02dm", hrs, mins)
+		}
+		return fmt.Sprintf("%dh", hrs)
+	}
+	return fmt.Sprintf("%dm", mins)
 }
 
 func formatDurationShort(sec int64) string {

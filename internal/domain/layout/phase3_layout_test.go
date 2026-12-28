@@ -594,7 +594,7 @@ func TestApplyVerticalBudgetSevenBoundariesAndDurationDenoise(t *testing.T) {
 		}
 	}
 
-	// Session duration denoise: <=0s hidden, 1..59s -> Ns, >=60s -> Nm; quota ResetInSec=45 unchanged ("0m").
+	// Session duration denoise: <=0s hidden, 1..59s -> Ns, >=60s -> Nm; quota ResetInSec=45 uses formatQuotaReset ("<1m").
 	b := layout.NewBuilder(multiLocaleStubTranslator{})
 	prof, _ := config.PresetProfile("full")
 	prof.Layout.Rows = []config.RowSpec{{Left: []string{"duration", "quota"}}}
@@ -631,8 +631,8 @@ func TestApplyVerticalBudgetSevenBoundariesAndDurationDenoise(t *testing.T) {
 			}
 		}
 		qSeg, _ := findSeg(ir.Rows[0], "quota")
-		if !strings.Contains(segText(qSeg), " 0m") || strings.Contains(segText(qSeg), "(0m)") {
-			t.Errorf("DurationSec=%d altered quota ResetInSec=45 formatting: got %q, want ' 0m' without parens", tc.sec, segText(qSeg))
+		if !strings.Contains(segText(qSeg), " <1m") || strings.Contains(segText(qSeg), "(0m)") {
+			t.Errorf("DurationSec=%d altered quota ResetInSec=45 formatting: got %q, want ' <1m'", tc.sec, segText(qSeg))
 		}
 	}
 }

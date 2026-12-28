@@ -295,7 +295,7 @@
   - `formatQuotaReset(sec int64) string`（`<60s -> <1m` / `XhYm` / `XdYh` / `Xd`）
   - 共享降级有限收敛与窗口语义对齐的 `quotaAlignSpec`、`hasQuotaSegmentNode` 与 `renderQuotaSlot`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `internal/domain/layout/quota_split_align_test.go`：`TestAgyDualRowQuotaSharedDegradationConvergenceAndEdgeWindows`（覆盖 A08/A09 + P1-R6）：
     - 120 列：断言 `Gemini` 在正文 Row 2 右、`3P` 在正文 Row 3 右，`5h`/`7d` 窗口列宽与末项对齐，布局零尾随空格；`ResetInSec = 2*86400 + 4*3600` 渲染 `2d4h` 而非 `2d`。
     - 80 列：断言 `Gemini` 在正文 Row 3 右、`3P` 在正文 Row 4 右，均为无柱纯百分比 + 倒计时且跨行对齐、零尾空；单族 Codex 宽屏 3 行、窄屏 4 行。
@@ -304,26 +304,31 @@
     - 缺桶与非标准窗口：一族无 reset（`ResetInSec=0`）、一族仅 `5h` vs 另一族 `5h+7d`（零尾空自然右齐平）、含 `LeftText`、Pi `req`/`tok`/`limit` 桶、Codex/Agy 非标准桶标签均完整保留无错位；老单槽 `quota` 向后兼容。
   - `internal/adapter/outbound/host/agy/normalizer_test.go`（`TestAgyNonStandardQuotaWindowPreservation`）+ `internal/app/` 集成测试（`TestAgyMixedQuotaWindowNormalizerArbitrationToIR`，覆盖 P1-06）：真实 Agy stdin 含混合窗口 `gemini-5h`、`gemini-15h`、`3p-25h`、`gemini-17d`，验证经 `Normalizer -> RenderService 仲裁 -> LayoutIR` 全链路不被错误合并丢失，且标准窗口兼容测试继续全绿。
 
-- [ ] **步骤 2：确认有效红**（以下三条红测命令**分别独立执行**，不短路，关闭 R8-11）
+- [x] **步骤 2：确认有效红**（以下三条红测命令**分别独立执行**，不短路，关闭 R8-11）
   - 命令 A：`go test -v -count=1 -run TestAgyDualRowQuotaSharedDegradationConvergenceAndEdgeWindows ./internal/domain/layout`
   - 命令 B：`go test -v -count=1 -run TestAgyNonStandardQuotaWindowPreservation ./internal/adapter/outbound/host/agy`
   - 命令 C：`go test -v -count=1 -run TestAgyMixedQuotaWindowNormalizerArbitrationToIR ./internal/app`
   预期：命令 A、B、C 均独立失败（`gemini-15h` 被误归一为 `gemini-5h` 并在仲裁中错合、L5b 仅认字面 `"quota"`、不对称行错位、`2d4h` 被截成 `2d`）。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 在 `host/agy/normalizer.go` 与 `segments.go` 实现精确窗口匹配、`formatQuotaReset`、窗口语义对齐、缺末桶零尾空与非标准窗口保真；在 `builder.go` 实现 `hasQuotaSegmentNode` L5b 与 `<=3` 步有界共享降级收敛。
 
-- [ ] **步骤 4：确认绿并跑无过滤受影响包全测与快检**
+- [x] **步骤 4：确认绿并跑无过滤受影响包全测与快检**
   运行：`go test -race -count=1 ./internal/domain/layout ./internal/adapter/outbound/host/agy ./internal/app` 和 `go vet ./... && go test -count=1 -run '^TestASTArchitectureBoundaries$' ./internal`
   预期：全部受影响包**无过滤全量通过**。
 
-- [ ] **步骤 5：还原自查**
+- [x] **步骤 5：还原自查**
   运行 `go run ./cmd/agent-hud preview --host agy --width 120` 与 `--width 80`（中/英文），对照 `spec/assets/final-hud-v8/index.html` 的 Agy 宽/窄屏，核对双行右缘齐平、零尾空与行号一致。
 
-- [ ] **步骤 6：提交**
+- [x] **步骤 6：提交**
   `git commit -m "feat(T04): fix Agy exact window matching, add bounded dual-family quota convergence, L5b capability, and formatQuotaReset"`
 
 红转绿记录：
+- 独立红测 A（`internal/domain/layout`）：`TestAgyDualRowQuotaSharedDegradationConvergenceAndEdgeWindows` 全部 5 个子用例在目标断言失败（`2d4h` 退化、宽/窄双行错位、不对称降级两行不一致、L5b 未认 `quota:primary`、`ResetInSec=45` 输出 `0m` 而非 `<1m`、`gemini-15h`/`3p-25h`/`gemini-17d` 误归类为 `5h`/`7d`）。
+- 独立红测 B（`internal/adapter/outbound/host/agy`）：`TestAgyNonStandardQuotaWindowPreservation` 失败（`gemini-15h`/`3p-25h`/`gemini-17d` 被 `strings.Contains` 误归一丢失）。
+- 独立红测 C（`internal/app`）：`TestAgyMixedQuotaWindowNormalizerArbitrationToIR` 失败（仲裁将 4 个混合窗口折叠合并为 3 个且 `3p-25h` 误变 `3p-5h`）。
+- 转绿验证：`./internal/domain/layout`、`./internal/adapter/outbound/host/agy`、`./internal/app` `-race` 241/241 全绿，`go vet ./...` 与 `TestASTArchitectureBoundaries` 通过。
+- 还原自查：运行 `agent-hud preview --host agy --width 120/80`（`zh-CN` 与 `en` 共 4 屏），核对宽屏 Row 2/3 右与窄屏 Row 3/4 右 `Gemini` 与 `3P` 垂直齐平、80 列无柱零超宽、末项右缘齐平零尾空，与 `final-hud-v8/index.html` 一致。
 
 ---
 

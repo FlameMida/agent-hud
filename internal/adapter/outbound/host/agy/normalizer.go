@@ -719,24 +719,61 @@ func shortVimMode(m string) string {
 	}
 }
 
+func splitQuotaTokens(raw string) []string {
+	return strings.FieldsFunc(strings.ToLower(strings.TrimSpace(raw)), func(r rune) bool {
+		return r == '-' || r == '_' || r == '/' || r == ':' || r == '.' || r == ' ' || r == '\t'
+	})
+}
+
+func hasToken(tokens []string, want string) bool {
+	for _, tok := range tokens {
+		if tok == want {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAdjacentTokens(tokens []string, a, b string) bool {
+	for i := 0; i+1 < len(tokens); i++ {
+		if tokens[i] == a && tokens[i+1] == b {
+			return true
+		}
+	}
+	return false
+}
+
+func isStandard5hTokens(tokens []string) bool {
+	return hasToken(tokens, "5h") || hasAdjacentTokens(tokens, "five", "hour")
+}
+
+func isStandard7dTokens(tokens []string) bool {
+	return hasToken(tokens, "7d") || hasToken(tokens, "weekly") || hasToken(tokens, "week") || hasAdjacentTokens(tokens, "seven", "day")
+}
+
 func normalizeQuotaID(k string) string {
-	low := strings.ToLower(strings.TrimSpace(k))
-	norm := strings.ReplaceAll(low, "_", "-")
+	trimmed := strings.TrimSpace(k)
+	tokens := splitQuotaTokens(trimmed)
+	isGemini := hasToken(tokens, "gemini")
+	is3P := hasToken(tokens, "3p") || hasToken(tokens, "thirdparty") || hasAdjacentTokens(tokens, "third", "party")
+	is5h := isStandard5hTokens(tokens)
+	is7d := isStandard7dTokens(tokens)
+
 	switch {
-	case strings.Contains(norm, "gemini") && strings.Contains(norm, "5h"):
+	case isGemini && is5h:
 		return "gemini-5h"
-	case strings.Contains(norm, "gemini") && (strings.Contains(norm, "weekly") || strings.Contains(norm, "7d")):
+	case isGemini && is7d:
 		return "gemini-weekly"
-	case strings.Contains(norm, "3p") && strings.Contains(norm, "5h"):
+	case is3P && is5h:
 		return "3p-5h"
-	case strings.Contains(norm, "3p") && (strings.Contains(norm, "weekly") || strings.Contains(norm, "7d")):
+	case is3P && is7d:
 		return "3p-weekly"
-	case low == "five_hour" || low == "5h":
+	case !isGemini && !is3P && is5h && (len(tokens) == 1 || (len(tokens) == 2 && hasAdjacentTokens(tokens, "five", "hour"))):
 		return "5h"
-	case low == "seven_day" || low == "7d" || low == "weekly":
+	case !isGemini && !is3P && is7d && (len(tokens) == 1 || (len(tokens) == 2 && hasAdjacentTokens(tokens, "seven", "day"))):
 		return "7d"
 	default:
-		return k
+		return trimmed
 	}
 }
 
@@ -756,6 +793,13 @@ func quotaOrder(k string) string {
 	case "7d":
 		return "2_1_" + k
 	default:
+		tokens := splitQuotaTokens(id)
+		if hasToken(tokens, "gemini") {
+			return "0_2_" + k
+		}
+		if hasToken(tokens, "3p") || hasToken(tokens, "thirdparty") || hasAdjacentTokens(tokens, "third", "party") {
+			return "1_2_" + k
+		}
 		return "3_" + k
 	}
 }
