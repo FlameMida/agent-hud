@@ -38,45 +38,49 @@
 | `assets/final-hud-v8/index.html`（来源 `final-hud-v8.html` SHA-256 `8278d758d84df5c61f2462727f1028d2ea3abb20399df1213b378a8635e9a795`；归档 `index.html` SHA-256 `97a80dd37532be32c59e865c5314d802b2075ff14291c4f4a0f9dbc6323e2c70`，已停服离线验证交互通过） | 4 宿主（Agy/Claude/Pi/Codex）× 官方订阅 & 3P API × 计费关/开 × 4 预设 × 5 状态（运行/空闲/告警/待确认+MCP错/Notice）× 宽 120 / 窄 80 / 动态 60..140 列 × 6 主题 × 中/英文 | Go 1.27 六边形 + `uniseg` 终端宽度等价演示（已知偏差：① 浏览器字体与终端像素微差；② 原型 JS `visWidth` 将 `⚡` 计 1 列而真实 Go `uniseg` 为 2 列，实现严格以 `uniseg` 为准；③ Codex 无实时列宽按 `COLUMNS`/120 预算且旧版 `<0.174.0` 走 `row(wrap)`）；组件映射表与还原要点见 [final-hud-v8-mapping.md](assets/final-hud-v8-mapping.md) | 采纳材质 3 精修实心条、宽/窄双套预设（断点 110 + `<76` 极窄紧凑档）、四锚点自适应、Agy 双行共享降级右齐平配额、独立 `sandbox` 于 `speed` 前、组内 `" · "` 分隔、具名 MCP、静默状态（仅待确认亮起）、`cost.enabled` 默认关、无 HUD TTFT 速率与优先级垂直预算；对应下方 ADDED/MODIFIED Requirements | 模型、配额、MCP 服务器名、费用、速率与工具样例均为前端静态仿真；真实数据由宿主 Normalizer、Hook/Transcript/Workspace 采集器与仲裁引擎提供 | 对话内用户审阅 `final-hud-v8` 后明确确认 `ok`；经 Codex `gpt-6.3-astra` 独立源码审查修订补齐契约边界 |
 
 - **配置来源追踪、宽/窄兼容与采集能力契约（经源码核实冻结）**：
-  - **显式行来源标记（非序列化）**：`Profile` 记录 `ExplicitWideRows`、`ExplicitNarrowRows`、`ExplicitHideSegments`（贯穿 `ApplyGlobalProfile`、`MergeWorkspaceOverlay`、`overlayProfileFields`、`ResolveForHost`、`CloneProfile`、CLI `--preset` 与 `RenderFallback`）。兼容矩阵：
-    - 未配置任何行 → 内置预设宽屏 + 内置预设窄屏；
-    - 仅显式配置 `layout.rows` → 用户宽屏 + 窄屏继承用户宽屏并应用 `hideSegments`（不被内置窄屏预设覆盖）；
-    - 仅显式配置 `layout.narrow.rows` → 内置预设宽屏 + 用户窄屏；
-    - 两者均显式配置 → 用户宽屏 + 用户窄屏；
-    - `hostOverrides.<host>.preset` 切换预设（未显式设行）→ 同步切换该预设的宽屏与窄屏行。
-  - **统一采集能力映射**：在领域配置层定义 `ActiveSegmentCapabilities(rows []RowSpec) map[string]struct{}`，将 `quota` / `quota:primary` / `quota:secondary` 统一映射至 `"quota"` 能力，将 `sandbox` / `environment` 映射至 `"environment"` 能力（同时保留原始段 ID）。`RenderService` 的采集器按需剪枝、`applyQuotaAccessMatrix`（v2 与旧版 `LoadFresh`）及 `shouldConditionallyRunTranscript`（Agy `!SawBYOM` 门控）统一消费能力集合；`hideSegments: ["quota"]` 自动同时隐藏 `quota:primary` 与 `quota:secondary`。
-  - **宽/窄/极窄三档与边距边界**：断点 `110` 列严格基于 `HostWidth`（注意 Claude `COLUMNS=80` 扣框架 4 列后 `HostWidth=76`）。窄屏（`HostWidth < 110`）在未显式设置 `paddingLeft`/`paddingRight` 且 `horizontalPadding == 0` 时默认左右边距 `1/1`（宽屏 `2/2`；历史整型 `horizontalPadding: 0` 沿既有合并语义视同未设，显式 0 边距使用 `paddingLeft: 0`/`paddingRight: 0`）。窄屏初始化**不提前强制开启 `gitCompact` 或 `stripDetails`**，80–109 列从完整窄屏细节起测宽，仅超宽时触发 L1→L5；`HostWidth < 76` 启用明确定义的极窄紧凑档（短路径 14、Git 11 列、无柱配额、去 `420k/1M` 与 `(↑↓)`、`⚡ N/s`、仅当前费用、底行省略 `agents`/`tasks`），保证零超宽与零悬空分隔符。
-- **状态感知排版与组内分隔符（分离配置与状态）**：
+  - **显式行来源标记与稀疏/已解析区分（非序列化）**：`Profile` 记录 `ProvenanceResolved`、`ExplicitWideRows`、`ExplicitNarrowRows`、`ExplicitHideSegments`（`json:"-"`，贯穿 `ApplyGlobalProfile`、`MergeWorkspaceOverlay`、`overlayProfileFields`、`ResolveForHost`、`CloneProfile`、`applyDraftProfile`、CLI `--preset`、Studio 编辑与 `RenderFallback`）：
+    - 未解析的稀疏配置（JSONC 反序列化、项目 `.agent-hud.jsonc` 或手工稀疏 `Profile`）具有 `ProvenanceResolved == false`，合并时按 `len(Layout.Rows)>0` / `len(Layout.Narrow.Rows)>0` / `Layout.Narrow.HideSegments!=nil` 建立显式来源标记，并在产出的生效 `Profile` 上置 `ProvenanceResolved = true`（`PresetProfile` 产出 `ProvenanceResolved = true` 且三个 `Explicit*` 均为 `false`）。
+    - 已解析 `Profile`（`ProvenanceResolved == true`，例如 `ConfigService.Preview` 传入 `PreviewService` 的 `DraftProfile`、`StudioModel.draft`）再次传递或二次合并时**严格保留**原有 `Explicit*` 标记，绝不因 `len(Rows)>0` 将内置预设误标为用户自定义行；`--preset <name>` 与 `hostOverrides.<host>.preset`（未显式设行）及 Studio 切换预设时**统一重置** `ExplicitWideRows = false`、`ExplicitNarrowRows = false`、`ExplicitHideSegments = false`；Studio 仅在 `ensureEditableMatrix()` 实际编辑行矩阵时置位对应 `Explicit*`。
+    - 宽/窄兼容矩阵：① 未配置任何行 → 内置预设宽屏 + 内置预设窄屏；② 仅显式配置 `layout.rows` → 用户宽屏 + 窄屏继承用户宽屏并应用 `hideSegments`（不被内置窄屏预设覆盖）；③ 仅显式配置 `layout.narrow.rows` → 内置预设宽屏 + 用户窄屏；④ 两者均显式配置 → 用户宽屏 + 用户窄屏；⑤ `hostOverrides.<host>.preset` 切换预设（未显式设行）→ 同步切换该预设的宽屏与窄屏行。
+  - **统一采集能力映射与预设能力并集**：在领域配置层定义 `ActiveSegmentCapabilities(rows []RowSpec) map[string]struct{}`（将 `quota` / `quota:primary` / `quota:secondary` 统一映射至 `"quota"` 能力，`sandbox` / `environment` 映射至 `"environment"` 能力，同时保留原段 ID）及 `ActiveSegmentCapabilitiesForProfile(p Profile, hostID string, widthBudget int) map[string]struct{}`：显式自定义行按实际生效行（扣 `ExpandHiddenSegments`）计算；内置预设按该预设在全部状态分支（订阅/3P API/空闲/活动）下可能动态产出的**段能力并集**（扣 `ExpandHiddenSegments`）计算，防止状态感知动态切换的段（如 `compact` 窄屏的 `speed`/`mcp`/`tokens`）在采集前被预剪枝或被 `computeNextActivityExpiry` 漏算。`RenderService` 的采集器按需剪枝、`applyQuotaAccessMatrix`（无内联配额且无 `"quota"` 能力时跳过 v2 `LoadArbitratedState` 与旧版 `LoadFresh` 读盘回填）及 `shouldConditionallyRunTranscript`（Agy `!SawBYOM` 门控）统一消费该能力集合；`hideSegments: ["quota"]` 自动同时隐藏 `quota:primary` 与 `quota:secondary`。
+  - **宽/窄/极窄三档、边距与窄屏间隔边界**：断点 `110` 列严格基于 `HostWidth`（注意 Claude `COLUMNS=80` 扣框架 4 列后 `HostWidth=76`）。窄屏（`HostWidth < 110`）在未显式设置 `paddingLeft`/`paddingRight` 且 `horizontalPadding == 0` 时默认左右边距 `1/1`（宽屏 `2/2`；历史整型 `horizontalPadding: 0` 沿既有语义视同未设，显式 0 边距用 `paddingLeft: 0`/`paddingRight: 0`），且未显式设 `layout.minGap` 时窄屏默认最小间隔 `MinGap = 2`（宽屏 `4`，经 `EffectiveMinGapForWidth` 计算），既保留既有 Git 方括号短格式（如 `⎇ feat/layout-v3 [+2 !3 ↑1]`），又使 Claude `HostWidth=76`（可用 74 列：`21+2+27+2+21 = 73 <= 74`）完整保留路径、Git 与上下文不提前压缩。窄屏初始化**不提前强制开启 `gitCompact` 或 `stripDetails`**，76–109 列从完整窄屏细节起测宽，仅超宽时触发 L1→L5；`HostWidth < 76` 启用明确定义的极窄紧凑档（短路径 14、Git 11 列、无柱配额、去 `420k/1M` 与 `(↑↓)`、`⚡ N/s`、仅当前费用、底行省略 `agents`/`tasks`），保证零超宽与零悬空分隔符。
+- **状态感知排版与统一相邻段分隔符（分离配置与状态）**：
   - 配置层只负责解析用户显式行或所选内置预设；当使用内置预设（`!ExplicitWideRows` / `!ExplicitNarrowRows`）时，布局层基于归一化状态事实 `layoutStateFacts`（`QuotaFamilyCount`、`HasQuota`、`HasTools`、`HasAgents`、`HasTasks`、`HasSpeed`、`HasSandbox`、`HasCost`、`HasTokens`、`HasCache`）生成 4 套预设在宽/窄/极窄下的确定行排布（含 `full` 宽屏无配额升 `tokens` 明细至 Row 2 右、空闲无活动无底行右侧时 Agy 环境并入 Row 3 左；`full` 窄屏双族/单族/无配额三种排布；`compact`、`minimal`、`zen` 宽/窄排布）。
-  - `LayoutIR` 通过 `SegmentNode.CompactGroup`（同一非空组名相邻段之间使用组内分隔符 `" · "` / ASCII `" . "`，跨组使用主分隔符 `"  "` / ASCII `" | "`；用户显式设 `theme.separator` 时主分隔符按显式值，组内分隔符参与 Builder 测宽、L5 段淘汰并在 ANSI 与 Codex `UiTree` 一致输出，且绝不产生悬空分隔符）。ANSI 与 `UiTree` 发射器空主题回退分隔符统一为 `"  "`；`PreviewService` 在 `--icons ascii` 时仅当 `Theme.Separator == ""` 才回退 `" | "`，不覆盖用户显式分隔符。
-- **`CostSpec.Enabled *bool`（JSON `cost.enabled`，默认 `false`）与暂停/恢复契约**：
-  - CLI 语法严格遵循现有 `key=value`：`agent-hud config set cost.enabled=true|false`、`agent-hud config unset cost.enabled`（走 `ValidateUnsetPath` / `isKnownPath`；`isEmptyProfile` 与 `cleanupHostOverride` 必须保留显式 `false`；TUI Section 5 与 Pi 菜单提供三态 `inherit/true/false` 编辑）。
-  - `!CostEnabled()` 时：`needsTranscriptForCost` 立即返 `false`；`CostResolver` 仅执行解耦上下文窗口解析（`ResolveContextWindow`，含 `override > host > model_tag > catalog > builtin`）不读写 `CostState`/`daily-cost-v2.json`；`RenderService` 在 `LayoutIR` 与 `SessionSnapshot` 前清空 `state.Cost = nil`（覆盖 `s.costResolver == nil` 路径）并跳过旧账本写入；`InspectService` 跳过实时计费与账本读取（仍做上下文窗口解析并完整输出 TTFT/速率/配额/MCP）；Pi Daemon 响应省略费用修订字段且 `hello` 不恢复旧修订。
-  - 重新开启 `cost.enabled=true` 时：沿用既有 `CostState` 因果链与 `Outbox` 幂等恢复（绝不在关闭时删除 `CostState`），按当前会话累计用量与 `LockedUsage` 继续增量计费（若关闭期间 Pi 发生分支切换导致旧修订锚点失配，安全重建当前叶子分支账本；未确认 Outbox 前缀按 `ADR-0010` 幂等回放）。
-- **具名 MCP 生命周期、深拷贝与双层脱敏**：
+  - `LayoutIR` 通过 `SegmentNode.CompactGroup` 与单一权威相邻段分隔符解析函数 `layout.InterSegmentSeparator(prev, next, mainSep, ascii)` 统一驱动普通测宽、`rowOverhead`（接收段切片而非计数）、`rowPlainText`、整行复测、预算分配、段淘汰、截断（`truncateSegmentToBudget` 必须保留 `CompactGroup`）以及 ANSI / Codex `UiTree` 双发射器：`flow` 模式左右锚点边界始终使用主分隔符；同侧相邻同组段使用 `" · "`（ASCII `" . "`），覆盖活动组（`tools`/`agents`/`tasks`）、底行左组（`mcp`/`environment`，含 Agy 窄屏 `mcp`/`agents`/`tasks`）与紧凑指标组（窄屏 `cache`/`tokens` 及 `compact` 的 `cache`/`speed`）；显式 `theme.separator` 优先作用于主分隔符；ANSI 与 `UiTree` 空主题回退分隔符统一为 `"  "`；`PreviewService` 在 `--icons ascii` 时仅当 `Theme.Separator == ""` 才回退 `" | "`。
+- **`CostSpec.Enabled *bool`（JSON `cost.enabled`，默认 `false`）与暂停/恢复因果契约**：
+  - CLI 语法严格遵循现有 `key=value`：`agent-hud config set cost.enabled=true|false`、`agent-hud config unset cost.enabled`（走 `ValidateUnsetPath` / `isKnownPath`），且 `internal/adapter/inbound/cli/config_lifecycle_cmd.go` 的 `classifyConfigFieldKind` 注册 `cost.enabled` 为布尔类型，使原生 `--patch-json`/`--patch-stdin`/`--dry-run` 及 `hostOverrides.<host>.cost.enabled` 均合法通过；`isEmptyProfile` 与 `cleanupHostOverride` 保留显式 `false`；TUI Section 5 与 Pi 菜单提供三态 `inherit/true/false` 编辑。
+  - `!CostEnabled()` 时：`needsTranscriptForCost` 立即返 `false`；`CostResolver` 仅执行解耦上下文窗口解析（`ResolveContextWindow`，含 `override > host > model_tag > catalog > builtin`）且 `ShouldCommit == false`，不读/写 `CostState`/`daily-cost-v2.json`；`RenderService` 在 `LayoutIR` 与 `SessionSnapshot` 前清空 `state.Cost = nil`（覆盖 `s.costResolver == nil` 宿主直报路径）并跳过旧账本写入；`InspectService` 提前统一解析 `effProfile`，当 `!CostEnabled()` 时跳过 `BoundChannelHost` 与 `Ledger.Summarize` 读盘、清空快照历史 `state.Cost = nil`、在 `port.InspectReport` 暴露 `CostEnabled: false`（TUI/`--plain` 明确显示“未开启计费”而非 `$0.00`，仍执行上下文窗口解析并完整输出 TTFT/速率/配额/MCP）。
+  - **Pi Daemon 握手与因果恢复协议（严格保留 Rule 3 优先于 Rule 4）**：`daemon/server.go` 的 `hello` 握手不再直接读取 `CostState`（避免缺少项目 CWD 与 `ConfigStore` 时跨项目误读或泄露修订），将修订恢复统一延迟至首次携带完整作用域（`host`/`cwd`/`env`/`configPath`）的 `render` 请求；当 `effProfile.CostEnabled()` 为 `false` 时 `render` 响应省略修订字段；当重新开启 `cost.enabled=true` 后，若关闭期间 Pi 重启或切换分支导致客户端携带零修订或过期锚点，`CostResolver` 严格维持 **Rule 3（过期/祖先校验）优先于 Rule 4（真分叉重算）**，拒绝本次旧证明写入并在 `RenderResult`/`RenderResponse` 返回磁盘权威 `(SessionStateRevision, SessionSourceGen, SessionLeafEntryID)` 与 `SessionRevisionResyncNeeded: true`；`adapters/pi/extension.ts` 收到后立即调用 `syncDaemonSessionRevision` 重算含正/反向扫描的 `branchProof`，并按 `(sessionId, leafEntryId, diskStateRevision)` 有界触发**至多 1 次**即时重同步 `render`（同分支前进走 Rule 2、真实分叉走 Rule 4、真实祖先回退仍被 Rule 3 拦截且零死循环、未确认 Outbox 前缀按 `ADR-0010` 幂等回放）。
+- **具名 MCP 生命周期、工具 ID 防泄露、深拷贝与双层脱敏**：
   - `hud.MCPInfo` 新增有界（上限 16）持久化字段 `UsedServers []string`（本会话最近优先）与 `ConfiguredServers []string`（字典序，过滤 `agent-hud` 自身）；**活跃运行中与报错 MCP 名称不靠静态无时间戳字段永久持有，而是在渲染时结合 `NowUnixMs` 与 `ActivityRetentionSec` 从最终合并后的 `state.Tools` 动态派生**，从而与 `computeNextActivityExpiry` 与 `activityRetentionSec=0` 100% 同步、绝不永久亮红（保留无名 `ErrorCount > 0 && Activity == nil && !anyMCPErrChip` 的旧载荷兜底）。
-  - Pi `adapters/pi/state.ts` 独立维护有界 `mcpUsedServers`（最多 16 项、单名 `<=64` UTF-8 字节，不受 6-tool IPC 裁剪影响）与 `mcpServerNames`（最多 16 项、过滤 `agent-hud`），在 `resetForSession()` 全部清零（含 `mcpServerCount = 0`），并在 Pi 侧补齐 `agy-<12hex>` 脱敏规则。
-  - `mergeCollectorResult` 合并 MCP 名称（Pi 宿主 `ConfiguredServers` 优先于 `.mcp.json`，`UsedServers` 按最近优先去重截断至 16）；全链路深拷贝 + 脱敏覆盖 Workspace 缓存、Transcript Cursor、`SWR` 克隆、`SessionSnapshot` 落盘、`Inspect` `RedactExternalDTO` 与 `renderMCP`。
-- **优先级感知垂直预算**：`ApplyVerticalBudget` 维持 `ADR-0011` `hudCapacity = max(0, targetMax - extRows)` 总高不变式，但在需要删正文行时按语义优先级淘汰：**纯活动行（无 `quota:secondary`）→ 次配额行 → 底行（`mcp`/`sandbox`/`speed`）→ 上下文/主配额行 → Row 1 最后保留**，避免 `Notice` 或 Pi `ExtensionStatus` 首选删掉包含速率与沙箱的底行；Pi 同步失配缓存限高保持单调一致。
+  - **工具 ID 脱敏与不透明回退标识**：禁止任何路径用原始工具名作为调用 ID 或持久化 map key —— `adapters/pi/state.ts` 缺失 `toolCallId` 时生成不透明单调标识（如 `pi-call-<seq>-<ts>`，并对传入 `toolCallId` 脱敏，起止配对用私有内存字段不外发）；`transcript/cursor.go` 与 `activity_merge.go` 使用确定性 `opaqueToolCallID`（空 ID 或含敏感信息 ID 转为 `anon-<12hex>`/`call-<12hex>`）统一覆盖 `ActiveTools` map key、`ToolChip.ID`、`AgentIDIndex` 与 `SeenCompletedIDs`，保证开始/结束/tombstone 去重一致且零明文落盘；`host/pi/normalizer.go`、`session_snapshot.go`、`inspect_redact.go` 均对 `ToolChip.ID` 脱敏。
+  - **Pi 有界保留窗与切会话隔离**：`adapters/pi/state.ts` 独立维护有界 16 项 `mcpUsedServers` 与 `mcpServerNames`（单名 `<=64` UTF-8 字节、过滤 `agent-hud`），且 `toPayload` 的 6 条 `tools[]` 裁剪优先保留尚未过期的 MCP 报错记录（`running` → 最新 MCP error → 其余 completed），防止 6 次普通 `read` 在保留窗内把 MCP 错态挤出；`resetForSession()` 在 `hydrateFromContext` 之前先全清 `mcpUsedServers`/`mcpServerNames`/`mcpServerCount = 0`（随后仅按新宿主实时响应填充，空列表或读取失败均保持清空）；Pi 侧补齐 `agy-<12hex>` 脱敏规则。`mergeCollectorResult` 合并 MCP 名称（Pi 宿主 `ConfiguredServers` 优先于 `.mcp.json`，`UsedServers` 去重截断至 16）；全链路深拷贝 + 脱敏覆盖 Workspace 缓存、Transcript Cursor、`SWR` 克隆、`SessionSnapshot` 落盘、`Inspect` `RedactExternalDTO`、Pi IPC 与 `renderMCP`。
+- **优先级感知垂直预算（精确真值表 + Pi 行角色元数据）**：
+  - `layout.RowNode` 记录语义角色 `Role`（`identity` / `metrics` / `secondary_quota` / `activity` / `bottom`）。`ApplyVerticalBudget` 维持 `ADR-0011` `hudCapacity = max(0, targetMax - extRows)` 总高不变式：先剥离 `PaddingTop` 与 `RowGap`，再按 Notice 占行得出有效正文行预算 `bodyCap`（`hudCapacity==0 -> 0`；`hudCapacity==1 -> 1` 且丢 Notice 保 Row 1；`hudCapacity>=2 && hasNotice -> hudCapacity-1`；`hudCapacity>=2 && !hasNotice -> hudCapacity`），当 `len(bodyRows) > bodyCap` 时严格按 **`activity` → `secondary_quota` → `bottom` → `metrics`** 语义顺序逐行淘汰（`identity` Row 1 最后保留）。
+  - **精确真值表（4 行宽屏 / 5 行 Agy 窄屏）**：
+    - `hudCapacity = 0` → `0` 行空帧；`hudCapacity = 1` → 仅 `Row 1`；
+    - 无 Notice：`hudCapacity = 2`（`bodyCap=2`）→ `Row 1 + Metrics`；`hudCapacity >= 3`（`bodyCap>=3`）→ 先删 `activity`（及 5 行下的 `secondary_quota`），**完整保留 `Row 1`、`Metrics` 与底行 `bottom`（`mcp`/`sandbox`/`speed`）**；
+    - 含 Notice：`hudCapacity = 2`（`bodyCap=1`）→ `Row 1 + Notice`；`hudCapacity = 3`（`bodyCap=2`）→ `Row 1 + Metrics + Notice`；`hudCapacity >= 4`（`bodyCap>=3`）→ 先删 `activity`（及 5 行下的 `secondary_quota`），**完整保留 `Row 1`、`Metrics`、底行 `bottom` 与 `Notice`**。
+  - 将可选每行角色数组 `HudLineRoles []string`（JSON `hudLineRoles,omitempty`）贯通 `RenderResult`/`PreparedRender`、`daemon/protocol.go`、`daemon/server.go`、`adapters/pi/client.ts` 与 `adapters/pi/extension.ts`，使 Pi 同步失配缓存限高执行与 Go 完全一致的语义淘汰（对接旧 Daemon 无该字段时保留兼容降级）。
 - **ADR 判断**：所有变更均在 [ADR-0011](../../adr/0011-unified-layout-ir-degradation-and-explicit-theme-overrides.md) 与 [ADR-0010](../../adr/0010-async-background-sync-tiered-pricing-and-reversible-ledger.md) 既有架构红线内增量演进、可逆配置化，不新增 ADR。
 
 ## ADDED Requirements
 
 ### Requirement: 独立窄屏预设布局、显式行来源追踪与自适应默认边距
 
-4 套内置预设（`full`、`compact`、`minimal`、`zen`）SHALL 各自定义独立的宽屏（`HostWidth >= 110`）、窄屏（`76 <= HostWidth < 110`）与极窄（`HostWidth < 76`）排布；窄屏且未显式设 `paddingLeft`/`paddingRight`（且 `horizontalPadding == 0`）时默认左右外边距 SHALL 为 `1/1`（宽屏 `2/2`）；仅显式设 `layout.rows` 的旧配置在窄屏下 SHALL 继承用户宽屏行并应用 `hideSegments`，不得被内置 `Narrow.Rows` 覆盖；`hostOverrides.<host>.preset` SHALL 同步切换宽屏与窄屏预设行。
+4 套内置预设（`full`、`compact`、`minimal`、`zen`）SHALL 各自定义独立的宽屏（`HostWidth >= 110`）、窄屏（`76 <= HostWidth < 110`）与极窄（`HostWidth < 76`）排布；窄屏且未显式设 `paddingLeft`/`paddingRight`（且 `horizontalPadding == 0`）时默认左右外边距 SHALL 为 `1/1`（宽屏 `2/2`），未显式设 `layout.minGap` 时窄屏默认最小间隔 SHALL 为 `2`（宽屏 `4`）；仅显式设 `layout.rows` 的旧配置在窄屏下 SHALL 继承用户宽屏行并应用 `hideSegments`，不得被内置 `Narrow.Rows` 覆盖；已解析 `Profile` 经 `config preview` 二次合并时 SHALL 保持显式来源标记不被误污染，`--preset` 与 `hostOverrides.<host>.preset` 切换预设时 SHALL 同步切换宽/窄行并重置显式标记。
 
-#### Scenario: 80 列窄屏切换独立多行布局且零核心缺失
+#### Scenario: 80 列与 Claude 76 列窄屏切换独立多行布局且按预设保必保核心
 
-- **GIVEN** 使用默认 `full` 预设、四宿主任一运行中状态（含 Agy 4 桶订阅、Claude 3P API、Pi、Codex `>=0.174.0`）且 `HostWidth == 80`（另含 Claude `COLUMNS=80 -> HostWidth=76`）
+- **GIVEN** 4 套内置预设（`full`/`compact`/`minimal`/`zen`）× 四宿主运行中状态（含 Agy 4 桶订阅、Claude 3P API、Pi、Codex `>=0.174.0`）且 `HostWidth == 80`（另含 Claude `COLUMNS=80 -> HostWidth=76`）
 - **WHEN** `Builder.Build` 渲染 `LayoutIR` 并经 ANSI / `UiTree` 输出
-- **THEN** 启用 `Narrow.Rows`（默认边距 `1/1`），保留模型/effort、完整路径/Git、`context`（含 `420k/1M`）、配额（含倒计时）或 3P Token 明细、`mcp`、`[sandbox]` 与 `speed`（含 `avg`），每行可见宽 `<= HostWidth`、零折行、零悬空分隔符
+- **THEN** 启用 `Narrow.Rows`（默认边距 `1/1`、默认窄屏 `MinGap=2`），按预设必保核心完整保留（`full` 含模型/effort、完整路径/Git、`context 420k/1M`、配额含倒计时或 3P Token 明细、`mcp`、`[sandbox]` 与 `speed` 含 `avg`，Claude `HostWidth=76` 不提前压缩路径；`compact` 含模型、`context`、配额/tokens、`cache`+`speed`/`mcp`；`minimal` 含模型、`context`、配额/tokens、紧凑速率；`zen` 含模型与 `context`），每行可见宽 `<= HostWidth`、零折行、零悬空分隔符
 
-#### Scenario: 旧配置仅设 layout.rows 与 hostOverrides 切预设兼容
+#### Scenario: 旧配置仅设 layout.rows、config preview 二次合并与 hostOverrides 切预设兼容
 
-- **GIVEN** ① 真实 JSONC 仅设置 `layout.rows: [["model","context","custom:project"]]`；② 全局 `full` 叠加 `hostOverrides.pi.preset: "zen"`；③ 显式设置 `layout.paddingLeft: 3, layout.paddingRight: 3`
+- **GIVEN** ① 真实 JSONC 仅设置 `layout.rows: [["model","context","custom:project"]]`；② 全局 `full` 叠加 `hostOverrides.pi.preset: "zen"`；③ 显式设置 `layout.paddingLeft: 3, layout.paddingRight: 3`；④ 内置 `full` 经 `ConfigService.Preview` 二次合并至 `PreviewService` 与 `--preset zen` 覆盖
 - **WHEN** 分别在 `120` 列与 `80` 列下加载配置并构建 `LayoutIR`
-- **THEN** ① 80 列仍保留用户自定义行含 `custom:project`；② Pi 宽/窄屏均采用 `zen` 排布；③ 80 列遵循显式边距 `3/3`（经确定性收缩守卫）而非 `1/1`
+- **THEN** ① 80 列仍保留用户自定义行含 `custom:project`；② Pi 宽/窄屏均采用 `zen` 排布；③ 80 列遵循显式边距 `3/3`（经确定性收缩守卫）而非 `1/1`；④ `config preview` 不将内置预设误标为显式行（无配额 Token 升位正常生效），`--preset zen` 重置旧显式标记
 
 #### Scenario: 极窄 60..75 列与 1..45 列渐进降级零超宽零悬空
 
@@ -84,21 +88,21 @@
 - **WHEN** 构建 `LayoutIR` 并测宽（以 Go `uniseg` 为准，`⚡` 计 2 列）
 - **THEN** `<76` 列启用极窄紧凑档（短路径/Git/无柱配额/`⚡ N/s`），全宽矩阵每行严格 `<= HostWidth`、零折行、无悬空分隔符或空段
 
-### Requirement: 计费默认关闭开关（`cost.enabled`）与暂停恢复契约
+### Requirement: 计费默认关闭开关（`cost.enabled`）与暂停恢复因果契约
 
-`cost.enabled` SHALL 默认为 `false`；为 `false` 时，状态栏 SHALL 不产出 `cost` 段、`RenderService` SHALL 跳过按需计费采集（`needsTranscriptForCost`）与 `CostState`/`daily-cost-v2.json` 读写并清理 `state.Cost`（含无 resolver 路径与快照）、`InspectService` 跳过实时计费估算与账本读取，但解耦上下文窗口解析（`ResolveContextWindow` 含目录与覆写）SHALL 继续正常运行；显式设为 `true` 后四宿主（Agy/Claude/Pi/Codex）SHALL 恢复 4 层定价与因果账本并在 Row 1 右侧展示。
+`cost.enabled` SHALL 默认为 `false`（CLI `config set`/`unset` 与原生 `--patch-json`/`--patch-stdin` 布尔类型均支持）；为 `false` 时，状态栏 SHALL 不产出 `cost` 段、`RenderService` SHALL 跳过按需计费采集（`needsTranscriptForCost`）与 `CostState`/`daily-cost-v2.json` 读写并清理 `state.Cost`（含无 resolver 路径与快照）、`InspectService` 跳过 `BoundChannelHost` 与账本读取并在 `InspectReport` 暴露 `CostEnabled: false`（TUI/`--plain` 显式展示未开启计费而非 `$0.00`，并清掉历史快照旧 `state.Cost`），但解耦上下文窗口解析（`ResolveContextWindow` 含目录与覆写）SHALL 继续正常运行；`daemon/server.go` `hello` 不直接读 `CostState`，Pi 修订恢复延迟至首次完整作用域 `render`，显式设为 `true` 后严格保持 **Rule 3 优先于 Rule 4** 并以有界单次重同步恢复四宿主计费与因果账本。
 
-#### Scenario: 默认配置下四宿主隐藏费用、零账本读写但目录上下文窗口正常解析
+#### Scenario: 默认配置下四宿主隐藏费用、零账本读写且三类上下文窗口夹具与 Inspect 显式关态成立
 
-- **GIVEN** 默认配置（未设 `cost.enabled`）、目录存在非内置窗口模型 `gemini-4-neon (1_048_576)`、Agy（`provisional` 512k）/Claude/Pi/Codex 含 token 与宿主直报费用（含 Git `Stashed: 2` 输出 `$2`）、以及无 resolver 与计数型 `CostState`/`Ledger` Store 夹具
-- **WHEN** 执行 `RenderService.Render` 与 `InspectService.Inspect`
-- **THEN** 渲染 IR 不含 `ID=="cost"` 段（但 Git `$2` 正常保留）、`CostState`/`daily-cost-v2.json` 零读写、`SessionSnapshot.State.Cost == nil`，且 `Context.Limit == 1_048_576` 被正确解析
+- **GIVEN** 默认配置（未设 `cost.enabled`）并拆分三类夹具：① 带 resolver + 目录模型 `gemini-4-neon (ContextWindow: 1_048_576)`；② 带 resolver + 显式 `pricing.overrides` 窗口覆写；③ 无 resolver（`s.costResolver == nil`）且宿主直报 `total_cost_usd`（含 Git `Stashed: 2` 输出 `$2`）；以及计数型 `CostStateStore`（`Load`/`Save`/`PreviewOutboxBatch`/`AckOutbox`）与 `LedgerStore`（`RecordAndSummarize`/`Summarize`/`ApplyOutboxBatch`）和含历史费用/无历史快照两类 Inspect 夹具
+- **WHEN** 执行 `RenderService.Render`、`CostResolver.EvaluateReadOnlyWithPolicy` 与 `InspectService.Inspect`
+- **THEN** 渲染 IR 不含 `ID=="cost"` 段（Git `$2` 正常保留）、全部 Store 计费读写计数为 `0`、`ShouldCommit == false`、`daily-cost-v2.json` 未创建、`SessionSnapshot.State.Cost == nil`；①/② 分别解析出目录与覆写窗口，③ 安全清理宿主直报费用；Inspect 返回 `CostEnabled == false`、`State.Cost == nil` 且 TUI/`--plain` 展示未开启计费而非 `$0.00`
 
-#### Scenario: CLI/配置开启与切换 cost.enabled 恢复四端计费及 Pi 修订安全
+#### Scenario: CLI/Patch 开关切换与 Pi 跨作用域及重启分叉的 Rule 3 优先重同步恢复
 
-- **GIVEN** 真实 JSONC 经 `agent-hud config set cost.enabled=true`、`hostOverrides.pi.cost.enabled=false`、`unset` 往返，以及 Pi `开 -> 关 -> 分支切换 -> 重开` 会话流
+- **GIVEN** 真实 JSONC 经 `agent-hud config set cost.enabled=true`、`config apply --patch-json '{"set":{"cost.enabled":true}}'`、`--patch-stdin`、`--dry-run`、`hostOverrides.pi.cost.enabled=false`、`unset` 往返；以及真实 Pi Daemon IPC 场景（全局开+项目关相反配置、关闭期间 Pi 重启、同分支前进、真实分叉、真实祖先回退与未确认 Outbox）
 - **WHEN** 执行配置命令与四宿主渲染（宽 120 / 窄 80，覆盖 `$`/`¥`/`both`）
-- **THEN** 开启时四宿主 Row 1 右展示精确/估算费用（宽 `$0.48 · 今日 $3.20` / `~$0.26 · 今日 $1.84`，窄 `$0.48/$3.20`）；`cost.enabled=maybe` 报错；`false` 不被 `isEmptyProfile`/`cleanupHostOverride` 误删；Pi 重开后修订与账本因果一致无损坏
+- **THEN** 开启时四宿主 Row 1 右展示精确/估算费用（宽 `$0.48 · 今日 $3.20` / `~$0.26 · 今日 $1.84`，窄 `$0.48/$3.20`）；`cost.enabled=maybe` 报错；`false` 不被 `isEmptyProfile`/`cleanupHostOverride` 误删；Pi `hello` 零 `CostState` 读盘，重开后过期锚点先经 Rule 3 返回权威锚点与 `sessionRevisionResyncNeeded`，经有界单次重同步后同分支走 Rule 2、真分叉走 Rule 4、祖先回退仍被 Rule 3 拦截零循环、未确认 Outbox 幂等回放
 
 ### Requirement: 独立 `sandbox` 段位于底行 `speed` 之前并兼容旧 `environment` 与 `hideSegments`
 
@@ -112,23 +116,23 @@
 
 ### Requirement: Agy 多族配额双行共享降级右对齐与行末零尾空（`quota:primary` / `quota:secondary`）
 
-系统 SHALL 支持 `quota:primary` 与 `quota:secondary` 两个配额槽位并与 `quota` 共享同一 `"quota"` 采集能力（确保配额快照 `LoadFresh` 与 Agy `!SawBYOM` 门控正常触发）：多族配额（如 Agy `Gemini` 与 `3P`）拆至两行右侧（宽屏 Row 2/3 右、窄屏 Row 3/4 右），作为共享降级单元统一最终柱/倒计时格式并按窗口语义（`5h`/`7d`）用 `uniseg` 最终宽跨行对齐，非末项倒计时右补、末项左补且布局 SHALL 不生成行末尾随空白（保留路径合法尾随空格）；使用专用 `formatQuotaReset` 保留 `2d4h`；单族配额仅落 `quota:primary`；旧单槽 `quota` 向后兼容。
+系统 SHALL 支持 `quota:primary` 与 `quota:secondary` 两个配额槽位并与 `quota` 共享同一 `"quota"` 采集能力（确保配额快照 `LoadFresh`/仲裁回填与 Agy `!SawBYOM` 门控正常触发，且 L5a/L5b/L5c 均按配额能力识别）：多族配额（如 Agy `Gemini` 与 `3P`）拆至两行右侧（宽屏 Row 2/3 右、窄屏 Row 3/4 右），作为共享降级单元在对齐二次渲染后重新测宽并在有限步数（`<=3`）内收敛；按窗口语义（`5h`/`7d`）用 `uniseg` 最终宽跨行对齐，非末项倒计时右补、末项左补且布局 SHALL 绝不生成行末尾随空白（一族缺末桶如仅 `5h` vs `5h+7d` 时，不伪造尾随空格占位，缺失末桶之族按共享降级格式右缘自然贴齐）；完整保留非标准窗口（Pi `req`/`tok`/`limit`、Codex/Agy 自定义窗口标签与数值）；使用专用 `formatQuotaReset` 保留 `2d4h`；单族配额仅落 `quota:primary`；旧单槽 `quota` 向后兼容。
 
-#### Scenario: Agy 4 桶配额跨行共享降级齐平且无内联配额时正确回填快照
+#### Scenario: Agy 4 桶配额跨行共享降级收敛、缺桶与非标准窗口保真及无内联配额回填快照
 
-- **GIVEN** ① Agy 4 桶含不等宽倒计时（`1h47m`/`4d` vs `3h15m`/`2d4h`）及左侧严重不对称（Row 3 长工具名触降级）、以及缺失 reset/缺桶/`LeftText` 变体；② Agy stdin 无内联配额但存在有效订阅快照（及 BYOM 切换不借用旧快照对照）
+- **GIVEN** ① Agy 4 桶含不等宽倒计时（`1h47m`/`4d` vs `3h15m`/`2d4h`）、左侧严重不对称（Row 3 长工具名触降级，含二次对齐后触发收敛重测）、缺 reset、缺末桶（仅 `5h` vs `5h+7d`）、`LeftText`、Pi `req`/`tok`/`limit` 与 Codex/Agy 非标准窗口、`compact` 窄屏同行 `quota:primary` + `speed`（命中 L5b）；② Agy stdin 无内联配额但带有效订阅信号（如 `plan_tier:"PRO"`）与有效订阅快照（及 BYOM 切换不借用旧快照对照，另含全隐藏且无内联配额时零 `LoadArbitratedState`/`LoadFresh` 对照）
 - **WHEN** 在 `120` 列与 `80` 列经 ANSI 和 Codex `UiTree`（`>=0.174.0`）渲染
-- **THEN** ① 宽屏 `Gemini` 在 Row 2 右、`3P` 在 Row 3 右，窄屏 `Gemini` 在 Row 3 右、`3P` 在 Row 4 右，两行共享一致降级格式、垂直齐平且布局无行末尾随空格，`2d4h` 不退化为 `2d`；单族无活动 Codex 宽屏 3 行、窄屏 4 行；② 订阅态成功回填快照不误切 3P API 布局，BYOM 态不借用/不写入/不同步订阅快照
+- **THEN** ① 宽屏 `Gemini` 在 Row 2 右、`3P` 在 Row 3 右，窄屏 `Gemini` 在 Row 3 右、`3P` 在 Row 4 右，两行共享一致降级格式、有限收敛不超宽、垂直齐平且布局无行末尾随空格（缺末桶之族右缘齐平零尾空），`2d4h` 不退化为 `2d`，非标准窗口标签完整保留，L5b 在 `compact` 窄屏保护 `speed`；单族无活动 Codex 宽屏 3 行、窄屏 4 行；② 订阅态成功回填快照不误切 3P API 布局，BYOM 态不借用/不写入/不同步订阅快照，全隐藏无内联配额时零配额存储读盘
 
-### Requirement: 具名 MCP 服务器状态全链路采集、动态过期与双层脱敏
+### Requirement: 具名 MCP 服务器状态全链路采集、动态过期、防 ID 旁路与双层脱敏
 
-`mcp` 段 SHALL 按「报错（保留窗内动态派生）> 正在调用（运行中动态派生）> 本会话已用（有界 16 项最近优先）> 已配置（`.mcp.json` / Pi `getMcpServers()` 过滤 `agent-hud`，Pi 优先）> 数量兜底」优先级展示脱敏后的具体 MCP 服务器名（宽最多 2 个 `+N` / 窄最多 1 个 `+N`，单名上限 16/12 列）；`mergeCollectorResult`、SWR 缓存、`SessionSnapshot`、`Inspect` DTO 与 Pi IPC SHALL 执行深拷贝与完整脱敏（含 `agy-<12hex>`），且 Pi 在连续 >6 次普通工具调用后仍保留已用 MCP 并在 `resetForSession()` 清空。
+`mcp` 段 SHALL 按「报错（保留窗内动态派生）> 正在调用（运行中动态派生）> 本会话已用（有界 16 项最近优先）> 已配置（`.mcp.json` / Pi `getMcpServers()` 过滤 `agent-hud`，Pi 优先）> 数量兜底」优先级展示脱敏后的具体 MCP 服务器名（宽最多 2 个 `+N` / 窄最多 1 个 `+N`，单名上限 16/12 列）；`mergeCollectorResult`、SWR 缓存、`SessionSnapshot`、`Inspect` DTO、Transcript Cursor 与 Pi IPC SHALL 执行深拷贝与完整脱敏（含 `agy-<12hex>` 及不透明/脱敏 `ToolChip.ID`、`ActiveTools` map key、`AgentIDIndex`、`SeenCompletedIDs`，彻底杜绝无调用 ID 时通过原始工具名泄露）；Pi 6 条 `tools[]` IPC 裁剪 SHALL 优先保留未过期 MCP 报错记录以保证保留窗内错态不提前消失，并在 `resetForSession()` 清理旧会话 MCP 数据（不残留旧名称/计数）。
 
-#### Scenario: 按运行时优先级显示具名 MCP、跨越保留窗恢复且全链路脱敏不丢不串
+#### Scenario: 按运行时优先级显示具名 MCP、跨越保留窗恢复、无 ID 零泄露且 Pi 不丢错态不串会话
 
-- **GIVEN** ① 真实 `RenderService` 经 `.mcp.json` + Transcript + Hook + `mergeCollectorResult` 覆盖 5 态（报错/运行中/已用/已配置/仅计数）；② MCP 报错跨越 5s 保留窗及 `activityRetentionSec=0`；③ Pi 执行 `mcp__codegraph__find` 后连续 6 次 `read`，随后 `resetForSession()` 切新会话；④ 含邮箱/token/`agy-0123456789ab` 的敏感 MCP 名与并发 SWR 请求
-- **WHEN** 经渲染、快照持久化、`InspectService` 与 Pi `toPayload` 执行
-- **THEN** ① 依次输出 `⚠ mcp:blender err`、`▸ mcp:codegraph`、宽 `mcp:context7, blender` / 窄 `mcp:context7 +1`、宽 `mcp:blender, context7 +1` / 窄 `mcp:blender +2`、`mcp:2`；② 超出保留窗或 `retention=0` 后自动脱离红错态并归零过期时间；③ Pi 仍保留 `codegraph` 且切会话后全部清空；④ 缓存字节、IPC、Inspect DTO 与终端输出零明文且并发副本隔离无数据竞争
+- **GIVEN** ① 真实 `RenderService` 经 `.mcp.json` + Transcript + Hook + `mergeCollectorResult` 覆盖 5 态（报错/运行中/已用/已配置/仅计数）；② MCP 报错跨越 5s 保留窗及 `activityRetentionSec=0`；③ Pi 执行 `mcp__codegraph__find` 失败后连续 6 次 `read`（固定时钟保留窗内），随后 `resetForSession()` 分别面对新宿主返回空列表、新有效列表、读取抛错三种情况；④ 缺失 `toolCallId` 且含邮箱（`mcp__dev@example.com__find`）、API token、`agy-0123456789ab` 的敏感工具调用与并发 SWR 请求
+- **WHEN** 经渲染、Transcript Cursor 落盘、`SessionSnapshot` 持久化、`InspectService` 与 Pi `toPayload` 执行
+- **THEN** ① 依次输出 `⚠ mcp:blender err`、`▸ mcp:codegraph`、宽 `mcp:context7, blender` / 窄 `mcp:context7 +1`、宽 `mcp:blender, context7 +1` / 窄 `mcp:blender +2`、`mcp:2`；② 超出保留窗或 `retention=0` 后自动脱离红错态并归零过期时间；③ Pi 6 次 `read` 后仍保留 `codegraph` 报错芯片与已用名，切会话三种情况均零旧会话残留；④ Pi IPC JSON、Cursor 落盘字节、Snapshot 落盘字节、Inspect DTO 与终端输出零明文（含 `id` 与 map key）且开始/结束/tombstone 去重一致、并发副本零数据竞争
 
 ### Requirement: 第三方 API / 无配额模式自适应右侧 Token 明细
 
@@ -144,23 +148,23 @@
 
 ### Requirement: 默认视觉材质、组内分隔符、路径与 4 预设骨架（升级至 `final-hud-v8` 材质 3）
 
-默认度量与样式 SHALL 更新为：进度条 `barWidth=8` / `narrowBarWidth=5`（`quota` 宽 5 / 窄 4 格，Agy 4 桶窄屏纯百分比 + 倒计时），`context` 分数与 `quota` 倒计时去括号，`cache` 默认 `barStyle="none"` 纯百分比；默认主分隔符为双空格 `"  "`（ASCII 保持 `" | "`，显式 `theme.separator` 优先；ANSI 与 Codex `UiTree` 空主题回退一致为 `"  "`；Codex 同侧段间 `row` 自动转 `row(gap: 2)` 零分隔节点）；同行紧凑组（`tools`/`agents`/`tasks`、`mcp`/`environment`、窄屏 `cache`/`tokens`）使用 IR 组内淡点 `" · "`（ASCII `" . "`）；默认 `layout.path.style="full"`, `maxLength=32`（窄屏上限 `24`）置于 `full` 宽屏 Row 1；`full` 默认移除 `session` 标题（模块保留）。
+默认度量与样式 SHALL 更新为：进度条 `barWidth=8` / `narrowBarWidth=5`（`quota` 宽 5 / 窄 4 格，Agy 4 桶窄屏纯百分比 + 倒计时），`context` 分数与 `quota` 倒计时去括号，`cache` 默认 `barStyle="none"` 纯百分比；默认主分隔符为双空格 `"  "`（ASCII 保持 `" | "`，显式 `theme.separator` 优先；ANSI 与 Codex `UiTree` 空主题回退一致为 `"  "`；Codex 同侧段间 `row` 自动转 `row(gap: 2)` 零分隔节点）；同行紧凑组（`tools`/`agents`/`tasks`、`mcp`/`environment`、Agy 窄屏 `mcp`/`agents`/`tasks`、窄屏 `cache`/`tokens`、`compact` 的 `cache`/`speed`）使用单一权威 `InterSegmentSeparator` 输出 `" · "`（ASCII `" . "`），截断保留 `CompactGroup`，`flow` 模式左右边界始终用主分隔符；Codex `uitree/limits.go` 裁剪（`pruneExcessNodes`/`dropLastLeafOrRow`）SHALL 依据非序列化内部优先级先裁活动/次要节点以保护底行 `mcp`/`sandbox`/`speed`；默认 `layout.path.style="full"`, `maxLength=32`（窄屏上限 `24`）置于 `full` 宽屏 Row 1；`full` 默认移除 `session` 标题（模块保留）。
 
-#### Scenario: 默认样式、组内淡点与显式覆盖在 ANSI 与 Codex UiTree 一致生效
+#### Scenario: 默认样式、组内淡点、显式覆盖与 Codex 257 节点底行保护在双发射器一致生效
 
-- **GIVEN** 默认配置、显式 `theme.separator: " │ "` + `layout.path.style: "fish"` 配置，以及 `--icons ascii` 叠加显式分隔符配置；覆盖 Codex `0.174.0` 与旧版 `<0.174.0` 及 255/256/257 节点边界
+- **GIVEN** 默认配置、显式 `theme.separator: " │ "` + `layout.path.style: "fish"` 配置，以及 `--icons ascii` 叠加显式分隔符配置；覆盖 Codex `0.174.0` 与旧版 `<0.174.0` 及真实包含底行 `mcp`/`sandbox`/`speed` 的 255/256/257 节点夹具
 - **WHEN** 经 ANSI 与 Codex `UiTree` 发射器渲染 `120` 列与 `80` 列
-- **THEN** 默认配置主段使用 `"  "`（Codex 同侧段间 `row(gap: 2)` 无多余分隔节点）、紧凑组输出 `" · "` 且首/中段隐藏无悬空点、8 格 `context` 条、无柱 `缓存 88%`、Row 1 完整路径且不含 `session`；Codex `>=0.174.0` 在 256 节点内完整保留底行 `mcp`/`sandbox`/`speed`，旧版按 `ADR-0005` 走 `row(wrap)`；自定义分隔符与路径风格严格优先不被 `--icons ascii` 覆写
+- **THEN** 默认配置主段使用 `"  "`（Codex 同侧段间 `row(gap: 2)` 无多余分隔节点）、紧凑组输出 `" · "` 且首/中段隐藏无悬空点、8 格 `context` 条、无柱 `缓存 88%`、Row 1 完整路径且不含 `session`；Codex `>=0.174.0` 在 257 节点超限触发 `uitree/limits.go` 裁剪后优先裁掉低优先级活动节点并完整保留底行 `mcp`/`sandbox`/`speed`（零孤立分隔符、最后一行省略号不超宽、四项硬上限全通过且零非协议 JSON 属性），旧版按 `ADR-0005` 走 `row(wrap)`；自定义分隔符与路径风格严格优先不被 `--icons ascii` 覆写
 
-### Requirement: 优先级感知垂直预算（保护核心底行不因 Notice 或 Pi ExtensionStatus 被首删）
+### Requirement: 优先级感知垂直预算与 Pi 行角色同步（保护核心底行不因 Notice 或 Pi ExtensionStatus 被首删）
 
-`ApplyVerticalBudget` 在维持 `ADR-0011` `hudCapacity = max(0, targetMax - extRows)` 总高上限的前提下，当需要裁剪正文行时 SHALL 按语义优先级淘汰（纯活动行 → 次配额行 → 底行 → 上下文/主配额行 → Row 1 最后保留），而非盲目删除最后一行；Pi 同步失配缓存限高 SHALL 保持一致。
+`ApplyVerticalBudget` 在维持 `ADR-0011` `hudCapacity = max(0, targetMax - extRows)` 总高上限的前提下，剥离 `PaddingTop`/`RowGap` 并按 Notice 占行算出有效正文行预算 `bodyCap` 后，SHALL 严格按语义角色顺序淘汰正文行（`activity` → `secondary_quota` → `bottom` → `metrics`，`identity` Row 1 最后保留）；可选 `HudLineRoles []string` SHALL 贯通 `RenderResult`/`Daemon`/`client.ts`/`extension.ts` 使 Pi 同步失配缓存限高执行完全一致的语义淘汰（对接旧 Daemon 时优雅兼容降级）。
 
-#### Scenario: 80 列与 120 列叠加 Notice 或 Pi ExtensionStatus 优先保护底行速率与沙箱
+#### Scenario: 80 列与 120 列叠加 Notice 或 Pi ExtensionStatus 按精确真值表保护底行速率与沙箱
 
-- **GIVEN** `full` 预设（宽 4 行 / Agy 窄 5 行）分别叠加 `Notice`、`hasVisibleExtensionStatus`、两者同时存在，以及 `hudCapacity` 为 `0, 1, 2, 3, 4, 5`
-- **WHEN** 执行 `ApplyVerticalBudget` 与 Pi 扩展渲染
-- **THEN** 总高严格不超过目标上限；当 `hudCapacity >= 3` 且存在中间纯活动行时，优先折叠活动行并保留 Row 1 与底行 `mcp`/`sandbox`/`speed`
+- **GIVEN** `full` 预设（宽 4 行 / Agy 窄 5 行）分别叠加 `{无, Notice, ExtStatus, Notice+ExtStatus}`，以及 `hudCapacity` 为 `0, 1, 2, 3, 4, 5`（含 Pi 有/无 `hudLineRoles` 兼容路径）
+- **WHEN** 执行 `ApplyVerticalBudget` 与 Pi 扩展 `capCachedLinesForSync`
+- **THEN** 总高严格不超过目标上限；按真值表：① `hudCapacity==0` 输出空帧；② `hudCapacity==1` 仅留 Row 1；③ `bodyCap==2`（无 Notice 且 `hudCapacity==2`，或含 Notice 且 `hudCapacity==3`）保留 Row 1 + Metrics（有 Notice 再保 Notice）；④ `bodyCap>=3`（无 Notice 且 `hudCapacity>=3`，或含 Notice 且 `hudCapacity>=4`）优先淘汰 `activity`（及 5 行下的 `secondary_quota`），完整保留 Row 1、Metrics、底行 `mcp`/`sandbox`/`speed`（及 Notice）；Pi 同步缓存与 Go 输出行序一致
 
 ### Requirement: 状态段静默化（移除 `working` / `ready` / 冗余 `AUTO`，仅待确认亮起）
 
