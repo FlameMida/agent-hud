@@ -370,10 +370,10 @@
       </div>
       <div class="card">
         <div class="card-head">
-          <h3 class="card-title">部分警告（exit 0）与 Stage 1/2 失败（exit 1）</h3>
-          <span class="badge warn">exit 0 警告 / exit 1 失败</span>
+          <h3 class="card-title">部分警告（exit 0）与前台 Stage 1/2 失败（exit 1）</h3>
+          <span class="badge warn">exit 0 警告 / exit 1 前台失败</span>
         </div>
-        <p class="card-desc">二进制已提交后单个 post-apply 动作或 <code>post_apply.exec</code> 失败均保持退出 <code>0</code> 并显式标黄告警；仅 Stage 1/2 更新失败（或内部 <code>--post-apply</code> 直接失败）返回退出 <code>1</code> 并输出脱敏错误。</p>
+        <p class="card-desc">退出码始终直接透传 <code>UpdateService</code> 返回值（Presenter 绝不反推）：二进制已提交后单个 post-apply 动作或 <code>post_apply.exec</code> 失败均保持退出 <code>0</code> 并显式标黄告警；后台模式遇 <code>uninstall_in_progress</code> 保留既定退出 <code>0</code> 例外；前台 Stage 1/2 常规失败或内部 <code>--post-apply</code> 直接失败返回退出 <code>1</code> 并输出脱敏错误。</p>
         <div class="term-win">
           <div class="term-bar"><span><span class="dots"><i class="r"></i><i class="y"></i><i class="g"></i></span>update warnings &amp; errors</span><span>Redacted</span></div>
           <pre class="term" data-key="upd_fail"></pre>
@@ -666,10 +666,10 @@
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --offline</span>
 <span class="t-muted">– 已跳过更新检查（当前处于离线模式）</span>
 
-<span class="t-muted"># 其他真实状态与防御性渲染示例：</span>
-<span class="t-ok">✓</span> <span class="t-bold">已完成更新后协调</span>  <span class="t-cyan">v2.2.0</span>  <span class="t-muted">(action=post_applied)</span>
-<span class="t-warn">!</span> <span class="t-bold">已跳过更新</span>  <span class="t-muted">当前安装已被更高版本接管 (superseded)</span>
-<span class="t-ok">✓</span> <span class="t-bold">agent-hud 已更新至</span> <span class="t-cyan">v2.2.0</span>  <span class="t-muted">(防御性展示：PreviousVersion 缺失或同版时)</span>`,
+<span class="t-muted"># 其他真实状态（post_applied、superseded、缺失/同版 PreviousVersion 防御性展示）：</span>
+<span class="t-ok">✓</span> <span class="t-bold">已完成更新后协调</span>  <span class="t-cyan">v2.2.0</span>
+<span class="t-warn">!</span> <span class="t-bold">已跳过更新</span>  <span class="t-muted">当前安装已被更高版本接管</span>
+<span class="t-ok">✓</span> <span class="t-bold">agent-hud 已更新至</span> <span class="t-cyan">v2.2.0</span>`,
 
       upd_fail: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update</span>
 <span class="t-ok">✓</span> <span class="t-bold">agent-hud 已更新</span>  <span class="t-muted">v2.1.0</span> <span class="t-accent">→</span> <span class="t-cyan">v2.2.0</span>
@@ -910,10 +910,10 @@ Open interactive Config Studio (TTY), or manage lossless JSONC configuration via
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --offline</span>
 <span class="t-muted">– Update check skipped (offline mode enabled)</span>
 
-<span class="t-muted"># Additional states &amp; defensive rendering:</span>
-<span class="t-ok">✓</span> <span class="t-bold">Post-update reconciliation complete</span>  <span class="t-cyan">v2.2.0</span>  <span class="t-muted">(action=post_applied)</span>
+<span class="t-muted"># Additional states (post_applied, superseded, defensive missing/same PreviousVersion):</span>
+<span class="t-ok">✓</span> <span class="t-bold">Post-update reconciliation complete</span>  <span class="t-cyan">v2.2.0</span>
 <span class="t-warn">!</span> <span class="t-bold">Update skipped</span>  <span class="t-muted">superseded by a newer installation</span>
-<span class="t-ok">✓</span> <span class="t-bold">Updated agent-hud to</span> <span class="t-cyan">v2.2.0</span>  <span class="t-muted">(defensive when PreviousVersion is empty/same)</span>`,
+<span class="t-ok">✓</span> <span class="t-bold">Updated agent-hud to</span> <span class="t-cyan">v2.2.0</span>`,
 
       upd_fail: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update</span>
 <span class="t-ok">✓</span> <span class="t-bold">Updated agent-hud</span>  <span class="t-muted">v2.1.0</span> <span class="t-accent">→</span> <span class="t-cyan">v2.2.0</span>
