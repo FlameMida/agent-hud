@@ -332,7 +332,7 @@
   <!-- Section 2: update states -->
   <section class="panel" id="sec-update">
     <div class="callout">
-      <strong>审查要点：</strong>彻底修复原截图的 4 个问题——展示真实 <code>PreviousVersion → CurrentVersion</code>（同版重装显式说明）；非 Windows 隐藏 <code>windows.old_cleanup</code>；消除 <code>skipped (skipped)</code> 复读；默认折叠无变更 <code>skipped</code> 项，<code>--verbose</code> 展开完整明细。
+      <strong>审查要点：</strong>彻底修复原截图的 4 个问题——展示真实 <code>PreviousVersion → CurrentVersion</code>（缺失旧版本或同版报告时做防御性展示）；非 Windows 隐藏 <code>windows.old_cleanup</code> 的良性跳过项；消除 <code>skipped (skipped)</code> 复读；按正向白名单仅折叠确认无动作的跳过项（异常原因如 <code>unreadable_settings</code>/<code>foreign_statusline</code>/<code>superseded</code> 始终展开），<code>--verbose</code> 展开完整明细。
     </div>
     <div class="grid-2">
       <div class="card">
@@ -370,10 +370,10 @@
       </div>
       <div class="card">
         <div class="card-head">
-          <h3 class="card-title">部分警告与更新失败</h3>
-          <span class="badge warn">warn / exit 1</span>
+          <h3 class="card-title">部分警告（exit 0）与 Stage 1/2 失败（exit 1）</h3>
+          <span class="badge warn">exit 0 警告 / exit 1 失败</span>
         </div>
-        <p class="card-desc">二进制已升级但某项 post-apply 失败时清晰标黄警告；Stage 1/2 失败时输出脱敏原因与退避提示。</p>
+        <p class="card-desc">二进制已提交后单个 post-apply 动作或 <code>post_apply.exec</code> 失败均保持退出 <code>0</code> 并显式标黄告警；仅 Stage 1/2 更新失败（或内部 <code>--post-apply</code> 直接失败）返回退出 <code>1</code> 并输出脱敏错误。</p>
         <div class="term-win">
           <div class="term-bar"><span><span class="dots"><i class="r"></i><i class="y"></i><i class="g"></i></span>update warnings &amp; errors</span><span>Redacted</span></div>
           <pre class="term" data-key="upd_fail"></pre>
@@ -524,10 +524,10 @@
             </tr>
             <tr>
               <td><code>--json</code> 统一错误信封拦截</td>
-              <td><code>executeCobra()</code> + <code>classifyCLIError()</code> + <code>writeJSONError()</code></td>
+              <td><code>wantsJSONEnvelope()</code> + <code>executeCobra()</code> + <code>writeJSONError()</code></td>
               <td><code>internal/adapter/inbound/cli/json_error.go</code><br><code>internal/adapter/inbound/cli/cobra_root.go</code></td>
               <td>扩展</td>
-              <td>在 <code>pflag</code> 解析失败或参数数量校验失败时按 <code>--json</code> 预检精准输出单行 JSON 错误（stderr 为空，exit 2），保住全部既有自动化契约。</td>
+              <td>业务 handler 自行处理业务报告/错误码并返回 <code>nil</code>；框架级错误（含前置规范化/位置守卫错误、<code>pflag</code> 解析错与 <code>Args</code> 错）统一经 <code>strconv.ParseBool</code> 驱动的 <code>wantsJSONEnvelope</code> 判定输出单行 <code>invalid_args</code> JSON（stderr 空，exit 2）或本地化 stderr 简洁提示（exit 2）。</td>
             </tr>
           </tbody>
         </table>
@@ -664,12 +664,18 @@
 <span class="t-ok">✓</span> <span class="t-bold">已是最新版本</span>  <span class="t-cyan">v2.2.0</span>  <span class="t-muted">(已强制忽略 update.mode=off)</span>
 
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --offline</span>
-<span class="t-muted">– 已跳过更新检查（当前处于离线模式）</span>`,
+<span class="t-muted">– 已跳过更新检查（当前处于离线模式）</span>
+
+<span class="t-muted"># 其他真实状态与防御性渲染示例：</span>
+<span class="t-ok">✓</span> <span class="t-bold">已完成更新后协调</span>  <span class="t-cyan">v2.2.0</span>  <span class="t-muted">(action=post_applied)</span>
+<span class="t-warn">!</span> <span class="t-bold">已跳过更新</span>  <span class="t-muted">当前安装已被更高版本接管 (superseded)</span>
+<span class="t-ok">✓</span> <span class="t-bold">agent-hud 已更新至</span> <span class="t-cyan">v2.2.0</span>  <span class="t-muted">(防御性展示：PreviousVersion 缺失或同版时)</span>`,
 
       upd_fail: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update</span>
 <span class="t-ok">✓</span> <span class="t-bold">agent-hud 已更新</span>  <span class="t-muted">v2.1.0</span> <span class="t-accent">→</span> <span class="t-cyan">v2.2.0</span>
   <span class="t-warn">!</span> Claude Code Skill   同步失败（权限不足，请检查 ~/.claude/skills/）
-  <span class="t-muted">· 另有 5 项跳过（使用 --verbose 查看明细）</span>
+  <span class="t-warn">!</span> 后续协调执行        新版本后置协调未完成（exit 0，二进制已更新）
+  <span class="t-muted">· 另有 4 项良性跳过（使用 --verbose 查看明细）</span>
 
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update</span>
 <span class="t-crit">✗ 更新失败：</span>无法校验官方发布清单（网络超时）
@@ -710,9 +716,10 @@
 
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud doctor --fix</span>
 <span class="t-bold">agent-hud 安全修复</span> <span class="t-badge">v2.2.0</span>
-  <span class="t-ok">✓</span> 伴生守护进程   已安全关闭旧版进程（v2.1.0；下次使用时按新版本启动）
+  <span class="t-ok">✓</span> 伴生守护进程   已安全关闭旧版进程（下次使用时按新版本启动）
   <span class="t-muted">· 其余 4 项检查正常已跳过（使用 --verbose 查看明细）</span>
-<span class="t-ok">✓ 修复完成：已修复 1 项，跳过 4 项，失败 0 项。</span>`,
+<span class="t-ok">✓ 修复完成：已修复 1 项，跳过 4 项，失败 0 项。</span>
+<span class="t-muted"># 若 daemon.recycle 为清理残留 socket，则如实展示“已清理残留守护进程套接字”；第三方保护项永不折叠</span>`,
 
       lc_path_init: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud path status</span>
 <span class="t-ok">✓</span> <span class="t-bold">PATH 已就绪</span>  <span class="t-muted">~/.local/bin/agent-hud → ~/.local/share/agent-hud/bin/agent-hud</span>
@@ -756,9 +763,10 @@
   <span class="t-warn">! 需要确认：</span>执行不可逆清理请追加 <span class="t-cmd">--confirm-purge</span>
 
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud uninstall --apply</span>
-<span class="t-ok">✓</span> <span class="t-bold">卸载完成</span>  <span class="t-muted">(runId: 8f3a91c2)</span>
+<span class="t-warn">!</span> <span class="t-bold">卸载已完成（需人工跟进）</span>  <span class="t-muted">(runId: 8f3a91c2)</span>
   <span class="t-ok">✓</span> 已解除 2 个宿主绑定并停用守护进程
-  <span class="t-muted">· 其余 3 项已跳过（使用 --verbose 查看全部步骤）</span>`,
+  <span class="t-warn">!</span> 已保守保留非受管路径：~/.local/bin/agent-hud（第三方文件）
+  <span class="t-muted">· 其余 2 项良性跳过（使用 --verbose 查看全部步骤）</span>`,
 
       lc_config: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config inspect</span>
 <span class="t-bold">全局配置状态</span>  <span class="t-ok">✓ 有效</span>
@@ -771,9 +779,13 @@
 
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config apply --set theme.name=tokyo-night</span>
 <span class="t-ok">✓</span> <span class="t-bold">已更新全局配置</span>  <span class="t-muted">(~/.config/agent-hud/config.jsonc)</span>
+<span class="t-muted"># 若 Changed=false：· 全局配置无变更（已是目标值）</span>
 
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config undo</span>
 <span class="t-ok">✓</span> <span class="t-bold">已从回滚备份恢复全局配置</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config reset</span>
+<span class="t-ok">✓</span> <span class="t-bold">已将全局配置重置为默认值</span>
 
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config themes</span>
   <span class="t-cyan">default</span>          <span class="t-muted">模型色 #7aa2f7</span>
@@ -896,12 +908,18 @@ Open interactive Config Studio (TTY), or manage lossless JSONC configuration via
 <span class="t-ok">✓</span> <span class="t-bold">Already up to date</span>  <span class="t-cyan">v2.2.0</span>  <span class="t-muted">(update.mode=off bypassed)</span>
 
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --offline</span>
-<span class="t-muted">– Update check skipped (offline mode enabled)</span>`,
+<span class="t-muted">– Update check skipped (offline mode enabled)</span>
+
+<span class="t-muted"># Additional states &amp; defensive rendering:</span>
+<span class="t-ok">✓</span> <span class="t-bold">Post-update reconciliation complete</span>  <span class="t-cyan">v2.2.0</span>  <span class="t-muted">(action=post_applied)</span>
+<span class="t-warn">!</span> <span class="t-bold">Update skipped</span>  <span class="t-muted">superseded by a newer installation</span>
+<span class="t-ok">✓</span> <span class="t-bold">Updated agent-hud to</span> <span class="t-cyan">v2.2.0</span>  <span class="t-muted">(defensive when PreviousVersion is empty/same)</span>`,
 
       upd_fail: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update</span>
 <span class="t-ok">✓</span> <span class="t-bold">Updated agent-hud</span>  <span class="t-muted">v2.1.0</span> <span class="t-accent">→</span> <span class="t-cyan">v2.2.0</span>
   <span class="t-warn">!</span> Claude Code skill   sync failed (permission denied on ~/.claude/skills/)
-  <span class="t-muted">· 5 other items skipped (run with --verbose for details)</span>
+  <span class="t-warn">!</span> Post-apply runner   reconciliation did not complete (exit 0; binary updated)
+  <span class="t-muted">· 4 other benign items skipped (run with --verbose for details)</span>
 
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update</span>
 <span class="t-crit">✗ Update failed:</span> unable to verify official release checksums (network timeout)
@@ -942,9 +960,10 @@ Open interactive Config Studio (TTY), or manage lossless JSONC configuration via
 
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud doctor --fix</span>
 <span class="t-bold">agent-hud Safe Repair</span> <span class="t-badge">v2.2.0</span>
-  <span class="t-ok">✓</span> Companion daemon  stopped outdated process (v2.1.0; starts on next use)
-  <span class="t-muted">· 4 other checks already clean (run with --verbose for details)</span>
-<span class="t-ok">✓ Repair complete: 1 fixed, 4 skipped, 0 failed.</span>`,
+  <span class="t-ok">✓</span> Companion daemon  stopped outdated process (starts on next use)
+  <span class="t-muted">· 4 other clean checks skipped (run with --verbose for details)</span>
+<span class="t-ok">✓ Repair complete: 1 fixed, 4 skipped, 0 failed.</span>
+<span class="t-muted"># Stale socket cleanup renders "removed stale daemon socket"; foreign-preserved items are never folded</span>`,
 
       lc_path_init: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud path status</span>
 <span class="t-ok">✓</span> <span class="t-bold">PATH is configured</span>  <span class="t-muted">~/.local/bin/agent-hud → ~/.local/share/agent-hud/bin/agent-hud</span>
@@ -988,9 +1007,10 @@ Open interactive Config Studio (TTY), or manage lossless JSONC configuration via
   <span class="t-warn">! Confirmation required:</span> pass <span class="t-cmd">--confirm-purge</span> to execute purge
 
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud uninstall --apply</span>
-<span class="t-ok">✓</span> <span class="t-bold">Uninstall complete</span>  <span class="t-muted">(runId: 8f3a91c2)</span>
+<span class="t-warn">!</span> <span class="t-bold">Uninstall finished (manual follow-up required)</span>  <span class="t-muted">(runId: 8f3a91c2)</span>
   <span class="t-ok">✓</span> Unwired 2 hosts and stopped daemon
-  <span class="t-muted">· 3 other steps skipped (run with --verbose for details)</span>`,
+  <span class="t-warn">!</span> Preserved unmanaged path: ~/.local/bin/agent-hud (foreign file)
+  <span class="t-muted">· 2 other benign steps skipped (run with --verbose for details)</span>`,
 
       lc_config: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config inspect</span>
 <span class="t-bold">Global Config</span>  <span class="t-ok">✓ valid</span>
@@ -1003,9 +1023,13 @@ Open interactive Config Studio (TTY), or manage lossless JSONC configuration via
 
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config apply --set theme.name=tokyo-night</span>
 <span class="t-ok">✓</span> <span class="t-bold">Updated global config</span>  <span class="t-muted">(~/.config/agent-hud/config.jsonc)</span>
+<span class="t-muted"># If Changed=false: · No changes to global config (already up to date)</span>
 
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config undo</span>
 <span class="t-ok">✓</span> <span class="t-bold">Restored global config from undo backup</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config reset</span>
+<span class="t-ok">✓</span> <span class="t-bold">Reset global config to defaults</span>
 
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config themes</span>
   <span class="t-cyan">default</span>          <span class="t-muted">model #7aa2f7</span>
