@@ -456,6 +456,7 @@ func validateAndNormalizeProfileAST(val *hujson.Value, inHostOverride bool, pref
 		}
 		return fmt.Errorf("%s must be a JSON object", strings.TrimSuffix(prefix, "."))
 	}
+	var seenHostOverrides, seenContext, seenBehavior bool
 	for i := range obj.Members {
 		nameLit, ok := obj.Members[i].Name.Value.(hujson.Literal)
 		if !ok {
@@ -463,8 +464,15 @@ func validateAndNormalizeProfileAST(val *hujson.Value, inHostOverride bool, pref
 		}
 		key := nameLit.String()
 		mv := &obj.Members[i].Value
-		switch key {
-		case "hostOverrides":
+		switch {
+		case strings.EqualFold(key, "hostOverrides"):
+			if key != "hostOverrides" {
+				return fmt.Errorf("non-canonical key %q at %s (expected \"hostOverrides\")", key, prefix)
+			}
+			if seenHostOverrides {
+				return fmt.Errorf("duplicate key %q at %s", key, prefix)
+			}
+			seenHostOverrides = true
 			if inHostOverride {
 				return fmt.Errorf("nested hostOverrides is not allowed at %shostOverrides", prefix)
 			}
@@ -472,6 +480,7 @@ func validateAndNormalizeProfileAST(val *hujson.Value, inHostOverride bool, pref
 			if !ok {
 				return fmt.Errorf("%shostOverrides must be a JSON object", prefix)
 			}
+			seenHosts := make([]string, 0, len(hoObj.Members))
 			for j := range hoObj.Members {
 				hLit, ok := hoObj.Members[j].Name.Value.(hujson.Literal)
 				if !ok {
@@ -481,19 +490,47 @@ func validateAndNormalizeProfileAST(val *hujson.Value, inHostOverride bool, pref
 				if strings.TrimSpace(hostKey) == "" {
 					return fmt.Errorf("hostOverrides host key cannot be empty")
 				}
+				for _, prev := range seenHosts {
+					if strings.EqualFold(prev, hostKey) {
+						return fmt.Errorf("duplicate hostOverrides key %q (conflicts with %q)", hostKey, prev)
+					}
+				}
+				seenHosts = append(seenHosts, hostKey)
 				if err := validateAndNormalizeProfileAST(&hoObj.Members[j].Value, true, "hostOverrides."+hostKey+"."); err != nil {
 					return err
 				}
 			}
-		case "layout":
+		case strings.EqualFold(key, "context"):
+			if key != "context" {
+				return fmt.Errorf("non-canonical key %q at %s (expected \"context\")", key, prefix)
+			}
+			if seenContext {
+				return fmt.Errorf("duplicate key %q at %s", key, prefix)
+			}
+			seenContext = true
+			if err := validateContextAST(mv, prefix+"context."); err != nil {
+				return err
+			}
+		case strings.EqualFold(key, "behavior"):
+			if key != "behavior" {
+				return fmt.Errorf("non-canonical key %q at %s (expected \"behavior\")", key, prefix)
+			}
+			if seenBehavior {
+				return fmt.Errorf("duplicate key %q at %s", key, prefix)
+			}
+			seenBehavior = true
+			if err := validateBehaviorAST(mv, prefix+"behavior."); err != nil {
+				return err
+			}
+		case key == "layout":
 			if err := validateLayoutAST(mv, prefix+"layout."); err != nil {
 				return err
 			}
-		case "theme":
+		case key == "theme":
 			if err := validateThemeAST(mv, prefix+"theme."); err != nil {
 				return err
 			}
-		case "update":
+		case key == "update":
 			if inHostOverride {
 				return fmt.Errorf("%supdate is not allowed inside hostOverrides", prefix)
 			}
@@ -501,6 +538,76 @@ func validateAndNormalizeProfileAST(val *hujson.Value, inHostOverride bool, pref
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+func validateContextAST(val *hujson.Value, prefix string) error {
+	obj, ok := val.Value.(*hujson.Object)
+	if !ok {
+		return fmt.Errorf("%s must be a JSON object", strings.TrimSuffix(prefix, "."))
+	}
+	seenBudgetMode := false
+	for i := range obj.Members {
+		nameLit, ok := obj.Members[i].Name.Value.(hujson.Literal)
+		if !ok {
+			continue
+		}
+		key := nameLit.String()
+		mv := &obj.Members[i].Value
+		if strings.EqualFold(key, "budgetMode") {
+			if key != "budgetMode" {
+				return fmt.Errorf("non-canonical key %q at %s (expected \"budgetMode\")", key, prefix)
+			}
+			if seenBudgetMode {
+				return fmt.Errorf("duplicate key %q at %s", key, prefix)
+			}
+			seenBudgetMode = true
+			if err := validateNonEmptyJSONString(mv, prefix+key); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateBehaviorAST(val *hujson.Value, prefix string) error {
+	obj, ok := val.Value.(*hujson.Object)
+	if !ok {
+		return fmt.Errorf("%s must be a JSON object", strings.TrimSuffix(prefix, "."))
+	}
+	seenAgyLocalDb := false
+	for i := range obj.Members {
+		nameLit, ok := obj.Members[i].Name.Value.(hujson.Literal)
+		if !ok {
+			continue
+		}
+		key := nameLit.String()
+		mv := &obj.Members[i].Value
+		if strings.EqualFold(key, "agyLocalDb") {
+			if key != "agyLocalDb" {
+				return fmt.Errorf("non-canonical key %q at %s (expected \"agyLocalDb\")", key, prefix)
+			}
+			if seenAgyLocalDb {
+				return fmt.Errorf("duplicate key %q at %s", key, prefix)
+			}
+			seenAgyLocalDb = true
+			if err := validateJSONBool(mv, prefix+key); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateJSONBool(val *hujson.Value, field string) error {
+	lit, ok := val.Value.(hujson.Literal)
+	if !ok {
+		return fmt.Errorf("%s must be a JSON boolean", field)
+	}
+	raw := string(lit)
+	if raw != "true" && raw != "false" {
+		return fmt.Errorf("%s must be a JSON boolean", field)
 	}
 	return nil
 }

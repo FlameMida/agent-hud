@@ -826,6 +826,10 @@ func classifyConfigFieldKind(parts []string) targetFieldKind {
 			(parts[2] == "warn" || parts[2] == "critical") {
 			return kindFloat
 		}
+	case "context":
+		if len(parts) == 2 && parts[1] == "budgetMode" {
+			return kindString
+		}
 	case "cost":
 		if len(parts) == 2 {
 			switch parts[1] {
@@ -842,7 +846,7 @@ func classifyConfigFieldKind(parts []string) targetFieldKind {
 			switch parts[1] {
 			case "activityRetentionSec":
 				return kindInt
-			case "offline":
+			case "offline", "agyLocalDb":
 				return kindBool
 			}
 		}

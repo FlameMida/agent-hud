@@ -17,6 +17,7 @@ const (
 	blockedRelaxAgyAutoSyncReason    = "workspace .agent-hud.jsonc cannot re-enable globally disabled quota.agyAutoSync"
 	blockedRelaxUpdateModeReason     = "workspace .agent-hud.jsonc cannot relax global update.mode"
 	blockedRelaxUpdateIntervalReason = "workspace .agent-hud.jsonc cannot shorten global update.checkIntervalHours"
+	blockedRelaxAgyLocalDbReason     = "workspace .agent-hud.jsonc cannot re-enable globally disabled behavior.agyLocalDb"
 )
 
 func updateModeRank(mode string) int {
@@ -34,6 +35,7 @@ type globalNetRestrictions struct {
 	offline                bool
 	pricingDisabled        bool
 	agyDisabled            bool
+	agyLocalDbDisabled     bool
 	updateModeRank         int
 	updateIntervalBaseline int
 }
@@ -48,6 +50,7 @@ func computeNetRestrictions(root, host Profile) globalNetRestrictions {
 		offline:                offline,
 		pricingDisabled:        offline || boolPtrFalse(root.Pricing.AutoRefresh) || boolPtrFalse(host.Pricing.AutoRefresh),
 		agyDisabled:            offline || boolPtrFalse(root.Quota.AgyAutoSync) || boolPtrFalse(host.Quota.AgyAutoSync),
+		agyLocalDbDisabled:     boolPtrFalse(root.Behavior.AgyLocalDb) || boolPtrFalse(host.Behavior.AgyLocalDb),
 		updateModeRank:         modeRank,
 		updateIntervalBaseline: root.UpdateCheckIntervalHoursValue(),
 	}
@@ -135,6 +138,13 @@ func mergeWorkspaceWithRestrictions(global, workspace Profile, hasWorkspaceCusto
 			Reason:     blockedRelaxOfflineReason,
 		})
 	}
+	if restrict.agyLocalDbDisabled && boolPtrTrue(wsCopy.Behavior.AgyLocalDb) {
+		wsCopy.Behavior.AgyLocalDb = nil
+		warnings = append(warnings, SecurityWarning{
+			BlockedKey: keyPrefix + "behavior.agyLocalDb",
+			Reason:     blockedRelaxAgyLocalDbReason,
+		})
+	}
 	if restrict.pricingDisabled && boolPtrTrue(wsCopy.Pricing.AutoRefresh) {
 		wsCopy.Pricing.AutoRefresh = nil
 		warnings = append(warnings, SecurityWarning{
@@ -190,6 +200,7 @@ func mergeWorkspaceWithRestrictions(global, workspace Profile, hasWorkspaceCusto
 				offline:                restrict.offline || boolPtrTrue(existingGlobalHost.Behavior.Offline),
 				pricingDisabled:        restrict.pricingDisabled || boolPtrTrue(existingGlobalHost.Behavior.Offline) || boolPtrFalse(existingGlobalHost.Pricing.AutoRefresh),
 				agyDisabled:            restrict.agyDisabled || boolPtrTrue(existingGlobalHost.Behavior.Offline) || boolPtrFalse(existingGlobalHost.Quota.AgyAutoSync),
+				agyLocalDbDisabled:     restrict.agyLocalDbDisabled || boolPtrFalse(existingGlobalHost.Behavior.AgyLocalDb),
 				updateModeRank:         restrict.updateModeRank,
 				updateIntervalBaseline: restrict.updateIntervalBaseline,
 			}
@@ -202,6 +213,19 @@ func mergeWorkspaceWithRestrictions(global, workspace Profile, hasWorkspaceCusto
 			)
 			warnings = append(warnings, hostWarns...)
 			merged.HostOverrides[h] = &combined
+		}
+	}
+
+	// 5. Monotonic root tightening: when root behavior.agyLocalDb is explicitly false in the
+	// merged profile (e.g., workspace root sets false over global hostOverrides.agy: true),
+	// clamp all merged HostOverrides[*].Behavior.AgyLocalDb to false so display flattening
+	// agrees with ResolveEffectiveAgyLocalDb.
+	if keyPrefix == "" && boolPtrFalse(merged.Behavior.AgyLocalDb) && len(merged.HostOverrides) > 0 {
+		for _, ov := range merged.HostOverrides {
+			if ov != nil {
+				f := false
+				ov.Behavior.AgyLocalDb = &f
+			}
 		}
 	}
 
@@ -356,6 +380,11 @@ func overlayProfileFields(dst *Profile, src Profile) {
 	// Thresholds
 	mergeThresholds(&dst.Thresholds, src.Thresholds)
 
+	// Context
+	if src.Context.BudgetMode != "" {
+		dst.Context.BudgetMode = src.Context.BudgetMode
+	}
+
 	// Cost
 	if src.Cost.Enabled != nil {
 		v := *src.Cost.Enabled
@@ -387,6 +416,10 @@ func overlayProfileFields(dst *Profile, src Profile) {
 	if src.Behavior.Offline != nil {
 		v := *src.Behavior.Offline
 		dst.Behavior.Offline = &v
+	}
+	if src.Behavior.AgyLocalDb != nil {
+		v := *src.Behavior.AgyLocalDb
+		dst.Behavior.AgyLocalDb = &v
 	}
 
 	// Pricing, Quota & Update
@@ -561,6 +594,10 @@ func cloneProfile(p Profile) Profile {
 	if p.Behavior.Offline != nil {
 		v := *p.Behavior.Offline
 		out.Behavior.Offline = &v
+	}
+	if p.Behavior.AgyLocalDb != nil {
+		v := *p.Behavior.AgyLocalDb
+		out.Behavior.AgyLocalDb = &v
 	}
 	if p.Pricing.AutoRefresh != nil {
 		v := *p.Pricing.AutoRefresh

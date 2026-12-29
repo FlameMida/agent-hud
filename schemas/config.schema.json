@@ -14,6 +14,7 @@
     "metrics": { "$ref": "#/$defs/metricsConfig" },
     "theme": { "$ref": "#/$defs/themeSpec" },
     "thresholds": { "$ref": "#/$defs/thresholdsSpec" },
+    "context": { "$ref": "#/$defs/contextSpec" },
     "cost": { "$ref": "#/$defs/costSpec" },
     "behavior": { "$ref": "#/$defs/behaviorSpec" },
     "pricing": { "$ref": "#/$defs/pricingSpec" },
@@ -43,6 +44,7 @@
         "metrics": { "$ref": "#/$defs/metricsConfig" },
         "theme": { "$ref": "#/$defs/themeSpec" },
         "thresholds": { "$ref": "#/$defs/thresholdsSpec" },
+        "context": { "$ref": "#/$defs/contextSpec" },
         "cost": { "$ref": "#/$defs/costSpec" },
         "behavior": { "$ref": "#/$defs/behaviorSpec" },
         "pricing": { "$ref": "#/$defs/pricingSpec" },
@@ -143,6 +145,18 @@
         "memory": { "$ref": "#/$defs/thresholdPair" }
       }
     },
+    "contextSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "budgetMode": {
+          "type": "string",
+          "enum": ["autoCompact", "physical"],
+          "default": "autoCompact",
+          "description": "Context window budget mode: autoCompact (effective auto-compaction budget) or physical (raw physical context window)."
+        }
+      }
+    },
     "costSpec": {
       "type": "object",
       "additionalProperties": false,
@@ -169,6 +183,11 @@
           "type": "boolean",
           "default": false,
           "description": "Disable all background catalog and quota sync network activity (fail-closed; workspace cannot relax global true)."
+        },
+        "agyLocalDb": {
+          "type": "boolean",
+          "default": true,
+          "description": "Allow zero-mutation read-only local SQLite telemetry from Antigravity CLI conversations/*.db (fail-closed; workspace cannot relax global false)."
         }
       }
     },

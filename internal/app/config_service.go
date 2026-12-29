@@ -58,8 +58,11 @@ func (s *ConfigService) Get(cwd, dotPath string) (string, error) {
 	display.Layout.AlignMode = display.EffectiveAlignMode()
 	display.Layout.MinGap = &minGap
 	display.Layout.Path = display.EffectivePathSpec()
+	display.Context.BudgetMode = display.ContextBudgetMode()
 	costEnabled := display.CostEnabled()
 	display.Cost.Enabled = &costEnabled
+	agyLocalDb := display.AgyLocalDbEnabled()
+	display.Behavior.AgyLocalDb = &agyLocalDb
 
 	raw, err := json.MarshalIndent(display, "", "  ")
 	if err != nil {

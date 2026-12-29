@@ -79,32 +79,32 @@
   - `func (p config.Profile) AgyLocalDbEnabled() bool`
   - `func config.ResolveEffectiveAgyLocalDb(global, workspace config.Profile, hostID string, loadErr error) bool`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
 
   1. `internal/domain/config/context_budget_config_test.go`（`TestContextBudgetModeAndAgyLocalDbPolicyTruthTable`）：纯领域测试，覆盖默认值、全局 `false` 阻断工作区放宽并产 `config.SecurityWarning`、工作区根 `false` + 全局 `hostOverrides.agy.behavior.agyLocalDb = true` 均返 `false`、`errors.New("corrupt")` fail-closed、`ValidateAndCoerceSet`/`ValidateUnsetPath`/`DiffProfile` 保显式 `false`；
   2. `internal/adapter/outbound/storage/jsonc/context_budget_jsonc_test.go`（`TestJSONCAgyLocalDbAndBudgetModeNullAliasDuplicateAndSentinels`）：覆盖全局/工作区/`hostOverrides` 含 `{"behavior":{"agyLocalDb":null}}`、`{"context":{"budgetMode":null}}`、`{"context":{"budgetMode":""}}`、ASCII 大小写别名 `{"behavior":{"AgyLocalDb":false}}`、Unicode 简单折叠别名 `{"ho\u017ftOverrides":{"agy":{"behavior":{"agyLocalDb":true}}},"hostOverrides":{"agy":{"behavior":{"agyLocalDb":false}}}}`（含原字面 `hoſtOverrides`）、转义重复键 `{"behavior":{"agyLocalDb":false,"\u0061gyLocalDb":true}}` 及重复 host map 键 `{"hostOverrides":{"agy":{"behavior":{"agyLocalDb":false}},"AGY":{"behavior":{"agyLocalDb":true}}}}` 均报错拒绝；覆盖真实 `port.ErrWorkspaceConfigInvalid`、`port.ErrConfigRecoveredFromUndo` 与缺失 `--config` (`os.ErrNotExist`) 传入 `ResolveEffectiveAgyLocalDb` 均返 `false`；覆盖全新 JSONC 文件落盘显式 `false`；
   3. `internal/adapter/inbound/cli/config_context_telemetry_cli_test.go`（`TestCLIConfigContextBudgetModeAndAgyLocalDbRoundTrip`）：覆盖默认 `config get`、`set`/`unset`/`apply --patch-json`/`--patch-stdin` 往返与非法值非零退出；
   4. `internal/adapter/inbound/tui/studio_context_budget_test.go`（`TestStudioCleanupHostOverridePreservesExplicitAgyLocalDbFalse`）：在 `tui` 包内直测 `StudioModel.cleanupHostOverride("agy")` 保留显式 `hostOverrides.agy.behavior.agyLocalDb = false`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`go test -race -v ./internal/domain/config -run TestContextBudgetModeAndAgyLocalDbPolicyTruthTable && go test -race -v ./internal/adapter/outbound/storage/jsonc -run TestJSONCAgyLocalDbAndBudgetModeNullAliasDuplicateAndSentinels`
   预期：编译/断言失败。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   按文件列表完成配置结构体、单调合并、`ResolveEffectiveAgyLocalDb`、`DiffProfile`、`jsonc` 原始 AST 防空/防别名/防重复键校验、`ConfigService.Get` 默认补填、`classifyConfigFieldKind` 与 `schemas/config.schema.json` 双层注册。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`go test -race -v ./internal/domain/config ./internal/adapter/outbound/storage/jsonc ./internal/adapter/inbound/cli ./internal/adapter/inbound/tui -run 'TestContextBudgetMode|TestJSONCAgyLocalDb|TestCLIConfigContextBudgetMode|TestStudioCleanupHostOverridePreservesExplicitAgyLocalDbFalse' && go vet ./... && go test ./internal -run TestASTArchitectureBoundaries`
   预期：全部通过，AST 守卫绿。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T01): add context.budgetMode, monotonic behavior.agyLocalDb policy, and case/null-safe JSONC AST validation"`
 
-红转绿记录：
+红转绿记录：先行红绿——红：`TestContextBudgetModeAndAgyLocalDbPolicyTruthTable` / `TestJSONCAgyLocalDbAndBudgetModeNullAliasDuplicateAndSentinels` 新符号编译失败，`TestCLIConfigContextBudgetModeAndAgyLocalDbRoundTrip` 断言失败（`default config get context.budgetMode = code=2`）；绿：4 包 52 项测试 + `go vet ./...` + `TestASTArchitectureBoundaries` 全绿。
 
 ---
 

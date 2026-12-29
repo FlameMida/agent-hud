@@ -121,10 +121,16 @@ type CostSpec struct {
 	Source     string  `json:"source,omitempty"` // "" | "auto" | "catalog" | "host"
 }
 
-// BehaviorSpec configures runtime HUD behavior such as transient activity retention and offline mode.
+// ContextSpec configures context window budgeting semantics ("autoCompact" default or "physical").
+type ContextSpec struct {
+	BudgetMode string `json:"budgetMode,omitempty"` // "" (defaults to "autoCompact") | "autoCompact" | "physical"
+}
+
+// BehaviorSpec configures runtime HUD behavior such as transient activity retention, offline mode, and local DB telemetry.
 type BehaviorSpec struct {
 	ActivityRetentionSec *int  `json:"activityRetentionSec,omitempty"`
 	Offline              *bool `json:"offline,omitempty"`
+	AgyLocalDb           *bool `json:"agyLocalDb,omitempty"`
 }
 
 // PricingOverrideSpec configures per-model price overrides (USD/1M) and an independent context window override.
@@ -158,6 +164,8 @@ type UpdateSpec struct {
 }
 
 const (
+	// DefaultContextBudgetMode is the default context window budget mode ("autoCompact").
+	DefaultContextBudgetMode = "autoCompact"
 	// DefaultActivityRetentionSec is the default post-completion transient activity retention window in seconds.
 	DefaultActivityRetentionSec = 5
 	// DefaultPricingRefreshHours is the default background pricing catalog refresh interval in hours.
@@ -214,6 +222,7 @@ type Profile struct {
 	Metrics              MetricsConfig                `json:"metrics,omitempty"`
 	Theme                ThemeSpec                    `json:"theme,omitempty"`
 	Thresholds           ThresholdsSpec               `json:"thresholds,omitempty"`
+	Context              ContextSpec                  `json:"context,omitempty"`
 	Cost                 CostSpec                     `json:"cost,omitempty"`
 	Behavior             BehaviorSpec                 `json:"behavior,omitempty"`
 	Pricing              PricingSpec                  `json:"pricing,omitempty"`
@@ -553,6 +562,24 @@ func (p Profile) ActivityRetentionSecValue() int {
 		return DefaultActivityRetentionSec
 	}
 	return *p.Behavior.ActivityRetentionSec
+}
+
+// ContextBudgetMode returns the effective context budget mode ("autoCompact" or "physical", default "autoCompact").
+func (p Profile) ContextBudgetMode() string {
+	switch strings.TrimSpace(p.Context.BudgetMode) {
+	case "autoCompact", "physical":
+		return strings.TrimSpace(p.Context.BudgetMode)
+	default:
+		return DefaultContextBudgetMode
+	}
+}
+
+// AgyLocalDbEnabled reports whether read-only local Agy conversation DB telemetry is enabled (default true).
+func (p Profile) AgyLocalDbEnabled() bool {
+	if p.Behavior.AgyLocalDb == nil {
+		return true
+	}
+	return *p.Behavior.AgyLocalDb
 }
 
 // OfflineEnabled reports whether offline mode is enabled in this profile (default false).
