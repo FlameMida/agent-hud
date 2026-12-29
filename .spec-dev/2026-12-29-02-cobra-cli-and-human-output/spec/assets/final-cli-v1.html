@@ -499,7 +499,7 @@
               <td><code>main()</code> + <code>detectOSLocale()</code> + <code>cli.Run()</code></td>
               <td><code>cmd/agent-hud/main.go</code><br><code>cmd/agent-hud/locale_{windows,darwin,other}.go</code><br><code>internal/adapter/inbound/cli/root.go</code></td>
               <td>扩展</td>
-              <td>仅非热路径（排除 <code>render</code>/<code>hook</code>/<code>daemon</code>/<code>mcp</code>/精确版本快捷入口）且 POSIX 语言变量全空时探测 OS 语言；<code>cli.Run</code> 与 <code>Runner.Run</code> 双层保持热路径直通与零 Cobra 构造。</td>
+              <td>仅非热路径（排除 <code>render</code>/<code>hook</code>/<code>daemon</code>/<code>mcp</code>/精确版本快捷入口）且全部环境变量均未提供内置可用词典标签（跳过空、<code>auto</code>、<code>C</code>/<code>POSIX</code> 变体及未知标签）时探测 OS 语言；<code>cli.Run</code> 与 <code>Runner.Run</code> 双层保持热路径直通与零 Cobra 构造。</td>
             </tr>
             <tr>
               <td>Cobra 命令树、分组、隐藏项与本地化 Help</td>
