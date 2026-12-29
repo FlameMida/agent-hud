@@ -255,7 +255,8 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 			ResetText: "4d",
 		},
 	}
-	if hostID == "agy" {
+	switch hostID {
+	case "agy":
 		quotas = []hud.QuotaBucket{
 			{
 				ID:        "gemini-5h",
@@ -282,7 +283,7 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 				ResetText: "5d",
 			},
 		}
-	} else if hostID == "pi" {
+	case "pi":
 		quotas = []hud.QuotaBucket{
 			{
 				ID:        "5h",
@@ -297,7 +298,7 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 				ResetText: "5d",
 			},
 		}
-	} else if hostID == "codex" {
+	case "codex":
 		quotas = []hud.QuotaBucket{
 			{
 				ID:        "5h",

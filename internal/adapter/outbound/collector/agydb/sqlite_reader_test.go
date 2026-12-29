@@ -327,15 +327,16 @@ func TestSQLiteWALDiffLiveConnectionResetShrinkRecycleDefaultsPrimaryKeysAndRetr
 		dbPath := filepath.Join(convDir, convID+".db")
 		ls := openLiveSQLite(t, dbPath)
 		ls.exec(t, `
+			PRAGMA auto_vacuum=NONE;
 			PRAGMA page_size=4096;
 			PRAGMA journal_mode=DELETE;
 			CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
 			INSERT INTO gen_metadata VALUES (1, X'1111111111111111');
 		`)
-		// Ensure DB is 8192 bytes (Page 1 schema + Page 2 gen_metadata leaf).
+		// Ensure DB is a multi-page (pageSize=4096) file with data past Page 1.
 		fi0, err := os.Stat(dbPath)
-		if err != nil || fi0.Size() != 8192 {
-			t.Fatalf("expected 8192B DB, got err=%v size=%d", err, fi0.Size())
+		if err != nil || fi0.Size() < 8192 || fi0.Size()%4096 != 0 {
+			t.Fatalf("expected >=8192B page-aligned DB, got err=%v size=%d", err, fi0.Size())
 		}
 		id1, err := ReadFileVersionTag(NewOperationBudget(context.Background()), cliDir, convID)
 		if err != nil {
@@ -547,7 +548,7 @@ func TestSQLiteWALDiffLiveConnectionResetShrinkRecycleDefaultsPrimaryKeysAndRetr
 				ls.exec(t, `DELETE FROM gen_metadata WHERE idx = 999; DELETE FROM steps WHERE idx = 1;`)
 			}
 		})
-		defer setTestBeforePostVerifyHook(prevHook)
+		defer func() { setTestBeforePostVerifyHook(prevHook) }()
 
 		_, sinkAny, err := ScanDatabase(NewOperationBudget(context.Background()), cliDir, convID, func() ScanSink { return &recordingSink{} })
 		if err != nil {
@@ -577,7 +578,7 @@ func TestSQLiteReaderFailClosedParentSwapJournalBudgetAndCancel(t *testing.T) {
 				_ = os.RemoveAll(convDir)
 				_ = os.Symlink(outsideDir, convDir)
 			})
-			defer setTestAfterPinCLIRootHook(prevHook)
+			defer func() { setTestAfterPinCLIRootHook(prevHook) }()
 
 			if _, _, err := ScanDatabase(NewOperationBudget(context.Background()), cliDir, convID, func() ScanSink { return &recordingSink{} }); err == nil {
 				t.Fatalf("ScanDatabase followed symlinked conversations dir after pinning cliDir")
@@ -703,28 +704,45 @@ func TestSQLiteReaderFailClosedParentSwapJournalBudgetAndCancel(t *testing.T) {
 		cliDir, convDir := makeConvLayout(t)
 		convVirt := "conv-virtual"
 		ls := openLiveSQLite(t, filepath.Join(convDir, convVirt+".db"))
-		ls.exec(t, `
-			CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
-			PRAGMA writable_schema=ON;
-			UPDATE sqlite_schema SET rootpage=0, sql='CREATE VIRTUAL TABLE gen_metadata USING fts5(idx, data)' WHERE name='gen_metadata';
-			PRAGMA writable_schema=OFF;
-		`)
+		ls.exec(t, `CREATE VIRTUAL TABLE gen_metadata USING fts5(idx, data);`)
 		if _, _, err := ScanDatabase(NewOperationBudget(context.Background()), cliDir, convVirt, func() ScanSink { return &recordingSink{} }); err == nil {
 			t.Fatalf("ScanDatabase silently ignored CREATE VIRTUAL TABLE gen_metadata (rootpage==0); expected fail-closed error")
 		}
 
 		convBadRoot := "conv-bad-rootpage"
 		ls2 := openLiveSQLite(t, filepath.Join(convDir, convBadRoot+".db"))
-		ls2.exec(t, `
-			CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
-			PRAGMA writable_schema=ON;
-			UPDATE sqlite_schema SET rootpage=99999 WHERE name='gen_metadata';
-			PRAGMA writable_schema=OFF;
-		`)
+		gotRoot := ls2.exec(t, "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);\n"+
+			".dbconfig defensive off\n"+
+			"PRAGMA writable_schema=ON;\n"+
+			"UPDATE sqlite_schema SET rootpage=99999 WHERE name='gen_metadata';\n"+
+			"PRAGMA writable_schema=OFF;\n"+
+			"SELECT rootpage FROM sqlite_schema WHERE name='gen_metadata';")
+		if len(gotRoot) == 0 || strings.TrimSpace(gotRoot[len(gotRoot)-1]) != "99999" {
+			t.Fatalf("failed to mutate rootpage in sqlite_schema: got=%v", gotRoot)
+		}
 		if _, _, err := ScanDatabase(NewOperationBudget(context.Background()), cliDir, convBadRoot, func() ScanSink { return &recordingSink{} }); err == nil {
 			t.Fatalf("ScanDatabase silently ignored out-of-range rootpage on gen_metadata; expected fail-closed error")
 		}
 	})
+
+	// 7. Windows runtime directory junction (FILE_ATTRIBUTE_REPARSE_POINT) fail-closed verification.
+	if runtime.GOOS == "windows" {
+		t.Run("windows_junction_conversations_dir_rejected", func(t *testing.T) {
+			cliDir := t.TempDir()
+			outsideDir := t.TempDir()
+			convID := "conv-junc"
+			ls := openLiveSQLite(t, filepath.Join(outsideDir, convID+".db"))
+			ls.exec(t, `CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB); INSERT INTO gen_metadata VALUES (1, X'01');`)
+			juncPath := filepath.Join(cliDir, "conversations")
+			cmd := exec.Command("cmd", "/c", "mklink", "/J", juncPath, outsideDir)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("mklink /J failed: %v\n%s", err, string(out))
+			}
+			if _, _, err := ScanDatabase(NewOperationBudget(context.Background()), cliDir, convID, func() ScanSink { return &recordingSink{} }); !errors.Is(err, ErrPathEscape) {
+				t.Fatalf("Windows directory junction expected ErrPathEscape, got %v", err)
+			}
+		})
+	}
 }
 
 func FuzzSQLiteWALReader(f *testing.F) {

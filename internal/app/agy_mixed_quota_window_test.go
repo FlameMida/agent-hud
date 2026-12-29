@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -44,11 +45,15 @@ func TestAgyMixedQuotaWindowNormalizerArbitrationToIR(t *testing.T) {
 	svc.SetSessionSnapshotStore(snapStore)
 	svc.SetNowFn(nowFn)
 
+	cwdJSON, err := json.Marshal(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
 	// Real Agy stdin carrying mixed standard + non-standard windows:
 	// gemini-5h (20%), gemini-15h (45%), 3p-25h (15%), gemini-17d (60%, 2d4h reset).
 	raw := []byte(`{
 		"session_id": "agy-mixed-win",
-		"cwd": "` + tmp + `",
+		"cwd": ` + string(cwdJSON) + `,
 		"model": {"id": "gemini-3-pro", "display_name": "Gemini 3 Pro"},
 		"context_window": {"context_window_size": 1000000, "used_tokens": 100000},
 		"quota": {

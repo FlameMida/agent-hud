@@ -206,7 +206,11 @@ func scanOnce(budget *OperationBudget, cliDir, convID string, newSink func() Sca
 	}
 	pageBuf := make([]byte, preSnap.pageSize)
 
-	logicalPages := uint32(preSnap.identity.DBSize / int64(preSnap.pageSize))
+	rawPages := preSnap.identity.DBSize / int64(preSnap.pageSize)
+	if rawPages < 0 || rawPages > math.MaxUint32 {
+		return nil, nil, false, fmt.Errorf("%w: invalid logical page count %d", ErrCorruptDB, rawPages)
+	}
+	logicalPages := uint32(rawPages)
 	if preSnap.identity.HasWAL && preSnap.identity.CommittedDBPages > 0 {
 		logicalPages = preSnap.identity.CommittedDBPages
 	}
@@ -289,7 +293,7 @@ func scanOnce(budget *OperationBudget, cliDir, convID string, newSink func() Sca
 		if err != nil {
 			return err
 		}
-		if !ok || rootPg < 1 || rootPg > int64(reader.logicalPages) {
+		if !ok || rootPg < 1 || rootPg > int64(reader.logicalPages) || rootPg > math.MaxUint32 {
 			return fmt.Errorf("%w: target table %s invalid rootpage %d", ErrCorruptDB, lowerName, rootPg)
 		}
 		tables[lowerName] = schemaEntry{rootPage: uint32(rootPg), schema: ts}
@@ -533,6 +537,9 @@ func (r *logicalDBReader) walkTableBTree(
 		}
 		// Pin a copy of the leaf page ONLY if a cell overflows? No: overflow reads use readOverflowChunk
 		// directly from disk/WAL without touching r.pageBuf, so r.pageBuf stays valid across all cells!
+		if r.usableSize < 480 {
+			return fmt.Errorf("%w: invalid usable page size %d", ErrCorruptDB, r.usableSize)
+		}
 		U := uint64(r.usableSize)
 		X := U - 35
 		M := ((U - 12) * 32 / 255) - 23
@@ -575,11 +582,13 @@ func (r *logicalDBReader) walkTableBTree(
 					localLen = M
 				}
 			}
-			if localLen > uint64(r.usableSize-pos) {
+			availSpace := r.usableSize - pos
+			if availSpace < 0 || localLen > uint64(availSpace) || localLen > math.MaxInt {
 				return fmt.Errorf("%w: local payload %d exceeds usable page space", ErrCorruptDB, localLen)
 			}
-			local := r.pageBuf[pos : pos+int(localLen)]
-			pos += int(localLen)
+			localBytes := int(localLen)
+			local := r.pageBuf[pos : pos+localBytes]
+			pos += localBytes
 
 			var firstOverflow uint32
 			if hasOverflow {
@@ -595,7 +604,7 @@ func (r *logicalDBReader) walkTableBTree(
 				totalSize:     P,
 				firstOverflow: firstOverflow,
 			}
-			if err := onRow(int64(rawRowid), cell); err != nil {
+			if err := onRow(int64(rawRowid), cell); err != nil { //nolint:gosec // SQLite 9-byte rowid varint is signed two's-complement int64.
 				return err
 			}
 		}
@@ -705,10 +714,10 @@ func (c *cellPayload) readInto(off uint64, dst []byte) error {
 	curOff := off
 
 	if curOff < localLen {
-		avail := int(localLen - curOff)
+		delta := localLen - curOff
 		take := len(dst)
-		if avail < take {
-			take = avail
+		if delta < uint64(take) {
+			take = int(delta) //nolint:gosec // Bounded strictly below len(dst) (positive int).
 		}
 		copy(dst[:take], c.local[curOff:curOff+uint64(take)])
 		written += take

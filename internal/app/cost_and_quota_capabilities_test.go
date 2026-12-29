@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -140,13 +141,6 @@ func (s *spyCostStateStoreT02) Prune(now time.Time) error {
 func (s *spyCostStateStoreT02) totalCalls() int64 {
 	return s.loadCalls.Load() + s.saveCalls.Load() + s.appendOutboxCalls.Load() + s.ackOutboxCalls.Load() + s.pruneCalls.Load()
 }
-func (s *spyCostStateStoreT02) reset() {
-	s.loadCalls.Store(0)
-	s.saveCalls.Store(0)
-	s.appendOutboxCalls.Store(0)
-	s.ackOutboxCalls.Store(0)
-	s.pruneCalls.Store(0)
-}
 
 var _ port.CostStateStore = (*spyCostStateStoreT02)(nil)
 
@@ -213,19 +207,21 @@ func (s *spyLedgerStoreT02) totalCalls() int64 {
 		s.previewOutboxBatchCalls.Load() +
 		s.previewSummaryCalls.Load()
 }
-func (s *spyLedgerStoreT02) reset() {
-	s.recordAndSummarizeCalls.Store(0)
-	s.flushCalls.Store(0)
-	s.summarizeCalls.Store(0)
-	s.applyOutboxBatchCalls.Store(0)
-	s.recordSessionCostCalls.Store(0)
-	s.previewSessionCostCalls.Store(0)
-	s.flushWithContextCalls.Store(0)
-	s.previewOutboxBatchCalls.Store(0)
-	s.previewSummaryCalls.Store(0)
-}
 
 var _ port.VersionedLedgerStore = (*spyLedgerStoreT02)(nil)
+
+func shortDaemonTestSockDir(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return t.TempDir()
+	}
+	d, err := os.MkdirTemp("/tmp", "ahud-t02-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(d) })
+	return d
+}
 
 type staticCfgStoreT02 struct {
 	prof config.Profile
@@ -866,12 +862,8 @@ func TestPiSameLeafSameRevDifferentLeafTriggersAuthoritativeResync(t *testing.T)
 			svc.SetCostResolver(resolver)
 			svc.SetNowFn(func() time.Time { return now })
 
-			// Spin up real daemon.Server over short /tmp Unix socket (macOS sun_path < 104B) to test full wire JSON contract
-			sockDir, err := os.MkdirTemp("/tmp", "ahud-t02-*")
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+			// Spin up real daemon.Server over short /tmp Unix socket (macOS sun_path < 104B) or TempDir on Windows
+			sockDir := shortDaemonTestSockDir(t)
 			sockPath := filepath.Join(sockDir, "d.sock")
 			srv := daemon.NewServer(daemon.ServerConfig{
 				SocketPath:  sockPath,
@@ -1004,11 +996,7 @@ func TestCostEnabledTrueAndPiAuthoritativeRule3ResyncRecovery(t *testing.T) {
 		svc.SetCostResolver(resolver)
 		svc.SetNowFn(func() time.Time { return now })
 
-		sockDir, err := os.MkdirTemp("/tmp", "ahud-t02-*")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sockDir := shortDaemonTestSockDir(t)
 		sockPath := filepath.Join(sockDir, "h.sock")
 		srv := daemon.NewServer(daemon.ServerConfig{
 			SocketPath:  sockPath,

@@ -151,7 +151,8 @@ func skipProtoField(data []byte, pos int, wireType uint64) (int, error) {
 			return pos, fmt.Errorf("%w: truncated length prefix", errInvalidProto)
 		}
 		pos += n
-		if l > uint64(len(data)-pos) || l > uint64(MaxSingleBlobBytes) {
+		rem := len(data) - pos
+		if rem < 0 || l > uint64(rem) || l > uint64(MaxSingleBlobBytes) {
 			return pos, fmt.Errorf("%w: length-delimited field out of bounds", errInvalidProto)
 		}
 		return pos + int(l), nil
@@ -179,7 +180,8 @@ func readProtoBytes(data []byte, pos int) ([]byte, int, error) {
 		return nil, pos, fmt.Errorf("%w: invalid length varint", errInvalidProto)
 	}
 	pos += n
-	if l > uint64(len(data)-pos) || l > uint64(MaxSingleBlobBytes) {
+	rem := len(data) - pos
+	if rem < 0 || l > uint64(rem) || l > uint64(MaxSingleBlobBytes) {
 		return nil, pos, fmt.Errorf("%w: bytes length %d exceeds buffer %d", errInvalidProto, l, len(data)-pos)
 	}
 	return data[pos : pos+int(l)], pos + int(l), nil
@@ -863,7 +865,7 @@ func decodeDuration(budget *OperationBudget, data []byte, depth int, dst *protoD
 				return err
 			}
 			pos = npos
-			dst.seconds = int64(v)
+			dst.seconds = int64(v) //nolint:gosec // Protobuf int64 wire encoding uses two's-complement 64-bit varint.
 		case 2:
 			if wt != 0 {
 				return fmt.Errorf("%w: duration nanos wrong wire type", errInvalidProto)
@@ -873,7 +875,7 @@ func decodeDuration(budget *OperationBudget, data []byte, depth int, dst *protoD
 				return err
 			}
 			pos = npos
-			iv := int64(v)
+			iv := int64(v) //nolint:gosec // Protobuf int32 wire encoding uses sign-extended two's-complement 64-bit varint.
 			if iv < math.MinInt32 || iv > math.MaxInt32 {
 				return fmt.Errorf("%w: duration nanos int32 overflow", errInvalidProto)
 			}

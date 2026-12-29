@@ -130,7 +130,8 @@ func makeMatrixState(billing, mode string) hud.CanonicalState {
 		Env:         &hud.EnvInfo{SandboxKnown: false, RuleFiles: 2, HookCount: 1},
 	}
 
-	if billing == "sub_dual" {
+	switch billing {
+	case "sub_dual":
 		st.HostID = "agy"
 		st.Model = hud.ModelInfo{DisplayName: "Gemini 3 Pro", Effort: "xhigh"}
 		st.Env = &hud.EnvInfo{SandboxKnown: true, SandboxOn: true, RuleFiles: 2, HookCount: 1}
@@ -140,7 +141,7 @@ func makeMatrixState(billing, mode string) hud.CanonicalState {
 			{ID: "3p-5h", Ratio: hud.MetricRatio{UsedPct: 12, HasPct: true}, ResetText: "3h15m"},
 			{ID: "3p-weekly", Ratio: hud.MetricRatio{UsedPct: 24, HasPct: true}, ResetText: "5d"},
 		}
-	} else if billing == "sub_single" {
+	case "sub_single":
 		st.Quotas = []hud.QuotaBucket{
 			{ID: "5h", Ratio: hud.MetricRatio{UsedPct: 75, HasPct: true}, ResetText: "1h42m"},
 			{ID: "7d", Ratio: hud.MetricRatio{UsedPct: 31, HasPct: true}, ResetText: "4d"},

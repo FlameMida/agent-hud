@@ -323,7 +323,7 @@ func isSafeModelPrefixSeg(seg string) bool {
 	}
 	for i := 0; i < len(seg); i++ {
 		c := seg[i]
-		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+		if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' && c != '-' {
 			return false
 		}
 	}
@@ -643,8 +643,8 @@ func isCleanSafeToolCallID(norm string) bool {
 		return false
 	}
 	for _, r := range norm {
-		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
-			r == '.' || r == '_' || r == ':' || r == '-') {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') &&
+			r != '.' && r != '_' && r != ':' && r != '-' {
 			return false
 		}
 	}

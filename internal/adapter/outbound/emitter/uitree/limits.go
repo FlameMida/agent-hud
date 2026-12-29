@@ -852,21 +852,6 @@ func firstTextProps(el *element) *textProps {
 	return nil
 }
 
-func findLastSurvivingRow(root *element) *element {
-	if root == nil {
-		return nil
-	}
-	if root.Role == roleRoot || root.Type == "col" {
-		for i := len(root.Children) - 1; i >= 0; i-- {
-			if sub := root.Children[i].elem; sub != nil && len(sub.Children) > 0 {
-				return sub
-			}
-		}
-		return nil
-	}
-	return root
-}
-
 func findLastTextLeaf(el *element) *string {
 	if el == nil {
 		return nil
@@ -1026,11 +1011,6 @@ func capLeafBytes(root *element, budget int, ellipsis string) {
 		}
 	}
 	stripOrphanSeparators(root)
-}
-
-func dropLastLeafOrRow(el *element) bool {
-	ok, _ := dropLowestPriorityUnit(el)
-	return ok
 }
 
 func dropLowestPriorityUnit(el *element) (bool, *element) {

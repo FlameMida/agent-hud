@@ -1154,7 +1154,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 						}
 					}
 				}
-				if rErr != nil {
+				if rErr != nil || !cfgDigestValid {
 					agyLocalDbAllowed = false
 				} else {
 					profile = reloaded
@@ -1185,8 +1185,6 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 	// Enforce post-revalidation agyLocalDb publication decision across both ordinary and prepared renders.
 	if !agyLocalDbAllowed {
 		state.AgyDB = nil
-		agyStaging = nil
-		agyDeferredSWR = nil
 	} else {
 		if agyStaging != nil {
 			agyStSnap := agyStaging
@@ -2188,10 +2186,6 @@ func shouldConditionallyRunTranscript(
 		}
 	}
 	return false
-}
-
-func collectActiveSegments(rows []config.RowSpec) map[string]struct{} {
-	return config.ActiveSegmentCapabilities(rows)
 }
 
 func hasSegmentOverlap(required []string, active map[string]struct{}) bool {

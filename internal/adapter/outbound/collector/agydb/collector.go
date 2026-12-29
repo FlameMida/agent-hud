@@ -642,9 +642,10 @@ func buildAgyDBTelemetry(summary *ScanSummary, sink *agyTelemetrySink) (*hud.Agy
 		tel.IsOrchestrator = true
 		tel.PlannerLimit = modelEnumLimits[lastPlanEnum]
 		tel.ExecutorLimit = modelEnumLimits[lastExecEnum]
-		if latest.ModelEnum == lastPlanEnum {
+		switch latest.ModelEnum {
+		case lastPlanEnum:
 			tel.ActiveRole = "planner"
-		} else if latest.ModelEnum == lastExecEnum {
+		case lastExecEnum:
 			tel.ActiveRole = "executor"
 		}
 		if tel.PlannerLimit > 0 && tel.ExecutorLimit > 0 {

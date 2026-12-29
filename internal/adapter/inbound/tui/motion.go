@@ -113,14 +113,15 @@ func (a LoadAnimator) BuildStateOverride(hostID string, width int) *hud.Canonica
 		{ID: "5h", Label: "5h", Ratio: hud.MetricRatio{UsedPct: quotaPct, HasPct: true}, ResetText: "1h42m"},
 		{ID: "7d", Label: "7d", Ratio: hud.MetricRatio{UsedPct: 31 + wave*20, HasPct: true}, ResetText: "4d"},
 	}
-	if hostID == "agy" {
+	switch hostID {
+	case "agy":
 		quotas = []hud.QuotaBucket{
 			{ID: "gemini-5h", Label: "gemini-5h", Ratio: hud.MetricRatio{UsedPct: quotaPct, HasPct: true}, ResetText: "1h47m"},
 			{ID: "gemini-weekly", Label: "gemini-weekly", Ratio: hud.MetricRatio{UsedPct: 55 + wave*35, HasPct: true}, ResetText: "4d"},
 			{ID: "3p-5h", Label: "3p-5h", Ratio: hud.MetricRatio{UsedPct: 12 + wave*25, HasPct: true}, ResetText: "3h15m"},
 			{ID: "3p-weekly", Label: "3p-weekly", Ratio: hud.MetricRatio{UsedPct: 24 + wave*30, HasPct: true}, ResetText: "5d"},
 		}
-	} else if hostID == "codex" {
+	case "codex":
 		quotas[1].ResetText = "2d4h"
 	}
 

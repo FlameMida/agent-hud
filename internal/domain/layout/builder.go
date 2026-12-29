@@ -747,11 +747,6 @@ func buildDualQuotaRowsConverged(
 	return pRow, pOK, sRow, sOK
 }
 
-func buildSingleRow(rs config.RowSpec, baseRC renderCtx, contentWidth int, alignMode string, minGap int, ellipsis string) (RowNode, bool) {
-	row, _, ok := buildSingleRowWithDiag(rs, baseRC, contentWidth, alignMode, minGap, ellipsis)
-	return row, ok
-}
-
 func buildSingleRowWithDiag(rs config.RowSpec, baseRC renderCtx, contentWidth int, alignMode string, minGap int, ellipsis string) (RowNode, bool, bool) {
 	ds := degradeState{
 		rowMinGap: minGap,

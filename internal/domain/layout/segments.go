@@ -751,11 +751,6 @@ func renderQuotaBuckets(segID string, buckets []hud.QuotaBucket, rc renderCtx) (
 	return SegmentNode{ID: segID, Spans: spans}, true
 }
 
-func quotaFamilyAndWindow(q hud.QuotaBucket, rc renderCtx) (family string, window string) {
-	fam, _, win := classifyQuotaBucket(q, rc)
-	return fam, win
-}
-
 func groupQuotasByFamily(in []hud.QuotaBucket, rc renderCtx) []hud.QuotaBucket {
 	fams := splitQuotaFamilies(in, rc)
 	if len(fams) <= 1 {

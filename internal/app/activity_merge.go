@@ -11,7 +11,7 @@ import (
 
 const (
 	hookWatermarkSlackMs int64 = 5000
-	maxMergedMCPServers        = 16
+	maxMergedMCPServers  int   = 16
 )
 
 func extractMCPServerFromChipName(name string, isMCP bool, cat string) string {

@@ -668,11 +668,6 @@ func modelUsageMapsEqual(a, b map[string]hud.ModelTokenUsage) bool {
 	return true
 }
 
-// applyCommitToLedgerV2 applies a single LedgerOutboxCommit onto p using exact fixed-point int64 nanoUSD arithmetic.
-func applyCommitToLedgerV2(p *ledgerV2Payload, c port.LedgerOutboxCommit, now time.Time, verifier port.PricingPolicyVerifier) applyOutcome {
-	return applyCommitToLedgerV2WithContext(p, c, now, verifier, false)
-}
-
 func applyCommitToLedgerV2WithContext(p *ledgerV2Payload, c port.LedgerOutboxCommit, now time.Time, verifier port.PricingPolicyVerifier, hasLaterCurrentConfig bool) applyOutcome {
 	ensureLedgerV2Maps(p)
 	if c.SessionID == "" {

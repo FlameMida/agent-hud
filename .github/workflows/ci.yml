@@ -91,6 +91,11 @@ jobs:
           echo "### Go Coverage (${{ matrix.label }})" >> "$GITHUB_STEP_SUMMARY"
           echo "\`${SUMMARY}\`" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Install sqlite3 CLI (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: choco install -y sqlite --no-progress
+
       - name: Run Go tests (static CGO_ENABLED=0)
         if: "!matrix.race || matrix.primary"
         shell: bash

@@ -367,9 +367,10 @@ func parseCreateTableDDL(ddl string) (*tableSchema, error) {
 func findMatchingRParen(toks []sqlToken, openIdx int) (int, error) {
 	depth := 0
 	for i := openIdx; i < len(toks); i++ {
-		if toks[i].kind == tokLParen {
+		switch toks[i].kind {
+		case tokLParen:
 			depth++
-		} else if toks[i].kind == tokRParen {
+		case tokRParen:
 			depth--
 			if depth == 0 {
 				return i, nil
