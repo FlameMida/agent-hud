@@ -160,3 +160,100 @@ func TestContextMetricUsedUnknownAndPctOnlyFormats(t *testing.T) {
 		t.Errorf("explicit zero (both) = %q, want %q", got, "░░░░░░░░░░ 0% 0/200k")
 	}
 }
+
+func TestFormatCompactCountBinaryMAndEstimatedIR(t *testing.T) {
+	// 1. Exact binary-power capacities 1 MiB and 2 MiB format as 1M / 2M while decimal values stay intact.
+	for _, tc := range []struct {
+		in   int64
+		want string
+	}{
+		{1_048_576, "1M"},
+		{2_097_152, "2M"},
+		{2_100_000, "2.1M"},
+		{512_000, "512k"},
+		{61_400, "61.4k"},
+	} {
+		if got := layout.FormatCompactCount(tc.in); got != tc.want {
+			t.Errorf("FormatCompactCount(%d) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// 2. Estimated MetricRatio prefixes "~" on both percent and numerator, never on unknownState.
+	est := hud.MetricRatio{
+		Used:      61_400,
+		Limit:     512_000,
+		HasLimit:  true,
+		UsedPct:   12.0,
+		HasPct:    true,
+		Estimated: true,
+	}
+	barBoth := config.MetricDisplaySpec{ValueFormat: "both", BarStyle: "bar", BarWidth: 8, NarrowBarWidth: 5}
+	if got := layout.FormatMetric(est, barBoth, false, false).String(); got != "█░░░░░░░ ~12% ~61.4k/512k" {
+		t.Errorf("estimated both wide = %q, want %q", got, "█░░░░░░░ ~12% ~61.4k/512k")
+	}
+	if got := layout.FormatMetric(est, barBoth, true, false).String(); got != "█░░░░ ~12%" {
+		t.Errorf("estimated both omitExtra = %q, want %q", got, "█░░░░ ~12%")
+	}
+	unknownEst := hud.MetricRatio{UsedUnknown: true, Estimated: true}
+	if got := layout.FormatMetric(unknownEst, barBoth, false, false).String(); got != "░░░░░░░░ ?" {
+		t.Errorf("unknown estimated should not prefix tilde: got %q, want %q", got, "░░░░░░░░ ?")
+	}
+
+	// 3. Pure-domain Builder.Build LayoutIR across wide (120), ordinary narrow (80), and tiny (64).
+	b := layout.NewBuilder(nil)
+	prof, err := config.PresetProfile("minimal")
+	if err != nil {
+		t.Fatalf("PresetProfile(minimal): %v", err)
+	}
+	baseState := hud.CanonicalState{
+		HostID:  "agy",
+		Model:   hud.ModelInfo{ID: "gemini-4-neon", DisplayName: "Gemini 4 Neon"},
+		Context: est,
+		Workspace: hud.WorkspaceInfo{
+			CWD:         "/workspace/demo",
+			ProjectName: "demo",
+		},
+	}
+
+	extractCtxText := func(ir layout.LayoutIR) string {
+		for _, r := range ir.Rows {
+			for _, seg := range append(append([]layout.SegmentNode(nil), r.Left...), r.Right...) {
+				if seg.ID == "context" {
+					var sb string
+					for _, sp := range seg.Spans {
+						sb += sp.Text
+					}
+					return sb
+				}
+			}
+		}
+		return ""
+	}
+
+	// Wide 120 cols: keeps ~12% ~61.4k/512k.
+	stWide := baseState
+	stWide.WidthBudget = 120
+	irWide := b.Build(stWide, prof, 120)
+	ctxWide := extractCtxText(irWide)
+	if ctxWide != "ctx █░░░░░░░ ~12% ~61.4k/512k" {
+		t.Errorf("wide 120 ctx = %q, want %q", ctxWide, "ctx █░░░░░░░ ~12% ~61.4k/512k")
+	}
+
+	// Ordinary narrow 80 cols with ample space: preserves fraction ~12% ~61.4k/512k!
+	stNarrow := baseState
+	stNarrow.WidthBudget = 80
+	irNarrow := b.Build(stNarrow, prof, 80)
+	ctxNarrow := extractCtxText(irNarrow)
+	if ctxNarrow != "ctx █░░░░ ~12% ~61.4k/512k" {
+		t.Errorf("narrow 80 ctx = %q, want %q", ctxNarrow, "ctx █░░░░ ~12% ~61.4k/512k")
+	}
+
+	// Tiny 64 cols: strips fraction to ~12%.
+	stTiny := baseState
+	stTiny.WidthBudget = 64
+	irTiny := b.Build(stTiny, prof, 64)
+	ctxTiny := extractCtxText(irTiny)
+	if ctxTiny != "ctx ░░░░ ~12%" && ctxTiny != "ctx █░░░ ~12%" && ctxTiny != "ctx ~12%" {
+		t.Errorf("tiny 64 ctx = %q, want stripped ~12%% without fraction", ctxTiny)
+	}
+}

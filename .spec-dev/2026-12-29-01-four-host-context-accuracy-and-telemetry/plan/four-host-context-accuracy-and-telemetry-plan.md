@@ -129,7 +129,7 @@
   - `func hud.ReconcileContextBudget(in hud.ContextReconcileInput) (hud.MetricRatio, hud.ContextDiagnostics)`
   - `func hud.CloneContextDiagnostics(in *hud.ContextDiagnostics) *hud.ContextDiagnostics`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
 
   1. `internal/domain/hud/context_budget_test.go`：
      - `TestParseAgyAutoCompactOverrideExactBigIntAndRejectOutOfRange`：覆盖 `"75.5%"`/`"0.5m"`/`" 800K "`/`"700000"` 及全部非法/越界输入；
@@ -137,25 +137,25 @@
   2. `internal/domain/layout/metric_test.go`（`TestFormatCompactCountBinaryMAndEstimatedIR`）：纯领域验证 `1_048_576 → "1M"`、`2_097_152 → "2M"`、`2_100_000 → "2.1M"` 与 `Builder.Build` 在宽/普通窄/L4/极窄生成的 `LayoutIR` 文本与宽度；
   3. `internal/adapter/outbound/emitter/uitree/context_estimate_parity_test.go`（`TestDualEmittersEstimatedContextZeroOverflow`）：经 ANSI 与 Codex `UiTree` 双发射器验证 120 列、80 列普通窄屏（保留 `~12% ~61.4k/512k`）、L4 `stripDetails`（`~12%`）与 64 列极窄屏（`~12%`）在 4 套内置预设下 0 超宽、0 折行、0 尾随空格且阈值色一致。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`go test -race -v ./internal/domain/hud -run 'TestParseAgyAutoCompactOverride|TestReconcileContextBudget' && go test -race -v ./internal/domain/layout -run TestFormatCompactCountBinaryMAndEstimatedIR && go test -race -v ./internal/adapter/outbound/emitter/uitree -run TestDualEmittersEstimatedContextZeroOverflow`
   预期：编译/断言失败。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   完成 `state.go`、`context_budget.go`（零 IO 纯函数）与 `layout/metric.go`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`go test -race -v ./internal/domain/hud ./internal/domain/layout ./internal/adapter/outbound/emitter/... && go vet ./... && go test ./internal -run TestASTArchitectureBoundaries`
   预期：全部通过，AST 守卫绿。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T02): freeze domain context models, physical/effective reconciler, and 1M/2M ~ formatting"`
 
-红转绿记录：
+红转绿记录：先行红绿——红：`hud`/`layout`/`uitree` 3 包新领域符号与 `MetricRatio.Estimated` 编译失败；绿：4 包 231 项测试 + `go vet ./...` + `TestASTArchitectureBoundaries` 全绿。
 
 ---
 
