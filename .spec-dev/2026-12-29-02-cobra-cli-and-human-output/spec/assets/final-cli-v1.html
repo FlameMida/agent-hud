@@ -601,8 +601,10 @@
   <span class="t-cyan">    --config string</span>    指定配置文件路径
   <span class="t-cyan">    --cwd string</span>       指定工作区目录以解析项目配置策略
   <span class="t-cyan">    --json</span>             输出结构化 JSON（供脚本与 Agent 解析）
-  <span class="t-cyan">    --verbose</span>          展开全部后续同步步骤明细（含跳过项）
-  <span class="t-cyan">-h, --help</span>             显示帮助信息`,
+  <span class="t-cyan">-h, --help</span>             显示帮助信息
+
+<span class="t-accent">全局参数</span>
+  <span class="t-cyan">    --verbose</span>          展开完整执行明细（包含已跳过的步骤）`,
 
       help_config: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config --help</span>
 打开全屏可视化配置工作室（TTY），或使用子命令无损读写 JSONC 配置。
@@ -626,7 +628,11 @@
 <span class="t-accent">参数</span>
   <span class="t-cyan">    --project</span>          操作当前工作区 .agent-hud.jsonc
   <span class="t-cyan">    --wizard</span>           改为启动 5 步初始化向导
-  <span class="t-cyan">    --no-modify-path</span>   配合 --wizard 跳过自动配置 PATH`,
+  <span class="t-cyan">    --no-modify-path</span>   配合 --wizard 跳过自动配置 PATH
+  <span class="t-cyan">-h, --help</span>             显示帮助信息
+
+<span class="t-accent">全局参数</span>
+  <span class="t-cyan">    --verbose</span>          展开完整执行明细（包含已跳过的步骤）`,
 
       help_err: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --bogus</span>
 <span class="t-crit">✗ 参数错误：</span>未知参数 --bogus
@@ -845,8 +851,10 @@ Check for and install verified agent-hud releases from official GitHub checksums
   <span class="t-cyan">    --config string</span>    Explicit configuration file path
   <span class="t-cyan">    --cwd string</span>       Workspace directory for project config policy
   <span class="t-cyan">    --json</span>             Output structured JSON
-  <span class="t-cyan">    --verbose</span>          Show full post-update reconciliation details
-  <span class="t-cyan">-h, --help</span>             Show help information`,
+  <span class="t-cyan">-h, --help</span>             Show help information
+
+<span class="t-accent">Global Flags</span>
+  <span class="t-cyan">    --verbose</span>          Show full step details including skipped items`,
 
       help_config: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config --help</span>
 Open interactive Config Studio (TTY), or manage lossless JSONC configuration via subcommands.
@@ -870,7 +878,11 @@ Open interactive Config Studio (TTY), or manage lossless JSONC configuration via
 <span class="t-accent">Flags</span>
   <span class="t-cyan">    --project</span>          Target workspace .agent-hud.jsonc
   <span class="t-cyan">    --wizard</span>           Launch the 5-step setup wizard instead
-  <span class="t-cyan">    --no-modify-path</span>   Skip PATH modification (requires --wizard)`,
+  <span class="t-cyan">    --no-modify-path</span>   Skip PATH modification (requires --wizard)
+  <span class="t-cyan">-h, --help</span>             Show help information
+
+<span class="t-accent">Global Flags</span>
+  <span class="t-cyan">    --verbose</span>          Show full step details including skipped items`,
 
       help_err: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --bogus</span>
 <span class="t-crit">✗ Invalid arguments:</span> unknown flag: --bogus
@@ -1083,14 +1095,25 @@ Open interactive Config Studio (TTY), or manage lossless JSONC configuration via
   <span class="t-cyan">    --config string</span>    設定ファイルパスを明示指定
   <span class="t-cyan">    --cwd string</span>       ワークスペースディレクトリを指定
   <span class="t-cyan">    --json</span>             構造化 JSON を出力
-  <span class="t-cyan">    --verbose</span>          スキップ項目を含む詳細を表示
-  <span class="t-cyan">-h, --help</span>             ヘルプを表示`,
+  <span class="t-cyan">-h, --help</span>             ヘルプを表示
+
+<span class="t-accent">グローバルフラグ</span>
+  <span class="t-cyan">    --verbose</span>          スキップ項目を含む詳細を表示`,
 
       help_config: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config --help</span>
 Config Studio（TTY）を起動、またはサブコマンドで JSONC 設定を操作します。
 
 <span class="t-accent">サブコマンド</span>
-  <span class="t-cyan">inspect</span> / <span class="t-cyan">apply</span> / <span class="t-cyan">themes</span> / <span class="t-cyan">preview</span> / <span class="t-cyan">get</span> / <span class="t-cyan">set</span> / <span class="t-cyan">unset</span> / <span class="t-cyan">undo</span> / <span class="t-cyan">reset</span> / <span class="t-cyan">schema</span>`,
+  <span class="t-cyan">inspect</span> / <span class="t-cyan">apply</span> / <span class="t-cyan">themes</span> / <span class="t-cyan">preview</span> / <span class="t-cyan">get</span> / <span class="t-cyan">set</span> / <span class="t-cyan">unset</span> / <span class="t-cyan">undo</span> / <span class="t-cyan">reset</span> / <span class="t-cyan">schema</span>
+
+<span class="t-accent">フラグ</span>
+  <span class="t-cyan">    --project</span>          ワークスペースの .agent-hud.jsonc を対象にする
+  <span class="t-cyan">    --wizard</span>           5 ステップのセットアップウィザードを起動
+  <span class="t-cyan">    --no-modify-path</span>   --wizard 実行時に PATH の自動設定をスキップ
+  <span class="t-cyan">-h, --help</span>             ヘルプを表示
+
+<span class="t-accent">グローバルフラグ</span>
+  <span class="t-cyan">    --verbose</span>          スキップ項目を含む詳細を表示`,
 
       help_err: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --bogus</span>
 <span class="t-crit">✗ 引数エラー:</span> 不明なフラグ --bogus
