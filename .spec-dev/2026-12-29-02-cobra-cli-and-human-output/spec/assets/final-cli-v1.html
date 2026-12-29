@@ -359,10 +359,10 @@
       </div>
       <div class="card">
         <div class="card-head">
-          <h3 class="card-title">已是最新 / 检查更新 / 同版重装 / 离线跳过</h3>
+          <h3 class="card-title">已是最新 / 检查更新 / 强制覆写 / 离线跳过</h3>
           <span class="badge ok">exit 0</span>
         </div>
-        <p class="card-desc">区分 <code>up_to_date</code>、<code>update_available</code>、同版重装（<code>PreviousVersion == CurrentVersion</code>）与离线策略跳过。</p>
+        <p class="card-desc">区分 <code>up_to_date</code>、<code>update_available</code>、<code>--force</code> 越过 <code>update.mode=off</code> 检查/升级与离线策略跳过；若防御性遇到缺失旧版本或同版报告亦安全渲染。</p>
         <div class="term-win">
           <div class="term-bar"><span><span class="dots"><i class="r"></i><i class="y"></i><i class="g"></i></span>update variants</span><span>All Non-Error Actions</span></div>
           <pre class="term" data-key="upd_variants"></pre>
@@ -391,9 +391,9 @@
       <div class="card">
         <div class="card-head">
           <h3 class="card-title">doctor 混合告警态（更新可用 + Daemon 落后）</h3>
-          <span class="badge warn">exit 1</span>
+          <span class="badge warn">exit 0 · 非阻塞告警</span>
         </div>
-        <p class="card-desc">一眼定位异常项与对应修复命令，未安装的宿主不刷屏。</p>
+        <p class="card-desc">配置有效且渲染冒烟通过时即使存在更新/Daemon 告警仍退出 <code>0</code>（仅配置损坏或冒烟失败退出 <code>1</code>）；一眼定位异常项与对应修复命令，未检测宿主不刷屏。</p>
         <div class="term-win">
           <div class="term-bar"><span><span class="dots"><i class="r"></i><i class="y"></i><i class="g"></i></span>agent-hud doctor</span><span>Issues Found</span></div>
           <pre class="term" data-key="doc_warn"></pre>
@@ -451,7 +451,7 @@
       </div>
       <div class="card">
         <div class="card-head">
-          <h3 class="card-title">config inspect / apply / themes / undo</h3>
+          <h3 class="card-title">config inspect / apply (--dry-run) / themes / undo</h3>
           <span class="badge ok">配置子命令</span>
         </div>
         <div class="term-win">
@@ -499,21 +499,21 @@
               <td><code>main()</code> + <code>detectOSLocale()</code> + <code>cli.Run()</code></td>
               <td><code>cmd/agent-hud/main.go</code><br><code>cmd/agent-hud/locale_{windows,darwin,other}.go</code><br><code>internal/adapter/inbound/cli/root.go</code></td>
               <td>扩展</td>
-              <td>仅非热路径且 POSIX 语言变量为空时探测 OS 语言；<code>render</code>/<code>hook</code>/<code>daemon</code>/<code>mcp</code> 保持热路径直通与 AST 守卫。</td>
+              <td>仅非热路径（排除 <code>render</code>/<code>hook</code>/<code>daemon</code>/<code>mcp</code>/精确版本快捷入口）且 POSIX 语言变量全空时探测 OS 语言；<code>cli.Run</code> 与 <code>Runner.Run</code> 双层保持热路径直通与零 Cobra 构造。</td>
             </tr>
             <tr>
-              <td>Cobra 命令树、分组、隐藏项与本地化 Help 模板</td>
-              <td><code>newRootCmd(r, env, locale)</code> + 各命令独立文件（无 <code>init()</code>）</td>
-              <td><code>internal/adapter/inbound/cli/cobra_root.go</code><br><code>internal/adapter/inbound/cli/*_cmd.go</code></td>
+              <td>Cobra 命令树、分组、隐藏项与本地化 Help</td>
+              <td><code>newRootCmd(r, cfg)</code> + 独立子命令文件（零 <code>init()</code>）</td>
+              <td><code>internal/adapter/inbound/cli/cobra_root.go</code><br><code>internal/adapter/inbound/cli/cobra_help.go</code><br><code>internal/adapter/inbound/cli/cobra_commands.go</code><br><code>internal/adapter/inbound/cli/{update,init,uninstall,path,config_lifecycle}_cmd.go</code><br><code>internal/adapter/inbound/cli/sync.go</code></td>
               <td>新增/重构</td>
-              <td>注册 <code>core</code>/<code>lifecycle</code> 分组；<code>SilenceUsage: true</code> + <code>SilenceErrors: true</code>；兼容根级 <code>-p</code>；隐藏内部命令与内部 flag；本地化 Usage/Help 模板与公开 flag 描述；附带 <code>completion</code> 命令。</td>
+              <td>注册 <code>core</code>/<code>lifecycle</code> 分组；<code>SilenceUsage: true</code> + <code>SilenceErrors: true</code>；进入 Cobra 前规范化根级 <code>-p</code>/<code>--popup</code> 转发 <code>inspect</code> 并保住子参数；全局持久 <code>--verbose</code>；隐藏内部 flag；<code>SetHelpCommand</code> 与全量 5 语 Help/Usage/Flag；内置 <code>completion</code>。</td>
             </tr>
             <tr>
               <td>统一 CLI 人类输出 Presenter</td>
-              <td><code>cliPresenter</code>（TTY/<code>NO_COLOR</code> 检测、语义图标、Lip Gloss 样式、skipped 折叠、<code>--verbose</code> 开关、凭据/路径脱敏）</td>
-              <td><code>internal/adapter/inbound/cli/presenter.go</code><br><code>internal/adapter/inbound/cli/presenter_*.go</code></td>
+              <td><code>cliPresenter</code>（按 <code>stdout</code>/<code>stderr</code> 独立着色检测、语义图标、Lip Gloss 样式、严格安全折叠白名单、<code>--verbose</code> 开关、凭据/路径脱敏）</td>
+              <td><code>internal/adapter/inbound/cli/presenter.go</code><br><code>internal/adapter/inbound/cli/presenter_{update,doctor,lifecycle,config}.go</code></td>
               <td>新增</td>
-              <td>复用 <code>tui.ThemeStyles</code> 同源色值，负责 <code>update</code>/<code>doctor</code>/<code>doctor --fix</code>/<code>path</code>/<code>init</code>/<code>wire</code>/<code>unwire</code>/<code>sync</code>/<code>uninstall</code>/<code>config</code> 的人类视图渲染与无色降级。</td>
+              <td>复用 <code>tui.ThemeStyles</code> 同源色值，接收独立 <code>stdout</code>/<code>stderr</code> writer；负责 <code>update</code>/<code>doctor</code>/<code>doctor --fix</code>/<code>path</code>/<code>init</code>/<code>wire</code>/<code>unwire</code>/<code>sync</code>/<code>uninstall</code>/<code>config</code> 的人类视图渲染与无色降级。</td>
             </tr>
             <tr>
               <td>5 语言 CLI 帮助与结果词典</td>
@@ -540,7 +540,7 @@
         </div>
         <ul class="info-list">
           <li><strong>还原要点</strong>：TTY 下使用 Unicode 语义符号（<code>✓</code> / <code>!</code> / <code>✗</code> / <code>–</code> / <code>·</code>）与 Tokyo Night 克制配色；非 TTY 或 <code>NO_COLOR</code> 降级为纯文本（保留符号与对齐，剥离所有 ANSI 转义码）；<code>update</code> 跳过列表按当前 <code>runtime.GOOS</code> 过滤非本平台无动作项（如非 Windows 跳过 <code>windows.old_cleanup</code>），并对 <code>Message == Status</code> 去复读。</li>
-          <li><strong>模拟边界</strong>：本页面中的所有版本号、路径、PID、宿主状态均为静态演示数据；语言切换演示 <code>zh-CN</code> / <code>en</code> / <code>ja</code> 三语，实际实现覆盖完整 5 语（含 <code>zh-TW</code> / <code>ko</code>）。</li>
+          <li><strong>模拟边界</strong>：本页面中的所有版本号、路径、PID、宿主状态均为静态演示数据；语言切换演示 <code>zh-CN</code> / <code>en</code> / <code>ja</code>（其中日语页签为精简示意），实际实现覆盖完整 5 语（含 <code>zh-TW</code> / <code>ko</code>）且所有公开命令与公开参数全量翻译。</li>
           <li><strong>已知偏差</strong>：① 浏览器等宽字体与真实终端（iTerm2/Kitty/Windows Terminal）在 CJK 对齐和字距上存在微小渲染差异，实现时列宽对齐采用 <code>rivo/uniseg</code> 东亚宽计算；② <code>NO_COLOR</code> 模式在页面中用浅灰单色模拟真实终端默认前景色，实际实现不输出任何 ANSI 转义序列。</li>
         </ul>
       </div>
@@ -661,7 +661,7 @@
   <span class="t-muted">→ 运行</span> <span class="t-cmd">agent-hud update</span> <span class="t-muted">立即升级</span>
 
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --force</span>
-<span class="t-ok">✓</span> <span class="t-bold">已重新安装</span>  <span class="t-cyan">v2.2.0</span>
+<span class="t-ok">✓</span> <span class="t-bold">已是最新版本</span>  <span class="t-cyan">v2.2.0</span>  <span class="t-muted">(已强制忽略 update.mode=off)</span>
 
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --offline</span>
 <span class="t-muted">– 已跳过更新检查（当前处于离线模式）</span>`,
@@ -684,7 +684,7 @@
   <span class="t-warn">!</span> 自动更新       发现新版本 <span class="t-cyan">v2.2.1</span> <span class="t-muted">(当前 v2.2.0 · 模式 auto)</span>
                    <span class="t-muted">→ 运行</span> <span class="t-cmd">agent-hud update</span> <span class="t-muted">升级</span>
   <span class="t-warn">!</span> 伴生守护进程   版本落后 <span class="t-muted">(运行中 v2.1.0，PID 48210，1 个连接)</span>
-                   <span class="t-muted">→ 运行</span> <span class="t-cmd">agent-hud doctor --fix</span> <span class="t-muted">安全重启</span>
+                   <span class="t-muted">→ 运行</span> <span class="t-cmd">agent-hud doctor --fix</span> <span class="t-muted">安全关闭旧进程</span>
 
 <span class="t-accent">宿主接入</span>
   <span class="t-ok">✓</span> Claude Code    已绑定 <span class="t-muted">(~/.claude/settings.json)</span>
@@ -710,7 +710,7 @@
 
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud doctor --fix</span>
 <span class="t-bold">agent-hud 安全修复</span> <span class="t-badge">v2.2.0</span>
-  <span class="t-ok">✓</span> 伴生守护进程   已重启旧版进程（v2.1.0 → v2.2.0）
+  <span class="t-ok">✓</span> 伴生守护进程   已安全关闭旧版进程（v2.1.0；下次使用时按新版本启动）
   <span class="t-muted">· 其余 4 项检查正常已跳过（使用 --verbose 查看明细）</span>
 <span class="t-ok">✓ 修复完成：已修复 1 项，跳过 4 项，失败 0 项。</span>`,
 
@@ -721,11 +721,18 @@
 <span class="t-ok">✓</span> <span class="t-bold">已配置用户级 PATH</span>  <span class="t-muted">软链接 ~/.local/bin/agent-hud · 已写入 ~/.zshrc</span>
   <span class="t-muted">→ 新开终端或执行</span> <span class="t-cmd">source ~/.zshrc</span> <span class="t-muted">后立即生效</span>
 
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud path uninstall</span>
+<span class="t-ok">✓</span> <span class="t-bold">已移除用户级 PATH 配置</span>  <span class="t-muted">软链接已删除 · ~/.zshrc 标记块已清理</span>
+
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud init --detect</span>
 <span class="t-ok">✓</span> <span class="t-bold">环境检测完成</span>  程序已安装并在 PATH 中 · 全局配置有效
   <span class="t-ok">✓</span> Claude Code    已检测到 · 已绑定
   <span class="t-warn">!</span> Codex CLI      已检测到 · 存在第三方 statusLine（需 <span class="t-cmd">--replace-hosts codex</span>）
-  <span class="t-muted">· 未检测到 Agy CLI、Pi（使用 --verbose 查看全部）</span>`,
+  <span class="t-muted">· 未检测到 Agy CLI、Pi（使用 --verbose 查看全部）</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud init --apply --hosts claude</span>
+<span class="t-ok">✓</span> <span class="t-bold">初始化完成</span>  程序已是最新 · 全局配置已保留
+  <span class="t-ok">✓</span> Claude Code    已绑定`,
 
       lc_wire_sync: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud wire --host claude</span>
 <span class="t-ok">✓</span> <span class="t-bold">已绑定 Claude Code</span>  <span class="t-muted">(~/.claude/settings.json)</span>
@@ -759,16 +766,22 @@
   <span class="t-muted">回滚点</span>  可用（可运行 agent-hud config undo）
   <span class="t-muted">指纹</span>    8a4f2c9e…31b0
 
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config apply --set theme.name=tokyo-night --dry-run</span>
+<span class="t-accent">·</span> <span class="t-bold">演练预览（未写入磁盘）</span>  预计变更 1 项 <span class="t-muted">(~/.config/agent-hud/config.jsonc)</span>
+
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config apply --set theme.name=tokyo-night</span>
 <span class="t-ok">✓</span> <span class="t-bold">已更新全局配置</span>  <span class="t-muted">(~/.config/agent-hud/config.jsonc)</span>
 
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config undo</span>
+<span class="t-ok">✓</span> <span class="t-bold">已从回滚备份恢复全局配置</span>
+
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config themes</span>
   <span class="t-cyan">default</span>          <span class="t-muted">模型色 #7aa2f7</span>
-  <span class="t-cyan">tokyo-night</span>      <span class="t-muted">模型色 #7dcfff</span>
-  <span class="t-cyan">catppuccin-mocha</span> <span class="t-muted">模型色 #89b4fa</span>
-  <span class="t-cyan">nord</span>             <span class="t-muted">模型色 #88c0d0</span>
-  <span class="t-cyan">minimal-mono</span>     <span class="t-muted">模型色 #e5e9f0</span>
-  <span class="t-cyan">capsule</span>          <span class="t-muted">胶囊徽章 · 模型色 #7dcfff</span>`
+  <span class="t-cyan">tokyo-night</span>      <span class="t-muted">模型色 #7aa2f7</span>
+  <span class="t-cyan">catppuccin-mocha</span> <span class="t-muted">模型色 #cba6f7</span>
+  <span class="t-cyan">nord</span>             <span class="t-muted">模型色 #81a1c1</span>
+  <span class="t-cyan">minimal-mono</span>     <span class="t-muted">模型色 #eceff4</span>
+  <span class="t-cyan">capsule</span>          <span class="t-muted">胶囊徽章 · 模型色 #9ab8ff</span>`
     },
     en: {
       help_root: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud --help</span>
@@ -880,7 +893,7 @@ Open interactive Config Studio (TTY), or manage lossless JSONC configuration via
   <span class="t-muted">→ Run</span> <span class="t-cmd">agent-hud update</span> <span class="t-muted">to upgrade</span>
 
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --force</span>
-<span class="t-ok">✓</span> <span class="t-bold">Reinstalled agent-hud</span>  <span class="t-cyan">v2.2.0</span>
+<span class="t-ok">✓</span> <span class="t-bold">Already up to date</span>  <span class="t-cyan">v2.2.0</span>  <span class="t-muted">(update.mode=off bypassed)</span>
 
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --offline</span>
 <span class="t-muted">– Update check skipped (offline mode enabled)</span>`,
@@ -903,7 +916,7 @@ Open interactive Config Studio (TTY), or manage lossless JSONC configuration via
   <span class="t-warn">!</span> Updates        <span class="t-cyan">v2.2.1</span> available <span class="t-muted">(current v2.2.0 · mode: auto)</span>
                    <span class="t-muted">→ Run</span> <span class="t-cmd">agent-hud update</span> <span class="t-muted">to upgrade</span>
   <span class="t-warn">!</span> Daemon         outdated <span class="t-muted">(running v2.1.0, PID 48210, 1 conn)</span>
-                   <span class="t-muted">→ Run</span> <span class="t-cmd">agent-hud doctor --fix</span> <span class="t-muted">to recycle safely</span>
+                   <span class="t-muted">→ Run</span> <span class="t-cmd">agent-hud doctor --fix</span> <span class="t-muted">to stop outdated daemon</span>
 
 <span class="t-accent">Host Integrations</span>
   <span class="t-ok">✓</span> Claude Code    wired <span class="t-muted">(~/.claude/settings.json)</span>
@@ -929,7 +942,7 @@ Open interactive Config Studio (TTY), or manage lossless JSONC configuration via
 
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud doctor --fix</span>
 <span class="t-bold">agent-hud Safe Repair</span> <span class="t-badge">v2.2.0</span>
-  <span class="t-ok">✓</span> Companion daemon  restarted outdated process (v2.1.0 → v2.2.0)
+  <span class="t-ok">✓</span> Companion daemon  stopped outdated process (v2.1.0; starts on next use)
   <span class="t-muted">· 4 other checks already clean (run with --verbose for details)</span>
 <span class="t-ok">✓ Repair complete: 1 fixed, 4 skipped, 0 failed.</span>`,
 
@@ -940,11 +953,18 @@ Open interactive Config Studio (TTY), or manage lossless JSONC configuration via
 <span class="t-ok">✓</span> <span class="t-bold">User PATH configured</span>  <span class="t-muted">symlink ~/.local/bin/agent-hud · updated ~/.zshrc</span>
   <span class="t-muted">→ Open a new terminal or run</span> <span class="t-cmd">source ~/.zshrc</span>
 
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud path uninstall</span>
+<span class="t-ok">✓</span> <span class="t-bold">User PATH removed</span>  <span class="t-muted">symlink removed · ~/.zshrc block cleaned</span>
+
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud init --detect</span>
 <span class="t-ok">✓</span> <span class="t-bold">Detection complete</span>  Binary in PATH · Global config valid
   <span class="t-ok">✓</span> Claude Code    detected · wired
   <span class="t-warn">!</span> Codex CLI      detected · foreign statusLine (use <span class="t-cmd">--replace-hosts codex</span>)
-  <span class="t-muted">· Not detected: Agy CLI, Pi (run with --verbose to list all)</span>`,
+  <span class="t-muted">· Not detected: Agy CLI, Pi (run with --verbose to list all)</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud init --apply --hosts claude</span>
+<span class="t-ok">✓</span> <span class="t-bold">Initialization complete</span>  Binary up to date · Global config preserved
+  <span class="t-ok">✓</span> Claude Code    wired`,
 
       lc_wire_sync: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud wire --host claude</span>
 <span class="t-ok">✓</span> <span class="t-bold">Wired Claude Code</span>  <span class="t-muted">(~/.claude/settings.json)</span>
@@ -978,16 +998,22 @@ Open interactive Config Studio (TTY), or manage lossless JSONC configuration via
   <span class="t-muted">Undo</span>     available (run agent-hud config undo)
   <span class="t-muted">SHA-256</span>  8a4f2c9e…31b0
 
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config apply --set theme.name=tokyo-night --dry-run</span>
+<span class="t-accent">·</span> <span class="t-bold">Dry-run preview (not written)</span>  1 change planned <span class="t-muted">(~/.config/agent-hud/config.jsonc)</span>
+
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config apply --set theme.name=tokyo-night</span>
 <span class="t-ok">✓</span> <span class="t-bold">Updated global config</span>  <span class="t-muted">(~/.config/agent-hud/config.jsonc)</span>
 
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config undo</span>
+<span class="t-ok">✓</span> <span class="t-bold">Restored global config from undo backup</span>
+
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config themes</span>
   <span class="t-cyan">default</span>          <span class="t-muted">model #7aa2f7</span>
-  <span class="t-cyan">tokyo-night</span>      <span class="t-muted">model #7dcfff</span>
-  <span class="t-cyan">catppuccin-mocha</span> <span class="t-muted">model #89b4fa</span>
-  <span class="t-cyan">nord</span>             <span class="t-muted">model #88c0d0</span>
-  <span class="t-cyan">minimal-mono</span>     <span class="t-muted">model #e5e9f0</span>
-  <span class="t-cyan">capsule</span>          <span class="t-muted">capsule badge · model #7dcfff</span>`
+  <span class="t-cyan">tokyo-night</span>      <span class="t-muted">model #7aa2f7</span>
+  <span class="t-cyan">catppuccin-mocha</span> <span class="t-muted">model #cba6f7</span>
+  <span class="t-cyan">nord</span>             <span class="t-muted">model #81a1c1</span>
+  <span class="t-cyan">minimal-mono</span>     <span class="t-muted">model #eceff4</span>
+  <span class="t-cyan">capsule</span>          <span class="t-muted">capsule badge · model #9ab8ff</span>`
     },
     ja: {
       help_root: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud --help</span>
@@ -1060,7 +1086,7 @@ Config Studio（TTY）を起動、またはサブコマンドで JSONC 設定を
 <span class="t-ok">✓</span> <span class="t-bold">最新バージョンです</span>  <span class="t-cyan">v2.2.0</span>
 
 <span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --force</span>
-<span class="t-ok">✓</span> <span class="t-bold">再インストールしました</span>  <span class="t-cyan">v2.2.0</span>`,
+<span class="t-ok">✓</span> <span class="t-bold">最新バージョンです</span>  <span class="t-cyan">v2.2.0</span>  <span class="t-muted">(update.mode=off を上書き)</span>`,
 
       upd_fail: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update</span>
 <span class="t-crit">✗ 更新に失敗しました:</span> 公式チェックサムの取得に失敗（タイムアウト）`,
