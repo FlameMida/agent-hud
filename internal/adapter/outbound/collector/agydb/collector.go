@@ -417,11 +417,11 @@ type decodedGenEntry struct {
 }
 
 type decodedStepEntry struct {
-	idx          int64
-	stepType     int64
-	status       int64
-	summaryEst   int64
-	validCkpt    bool
+	idx        int64
+	stepType   int64
+	status     int64
+	summaryEst int64
+	validCkpt  bool
 }
 
 type agyTelemetrySink struct {

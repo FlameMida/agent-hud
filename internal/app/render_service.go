@@ -363,12 +363,12 @@ func (s *RenderService) RenderWithMeta(ctx context.Context, req port.RenderReque
 		return port.RenderResult{}, err
 	}
 	return port.RenderResult{
-		Output:                      prep.Output,
-		EmitSucceeded:               prep.EmitSucceeded,
-		HudNormalHeight:             prep.HudNormalHeight,
-		HudHasNotice:                prep.HudHasNotice,
-		HudLineRoles:                prep.HudLineRoles,
-		NextActivityExpiryUnixMs:    prep.NextActivityExpiryUnixMs,
+		Output:                        prep.Output,
+		EmitSucceeded:                 prep.EmitSucceeded,
+		HudNormalHeight:               prep.HudNormalHeight,
+		HudHasNotice:                  prep.HudHasNotice,
+		HudLineRoles:                  prep.HudLineRoles,
+		NextActivityExpiryUnixMs:      prep.NextActivityExpiryUnixMs,
 		SessionStateRevision:          prep.SessionStateRevision,
 		SessionSourceGen:              prep.SessionSourceGen,
 		SessionLeafEntryID:            prep.SessionLeafEntryID,

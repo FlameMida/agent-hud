@@ -258,9 +258,9 @@ func TestInspectTUIAndPlainRenderContextBudgetTriggerBreakdownTokensAndMCP(t *te
 	for label, rendered := range map[string]string{"TUI": tuiOut, "Plain": plainOut} {
 		for _, want := range []string{
 			"autoCompact", "480000", "1048576", "agy_db_orchestrator",
-			"447000", // CompactTriggerTokens
+			"447000",             // CompactTriggerTokens
 			"512000", "executor", // Orchestrator
-			"48000", // Compaction estimate
+			"48000",                            // Compaction estimate
 			"uncached=150000", "reasoning=500", // Coherent Layer 1 Tokens
 			"system=15000", "tools=18000", "mcp=12000", "flows=6000", // Layer 2 10-cat breakdown
 			"MCP", "servers=2", // MCP parity in both TUI & Plain

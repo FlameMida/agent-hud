@@ -747,12 +747,12 @@ func applyCommitToLedgerV2WithContext(p *ledgerV2Payload, c port.LedgerOutboxCom
 
 	if !existed || sess == nil {
 		sess = &sessionRecordV2{
-			SessionID:             c.SessionID,
-			DayBreakdown:          make(map[string]dayContributionV2),
-			TrustTier:             c.TrustTier,
-			SourceGen:             c.SourceGen,
-			ConfigDomainKey:       c.ConfigDomainKey,
-			ConfigSeq:             effSeq,
+			SessionID:                c.SessionID,
+			DayBreakdown:             make(map[string]dayContributionV2),
+			TrustTier:                c.TrustTier,
+			SourceGen:                c.SourceGen,
+			ConfigDomainKey:          c.ConfigDomainKey,
+			ConfigSeq:                effSeq,
 			LastAppliedConfigHash:    c.ConfigFileHash,
 			BoundChannelHost:         c.BoundChannelHost,
 			PiUsageAccountingVersion: c.PiUsageAccountingVersion,

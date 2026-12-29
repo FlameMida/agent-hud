@@ -34,7 +34,7 @@ type spyAgyDBCollector struct {
 	sigProbeCnt *atomic.Int32
 }
 
-func (s *spyAgyDBCollector) Name() string        { return "agydb" }
+func (s *spyAgyDBCollector) Name() string         { return "agydb" }
 func (s *spyAgyDBCollector) RequiredBy() []string { return s.inner.RequiredBy() }
 func (s *spyAgyDBCollector) Collect(ctx context.Context, st *hud.CanonicalState) error {
 	s.collectCnt.Add(1)
@@ -384,8 +384,8 @@ func TestInspectBidirectionalReprojectionCatalogDriftFullPrefixContinuityAndReda
 		agySnap := port.SessionSnapshot{
 			HostID: "agy", SessionID: "agy-repro", CWD: tmp,
 			State: hud.CanonicalState{
-				HostID: "agy",
-				Model:  hud.ModelInfo{ID: "orchestrator", DisplayName: "Orchestrator"},
+				HostID:  "agy",
+				Model:   hud.ModelInfo{ID: "orchestrator", DisplayName: "Orchestrator"},
 				Context: hud.MetricRatio{Used: 225_000, Limit: 480_000, HasLimit: true, UsedPct: 46.9, HasPct: true},
 				ContextDiagnostics: &hud.ContextDiagnostics{
 					BudgetMode:           "autoCompact",
@@ -458,11 +458,11 @@ func TestInspectBidirectionalReprojectionCatalogDriftFullPrefixContinuityAndReda
 		res30k := int64(30_000)
 		res250k := int64(250_000)
 		piCases := []struct {
-			sid          string
-			hints        *hud.SanitizedHostBudgetHints
-			wantAutoLim  int64
-			wantAutoSrc  string
-			wantPhysLim  int64
+			sid         string
+			hints       *hud.SanitizedHostBudgetHints
+			wantAutoLim int64
+			wantAutoSrc string
+			wantPhysLim int64
 		}{
 			{"pi-30k", &hud.SanitizedHostBudgetHints{PiReserveTokens: &res30k, PiHasExplicitReserve: true}, 170_000, "pi_settings", 200_000},
 			{"pi-over", &hud.SanitizedHostBudgetHints{PiReserveTokens: &res250k, PiHasExplicitReserve: true}, 200_000, "pi_oversized_reserve", 200_000},

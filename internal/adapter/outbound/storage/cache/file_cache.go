@@ -50,12 +50,12 @@ func effectiveFileCacheLockWait() time.Duration {
 // FileCache implements port.CacheStore and port.LockedCacheStore with 0700 directories, 0600 atomic files,
 // isolated bucket storage (never touching top-level ledger/snapshot files), entry-level locking, and 24h-throttled pruning.
 type FileCache struct {
-	rootDir                       string
-	locks                         [32]sync.Mutex
-	hookMu                        sync.RWMutex
-	testBeforePruneEntryLockHook  func(bucket, entryName string)
-	testAfterReadBoundedStatHook  func(path string)
-	testAfterReadBoundedFullHook  func(path string)
+	rootDir                      string
+	locks                        [32]sync.Mutex
+	hookMu                       sync.RWMutex
+	testBeforePruneEntryLockHook func(bucket, entryName string)
+	testAfterReadBoundedStatHook func(path string)
+	testAfterReadBoundedFullHook func(path string)
 }
 
 // SetTestAfterReadBoundedStatHook installs a test hook invoked in ReadBounded right after Stat()

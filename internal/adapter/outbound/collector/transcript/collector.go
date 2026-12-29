@@ -1052,7 +1052,7 @@ func (c *Collector) CollectWithContinuityCheck(
 	ph := newAlignedPrefixHasher()
 	expectedPrefixHash := sha256.New()
 	var (
-		totalRead      int64
+		totalRead       int64
 		prefixRemaining = check.ExpectedOffset
 	)
 

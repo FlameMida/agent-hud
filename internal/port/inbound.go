@@ -61,8 +61,8 @@ type RenderUseCase interface {
 
 // RenderResult carries rendered output bytes together with render-derived scheduling and session revision metadata.
 type RenderResult struct {
-	Output                      []byte
-	NextActivityExpiryUnixMs    int64
+	Output                        []byte
+	NextActivityExpiryUnixMs      int64
 	SessionStateRevision          uint64
 	SessionSourceGen              uint64
 	SessionLeafEntryID            string
@@ -70,9 +70,9 @@ type RenderResult struct {
 	SessionMigrationPrefixTargets map[string][10]int64
 	SessionAccountingVersion      int
 	EmitSucceeded                 bool
-	HudNormalHeight             int
-	HudHasNotice                bool
-	HudLineRoles                []string
+	HudNormalHeight               int
+	HudHasNotice                  bool
+	HudLineRoles                  []string
 }
 
 // RenderWithMetaUseCase is an optional non-breaking extension of RenderUseCase that returns
@@ -84,8 +84,8 @@ type RenderWithMetaUseCase interface {
 // PreparedRender holds a computed HUD frame and a deferred commit callback.
 // Discarding PreparedRender without calling Commit guarantees zero disk writes or ledger updates.
 type PreparedRender struct {
-	Output                      []byte
-	NextActivityExpiryUnixMs    int64
+	Output                        []byte
+	NextActivityExpiryUnixMs      int64
 	SessionStateRevision          uint64
 	SessionSourceGen              uint64
 	SessionLeafEntryID            string
@@ -93,10 +93,10 @@ type PreparedRender struct {
 	SessionMigrationPrefixTargets map[string][10]int64
 	SessionAccountingVersion      int
 	EmitSucceeded                 bool
-	HudNormalHeight             int
-	HudHasNotice                bool
-	HudLineRoles                []string
-	Commit                      func()
+	HudNormalHeight               int
+	HudHasNotice                  bool
+	HudLineRoles                  []string
+	Commit                        func()
 }
 
 // DeferredCommitRenderUseCase is an optional extension of RenderUseCase separating read-only

@@ -769,7 +769,7 @@ type countingTranscriptCollector struct {
 	calls int
 }
 
-func (c *countingTranscriptCollector) Name() string        { return "transcript" }
+func (c *countingTranscriptCollector) Name() string         { return "transcript" }
 func (c *countingTranscriptCollector) RequiredBy() []string { return c.inner.RequiredBy() }
 func (c *countingTranscriptCollector) Collect(ctx context.Context, st *hud.CanonicalState) error {
 	c.calls++

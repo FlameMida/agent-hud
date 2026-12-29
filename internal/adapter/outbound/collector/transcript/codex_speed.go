@@ -16,12 +16,12 @@ type timeInterval struct {
 }
 
 type codexRolloutState struct {
-	SessionMetaID       string                 `json:"sessionMetaId,omitempty"`
-	ModelProvider       string                 `json:"modelProvider,omitempty"`
-	HistoryStartOrdinal int64                  `json:"historyStartOrdinal,omitempty"`
-	SessionMismatch     bool                   `json:"sessionMismatch,omitempty"`
-	CurrentTurnID       string                 `json:"currentTurnId,omitempty"`
-	CurrentModel        string                 `json:"currentModel,omitempty"`
+	SessionMetaID          string                 `json:"sessionMetaId,omitempty"`
+	ModelProvider          string                 `json:"modelProvider,omitempty"`
+	HistoryStartOrdinal    int64                  `json:"historyStartOrdinal,omitempty"`
+	SessionMismatch        bool                   `json:"sessionMismatch,omitempty"`
+	CurrentTurnID          string                 `json:"currentTurnId,omitempty"`
+	CurrentModel           string                 `json:"currentModel,omitempty"`
 	AuthoritativeTotal     hud.TokenPricingVector `json:"authoritativeTotal"`
 	AppliedTotal           hud.TokenPricingVector `json:"appliedTotal"`
 	AuthoritativeReasoning int64                  `json:"authoritativeReasoning,omitempty"`

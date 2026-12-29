@@ -28,31 +28,31 @@ const (
 // CostEvalCandidate is the immutable read-only output of CostResolver.EvaluateReadOnly.
 // Discarding it without calling CommitCandidate guarantees zero disk writes or ledger mutations.
 type CostEvalCandidate struct {
-	HostID                  string
-	SessionID               string
-	SessionUSD              float64
-	SessionNano             int64
-	HasSession              bool
-	Estimated               bool
-	Source                  string
-	TrustTier               int
-	TodayUSD                float64
-	HasToday                bool
-	WeekUSD                 float64
-	HasWeek                 bool
-	ContextLimit            int64
-	ContextLimitSource      string
-	CatalogRawLimit         int64
-	ResolvedContextPct      float64
-	ResolvedHasPct          bool
-	ResolvedPctDerived      bool
-	HasUnknownModel         bool
-	ShouldCommit            bool
-	RejectedByAncestry      bool
-	NeedAuthoritativeResync bool
-	ExpectedBaseline        port.CostStateBaseline
-	ConfigDomainKey         string
-	ConfigFileHash          string
+	HostID                        string
+	SessionID                     string
+	SessionUSD                    float64
+	SessionNano                   int64
+	HasSession                    bool
+	Estimated                     bool
+	Source                        string
+	TrustTier                     int
+	TodayUSD                      float64
+	HasToday                      bool
+	WeekUSD                       float64
+	HasWeek                       bool
+	ContextLimit                  int64
+	ContextLimitSource            string
+	CatalogRawLimit               int64
+	ResolvedContextPct            float64
+	ResolvedHasPct                bool
+	ResolvedPctDerived            bool
+	HasUnknownModel               bool
+	ShouldCommit                  bool
+	RejectedByAncestry            bool
+	NeedAuthoritativeResync       bool
+	ExpectedBaseline              port.CostStateBaseline
+	ConfigDomainKey               string
+	ConfigFileHash                string
 	NextCostState                 *port.CostState
 	PendingOutboxToApply          []port.LedgerOutboxCommit
 	SessionStateRevision          uint64
@@ -345,20 +345,20 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 	if !hasDisk && hasWM {
 		recoveredFromLedger = true
 		disk = port.CostState{
-			SchemaVersion:         costStateSchemaVersion,
-			SanitizationVersion:   costStateSanitizationVer,
-			CausalProtocolVersion: costStateCausalProtoVer,
-			HostID:                hostID,
-			SessionID:             sessionID,
-			SourceGen:             maxUint64(1, wm.SourceGen),
-			StateRevision:         wm.StateRevision,
-			LastLeafEntryID:       wm.LastLeafEntryID,
-			LastBranchDepth:       wm.LastBranchDepth,
-			LastBranchPathHash:    wm.LastBranchPathHash,
-			BoundChannelHost:      wm.BoundChannelHost,
-			ConfigDomainKey:       wm.ConfigDomainKey,
-			ConfigFileHash:        wm.LastAppliedConfigHash,
-			ConfigSeq:             wm.ConfigSeq,
+			SchemaVersion:            costStateSchemaVersion,
+			SanitizationVersion:      costStateSanitizationVer,
+			CausalProtocolVersion:    costStateCausalProtoVer,
+			HostID:                   hostID,
+			SessionID:                sessionID,
+			SourceGen:                maxUint64(1, wm.SourceGen),
+			StateRevision:            wm.StateRevision,
+			LastLeafEntryID:          wm.LastLeafEntryID,
+			LastBranchDepth:          wm.LastBranchDepth,
+			LastBranchPathHash:       wm.LastBranchPathHash,
+			BoundChannelHost:         wm.BoundChannelHost,
+			ConfigDomainKey:          wm.ConfigDomainKey,
+			ConfigFileHash:           wm.LastAppliedConfigHash,
+			ConfigSeq:                wm.ConfigSeq,
 			AccumulatedNano:          wm.TotalNano,
 			LastTrustTier:            wm.TrustTier,
 			LastOutboxCommitID:       wm.LastAppliedCommitID,

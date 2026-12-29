@@ -27,7 +27,7 @@ type t05StubTokensCollector struct {
 	tokens hud.TokenStats
 }
 
-func (c *t05StubTokensCollector) Name() string        { return "transcript" }
+func (c *t05StubTokensCollector) Name() string         { return "transcript" }
 func (c *t05StubTokensCollector) RequiredBy() []string { return []string{"tokens", "cost"} }
 func (c *t05StubTokensCollector) Collect(_ context.Context, state *hud.CanonicalState) error {
 	cp := c.tokens

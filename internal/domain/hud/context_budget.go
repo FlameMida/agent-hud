@@ -11,9 +11,9 @@ import (
 // used by pure-domain ReconcileContextBudget (never serialized directly).
 type HostContextHints struct {
 	AutoCompactDisabled        bool
-	ClaudeEnvWindow            int64  // positive <100k clamped to 100k; supports K/M decimal suffix
-	ClaudeSettingsWindow       int64  // modelSettings > top-level in user settings.json ("auto" clears top-level), clamped >=100k
-	ClaudePctOverride          int    // 1..100 when valid, 0 = unset
+	ClaudeEnvWindow            int64 // positive <100k clamped to 100k; supports K/M decimal suffix
+	ClaudeSettingsWindow       int64 // modelSettings > top-level in user settings.json ("auto" clears top-level), clamped >=100k
+	ClaudePctOverride          int   // 1..100 when valid, 0 = unset
 	ClaudeOverrideRaw          string
 	ClaudeIsOfficialAPI        bool   // true when BillingMode != "api" and no "/" gateway prefix
 	ClaudeVersion              string // from stdin payload.version (used for >= 2.1.334 400K eligibility)
@@ -21,9 +21,9 @@ type HostContextHints struct {
 	PiHasExplicitReserve       bool   // false when only compaction.enabled is set without reserveTokens
 	PiInvalidCompactionSetting bool   // true ONLY for inputs where Pi 1.12.0 getCompactionSettings throws
 	PiProjectTrusted           bool
-	CodexConfigWindow          int64  // config.toml model_context_window (raw physical)
-	CodexAutoCompactLimit      int64  // config.toml model_auto_compact_token_limit
-	CodexWindowIsUsable        bool   // true when host/rollout window is Codex usable_context_window
+	CodexConfigWindow          int64 // config.toml model_context_window (raw physical)
+	CodexAutoCompactLimit      int64 // config.toml model_auto_compact_token_limit
+	CodexWindowIsUsable        bool  // true when host/rollout window is Codex usable_context_window
 	AgyOverrideRaw             string
 }
 
@@ -141,11 +141,11 @@ type ContextTokenBreakdown struct {
 
 // ContextDiagnostics holds full context budget reconciliation diagnostics exposed in agent-hud -p.
 type ContextDiagnostics struct {
-	BudgetMode              string                   `json:"budgetMode,omitempty"`              // "autoCompact" | "physical"
+	BudgetMode              string                   `json:"budgetMode,omitempty"` // "autoCompact" | "physical"
 	PhysicalLimit           int64                    `json:"physicalLimit,omitempty"`
-	PhysicalLimitSource     string                   `json:"physicalLimitSource,omitempty"`     // "override" | "host" | "host_usable" | "provisional" | "model_tag" | "catalog" | "builtin" | ""
+	PhysicalLimitSource     string                   `json:"physicalLimitSource,omitempty"` // "override" | "host" | "host_usable" | "provisional" | "model_tag" | "catalog" | "builtin" | ""
 	EffectiveLimit          int64                    `json:"effectiveLimit,omitempty"`
-	EffectiveLimitSource    string                   `json:"effectiveLimitSource,omitempty"`    // "override" | "host" | "host_usable" | "agy_db" | "agy_db_orchestrator" | "agy_override" | "claude_env" | "claude_settings" | "claude_default" | "pi_settings" | "pi_default" | "pi_oversized_reserve" | "pi_invalid_settings" | "codex_config" | "codex_default" | "disabled" | "unknown"
+	EffectiveLimitSource    string                   `json:"effectiveLimitSource,omitempty"` // "override" | "host" | "host_usable" | "agy_db" | "agy_db_orchestrator" | "agy_override" | "claude_env" | "claude_settings" | "claude_default" | "pi_settings" | "pi_default" | "pi_oversized_reserve" | "pi_invalid_settings" | "codex_config" | "codex_default" | "disabled" | "unknown"
 	CompactTriggerTokens    int64                    `json:"compactTriggerTokens,omitempty"`
 	CompactTriggerEstimated bool                     `json:"compactTriggerEstimated,omitempty"` // true when derived from documented ~33K Claude buffer heuristic
 	AutoCompactDisabled     bool                     `json:"autoCompactDisabled,omitempty"`

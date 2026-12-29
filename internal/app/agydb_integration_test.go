@@ -75,7 +75,7 @@ type delayedCollectorWrapper struct {
 	calls atomic.Int32
 }
 
-func (d *delayedCollectorWrapper) Name() string        { return d.inner.Name() }
+func (d *delayedCollectorWrapper) Name() string         { return d.inner.Name() }
 func (d *delayedCollectorWrapper) RequiredBy() []string { return d.inner.RequiredBy() }
 func (d *delayedCollectorWrapper) Collect(ctx context.Context, state *hud.CanonicalState) error {
 	d.calls.Add(1)

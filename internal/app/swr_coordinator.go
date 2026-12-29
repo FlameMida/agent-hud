@@ -88,8 +88,8 @@ type SWRCoordinator struct {
 	closed       bool
 	nextProbeSeq uint64
 	domains      map[string]map[string]*swrEntry
-	activeBg int
-	bgIdleCh chan struct{}
+	activeBg     int
+	bgIdleCh     chan struct{}
 }
 
 // NewSWRCoordinator constructs a domain-scoped SWRCoordinator with an injectable clock.
