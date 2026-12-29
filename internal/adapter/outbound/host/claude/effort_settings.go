@@ -5,6 +5,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -264,7 +265,16 @@ func parseClaudeAutoCompactWindowRaw(raw json.RawMessage) parsedAutoCompactWindo
 		}
 		return parsedAutoCompactWindow{}
 	}
-	// JSON number
+	// JSON number (guard against huge-exponent DoS before calling big.Rat.SetString)
+	if len(trimmed) > 128 {
+		return parsedAutoCompactWindow{}
+	}
+	if idx := strings.IndexAny(trimmed, "eE"); idx >= 0 {
+		exp, err := strconv.ParseInt(trimmed[idx+1:], 10, 64)
+		if err != nil || exp < -30 || exp > 30 {
+			return parsedAutoCompactWindow{}
+		}
+	}
 	rat, ok := new(big.Rat).SetString(trimmed)
 	if !ok || rat.Sign() <= 0 {
 		return parsedAutoCompactWindow{}

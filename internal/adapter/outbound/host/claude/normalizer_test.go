@@ -137,3 +137,20 @@ func TestClaudeNormalizePostCompactUnknownVsExplicitZeroContext(t *testing.T) {
 		t.Fatalf("Claude explicit 0%% context mismatch: %+v", stZero.Context)
 	}
 }
+
+func TestClaudeSettingsAutoCompactWindowHugeExponentGuard(t *testing.T) {
+	cfgDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cfgDir, "settings.json"), []byte(`{"autoCompactWindow":1e999999999}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	norm := claude.NewNormalizer()
+	st, err := norm.Normalize([]byte(`{"model":{"id":"claude-sonnet-5"}}`), map[string]string{
+		"CLAUDE_CONFIG_DIR": cfgDir,
+	})
+	if err != nil {
+		t.Fatalf("Normalize failed: %v", err)
+	}
+	if st.HostContextHints != nil && st.HostContextHints.ClaudeSettingsWindow != 0 {
+		t.Fatalf("expected huge-exponent autoCompactWindow to be ignored safely, got %d", st.HostContextHints.ClaudeSettingsWindow)
+	}
+}

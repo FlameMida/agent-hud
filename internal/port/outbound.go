@@ -119,6 +119,7 @@ const (
 	ChangeSigAbsent ChangeSignatureStatus = iota
 	ChangeSigValid
 	ChangeSigInvalidate
+	ChangeSigUncacheable
 )
 
 // ChangeSignatureResult carries a fast probe's invalidation status and opaque signature token.

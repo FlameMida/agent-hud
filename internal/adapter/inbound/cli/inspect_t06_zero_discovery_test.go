@@ -146,19 +146,24 @@ func TestT06InspectZeroAgyDBDiscoveryBeforeT07Gate(t *testing.T) {
 
 	// T07 positive control via real CLI render -> inspect: authorized snapshot saved by `render`
 	// ALLOWS live agydb discovery in `agent-hud inspect --json`!
+	renderEnv := make(map[string]string, len(env)+1)
+	for k, v := range env {
+		renderEnv[k] = v
+	}
+	renderEnv["PWD"] = wsDir
 	renderPayload, _ := json.Marshal(map[string]any{
 		"conversation_id": "conv-t06-zero",
 		"model":           map[string]any{"id": "orchestrator", "display_name": "Orchestrator"},
 		"context_window":  map[string]any{"context_window_size": 1_048_576, "used_percentage": 24.0},
 	})
 	var renderOut, renderErr bytes.Buffer
-	rCode := runner.Run(context.Background(), []string{"render", "--host", "agy", "--width", "140", "--cwd", wsDir}, bytes.NewReader(renderPayload), &renderOut, &renderErr, env)
+	rCode := runner.Run(context.Background(), []string{"render", "--host", "agy", "--width", "140"}, bytes.NewReader(renderPayload), &renderOut, &renderErr, renderEnv)
 	if rCode != 0 {
 		t.Fatalf("render exit=%d stderr=%s", rCode, renderErr.String())
 	}
 
 	var authOut, authErr bytes.Buffer
-	aCode := runner.Run(context.Background(), []string{"inspect", "--host", "agy", "--session", "conv-t06-zero", "--json"}, strings.NewReader(""), &authOut, &authErr, env)
+	aCode := runner.Run(context.Background(), []string{"inspect", "--host", "agy", "--session", "conv-t06-zero", "--json"}, strings.NewReader(""), &authOut, &authErr, renderEnv)
 	if aCode != 0 {
 		t.Fatalf("authorized inspect exit=%d stderr=%s", aCode, authErr.String())
 	}

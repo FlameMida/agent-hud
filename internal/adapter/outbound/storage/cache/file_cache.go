@@ -307,8 +307,8 @@ func (c *FileCache) WithEntryLock(bucket, key string, fn func(locked port.CacheS
 	return fnErr
 }
 
-// PruneOlderThan removes expired 64-hex JSON cache entries strictly under the 5 managed
-// bucket top-level directories (git, transcript, workspace, sysmem, custom), never recursing
+// PruneOlderThan removes expired 64-hex JSON cache entries strictly under the 6 managed
+// bucket top-level directories (git, transcript, workspace, sysmem, custom, agydb), never recursing
 // or touching *.flock files, symlinks, or unknown user files.
 func (c *FileCache) PruneOlderThan(maxAge time.Duration) error {
 	if c == nil || c.rootDir == "" {

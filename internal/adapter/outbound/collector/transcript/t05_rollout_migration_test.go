@@ -523,4 +523,65 @@ func TestTranscriptT05CursorMigrationV1V2V3ConcurrencyAndSingleFDContinuity(t *t
 			t.Fatalf("single-FD check must read genuine 55000 (not swapped 999999): verified=%v used=%d est=%v", verified, stGood.RolloutContextUsed, stGood.RolloutContextEstimated)
 		}
 	})
+
+	// (g) Corrupted AlignedPrefixHashState on an existing TelemetryFieldsVersion==1 cursor MUST recover cleanly on append!
+	t.Run("corrupted_aligned_hash_on_v1_cursor_recovers_on_append", func(t *testing.T) {
+		dir := t.TempDir()
+		p, data1 := makeRolloutFile(t, dir, "rollout-corrupt-hash.jsonl", "")
+		fc := cache.NewFileCache(filepath.Join(dir, "cache"))
+		col := transcript.NewCollector(fc)
+
+		st1 := &hud.CanonicalState{HostID: "codex", CostEnabled: true, PersistedSourceGen: 3, Workspace: hud.WorkspaceInfo{SessionID: "tid-m", TranscriptPath: p}}
+		if err := col.Collect(context.Background(), st1); err != nil {
+			t.Fatal(err)
+		}
+		// Corrupt the persisted v1 cursor's AlignedPrefixHashState while keeping TelemetryFieldsVersion==1 & Offset intact.
+		rawCur, _, hit := fc.Read("transcript", p)
+		if !hit {
+			t.Fatal("missing initial cursor")
+		}
+		var cur transcript.CursorState
+		if err := json.Unmarshal(rawCur, &cur); err != nil {
+			t.Fatal(err)
+		}
+		if cur.TelemetryFieldsVersion < 1 {
+			t.Fatalf("expected TelemetryFieldsVersion>=1, got %d", cur.TelemetryFieldsVersion)
+		}
+		cur.AlignedPrefixHashState = make([]byte, 108)
+		cur.AlignedPrefixHashState[40] = 0xAB // corrupt residual byte
+		badRaw, _ := json.Marshal(cur)
+		if err := fc.WriteAtomic("transcript", p, badRaw); err != nil {
+			t.Fatal(err)
+		}
+
+		// Append a new rollout line and verify Collect recovers cleanly, advances Offset, and restores valid SHA-256!
+		extraLine := `{"ordinal":4,"type":"event_msg","timestamp":"2026-12-14T10:00:05Z","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":77000},"model_context_window":258400}}}` + "\n"
+		data2 := append(append([]byte(nil), data1...), []byte(extraLine)...)
+		if err := os.WriteFile(p, data2, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		st2 := &hud.CanonicalState{HostID: "codex", CostEnabled: true, PersistedSourceGen: 3, Workspace: hud.WorkspaceInfo{SessionID: "tid-m", TranscriptPath: p}}
+		if err := col.Collect(context.Background(), st2); err != nil {
+			t.Fatal(err)
+		}
+		wantSHA := sha256.Sum256(data2)
+		if st2.RolloutPrefixFullSHA256 != hex.EncodeToString(wantSHA[:]) {
+			t.Fatalf("repaired RolloutPrefixFullSHA256 = %q, want %x", st2.RolloutPrefixFullSHA256, wantSHA)
+		}
+		if st2.RolloutContextUsed != 77_000 {
+			t.Fatalf("expected repaired RolloutContextUsed=77000, got %d", st2.RolloutContextUsed)
+		}
+		rawAfter, _, hitAfter := fc.Read("transcript", p)
+		if !hitAfter {
+			t.Fatal("missing repaired cursor")
+		}
+		var curAfter transcript.CursorState
+		if err := json.Unmarshal(rawAfter, &curAfter); err != nil {
+			t.Fatal(err)
+		}
+		if curAfter.Offset != int64(len(data2)) || curAfter.AlignedPrefixHashState[40] != 0 {
+			t.Fatalf("cursor was NOT repaired on disk! offset=%d (want %d) byte[40]=0x%02x", curAfter.Offset, len(data2), curAfter.AlignedPrefixHashState[40])
+		}
+	})
 }

@@ -430,3 +430,14 @@
 - **开工基线 `BASE_SHA`**：`6446f26760bb1c2f26daa09f44f949c09318f094`
 - **环境**：Go `1.27.5` (`darwin/arm64`)，Node `v26.8.2`，`sqlite3 3.54.0`（环境就绪，开工前未运行测试）
 - **收尾预先决定**：做完再问
+- **独立只读审查与修复（`6446f26...9478740`）**：
+  - 派发 2 名独立只读 `research` 子代理分别审查正确性/Spec 符合性与质量/架构规范（返回后核验工作区零改动），共核实 7 项高/中严重性问题与 6 项低严重性/健壮性项，其中 12 项已严格按 TDD（先补复现测试确认有效红→最小修复→目标 7 包 641 项 `-race` + `go vet` + AST 边界守卫 + `go.mod`/`go.sum` 零 diff 全绿）修复提交，零修改任何已提交的既有测试断言：
+    1. `[High]` `SWRCoordinator` + `agydb.FastChangeSignature` 对 `> 16 MiB` 或 `!StableFileID` 一致库新增 `port.ChangeSigUncacheable`（失效旧缓存、永不写入 SWR、仍放行有界前台扫描）；
+    2. `[Medium]` `SWRCoordinator` Step 3b（`DeferPublication`/`DeferBackground`）接入 `3x/30s` 熔断器与延迟失败回调（授权渲染/提交后记账、撤权/放弃零 SWR 槽位创建与零 LRU 驱逐），并在 `render_service.go` 无论 `hit` 真假均承接 `deferBg` 回调；
+    3. `[Medium]` `agydb/proto_decoder.go`：`generationError` 改为零拷贝 `containsASCIIFold` 消除 32 MiB 未计账堆分配；`decodeDuration` 校验 `nanos` `int32` 边界；`decodeRetryInfoOut` 拒绝 `uint64→int64` 溢出；`DecodeCheckpointPayloadBytes` 对标量 `30.5` 与单条 `30.30.1`/`30.31.1` 执行 last-wins、跨重复 `30.30`/`30.31` 求和；
+    4. `[Medium]` `agydb/sqlite_reader.go` 先读取并校验 `gen_metadata`/`steps` 的 DDL（使 `CREATE VIRTUAL TABLE` `rootpage==0` 与非法 `rootpage` 立即 fail-closed 报错而非静默跳过）；
+    5. `[Medium]` `transcript/anchor.go` `verifyTelemetryMigration` 在并发胜者分支前校验 `restoreAlignedPrefixHasher`，当盘面 `TelemetryFieldsVersion>=1` 但 `AlignedPrefixHashState` 损坏时落入修复路径而非永久卡死；
+    6. `[Medium]` `transcript/collector.go` `CollectWithContinuityCheck` 在游标淘汰时将 `cur.SourceGen` 与 `state.SourceGen` 归零（仅在命中连续缓存游标时继承 `cached.SourceGen`），避免误拒 `RolloutSourceGen > 1` 的合法真追加；
+    7. `[Low]` `cli/root.go` `agyConvRootResolver` 统一使用与 `agydb.Collector` 相同的启动 `env`（修复 Daemon 6 键裁剪下 `req.Env` 缺 `HOME`/`ANTIGRAVITY_CLI_CONFIG_DIR` 导致 `snap.AgyConvRoot` 为空）；`inspect_service.go` 去除 `reproCatalogRawLimit > 0` 条件使 `CatalogRawLimit == 0` 快照同样免疫离线目录新增漂移；`host/pi` 与 `host/claude` 增加 `big.Rat.SetString` 指数防 DoS 守卫；`agydb/open_pinned.go` 测试钩子加 `sync.RWMutex`；`file_cache.go` 注释同步为 6 个受管桶；补齐真 `!valid`（目录替换 `config.jsonc`）测试并将 `cli/inspect_t06_zero_discovery_test.go` 改为传 `PWD`；
+  - **待用户确认的 1 项中严重性测试锁定项（因涉及修改 T04 已提交测试断言 `agydb/collector_test.go:137`）**：Spec 英文（`skipping oversized payloads`）与中文（`超 16 MiB 载荷跳过该 CHECKPOINT 行`）对超 `16 MiB` `CHECKPOINT` 行的语义略有差异——当前实现与 T04 已提交断言 `collector_test.go:137` 跳过载荷解码但保留 `CompactionActive=true, CompactionSummaryEst=0`（会覆盖前一条有效 checkpoint 的 `est=2`）；按测试锁定纪律，等待用户在询问门确认是否改为整行跳过（并同步将 `collector_test.go:137` 更新为保留前一条 `est=2` + 新增仅超限行 `active=false` 断言）。
+  - **任务外/环境说明**：Windows `FILE_ATTRIBUTE_REPARSE_POINT` 行为已在 T03 通过 `GOOS=windows GOARCH=amd64 CGO_ENABLED=0` 交叉编译校验，但受限于 macOS 宿主未执行原生 Windows 运行时测试（交由 Windows CI 验证）。

@@ -3,9 +3,11 @@ package pi
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"math/big"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -199,6 +201,38 @@ func decodePlainJSONObject(raw json.RawMessage) (map[string]json.RawMessage, boo
 	return obj, true
 }
 
+// parseBoundedPiRat guards math/big.Rat.SetString against huge-exponent JSON numbers (e.g. 1e999999999).
+func parseBoundedPiRat(s string) (*big.Rat, bool) {
+	if len(s) == 0 || len(s) > 128 {
+		return nil, false
+	}
+	if idx := strings.IndexAny(s, "eE"); idx >= 0 {
+		mantissa := s[:idx]
+		allZero := true
+		for i := 0; i < len(mantissa); i++ {
+			ch := mantissa[i]
+			if ch >= '1' && ch <= '9' {
+				allZero = false
+				break
+			}
+		}
+		exp, err := strconv.ParseInt(s[idx+1:], 10, 64)
+		if err != nil {
+			if allZero {
+				return big.NewRat(0, 1), true
+			}
+			return nil, false
+		}
+		if allZero {
+			return big.NewRat(0, 1), true
+		}
+		if exp < -30 || exp > 30 {
+			return nil, false
+		}
+	}
+	return new(big.Rat).SetString(s)
+}
+
 // parsePiNonNegSafeInt checks whether raw is a JSON number representing a finite integer in [0, 2^53-1].
 // Rejects null, booleans, strings, arrays, objects, negative numbers, fractional numbers, and > MAX_SAFE_INTEGER.
 func parsePiNonNegSafeInt(raw json.RawMessage) (int64, bool) {
@@ -218,7 +252,7 @@ func parsePiNonNegSafeInt(raw json.RawMessage) (int64, bool) {
 	if err := dec.Decode(&num); err != nil {
 		return 0, false
 	}
-	rat, ok := new(big.Rat).SetString(string(num))
+	rat, ok := parseBoundedPiRat(string(num))
 	if !ok || !rat.IsInt() {
 		return 0, false
 	}
@@ -256,10 +290,10 @@ func evalPiEnabledJS(raw json.RawMessage) bool {
 		}
 		return true
 	default:
-		// JSON number: falsy iff numerically 0 (0, 0.0, -0, 0e0).
-		rat, ok := new(big.Rat).SetString(string(trimmed))
-		if ok {
-			return rat.Sign() != 0
+		// JSON number in JS is IEEE-754 float64: falsy iff numerically 0 (or underflows to 0) / NaN.
+		f, err := strconv.ParseFloat(string(trimmed), 64)
+		if err == nil || err == strconv.ErrRange {
+			return f != 0 && !math.IsNaN(f)
 		}
 		return true
 	}

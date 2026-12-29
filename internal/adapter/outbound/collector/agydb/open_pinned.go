@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
 )
@@ -21,9 +22,44 @@ var (
 
 var (
 	// Test-only hooks for deterministic race/retry injection.
+	testHookMu               sync.RWMutex
 	testAfterPinCLIRootHook  func()
 	testBeforePostVerifyHook func(attempt int)
 )
+
+func setTestAfterPinCLIRootHook(fn func()) func() {
+	testHookMu.Lock()
+	prev := testAfterPinCLIRootHook
+	testAfterPinCLIRootHook = fn
+	testHookMu.Unlock()
+	return prev
+}
+
+func runTestAfterPinCLIRootHook() {
+	testHookMu.RLock()
+	fn := testAfterPinCLIRootHook
+	testHookMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func setTestBeforePostVerifyHook(fn func(attempt int)) func(attempt int) {
+	testHookMu.Lock()
+	prev := testBeforePostVerifyHook
+	testBeforePostVerifyHook = fn
+	testHookMu.Unlock()
+	return prev
+}
+
+func runTestBeforePostVerifyHook(attempt int) {
+	testHookMu.RLock()
+	fn := testBeforePostVerifyHook
+	testHookMu.RUnlock()
+	if fn != nil {
+		fn(attempt)
+	}
+}
 
 // ValidateConvID enforces a safe single-segment conversation identifier.
 func ValidateConvID(convID string) error {
@@ -88,9 +124,7 @@ func openPinnedConvDir(cliDir, convID string) (*pinnedConvDir, error) {
 		return nil, fmt.Errorf("%w: %v", ErrPathEscape, err)
 	}
 
-	if testAfterPinCLIRootHook != nil {
-		testAfterPinCLIRootHook()
-	}
+	runTestAfterPinCLIRootHook()
 
 	convLstat, err := cliRoot.Lstat("conversations")
 	if err != nil {

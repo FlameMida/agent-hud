@@ -1048,6 +1048,7 @@ func (c *Collector) CollectWithContinuityCheck(
 	}
 
 	cur := newEmptyCursor(scanInode, HeadAnchor{FirstLineSHA256: emptySHA256Hex, Prefix4KSHA256: emptySHA256Hex}, emptySHA256Hex)
+	cur.SourceGen = 0
 	ph := newAlignedPrefixHasher()
 	expectedPrefixHash := sha256.New()
 	var (
@@ -1132,7 +1133,9 @@ func (c *Collector) CollectWithContinuityCheck(
 	cur.AlignedPrefixHashState = alignedState
 	cur.FullPrefixSHA256 = fullSHA
 
-	// Preserve cached SourceGen read-only if a continuous cached cursor exists.
+	// Preserve cached SourceGen read-only if a continuous cached cursor exists;
+	// otherwise clear stale input SourceGen to 0 so evicted caches do not falsely mismatch.
+	state.SourceGen = 0
 	if cached, ok := c.LoadCachedCursor(path); ok && cached.SourceGen > 0 && isCursorContinuousWithFile(cached, f, fiAfter.Size(), scanInode) {
 		cur.SourceGen = cached.SourceGen
 	}

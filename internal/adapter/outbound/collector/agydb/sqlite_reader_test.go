@@ -540,15 +540,14 @@ func TestSQLiteWALDiffLiveConnectionResetShrinkRecycleDefaultsPrimaryKeysAndRetr
 		`)
 
 		attempts := 0
-		prevHook := testBeforePostVerifyHook
-		testBeforePostVerifyHook = func(attempt int) {
+		prevHook := setTestBeforePostVerifyHook(func(attempt int) {
 			attempts++
 			if attempt == 0 {
 				// Mutate DB mid-attempt so attempt 0 fails post-scan verification and must be discarded!
 				ls.exec(t, `DELETE FROM gen_metadata WHERE idx = 999; DELETE FROM steps WHERE idx = 1;`)
 			}
-		}
-		defer func() { testBeforePostVerifyHook = prevHook }()
+		})
+		defer setTestBeforePostVerifyHook(prevHook)
 
 		_, sinkAny, err := ScanDatabase(NewOperationBudget(context.Background()), cliDir, convID, func() ScanSink { return &recordingSink{} })
 		if err != nil {
@@ -574,12 +573,11 @@ func TestSQLiteReaderFailClosedParentSwapJournalBudgetAndCancel(t *testing.T) {
 			ls := openLiveSQLite(t, filepath.Join(outsideDir, convID+".db"))
 			ls.exec(t, `CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB); INSERT INTO gen_metadata VALUES (1, X'01');`)
 
-			prevHook := testAfterPinCLIRootHook
-			testAfterPinCLIRootHook = func() {
+			prevHook := setTestAfterPinCLIRootHook(func() {
 				_ = os.RemoveAll(convDir)
 				_ = os.Symlink(outsideDir, convDir)
-			}
-			defer func() { testAfterPinCLIRootHook = prevHook }()
+			})
+			defer setTestAfterPinCLIRootHook(prevHook)
 
 			if _, _, err := ScanDatabase(NewOperationBudget(context.Background()), cliDir, convID, func() ScanSink { return &recordingSink{} }); err == nil {
 				t.Fatalf("ScanDatabase followed symlinked conversations dir after pinning cliDir")
@@ -697,6 +695,34 @@ func TestSQLiteReaderFailClosedParentSwapJournalBudgetAndCancel(t *testing.T) {
 		bDead.Deadline = time.Now().Add(-time.Second)
 		if _, _, err := ScanDatabase(bDead, cliDir, convID, func() ScanSink { return &recordingSink{} }); err == nil {
 			t.Fatalf("expired Deadline unexpectedly succeeded")
+		}
+	})
+
+	// 6. Virtual table (rootpage==0) and out-of-range rootpage on gen_metadata/steps MUST fail closed!
+	t.Run("virtual_table_and_corrupt_target_schema_fail_closed", func(t *testing.T) {
+		cliDir, convDir := makeConvLayout(t)
+		convVirt := "conv-virtual"
+		ls := openLiveSQLite(t, filepath.Join(convDir, convVirt+".db"))
+		ls.exec(t, `
+			CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+			PRAGMA writable_schema=ON;
+			UPDATE sqlite_schema SET rootpage=0, sql='CREATE VIRTUAL TABLE gen_metadata USING fts5(idx, data)' WHERE name='gen_metadata';
+			PRAGMA writable_schema=OFF;
+		`)
+		if _, _, err := ScanDatabase(NewOperationBudget(context.Background()), cliDir, convVirt, func() ScanSink { return &recordingSink{} }); err == nil {
+			t.Fatalf("ScanDatabase silently ignored CREATE VIRTUAL TABLE gen_metadata (rootpage==0); expected fail-closed error")
+		}
+
+		convBadRoot := "conv-bad-rootpage"
+		ls2 := openLiveSQLite(t, filepath.Join(convDir, convBadRoot+".db"))
+		ls2.exec(t, `
+			CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+			PRAGMA writable_schema=ON;
+			UPDATE sqlite_schema SET rootpage=99999 WHERE name='gen_metadata';
+			PRAGMA writable_schema=OFF;
+		`)
+		if _, _, err := ScanDatabase(NewOperationBudget(context.Background()), cliDir, convBadRoot, func() ScanSink { return &recordingSink{} }); err == nil {
+			t.Fatalf("ScanDatabase silently ignored out-of-range rootpage on gen_metadata; expected fail-closed error")
 		}
 	})
 }

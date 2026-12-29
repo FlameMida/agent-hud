@@ -489,14 +489,18 @@ func verifyTelemetryMigration(disk CursorState, hasDisk bool, cand ScanCandidate
 	}
 	expected := computeExpectedMigratedCursor(disk, cand)
 
-	// Concurrent winner check: converge idempotently ONLY when equal-offset, continuous, AND compatible.
+	// Concurrent winner check: converge idempotently ONLY when equal-offset, continuous,
+	// valid aligned prefix hash state, AND compatible. If disk's AlignedPrefixHashState is
+	// corrupted despite TelemetryFieldsVersion >= 1, fall through to repair disk state.
 	if disk.TelemetryFieldsVersion >= cursorTelemetryFieldsVersion {
-		if cand.ProbeOffset == disk.Offset &&
-			isCursorContinuousWithFile(disk, liveF, liveSize, liveInode) &&
-			isCompatibleMigrationWinner(disk, expected) {
-			return disk, false, true
+		if _, rErr := restoreAlignedPrefixHasher(liveF, disk.AlignedPrefixOffset, disk.AlignedPrefixHashState, disk.Offset, disk.FullPrefixSHA256); rErr == nil {
+			if cand.ProbeOffset == disk.Offset &&
+				isCursorContinuousWithFile(disk, liveF, liveSize, liveInode) &&
+				isCompatibleMigrationWinner(disk, expected) {
+				return disk, false, true
+			}
+			return disk, false, false
 		}
-		return disk, false, false
 	}
 
 	if cand.BaseSourceGen != disk.SourceGen || cand.ProbeOffset < disk.Offset {

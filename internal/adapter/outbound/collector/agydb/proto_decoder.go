@@ -4,11 +4,48 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
 )
+
+func containsASCIIFold(haystack []byte, needleLower string) bool {
+	n := len(needleLower)
+	if n == 0 {
+		return true
+	}
+	if len(haystack) < n {
+		return false
+	}
+	limit := len(haystack) - n
+	first := needleLower[0]
+	for i := 0; i <= limit; i++ {
+		c := haystack[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != first {
+			continue
+		}
+		match := true
+		for j := 1; j < n; j++ {
+			b := haystack[i+j]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != needleLower[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
 
 const (
 	maxProtoDepth    = 32
@@ -232,8 +269,7 @@ func DecodeGenMetadataBlob(budget *OperationBudget, data []byte) (*DecodedGenMet
 					return nil, err
 				}
 				pos = npos
-				low := strings.ToLower(string(sub))
-				if strings.Contains(low, "cancel") || strings.Contains(low, "abort") {
+				if containsASCIIFold(sub, "cancel") || containsASCIIFold(sub, "abort") {
 					out.Canceled = true
 				}
 			} else {
@@ -837,7 +873,11 @@ func decodeDuration(budget *OperationBudget, data []byte, depth int, dst *protoD
 				return err
 			}
 			pos = npos
-			dst.nanos = int32(v)
+			iv := int64(v)
+			if iv < math.MinInt32 || iv > math.MaxInt32 {
+				return fmt.Errorf("%w: duration nanos int32 overflow", errInvalidProto)
+			}
+			dst.nanos = int32(iv)
 		default:
 			npos, err := skipProtoField(data, pos, wt)
 			if err != nil {
@@ -887,9 +927,11 @@ func decodeRetryInfoOut(budget *OperationBudget, data []byte, depth int) (int64,
 						return 0, err
 					}
 					p = np
-					if sv, ok := CheckedUint64ToInt64(v); ok {
-						outTok = sv
+					sv, ok := CheckedUint64ToInt64(v)
+					if !ok {
+						return 0, fmt.Errorf("%w: RetryInfo.usage.out overflow", errInvalidProto)
 					}
+					outTok = sv
 				} else {
 					np, err := skipProtoField(sub, p, swt)
 					if err != nil {
@@ -1031,7 +1073,9 @@ func decodePlannerConfig(budget *OperationBudget, data []byte, depth int, out *D
 }
 
 // DecodeCheckpointPayloadBytes returns the total UTF-8 byte count across checkpoint fields
-// 30.5, all 30.30.1, and all 30.31.1 without retaining any summary plaintext.
+// 30.5 (scalar last-wins across merged field 30 messages), all 30.30.1, and all 30.31.1
+// (scalar last-wins inside each embedded message, summed across repeated 30.30/30.31 entries)
+// without retaining any summary plaintext.
 func DecodeCheckpointPayloadBytes(budget *OperationBudget, data []byte) (int64, error) {
 	if len(data) == 0 {
 		return 0, nil
@@ -1039,7 +1083,8 @@ func DecodeCheckpointPayloadBytes(budget *OperationBudget, data []byte) (int64, 
 	if int64(len(data)) > MaxSingleBlobBytes {
 		return 0, ErrBudgetExceeded
 	}
-	var total int64
+	var field5Len int64
+	var repeatedSum int64
 	pos := 0
 	for pos < len(data) {
 		fnum, wt, next, err := readProtoTag(budget, data, pos)
@@ -1056,15 +1101,9 @@ func DecodeCheckpointPayloadBytes(budget *OperationBudget, data []byte) (int64, 
 				return 0, err
 			}
 			pos = npos
-			n, err := decodeCheckpointInnerBytes(budget, sub, 1)
-			if err != nil {
+			if err := decodeCheckpointInnerBytes(budget, sub, 1, &field5Len, &repeatedSum); err != nil {
 				return 0, err
 			}
-			sum, ok := CheckedAddInt64(total, n)
-			if !ok {
-				return 0, fmt.Errorf("%w: checkpoint byte sum overflow", errInvalidProto)
-			}
-			total = sum
 		} else {
 			npos, err := skipProtoField(data, pos, wt)
 			if err != nil {
@@ -1073,70 +1112,69 @@ func DecodeCheckpointPayloadBytes(budget *OperationBudget, data []byte) (int64, 
 			pos = npos
 		}
 	}
+	total, ok := CheckedAddInt64(field5Len, repeatedSum)
+	if !ok {
+		return 0, fmt.Errorf("%w: checkpoint byte sum overflow", errInvalidProto)
+	}
 	return total, nil
 }
 
-func decodeCheckpointInnerBytes(budget *OperationBudget, data []byte, depth int) (int64, error) {
+func decodeCheckpointInnerBytes(budget *OperationBudget, data []byte, depth int, field5Len, repeatedSum *int64) error {
 	if depth > maxProtoDepth {
-		return 0, fmt.Errorf("%w: max recursion depth exceeded", errInvalidProto)
+		return fmt.Errorf("%w: max recursion depth exceeded", errInvalidProto)
 	}
-	var total int64
 	pos := 0
 	for pos < len(data) {
 		fnum, wt, next, err := readProtoTag(budget, data, pos)
 		if err != nil {
-			return 0, err
+			return err
 		}
 		pos = next
 		switch fnum {
-		case 5: // 30.5
+		case 5: // 30.5 (scalar string -> last-wins)
 			if wt != 2 {
-				return 0, fmt.Errorf("%w: checkpoint.30.5 wrong wire type", errInvalidProto)
+				return fmt.Errorf("%w: checkpoint.30.5 wrong wire type", errInvalidProto)
 			}
 			sub, npos, err := readProtoBytes(data, pos)
 			if err != nil {
-				return 0, err
+				return err
 			}
 			pos = npos
-			sum, ok := CheckedAddInt64(total, int64(len(sub)))
-			if !ok {
-				return 0, fmt.Errorf("%w: checkpoint sum overflow", errInvalidProto)
-			}
-			total = sum
-		case 30, 31: // 30.30.1 and 30.31.1
+			*field5Len = int64(len(sub))
+		case 30, 31: // repeated 30.30 / 30.31 messages -> sum each entry's scalar field 1
 			if wt != 2 {
-				return 0, fmt.Errorf("%w: checkpoint.30.%d wrong wire type", errInvalidProto, fnum)
+				return fmt.Errorf("%w: checkpoint.30.%d wrong wire type", errInvalidProto, fnum)
 			}
 			sub, npos, err := readProtoBytes(data, pos)
 			if err != nil {
-				return 0, err
+				return err
 			}
 			pos = npos
 			n, err := decodeNestedField1Bytes(budget, sub, depth+1)
 			if err != nil {
-				return 0, err
+				return err
 			}
-			sum, ok := CheckedAddInt64(total, n)
+			sum, ok := CheckedAddInt64(*repeatedSum, n)
 			if !ok {
-				return 0, fmt.Errorf("%w: checkpoint sum overflow", errInvalidProto)
+				return fmt.Errorf("%w: checkpoint sum overflow", errInvalidProto)
 			}
-			total = sum
+			*repeatedSum = sum
 		default:
 			npos, err := skipProtoField(data, pos, wt)
 			if err != nil {
-				return 0, err
+				return err
 			}
 			pos = npos
 		}
 	}
-	return total, nil
+	return nil
 }
 
 func decodeNestedField1Bytes(budget *OperationBudget, data []byte, depth int) (int64, error) {
 	if depth > maxProtoDepth {
 		return 0, fmt.Errorf("%w: max recursion depth exceeded", errInvalidProto)
 	}
-	var total int64
+	var lastLen int64
 	pos := 0
 	for pos < len(data) {
 		fnum, wt, next, err := readProtoTag(budget, data, pos)
@@ -1153,11 +1191,7 @@ func decodeNestedField1Bytes(budget *OperationBudget, data []byte, depth int) (i
 				return 0, err
 			}
 			pos = npos
-			sum, ok := CheckedAddInt64(total, int64(len(sub)))
-			if !ok {
-				return 0, fmt.Errorf("%w: checkpoint sum overflow", errInvalidProto)
-			}
-			total = sum
+			lastLen = int64(len(sub))
 		} else {
 			npos, err := skipProtoField(data, pos, wt)
 			if err != nil {
@@ -1166,5 +1200,5 @@ func decodeNestedField1Bytes(budget *OperationBudget, data []byte, depth int) (i
 			pos = npos
 		}
 	}
-	return total, nil
+	return lastLen, nil
 }

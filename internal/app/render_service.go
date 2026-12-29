@@ -937,9 +937,10 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 						BypassStaleOnChange: strings.EqualFold(c.Name(), "transcript") || isAgy,
 						BgCollector:         bgC,
 					}
-					if swrState, bgFn, hit := s.swr.CollectWithOptions(colCtx, c, st, swrOpts); hit {
+					swrState, bgFn, hit := s.swr.CollectWithOptions(colCtx, c, st, swrOpts)
+					deferBg = bgFn
+					if hit {
 						st = swrState
-						deferBg = bgFn
 					} else if colCtx.Err() != nil {
 						timedOut = true
 						ok = false

@@ -238,12 +238,8 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 		sysmem.NewCollector(fileCache),
 	}
 
-	agyConvRootResolver := func(reqEnv map[string]string) (string, bool) {
-		effEnv := reqEnv
-		if effEnv == nil {
-			effEnv = env
-		}
-		cliDir := paths.AgyCLIConfigDir(effEnv)
+	agyConvRootResolver := func(_ map[string]string) (string, bool) {
+		cliDir := paths.AgyCLIConfigDir(env)
 		if cliDir == "" {
 			return "", false
 		}

@@ -520,6 +520,13 @@ func TestRenderServiceOrdinaryMidRenderReloadRevokesAndUnreadableDeniesAllAgyDBP
 		})
 	})
 
+	t.Run("ordinary_reload_replaced_with_directory_not_valid", func(t *testing.T) {
+		runMidRenderMutation(t, func(cfgPath string) {
+			_ = os.Remove(cfgPath)
+			_ = os.Mkdir(cfgPath, 0o700)
+		})
+	})
+
 	// 4. PrepareRender without Commit() creates ZERO .hmac.key, ZERO agydb disk cache, ZERO SWR publication!
 	t.Run("abandoned_prepare_render_creates_zero_hmac_key_and_zero_agydb_writes", func(t *testing.T) {
 		tmp := t.TempDir()
@@ -737,4 +744,233 @@ func TestSWRCoordinatorAgyDBSessionIsolationJournalMandatoryInvalidationAndAband
 	if budgetsCreated.Load() != 1 {
 		t.Fatalf("expected ChangeSignature + CollectWithStatus to share 1 OperationBudget via ScopedBudgetCollector, created %d", budgetsCreated.Load())
 	}
+}
+
+type failingAgySWRStub struct {
+	mu      sync.Mutex
+	sig     port.ChangeSignatureResult
+	status  port.CollectStatus
+	calls   int
+	sigHits int
+}
+
+func (f *failingAgySWRStub) Name() string         { return "agydb" }
+func (f *failingAgySWRStub) RequiredBy() []string { return []string{"context"} }
+func (f *failingAgySWRStub) SWRDomainKey(st *hud.CanonicalState) string {
+	return "stub:" + st.Workspace.ConversationID
+}
+func (f *failingAgySWRStub) ChangeSignature(_ context.Context, _ *hud.CanonicalState) port.ChangeSignatureResult {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sigHits++
+	return f.sig
+}
+func (f *failingAgySWRStub) Collect(ctx context.Context, st *hud.CanonicalState) error {
+	_, err := f.CollectWithStatus(ctx, st)
+	return err
+}
+func (f *failingAgySWRStub) CollectWithStatus(_ context.Context, st *hud.CanonicalState) (port.CollectStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if f.status == port.CollectStatusOK {
+		st.AgyDB = &hud.AgyDBTelemetry{
+			Available:     true,
+			CtxUsed:       123_000,
+			CtxMax:        512_000,
+			ScanChangeSig: f.sig.Signature,
+		}
+		return port.CollectStatusOK, nil
+	}
+	return f.status, nil
+}
+
+func TestSWRCoordinatorAgyDBOversized16MiBScanCircuitBreakerAndRevokedZeroSlot(t *testing.T) {
+	// 1. >16 MiB DB via SWRCoordinator: MUST succeed foreground scan (Available==true) while NEVER caching in SWR!
+	t.Run("oversized_16mib_db_succeeds_via_swr_without_caching", func(t *testing.T) {
+		tmp := t.TempDir()
+		cacheDir := filepath.Join(tmp, "cache")
+		cliDir := filepath.Join(tmp, "agy-cli")
+		convID := "conv-big16m"
+		dbPath := filepath.Join(cliDir, "conversations", convID+".db")
+		seedSQLiteAgyDB(t, dbPath, []string{"gen_orchestrator_planner.bin"}, `
+			INSERT INTO gen_metadata(idx, data) VALUES(2, zeroblob(17000000));
+			PRAGMA wal_checkpoint(TRUNCATE);
+		`)
+		fi, err := os.Stat(dbPath)
+		if err != nil || fi.Size() <= 16<<20 {
+			t.Fatalf("expected >16 MiB DB, stat err=%v size=%d", err, fi.Size())
+		}
+
+		fc := cache.NewFileCache(cacheDir)
+		agyCol := agydb.NewCollector(fc, agydb.WithCLIDirOverride(cliDir))
+		now := time.Date(2026, 12, 29, 16, 0, 0, 0, time.UTC)
+		swr := app.NewSWRCoordinator([]port.Collector{agyCol}, func() time.Time { return now })
+		defer func() { _ = swr.Close(context.Background()) }()
+
+		in := hud.CanonicalState{HostID: "agy", Workspace: hud.WorkspaceInfo{ConversationID: convID, SessionID: convID, CWD: tmp}}
+		st, pubFn, hit := swr.CollectWithOptions(context.Background(), agyCol, in, app.SWRCollectOptions{
+			DeferPublication: true, DeferBackground: true, BypassStaleOnChange: true,
+		})
+		if !hit || st.AgyDB == nil || !st.AgyDB.Available || st.AgyDB.CtxUsed != 120_000 {
+			t.Fatalf(">16 MiB DB via SWRCoordinator failed: hit=%v agy=%+v", hit, st.AgyDB)
+		}
+		if pubFn != nil {
+			pubFn()
+		}
+		// Uncacheable >16 MiB DB must NEVER be cached in SWR!
+		if _, roHit := swr.Collect(context.Background(), agyCol, in, true); roHit {
+			t.Fatalf(">16 MiB DB was cached in SWR despite uncacheable identity")
+		}
+	})
+
+	// 2. DeferPublication circuit breaker (3 authorized failures -> 30s open),
+	//    abandoned/revoked calls create ZERO SWR slots & do NOT evict LRU,
+	//    and ChangeSigInvalidate under open circuit still forbids stale reuse!
+	t.Run("defer_publication_breaker_revoked_zero_eviction_and_open_circuit_journal_invalidation", func(t *testing.T) {
+		var mu sync.Mutex
+		now := time.Date(2026, 12, 29, 16, 5, 0, 0, time.UTC)
+		clock := func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		}
+
+		stub := &failingAgySWRStub{
+			sig:    port.ChangeSignatureResult{Status: port.ChangeSigValid, Signature: "sig-v1"},
+			status: port.CollectStatusOK,
+		}
+		swr := app.NewSWRCoordinator([]port.Collector{stub}, clock)
+		defer func() { _ = swr.Close(context.Background()) }()
+
+		// Fill SWR domain to exact 64-entry cap with published entries fill-aa..fill-cl (monotonically advancing clock so fill-aa is strictly LRU).
+		for i := 0; i < 64; i++ {
+			mu.Lock()
+			now = now.Add(time.Millisecond)
+			mu.Unlock()
+			id := "fill-" + string(rune('a'+i/26)) + string(rune('a'+i%26))
+			in := hud.CanonicalState{HostID: "agy", Workspace: hud.WorkspaceInfo{ConversationID: id, SessionID: id}}
+			_, pub, hit := swr.CollectWithOptions(context.Background(), stub, in, app.SWRCollectOptions{
+				DeferPublication: true, DeferBackground: true, BypassStaleOnChange: true,
+			})
+			if !hit || pub == nil {
+				t.Fatalf("seed fill %d failed", i)
+			}
+			pub()
+		}
+
+		// Abandoned/revoked DeferPublication on a 65th key MUST NOT create a slot or evict conv-0 ("fill-aa")!
+		inRevoked := hud.CanonicalState{HostID: "agy", Workspace: hud.WorkspaceInfo{ConversationID: "revoked-65", SessionID: "revoked-65"}}
+		_, _, hitRev := swr.CollectWithOptions(context.Background(), stub, inRevoked, app.SWRCollectOptions{
+			DeferPublication: true, DeferBackground: true, BypassStaleOnChange: true,
+		})
+		if !hitRev {
+			t.Fatal("expected probe hit before revoke")
+		}
+		// Do NOT call publishFn! Verify fill-aa was NOT evicted!
+		inFirst := hud.CanonicalState{HostID: "agy", Workspace: hud.WorkspaceInfo{ConversationID: "fill-aa", SessionID: "fill-aa"}}
+		if _, roHit := swr.Collect(context.Background(), stub, inFirst, true); !roHit {
+			t.Fatal("abandoned DeferPublication created SWR slot and evicted existing LRU entry fill-aa!")
+		}
+
+		// Now switch stub to failing and test 3x/30s circuit breaker on a fresh key:
+		// First 3 abandoned failures (callback discarded) MUST NOT trip breaker.
+		stub.mu.Lock()
+		stub.status = port.CollectStatusFailedOrTimeout
+		stub.calls = 0
+		stub.mu.Unlock()
+		inBreak := hud.CanonicalState{HostID: "agy", Workspace: hud.WorkspaceInfo{ConversationID: "breaker-key", SessionID: "breaker-key"}}
+		for i := 0; i < 3; i++ {
+			_, _, hit := swr.CollectWithOptions(context.Background(), stub, inBreak, app.SWRCollectOptions{
+				DeferPublication: true, DeferBackground: true, BypassStaleOnChange: true,
+			})
+			if hit {
+				t.Fatalf("unexpected hit on failed probe")
+			}
+		}
+		// 3 authorized failures (invoking returned deferred failure callback) MUST open the circuit!
+		for i := 0; i < 3; i++ {
+			_, fn, hit := swr.CollectWithOptions(context.Background(), stub, inBreak, app.SWRCollectOptions{
+				DeferPublication: true, DeferBackground: true, BypassStaleOnChange: true,
+			})
+			if hit {
+				t.Fatalf("unexpected hit on failed probe")
+			}
+			if fn == nil {
+				t.Fatalf("DeferPublication failure %d returned nil breaker callback", i+1)
+			}
+			fn()
+		}
+		stub.mu.Lock()
+		callsBeforeOpen := stub.calls
+		stub.mu.Unlock()
+		if callsBeforeOpen != 6 {
+			t.Fatalf("expected 6 probe calls (3 abandoned + 3 authorized), got %d", callsBeforeOpen)
+		}
+
+		// 7th call within 30s cooldown MUST fail fast without calling collector!
+		_, _, hitOpen := swr.CollectWithOptions(context.Background(), stub, inBreak, app.SWRCollectOptions{
+			DeferPublication: true, DeferBackground: true, BypassStaleOnChange: true,
+		})
+		if hitOpen {
+			t.Fatal("expected fail-fast miss under open circuit")
+		}
+		stub.mu.Lock()
+		callsWhileOpen := stub.calls
+		stub.mu.Unlock()
+		if callsWhileOpen != callsBeforeOpen {
+			t.Fatalf("open circuit did not fail fast: calls grew %d -> %d", callsBeforeOpen, callsWhileOpen)
+		}
+
+		// Open circuit on a cached key + ChangeSigInvalidate (e.g. non-empty -journal):
+		// First recover after 31s and cache a fresh value, advance past 1s TTL with changed sig to trip breaker,
+		// then verify ChangeSigInvalidate STILL invalidates & forbids stale reuse under open circuit!
+		mu.Lock()
+		now = now.Add(31 * time.Second)
+		mu.Unlock()
+		stub.mu.Lock()
+		stub.status = port.CollectStatusOK
+		stub.sig = port.ChangeSignatureResult{Status: port.ChangeSigValid, Signature: "sig-v2"}
+		stub.mu.Unlock()
+		_, pubRec, hitRec := swr.CollectWithOptions(context.Background(), stub, inBreak, app.SWRCollectOptions{
+			DeferPublication: true, DeferBackground: true, BypassStaleOnChange: true,
+		})
+		if !hitRec || pubRec == nil {
+			t.Fatal("half-open recovery probe failed")
+		}
+		pubRec()
+
+		// Now advance past 1s fresh TTL (into stale window), change signature, and fail 3 times to open circuit while stale data exists.
+		mu.Lock()
+		now = now.Add(2 * time.Second)
+		mu.Unlock()
+		stub.mu.Lock()
+		stub.status = port.CollectStatusFailedOrTimeout
+		stub.sig = port.ChangeSignatureResult{Status: port.ChangeSigValid, Signature: "sig-v3"}
+		stub.mu.Unlock()
+		for i := 0; i < 3; i++ {
+			_, fn, _ := swr.CollectWithOptions(context.Background(), stub, inBreak, app.SWRCollectOptions{
+				DeferPublication: true, DeferBackground: true, BypassStaleOnChange: true,
+			})
+			if fn != nil {
+				fn()
+			}
+		}
+		// While circuit is open and stale data exists, non-empty -journal (ChangeSigInvalidate) MUST invalidate and return false!
+		stub.mu.Lock()
+		stub.sig = port.ChangeSignatureResult{Status: port.ChangeSigInvalidate}
+		stub.mu.Unlock()
+		if _, _, hitJ := swr.CollectWithOptions(context.Background(), stub, inBreak, app.SWRCollectOptions{
+			DeferPublication: true, DeferBackground: true, BypassStaleOnChange: true,
+		}); hitJ {
+			t.Fatal("ChangeSigInvalidate under open circuit returned stale SWR data!")
+		}
+		// Even after journal disappears, invalidated entry MUST stay cleared (read-only miss)!
+		stub.mu.Lock()
+		stub.sig = port.ChangeSignatureResult{Status: port.ChangeSigValid, Signature: "sig-v2"}
+		stub.mu.Unlock()
+		if _, roHit := swr.Collect(context.Background(), stub, inBreak, true); roHit {
+			t.Fatal("invalidated entry survived ChangeSigInvalidate under open circuit!")
+		}
+	})
 }

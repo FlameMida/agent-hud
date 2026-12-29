@@ -2,6 +2,8 @@ package pi_test
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -266,5 +268,25 @@ func TestPiDetectWidthCompositeAndRawCWD(t *testing.T) {
 	}
 	if stLines.Workspace.CWD != "/tmp/pwd " || stLines.Workspace.ProjectName != "pwd " {
 		t.Fatalf("PWD trailing-space lost: CWD=%q ProjectName=%q", stLines.Workspace.CWD, stLines.Workspace.ProjectName)
+	}
+}
+
+func TestPiCompactionSettingsHugeExponentGuard(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"compaction":{"enabled":1e999999999,"reserveTokens":1e999999999}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	norm := pi.NewNormalizer()
+	st, err := norm.Normalize([]byte(`{"model":{"provider":"anthropic","id":"claude-sonnet-4-5"}}`), map[string]string{
+		"PI_CODING_AGENT_DIR": dir,
+	})
+	if err != nil {
+		t.Fatalf("Normalize failed: %v", err)
+	}
+	if st.HostContextHints == nil || !st.HostContextHints.PiInvalidCompactionSetting {
+		t.Fatalf("expected huge-exponent reserveTokens to mark PiInvalidCompactionSetting=true, got %+v", st.HostContextHints)
+	}
+	if st.HostContextHints.AutoCompactDisabled {
+		t.Fatalf("expected huge-exponent enabled=1e999999999 to be truthy (not disabled)")
 	}
 }

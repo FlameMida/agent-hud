@@ -251,7 +251,7 @@ func scanOnce(budget *OperationBudget, cliDir, convID string, newSink func() Sca
 	// 1. Scan sqlite_schema rooted at Page 1 to locate gen_metadata and steps.
 	type schemaEntry struct {
 		rootPage uint32
-		sql      string
+		schema   *tableSchema
 	}
 	tables := make(map[string]schemaEntry)
 	err = reader.walkTableBTree(1, make(map[uint32]struct{}), 0, func(rowid int64, cell *cellPayload) error {
@@ -274,37 +274,38 @@ func scanOnce(budget *OperationBudget, cliDir, convID string, newSink func() Sca
 		if lowerName != "gen_metadata" && lowerName != "steps" {
 			return nil
 		}
-		rootPg, ok, err := cell.readInt(cols, 3)
-		if err != nil || !ok || rootPg < 1 || rootPg > int64(reader.logicalPages) {
-			return err
-		}
 		sqlStr, ok, err := cell.readText(cols, 4, reader.encoding)
-		if err != nil || !ok {
+		if err != nil {
 			return err
 		}
-		tables[lowerName] = schemaEntry{rootPage: uint32(rootPg), sql: sqlStr}
+		if !ok {
+			return fmt.Errorf("%w: target table %s missing sql DDL", ErrCorruptDB, lowerName)
+		}
+		ts, ddlErr := parseCreateTableDDL(sqlStr)
+		if ddlErr != nil {
+			return ddlErr
+		}
+		rootPg, ok, err := cell.readInt(cols, 3)
+		if err != nil {
+			return err
+		}
+		if !ok || rootPg < 1 || rootPg > int64(reader.logicalPages) {
+			return fmt.Errorf("%w: target table %s invalid rootpage %d", ErrCorruptDB, lowerName, rootPg)
+		}
+		tables[lowerName] = schemaEntry{rootPage: uint32(rootPg), schema: ts}
 		return nil
 	})
 	if err != nil {
 		return nil, nil, shouldRetryMidScanErr(budget, pinned, preSnap, err), err
 	}
 
-	// Parse DDL for discovered target tables (structural DDL rejection is non-retryable!).
 	var genSchema *tableSchema
 	if ent, ok := tables["gen_metadata"]; ok {
-		ts, ddlErr := parseCreateTableDDL(ent.sql)
-		if ddlErr != nil {
-			return nil, nil, false, ddlErr
-		}
-		genSchema = ts
+		genSchema = ent.schema
 	}
 	var stepsSchema *tableSchema
 	if ent, ok := tables["steps"]; ok {
-		ts, ddlErr := parseCreateTableDDL(ent.sql)
-		if ddlErr != nil {
-			return nil, nil, false, ddlErr
-		}
-		stepsSchema = ts
+		stepsSchema = ent.schema
 	}
 
 	// Fresh attempt-local ScanSink (completely discarded if post-scan verification fails).
@@ -394,9 +395,7 @@ func scanOnce(budget *OperationBudget, cliDir, convID string, newSink func() Sca
 		}
 	}
 
-	if testBeforePostVerifyHook != nil {
-		testBeforePostVerifyHook(attempt)
-	}
+	runTestBeforePostVerifyHook(attempt)
 
 	// 4. Post-scan verification: re-verify pinned directories, absence of -journal, os.SameFile,
 	// and EqualForScanConsistency (which enforces DBContentSHA256 equality whenever computed).

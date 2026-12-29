@@ -24,6 +24,7 @@ import (
 	"github.com/FlameMida/agent-hud/internal/domain/config"
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
 	"github.com/FlameMida/agent-hud/internal/domain/layout"
+	domainpricing "github.com/FlameMida/agent-hud/internal/domain/pricing"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
@@ -660,6 +661,92 @@ func TestInspectBidirectionalReprojectionCatalogDriftFullPrefixContinuityAndReda
 		repTrue := runRolloutCase(t, trueAppend, nil)
 		if repTrue.State.Context.Used != 55_000 || repTrue.State.Context.Estimated {
 			t.Fatalf("true-append rollout must replace estimate with 55_000 Estimated=false, got %+v", repTrue.State.Context)
+		}
+
+		// 7. Evicted cursor cache + RolloutSourceGen > 1 (e.g. 3) on true append MUST still be accepted!
+		snapStoreGen3 := cache.NewSessionSnapshotStoreWithClock(t.TempDir(), nowFn)
+		snapGen3 := codexSnap
+		diagCopy := hud.CloneContextDiagnostics(codexSnap.State.ContextDiagnostics)
+		diagCopy.Evidence.RolloutSourceGen = 3
+		snapGen3.State.ContextDiagnostics = diagCopy
+		if err := snapStoreGen3.SaveIfChanged(snapGen3, now); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(rolloutPath, trueAppend, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fcEvicted := cache.NewFileCache(t.TempDir()) // empty / evicted cursor cache
+		trColGen3 := transcript.NewCollector(fcEvicted, transcript.WithNowFn(nowFn))
+		profAutoGen3, _ := config.PresetProfile("full")
+		profAutoGen3.Context.BudgetMode = "autoCompact"
+		svcGen3 := app.NewInspectService(snapStoreGen3, []port.Collector{trColGen3}, nil, nil)
+		svcGen3.SetReadOnlyCacheStore(cache.NewReadOnlyCacheStore(fcEvicted))
+		svcGen3.SetConfigStore(staticConfigStore{profile: profAutoGen3})
+		svcGen3.SetNowFn(nowFn)
+		repGen3, err := svcGen3.Inspect(context.Background(), port.InspectRequest{HostID: "codex", SessionID: "thr-cont", CWD: tmp})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if repGen3.State.Context.Used != 55_000 || repGen3.State.Context.Estimated {
+			t.Fatalf("evicted cursor with RolloutSourceGen=3 must accept verified true append: got %+v", repGen3.State.Context)
+		}
+	})
+
+	// (c) Catalog-addition drift immunity when snapshot was captured with CatalogRawLimit==0!
+	t.Run("catalog_addition_drift_immunity_when_evidence_catalog_raw_limit_zero", func(t *testing.T) {
+		tmp := t.TempDir()
+		cacheDir := filepath.Join(tmp, "cache")
+		snapStore := cache.NewSessionSnapshotStoreWithClock(cacheDir, nowFn)
+
+		snap := port.SessionSnapshot{
+			HostID: "claude", SessionID: "claude-cat0", CWD: tmp,
+			State: hud.CanonicalState{
+				HostID:  "claude",
+				Model:   hud.ModelInfo{ID: "claude-sonnet-4-5", DisplayName: "Claude Sonnet 4.5"},
+				Context: hud.MetricRatio{Used: 50_000, Limit: 200_000, HasLimit: true, UsedPct: 25, HasPct: true},
+				ContextDiagnostics: &hud.ContextDiagnostics{
+					BudgetMode:          "autoCompact",
+					PhysicalLimit:       200_000,
+					PhysicalLimitSource: "builtin",
+					EffectiveLimit:      200_000,
+					Evidence: &hud.ContextSourceEvidence{
+						SchemaVersion:   1,
+						ModelID:         "claude-sonnet-4-5",
+						HostUsed:        50_000,
+						HasHostUsed:     true,
+						ObservedUsed:    50_000,
+						CatalogRawLimit: 0, // absent from catalog at capture time!
+					},
+				},
+			},
+		}
+		if err := snapStore.SaveIfChanged(snap, now); err != nil {
+			t.Fatal(err)
+		}
+
+		// Live CostResolver now has a catalog entry giving claude-sonnet-4-5 1_000_000!
+		catStore := &stubCatalogStore{
+			ok: true,
+			cat: domainpricing.Catalog{
+				SchemaVersion: 1,
+				Source:        "catalog",
+				Models:        map[string]domainpricing.ModelPrice{"claude-sonnet-4-5": {ContextWindow: 1_000_000}},
+			},
+		}
+		resolver := app.NewCostResolver(catStore, nil, nil)
+		profPhys, _ := config.PresetProfile("full")
+		profPhys.Context.BudgetMode = "physical"
+		svc := app.NewInspectService(snapStore, nil, nil, nil)
+		svc.SetCostResolver(resolver)
+		svc.SetConfigStore(staticConfigStore{profile: profPhys})
+		svc.SetNowFn(nowFn)
+
+		rep, err := svc.Inspect(context.Background(), port.InspectRequest{HostID: "claude", SessionID: "claude-cat0", CWD: tmp})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.State.Context.Limit != 200_000 {
+			t.Fatalf("snapshot captured with CatalogRawLimit==0 drifted to live catalog %d, want 200_000", rep.State.Context.Limit)
 		}
 	})
 }

@@ -1,12 +1,15 @@
 package agydb
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -411,6 +414,86 @@ func TestAgyDBCollectorBurstTailFlushRetryQuarantineCanceledAndTTFTOnly(t *testi
 	if ents, _ := os.ReadDir(roCacheDir); len(ents) != 0 {
 		t.Fatalf("ReadOnlyCacheStore wrote to disk: %+v", ents)
 	}
+}
+
+func TestProtoDecoderReviewFixesZeroAllocGenErrorDurationNanosRetryOverflowAndCheckpointLastWins(t *testing.T) {
+	appendTag := func(dst []byte, field uint64, wt uint64) []byte {
+		return binary.AppendUvarint(dst, (field<<3)|wt)
+	}
+	appendBytesField := func(dst []byte, field uint64, val []byte) []byte {
+		dst = appendTag(dst, field, 2)
+		dst = binary.AppendUvarint(dst, uint64(len(val)))
+		return append(dst, val...)
+	}
+	appendVarintField := func(dst []byte, field uint64, val uint64) []byte {
+		dst = appendTag(dst, field, 0)
+		return binary.AppendUvarint(dst, val)
+	}
+
+	// 1. Oversized generationError (2 MiB) detects ABORT without multi-MiB heap allocation!
+	t.Run("generation_error_zero_large_heap_alloc", func(t *testing.T) {
+		bigErr := append(bytes.Repeat([]byte("x"), 2<<20), []byte("Request ABORTED")...)
+		blob := appendBytesField(nil, 1, appendVarintField(nil, 3, 1667))
+		blob = appendBytesField(blob, 5, bigErr)
+
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		dec, err := DecodeGenMetadataBlob(NewOperationBudget(context.Background()), blob)
+		runtime.ReadMemStats(&after)
+		if err != nil || !dec.Canceled {
+			t.Fatalf("expected Canceled=true, err=%v dec=%+v", err, dec)
+		}
+		if delta := after.TotalAlloc - before.TotalAlloc; delta > 256*1024 {
+			t.Fatalf("generationError allocated %d bytes for 2 MiB error (want zero-copy scan)", delta)
+		}
+	})
+
+	// 2. Duration nanos > MaxInt32 ((1<<32)+5) MUST return error (not silently truncate to 5ns)!
+	t.Run("duration_nanos_int32_overflow_rejected", func(t *testing.T) {
+		dur := appendVarintField(nil, 1, 1)
+		dur = appendVarintField(dur, 2, (uint64(1)<<32)+5)
+		cm := appendBytesField(nil, 11, dur)
+		blob := appendBytesField(nil, 1, cm)
+		if _, err := DecodeGenMetadataBlob(NewOperationBudget(context.Background()), blob); err == nil {
+			t.Fatalf("expected error on duration nanos int32 overflow (1<<32)+5")
+		}
+	})
+
+	// 3. RetryInfo outputTokens > MaxInt64 MUST return error (not silently drop)!
+	t.Run("retry_info_out_overflow_rejected", func(t *testing.T) {
+		retryUsage := appendVarintField(nil, 3, (uint64(1)<<63)+1)
+		retryInfo := appendBytesField(nil, 2, retryUsage)
+		cm := appendBytesField(nil, 17, retryInfo)
+		blob := appendBytesField(nil, 1, cm)
+		if _, err := DecodeGenMetadataBlob(NewOperationBudget(context.Background()), blob); err == nil {
+			t.Fatalf("expected error on RetryInfo.usage.out uint64->int64 overflow")
+		}
+	})
+
+	// 4. DecodeCheckpointPayloadBytes: scalar 30.5 & 30.30.1 are last-wins; multiple 30.30 messages sum!
+	t.Run("checkpoint_scalar_last_wins_vs_repeated_sum", func(t *testing.T) {
+		var inner1 []byte
+		inner1 = appendBytesField(inner1, 5, []byte("aaaa"))       // 4B (overwritten below)
+		inner1 = appendBytesField(inner1, 5, []byte("bbbbbbbbbb")) // 10B (last-wins)
+
+		var sub30a []byte
+		sub30a = appendBytesField(sub30a, 1, []byte("cc"))    // 2B (overwritten below)
+		sub30a = appendBytesField(sub30a, 1, []byte("ddddd")) // 5B (last-wins inside single 30.30)
+		inner1 = appendBytesField(inner1, 30, sub30a)
+
+		sub30b := appendBytesField(nil, 1, []byte("eee")) // 3B (second repeated 30.30 -> summed!)
+		inner1 = appendBytesField(inner1, 30, sub30b)
+
+		payload := appendBytesField(nil, 30, inner1)
+		got, err := DecodeCheckpointPayloadBytes(NewOperationBudget(context.Background()), payload)
+		if err != nil {
+			t.Fatalf("DecodeCheckpointPayloadBytes failed: %v", err)
+		}
+		if got != 18 {
+			t.Fatalf("DecodeCheckpointPayloadBytes = %d, want 18 (10 + 5 + 3)", got)
+		}
+	})
 }
 
 func FuzzProtoDecoder(f *testing.F) {

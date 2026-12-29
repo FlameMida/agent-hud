@@ -304,8 +304,10 @@ func ReadFileVersionTag(budget *OperationBudget, cliDir, convID string) (DBVersi
 }
 
 // FastChangeSignature performs a fast budget-bound probe for SWR invalidation.
-// Non-empty -journal, path escapes, corrupt headers, budget exhaustion, or non-cacheable
-// identities (>16 MiB or unstable inode) all return ChangeSigInvalidate.
+// Non-empty -journal, path escapes, corrupt headers, or budget exhaustion return
+// ChangeSigInvalidate (forbidding stale reuse and aborting); consistent but uncacheable
+// identities (>16 MiB or unstable inode) return ChangeSigUncacheable so SWR invalidates
+// stale entries, skips caching, and still allows a bounded foreground scan.
 func FastChangeSignature(budget *OperationBudget, cliDir, convID string) port.ChangeSignatureResult {
 	id, err := ReadFileVersionTag(budget, cliDir, convID)
 	if err != nil {
@@ -314,9 +316,12 @@ func FastChangeSignature(budget *OperationBudget, cliDir, convID string) port.Ch
 		}
 		return port.ChangeSignatureResult{Status: port.ChangeSigInvalidate}
 	}
+	if !id.ScanConsistent {
+		return port.ChangeSignatureResult{Status: port.ChangeSigInvalidate}
+	}
 	sig := id.SignatureString()
 	if sig == "" {
-		return port.ChangeSignatureResult{Status: port.ChangeSigInvalidate}
+		return port.ChangeSignatureResult{Status: port.ChangeSigUncacheable}
 	}
 	return port.ChangeSignatureResult{
 		Status:    port.ChangeSigValid,

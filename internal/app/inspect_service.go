@@ -516,9 +516,10 @@ func (s *InspectService) evaluateInspectTelemetry(
 		AgyLocalDbEnabled: reproAgyEnabled,
 	}, now)
 
-	// If snapshot carried CatalogRawLimit and CostResolver had no/different catalog, re-reconcile
-	// with snapshot's immutable CatalogRawLimit to stay immune to offline catalog drift!
-	if hasEvidence && reproCatalogRawLimit > 0 && evalRes.CostCandidate.CatalogRawLimit != reproCatalogRawLimit {
+	// If snapshot carried ContextSourceEvidence and CostResolver had a different catalog
+	// (including when snapshot was captured with CatalogRawLimit==0 before a catalog entry was added),
+	// re-reconcile with snapshot's immutable CatalogRawLimit to stay immune to offline catalog drift!
+	if hasEvidence && evalRes.CostCandidate.CatalogRawLimit != reproCatalogRawLimit {
 		rawCtx := buildRawContextFromEvidence(snapDiag.Evidence, snapCtx, codexRolloutUpgraded, codexLiveState)
 		reconcileStateContextPure(state, rawCtx, effProfile, reproCatalogRawLimit, reproAgyEnabled)
 	}
