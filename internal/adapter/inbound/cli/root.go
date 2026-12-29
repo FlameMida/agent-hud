@@ -23,6 +23,7 @@ import (
 	"github.com/FlameMida/agent-hud/internal/adapter/inbound/mcp"
 	"github.com/FlameMida/agent-hud/internal/adapter/inbound/tui"
 
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/collector/agydb"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/collector/custom"
 	gitcol "github.com/FlameMida/agent-hud/internal/adapter/outbound/collector/git"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/collector/sysmem"
@@ -231,8 +232,25 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 	collectors := []port.Collector{
 		gitcol.NewCollector(fileCache, gitCmdTimeout),
 		transcript.NewCollector(fileCache, transcript.WithEnv(env)),
+		agydb.NewCollector(fileCache, agydb.WithEnv(env)),
 		workspace.NewCollector(fileCache),
 		sysmem.NewCollector(fileCache),
+	}
+
+	agyConvRootResolver := func(reqEnv map[string]string) (string, bool) {
+		effEnv := reqEnv
+		if effEnv == nil {
+			effEnv = env
+		}
+		cliDir := paths.AgyCLIConfigDir(effEnv)
+		if cliDir == "" {
+			return "", false
+		}
+		rawConv := filepath.Join(cliDir, "conversations")
+		if canon, err := paths.ResolveCanonicalTarget(rawConv); err == nil && canon != "" {
+			return canon, true
+		}
+		return filepath.Clean(rawConv), true
 	}
 
 	stagingFactory := func() port.StagingCacheStore {
@@ -273,6 +291,7 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 		renderSvc.SetUpdateSupport(Version, updStateStore, updateTrigger)
 		renderSvc.SetCommitQueue(commitQueue)
 		renderSvc.SetStagingFactory(stagingFactory)
+		renderSvc.SetAgyConvRootResolver(agyConvRootResolver)
 		renderSvc.SetPersistenceErrorRecorder(persistenceTracker)
 
 		return &renderPipeline{
@@ -310,6 +329,7 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 	renderSvc.SetSyncTrigger(syncTrigger)
 	renderSvc.SetUpdateSupport(Version, updStateStore, updateTrigger)
 	renderSvc.SetStagingFactory(stagingFactory)
+	renderSvc.SetAgyConvRootResolver(agyConvRootResolver)
 
 	return &renderPipeline{
 		cfgStore:       cfgStore,
@@ -422,6 +442,11 @@ func NewDefaultRunnerWithOptions(env map[string]string, opts ...RunnerOption) *R
 	roCache := cache.NewReadOnlyCacheStore(p.fileCache)
 	roCollectors := make([]port.Collector, 0, len(p.collectors))
 	for _, col := range p.collectors {
+		// T06 fail-closed staged rollout: explicitly exclude agydb from InspectService until
+		// T07 lands mandatory pre-collection SnapshotPrivacyPolicy + AgyConvRootDigest gating.
+		if strings.EqualFold(col.Name(), "agydb") {
+			continue
+		}
 		if sc, ok := col.(port.CacheScopedCollector); ok {
 			roCollectors = append(roCollectors, sc.WithCacheStore(roCache))
 		} else {

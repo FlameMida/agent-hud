@@ -457,6 +457,18 @@ func parseModelTagContextWindow(modelID string) int64 {
 	}
 }
 
+// LookupCatalogContextWindow returns the raw contextWindow from catalog ONLY (no builtin fallback).
+func LookupCatalogContextWindow(modelID string, catalog *Catalog) int64 {
+	if catalog == nil || len(catalog.Models) == 0 || strings.TrimSpace(modelID) == "" {
+		return 0
+	}
+	candidates := NormalizeModelCandidates(modelID)
+	if p, ok := lookupMapPrice(catalog.Models, modelID, candidates); ok && p.ContextWindow > 0 {
+		return p.ContextWindow
+	}
+	return 0
+}
+
 // ResolveContextWindow resolves the effective context window limit strictly following:
 // override(contextWindow) > host > model_tag([1m]) > catalog(max_input_tokens) > builtin(DefaultContextWindow) > unknown("").
 func ResolveContextWindow(modelID string, overrideWin int64, hostLimit int64, catalog *Catalog) (limit int64, source string) {

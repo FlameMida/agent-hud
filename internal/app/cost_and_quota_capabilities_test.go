@@ -483,6 +483,7 @@ func TestDefaultCostDisabledZeroLedgerIOAndThreeContextFixtures(t *testing.T) {
 		resolver := app.NewCostResolver(&stubCatalogStore{cat: cat, ok: true}, csSpy, lgSpy)
 
 		prof, _ := config.PresetProfile("full") // default CostEnabled() == false
+		prof.Context.BudgetMode = "physical"
 		st := &hud.CanonicalState{
 			HostID:    "agy",
 			Model:     hud.ModelInfo{ID: "gemini-4-neon"},
@@ -505,7 +506,19 @@ func TestDefaultCostDisabledZeroLedgerIOAndThreeContextFixtures(t *testing.T) {
 		}
 		_ = app.EvaluateTelemetryReadOnly(st, prof, app.TelemetryReadOnlyDeps{CostResolver: resolver}, now)
 		if st.Context.Limit != 1_048_576 {
-			t.Fatalf("FixtureA applied state.Context.Limit=%d, want 1048576", st.Context.Limit)
+			t.Fatalf("FixtureA physical applied state.Context.Limit=%d, want 1048576", st.Context.Limit)
+		}
+		// Paired default autoCompact check (without Agy DB): preserves PhysicalLimit=1_048_576 in diagnostics with zero ledger/cost-state IO.
+		profAuto, _ := config.PresetProfile("full")
+		stAuto := &hud.CanonicalState{
+			HostID:    "agy",
+			Model:     hud.ModelInfo{ID: "gemini-4-neon"},
+			Workspace: hud.WorkspaceInfo{SessionID: "fix-a-auto"},
+			Context:   hud.MetricRatio{Used: 524_288},
+		}
+		_ = app.EvaluateTelemetryReadOnly(stAuto, profAuto, app.TelemetryReadOnlyDeps{CostResolver: resolver}, now)
+		if stAuto.ContextDiagnostics == nil || stAuto.ContextDiagnostics.PhysicalLimit != 1_048_576 {
+			t.Fatalf("FixtureA autoCompact PhysicalLimit mismatch: %+v", stAuto.ContextDiagnostics)
 		}
 		if st.Cost != nil {
 			t.Fatalf("FixtureA state.Cost MUST be nil when cost.enabled=false, got %+v", st.Cost)

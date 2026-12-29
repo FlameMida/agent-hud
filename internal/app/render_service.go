@@ -107,6 +107,7 @@ type RenderService struct {
 	lastUpdateTriggerAt  time.Time
 	commitQueue          port.AsyncCommitQueue
 	stagingFactory       func() port.StagingCacheStore
+	agyConvRootResolver  port.AgyConvRootResolver
 	persistenceErrors    port.PersistenceErrorRecorder
 	builder              *layout.Builder
 	emitter              port.TargetEmitter
@@ -295,9 +296,15 @@ func (s *RenderService) SetCommitQueue(q port.AsyncCommitQueue) {
 }
 
 // SetStagingFactory injects a request-scoped StagingCacheStore constructor used during PrepareRender
-// to guarantee zero disk writes, zero .last-prune touches, and zero uncached shell execs until Commit().
+// and agydb deferred publication to guarantee zero disk writes until revalidation / Commit().
 func (s *RenderService) SetStagingFactory(fn func() port.StagingCacheStore) {
 	s.stagingFactory = fn
+}
+
+// SetAgyConvRootResolver injects the canonical Antigravity CLI conversations root resolver
+// used to supply ephemeral SessionSnapshot.AgyConvRoot for L2-locked HMAC signing.
+func (s *RenderService) SetAgyConvRootResolver(fn port.AgyConvRootResolver) {
+	s.agyConvRootResolver = fn
 }
 
 // SetNowFn overrides the clock source (primarily for deterministic testing).
@@ -628,7 +635,7 @@ func (s *RenderService) RenderFallback(req port.RenderRequest) ([]byte, error) {
 	state.Workspace.HomeDir = resolveHomeDir(req.Env, false)
 	state.NoColor = resolveNoColor(req.Env)
 	state.HeightBudget = resolveHeightBudget(state, req.Env)
-	applyContextWindowFallback(&state)
+	reconcileStateContextPure(&state, state.Context, effProfile, 0, false)
 	state.NowUnixMs = s.nowFn().UnixMilli()
 
 	fbBuilder := layout.NewBuilder(fbTr)
@@ -749,12 +756,14 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 	}
 
 	netPolicy := config.ResolveEffectiveNetworkPolicy(profile, config.Profile{}, hostID, req.Env, req.Offline, cfgLoadErr)
-	// IPC-supplied non-default ConfigPath never elevates to automatic background network sync or self-update.
+	agyLocalDbAllowed := config.ResolveEffectiveAgyLocalDb(profile, config.Profile{}, hostID, cfgLoadErr)
+	// IPC-supplied non-default ConfigPath never elevates to automatic background network sync, self-update, or agyLocalDb.
 	if strings.TrimSpace(req.ConfigPath) != "" && !req.IsCLIExplicitConfig {
 		netPolicy.PricingAutoRefresh = false
 		netPolicy.AgyAutoSync = false
 		netPolicy.UpdateCheck = false
 		netPolicy.UpdateAutoApply = false
+		agyLocalDbAllowed = false
 	}
 
 	// 3. Single-entry host resolution, locale resolution, Pi slot padding policy, and real host width.
@@ -794,20 +803,48 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 	// 4. Pre-prune: compute capability union for this host and width BEFORE running any collector.
 	activeSet := config.ActiveSegmentCapabilitiesForProfile(effProfile, hostID, widthBudget)
 
-	// In PrepareRender mode, create ONE request-scoped StagingCacheStore to intercept all collector/custom writes.
+	// In PrepareRender mode, create ONE request-scoped StagingCacheStore to intercept non-agydb collector/custom writes.
 	var staging port.StagingCacheStore
 	if deferCommit && s.stagingFactory != nil && !req.ReadOnly {
 		staging = s.stagingFactory()
+	}
+	// In BOTH ordinary and PrepareRender modes, isolate agydb behind its own dedicated StagingCacheStore
+	// so post-collection policy revocation/unreadable config discards all agydb disk writes cleanly and
+	// agydb staging conflicts never block transcript cost commits.
+	var agyStaging port.StagingCacheStore
+	if hostID == "agy" && agyLocalDbAllowed && s.stagingFactory != nil && !req.ReadOnly {
+		agyStaging = s.stagingFactory()
 	}
 
 	// 5. Select ONLY active collectors + conditional transcript backfill (including layout-independent Agy !SawBYOM gate).
 	var activeCollectors []port.Collector
 	var baseCollectors []port.Collector
+	var activeIsAgyDB []bool
 	hasDynamicCustom := false
 	transcriptUsedStaging := false
 	if !req.ReadOnly {
 		for _, col := range s.collectors {
 			if col == nil {
+				continue
+			}
+			isAgyDB := strings.EqualFold(col.Name(), "agydb")
+			if isAgyDB {
+				convTarget := strings.TrimSpace(state.Workspace.ConversationID)
+				if convTarget == "" {
+					convTarget = strings.TrimSpace(state.Workspace.SessionID)
+				}
+				if hostID != "agy" || !agyLocalDbAllowed || convTarget == "" || !hasSegmentOverlap(col.RequiredBy(), activeSet) {
+					continue
+				}
+				runCol := col
+				if agyStaging != nil {
+					if scoped, ok := col.(port.CacheScopedCollector); ok {
+						runCol = scoped.WithCacheStore(agyStaging)
+					}
+				}
+				activeCollectors = append(activeCollectors, runCol)
+				baseCollectors = append(baseCollectors, col)
+				activeIsAgyDB = append(activeIsAgyDB, true)
 				continue
 			}
 			isTr := strings.EqualFold(col.Name(), "transcript")
@@ -824,6 +861,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 				}
 				activeCollectors = append(activeCollectors, runCol)
 				baseCollectors = append(baseCollectors, col)
+				activeIsAgyDB = append(activeIsAgyDB, false)
 			}
 		}
 		// Skip custom segments entirely when workspace CWD is absent (noWorkspace isolation).
@@ -831,6 +869,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 	}
 
 	var deferredSWRRefreshes []func()
+	var agyDeferredSWR []func()
 	var missedCustomIDs []string
 
 	if len(activeCollectors) > 0 || hasDynamicCustom {
@@ -890,10 +929,12 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 					resCh <- collectorDone{idx: idx, state: st, deferBgFn: deferBg, ok: ok, timedOut: timedOut}
 				}()
 				if s.swr != nil {
+					isAgy := strings.EqualFold(c.Name(), "agydb")
 					swrOpts := SWRCollectOptions{
 						ReadOnly:            req.ReadOnly,
-						DeferBackground:     deferCommit,
-						BypassStaleOnChange: strings.EqualFold(c.Name(), "transcript"),
+						DeferBackground:     deferCommit || isAgy,
+						DeferPublication:    isAgy,
+						BypassStaleOnChange: strings.EqualFold(c.Name(), "transcript") || isAgy,
 						BgCollector:         bgC,
 					}
 					if swrState, bgFn, hit := s.swr.CollectWithOptions(colCtx, c, st, swrOpts); hit {
@@ -905,7 +946,11 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 					}
 					return
 				}
-				if cErr := c.Collect(colCtx, &st); cErr != nil && colCtx.Err() != nil {
+				runCtx := colCtx
+				if sbc, ok := c.(port.ScopedBudgetCollector); ok {
+					runCtx = sbc.WithOperationBudget(runCtx)
+				}
+				if cErr := c.Collect(runCtx, &st); cErr != nil && colCtx.Err() != nil {
 					timedOut = true
 					ok = false
 				}
@@ -946,7 +991,11 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 					collected[done.idx] = true
 				}
 				if done.deferBgFn != nil {
-					deferredSWRRefreshes = append(deferredSWRRefreshes, done.deferBgFn)
+					if activeIsAgyDB[done.idx] {
+						agyDeferredSWR = append(agyDeferredSWR, done.deferBgFn)
+					} else {
+						deferredSWRRefreshes = append(deferredSWRRefreshes, done.deferBgFn)
+					}
 				}
 				remaining--
 			case out := <-customCh:
@@ -965,7 +1014,11 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 							collected[done.idx] = true
 						}
 						if done.deferBgFn != nil {
-							deferredSWRRefreshes = append(deferredSWRRefreshes, done.deferBgFn)
+							if activeIsAgyDB[done.idx] {
+								agyDeferredSWR = append(agyDeferredSWR, done.deferBgFn)
+							} else {
+								deferredSWRRefreshes = append(deferredSWRRefreshes, done.deferBgFn)
+							}
 						}
 						remaining--
 					case out := <-customCh:
@@ -1079,10 +1132,15 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 	}
 
 	// Bounded at-most-1 config reload before Step 6 if on-disk config changed during collection.
+	// Any !valid digest, reload error, or policy revocation denies agyLocalDb and discards all
+	// deferred agydb cache writes, SWR publication, and state.AgyDB.
 	s.runTestAfterCollectHook()
 	if s.cfgStore != nil && cfgDigestValid && cfgDomainKey != "" {
 		if pv, ok := s.cfgStore.(port.PricingPolicyVerifier); ok {
-			if liveHash, valid := pv.VerifyCurrentFileHash(cfgDomainKey); valid && liveHash != cfgFileHash {
+			liveHash, valid := pv.VerifyCurrentFileHash(cfgDomainKey)
+			if !valid {
+				agyLocalDbAllowed = false
+			} else if liveHash != cfgFileHash {
 				var reloaded config.Profile
 				var rErr error
 				if snapLoader, ok := s.cfgStore.(port.ConfigSnapshotLoader); ok {
@@ -1095,14 +1153,18 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 						}
 					}
 				}
-				if rErr == nil {
+				if rErr != nil {
+					agyLocalDbAllowed = false
+				} else {
 					profile = reloaded
 					netPolicy = config.ResolveEffectiveNetworkPolicy(profile, config.Profile{}, hostID, req.Env, req.Offline, nil)
+					agyLocalDbAllowed = config.ResolveEffectiveAgyLocalDb(profile, config.Profile{}, hostID, nil)
 					if strings.TrimSpace(req.ConfigPath) != "" && !req.IsCLIExplicitConfig {
 						netPolicy.PricingAutoRefresh = false
 						netPolicy.AgyAutoSync = false
 						netPolicy.UpdateCheck = false
 						netPolicy.UpdateAutoApply = false
+						agyLocalDbAllowed = false
 					}
 					effProfile = config.ResolveForHost(profile, hostID)
 					if s.tr != nil {
@@ -1115,6 +1177,48 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 					applyPiSlotPaddingPolicy(&effProfile, hostID, state.Surface)
 					activeSet = config.ActiveSegmentCapabilitiesForProfile(effProfile, hostID, widthBudget)
 				}
+			}
+		}
+	}
+
+	// Enforce post-revalidation agyLocalDb publication decision across both ordinary and prepared renders.
+	if !agyLocalDbAllowed {
+		state.AgyDB = nil
+		agyStaging = nil
+		agyDeferredSWR = nil
+	} else {
+		if agyStaging != nil {
+			agyStSnap := agyStaging
+			commitAgyStaging := func(baseCtx context.Context) {
+				if baseCtx == nil {
+					baseCtx = context.Background()
+				}
+				commitCtx, cCancel := context.WithTimeout(baseCtx, 250*time.Millisecond)
+				defer cCancel()
+				if stErr := agyStSnap.Commit(commitCtx); stErr != nil && !errors.Is(stErr, port.ErrStagedCommitConflict) {
+					s.recordPersistenceError("agydb_staging_cache.commit", stErr)
+				}
+			}
+			if deferCommit {
+				deferredCommits = append(deferredCommits, commitAgyStaging)
+			} else if !req.ReadOnly && ctx.Err() == nil {
+				commitAgyStaging(ctx)
+			}
+		}
+		if len(agyDeferredSWR) > 0 {
+			agyFns := agyDeferredSWR
+			runAgySWR := func(baseCtx context.Context) {
+				for _, fn := range agyFns {
+					if baseCtx != nil && baseCtx.Err() != nil {
+						return
+					}
+					fn()
+				}
+			}
+			if deferCommit {
+				deferredCommits = append(deferredCommits, runAgySWR)
+			} else if !req.ReadOnly && ctx.Err() == nil {
+				runAgySWR(ctx)
 			}
 		}
 	}
@@ -1175,23 +1279,18 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 		}
 	}
 
-	var evalRes TelemetryEvalResult
-	if s.costResolver != nil || (hostID == "agy" && s.hookStore != nil && len(agySteps) > 0) {
-		evalRes = EvaluateTelemetryReadOnly(&state, effProfile, TelemetryReadOnlyDeps{
-			CostResolver:    s.costResolver,
-			QuotaSnap:       s.quotaSnap,
-			HookStore:       s.hookStore,
-			AgySteps:        agySteps,
-			ConfigDomainKey: cfgDomainKey,
-			ConfigFileHash:  cfgFileHash,
-		}, now)
-	}
+	evalRes := EvaluateTelemetryReadOnly(&state, effProfile, TelemetryReadOnlyDeps{
+		CostResolver:      s.costResolver,
+		QuotaSnap:         s.quotaSnap,
+		HookStore:         s.hookStore,
+		AgySteps:          agySteps,
+		ConfigDomainKey:   cfgDomainKey,
+		ConfigFileHash:    cfgFileHash,
+		AgyLocalDbEnabled: agyLocalDbAllowed,
+	}, now)
 	if !effProfile.CostEnabled() {
 		state.Cost = nil
 	}
-
-	// Fill missing Context.Limit from static model table when Used > 0 and Limit == 0.
-	applyContextWindowFallback(&state)
 
 	nextExpiryMs := computeNextActivityExpiry(&state, activeSet, nowMs, effProfile.ActivityRetentionSecValue())
 
@@ -1499,6 +1598,15 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 			snapState.Workspace.ProjectDir = ""
 			snapState.Workspace.ProjectName = ""
 		}
+		agyDenied := !agyLocalDbAllowed
+		explicitCfg := strings.TrimSpace(req.ConfigPath) != ""
+		wsMayApply := hasCWD
+		var agyConvRoot string
+		if hostID == "agy" && agyLocalDbAllowed && s.agyConvRootResolver != nil {
+			if cr, ok := s.agyConvRootResolver(req.Env); ok {
+				agyConvRoot = cr
+			}
+		}
 		snap := port.SessionSnapshot{
 			SchemaVersion:  1,
 			CapturedAtUnix: now.UTC().Unix(),
@@ -1506,7 +1614,15 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 			SessionID:      state.Workspace.SessionID,
 			CWD:            snapCWD,
 			NoWorkspace:    noWorkspace,
-			State:          snapState,
+			PrivacyPolicy: &port.SnapshotPrivacyPolicy{
+				Version:                 1,
+				AgyLocalDbDenied:        &agyDenied,
+				ExplicitConfigUsed:      &explicitCfg,
+				WorkspaceConfigMayApply: &wsMayApply,
+				AgyConvRootDigest:       "",
+			},
+			AgyConvRoot: agyConvRoot,
+			State:       snapState,
 		}
 		saveSnap := func() {
 			if seqStore, ok := s.sessionSnap.(sequencedSessionSnapshotStore); ok && intakeSnapSeq > 0 {
@@ -2054,7 +2170,10 @@ func shouldConditionallyRunTranscript(
 			return true
 		}
 	}
-	if _, wantCtx := activeSet["context"]; wantCtx && (state.Context.UsedUnknown || (state.Context.Used == 0 && !state.Context.HasPct) || state.Context.Limit == 0) {
+	if _, wantCtx := activeSet["context"]; wantCtx && (state.Context.UsedUnknown ||
+		(state.Context.Used == 0 && !state.Context.HasPct) ||
+		(hostID == "codex" && state.Context.Used == 0) ||
+		state.Context.Limit == 0) {
 		return true
 	}
 	if _, wantCost := activeSet["cost"]; wantCost && needsTranscriptForCost(hostID, state, effProfile, costResolver) {
@@ -2068,37 +2187,6 @@ func shouldConditionallyRunTranscript(
 		}
 	}
 	return false
-}
-
-func applyContextWindowFallback(state *hud.CanonicalState) {
-	if state == nil || state.Context.Used <= 0 || state.Context.UsedUnknown {
-		return
-	}
-	limitBackfilled := false
-	if state.Context.Limit == 0 || state.Context.LimitSource == "provisional" {
-		lim := hud.DefaultContextWindow(state.Model.ID)
-		if lim == 0 {
-			lim = hud.DefaultContextWindow(state.Model.DisplayName)
-		}
-		if lim > 0 && (state.Context.Limit == 0 || lim > state.Context.Limit) {
-			state.Context.Limit = lim
-			state.Context.HasLimit = true
-			limitBackfilled = true
-			state.Context.LimitSource = "builtin"
-		}
-	}
-	if state.Context.Limit > 0 && (!state.Context.HasPct || (limitBackfilled && state.Context.PctSource != "host")) {
-		pct := float64(state.Context.Used) * 100.0 / float64(state.Context.Limit)
-		if pct > 100 {
-			pct = 100
-		}
-		state.Context.UsedPct = math.Round(pct*10) / 10
-		state.Context.HasPct = true
-		state.Context.PctSource = "derived"
-	}
-	if state.Context.Unit == "" {
-		state.Context.Unit = "tokens"
-	}
 }
 
 func collectActiveSegments(rows []config.RowSpec) map[string]struct{} {
@@ -2186,6 +2274,9 @@ func mergeCollectorResult(dst, src *hud.CanonicalState) {
 	}
 	if src.SourceGenUnanchored {
 		dst.SourceGenUnanchored = true
+	}
+	if src.AgyDB != nil {
+		dst.AgyDB = hud.CloneAgyDBTelemetry(src.AgyDB)
 	}
 	if src.HasRolloutContext {
 		dst.RolloutContextUsed = src.RolloutContextUsed

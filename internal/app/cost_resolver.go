@@ -42,6 +42,7 @@ type CostEvalCandidate struct {
 	HasWeek                 bool
 	ContextLimit            int64
 	ContextLimitSource      string
+	CatalogRawLimit         int64
 	ResolvedContextPct      float64
 	ResolvedHasPct          bool
 	ResolvedPctDerived      bool
@@ -220,43 +221,54 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 		modelID = layout.EnsureInternalModelSanitized(strings.TrimSpace(state.Model.DisplayName), "model")
 	}
 
-	// 2. Decoupled contextWindow resolution (ALWAYS runs even when cost.enabled=false!):
-	// override(contextWindow) > host > model_tag([1m]) > catalog(max_input_tokens) > builtin > unknown.
+	// 2. Decoupled physical contextWindow resolution (ALWAYS runs even when cost.enabled=false!):
+	// Delegates directly to shared pure hud.ResolvePhysicalContextWindow.
 	var overrideWin int64
 	if ov, ok := pricing.FindOverride(domainOverrides, modelID); ok && ov.ContextWindow != nil && *ov.ContextWindow > 0 {
 		overrideWin = *ov.ContextWindow
 	}
-	var hostLimit int64
-	if state.Context.Limit > 0 && (state.Context.LimitSource == "" || state.Context.LimitSource == "host") {
-		hostLimit = state.Context.Limit
+	var configuredPhysicalLimit int64
+	var hostLimitIsUsable bool
+	if state.HostContextHints != nil {
+		configuredPhysicalLimit = state.HostContextHints.CodexConfigWindow
+		hostLimitIsUsable = state.HostContextHints.CodexWindowIsUsable
 	}
-	if lim, src := pricing.ResolveContextWindow(modelID, overrideWin, hostLimit, catalogPtr); lim > 0 {
-		accept := true
-		if state.Context.LimitSource == "provisional" && src != "override" {
-			if src == "builtin" {
-				accept = lim > state.Context.Limit
-			} else if !state.Context.UsedUnknown && state.Context.Used > 0 && lim < state.Context.Used {
-				accept = false
+	var hostLimit int64
+	hostLimitSource := state.Context.LimitSource
+	if state.Context.Limit > 0 && (hostLimitSource == "" || hostLimitSource == "host" || hostLimitSource == "provisional" || hostLimitSource == "host_usable") {
+		hostLimit = state.Context.Limit
+	} else {
+		hostLimitSource = ""
+	}
+	catalogRawLimit := pricing.LookupCatalogContextWindow(modelID, catalogPtr)
+	cand.CatalogRawLimit = catalogRawLimit
+	if lim, src := hud.ResolvePhysicalContextWindow(
+		overrideWin,
+		configuredPhysicalLimit,
+		hostLimit,
+		hostLimitSource,
+		hostLimitIsUsable,
+		modelID,
+		catalogRawLimit,
+		state.Context.Used,
+		state.Context.UsedUnknown,
+	); lim > 0 {
+		cand.ContextLimit = lim
+		cand.ContextLimitSource = src
+		limitChanged := state.Context.Limit > 0 && state.Context.Limit != lim
+		shouldRecalcPct := !state.Context.UsedUnknown && state.Context.Used > 0 &&
+			(state.Context.PctSource != "host" || src == "override" || limitChanged)
+		if shouldRecalcPct {
+			pct := float64(state.Context.Used) * 100.0 / float64(lim)
+			if pct > 100 {
+				pct = 100
 			}
-		}
-		if accept {
-			cand.ContextLimit = lim
-			cand.ContextLimitSource = src
-			limitChanged := state.Context.Limit > 0 && state.Context.Limit != lim
-			shouldRecalcPct := !state.Context.UsedUnknown && state.Context.Used > 0 &&
-				(state.Context.PctSource != "host" || src == "override" || limitChanged)
-			if shouldRecalcPct {
-				pct := float64(state.Context.Used) * 100.0 / float64(lim)
-				if pct > 100 {
-					pct = 100
-				}
-				cand.ResolvedContextPct = math.Round(pct*10) / 10
-				cand.ResolvedHasPct = true
-				cand.ResolvedPctDerived = true
-			} else if state.Context.HasPct {
-				cand.ResolvedContextPct = state.Context.UsedPct
-				cand.ResolvedHasPct = true
-			}
+			cand.ResolvedContextPct = math.Round(pct*10) / 10
+			cand.ResolvedHasPct = true
+			cand.ResolvedPctDerived = true
+		} else if state.Context.HasPct {
+			cand.ResolvedContextPct = state.Context.UsedPct
+			cand.ResolvedHasPct = true
 		}
 	}
 

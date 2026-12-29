@@ -212,18 +212,40 @@ type QuotaSnapshotStore interface {
 	ListAll(now time.Time) []ScopedQuotaSnapshot
 }
 
+// SnapshotPrivacyPolicy persists explicit v1 privacy/config provenance on SessionSnapshot.
+// Inner fields intentionally omit `omitempty` so false booleans are always written explicitly
+// and included in 5s dedupe content hashing.
+type SnapshotPrivacyPolicy struct {
+	Version                 int    `json:"version"`
+	AgyLocalDbDenied        *bool  `json:"agyLocalDbDenied"`
+	ExplicitConfigUsed      *bool  `json:"explicitConfigUsed"`
+	WorkspaceConfigMayApply *bool  `json:"workspaceConfigMayApply"`
+	AgyConvRootDigest       string `json:"agyConvRootDigest"`
+}
+
+// IsCompleteV1 reports whether p is a structurally complete v1 policy with all three required boolean flags present.
+func (p *SnapshotPrivacyPolicy) IsCompleteV1() bool {
+	return p != nil &&
+		p.Version == 1 &&
+		p.AgyLocalDbDenied != nil &&
+		p.ExplicitConfigUsed != nil &&
+		p.WorkspaceConfigMayApply != nil
+}
+
 // SessionSnapshot stores a persisted render snapshot for agent-hud inspect.
 type SessionSnapshot struct {
-	SchemaVersion          int                `json:"schemaVersion"`
-	CapturedAtUnix         int64              `json:"capturedAtUnix"`
-	HostID                 string             `json:"hostId"`
-	SessionID              string             `json:"sessionId"`
-	CWD                    string             `json:"cwd,omitempty"`
-	CWDDigest              string             `json:"cwdDigest,omitempty"`
-	CWDWasRedacted         bool               `json:"cwdWasRedacted,omitempty"`
-	TranscriptPathRedacted bool               `json:"transcriptPathRedacted,omitempty"`
-	NoWorkspace            bool               `json:"noWorkspace,omitempty"`
-	State                  hud.CanonicalState `json:"state"`
+	SchemaVersion          int                    `json:"schemaVersion"`
+	CapturedAtUnix         int64                  `json:"capturedAtUnix"`
+	HostID                 string                 `json:"hostId"`
+	SessionID              string                 `json:"sessionId"`
+	CWD                    string                 `json:"cwd,omitempty"`
+	CWDDigest              string                 `json:"cwdDigest,omitempty"`
+	CWDWasRedacted         bool                   `json:"cwdWasRedacted,omitempty"`
+	TranscriptPathRedacted bool                   `json:"transcriptPathRedacted,omitempty"`
+	NoWorkspace            bool                   `json:"noWorkspace,omitempty"`
+	PrivacyPolicy          *SnapshotPrivacyPolicy `json:"privacyPolicy,omitempty"`
+	AgyConvRoot            string                 `json:"-"` // ephemeral in-memory canonical convRoot; HMAC-signed ONLY inside SaveIfChanged under L2
+	State                  hud.CanonicalState     `json:"state"`
 }
 
 // SessionSnapshotStore persists and retrieves recent render snapshots.

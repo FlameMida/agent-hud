@@ -29,6 +29,7 @@ const (
 	sessionRetentionMaxAge  = 24 * time.Hour
 	sessionInPlacePruneMin  = 60 * time.Second
 	sessionSnapshotSchemaV1 = 1
+	agyConvRootHMACPrefix   = "agy-conv-root\x00"
 )
 
 type storedSessionSnapshot struct {
@@ -36,7 +37,11 @@ type storedSessionSnapshot struct {
 	ContentHash string `json:"contentHash"`
 }
 
-type sessionHashPayload struct {
+// rawStoredSessionSnapshot decodes persisted snapshots while capturing privacyPolicy as raw JSON
+// so malformed, null, or wrong-typed policy fields clear PrivacyPolicy to nil without dropping the body.
+type rawStoredSessionSnapshot struct {
+	SchemaVersion          int                `json:"schemaVersion"`
+	CapturedAtUnix         int64              `json:"capturedAtUnix"`
 	HostID                 string             `json:"hostId"`
 	SessionID              string             `json:"sessionId"`
 	CWD                    string             `json:"cwd,omitempty"`
@@ -44,7 +49,21 @@ type sessionHashPayload struct {
 	CWDWasRedacted         bool               `json:"cwdWasRedacted,omitempty"`
 	TranscriptPathRedacted bool               `json:"transcriptPathRedacted,omitempty"`
 	NoWorkspace            bool               `json:"noWorkspace,omitempty"`
+	PrivacyPolicy          json.RawMessage    `json:"privacyPolicy,omitempty"`
 	State                  hud.CanonicalState `json:"state"`
+	ContentHash            string             `json:"contentHash"`
+}
+
+type sessionHashPayload struct {
+	HostID                 string                      `json:"hostId"`
+	SessionID              string                      `json:"sessionId"`
+	CWD                    string                      `json:"cwd,omitempty"`
+	CWDDigest              string                      `json:"cwdDigest,omitempty"`
+	CWDWasRedacted         bool                        `json:"cwdWasRedacted,omitempty"`
+	TranscriptPathRedacted bool                        `json:"transcriptPathRedacted,omitempty"`
+	NoWorkspace            bool                        `json:"noWorkspace,omitempty"`
+	PrivacyPolicy          *port.SnapshotPrivacyPolicy `json:"privacyPolicy,omitempty"`
+	State                  hud.CanonicalState          `json:"state"`
 }
 
 // SessionSnapshotStore persists recent render snapshots under <cacheDir>/sessions/
@@ -221,6 +240,20 @@ func (s *SessionSnapshotStore) computeCWDDigest(absCWD string) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
+func (s *SessionSnapshotStore) computeAgyConvRootDigest(canonicalConvRoot string) string {
+	if strings.TrimSpace(canonicalConvRoot) == "" {
+		return ""
+	}
+	key, ok := s.loadOrCreateHMACKey()
+	if !ok {
+		return ""
+	}
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(agyConvRootHMACPrefix))
+	_, _ = mac.Write([]byte(canonicalConvRoot))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
 // VerifyCWDDigest performs constant-time HMAC-SHA256 verification of absCWD against digest
 // using the local 0600 key stored under <cacheDir>/sessions/. Fails closed when key is absent.
 func (s *SessionSnapshotStore) VerifyCWDDigest(absCWD, digest string) bool {
@@ -240,9 +273,30 @@ func (s *SessionSnapshotStore) VerifyCWDDigest(absCWD, digest string) bool {
 	return hmac.Equal(mac.Sum(nil), wantMAC)
 }
 
+// VerifyAgyConvRootDigest performs strictly read-only constant-time domain-separated HMAC-SHA256
+// verification of canonicalConvRoot against digest. NEVER creates .hmac.key; fails closed when absent.
+func (s *SessionSnapshotStore) VerifyAgyConvRootDigest(canonicalConvRoot, digest string) bool {
+	if s == nil || s.cacheDir == "" || strings.TrimSpace(canonicalConvRoot) == "" || strings.TrimSpace(digest) == "" {
+		return false
+	}
+	wantMAC, err := hex.DecodeString(strings.TrimSpace(digest))
+	if err != nil || len(wantMAC) != sha256.Size {
+		return false
+	}
+	key, ok := s.loadExistingHMACKey()
+	if !ok {
+		return false
+	}
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(agyConvRootHMACPrefix))
+	_, _ = mac.Write([]byte(canonicalConvRoot))
+	return hmac.Equal(mac.Sum(nil), wantMAC)
+}
+
 var (
-	_ port.SessionSnapshotStore = (*SessionSnapshotStore)(nil)
-	_ port.SnapshotCWDVerifier  = (*SessionSnapshotStore)(nil)
+	_ port.SessionSnapshotStore        = (*SessionSnapshotStore)(nil)
+	_ port.SnapshotCWDVerifier         = (*SessionSnapshotStore)(nil)
+	_ port.SnapshotAgyConvRootVerifier = (*SessionSnapshotStore)(nil)
 )
 
 func computeSnapshotContentHash(snap port.SessionSnapshot) string {
@@ -254,10 +308,110 @@ func computeSnapshotContentHash(snap port.SessionSnapshot) string {
 		CWDWasRedacted:         snap.CWDWasRedacted,
 		TranscriptPathRedacted: snap.TranscriptPathRedacted,
 		NoWorkspace:            snap.NoWorkspace,
+		PrivacyPolicy:          snap.PrivacyPolicy,
 		State:                  snap.State,
 	})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+func parseStrictPrivacyPolicy(raw json.RawMessage) *port.SnapshotPrivacyPolicy {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+		return nil
+	}
+	parseExactInt := func(k string) (int, bool) {
+		v, ok := fields[k]
+		if !ok {
+			return 0, false
+		}
+		s := strings.TrimSpace(string(v))
+		if s == "" || s == "null" || strings.HasPrefix(s, `"`) || strings.ContainsAny(s, ".eE") {
+			return 0, false
+		}
+		var n int
+		if err := json.Unmarshal(v, &n); err != nil {
+			return 0, false
+		}
+		return n, true
+	}
+	parseExactBool := func(k string) (*bool, bool) {
+		v, ok := fields[k]
+		if !ok {
+			return nil, false
+		}
+		switch strings.TrimSpace(string(v)) {
+		case "true":
+			b := true
+			return &b, true
+		case "false":
+			b := false
+			return &b, true
+		default:
+			return nil, false
+		}
+	}
+	parseExactString := func(k string) (string, bool) {
+		v, ok := fields[k]
+		if !ok {
+			return "", false
+		}
+		s := strings.TrimSpace(string(v))
+		if len(s) < 2 || s[0] != '"' {
+			return "", false
+		}
+		var str string
+		if err := json.Unmarshal(v, &str); err != nil {
+			return "", false
+		}
+		return str, true
+	}
+
+	ver, okVer := parseExactInt("version")
+	if !okVer || ver != 1 {
+		return nil
+	}
+	denied, okDenied := parseExactBool("agyLocalDbDenied")
+	explicitCfg, okExplicit := parseExactBool("explicitConfigUsed")
+	wsMayApply, okWs := parseExactBool("workspaceConfigMayApply")
+	digest, okDigest := parseExactString("agyConvRootDigest")
+	if !okDenied || !okExplicit || !okWs || !okDigest {
+		return nil
+	}
+	return &port.SnapshotPrivacyPolicy{
+		Version:                 ver,
+		AgyLocalDbDenied:        denied,
+		ExplicitConfigUsed:      explicitCfg,
+		WorkspaceConfigMayApply: wsMayApply,
+		AgyConvRootDigest:       digest,
+	}
+}
+
+func decodeStoredSessionSnapshot(raw []byte) (storedSessionSnapshot, bool) {
+	var rs rawStoredSessionSnapshot
+	if err := json.Unmarshal(raw, &rs); err != nil || rs.HostID == "" {
+		return storedSessionSnapshot{}, false
+	}
+	return storedSessionSnapshot{
+		SessionSnapshot: port.SessionSnapshot{
+			SchemaVersion:          rs.SchemaVersion,
+			CapturedAtUnix:         rs.CapturedAtUnix,
+			HostID:                 rs.HostID,
+			SessionID:              rs.SessionID,
+			CWD:                    rs.CWD,
+			CWDDigest:              rs.CWDDigest,
+			CWDWasRedacted:         rs.CWDWasRedacted,
+			TranscriptPathRedacted: rs.TranscriptPathRedacted,
+			NoWorkspace:            rs.NoWorkspace,
+			PrivacyPolicy:          parseStrictPrivacyPolicy(rs.PrivacyPolicy),
+			State:                  rs.State,
+		},
+		ContentHash: rs.ContentHash,
+	}, true
 }
 
 // SaveIfChanged persists snap atomically when content changed or >= 5s elapsed,
@@ -281,7 +435,7 @@ func (s *SessionSnapshotStore) SaveIfChanged(snap port.SessionSnapshot, now time
 		now = s.now()
 	}
 	nowUTC := now.UTC()
-	snap = cloneAndRedactSessionSnapshot(snap, s.computeCWDDigest)
+	snap = cloneAndRedactSessionSnapshot(snap, s.computeCWDDigest, s.computeAgyConvRootDigest)
 	if snap.SchemaVersion <= 0 {
 		snap.SchemaVersion = sessionSnapshotSchemaV1
 	}
@@ -304,8 +458,7 @@ func (s *SessionSnapshotStore) SaveIfChanged(snap port.SessionSnapshot, now time
 			isNewFile = true
 		}
 	} else {
-		var prev storedSessionSnapshot
-		if json.Unmarshal(raw, &prev) == nil && prev.ContentHash == contentHash {
+		if prev, ok := decodeStoredSessionSnapshot(raw); ok && prev.ContentHash == contentHash {
 			elapsed := nowUTC.Sub(time.Unix(prev.CapturedAtUnix, 0).UTC())
 			if elapsed >= 0 && elapsed < sessionDedupeWindow {
 				return nil
@@ -409,8 +562,8 @@ func (s *SessionSnapshotStore) readAllSorted() []loadedSessionEntry {
 		if rErr != nil {
 			continue
 		}
-		var stored storedSessionSnapshot
-		if json.Unmarshal(raw, &stored) != nil || stored.HostID == "" {
+		stored, ok := decodeStoredSessionSnapshot(raw)
+		if !ok {
 			continue
 		}
 		var modTime time.Time
@@ -448,9 +601,45 @@ func (s *SessionSnapshotStore) prune(nowUTC time.Time) {
 	}
 }
 
+func clonePrivacyPolicy(in *port.SnapshotPrivacyPolicy) *port.SnapshotPrivacyPolicy {
+	if in == nil {
+		return nil
+	}
+	cp := &port.SnapshotPrivacyPolicy{
+		Version:           in.Version,
+		AgyConvRootDigest: in.AgyConvRootDigest,
+	}
+	if in.AgyLocalDbDenied != nil {
+		v := *in.AgyLocalDbDenied
+		cp.AgyLocalDbDenied = &v
+	}
+	if in.ExplicitConfigUsed != nil {
+		v := *in.ExplicitConfigUsed
+		cp.ExplicitConfigUsed = &v
+	}
+	if in.WorkspaceConfigMayApply != nil {
+		v := *in.WorkspaceConfigMayApply
+		cp.WorkspaceConfigMayApply = &v
+	}
+	return cp
+}
+
 func cloneSessionSnapshot(snap port.SessionSnapshot) port.SessionSnapshot {
 	cp := snap
+	cp.PrivacyPolicy = clonePrivacyPolicy(snap.PrivacyPolicy)
 	st := snap.State
+	if st.ContextDiagnostics != nil {
+		st.ContextDiagnostics = hud.CloneContextDiagnostics(st.ContextDiagnostics)
+	}
+	if st.HostContextHints != nil {
+		st.HostContextHints = hud.CloneHostContextHints(st.HostContextHints)
+	}
+	if st.AgyDB != nil {
+		st.AgyDB = hud.CloneAgyDBTelemetry(st.AgyDB)
+	}
+	if st.PiMigration != nil {
+		st.PiMigration = hud.ClonePiMigrationEvidence(st.PiMigration)
+	}
 	if st.Quotas != nil {
 		st.Quotas = append([]hud.QuotaBucket(nil), st.Quotas...)
 	}
@@ -541,8 +730,15 @@ func cloneSessionSnapshot(snap port.SessionSnapshot) port.SessionSnapshot {
 	return cp
 }
 
-func cloneAndRedactSessionSnapshot(snap port.SessionSnapshot, digestFn func(string) string) port.SessionSnapshot {
+func cloneAndRedactSessionSnapshot(snap port.SessionSnapshot, digestFn func(string) string, agyRootDigestFn func(string) string) port.SessionSnapshot {
 	cp := cloneSessionSnapshot(snap)
+
+	if cp.PrivacyPolicy != nil && cp.PrivacyPolicy.IsCompleteV1() {
+		if strings.TrimSpace(snap.AgyConvRoot) != "" && agyRootDigestFn != nil {
+			cp.PrivacyPolicy.AgyConvRootDigest = agyRootDigestFn(snap.AgyConvRoot)
+		}
+	}
+	cp.AgyConvRoot = ""
 
 	origCWD := snap.CWD
 	if strings.TrimSpace(origCWD) == "" && strings.TrimSpace(snap.State.Workspace.CWD) != "" {
@@ -665,5 +861,27 @@ func cloneAndRedactSessionSnapshot(snap port.SessionSnapshot, digestFn func(stri
 		cp.State.Session.Title = layout.RedactSensitive(cp.State.Session.Title)
 		cp.State.Session.AccountEmailHash = ""
 	}
+	if cp.State.ContextDiagnostics != nil {
+		redactContextDiagnostics(cp.State.ContextDiagnostics)
+	}
 	return cp
+}
+
+func redactContextDiagnostics(d *hud.ContextDiagnostics) {
+	if d == nil {
+		return
+	}
+	d.OverrideRaw = layout.RedactSensitive(d.OverrideRaw)
+	if d.Evidence != nil {
+		if strings.TrimSpace(d.Evidence.ModelID) != "" {
+			d.Evidence.ModelID = layout.EnsureInternalModelSanitized(d.Evidence.ModelID, "model")
+		}
+		if strings.TrimSpace(d.Evidence.RolloutModel) != "" {
+			d.Evidence.RolloutModel = layout.EnsureInternalModelSanitized(d.Evidence.RolloutModel, "model")
+		}
+		if d.Evidence.Hints != nil {
+			d.Evidence.Hints.AgyOverrideRaw = layout.RedactSensitive(d.Evidence.Hints.AgyOverrideRaw)
+			d.Evidence.Hints.ClaudeVersion = layout.RedactText(d.Evidence.Hints.ClaudeVersion)
+		}
+	}
 }

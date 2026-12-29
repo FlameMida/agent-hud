@@ -26,8 +26,9 @@ const (
 // SWRCollectOptions controls per-request SWR caching, deferred background refreshes, and file-change penetration.
 type SWRCollectOptions struct {
 	ReadOnly            bool
-	DeferBackground     bool           // When true (PrepareRender), never spawns bgCtx refresh; returns deferred callback instead.
-	BypassStaleOnChange bool           // When true and fileChanged && remaining ctx >= 25ms, penetrates to singleflight foreground probe.
+	DeferBackground     bool           // When true (PrepareRender/agydb), never spawns bgCtx refresh; returns deferred callback instead.
+	DeferPublication    bool           // When true (agydb), foreground probe does not publish into shared SWR until returned callback runs.
+	BypassStaleOnChange bool           // When true and fileChanged/sigChanged && remaining ctx >= 25ms, penetrates to singleflight foreground probe.
 	BgCollector         port.Collector // Optional real-cache collector used for deferred/background refreshes (never request-scoped staging).
 }
 
@@ -52,6 +53,7 @@ type swrEntry struct {
 	resolvedFilePath    string
 	fileMtimeNano       int64
 	fileSize            int64
+	changeSig           string
 	costEnabled         bool
 	persistedSourceGen  uint64
 	sourceGenUnanchored bool
@@ -126,11 +128,18 @@ func (c *SWRCoordinator) CollectWithOptions(
 	if c == nil || col == nil {
 		return hud.CanonicalState{}, nil, false
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// Hand off a single shared OperationBudget across ChangeSignature + CollectWithStatus when supported.
+	if sbc, ok := col.(port.ScopedBudgetCollector); ok {
+		ctx = sbc.WithOperationBudget(ctx)
+	}
 	domain := strings.ToLower(strings.TrimSpace(col.Name()))
 	if domain == "" {
 		domain = "default"
 	}
-	key, filePath := resolveSWRDomainKey(domain, input)
+	key, filePath := resolveSWRDomainKeyForCollector(col, domain, input)
 	if key == "" {
 		return hud.CanonicalState{}, nil, false
 	}
@@ -142,9 +151,16 @@ func (c *SWRCoordinator) CollectWithOptions(
 		bgCol = col
 	}
 
+	var sigCol port.ChangeSignatureCollector
+	if sc, ok := col.(port.ChangeSignatureCollector); ok {
+		sigCol = sc
+	} else if sc, ok := bgCol.(port.ChangeSignatureCollector); ok {
+		sigCol = sc
+	}
+
 	for attempt := 0; attempt < 2; attempt++ {
 		effFilePath := filePath
-		if effFilePath == "" {
+		if effFilePath == "" && domain != "agydb" {
 			c.mu.Lock()
 			if dm := c.domains[domain]; dm != nil {
 				if existing := dm[key]; existing != nil && existing.resolvedFilePath != "" {
@@ -152,6 +168,14 @@ func (c *SWRCoordinator) CollectWithOptions(
 				}
 			}
 			c.mu.Unlock()
+		}
+
+		// Execute fast ChangeSignature probe (outside lock) BEFORE fresh/stale cache decisions.
+		hasSigProbe := false
+		var sigRes port.ChangeSignatureResult
+		if sigCol != nil {
+			sigRes = sigCol.ChangeSignature(ctx, &input)
+			hasSigProbe = true
 		}
 
 		var curMtime, curSize int64
@@ -169,9 +193,25 @@ func (c *SWRCoordinator) CollectWithOptions(
 			c.mu.Unlock()
 			return hud.CanonicalState{}, nil, false
 		}
+		if hasSigProbe && (sigRes.Status == port.ChangeSigInvalidate || sigRes.Status == port.ChangeSigAbsent) {
+			// Mandatory invalidation (e.g. non-empty -journal or absent DB): strictly forbid stale reuse
+			// even if circuit breaker is open or remaining ctx budget < 25ms!
+			if dm := c.domains[domain]; dm != nil {
+				if existing := dm[key]; existing != nil {
+					existing.hasData = false
+					existing.changeSig = ""
+					existing.state = hud.CanonicalState{}
+					existing.nextProbeVersion++
+					existing.storedVersion = existing.nextProbeVersion
+				}
+			}
+			c.mu.Unlock()
+			return hud.CanonicalState{}, nil, false
+		}
+
 		ent := c.getOrCreateEntryLocked(domain, key, now)
 		ent.lastAccess = now
-		if effFilePath == "" && ent.resolvedFilePath != "" {
+		if effFilePath == "" && domain != "agydb" && ent.resolvedFilePath != "" {
 			effFilePath = ent.resolvedFilePath
 			if fi, err := os.Stat(effFilePath); err == nil && !fi.IsDir() {
 				curMtime = fi.ModTime().UnixNano()
@@ -180,26 +220,28 @@ func (c *SWRCoordinator) CollectWithOptions(
 		}
 
 		fileChanged := effFilePath != "" && ent.hasData && (ent.fileMtimeNano != curMtime || ent.fileSize != curSize)
+		sigChanged := hasSigProbe && sigRes.Status == port.ChangeSigValid && ent.hasData && (ent.changeSig == "" || sigRes.Signature == "" || ent.changeSig != sigRes.Signature)
+		changed := fileChanged || sigChanged
 		age := now.Sub(ent.updatedAt)
 		anchorCompatible := domain != "transcript" || swrTranscriptAnchorCompatible(ent.costEnabled, ent.persistedSourceGen, ent.sourceGenUnanchored, input)
 
 		// 1. Fresh hit (does not touch circuit breaker counters).
-		if ent.hasData && anchorCompatible && !fileChanged && age >= 0 && age <= freshTTL {
+		if ent.hasData && anchorCompatible && !changed && age >= 0 && age <= freshTTL {
 			out := cloneCanonicalState(ent.state)
 			c.mu.Unlock()
 			return out, nil, true
 		}
 
-		// 2. Stale hit (<= maxStale): either penetrate foreground singleflight if fileChanged && budget >= 25ms && circuit closed,
+		// 2. Stale hit (<= maxStale): either penetrate foreground singleflight if changed && budget >= 25ms && circuit closed,
 		//    or return stale immediately with immediate/deferred singleflight background refresh.
 		if ent.hasData && anchorCompatible && age >= 0 && age <= swrMaxStaleAge {
 			circuitClosed := ent.openUntil.IsZero() || !now.Before(ent.openUntil)
-			penetrate := opts.BypassStaleOnChange && fileChanged && !opts.ReadOnly && circuitClosed && hasRemainingBudget(ctx, swrMinPenetrateBudget)
+			penetrate := opts.BypassStaleOnChange && changed && !opts.ReadOnly && circuitClosed && hasRemainingBudget(ctx, swrMinPenetrateBudget)
 			if !penetrate {
 				out := cloneCanonicalState(ent.state)
 				if !opts.ReadOnly && ent.activeProbe == nil {
-					if opts.DeferBackground {
-						// Do NOT mutate breaker or spawn bgCtx goroutine inside PrepareRender; defer until Commit().
+					if opts.DeferBackground || opts.DeferPublication {
+						// Do NOT mutate breaker or spawn bgCtx goroutine yet; defer until validated Commit().
 						probeInput := cloneCanonicalState(input)
 						watchedPath := effFilePath
 						c.mu.Unlock()
@@ -236,11 +278,19 @@ func (c *SWRCoordinator) CollectWithOptions(
 			return hud.CanonicalState{}, nil, false
 		}
 
-		// 3b. Uncommitted PrepareRender foreground probes MUST NOT publish into shared SWR cache
-		//     (prevents uncommitted staging writes from polluting subsequent writable Renders within 1s TTL).
-		if opts.DeferBackground {
+		// 3b. Deferred-publication / uncommitted PrepareRender foreground probe: NEVER mutates shared SWR
+		//     until caller explicitly invokes the returned publish callback after policy revalidation.
+		if opts.DeferBackground || opts.DeferPublication {
+			ent.nextProbeVersion++
+			ver := ent.nextProbeVersion
 			probeInput := cloneCanonicalState(input)
+			watchedPath := effFilePath
+			probeSig := ""
+			if hasSigProbe && sigRes.Status == port.ChangeSigValid {
+				probeSig = sigRes.Signature
+			}
 			c.mu.Unlock()
+
 			st := cloneCanonicalState(probeInput)
 			var status port.CollectStatus
 			ok := true
@@ -256,7 +306,25 @@ func (c *SWRCoordinator) CollectWithOptions(
 			if !ok || (status != port.CollectStatusOK && status != port.CollectStatusDegraded) {
 				return hud.CanonicalState{}, nil, false
 			}
-			return cloneCanonicalState(st), nil, true
+			out := cloneCanonicalState(st)
+			if !opts.DeferPublication {
+				return out, nil, true
+			}
+			pubState := cloneCanonicalState(st)
+			pubStatus := status
+			pubSig := resolveValidatedScanSig(domain, pubState, probeSig)
+			pubCostEn := probeInput.CostEnabled
+			pubPersistedGen := probeInput.PersistedSourceGen
+			publishFn := func() {
+				c.mu.Lock()
+				defer c.mu.Unlock()
+				if c.closed {
+					return
+				}
+				targetEnt := c.getOrCreateEntryLocked(domain, key, c.nowFn())
+				c.finishProbeLockedWithSig(targetEnt, ver, pubState, pubStatus, true, watchedPath, pubSig, pubCostEn, pubPersistedGen, c.nowFn())
+			}
+			return out, publishFn, true
 		}
 
 		// 4. Singleflight join: if a compatible probe (foreground or background) is active for this key, wait for it.
@@ -452,6 +520,9 @@ func (c *SWRCoordinator) runBackgroundRefresh(
 ) {
 	probeCtx, cancel := context.WithTimeout(c.bgCtx, swrBgProbeTimeout)
 	defer cancel()
+	if sbc, ok := col.(port.ScopedBudgetCollector); ok {
+		probeCtx = sbc.WithOperationBudget(probeCtx)
+	}
 
 	st := cloneCanonicalState(input)
 	var status port.CollectStatus
@@ -567,6 +638,32 @@ func (c *SWRCoordinator) finishProbeLocked(
 	probePersistedGen uint64,
 	now time.Time,
 ) {
+	sig := resolveValidatedScanSig(ent.domain, st, "")
+	c.finishProbeLockedWithSig(ent, ver, st, status, ok, filePath, sig, probeCostEnabled, probePersistedGen, now)
+}
+
+func resolveValidatedScanSig(domain string, st hud.CanonicalState, fallbackSig string) string {
+	if domain == "agydb" {
+		if st.AgyDB != nil && st.AgyDB.ScanChangeSig != "" {
+			return st.AgyDB.ScanChangeSig
+		}
+		return ""
+	}
+	return fallbackSig
+}
+
+func (c *SWRCoordinator) finishProbeLockedWithSig(
+	ent *swrEntry,
+	ver uint64,
+	st hud.CanonicalState,
+	status port.CollectStatus,
+	ok bool,
+	filePath string,
+	changeSig string,
+	probeCostEnabled bool,
+	probePersistedGen uint64,
+	now time.Time,
+) {
 	if !ok {
 		status = port.CollectStatusFailedOrTimeout
 	}
@@ -612,15 +709,20 @@ func (c *SWRCoordinator) finishProbeLocked(
 		ent.costEnabled = probeCostEnabled
 		ent.persistedSourceGen = probePersistedGen
 		ent.sourceGenUnanchored = st.SourceGenUnanchored
-		resolved := filePath
-		if tp := strings.TrimSpace(st.Workspace.TranscriptPath); tp != "" {
-			resolved = filepath.Clean(tp)
+		if changeSig != "" || ent.domain == "agydb" {
+			ent.changeSig = changeSig
 		}
-		if resolved != "" {
-			ent.resolvedFilePath = resolved
-			if fi, err := os.Stat(resolved); err == nil && !fi.IsDir() {
-				ent.fileMtimeNano = fi.ModTime().UnixNano()
-				ent.fileSize = fi.Size()
+		if ent.domain != "agydb" {
+			resolved := filePath
+			if tp := strings.TrimSpace(st.Workspace.TranscriptPath); tp != "" {
+				resolved = filepath.Clean(tp)
+			}
+			if resolved != "" {
+				ent.resolvedFilePath = resolved
+				if fi, err := os.Stat(resolved); err == nil && !fi.IsDir() {
+					ent.fileMtimeNano = fi.ModTime().UnixNano()
+					ent.fileSize = fi.Size()
+				}
 			}
 		}
 	}
@@ -731,11 +833,20 @@ func swrFreshTTLForDomain(domain string) time.Duration {
 		return 10 * time.Second
 	case "sysmem":
 		return 5 * time.Second
-	case "transcript":
+	case "transcript", "agydb":
 		return 1 * time.Second
 	default:
 		return 3 * time.Second
 	}
+}
+
+func resolveSWRDomainKeyForCollector(col port.Collector, domain string, input hud.CanonicalState) (key string, filePath string) {
+	if col != nil {
+		if dkc, ok := col.(port.DomainKeyCollector); ok {
+			return dkc.SWRDomainKey(&input), ""
+		}
+	}
+	return resolveSWRDomainKey(domain, input)
 }
 
 func resolveSWRDomainKey(domain string, input hud.CanonicalState) (key string, filePath string) {

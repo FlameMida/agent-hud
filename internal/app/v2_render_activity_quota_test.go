@@ -607,7 +607,9 @@ func TestConditionalTranscriptBackfillRespectsNarrowPruning(t *testing.T) {
 	}
 
 	// Minimal narrow preset that hides ALL transcript.RequiredBy() segments (only status/model/context visible!).
+	// Explicitly set physical budgetMode to test physical 1M transcript backfill without Agy DB.
 	narrowProf, _ := config.PresetProfile("minimal")
+	narrowProf.Context.BudgetMode = "physical"
 	narrowProf.Layout.Rows = []config.RowSpec{
 		{Left: []string{"model", "context"}},
 	}

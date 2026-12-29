@@ -177,6 +177,7 @@ func (s *PreviewService) Preview(_ context.Context, req port.PreviewRequest) ([]
 		}
 		state.Custom = clonedCustom
 	}
+	reconcileStateContextPure(&state, state.Context, effProf, 0, effProf.AgyLocalDbEnabled())
 	ir := s.builder.Build(state, effProf, width)
 	if req.HeightBudget > 0 {
 		layout.ApplyVerticalBudgetWithCapacity(&ir, req.HeightBudget)
@@ -215,6 +216,7 @@ func applyDraftProfile(base, draft config.Profile) config.Profile {
 }
 
 func sampleState(hostID string, width int) hud.CanonicalState {
+	modelID := "claude-opus-4-6"
 	modelName := "Opus 4.6"
 	provider := "anthropic"
 	effort := "high"
@@ -222,14 +224,17 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 	hostVersion := ""
 	switch hostID {
 	case "agy":
+		modelID = "gemini-3-pro"
 		modelName = "Gemini 3 Pro"
 		provider = ""
 		effort = "xhigh"
 	case "pi":
+		modelID = "claude-sonnet-4-5"
 		modelName = "Sonnet 4.5"
 		provider = "anthropic"
 		effort = "high"
 	case "codex":
+		modelID = "gpt-5.4"
 		modelName = "GPT-5.4"
 		provider = "openai"
 		effort = "xhigh"
@@ -407,6 +412,18 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 		mcpInfo.ConfiguredServers = []string{"blender"}
 	}
 
+	var agyDBSample *hud.AgyDBTelemetry
+	if hostID == "agy" {
+		agyDBSample = &hud.AgyDBTelemetry{
+			Available:       true,
+			UsableGenCount:  1,
+			CtxUsed:         420_000,
+			CtxMax:          1_000_000,
+			LastModelName:   modelID,
+			LastModelFamily: hud.CanonicalModelFamily(modelID),
+		}
+	}
+
 	return hud.CanonicalState{
 		HostID:      hostID,
 		WidthBudget: width,
@@ -415,18 +432,24 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 			State: "working",
 		},
 		Model: hud.ModelInfo{
+			ID:          modelID,
 			DisplayName: modelName,
 			Provider:    provider,
 			Effort:      effort,
 			FastMode:    fastMode,
 		},
 		Context: hud.MetricRatio{
-			Used:     420_000,
-			Limit:    1_000_000,
-			HasLimit: true,
-			UsedPct:  42,
-			HasPct:   true,
+			Used:           420_000,
+			Limit:          1_000_000,
+			HasLimit:       true,
+			UsedPct:        42,
+			HasPct:         true,
+			LimitSource:    "host",
+			HasHostUsed:    true,
+			HostUsedPct:    42,
+			HasHostUsedPct: true,
 		},
+		AgyDB: agyDBSample,
 		Workspace: hud.WorkspaceInfo{
 			CWD:         "/Users/dev/workspace/agent-hud",
 			ProjectDir:  "/Users/dev/workspace/agent-hud",

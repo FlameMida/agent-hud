@@ -276,6 +276,18 @@ func (a *AsyncSessionSnapshotStore) VerifyCWDDigest(absCWD, digest string) bool 
 	return false
 }
 
+// VerifyAgyConvRootDigest delegates strictly read-only constant-time HMAC verification to the
+// underlying store when supported.
+func (a *AsyncSessionSnapshotStore) VerifyAgyConvRootDigest(canonicalConvRoot, digest string) bool {
+	if a == nil || a.inner == nil {
+		return false
+	}
+	if v, ok := a.inner.(port.SnapshotAgyConvRootVerifier); ok {
+		return v.VerifyAgyConvRootDigest(canonicalConvRoot, digest)
+	}
+	return false
+}
+
 func asyncSessionKey(hostID, sessionID string) string {
 	h := strings.ToLower(strings.TrimSpace(hostID))
 	if h == "" {
@@ -289,7 +301,8 @@ func asyncSessionKey(hostID, sessionID string) string {
 }
 
 var (
-	_ port.SessionSnapshotStore = (*AsyncSessionSnapshotStore)(nil)
-	_ port.SnapshotCWDVerifier  = (*AsyncSessionSnapshotStore)(nil)
-	_ port.Flusher              = (*AsyncSessionSnapshotStore)(nil)
+	_ port.SessionSnapshotStore        = (*AsyncSessionSnapshotStore)(nil)
+	_ port.SnapshotCWDVerifier         = (*AsyncSessionSnapshotStore)(nil)
+	_ port.SnapshotAgyConvRootVerifier = (*AsyncSessionSnapshotStore)(nil)
+	_ port.Flusher                     = (*AsyncSessionSnapshotStore)(nil)
 )

@@ -345,7 +345,7 @@
 - 消费：T01 权威配置门控、T02 对账/物理窗函数、T04 `agydb.Collector` & `ChangeSignatureResult` & `ScopedBudgetCollector`、T05 四宿主/Rollout 与计费保护
 - 产出：完整端到端渲染/对账/预览/SWR/显式策略与六边形根签发快照管线（且对 `Inspect` 保持默认拒探直至 T07）。
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
 
   1. `internal/app/agydb_integration_test.go` & `internal/adapter/inbound/cli/inspect_t06_zero_discovery_test.go`：
      - `TestRenderServiceAgyDBOrderIndependenceDisabledZeroIOAndTTFTOnlyHookMerge`：两种并行完成顺序逐字节一致；`behavior.agyLocalDb=false` 零 DB I/O；全取消 DB 读库后回退 Hook；TTFT-only DB 行与 Hook 吞吐合并保留 `MeasuredTTFTMs`；`agydb` 暂存冲突不阻断同请求 `transcript` 计费提交；
@@ -355,25 +355,25 @@
   2. `internal/app/context_accuracy_test.go`（`TestContextAccuracyFourHosts`、`TestContextWindowOverrideRecalculatesHostPercentage`）、`phase3_app_test.go` & `preview_draft_and_inspect_test.go`：覆盖四宿主 `autoCompact`/`physical` 矩阵、Agy/Pi/Codex 显式覆写、Pi 压缩后 `{tokens: null, percent: null}` 端到端显示 `?` 零伪造 `0%`、Claude `minimal` 条件零 transcript（含**官方模型有效宿主费用 + `cost.enabled=true` (`cost.source="auto"`) 零调用回归**，以及缺上下文、宽屏缺 effort、**`cost.enabled=true` 且 `cost.source="catalog"` 或缺宿主费用**三个合格正例）、真实 Codex `RenderFallback` 零读盘、以及 `PreviewService`/Studio 双模式零写盘；
   3. `internal/adapter/outbound/storage/cache/session_snapshot_test.go`：`TestSessionSnapshotExplicitPrivacyPolicy5sTransitionNotDedupedAndIncompleteDecode`（同步与异步 `AsyncSessionSnapshotStore` 均覆盖：验证 `false` 布尔显式落盘、L2 签发与只读 `VerifyAgyConvRootDigest` 转发、密钥缺失 fail-closed、5s 内权限变化不去重、以及缺失/`null`/非布尔字段的 `version=1` 快照解码置 `PrivacyPolicy == nil` 同时保留快照正文展示）。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`go test -race -v ./internal/app -run 'TestRenderServiceAgyDB|TestRenderServiceOrdinaryMidRender|TestSWRCoordinatorAgyDB|TestContextAccuracyFourHosts|TestContextWindowOverrideRecalculatesHostPercentage' && go test -race -v ./internal/adapter/outbound/storage/cache -run TestSessionSnapshotExplicitPrivacyPolicy5sTransitionNotDedupedAndIncompleteDecode && go test -race -v ./internal/adapter/inbound/cli -run TestT06InspectZeroAgyDBDiscoveryBeforeT07Gate`
   预期：断言失败。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   按文件列表完成改造，并分类迁移既有测试受新默认 `autoCompact` 影响的断言（旧物理窗口用例显式设 `budgetMode="physical"`，配对新增默认 `autoCompact` 断言）。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`go test -race -v ./internal/app ./internal/adapter/outbound/storage/cache ./internal/adapter/inbound/cli && go vet ./... && go test ./internal -run TestASTArchitectureBoundaries`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T06): wire four-host reconciliation, deferred agydb publication, SWR invalidation, preview parity, and versioned snapshots"`
 
-红转绿记录：
+红转绿记录：先行红绿——红：`agydb_integration_test.go` 与 `session_snapshot_test.go` 因新符号 `SnapshotPrivacyPolicy`/`SetAgyConvRootResolver`/`VerifyAgyConvRootDigest` 编译失败；绿：`app`/`cache`/`cli`/`tui` 4 包 506+ 项测试 + `go vet ./...` + `TestASTArchitectureBoundaries` + `go.mod`/`go.sum` 零改动全绿。
 
 ---
 

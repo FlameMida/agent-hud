@@ -346,3 +346,166 @@ func TestSessionSnapshotFullRedactionHMACVerifyAnd5sDedupe(t *testing.T) {
 		t.Fatalf("expected 5s dedupe for identical content with different map order; got CapturedAtUnix=%d want=%d", loadedDedupe.CapturedAtUnix, tPlus2.Unix())
 	}
 }
+
+func TestSessionSnapshotExplicitPrivacyPolicy5sTransitionNotDedupedAndIncompleteDecode(t *testing.T) {
+	bPtr := func(v bool) *bool { return &v }
+	baseTime := time.Date(2026, 12, 29, 15, 0, 0, 0, time.UTC)
+
+	runForStore := func(t *testing.T, useAsync bool) {
+		t.Helper()
+		cacheDir := t.TempDir()
+		cur := baseTime
+		diskStore := cache.NewSessionSnapshotStoreWithClock(cacheDir, func() time.Time { return cur })
+		var store port.SessionSnapshotStore = diskStore
+		var asyncStore *cache.AsyncSessionSnapshotStore
+		if useAsync {
+			asyncStore = cache.NewAsyncSessionSnapshotStore(diskStore, func() time.Time { return cur })
+			store = asyncStore
+		}
+		var verifier port.SnapshotAgyConvRootVerifier
+		if useAsync {
+			verifier = asyncStore
+		} else {
+			verifier = diskStore
+		}
+
+		// 1. Missing .hmac.key -> VerifyAgyConvRootDigest MUST fail closed AND NOT create .hmac.key!
+		if verifier.VerifyAgyConvRootDigest("/tmp/agy/conversations", strings.Repeat("a", 64)) {
+			t.Fatal("VerifyAgyConvRootDigest must fail closed when .hmac.key is missing")
+		}
+		if _, err := os.Stat(filepath.Join(cacheDir, "sessions", ".hmac.key")); err == nil {
+			t.Fatal("VerifyAgyConvRootDigest MUST NOT create .hmac.key!")
+		}
+
+		// 2. Save v1 snapshot with ALL THREE booleans false + ephemeral AgyConvRoot -> MUST sign under L2
+		//    and write all 3 false booleans explicitly in JSON (zero omitempty!).
+		snap1 := port.SessionSnapshot{
+			HostID:      "agy",
+			SessionID:   "sess-pol",
+			CWD:         "/repo",
+			AgyConvRoot: "/Users/dev/.gemini/antigravity-cli/conversations",
+			PrivacyPolicy: &port.SnapshotPrivacyPolicy{
+				Version:                 1,
+				AgyLocalDbDenied:        bPtr(false),
+				ExplicitConfigUsed:      bPtr(false),
+				WorkspaceConfigMayApply: bPtr(false),
+			},
+			State: hud.CanonicalState{
+				HostID: "agy",
+				Model:  hud.ModelInfo{ID: "gemini-4-neon", DisplayName: "Gemini 4 Neon"},
+				ContextDiagnostics: &hud.ContextDiagnostics{
+					BudgetMode:  "autoCompact",
+					OverrideRaw: "sk-ant-secret999888777",
+					Evidence: &hud.ContextSourceEvidence{
+						SchemaVersion: 1,
+						ModelID:       "gemini-4-neon",
+						Hints:         &hud.SanitizedHostBudgetHints{AgyOverrideRaw: "sk-ant-secret999888777"},
+					},
+				},
+			},
+		}
+		if err := store.SaveIfChanged(snap1, baseTime); err != nil {
+			t.Fatalf("SaveIfChanged snap1: %v", err)
+		}
+		if asyncStore != nil {
+			if err := asyncStore.FlushContext(context.Background()); err != nil {
+				t.Fatalf("FlushContext 1: %v", err)
+			}
+		}
+
+		// Inspect raw JSON file on disk: all 3 false fields MUST be explicitly serialized,
+		// AgyConvRoot plaintext MUST NOT appear, and OverrideRaw secret MUST be redacted!
+		entries, err := os.ReadDir(filepath.Join(cacheDir, "sessions"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rawJSON string
+		var snapFile string
+		for _, ent := range entries {
+			if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".json") {
+				snapFile = filepath.Join(cacheDir, "sessions", ent.Name())
+				b, _ := os.ReadFile(snapFile)
+				rawJSON = string(b)
+			}
+		}
+		for _, mustHave := range []string{`"agyLocalDbDenied":false`, `"explicitConfigUsed":false`, `"workspaceConfigMayApply":false`, `"agyConvRootDigest":"`} {
+			if !strings.Contains(rawJSON, mustHave) {
+				t.Fatalf("raw snapshot JSON missing explicit field %q:\n%s", mustHave, rawJSON)
+			}
+		}
+		for _, forbid := range []string{"antigravity-cli/conversations", "sk-ant-secret999888777"} {
+			if strings.Contains(rawJSON, forbid) {
+				t.Fatalf("raw snapshot JSON leaked sensitive string %q:\n%s", forbid, rawJSON)
+			}
+		}
+
+		loaded1, ok := store.LoadLatest("agy", "sess-pol")
+		if !ok || loaded1.PrivacyPolicy == nil || !loaded1.PrivacyPolicy.IsCompleteV1() {
+			t.Fatalf("loaded1 missing complete PrivacyPolicy: ok=%v pp=%+v", ok, loaded1.PrivacyPolicy)
+		}
+		if loaded1.PrivacyPolicy.AgyConvRootDigest == "" {
+			t.Fatal("expected non-empty L2-signed AgyConvRootDigest")
+		}
+		if !verifier.VerifyAgyConvRootDigest("/Users/dev/.gemini/antigravity-cli/conversations", loaded1.PrivacyPolicy.AgyConvRootDigest) {
+			t.Fatal("VerifyAgyConvRootDigest failed on matching canonical root")
+		}
+		if verifier.VerifyAgyConvRootDigest("/Users/other/.gemini/antigravity-cli/conversations", loaded1.PrivacyPolicy.AgyConvRootDigest) {
+			t.Fatal("VerifyAgyConvRootDigest accepted mismatched root")
+		}
+
+		// 3. Within 2s (<5s dedupe window!), ONLY AgyLocalDbDenied flips false -> true with identical State.
+		//    MUST NOT be swallowed by 5s dedupe!
+		tPlus2 := baseTime.Add(2 * time.Second)
+		cur = tPlus2
+		snap2 := snap1
+		snap2.PrivacyPolicy = &port.SnapshotPrivacyPolicy{
+			Version:                 1,
+			AgyLocalDbDenied:        bPtr(true),
+			ExplicitConfigUsed:      bPtr(false),
+			WorkspaceConfigMayApply: bPtr(false),
+		}
+		if err := store.SaveIfChanged(snap2, tPlus2); err != nil {
+			t.Fatalf("SaveIfChanged snap2: %v", err)
+		}
+		if asyncStore != nil {
+			if err := asyncStore.FlushContext(context.Background()); err != nil {
+				t.Fatalf("FlushContext 2: %v", err)
+			}
+		}
+		loaded2, ok := store.LoadLatest("agy", "sess-pol")
+		if !ok || loaded2.CapturedAtUnix != tPlus2.Unix() || loaded2.PrivacyPolicy == nil || !*loaded2.PrivacyPolicy.AgyLocalDbDenied {
+			t.Fatalf("5s permission transition was swallowed by dedupe! loaded2=%+v pp=%+v", loaded2, loaded2.PrivacyPolicy)
+		}
+
+		// 4. Incomplete/malformed/wrong-type version=1 & unknown version=2 snapshots MUST decode with
+		//    PrivacyPolicy == nil while preserving snapshot body intact!
+		badPolicies := []struct {
+			name string
+			json string
+		}{
+			{"missing_bool", `{"version":1,"agyLocalDbDenied":false,"explicitConfigUsed":false,"agyConvRootDigest":"abc"}`},
+			{"null_bool", `{"version":1,"agyLocalDbDenied":null,"explicitConfigUsed":false,"workspaceConfigMayApply":false,"agyConvRootDigest":"abc"}`},
+			{"string_bool", `{"version":1,"agyLocalDbDenied":"false","explicitConfigUsed":false,"workspaceConfigMayApply":false,"agyConvRootDigest":"abc"}`},
+			{"unknown_version", `{"version":2,"agyLocalDbDenied":false,"explicitConfigUsed":false,"workspaceConfigMayApply":false,"agyConvRootDigest":"abc"}`},
+		}
+		for _, bp := range badPolicies {
+			malformed := `{"schemaVersion":1,"capturedAtUnix":` + fmt.Sprintf("%d", tPlus2.Unix()) + `,"hostId":"agy","sessionId":"sess-pol","privacyPolicy":` + bp.json + `,"state":{"hostId":"agy","model":{"displayName":"KeptBody"}}}`
+			if err := os.WriteFile(snapFile, []byte(malformed), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, ok := store.LoadLatest("agy", "sess-pol")
+			if !ok {
+				t.Fatalf("%s: malformed privacyPolicy dropped entire snapshot body!", bp.name)
+			}
+			if got.State.Model.DisplayName != "KeptBody" {
+				t.Fatalf("%s: body lost, got Model=%+v", bp.name, got.State.Model)
+			}
+			if got.PrivacyPolicy != nil {
+				t.Fatalf("%s: malformed privacyPolicy MUST clear PrivacyPolicy=nil, got %+v", bp.name, got.PrivacyPolicy)
+			}
+		}
+	}
+
+	t.Run("sync", func(t *testing.T) { runForStore(t, false) })
+	t.Run("async", func(t *testing.T) { runForStore(t, true) })
+}

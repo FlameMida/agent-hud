@@ -292,3 +292,42 @@ func TestSessionSnapshotDedupeDoctorNoPollutionSupplementAndEmptyFallback(t *tes
 		t.Fatalf("expected ledger summary today>=1.25 and sessionCount>=1, got %+v", fallback.Ledger)
 	}
 }
+
+func TestPreviewServiceDualBudgetModeZeroDiskWrite(t *testing.T) {
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "config.jsonc")
+	orig := `{"preset":"full"}` + "\n"
+	if err := os.WriteFile(cfgPath, []byte(orig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgStore := jsonc.NewStore(cfgDir)
+	tr, _ := i18n.NewEmbedTranslator("")
+	svc := app.NewPreviewService(cfgStore, layout.NewBuilder(tr), ansi.NewEmitter(), tr)
+
+	// Pi synthetic sample (420k / 1M): autoCompact projects 420k/983.6k (43%), physical projects 420k/1M (42%)!
+	draftAuto := config.Profile{Preset: "full", Locale: "en", Context: config.ContextSpec{BudgetMode: "autoCompact"}}
+	outAuto, err := svc.Preview(context.Background(), port.PreviewRequest{HostID: "pi", Width: 140, DraftProfile: &draftAuto})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainAuto := stripTestANSI(string(outAuto))
+	if !strings.Contains(plainAuto, "43% 420k/983.6k") {
+		t.Fatalf("Preview Pi autoCompact want 43%% 420k/983.6k, got:\n%s", plainAuto)
+	}
+
+	draftPhys := config.Profile{Preset: "full", Locale: "en", Context: config.ContextSpec{BudgetMode: "physical"}}
+	outPhys, err := svc.Preview(context.Background(), port.PreviewRequest{HostID: "pi", Width: 140, DraftProfile: &draftPhys})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plainPhys := stripTestANSI(string(outPhys))
+	if !strings.Contains(plainPhys, "42% 420k/1M") {
+		t.Fatalf("Preview Pi physical want 42%% 420k/1M, got:\n%s", plainPhys)
+	}
+
+	// Disk config MUST remain untouched.
+	after, _ := os.ReadFile(cfgPath)
+	if string(after) != orig {
+		t.Fatal("PreviewService mutated config.jsonc on disk!")
+	}
+}

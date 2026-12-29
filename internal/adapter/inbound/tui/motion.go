@@ -83,6 +83,7 @@ func (a LoadAnimator) BuildStateOverride(hostID string, width int) *hud.Canonica
 	quotaPct := 35.0 + wave*60.0 // 35% -> 95% (crosses 60% warn & 90% critical)
 	memPct := 50.0 + wave*44.0   // 50% -> 94% (crosses 75% warn & 90% critical)
 
+	modelID := "claude-opus-4-6"
 	modelName := "Opus 4.6"
 	provider := "anthropic"
 	effort := "high"
@@ -90,14 +91,17 @@ func (a LoadAnimator) BuildStateOverride(hostID string, width int) *hud.Canonica
 	hostVersion := ""
 	switch hostID {
 	case "agy":
+		modelID = "gemini-3-pro"
 		modelName = "Gemini 3 Pro"
 		provider = ""
 		effort = "xhigh"
 	case "pi":
+		modelID = "claude-sonnet-4-5"
 		modelName = "Sonnet 4.5"
 		provider = "anthropic"
 		effort = "high"
 	case "codex":
+		modelID = "gpt-5.4"
 		modelName = "GPT-5.4"
 		provider = "openai"
 		effort = "xhigh"
@@ -173,6 +177,19 @@ func (a LoadAnimator) BuildStateOverride(hostID string, width int) *hud.Canonica
 		}
 	}
 
+	usedTok := int64(ctxPct * 10_000)
+	var agyDBSample *hud.AgyDBTelemetry
+	if hostID == "agy" {
+		agyDBSample = &hud.AgyDBTelemetry{
+			Available:       true,
+			UsableGenCount:  1,
+			CtxUsed:         usedTok,
+			CtxMax:          1_000_000,
+			LastModelName:   modelID,
+			LastModelFamily: hud.CanonicalModelFamily(modelID),
+		}
+	}
+
 	return &hud.CanonicalState{
 		HostID:      hostID,
 		WidthBudget: width,
@@ -181,18 +198,24 @@ func (a LoadAnimator) BuildStateOverride(hostID string, width int) *hud.Canonica
 			State: "working",
 		},
 		Model: hud.ModelInfo{
+			ID:          modelID,
 			DisplayName: modelName,
 			Provider:    provider,
 			Effort:      effort,
 			FastMode:    fastMode,
 		},
 		Context: hud.MetricRatio{
-			Used:     int64(ctxPct * 10_000),
-			Limit:    1_000_000,
-			HasLimit: true,
-			UsedPct:  ctxPct,
-			HasPct:   true,
+			Used:           usedTok,
+			Limit:          1_000_000,
+			HasLimit:       true,
+			UsedPct:        ctxPct,
+			HasPct:         true,
+			LimitSource:    "host",
+			HasHostUsed:    true,
+			HostUsedPct:    ctxPct,
+			HasHostUsedPct: true,
 		},
+		AgyDB: agyDBSample,
 		Workspace: hud.WorkspaceInfo{
 			CWD:         "/Users/dev/workspace/agent-hud",
 			ProjectDir:  "/Users/dev/workspace/agent-hud",

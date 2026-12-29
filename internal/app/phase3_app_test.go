@@ -399,6 +399,42 @@ func TestRenderServiceRealWidthPiSlotAndRenderFallbackZeroDiskZeroAppLock(t *tes
 	if !strings.Contains(plainFB, "Opus 4.6") {
 		t.Fatalf("RenderFallback missing model output: %q", plainFB)
 	}
+
+	// 6. Real Codex RenderFallback MUST use DisklessNormalizer (ZERO config.toml reads) AND
+	//    reconcile context through shared pure ResolvePhysicalContextWindow + ReconcileContextBudget!
+	var codexCfgReads atomic.Int32
+	codexNorm := codex.NewNormalizer(codex.WithConfigFileReader(func(path string) ([]byte, error) {
+		codexCfgReads.Add(1)
+		<-releaseRead
+		return nil, os.ErrNotExist
+	}))
+	codexSvc := app.NewRenderService(
+		map[string]port.HostNormalizer{"codex": codexNorm},
+		cfgStore, nil, nil, nil, layout.NewBuilder(tr), ansi.NewEmitter(), tr,
+	)
+	codexOut, codexErr := codexSvc.RenderFallback(port.RenderRequest{
+		HostID: "codex",
+		RawStdin: []byte(`{
+			"thread": {
+				"id": "thr-fb",
+				"model": {"id": "gpt-5.4", "display_name": "GPT-5.4"},
+				"usage": {"context": {"used_tokens": 100000, "context_window_size": 258400}}
+			}
+		}`),
+		WidthOverride: 140,
+		CWD:           wsB,
+		Format:        "ansi",
+		Env:           map[string]string{"CODEX_HOME": tmp},
+	})
+	if codexErr != nil {
+		t.Fatalf("Codex RenderFallback failed: %v", codexErr)
+	}
+	if codexCfgReads.Load() != 0 {
+		t.Fatalf("Codex RenderFallback read config.toml (%d times), want 0!", codexCfgReads.Load())
+	}
+	if plainCodex := stripPhase3ANSI(string(codexOut)); !strings.Contains(plainCodex, "39% 100k/258.4k") {
+		t.Fatalf("Codex RenderFallback reconciled context mismatch (want 39%% 100k/258.4k), got:\n%s", plainCodex)
+	}
 }
 
 func TestPreviewServiceWorkspaceInvalidParityAndCLIThemePrecedence(t *testing.T) {
