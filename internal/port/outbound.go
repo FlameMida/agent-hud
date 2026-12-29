@@ -112,6 +112,77 @@ type CacheScopedCollector interface {
 	WithCacheStore(store CacheStore) Collector
 }
 
+// ChangeSignatureStatus classifies the outcome of a fast collector change probe.
+type ChangeSignatureStatus int
+
+const (
+	ChangeSigAbsent ChangeSignatureStatus = iota
+	ChangeSigValid
+	ChangeSigInvalidate
+)
+
+// ChangeSignatureResult carries a fast probe's invalidation status and opaque signature token.
+type ChangeSignatureResult struct {
+	Status    ChangeSignatureStatus
+	Signature string
+}
+
+// ChangeSignatureCollector is an optional extension of Collector providing a fast change probe
+// that can bypass stale SWR windows or force mandatory invalidation (e.g. non-empty -journal).
+type ChangeSignatureCollector interface {
+	ChangeSignature(ctx context.Context, state *hud.CanonicalState) ChangeSignatureResult
+}
+
+// DomainKeyCollector is an optional extension of Collector supplying a domain-specific SWR cache
+// key (e.g. Agy conversation DB scoped by convRoot + convID rather than workspace CWD).
+type DomainKeyCollector interface {
+	SWRDomainKey(state *hud.CanonicalState) string
+}
+
+// BoundedReadResult reports the outcome and exact IO/allocation accounting of a bounded cache read.
+type BoundedReadResult struct {
+	Data       []byte
+	ModTime    time.Time
+	BytesRead  int64
+	AllocBytes int64
+	Found      bool
+	Oversized  bool
+}
+
+// BoundedCacheStore is an optional extension of CacheStore enforcing a pre-allocation hard byte
+// limit with exact BytesRead and AllocBytes accounting.
+type BoundedCacheStore interface {
+	CacheStore
+	ReadBounded(bucket, key string, maxBytes int64) BoundedReadResult
+}
+
+// ScopedBudgetCollector is an optional extension of Collector binding a shared request-level
+// OperationBudget to ctx so ChangeSignature probes and subsequent Collect calls share one budget.
+type ScopedBudgetCollector interface {
+	WithOperationBudget(ctx context.Context) context.Context
+}
+
+// AgyConvRootResolver resolves the canonical Antigravity CLI conversations directory from env.
+type AgyConvRootResolver func(env map[string]string) (canonicalConvRoot string, ok bool)
+
+// SnapshotAgyConvRootVerifier verifies a snapshot's domain-separated HMAC AgyConvRootDigest
+// in strictly read-only mode (never creating .hmac.key).
+type SnapshotAgyConvRootVerifier interface {
+	VerifyAgyConvRootDigest(canonicalConvRoot, digest string) bool
+}
+
+// RolloutContinuityCheck carries a snapshot's exact full-prefix SHA-256 continuity anchor.
+type RolloutContinuityCheck struct {
+	ExpectedOffset        int64
+	ExpectedFullPrefixSHA string
+}
+
+// RolloutContinuityVerifier verifies full-prefix SHA-256 continuity and reads the live rollout
+// measurement from the exact same open file descriptor to eliminate TOCTOU races.
+type RolloutContinuityVerifier interface {
+	CollectWithContinuityCheck(ctx context.Context, state *hud.CanonicalState, check RolloutContinuityCheck) (CollectStatus, bool, error)
+}
+
 // CustomSegmentRunner dynamically executes globally configured customSegments
 // matching the current viewport's active segment set.
 type CustomSegmentRunner interface {

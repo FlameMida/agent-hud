@@ -189,7 +189,7 @@
   - `func agydb.ReadFileVersionTag(budget *OperationBudget, cliDir, convID string) (agydb.DBVersionIdentity, error)`
   - `func agydb.ScanDatabase(budget *OperationBudget, cliDir, convID string, newSink func() agydb.ScanSink) (*agydb.ScanSummary, agydb.ScanSink, error)`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
 
   在 `internal/adapter/outbound/collector/agydb/sqlite_reader_test.go` 与 `internal/adapter/outbound/storage/paths/agy_paths_test.go` 编写：
   1. `TestSQLiteWALDiffLiveConnectionResetShrinkRecycleDefaultsPrimaryKeysAndRetryIsolation`：保持受控活跃 `sqlite3` 连接（`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0`），独立测试：(a) Page 1 100B 位移、reserved 字节、9B varint、3 条本地/overflow 分支、`>64 KiB` BLOB、`pageSize=65536`、`cellContentOffset=0`；(b) 独立测试有效未提交尾帧、旧 salt 残留尾帧、校验和损坏帧、`0x377f0682`/`0x377f0683` 双端序与物理大小/尾字节不变的 recycled WAL 复写（断言 `EqualForCache == false`）；(c) **同 inode、同大小（8,192B）、同 mtime、100B 头完全一致但 Page 2 数据页不同的原地改写**及换 inode 等长替换均断言 `EqualForCache == false`；**`StableFileID = false` 小库（8,192B）匹配元数据/100B 头/`os.SameFile == true` 但前后 Page 2 内容摘要不同断言 `EqualForScanConsistency == false`（使扫描尝试失效），配对未变更正例对照断言 `EqualForCache == false && EqualForScanConsistency == true`（允许有界扫描通过）**；**未变更的 `> 16 MiB` 主库（含 1 条有效早行 + 1 条 `> 16 MiB` 超大尾行）断言 `EqualForCache == false` 但 `EqualForScanConsistency == true` 且 `ScanDatabase` 成功扫描并产出早行**；(d) 缩容后再增长及 WAL-only Page 1 建表；(e) `ALTER TABLE steps ADD COLUMN status INTEGER DEFAULT 3`；(f) 4 种主键（含 `INT PRIMARY KEY` 稀疏插入 `1,2,5` 后插 `3`）；(g) 模拟第 1 次尝试扫到后续消失的 `gen_metadata`+`CHECKPOINT` 后撕裂重来、验证被拒尝试 1 零泄漏进最终 sink；严格校验生产扫描前后目录零变化与 `/tmp` 零副本；
@@ -197,25 +197,25 @@
   3. `TestAgyCLIConfigDirPrecedenceRelativeRejectAndMissingHome`：显式断言 `ANTIGRAVITY_CLI_CONFIG_DIR > AGY_CONFIG_DIR > GEMINI_CLI_HOME/.gemini/antigravity-cli > HomeDir/.gemini/antigravity-cli` 冲突优先级、相对路径 fail-closed 返回 `""`（绝不回落 `HOME`）与缺失主目录返回 `""`；
   4. `FuzzSQLiteWALReader`：确保任意畸形/截断/环路输入零 panic 且严格受 `OperationBudget` 约束。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`go test -race -v ./internal/adapter/outbound/collector/agydb -run TestSQLite && go test -race -v ./internal/adapter/outbound/storage/paths -run TestAgyCLIConfigDir`
   预期：编译/断言失败。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   按文件列表完成 `port` 签名接口、`paths.AgyCLIConfigDir`、`budget.go`、`open_pinned.go`（含 `_unix.go`/`_windows.go`）、`version_tag.go`、`wal.go`、`ddl.go` 与 `sqlite_reader.go`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`go test -race -v ./internal/adapter/outbound/collector/agydb ./internal/adapter/outbound/storage/paths && go vet ./... && go test ./internal -run TestASTArchitectureBoundaries`
   预期：全部通过，真 `sqlite3` 差分测试非 SKIP 绿，AST 守卫绿。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T03): add chained pinned-root pure-Go SQLite3/WAL streaming reader with OperationBudget and attempt isolation"`
 
-红转绿记录：
+红转绿记录：先行红绿——红：`agydb` 与 `paths` 新符号编译失败；绿：2 包 144 项测试（含真实 `sqlite3 3.54.0` 非 SKIP 差分测试与 Fuzz 种子）+ `GOOS=windows GOARCH=amd64 CGO_ENABLED=0` 交叉构建 + `go vet ./...` + `TestASTArchitectureBoundaries` 全绿。
 
 ---
 
