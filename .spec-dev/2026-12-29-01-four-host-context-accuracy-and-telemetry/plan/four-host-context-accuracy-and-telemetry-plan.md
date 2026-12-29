@@ -424,3 +424,9 @@
 ---
 
 ## 执行记录
+
+- **工作区路径**：`/Users/maverick/workspace/agent-hud/.worktrees/plan/2026-12-29-01-four-host-context-accuracy-and-telemetry`
+- **特性分支**：`plan/2026-12-29-01-four-host-context-accuracy-and-telemetry`
+- **开工基线 `BASE_SHA`**：`6446f26760bb1c2f26daa09f44f949c09318f094`
+- **环境**：Go `1.27.5` (`darwin/arm64`)，Node `v26.8.2`，`sqlite3 3.54.0`（环境就绪，开工前未运行测试）
+- **收尾预先决定**：做完再问
