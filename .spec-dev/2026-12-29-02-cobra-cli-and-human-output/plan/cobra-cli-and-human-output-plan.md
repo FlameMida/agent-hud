@@ -25,7 +25,7 @@
 **测试命令**（与 `.github/workflows/ci.yml` 对齐）：
 - 单个测试：`CGO_ENABLED=1 go test -race -count=1 -v <pkg> -run <TestName>`（静态复验：`CGO_ENABLED=0 go test -count=1 -v <pkg> -run <TestName>`）
 - 快检：`CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test -count=1 ./internal -run TestASTArchitectureBoundaries`
-- 受影响范围：`CGO_ENABLED=1 go test -race -count=1 ./cmd/agent-hud ./internal/domain/hud ./internal/adapter/outbound/collector/agydb ./internal/adapter/outbound/host/claude ./internal/adapter/outbound/i18n ./internal/adapter/outbound/storage/settings ./internal/adapter/inbound/daemon ./internal/adapter/inbound/cli ./internal/app && CGO_ENABLED=0 go test -count=1 ./cmd/agent-hud ./internal/domain/hud ./internal/adapter/outbound/collector/agydb ./internal/adapter/outbound/host/claude ./internal/adapter/outbound/i18n ./internal/adapter/outbound/storage/settings ./internal/adapter/inbound/daemon ./internal/adapter/inbound/cli ./internal/app`
+- 受影响范围：`CGO_ENABLED=1 go test -race -count=1 ./cmd/agent-hud ./internal/domain/hud ./internal/adapter/outbound/collector/agydb ./internal/adapter/outbound/collector/transcript ./internal/adapter/outbound/host/claude ./internal/adapter/outbound/i18n ./internal/adapter/outbound/storage/paths ./internal/adapter/outbound/storage/settings ./internal/adapter/inbound/daemon ./internal/adapter/inbound/cli ./internal/app && CGO_ENABLED=0 go test -count=1 ./cmd/agent-hud ./internal/domain/hud ./internal/adapter/outbound/collector/agydb ./internal/adapter/outbound/collector/transcript ./internal/adapter/outbound/host/claude ./internal/adapter/outbound/i18n ./internal/adapter/outbound/storage/paths ./internal/adapter/outbound/storage/settings ./internal/adapter/inbound/daemon ./internal/adapter/inbound/cli ./internal/app`
 - 全量：`CGO_ENABLED=1 go test -race -shuffle=on -count=1 ./... && CGO_ENABLED=0 go test -shuffle=on -count=1 ./...`
 
 **收尾预先决定**：做完再问
@@ -34,15 +34,17 @@
 
 | 模块 | 精确签名 / 字段 |
 |---|---|
-| `internal/domain/hud` | `func IsRedactedOrEscapedModelID(raw string) bool`、`func CanonicalAgyModelFamily(raw string) string`、包内 `agyMachineAndDisplayCompatible(machineFam, dispFam string) bool`（共享 `CanonicalModelFamily` 保持不变） |
-| `internal/domain/hud` | `AgyDBTelemetry` 新增：`LastResponseModelFamily string`、`LastModelRedacted bool`、`PreEvaluatedSwitched *bool`（`json:"-"`）；`CloneAgyDBTelemetry` 深拷贝 `PreEvaluatedSwitched` |
+| `internal/domain/hud` | `func IsRedactedOrEscapedModelID(raw string) bool`、`func CanonicalAgyModelFamily(raw string) string`、`func IsAgyModelCompatible(activeID, activeDisplay, candidateModel string) bool`、包内 `agyMachineAndDisplayCompatible(machineFam, dispFam string) bool`（共享 `CanonicalModelFamily` 保持不变） |
+| `internal/domain/hud` | `MetricRatio.UsedSource string`（`json:"usedSource,omitempty"`）、`ContextSourceEvidence.TranscriptUsed int64`（`json:"transcriptUsed,omitempty"`）、`AgyDBTelemetry` 新增 `LastResponseModelFamily string` / `LastModelRedacted bool` / `PreEvaluatedSwitched *bool`（`json:"-"`，`CloneAgyDBTelemetry` 深拷贝） |
 | `internal/adapter/outbound/collector/agydb` | `agyDBCacheSchemaVersion = 2`（先经 `layout.SanitizeExternalModelIdentifier` 脱敏再派生族与 `LastModelRedacted`） |
-| `internal/adapter/outbound/i18n` | `(t *EmbedTranslator) ResolveLocale(configured string, env map[string]string) string`（跳过 env 中的 `"auto"`，含 `LANGUAGE` 与 `AGENT_HUD_SYSTEM_LOCALE`；`canonicalizeTag` 增 `zh-hant*`/`zh-hans*`） |
-| `internal/app` | `explicitEnvLocale(env map[string]string) string`（`InspectService` 与 `RenderService` 全部语言裁决共用，跳过 `"auto"`）；`buildRawContextFromEvidence(hostID string, ...)`（Agy 严禁将 `ObservedUsed` 提升为 `HasHostUsed`）；`UpdateService.runPostApply` 保真 daemon 失败（含 `uninstall_in_progress` 退 `1`）及 `path.symlink` `up_to_date` |
-| `cmd/agent-hud` | `func shouldProbeOSLocale(args []string, env map[string]string) bool`、`func detectOSLocale() string`（Darwin 另含包内 `parseAppleLanguages(raw string) string` 与可注入探测函数） |
-| `internal/adapter/inbound/daemon` | `ShutdownIfOutdated` 保守端到端拨号分类（仅确认端点缺失且无活跃 `daemon-live.lock`、无取消/超时/权限错时返 `skipped (not_running)`，拨号异常返 `failed (dial_failed/daemon_live_lock_active)`；5 类 `skipped` 均填精确 `Reason`） |
-| `internal/adapter/outbound/storage/settings` | `EnsureManagedSkillForUpdate` 在 `os.Lstat(sp)` 缺失早退前先只读分类独立 Skill（保护 `foreign_preserved` / `error` 不被吞为 `not_installed`，零写盘） |
-| `internal/adapter/inbound/cli` | `type cobraRunConfig struct { Ctx context.Context; Stdin io.Reader; Stdout, Stderr io.Writer; Env map[string]string; Locale string; Verbose *bool; ExitCode *int; GOOS string }` |
+| `internal/adapter/outbound/collector/transcript` | `applyAgyPlannerResponse` 记录 `cs.LatestContextModel`；Agy 回填前经 `hud.IsAgyModelCompatible` 门控并标 `UsedSource="transcript"`（保持 `HasHostUsed=false`） |
+| `internal/adapter/outbound/i18n` | `(t *EmbedTranslator) ResolveLocale` 与 `memoryOnlyTranslatorView.ResolveLocale`（纯内存索引零磁盘访问；统一跳过空串、`"auto"`、`C`/`POSIX` 变体及无可用词典标签，含 `LANGUAGE` 与 `AGENT_HUD_SYSTEM_LOCALE`；`canonicalizeTag` 增 `zh-hant*`/`zh-hans*`） |
+| `internal/app` | `explicitEnvLocale(env map[string]string) string`（`InspectService` 含无 Translator 分支与 `RenderService` 共用，跳过 `"auto"`）；`buildRawContextFromEvidence(hostID string, ...)`（Agy 严格分离 stdin `HasHostUsed`、transcript `TranscriptUsed` 与 DB `ObservedUsed`）；`UpdateService.runPostApply` 保真 daemon 失败与 `path.symlink` `up_to_date`；`DoctorService.Diagnose` 保留 `Probe` 错误为脱敏非阻塞 `DaemonCheck.Warning`；`RepairService.repairHost` 为未绑定宿主的 `foreign_preserved`/`error` Skill 追加显式动作 |
+| `cmd/agent-hud` | `func shouldProbeOSLocale(args []string, env map[string]string) bool`、`func detectOSLocale() string`（与 `ResolveLocale` 共用候选过滤策略；Darwin 另含包内 `parseAppleLanguages(raw string) string` 与可注入探测函数） |
+| `internal/adapter/inbound/daemon` | `ShutdownIfOutdated`（参照 `(*Controller).Shutdown` 及包内拨号注入 seam `shutdownIfOutdatedWithDialer`）与 `Probe` 严格分离确认端点缺失与真实拨号/探测失败；`ShutdownIfOutdated` 为 5 类 `skipped` 填精确 `Reason` |
+| `internal/adapter/outbound/storage/paths` | `repairManagedSymlink` 分离 `readManagedPathMetadata` 非 `nil` `metaErr` 为 `Action="failed", Reason="corrupt_metadata"`，仅真实无注册返回 `skipped (not_managed)` |
+| `internal/adapter/outbound/storage/settings` | `EnsureManagedSkillForUpdate` 保持 ADR-0013 锁与二进制身份校验顺序后在 `os.Lstat(sp)` 缺失早退前先只读分类独立 Skill（保护 `foreign_preserved`/`error` 不被吞为 `not_installed`，零宿主/Skill 写盘） |
+| `internal/adapter/inbound/cli` | `type cobraRunConfig struct { Ctx context.Context; Stdin io.Reader; Stdout, Stderr io.Writer; Env map[string]string; Locale string; Verbose *bool; ExitCode *int; GOOS string }`；包内 `withRootCmdBuildObserver(ctx, fn)`（并发安全，覆盖 `cli.Run` 与 `Runner.Run` 双入口零构造计数） |
 | `internal/adapter/inbound/cli` | `func newRootCmd(r *Runner, cfg cobraRunConfig) *cobra.Command` |
 | `internal/adapter/inbound/cli` | `func normalizeRootArgs(args []string) ([]string, error)`、`func normalizeCompatFlags(args []string) []string`、`func wantsJSONEnvelope(args []string) bool` |
 | `internal/adapter/inbound/cli` | `func newCLIPresenter(tr port.Translator, locale string, env map[string]string, stdout, stderr io.Writer, verbose bool) *cliPresenter` |
@@ -57,30 +59,32 @@
 | T01 修复 Agy 分级模型匹配、缓存升版、脱敏与全链路/离线三态保真 | — | — | `IsRedactedOrEscapedModelID`/`CanonicalAgyModelFamily`、`AgyDBTelemetry` 3 新字段与 `CloneAgyDBTelemetry` 深拷贝、`agyDBCacheSchemaVersion=2`、`telemetry_eval`/`inspect_service` 全链路强 ID 隔离与离线三态 |
 | T02 扩展系统语言自动探测、全链路 `auto` 对齐与 5 语言 CLI 词典 | — | — | `ResolveLocale`（跳过 `"auto"`、`LANGUAGE`、`AGENT_HUD_SYSTEM_LOCALE`）、`explicitEnvLocale`（`InspectService`/`RenderService`）、`shouldProbeOSLocale`/`detectOSLocale`、全量 5 语 `cli.*` 词典 |
 | T03 引入 Cobra v1.10.2 命令树、双层热路径直通与补全 | T02 | `ResolveLocale`、`cli.help.*`/`cli.flag.*`/`cli.err.*` | `cobraRunConfig`、`newRootCmd`、`normalizeRootArgs`/`normalizeCompatFlags`/`wantsJSONEnvelope`、`completion` |
-| T04 构建双流统一 CLI Presenter、服务层真值保真与 `update` 输出 | T02, T03 | `newRootCmd`、`cobraRunConfig.Verbose`、`cli.out.update.*` | `ShutdownIfOutdated` 保守故障分类与结构化 `Reason`、`UpdateService.runPostApply` 保真 daemon 失败、`EnsureManagedSkillForUpdate` 独立 Skill 保护、`cliPresenter`（`newCLIPresenter`）、`RenderUpdate` |
-| T05 接入 `doctor` 与 `doctor --fix` 人类输出 | T04 | `cliPresenter`、`cli.out.doctor.*` | `RenderDoctor`、`RenderRepair` |
+| T04 构建双流统一 CLI Presenter、服务层真值保真与 `update` 输出 | T02, T03 | `newRootCmd`、`cobraRunConfig.Verbose`、`cli.out.update.*` | `ShutdownIfOutdated` 保守故障分类与结构化 `Reason`、`repairManagedSymlink` 元数据损坏分离、`UpdateService.runPostApply` 保真 daemon 失败、`EnsureManagedSkillForUpdate` 独立 Skill 保护、`cliPresenter`（`newCLIPresenter`）、`RenderUpdate` |
+| T05 接入 `doctor` 与 `doctor --fix` 人类输出及探测/Skill 保真 | T04 | `cliPresenter`、`repairManagedSymlink`、`cli.out.doctor.*` | `daemon.Probe`/`DoctorService.Diagnose` 探测失败告警、`RepairService.repairHost` 独立 Skill 动作、`RenderDoctor`、`RenderRepair` |
 | T06 接入生命周期与配置子命令人类输出 | T04 | `cliPresenter`、`cli.out.{path,init,wire,sync,uninstall,config}.*` | 剩余 12 个 `Render*` 方法与全链路 5 语/`NO_COLOR`/脱敏验证 |
 
 ---
 
 ### 任务 1：修复 Agy 分级模型匹配、缓存升版、脱敏与全链路/离线三态保真
 
-**交付与验证**：保留共享 `hud.CanonicalModelFamily` 与 `layout.SanitizeExternalModelIdentifier` 零变更；在 `telemetry_eval.go`、`context_budget.go`（Agy Tier 1 与 `Evidence.ModelID`）及 `inspect_service.go`（Agy 禁止从 `ev.ModelID` 回填 `state.Model.ID`，且 `buildRawContextFromEvidence` 两处调用禁止将 Agy `ev.ObservedUsed` 提升为 `HasHostUsed=true`）全链路隔离原始机器 ID、展示名与 DB 分子来源；新增 Agy 专属 `IsRedactedOrEscapedModelID`、`CanonicalAgyModelFamily` 与 `agyMachineAndDisplayCompatible`（在 Tier 2 拦截滞后展示名跨族矛盾）；升级 `agydb` 缓存至 `schemaVersion = 2` 并先脱敏后派生族；同步更新 `CloneAgyDBTelemetry` 深拷贝三态 `PreEvaluatedSwitched *bool`；`InspectService` 离线重投影对 `true`/`false` 两种快照均保真。对应 spec `MODIFIED Requirements / Agy 本地 DB 分级模型身份匹配、缓存升版、脱敏与全链路隔离` 全部 2 个 Scenario。
+**交付与验证**：保留共享 `hud.CanonicalModelFamily` 与 `layout.SanitizeExternalModelIdentifier` 零变更；在 `telemetry_eval.go`、`transcript/cursor.go`（Agy transcript 回填经 `hud.IsAgyModelCompatible` 门控并标 `UsedSource="transcript"`）、`render_service.go`（透传 `UsedSource`）、`context_budget.go`（Agy Tier 1、`Evidence.ModelID` 及 `Evidence` 三源分子分离 `HasHostUsed`/`TranscriptUsed`/`ObservedUsed`；`agyDBSwitched=true` 时拒绝消费 transcript 或 DB 分子）及 `inspect_service.go`（Agy 禁止从 `ev.ModelID` 回填 `state.Model.ID`，且 `buildRawContextFromEvidence` 两处调用禁止将 Agy `ev.ObservedUsed` 提升为 `HasHostUsed=true`）全链路隔离原始机器 ID、展示名与三源分子出处；新增 Agy 专属 `IsRedactedOrEscapedModelID`、`CanonicalAgyModelFamily`、`agyMachineAndDisplayCompatible` 与 `IsAgyModelCompatible`；升级 `agydb` 缓存至 `schemaVersion = 2` 并先脱敏后派生族；同步更新 `CloneAgyDBTelemetry` 深拷贝三态 `PreEvaluatedSwitched *bool`；`InspectService` 离线重投影对 `true`/`false` 两种快照均保真。对应 spec `MODIFIED Requirements / Agy 本地 DB 分级模型身份匹配、缓存升版、脱敏与全链路三源分子隔离` 全部 2 个 Scenario。
 
 **文件**：
-- 修改：`internal/domain/hud/context_budget.go`（`IsRedactedOrEscapedModelID`、`CanonicalAgyModelFamily`、`agyMachineAndDisplayCompatible`、`AgyDBTelemetry`、`CloneAgyDBTelemetry`、`ReconcileContextBudget`）
+- 修改：`internal/domain/hud/context_budget.go`（`MetricRatio.UsedSource`、`ContextSourceEvidence.TranscriptUsed`、`IsRedactedOrEscapedModelID`、`CanonicalAgyModelFamily`、`agyMachineAndDisplayCompatible`、`IsAgyModelCompatible`、`AgyDBTelemetry`、`CloneAgyDBTelemetry`、`ReconcileContextBudget`）
+- 修改：`internal/adapter/outbound/collector/transcript/cursor.go`（`applyAgyPlannerResponse` 记录 `LatestContextModel`，Agy 回填前校验 `hud.IsAgyModelCompatible` 并设置 `UsedSource="transcript"`）
+- 修改：`internal/app/render_service.go`（合并 transcript `Context` 时透传 `UsedSource`）
 - 修改：`internal/app/telemetry_eval.go`（分离 `rawMachineID` 与 `lookupModelID`，向 `ActiveModelID` 仅传 `rawMachineID`）
 - 修改：`internal/adapter/outbound/collector/agydb/collector.go`（`agyDBCacheSchemaVersion = 2`、先脱敏后填充模型族与 `LastModelRedacted`）
-- 修改：`internal/app/inspect_service.go`（Agy 禁止从 `ev.ModelID` 回填 `state.Model.ID`；`buildRawContextFromEvidence` 两处调用对 Agy 禁止把 `ObservedUsed` 提升为 `HasHostUsed` 且 `Estimated=false`；离线重投影对 `true`/`false` 均写入三态 `PreEvaluatedSwitched *bool`）
-- 测试：`internal/domain/hud/context_budget_test.go`、`internal/adapter/outbound/collector/agydb/collector_test.go`、`internal/adapter/outbound/host/claude/context_accuracy_t05_test.go`、`internal/app/agydb_integration_test.go`、`internal/app/inspect_context_diagnostics_test.go`
+- 修改：`internal/app/inspect_service.go`（Agy 禁止从 `ev.ModelID` 回填 `state.Model.ID`；`buildRawContextFromEvidence` 两处调用对 Agy 严格区分 `ev.HasHostUsed`、`ev.TranscriptUsed` 与 `ev.ObservedUsed`；离线重投影对 `true`/`false` 均写入三态 `PreEvaluatedSwitched *bool`）
+- 测试：`internal/domain/hud/context_budget_test.go`、`internal/adapter/outbound/collector/agydb/collector_test.go`、`internal/adapter/outbound/collector/transcript/context_accuracy_test.go`、`internal/adapter/outbound/host/claude/context_accuracy_t05_test.go`、`internal/app/agydb_integration_test.go`、`internal/app/inspect_context_diagnostics_test.go`
 
 **接口**：
 - 消费：无
-- 产出：权威接口表中 `internal/domain/hud` 与 `internal/adapter/outbound/collector/agydb` 全部条目
+- 产出：权威接口表中 `internal/domain/hud`、`internal/adapter/outbound/collector/agydb` 与 `internal/adapter/outbound/collector/transcript` 全部条目
 
 - [ ] **步骤 1：准备最小可编译接口骨架并编写失败测试**
 
-  先在 `internal/domain/hud/context_budget.go` 仅添加新结构体字段（`LastResponseModelFamily`、`LastModelRedacted`、`PreEvaluatedSwitched`）及沿用旧行为的最小桩函数（`IsRedactedOrEscapedModelID` 暂返回 `false`、`CanonicalAgyModelFamily` 暂转发 `CanonicalModelFamily`），使全部新增测试直接编译并通过断言验证真实行为红态：
+  先在 `internal/domain/hud/context_budget.go` 仅添加新结构体字段（`MetricRatio.UsedSource`、`ContextSourceEvidence.TranscriptUsed`、`AgyDBTelemetry` 的 `LastResponseModelFamily`/`LastModelRedacted`/`PreEvaluatedSwitched`）及沿用旧行为的最小桩函数（`IsRedactedOrEscapedModelID` 暂返回 `false`、`CanonicalAgyModelFamily` 暂转发 `CanonicalModelFamily`、`IsAgyModelCompatible` 暂返回 `true`），使全部新增测试直接编译并通过断言验证真实行为红态：
   1. `internal/domain/hud/context_budget_test.go` 新增 `TestAgyTieredModelMatchSuffixNormalizationAndClone`：
      - 表驱动测试 `CanonicalAgyModelFamily`：`gemini-4-neon-xhigh` → `gemini-4-neon`、`model-20261229-xhigh` → `model`、`model-xhigh-20261229` → `model`、`claude-sonnet-4-5` → `claude-sonnet-4-5`、`gemini-2.5-flash` → `gemini-2-5-flash`、`custom-fast` → `custom-fast`、`custom-none` → `custom-none`、`redacted-model-0123456789ab` → `""`、`redacted-model-0123456789ab/gemini-2.5-pro` → `""`、`ext-model-0123456789ab/gemini-2.5-pro` → `""`；断言共享 `CanonicalModelFamily("custom-model-fast") != CanonicalModelFamily("custom-model")`；验证 `CloneAgyDBTelemetry` 对 `PreEvaluatedSwitched` 的 `nil`/`true`/`false` 三态深拷贝且修改副本不影响原对象。
      - 正例 4 变体（含 `ActiveModelID="gemini-4-neon-xhigh"` + `LastResponseModelFamily="gemini-4-neon"`、`LastResponseModelFamily=""`、`model-20261229-xhigh`、`ActiveModelID=""` + `ActiveModelDisplay="Gemini Neon (XHigh)"`）→ 均得 `AgyDBModelSwitched=false, ReconcileState="authoritative", HasLimit=true, Limit=512000, Used=479601`，且 `ActiveModelID=""` 时 `d.Evidence.ModelID == ""`。
@@ -101,7 +105,7 @@
   4. `internal/app/agydb_integration_test.go` 新增 `TestAgyRenderAndLiveInspectEndToEndModelMatching`：
      - (a) 完整 `RenderService.Render`：`model={"id":"gemini-4-neon-xhigh","display_name":"Gemini Neon (XHigh)"}` 与缺失 ID `model={"id":"","display_name":"Gemini Neon (XHigh)"}` 配合 DB `DisplayName="Gemini Neon (XHigh)"`、`ResponseModel="gemini-4-neon"`、`CtxUsed=479601`、`CtxMax=512000`，均输出 `94%` 与 `479.6k/512k`；
      - (b) **缺失 ID Render → 持久化 `SessionSnapshot`（`479601/512000`，同时覆盖干净快照与旧快照 `ev.ModelID="Gemini Neon (XHigh)"` 变体）→ 修改实时 DB 分子为 `491234/512000` → 实时 `InspectService.Inspect`**：断言实时采集器被精确调用 1 次、`AgyDBModelSwitched == false`、`State.Context.Used == 491234`（证明采用实时 DB 读数而非离线回放 `479601`）、`State.Context.Limit == 512000`、`ReconcileState == "authoritative"`；
-     - (c) **实时 Inspect 分子来源隔离回归（Render 无 `used_tokens` 仅 `used_percentage=93.8` + 匹配 DB 写入 `HasHostUsed=false, ObservedUsed=479601` → 实时 DB 切为 `ResponseModel="claude-opus-4-6"`）**：分别在 pricing override、Agy override（`AgyOverrideRaw="400000"`）、`physical` 模式，以及快照 `CatalogRawLimit=0` vs 实时 CostResolver 存在 catalog 条目（触发 `inspect_service.go` 第二轮 `reconcileStateContextPure`）下断言 `AgyDBModelSwitched == true`、`UsedUnknown == true`、`State.Context.Used == 0`（pricing/Agy override 均落 `ReconcileState == "stdin_pct_only", HasLimit == false`，`physical` 落 `ReconcileState == "degraded"`，绝不把被拒的 `479601` 伪装成可信宿主分子）；
+     - (c) **实时 Inspect 三源分子出处隔离回归（Render 仅提供 `used_percentage=93.8` 无 `used_tokens`，分别构造 (c1) 仅匹配 DB 写入 `HasHostUsed=false, ObservedUsed=479601`、(c2) 含旧模型 transcript `250283` + 匹配 DB `479601/512000`、(c3) 含同模型 transcript `250283` + 匹配 DB `479601/512000` → 随后实时 DB 切为 `ResponseModel="claude-opus-4-6"`）**：验证 (c2) 在 Render 阶段即拒绝旧模型 transcript 回填；在 (c1)/(c2)/(c3) 下实时 Inspect 经 pricing override、Agy override（`AgyOverrideRaw="400000"`）、`physical` 模式，以及快照 `CatalogRawLimit=0` vs 实时 CostResolver 存在 catalog 条目（触发 `inspect_service.go` 第二轮 `reconcileStateContextPure`）均断言 `AgyDBModelSwitched == true`、`UsedUnknown == true`、`State.Context.Used == 0`（pricing/Agy override 均落 `ReconcileState == "stdin_pct_only", HasLimit == false`，`physical` 落 `ReconcileState == "degraded"`，绝不把 `479601` 或 `250283` 伪装成可信宿主分子）；同时对照验证无 DB 时合法同模型 transcript 场景（沿用 `context_accuracy_test.go`）在 Render 与 Inspect 均完整保留 `250283/1M`；
      - (d) 同展示名不同版本 ID（`gemini-5-neon-xhigh` vs DB `gemini-4-neon`）与 `@v` 冲突（`gemini-2.5-pro@v1.2` vs DB `gemini-2.5-pro@v2.0`）均降级为纯 `%`（不含 `/512k`）。
   5. `internal/app/inspect_context_diagnostics_test.go` 新增 `TestInspectOfflineReprojectionPreservesBothAgySwitchedStatesAndCodexBoundary`：
      - 经公开 `InspectService.Inspect` 验证普通模型离线快照（DB 不可访问，显式固定物理窗口 `1_048_576`）：
@@ -119,14 +123,15 @@
 
 - [ ] **步骤 3：最小实现**
 
-  1. `internal/domain/hud/context_budget.go`：保持 `CanonicalModelFamily` 原样不动；实现 `IsRedactedOrEscapedModelID`、`CanonicalAgyModelFamily`、`agyMachineAndDisplayCompatible`、`CloneAgyDBTelemetry` 深拷贝 `PreEvaluatedSwitched`；按 spec 五步分级规则更新 `ReconcileContextBudget`（Agy Tier 1 与 `diag.Evidence.ModelID` 仅使用原始 `in.ActiveModelID`；Tier 2 丢弃与同侧强机器 ID 跨族矛盾的滞后展示名）。
-  2. `internal/app/telemetry_eval.go`：分离 `rawMachineID` 与 `lookupModelID`，向 `hud.ContextReconcileInput.ActiveModelID` 仅传 `rawMachineID`。
-  3. `internal/adapter/outbound/collector/agydb/collector.go`：升 `agyDBCacheSchemaVersion = 2`；先经 `layout.SanitizeExternalModelIdentifier` 脱敏 `latest.DisplayName` 与 `latest.ResponseModel`，再填充 `LastModelName`、`LastModelFamily`、`LastResponseModelFamily`、`LastModelRedacted`。
-  4. `internal/app/inspect_service.go`：`reconstructStateFromEvidence` 对 `strings.EqualFold(state.HostID, "agy")` 跳过 `ev.ModelID → state.Model.ID` 回填；`buildRawContextFromEvidence(hostID, ...)` 在 `reconstructStateFromEvidence` 与 `CatalogRawLimit` 二次对账两处调用中对 Agy 严禁将 `ev.ObservedUsed` 提升为 `HasHostUsed=true`（严格使用 `ev.HostUsed` / `ev.HasHostUsed` 且 `Estimated=false`）；在 `!liveAgyReady && configAllowsAgyDB && sh.AgyDBAvailable` 时，对 `sh.AgyDBModelSwitched` 的 `false` 与 `true` 均重建 `AgyDBTelemetry` 并写入 `sw := sh.AgyDBModelSwitched; db.PreEvaluatedSwitched = &sw`。
+  1. `internal/domain/hud/context_budget.go`：保持 `CanonicalModelFamily` 原样不动；实现 `IsRedactedOrEscapedModelID`、`CanonicalAgyModelFamily`、`agyMachineAndDisplayCompatible`、`IsAgyModelCompatible`、`CloneAgyDBTelemetry` 深拷贝 `PreEvaluatedSwitched`；按 spec 五步分级规则更新 `ReconcileContextBudget`（Agy Tier 1 与 `diag.Evidence.ModelID` 仅使用原始 `in.ActiveModelID`；Tier 2 丢弃与同侧强机器 ID 跨族矛盾的滞后展示名；`diag.Evidence` 严格区分真实 stdin `HasHostUsed`/`HostUsed` 与 `TranscriptUsed`；Agy 判 `agyDBSwitched=true` 时拒绝消费 `UsedSource=="transcript"`）。
+  2. `internal/adapter/outbound/collector/transcript/cursor.go` 与 `internal/app/render_service.go`：`applyAgyPlannerResponse` 记录 `cs.LatestContextModel`；Agy 回填 `cs.LatestContextUsed` 前校验 `hud.IsAgyModelCompatible`，合法回填时设置 `UsedSource="transcript"` 且不置 `HasHostUsed=true`；`render_service.go` 合并 transcript 结果时透传 `UsedSource`。
+  3. `internal/app/telemetry_eval.go`：分离 `rawMachineID` 与 `lookupModelID`，向 `hud.ContextReconcileInput.ActiveModelID` 仅传 `rawMachineID`。
+  4. `internal/adapter/outbound/collector/agydb/collector.go`：升 `agyDBCacheSchemaVersion = 2`；先经 `layout.SanitizeExternalModelIdentifier` 脱敏 `latest.DisplayName` 与 `latest.ResponseModel`，再填充 `LastModelName`、`LastModelFamily`、`LastResponseModelFamily`、`LastModelRedacted`。
+  5. `internal/app/inspect_service.go`：`reconstructStateFromEvidence` 对 `strings.EqualFold(state.HostID, "agy")` 跳过 `ev.ModelID → state.Model.ID` 回填；`buildRawContextFromEvidence(hostID, ...)` 在 `reconstructStateFromEvidence` 与 `CatalogRawLimit` 二次对账两处调用中对 Agy 严禁将 `ev.ObservedUsed` 提升为 `HasHostUsed=true`（真实 stdin `ev.HasHostUsed` 还原为 `UsedSource="host"`，`ev.TranscriptUsed > 0` 仅还原为 `UsedSource="transcript", HasHostUsed=false`，其余置 `Used=0, HasHostUsed=false, Estimated=false`）；在 `!liveAgyReady && configAllowsAgyDB && sh.AgyDBAvailable` 时，对 `sh.AgyDBModelSwitched` 的 `false` 与 `true` 均重建 `AgyDBTelemetry` 并写入 `sw := sh.AgyDBModelSwitched; db.PreEvaluatedSwitched = &sw`。
 
 - [ ] **步骤 4：确认绿并跑快检**
 
-  运行：`command -v sqlite3 && CGO_ENABLED=1 go test -race -count=1 -v ./internal/domain/hud -run "TestAgyTieredModelMatchSuffixNormalizationAndClone|TestReconcileContextBudgetUnifiedPrecedenceAllFourHosts" && CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/outbound/collector/agydb -run TestAgyDBCacheV2InvalidatesV1AndSanitizesModelFields && CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/outbound/host/claude -run TestClaudeAutoCompactLookupDoesNotMergeFastSuffixModel && CGO_ENABLED=1 go test -race -count=1 -v ./internal/app -run "TestAgyRenderAndLiveInspectEndToEndModelMatching|TestInspectOfflineReprojectionPreservesBothAgySwitchedStatesAndCodexBoundary" && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test -count=1 ./internal -run TestASTArchitectureBoundaries`
+  运行：`command -v sqlite3 && CGO_ENABLED=1 go test -race -count=1 -v ./internal/domain/hud -run "TestAgyTieredModelMatchSuffixNormalizationAndClone|TestReconcileContextBudgetUnifiedPrecedenceAllFourHosts" && CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/outbound/collector/agydb -run TestAgyDBCacheV2InvalidatesV1AndSanitizesModelFields && CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/outbound/collector/transcript && CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/outbound/host/claude -run TestClaudeAutoCompactLookupDoesNotMergeFastSuffixModel && CGO_ENABLED=1 go test -race -count=1 -v ./internal/app -run "TestAgyRenderAndLiveInspectEndToEndModelMatching|TestInspectOfflineReprojectionPreservesBothAgySwitchedStatesAndCodexBoundary|TestAgyRealTranscriptBackfill" && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test -count=1 ./internal -run TestASTArchitectureBoundaries`
   预期：全部通过，核对 `-v` 输出中所有目标测试零 `--- SKIP:`。
 
 - [ ] **步骤 5：提交**
@@ -158,19 +163,22 @@
   1. `internal/adapter/outbound/i18n/translator_test.go` 新增 `TestResolveLocaleAutoEnvLanguageListTraditionalChineseAndSystemFallback`：
      - `AGENT_HUD_LOCALE="auto"` + `LANG="ja_JP.UTF-8"` → `"ja"`；
      - `AGENT_HUD_LOCALE="auto"` + `AGENT_HUD_SYSTEM_LOCALE="zh-CN"`（无 POSIX 变量）→ `"zh-CN"`；
+     - `LC_ALL="C.UTF-8"` + `LANG="zz_ZZ.UTF-8"` + `LANGUAGE="ja_JP"` → `"ja"`（穿透 POSIX 占位与无词典标签，不提前退回 `"en"` 或无词典 `"zz-ZZ"`）；
      - `LANGUAGE="zh_TW:zh_CN:en"` → `"zh-TW"`；
      - `LANGUAGE=":auto:C:C.UTF-8:POSIX.UTF-8:ja_JP.UTF-8:en"` → `"ja"`；
      - `LANGUAGE="zz_ZZ:ko_KR.UTF-8"` → `"ko"`（跳过无词典标签，且有自定义 `pt-BR.json` 时 `LANGUAGE="pt_BR:zh_CN"` → `"pt-BR"`）；
+     - **无盘 `MemoryOnlyView().ResolveLocale` 验证**：注入在被调用即 `t.Fatal` 的 `readFile` 钩子 + 自定义词典目录，传入 `LC_ALL="C.UTF-8", LANG="zz_ZZ.UTF-8", LANGUAGE="ja_JP"`，断言返回 `"ja"` 且零磁盘文件读取；
      - `AGENT_HUD_SYSTEM_LOCALE="zh-Hant-HK"` → `"zh-TW"`、`AGENT_HUD_SYSTEM_LOCALE="zh-Hans-SG"` → `"zh-CN"`；
      - `LANG="ja_JP.UTF-8"` + `AGENT_HUD_SYSTEM_LOCALE="zh-CN"` → `"ja"`；
      - 空 `env` → 恒返回 `"en"`。
   2. `internal/adapter/outbound/i18n/translator_test.go` 新增 `TestFiveLanguageCLICatalogKeyParityAndNonEmpty`：验证 5 语 `locales/*.json` 均含全部必需 `cli.help.*`、`cli.flag.*`、`cli.err.*`、`cli.out.*` 键且非空，并 100% 键一致。
-  3. `internal/app/render_service_test.go` 新增 `TestAgentHUDLocaleAutoDoesNotOverrideConfiguredLocaleAcrossServices`（拆 4 个明确子用例）：
-     - (a) 正常 `RenderService.Render` + `InspectService.Inspect`：全局配置 `locale="ko"`、env `AGENT_HUD_LOCALE="auto", LANG="ja_JP.UTF-8"` → 均生效 `"ko"`；
-     - (b) 预热 `RenderFallback`：先通过一次正常 `Render` 缓存 `locale="ko"` 至 `lastKnownProfile`，随后以 `AGENT_HUD_LOCALE="auto", LC_ALL="en_US.UTF-8"` 调用 `RenderFallback` → 保持缓存 `"ko"`（不被 `"auto"` 降为 `"en"`）；
-     - (c) 冷启动无盘 `RenderFallback`：全新未预热 `RenderService`（无盘默认 `full` preset）、env `AGENT_HUD_LOCALE="auto", LC_ALL="ja_JP.UTF-8"` → 零磁盘读取且跳过 `"auto"` 回落 `"ja"`；
-     - (d) 渲染中配置重载：初始磁盘配置 `locale="ja"`，通过 `SetTestAfterCollectHook` 在采集中途将磁盘配置改为 `locale="ko"`，env 含 `AGENT_HUD_LOCALE="auto", LC_ALL="en_US.UTF-8"` → 验证重载分支真实执行且最终渲染帧使用 `"ko"`。
-  4. `cmd/agent-hud/main_test.go` 新增 `TestShouldProbeOSLocaleGatesHotPathVersionAndAutoEnv`：验证 `render`/`hook`/`daemon`/`mcp`、精确 1 参 `-v`/`--version`/`version`、以及已存在有效非 `auto` 的语言变量时返回 `false`；`AGENT_HUD_LOCALE="auto"` + 无 POSIX 变量时返回 `true`；`["--help"]` / `[]` 且 env 为空时返回 `true`。
+  3. `internal/app/render_service_test.go` 新增 `TestAgentHUDLocaleAutoDoesNotOverrideConfiguredLocaleAcrossServices`（拆 5 个明确子用例）：
+     - (a) 正常 `RenderService.Render` + 带 Translator `InspectService.Inspect`：全局配置 `locale="ko"`、env `AGENT_HUD_LOCALE="auto", LANG="ja_JP.UTF-8"` → 均生效 `"ko"`；
+     - (b) **无 Translator `InspectService`（`tr == nil`）回退循环**：分别测试 (i) 配置 `locale="ko"` + `AGENT_HUD_LOCALE="auto", LANG="ja_JP.UTF-8"` → `"ko"`，与 (ii) 配置 `locale="auto"` + `AGENT_HUD_LOCALE="auto", LC_ALL="C.UTF-8", LANG="zz_ZZ.UTF-8", LANGUAGE="ja_JP"` → `"ja"`（验证二级循环不再误选 `"auto"` 或提前停在 `C.UTF-8`/`zz_ZZ`）；
+     - (c) 预热 `RenderFallback`：先通过一次正常 `Render` 缓存 `locale="ko"` 至 `lastKnownProfile`，随后以 `AGENT_HUD_LOCALE="auto", LC_ALL="en_US.UTF-8"` 调用 `RenderFallback` → 保持缓存 `"ko"`（不被 `"auto"` 降为 `"en"`）；
+     - (d) 冷启动无盘 `RenderFallback`：全新未预热 `RenderService`（无盘默认 `full` preset）、env `AGENT_HUD_LOCALE="auto", LC_ALL="C.UTF-8", LANG="zz_ZZ.UTF-8", LANGUAGE="ja_JP"` → 零磁盘读取且穿透返回 `"ja"`；
+     - (e) 渲染中配置重载：初始磁盘配置 `locale="ja"`，通过 `SetTestAfterCollectHook` 在采集中途将磁盘配置改为 `locale="ko"`，env 含 `AGENT_HUD_LOCALE="auto", LC_ALL="en_US.UTF-8"` → 验证重载分支真实执行且最终渲染帧使用 `"ko"`。
+  4. `cmd/agent-hud/main_test.go` 新增 `TestShouldProbeOSLocaleGatesHotPathVersionAndAutoEnv`：验证 `render`/`hook`/`daemon`/`mcp`、精确 1 参 `-v`/`--version`/`version`、以及已存在可用非 POSIX 词典标签（含 `LC_ALL="C.UTF-8", LANG="zz_ZZ.UTF-8", LANGUAGE="ja_JP"`）时返回 `false`；`AGENT_HUD_LOCALE="auto"` 或仅有 `LC_ALL="C.UTF-8", LANG="zz_ZZ.UTF-8"` 无可用词典变量时返回 `true`；`["--help"]` / `[]` 且 env 为空时返回 `true`。
   5. `cmd/agent-hud/locale_darwin_test.go` 新增 `TestParseAppleLanguagesAndTimeoutFallback`：测试多行 plist 数组 `(\n    "zh-Hans-CN",\n    "en-US"\n)`、带引号/无引号、空串、畸形输出与超时回退 `""`。
 
 - [ ] **步骤 2：确认有效红**
@@ -180,8 +188,8 @@
 
 - [ ] **步骤 3：最小实现**
 
-  1. `internal/adapter/outbound/i18n/translator.go`：`canonicalizeTag` 新增 `zh-hant*` → `"zh-TW"` 与 `zh-hans*` → `"zh-CN"`；`ResolveLocale` 跳过环境变量中的空串与 `"auto"`，在 `LANG` 后解析 `LANGUAGE` 冒号列表（跳过空、`"auto"`、`C`/`POSIX` 变体，取首个命中内置或外部已加载词典的规范标签），最后回退 `AGENT_HUD_SYSTEM_LOCALE` → `"en"`。
-  2. `internal/app/inspect_service.go` 与 `internal/app/render_service.go`：共用 `explicitEnvLocale(env)`，仅当 `AGENT_HUD_LOCALE` 非空且非 `"auto"` 时覆盖配置 `locale`（覆盖 Inspect、正常 Render、`RenderFallback` 与配置重载路径）。
+  1. `internal/adapter/outbound/i18n/translator.go`：`canonicalizeTag` 新增 `zh-hant*` → `"zh-TW"` 与 `zh-hans*` → `"zh-CN"`；提取纯内存词典判定辅助 `hasAvailableCatalog(tag, allowCustom)`（`EmbedTranslator.ResolveLocale` 仅查构造期内存键表 `embeddedFiles`/`customFiles`，`memoryOnlyTranslatorView.ResolveLocale` 仅查 `embeddedFiles` 与已加载内存快照，零磁盘 I/O）；按统一候选策略遍历 `LC_ALL` → `LC_MESSAGES` → `LANG` → `LANGUAGE`（冒号列表）→ `AGENT_HUD_SYSTEM_LOCALE`，跳过空串、`"auto"`、`C`/`POSIX` 变体及无可用词典的未知标签，最后回退 `"en"`。
+  2. `internal/app/inspect_service.go` 与 `internal/app/render_service.go`：共用 `explicitEnvLocale(env)` 跳过 `"auto"`（覆盖有 Translator Inspect、正常 Render、`RenderFallback` 与配置重载路径），并同步更新 `InspectService.resolveLocaleTag` 的无 Translator 回退循环采用同一候选策略（跳过 `"auto"`/`C`/`POSIX`/无词典标签，支持 `LANGUAGE` 与 `AGENT_HUD_SYSTEM_LOCALE`）。
   3. 新建 `cmd/agent-hud/locale_windows.go`（`kernel32.GetUserDefaultLocaleName`，校验返回长度 `n > 1` 解码 `buf[:n-1]`）、`cmd/agent-hud/locale_darwin.go`（可注入 runner + 固定 `/usr/bin/defaults` + 150ms 超时 + `parseAppleLanguages`）、`cmd/agent-hud/locale_other.go`（`//go:build !darwin && !windows` 返回 `""`），在 `main.go` 经 `shouldProbeOSLocale` 门控后按需注入 `env["AGENT_HUD_SYSTEM_LOCALE"]`。
   4. 5 份 `locales/*.json` 补齐全部 `cli.*` 键。
 
@@ -222,7 +230,7 @@
   2. `TestCobraShortcutsCompatGuardsAndJSONBool`：
      - 验证 `-p --json`、`-p --plain`、`-p --sessions --json`、`--verbose -p --json`、`-p --help` 正确转发 `inspect`，`--popup=false --json` 经统一框架错误出口返单行 JSON（stderr 空，exit `2`）；
      - 验证旧单横杠兼容（`doctor -host all -json`、`config -project`）以及真正独立的 flag 形状取值不被改写（`inspect --session -json --plain` 捕获 `SessionID == "-json"`、`sync --cwd -project --offline` 捕获 `CWD == "-project"`、`config apply --set a=x,y` 不按逗号拆分）；
-     - 验证 `config` 与 `path` 全部前置 flag 与终止式帮助绕过防误写反例：`config --project reset`、`config --cwd /tmp/project reset`、`config --json=true reset`、`config --json=true undo`、`path --json=true uninstall`、`config --help --verbose reset --help=false`、`config --help --verbose undo --help=false`、`path --help --verbose uninstall --help=false` 均退出 `2`、业务方法调用次数为 `0` 且配置/备份/PATH 原封不动（带 `--json=true` 的形式输出单行 JSON 错误信封且 stderr 为空）；
+     - 验证 `config`/`path` 前置 flag、父级帮助绕过及**变更型叶子命令帮助取消**全部防误写反例：`config --project reset`、`config --cwd /tmp/project reset`、`config --json=true reset`、`config --json=true undo`、`path --json=true uninstall`、`config --help --verbose reset --help=false`、`config --help --verbose undo --help=false`、`path --help --verbose uninstall --help=false`、`config reset --help --help=false`、`config undo -h --help=false`、`path uninstall --help --help=false` 均退出 `2`、业务方法调用次数为 `0` 且配置/备份/PATH 原封不动（带 `--json=true` 的形式输出单行 JSON 错误信封且 stderr 为空）；
      - 验证 `cmd.Flags().Changed` 显式性：针对已有非空 `config.jsonc` 对照运行 `config apply --set theme.name=nord --expected-sha256= --json`（断言 `config_conflict` 退 `1` 且配置文件与 `.undo.jsonc` 备份内容零变更）与 `config apply --set theme.name=nord --json`（退 `0` 且成功写入）；以及 `sync --cwd=""` 与 `sync --cwd "/tmp/repo "`（捕获 `CWD == ""` 与尾随空格原样保留）；
      - 验证 `wantsJSONEnvelope` 完整 `strconv.ParseBool` 语义：`doctor --json=T extra`、`config apply --json=True extra` 返单行 JSON 错误信封（stderr 空，exit `2`），`doctor --json=False extra` 与 `doctor -- --json` 走人类 stderr 错误，安全容忍 `nil` writer；裸 `path` 与 `path --json` 均退 `2`。
   3. `TestCobraCompletionScriptsAndHiddenIsolation`：
@@ -238,12 +246,12 @@
 
 - [ ] **步骤 3：最小实现并补齐构造计数与全量 Flag 完整性白盒测试**
 
-  1. 编写 `cobra_root.go`、`cobra_help.go`、`cobra_commands.go`（直接导入 `github.com/spf13/cobra` 与 `github.com/spf13/pflag`，零 `func init()`，并在 `Runner` 提供包内可测构造计数回调 `onNewRootCmd func()`），随后运行 `go get github.com/spf13/cobra@v1.10.2 github.com/spf13/pflag@v1.1.0 && go mod tidy && go list -m github.com/spf13/cobra github.com/spf13/pflag` 确认精确版本。
+  1. 编写 `cobra_root.go`、`cobra_help.go`、`cobra_commands.go`（直接导入 `github.com/spf13/cobra` 与 `github.com/spf13/pflag`，零 `func init()`，并在 `cobra_root.go` 提供基于 `context.Context` 的并发安全包内观测器 `withRootCmdBuildObserver(ctx, fn)` 供 `newRootCmd(r, cfg)` 通知，同时覆盖 `cli.Run` 与 `Runner.Run` 双入口），随后运行 `go get github.com/spf13/cobra@v1.10.2 github.com/spf13/pflag@v1.1.0 && go mod tidy && go list -m github.com/spf13/cobra github.com/spf13/pflag` 确认精确版本。
   2. 在 `root.go` 中确保 `cli.Run` 与 `Runner.Run` 双层对 `render`/`hook`/`daemon`/`mcp`/精确 1 参 `-v`/`--version`/`version` 直接分派（保持 `TestRunDispatchesHotPathToFastRunner` AST 字面量 `case` 与 `newFastRenderRunner` 调用）。
   3. 实现 `resolveCLILocale(env, r.deps.ConfigStore, r.deps.Translator)` 仅调用 `LoadEffective("", "")`（跳过 `AGENT_HUD_LOCALE="auto"`，零工作区 CWD 读取）。
-  4. 实现 `normalizeRootArgs`（含 `-p`/`--popup` 规范化及 `config`/`path` 位置与终止式帮助守卫）、`normalizeCompatFlags`（遇 `--` 停且跳过取值型参数值）、`wantsJSONEnvelope`（`strconv.ParseBool`）、统一框架错误出口、`SetHelpCommand`、全量 5 语言本地化 Usage/Help 模板与 `-h` 说明、`completion` 子命令，以及全部子命令的 `pflag`/`Changed`/`StringArrayVar` 迁移（业务 handler 自管输出与 `*exitCode` 并返回 `nil`）。
+  4. 实现 `normalizeRootArgs`（含 `-p`/`--popup` 规范化、全命令含叶子命令防 `--help=false`/`-h=false` 帮助取消守卫及 `config`/`path` 位置与父级终止式帮助守卫）、`normalizeCompatFlags`（遇 `--` 停且跳过取值型参数值）、`wantsJSONEnvelope`（`strconv.ParseBool`）、统一框架错误出口、`SetHelpCommand`、全量 5 语言本地化 Usage/Help 模板与 `-h` 说明、`completion` 子命令，以及全部子命令的 `pflag`/`Changed`/`StringArrayVar` 迁移（业务 handler 自管输出与 `*exitCode` 并返回 `nil`）。
   5. 在 `cobra_cli_test.go` 增补两项白盒测试：
-     - `TestCobraHotPathAndVersionZeroConstructCounter`：挂接 `onNewRootCmd` 计数器，验证经 `cli.Run` 与 `Runner.Run` 执行 `render -host pi`、`hook`、`daemon`、`mcp`、`-v`、`--version`、`version` 时 `newRootCmd` 调用次数均为 `0`（而 `doctor --help` 计数为 `1`）；
+     - `TestCobraHotPathAndVersionZeroConstructCounter`：使用 `ctx := withRootCmdBuildObserver(context.Background(), func() { count.Add(1) })`，分别通过包级 `cli.Run(ctx, ...)` 与实例 `runner.Run(ctx, ...)` **双入口**验证：先执行正对照 `doctor --help` 断言两入口均计为 `1`（证明观测器真实穿透两入口），再执行 `render -host pi`、`hook`、`daemon`、`mcp`、`-v`、`--version`、`version` 断言两入口 `newRootCmd` 调用次数均为 `0`；
      - `TestCobraHelpFlagCompletenessAllCommandsFiveLocales`：递归遍历 `newRootCmd` 全部非隐藏命令与 5 种语言，核对每个命令的 `cmd.LocalFlags()` 与 `cmd.InheritedFlags()` 中每一条非隐藏 flag（含 `-h`/`--help` 与继承的 `--verbose`），断言其 `flag.Usage` 非空、已本地化且完整出现在实际渲染的 `--help` 输出中（杜绝任何公开参数漏渲染或漏翻）。
 
 - [ ] **步骤 4：确认绿并跑快检**
@@ -269,40 +277,42 @@
 
 ### 任务 4：构建双流统一 CLI Presenter、服务层真值保真与 `update` 人类可读输出
 
-**交付与验证**：在生产端保真所有关键诊断信号——(1) `daemon.ShutdownIfOutdated`（及 `transport_unix.go`）参照 `ForceShutdown` 严格限制 `not_running` 仅用于确认端点缺失且无活跃 `daemon-live.lock`、无取消/超时/权限错，真实拨号失败一律返回 `Action="failed"` 与结构化 `Reason`（`dial_failed`/`daemon_live_lock_active` 等），全部 5 类 `Action="skipped"` 返回精确 `Reason`；(2) `UpdateService.runPostApply` 显式处理 `dRes.Reason == "uninstall_in_progress"`（触发 `failUninstall`，直接 `--post-apply` 退 `1`，外层已提交二进制仍保持退 `0`）、将 `dRes.Action == "failed"` 映射为 `Status="failed"` 保留脱敏 `dRes.Message`（绝不再吞成 `skipped (failed)`），并为 `path.symlink` `up_to_date` 填入 `"up_to_date"`；(3) `EnsureManagedSkillForUpdate` 在 `os.Lstat(sp)` 缺失早退前先只读分类独立 Skill，使独立第三方 Agy `SKILL.md` 返回 `foreign_preserved`（零写盘）而非 `not_installed`。创建接收独立 `stdout`/`stderr` 的统一 `cliPresenter`；将 `agent-hud update` 非 `--json` 输出迁移至 `RenderUpdate`，按动作 ID 与精确良性值白名单安全折叠、消除 `skipped (skipped)` 复读、严格透传服务层退出码。对应 spec `ADDED Requirements / 统一双流 CLI 人类可读呈现器` 的 `update` Scenario。
+**交付与验证**：在生产端保真所有关键诊断信号——(1) `daemon.ShutdownIfOutdated`（及 `transport_unix.go`）参照 `(*Controller).Shutdown`（`shutdown.go:85`）严格限制 `not_running` 仅用于确认端点缺失且无活跃 `daemon-live.lock`、无取消/超时/权限错，真实拨号失败一律返回 `Action="failed"` 与结构化 `Reason`（`dial_failed`/`daemon_live_lock_active` 等），全部 5 类 `Action="skipped"` 返回精确 `Reason`；(2) `repairManagedSymlink`（`paths/path_common.go:2046`）分离 `readManagedPathMetadata` 非 `nil` 错误为 `Action="failed", Reason="corrupt_metadata"`，不再与未注册混归 `not_managed`；(3) `UpdateService.runPostApply` 显式处理 `dRes.Reason == "uninstall_in_progress"`（触发 `failUninstall`，直接 `--post-apply` 退 `1`，外层已提交二进制仍保持退 `0`）、将 `dRes.Action == "failed"` 映射为 `Status="failed"` 保留脱敏 `dRes.Message`（绝不再吞成 `skipped (failed)`），并为 `path.symlink` `up_to_date` 填入 `"up_to_date"`；(4) `EnsureManagedSkillForUpdate` 保持 ADR-0013 锁与二进制身份校验顺序后在 `os.Lstat(sp)` 缺失早退前先只读分类独立 Skill，使独立第三方 Agy `SKILL.md` 返回 `foreign_preserved`（零宿主配置/wire-state/第三方 Skill 写盘）而非 `not_installed`。创建接收独立 `stdout`/`stderr` 的统一 `cliPresenter`；将 `agent-hud update` 非 `--json` 输出迁移至 `RenderUpdate`，按动作 ID 与精确良性值白名单安全折叠、消除 `skipped (skipped)` 复读、完整覆盖含 `already_running`/`backoff` 的全状态矩阵并严格透传服务层退出码。对应 spec `ADDED Requirements / 统一双流 CLI 人类可读呈现器` 的 `update` Scenario。
 
 **界面还原**：对应定稿 `final-cli-v1.html` 页签 2（`2. update 全状态`：`upd_ok`、`upd_verbose`、`upd_variants`、`upd_fail`）；对应组件映射表行 3 与正向安全折叠白名单 `update` 条目。
 
 **文件**：
-- 修改：`internal/adapter/inbound/daemon/shutdown.go`、`internal/adapter/inbound/daemon/transport_unix.go`（`ShutdownIfOutdated` 保守拨号故障分类、活跃锁检查与结构化 `Reason`）
+- 修改：`internal/adapter/inbound/daemon/shutdown.go`、`internal/adapter/inbound/daemon/transport_unix.go`（`ShutdownIfOutdated` 参照 `(*Controller).Shutdown` 实现保守拨号分类、活跃锁检查、结构化 `Reason` 与包内拨号测试 seam `shutdownIfOutdatedWithDialer`）
+- 修改：`internal/adapter/outbound/storage/paths/path_common.go`（`repairManagedSymlink` 分离 `metaErr != nil` 为 `Action="failed", Reason="corrupt_metadata"`）
 - 修改：`internal/app/update_service.go`（`runPostApply` Step 5 显式处理 `dRes.Reason == "uninstall_in_progress"` 与 `dRes.Action == "failed"` 保留脱敏诊断；Step 2 `up_to_date` 填充 `"up_to_date"`）
-- 修改：`internal/adapter/outbound/storage/settings/skills_settings.go`（`EnsureManagedSkillForUpdate` 先只读分类独立 Skill 再判断 `os.Lstat(sp)` 缺失，零写盘保护 `foreign_preserved`/`error`）
+- 修改：`internal/adapter/outbound/storage/settings/skills_settings.go`（`EnsureManagedSkillForUpdate` 在 ADR-0013 锁与二进制校验后、`os.Lstat(sp)` 缺失早退前先只读分类独立 Skill，保护 `foreign_preserved`/`error` 且零宿主/Skill 写盘）
 - 创建：`internal/adapter/inbound/cli/presenter.go`、`internal/adapter/inbound/cli/presenter_update.go`
 - 修改：`internal/adapter/inbound/cli/update_cmd.go`（接入 `cliPresenter.RenderUpdate`，直接透传服务层退出码，保留全部 `--json` 契约）
-- 测试：`internal/adapter/inbound/daemon/shutdown_test.go`、`internal/app/update_service_test.go`、`internal/adapter/outbound/storage/settings/skill_and_uninstall_test.go`、`internal/adapter/inbound/cli/presenter_update_test.go`（新建）
+- 测试：`internal/adapter/inbound/daemon/shutdown_test.go`、`internal/adapter/outbound/storage/paths/path_test.go`（或新建 `path_metadata_repair_test.go`）、`internal/app/update_service_test.go`、`internal/adapter/outbound/storage/settings/skill_and_uninstall_test.go`、`internal/adapter/inbound/cli/presenter_update_test.go`（新建）
 
 **接口**：
 - 消费：T02 的 `cli.out.update.*`，T03 的 `cobraRunConfig`（`Verbose`、`GOOS`、`Stdout`/`Stderr`）
-- 产出：权威接口表中 `ShutdownIfOutdated`、`UpdateService.runPostApply`、`EnsureManagedSkillForUpdate`、`newCLIPresenter`、`RenderUpdate` 及公共排版方法
+- 产出：权威接口表中 `ShutdownIfOutdated`、`repairManagedSymlink`、`UpdateService.runPostApply`、`EnsureManagedSkillForUpdate`、`newCLIPresenter`、`RenderUpdate` 及公共排版方法
 
 - [ ] **步骤 1：写失败测试**
 
   1. `internal/adapter/inbound/daemon/shutdown_test.go` 新增 `TestShutdownIfOutdatedClassifiesSkipReasonsAndTransportFailures`：
      - 确认缺失端点（无活跃 `daemon-live.lock`）→ `Action="skipped", Reason="not_running"`；同版本 → `Reason="up_to_date"`；更新版本 → `Reason="newer_daemon_running"`；不可比较版本 → `Reason="incomparable_version"`；空 socket → `Reason="empty_socket_path"`；
-     - 传输层故障不得误判 `not_running`：缺失端点但存在活跃 `daemon-live.lock` → `Action="failed", Reason="daemon_live_lock_active"`；权限拒绝（Unix `chmod 0000` 端点/父目录，非 root 运行）→ `Action="failed", Reason="dial_failed"`；拨号超时（不 accept/挂起监听或极短超时）→ `Action="failed", Reason="dial_failed"`；预取消 `ctx`（即便端点文件不存在）→ `Action="failed", Reason="dial_failed"`。
-  2. `internal/app/update_service_test.go` 新增 `TestUpdatePostApplyPreservesDaemonFailuresAndDirectUninstallConflict`：
+     - 传输层故障不得误判 `not_running`：真实缺失端点 + 活跃 `daemon-live.lock` → `Action="failed", Reason="daemon_live_lock_active"`；**真实残留 stale socket + 活跃 `daemon-live.lock`** → `Action="failed", Reason="daemon_live_lock_active"`（且不删除 socket）；经包内拨号注入 seam `shutdownIfOutdatedWithDialer` 确定性注入 `context.DeadlineExceeded` / `net.Error(Timeout=true)`（即便端点文件不存在）、`context.Canceled`（即便端点文件不存在）与 `syscall.EACCES`（并辅以非 root 真实 `chmod 0000` Unix 夹具）→ 均得 `Action="failed", Reason="dial_failed"`。
+  2. `internal/adapter/outbound/storage/paths/path_metadata_repair_test.go` 新增 `TestRepairManagedSymlinkSeparatesCorruptMetadataFromNotManaged`：在带合法受管二进制的 `dataDir/bin` 下分别写入畸形 JSON 元数据与 `chmod 0000` 不可读元数据（非 root 运行），验证 `RepairManagedSymlinkForUpdate` 与 `RepairManagedSymlinkIfOwned` 均返回 `Action="failed", Reason="corrupt_metadata"` 与非 `nil` 错误（绝不归为 `skipped (not_managed)`），对照无元数据文件时返回 `Action="skipped", Reason="not_managed"`。
+  3. `internal/app/update_service_test.go` 新增 `TestUpdatePostApplyPreservesDaemonFailuresAndDirectUninstallConflict`：
      - 直接 `--post-apply` 收到 daemon 返回 `DaemonShutdownResult{Action:"failed", Reason:"uninstall_in_progress"}, nil` → 返回 `Action="failed", Reason="uninstall_in_progress", OK=false`, **exit `1`**；
      - 直接 `--post-apply` 收到 daemon 返回 `DaemonShutdownResult{Action:"failed", Reason:"dial_failed", Message:"dial daemon endpoint: permission denied sk-ant-secret123456"}, nil` → `daemon.recycle` 动作记录 `Status="failed"` 且 `Message` 保留脱敏诊断（不含明文 token、绝不为 `skipped`）；
      - 外层 `update` 在 Stage 2 提交新二进制后，子进程 `--post-apply` 无论返回 `daemon.recycle: failed` 还是因 daemon `uninstall_in_progress` 退出 `1`（触发 `post_apply.exec: failed`）→ 外层 `update` 均保持 `Action="updated", OK=true`, **exit `0`**。
-  3. `internal/adapter/outbound/storage/settings/skill_and_uninstall_test.go` 新增 `TestEnsureManagedSkillForUpdatePreservesStandaloneForeignAgySkill`：在隔离 `HOME` 下不创建 Agy `settings.json`，仅写入第三方 `~/.gemini/config/skills/agent-hud/SKILL.md` → 验证 `EnsureManagedSkillForUpdate("agy", expected)` 返回 `Status="skipped", Message="foreign_preserved"`、目标指向真实 Skill 路径且零磁盘写入（第三方文件内容与目录原封不动）。
-  4. `internal/adapter/inbound/cli/presenter_update_test.go` 编写：
+  4. `internal/adapter/outbound/storage/settings/skill_and_uninstall_test.go` 新增 `TestEnsureManagedSkillForUpdatePreservesStandaloneForeignAgySkill`：在隔离 `HOME` 下按 `path_cli_test.go:20-49` 模式在 `dataDir/bin` 预置与 `expected.SHA256` 匹配的合法受管二进制（满足 ADR-0013 二进制身份前置校验），但不创建 Agy `settings.json`，仅写入第三方 `~/.gemini/config/skills/agent-hud/SKILL.md` → 验证 `EnsureManagedSkillForUpdate("agy", expected)` 真实到达分类分支并返回 `Status="skipped", Message="foreign_preserved", Target=skillPath, err=nil`，且宿主配置、Agy 目录、wire-state 与第三方 `SKILL.md` 内容/mtime 零变更。
+  5. `internal/adapter/inbound/cli/presenter_update_test.go` 编写：
      - `TestUpdateHumanOutputAllStatesPositiveFoldAllowlistAndExitCodes`：
        - macOS/Linux 下 `2.1.0 → 2.2.0` 含良性 `windows.old_cleanup: skipped ("")`、`path.symlink: skipped ("up_to_date")`、`daemon.recycle: skipped ("not_running")` 与其余 4 个良性 skipped 项：默认模式含 `v2.1.0`、`v2.2.0`、折叠计数 `6` 与 `--verbose` 提示，不含 `action=updated`、`windows.old_cleanup`、`skipped (skipped)`；`--verbose` 展开 6 项可读名称；Windows（`goos="windows"`）下保留 `windows.old_cleanup`；
-       - 正向白名单反例：注入 `host.claude.skill: skipped ("unreadable_settings")`、`host.agy.skill: skipped ("foreign_preserved")`（含真实独立 Agy Skill 存储夹具端到端验证）、`host.agy.skill: skipped ("foreign_statusline")`、`path.symlink: skipped ("skipped_foreign")`、`path.symlink: skipped ("")`、`pi.package: skipped ("newer_version_preserved")`、`daemon.recycle: skipped ("newer_daemon_running")`、`daemon.recycle: skipped ("skipped")`（语义不明旧式报告，展示时去复读但不折叠）、`daemon.recycle: failed ("dial daemon endpoint: permission denied")` 与未知原因 `skipped ("custom_warning")` → 断言默认模式下全部显式展示、绝不被折叠；
+       - 正向白名单反例：注入 `host.claude.skill: skipped ("unreadable_settings")`、`host.agy.skill: skipped ("foreign_preserved")`（含真实独立 Agy Skill 存储夹具端到端验证）、`host.agy.skill: skipped ("foreign_statusline")`、`path.symlink: failed ("corrupt_metadata ...")`、`path.symlink: skipped ("skipped_foreign")`、`path.symlink: skipped ("")`、`pi.package: skipped ("newer_version_preserved")`、`daemon.recycle: skipped ("newer_daemon_running")`、`daemon.recycle: skipped ("skipped")`（语义不明旧式报告，展示时去复读但不折叠）、`daemon.recycle: failed ("dial daemon endpoint: permission denied")` 与未知原因 `skipped ("custom_warning")` → 断言默认模式下全部显式展示、绝不被折叠；
        - 防御性展示：`PreviousVersion == ""` 与 `PreviousVersion == CurrentVersion` 不输出假 `v2.2.0 → v2.2.0`；
-       - 全状态：`up_to_date`、`update_available`、`skipped`（`offline`/`cooldown`/`disabled`/`dev_build`/`superseded`）、`post_applied`；
+       - 全状态（含全部生产 `skipped` 原因各自清晰本地化说明且均保持 exit `0`）：`up_to_date`、`update_available`、`skipped`（`offline` / `already_running` / `cooldown` / `backoff` / `disabled` / `dev_build` / `superseded`）、`post_applied`；
        - 四类失败退出码严格透传：
-         1. 二进制已提交 + 单个 post-apply 动作 `failed`（含 `daemon.recycle: failed`）→ **exit `0`**，主行成功 + 醒目 `!` 警告；
+         1. 二进制已提交 + 单个 post-apply 动作 `failed`（含 `daemon.recycle: failed`、`path.symlink: failed`）→ **exit `0`**，主行成功 + 醒目 `!` 警告；
          2. 二进制已提交 + `post_apply.exec` `failed`（含子进程因 daemon `uninstall_in_progress` 退 `1`）→ **exit `0`**，主行成功 + 醒目 `!` 提示后续协调未完成；
          3. 前台 Stage 1/2 常规失败及直接内部 `--post-apply` 遇 `uninstall_in_progress`（含 daemon `Reason="uninstall_in_progress"`）→ **exit `1`**，`stderr` 输出脱敏错误；
          4. 后台 `--background` Stage 1/2 遇 `uninstall_in_progress`（服务返回 `Action="failed", exitCode=0`）→ 保持 **exit `0`**（绝不被 Presenter 反推改成 `1`）。
@@ -310,23 +320,25 @@
 
 - [ ] **步骤 2：确认有效红**
 
-  分别运行四包测试确认真实行为红态（零编译错误）：
+  先放包内 `shutdownIfOutdatedWithDialer` 最小签名转发（转发现有 `ShutdownIfOutdated` 逻辑以保证编译），再分别运行五包测试确认真实行为红态（零编译错误）：
   1. `CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/inbound/daemon -run TestShutdownIfOutdatedClassifiesSkipReasonsAndTransportFailures`
-  2. `CGO_ENABLED=1 go test -race -count=1 -v ./internal/app -run TestUpdatePostApplyPreservesDaemonFailuresAndDirectUninstallConflict`
-  3. `CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/outbound/storage/settings -run TestEnsureManagedSkillForUpdatePreservesStandaloneForeignAgySkill`
-  4. `CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/inbound/cli -run "TestUpdateHumanOutput|TestPresenterPerStream"`
-  预期：四包均在目标行为断言失败（`ShutdownIfOutdated` 把权限/超时/取消吞成 `skipped`、`UpdateService` 把 daemon `failed`/`uninstall_in_progress` 吞成 `skipped`、`EnsureManagedSkillForUpdate` 把独立第三方 Agy Skill 吞成 `not_installed`、CLI 仍输出旧版 logfmt）。
+  2. `CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/outbound/storage/paths -run TestRepairManagedSymlinkSeparatesCorruptMetadataFromNotManaged`
+  3. `CGO_ENABLED=1 go test -race -count=1 -v ./internal/app -run TestUpdatePostApplyPreservesDaemonFailuresAndDirectUninstallConflict`
+  4. `CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/outbound/storage/settings -run TestEnsureManagedSkillForUpdatePreservesStandaloneForeignAgySkill`
+  5. `CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/inbound/cli -run "TestUpdateHumanOutput|TestPresenterPerStream"`
+  预期：五包均在目标行为断言失败。
 
 - [ ] **步骤 3：最小实现**
 
-  1. `internal/adapter/inbound/daemon/{shutdown,transport_unix}.go`：参照 `ForceShutdown` 为 `ShutdownIfOutdated` 实现保守拨号分类（先判 `ctx.Err()`/取消/超时，加固 Unix `isEndpointMissing`，核验 `daemon-live.lock`，仅确认缺失返 `skipped (not_running)`，其余拨号失败返 `failed` 及结构化 `Reason`）。
-  2. `internal/app/update_service.go`：`runPostApply` Step 5 显式处理 `dRes.Reason == "uninstall_in_progress"` 与 `dRes.Action == "failed"`（保留脱敏 `dRes.Message`）；Step 2 `up_to_date` 填充 `"up_to_date"`。
-  3. `internal/adapter/outbound/storage/settings/skills_settings.go`：`EnsureManagedSkillForUpdate` 先执行只读 `readWireStateReadOnly` + `classifySkillReadOnly` 识别 `foreign_preserved`/`error`/`installed_managed`/`skipped_opt_out`，再判断 `os.Lstat(sp)` 缺失，保持零写盘。
-  4. 实现 `internal/adapter/inbound/cli/presenter.go`（双流 `stdout`/`stderr` + 独立 `writerSupportsColor(w, env)` + Tokyo Night 色盘 + `uniseg` 对齐 + 脱敏）与 `presenter_update.go`，并在 `update_cmd.go` 接入 `RenderUpdate`（直接返回服务层 `exitCode`）。
+  1. `internal/adapter/inbound/daemon/{shutdown,transport_unix}.go`：参照 `(*Controller).Shutdown` 为 `ShutdownIfOutdated` 实现保守拨号分类（经 `shutdownIfOutdatedWithDialer`，先判 `ctx.Err()`/取消/超时，加固 Unix `isEndpointMissing`，对 stale socket 与 missing endpoint 均核验 `daemon-live.lock`，仅确认缺失返 `skipped (not_running)`，其余拨号失败返 `failed` 及结构化 `Reason`）。
+  2. `internal/adapter/outbound/storage/paths/path_common.go`：`repairManagedSymlink` 对 `metaErr != nil` 返回 `Action="failed", Reason="corrupt_metadata", Error=metaErr.Error()`。
+  3. `internal/app/update_service.go`：`runPostApply` Step 5 显式处理 `dRes.Reason == "uninstall_in_progress"` 与 `dRes.Action == "failed"`（保留脱敏 `dRes.Message`）；Step 2 `up_to_date` 填充 `"up_to_date"`。
+  4. `internal/adapter/outbound/storage/settings/skills_settings.go`：`EnsureManagedSkillForUpdate` 在 ADR-0013 锁与二进制校验后、`os.Lstat(sp)` 缺失早退前执行只读 `readWireStateReadOnly` + `classifySkillReadOnly` 识别 `foreign_preserved`/`error`/`installed_managed`/`skipped_opt_out`，零宿主/Skill 写盘。
+  5. 实现 `internal/adapter/inbound/cli/presenter.go`（双流 `stdout`/`stderr` + 独立 `writerSupportsColor(w, env)` + Tokyo Night 色盘 + `uniseg` 对齐 + 脱敏）与 `presenter_update.go`，并在 `update_cmd.go` 接入 `RenderUpdate`（直接返回服务层 `exitCode`）。
 
 - [ ] **步骤 4：确认绿并跑快检**
 
-  运行：`CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/inbound/daemon -run TestShutdownIfOutdated && CGO_ENABLED=1 go test -race -count=1 -v ./internal/app -run "TestUpdatePostApply|TestUpdateService" && CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/outbound/storage/settings -run TestEnsureManagedSkillForUpdatePreservesStandaloneForeignAgySkill && CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/inbound/cli -run "TestUpdateHumanOutput|TestPresenterPerStream|TestCLIUpdate" && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test -count=1 ./internal -run TestASTArchitectureBoundaries`
+  运行：`CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/inbound/daemon -run TestShutdownIfOutdated && CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/outbound/storage/paths -run TestRepairManagedSymlinkSeparatesCorruptMetadataFromNotManaged && CGO_ENABLED=1 go test -race -count=1 -v ./internal/app -run "TestUpdatePostApply|TestUpdateService" && CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/outbound/storage/settings -run TestEnsureManagedSkillForUpdatePreservesStandaloneForeignAgySkill && CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/inbound/cli -run "TestUpdateHumanOutput|TestPresenterPerStream|TestCLIUpdate" && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test -count=1 ./internal -run TestASTArchitectureBoundaries`
   预期：全部通过。
 
 - [ ] **步骤 5：还原自查**
@@ -346,42 +358,57 @@
 
 ### 任务 5：接入 `doctor` 与 `doctor --fix` 统一 CLI Presenter
 
-**交付与验证**：将 `agent-hud doctor` 与 `agent-hud doctor --fix` 人类输出迁移至 `cliPresenter`，按「运行环境 / 宿主接入」两段渲染，严格遵守正向安全折叠白名单（宿主同时校验 `SkillStatus` 良性白名单与 `SkillError == ""`，绝不折叠 `Inspect` 报错或独立 Agy Skill 目录 `SkillStatus="foreign_preserved"`；`doctor --fix` 绝不折叠第三方保护项或未知跳过原因），非阻塞告警保持退出 `0`，对真实 `RepairService`/`shutdown.go` 产出的 `daemon.recycle` 消息准确分类（残留 socket 清理 / IPC 关闭 / 旧版进程关闭 / 未知中性降级），完整保留 `--json` 契约与脱敏。对应 spec `ADDED Requirements / 统一双流 CLI 人类可读呈现器`（`doctor` / `doctor --fix` 场景）。
+**交付与验证**：在生产端补齐 `daemon.Probe` / `DoctorService.Diagnose` 探测故障保真（不再丢弃 `Probe` 错误，将权限/超时/取消/无效响应记为脱敏非阻塞 `DaemonCheck.Warning`，确认端点缺失才无告警）与 `RepairService.repairHost` 独立 Skill 保护（未绑定宿主若存在 `SkillStatus="foreign_preserved"` 或 `"error"` 则主动追加 `host.<h>.skill` 动作）；将 `agent-hud doctor` 与 `agent-hud doctor --fix` 人类输出迁移至 `cliPresenter`，按「运行环境 / 宿主接入」两段渲染，严格遵守 `Status == "skipped"` 前置条件与正向安全折叠白名单（宿主区分 Pi `bundled_pi` 与其余宿主，绝不折叠 `Inspect` 报错或独立 Agy Skill `foreign_preserved`；`doctor --fix` 绝不折叠非 `skipped` 动作、第三方保护项、PATH 元数据损坏或未知跳过原因；`RenderRepair` 即便在 `rep.OK == true` 时也独立巡检 `PostReport` 非良性态），非阻塞告警保持退出 `0`，完整保留 `--json` 契约与脱敏。对应 spec `ADDED Requirements / 统一双流 CLI 人类可读呈现器`（`doctor` / `doctor --fix` 场景）。
 
 **界面还原**：对应定稿 `final-cli-v1.html` 页签 3（`3. doctor & --fix`：`doc_warn`、`doc_fix`）；对应组件映射表行 3 与正向安全折叠白名单 `doctor`/`doctor --fix` 条目。
 
 **文件**：
+- 修改：`internal/adapter/inbound/daemon/server.go`（`Probe` 区分确认缺失返回 `(res, nil)` 与真实故障填充 `Warning` 并返回 `err`）
+- 修改：`internal/app/doctor_service.go`（`Diagnose` 保留 `Probe` 非 `nil` 错误为经 `RedactDoctorReport` 脱敏的非阻塞 `DaemonCheck.Warning`）
+- 修改：`internal/app/repair_service.go`（`repairHost` 在未绑定宿主早退路径中对 `SkillStatus == "foreign_preserved"` / `"error"` 追加显式 `host.<h>.skill` 动作）
 - 创建：`internal/adapter/inbound/cli/presenter_doctor.go`
 - 修改：`internal/adapter/inbound/cli/cobra_commands.go`（接入 `RenderDoctor` / `RenderRepair`）
-- 测试：`internal/adapter/inbound/cli/presenter_doctor_test.go`（新建）
+- 测试：`internal/adapter/inbound/daemon/server_test.go`、`internal/app/repair_service_test.go`、`internal/adapter/inbound/cli/presenter_doctor_test.go`（新建）
 
 **接口**：
-- 消费：T04 的 `cliPresenter`、T02 的 `cli.out.doctor.*` 与既有 `doctor.*` 词条
-- 产出：权威接口表中 `RenderDoctor` 与 `RenderRepair`
+- 消费：T04 的 `cliPresenter`、`repairManagedSymlink`、`cli.out.doctor.*` 与既有 `doctor.*` 词条
+- 产出：权威接口表中 `daemon.Probe`、`DoctorService.Diagnose`、`RepairService.repairHost`、`RenderDoctor` 与 `RenderRepair`
 
 - [ ] **步骤 1：写失败测试**
 
-  在 `internal/adapter/inbound/cli/presenter_doctor_test.go` 编写：
-  1. `TestDoctorHumanOutputSectionsSafeFoldingForeignSkillExitCodeAndRedaction`：
-     - 场景 A：注入 `DoctorReport`（`OK=true`、更新可用 + Daemon 版本落后、Claude/Codex 已绑定、Agy 正常未检测、Pi `Detected=false` 但 `StatusMessage="permission denied: sk-secret999"` 报错、安全警告）→ 断言退出 `0`、不含旧 logfmt、仅折叠正常未检测宿主 Agy、绝不折叠含 `Inspect` 错误的 Pi 且凭据已脱敏、`--verbose` 展开全 4 宿主、非 TTY/`NO_COLOR=1` 零 `\x1b[`。
-     - 场景 B（真实存储层独立 Agy Skill 与正常缺席 Pi 夹具）：在隔离 `HOME` 下不创建 Agy/Pi 宿主配置目录，仅在 `~/.gemini/config/skills/agent-hud/SKILL.md` 写入第三方文件后经真实 `JSONSettingsStore` 运行 `doctor` → 验证 Agy（`Detected=false, SkillStatus="foreign_preserved"`）绝不被折叠且明确展示第三方 Skill 保护提示，而正常缺席的 Pi（真实分类 `Detected=false, Ownership="none", SkillStatus="bundled_pi"`）正确归入未检测折叠组。
-  2. `TestDoctorFixHumanOutputRealRepairServiceMessagesForeignPreservedAndPostReportFailure`：
-     - 场景 A（完整真实健康 `app.RepairService` 报告 + 注入 `DaemonController` 覆盖真实消息）：验证完整健康 `RepairService.Repair` 产出的全部常规跳过消息（`configuration is valid`、`no stale temp files or dead locks found`、`managed symlink is healthy`/`not_managed`、`<h> statusLine and hooks are healthy`/`<h> is not wired; ...`、`companion daemon not running`/`daemon version matches current binary`）按动作 ID 精确匹配全部干净折叠，并分别覆盖 `daemon.recycle` 真实消息 `"removed stale daemon socket"`（渲染清理残留 socket）、`"gracefully shut down daemon 2.1.0 via IPC"`（渲染安全关闭旧进程）、`"terminated OS-verified legacy daemon 2.0.0 (pid 1234)"`（渲染安全关闭旧进程）、未知 `fixed` 消息（渲染中性“已完成守护进程状态清理” + 脱敏详情），以及 `skipped`/`failed`、`--verbose` 展开全量；
-     - 场景 B（精确白名单反例）：`skipped` 含 `protected claude configuration (foreign); doctor --fix never replaces third-party owners`、`skipped managed SKILL.md for agy (foreign_preserved)`、`path.symlink` 的 `skipped_foreign`、`daemon.recycle` 的 `running daemon 2.5.0 is newer...` 以及未知跳过消息 → 断言默认模式下绝不被折叠；
-     - 场景 C：0 项 `failed` 但 `OK=false`（`PostReport.OK=false`）→ 退出 `1` 且明确渲染修复未完全通过并展示 `PostReport` 残余问题。
+  1. `internal/adapter/inbound/daemon/server_test.go` 新增 `TestProbeDistinguishesMissingEndpointFromTransportAndProtocolFailures`：确认缺失端点返回 `Running=false, StaleSocket=false, Warning="", err=nil`；权限拒绝（非 root `chmod 0000`）、预取消 `ctx`、非法 pong 响应与空 socket 路径均返回非 `nil` 错误且 `Warning != ""`。
+  2. `internal/app/repair_service_test.go` 新增 `TestRepairHostSurfacesStandaloneForeignOrErrorSkillOnUnwiredHost`：真实 `JSONSettingsStore` + `RepairService` 面对仅存在第三方 `~/.gemini/config/skills/agent-hud/SKILL.md`（无 Agy `settings.json`）的隔离环境，验证 `rep.Actions` 包含显式 `host.agy.skill: skipped (foreign_preserved)`；面对不可读 Skill 目录验证包含 `host.agy.skill: failed`。
+  3. `internal/adapter/inbound/cli/presenter_doctor_test.go` 编写：
+     - `TestDoctorHumanOutputSectionsSafeFoldingForeignSkillProbeFailureExitCodeAndRedaction`：
+       - 场景 A：注入 `DoctorReport`（`OK=true`、更新可用 + Daemon 版本落后、Claude/Codex 已绑定、Agy 正常未检测、Pi `Detected=false` 但 `StatusMessage="permission denied: sk-secret999"` 报错、安全警告）→ 断言退出 `0`、不含旧 logfmt、仅折叠正常未检测宿主 Agy、绝不折叠含 `Inspect` 错误的 Pi 且凭据已脱敏、`--verbose` 展开全 4 宿主、非 TTY/`NO_COLOR=1` 零 `\x1b[`。
+       - 场景 B（`daemon.Probe` 故障经真实 `DoctorService`）：stub `DaemonProber` 返回拨号权限/超时错（含敏感串）→ 断言 `DoctorReport.Daemon.Warning` 非空已脱敏、`doctor` 保持退出 `0`，Presenter 渲染 `!` 守护进程告警且**绝不**输出“未运行正常”或“所有检查项通过”。
+       - 场景 C（真实存储层独立 Agy Skill 与正常缺席 Pi 夹具）：在隔离 `HOME` 下不创建 Agy/Pi 宿主配置目录，仅在 `~/.gemini/config/skills/agent-hud/SKILL.md` 写入第三方文件后经真实 `JSONSettingsStore` 运行 `doctor` → 验证 Agy（`Detected=false, SkillStatus="foreign_preserved"`）绝不被折叠且明确展示第三方 Skill 保护提示，而正常缺席的 Pi（真实分类 `Detected=false, Ownership="none", SkillStatus="bundled_pi"`）正确归入未检测折叠组。
+     - `TestDoctorFixHumanOutputRealRepairServiceMessagesForeignPreservedCorruptMetaAndPostReport`：
+       - 场景 A（完整真实健康 `app.RepairService` 报告 + 注入 `DaemonController` 覆盖真实消息）：验证完整健康 `RepairService.Repair` 产出的全部常规跳过消息（`configuration is valid`、`no stale temp files or dead locks found`、`managed symlink is healthy`/`not_managed`、`<h> statusLine and hooks are healthy`/`<h> is not wired; ...`、`companion daemon not running`/`daemon version matches current binary`）在 `Status == "skipped"` 前提下按动作 ID 精确匹配全部干净折叠，并分别覆盖 `daemon.recycle` 真实消息 `"removed stale daemon socket"`（渲染清理残留 socket）、`"gracefully shut down daemon 2.1.0 via IPC"`（渲染安全关闭旧进程）、`"terminated OS-verified legacy daemon 2.0.0 (pid 1234)"`（渲染安全关闭旧进程）、未知 `fixed` 消息（渲染中性“已完成守护进程状态清理” + 脱敏详情），以及 `skipped`/`failed`、`--verbose` 展开全量；
+       - 场景 B（精确白名单、状态前置与真实独立 Agy Skill / 损坏 PATH 元数据反例）：
+         - `Status == "failed"` 或 `Status == "fixed"` 但携带良性消息（如 `"configuration is valid"`、`"companion daemon not running"`）→ 绝不被折叠；
+         - 真实独立第三方 Agy `SKILL.md` 夹具运行 `doctor --fix`（`rep.OK == true`）→ 明确展示第三方 Skill 保护提示绝不被折叠（同时验证即便人为构造仅在 `PostReport` 中带 `foreign_preserved`/`Daemon.Warning` 且 `rep.OK == true` 的报告，`RenderRepair` 仍显式呈现）；
+         - 损坏/不可读 PATH 元数据夹具运行 `doctor --fix` → `path.symlink: failed` 显式展示绝不折叠；
+         - `skipped` 含 `protected claude configuration (foreign); doctor --fix never replaces third-party owners`、`skipped managed SKILL.md for agy (foreign_preserved)`、`path.symlink` 的 `skipped_foreign`、`daemon.recycle` 的 `running daemon 2.5.0 is newer...` 以及未知跳过消息 → 断言默认模式下绝不被折叠；
+       - 场景 C：0 项 `failed` 但 `OK=false`（`PostReport.OK=false`）→ 退出 `1` 且明确渲染修复未完全通过并展示 `PostReport` 残余问题。
 
 - [ ] **步骤 2：确认有效红**
 
-  运行：`CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/inbound/cli -run "TestDoctorHumanOutput|TestDoctorFixHumanOutput"`
-  预期：断言失败，实际仍输出旧版 `binary: stable=...` 与 `host[claude]: wired=...`。
+  分别运行三包测试确认真实行为红态（零编译错误）：
+  1. `CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/inbound/daemon -run TestProbeDistinguishesMissingEndpointFromTransportAndProtocolFailures`
+  2. `CGO_ENABLED=1 go test -race -count=1 -v ./internal/app -run TestRepairHostSurfacesStandaloneForeignOrErrorSkillOnUnwiredHost`
+  3. `CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/inbound/cli -run "TestDoctorHumanOutput|TestDoctorFixHumanOutput"`
+  预期：三包均在目标行为断言失败。
 
 - [ ] **步骤 3：最小实现**
 
-  实现 `internal/adapter/inbound/cli/presenter_doctor.go`（正向良性宿主/修复折叠白名单 + 真实 `daemon.recycle` 消息分类 + `!rep.OK` 展示 `PostReport` 残余问题）并在 `doctor` 命令中接入 `RenderDoctor` / `RenderRepair`，严格保持原有退出码判定与 `--json` 分支不变。
+  1. `internal/adapter/inbound/daemon/server.go` 与 `internal/app/doctor_service.go`：`Probe` 区分确认缺失 `(res, nil)` 与真实故障（填充 `Warning` 返回 `err`）；`DoctorService.Diagnose` 保留 `Probe` 错误为脱敏非阻塞 `DaemonCheck.Warning`。
+  2. `internal/app/repair_service.go`：`repairHost` 在未绑定宿主分支中为 `SkillStatus == "foreign_preserved"` / `"error"` 追加显式 `host.<h>.skill` 动作。
+  3. 实现 `internal/adapter/inbound/cli/presenter_doctor.go`（`Status == "skipped"` 前置条件 + 正向良性宿主/修复折叠白名单 + 真实 `daemon.recycle` 消息分类 + `RenderRepair` 无论 `rep.OK` 真假均巡检 `PostReport` 非良性态）并在 `doctor` 命令中接入 `RenderDoctor` / `RenderRepair`，严格保持原有退出码判定与 `--json` 分支不变。
 
 - [ ] **步骤 4：确认绿并跑快检**
 
-  运行：`CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/inbound/cli -run "TestDoctor|TestCLI.*Doctor" && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test -count=1 ./internal -run TestASTArchitectureBoundaries`
+  运行：`CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/inbound/daemon -run TestProbe && CGO_ENABLED=1 go test -race -count=1 -v ./internal/app -run "TestRepair|TestDoctor" && CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/inbound/cli -run "TestDoctor|TestCLI.*Doctor" && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test -count=1 ./internal -run TestASTArchitectureBoundaries`
   预期：全部通过。
 
 - [ ] **步骤 5：还原自查**
