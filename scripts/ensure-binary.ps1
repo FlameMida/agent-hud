@@ -40,7 +40,7 @@ function Test-StrictWindowsAbsPath([string]$Raw, [string]$Label) {
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = if ($env:AGENT_HUD_REPO_ROOT) { $env:AGENT_HUD_REPO_ROOT } else { Split-Path -Parent $ScriptDir }
-$Version = if ($env:AGENT_HUD_VERSION) { $env:AGENT_HUD_VERSION } else { "2.1.0" }
+$Version = if ($env:AGENT_HUD_VERSION) { $env:AGENT_HUD_VERSION } else { "2.2.0" }
 
 if (-not [string]::IsNullOrEmpty($env:AGENT_HUD_DATA_DIR)) {
     Test-StrictWindowsAbsPath $env:AGENT_HUD_DATA_DIR "AGENT_HUD_DATA_DIR"
@@ -103,6 +103,8 @@ $BuiltinChecksums = @{
     "2.0.2:windows:arm64" = "d66dd484a844c0e07bffde745b1835c3dfc738d2ead726f2684c8501522a265f"
     "2.1.0:windows:amd64" = "0926e5a302acfeb4d4d5676eb3363639764e70362211bc6aba5534bda4cd565d"
     "2.1.0:windows:arm64" = "16df81d6621017132e4c913f1cf35c3420c94249ebbd4783f2bef87e4937153e"
+    "2.2.0:windows:amd64" = "39d6348c5f8fdf3f07ed7d079b3173d715a88b5e9e1744bc33ca677272e3490d"
+    "2.2.0:windows:arm64" = "6a6f31a7162befb6273e8bb04c6a91b8035a2e3d10759ae269f04d8ebb37065b"
 }
 # Built-in release archive (.zip) SHA-256 table (populated per tagged release by `bump-version.py --embed-checksums`).
 $BuiltinArchiveChecksums = @{
@@ -116,6 +118,8 @@ $BuiltinArchiveChecksums = @{
     "2.0.2:windows:arm64" = "b036818990d96599937719348c4b45c7a4e3ab746ca6d51ceb7bf2a801af53bb"
     "2.1.0:windows:amd64" = "1b4a40c45d99cfd2bef12126b9f7dc45ca226161956f97d3b2a69962725ef44b"
     "2.1.0:windows:arm64" = "7dd6c141b6fb0bac5f0d7a31d55aa4e5ccb1530680bd8e88050d39487b771317"
+    "2.2.0:windows:amd64" = "8ff02b469469f1f37f9495c8acccb20d8cd654e7ca27e06ecc54a29e6a8e02fe"
+    "2.2.0:windows:arm64" = "778406c9a273cab67ab89a33fabc7dcc0e12a82e73e6f473cbd528d7229416d4"
 }
 
 $ExpectedBinSha = if ($env:AGENT_HUD_EXPECTED_SHA256) { $env:AGENT_HUD_EXPECTED_SHA256 } else { $BuiltinChecksums["${Version}:windows:${Arch}"] }
