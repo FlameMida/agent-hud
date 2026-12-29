@@ -22,7 +22,7 @@ spec_dev_roadmap:
 | # | 子项目 | 范围（一句话） | 依赖 | 状态 | 特性目录 |
 |---|--------|--------------|------|------|---------|
 | 1 | adaptive-layout-redesign | 重设计材质 3 视觉、宽/窄双套独立预设与四宿主/3P API 自适应布局（定稿 `final-hud-v8`） | — | delivered | `.spec-dev/2026-12-28-01-adaptive-layout-redesign` |
-| 2 | four-host-context-accuracy-and-telemetry | 借鉴 `agy-hud` 并面向 4 个 Agent（Agy/Claude/Pi/Codex）统一设计有效上下文预算、压缩后估算、分项 Token Breakdown 与本地遥测准确度增强 | #1 | pending | — |
+| 2 | four-host-context-accuracy-and-telemetry | 借鉴 `agy-hud` 并面向 4 个 Agent（Agy/Claude/Pi/Codex）统一设计有效上下文预算、压缩后估算、分项 Token Breakdown 与本地遥测准确度增强 | #1 | in-progress | `.spec-dev/2026-12-29-01-four-host-context-accuracy-and-telemetry` |
 
 ## 原始需求
 

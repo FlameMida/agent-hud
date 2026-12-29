@@ -1,6 +1,6 @@
 # ADR-0010: 热路径零同步网络、后台内核锁单飞同步、三层实时定价与定点整数可逆账本
 
-**Status**: Accepted (2026-12-14)
+**Status**: Superseded by [ADR-0014](0014-four-host-effective-context-and-readonly-agy-db.md) (2026-12-29)
 
 *本 ADR 显式修订项目早期“绝对零网络”文档口径，并增补 [ADR-0003](0003-jsonc-lossless-config-and-project-command-guard.md)（工作区安全锁）、[ADR-0004](0004-companion-ipc-daemon-and-pi-async-bridge.md)（零常驻后台进程）、[ADR-0006](0006-charm-v2-tui-optimistic-jsonc-and-session-snapshots.md)（乐观锁 JSONC）与 [ADR-0009](0009-domain-swr-decoupled-mcp-deadline-and-verified-self-heal.md)（MCP 250ms 硬截止、500ms EOF 退出与 SWR），完整保留既有六边形边界、`CGO_ENABLED=0` 静态单二进制、零常驻后台与工作区安全锁红线。*
 
