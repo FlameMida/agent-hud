@@ -4,66 +4,73 @@
 
 > 原始需求：见 `.spec-dev/roadmaps/2026-12-28-02-adaptive-layout-and-four-host-context.md` 子项目 `#2 four-host-context-accuracy-and-telemetry`。
 
-统一四个宿主（Antigravity CLI `agy`、Claude Code、Pi、Codex CLI）的上下文预算语义与本地遥测准确度：以「有效自动压缩上限」为默认口径（同时支持配置切回「物理窗口」），消除 Claude Code v2.1.336+ / Agy v1.5.30+ 百分比与物理分母错位、修复 Codex 压缩后上下文归零问题、补齐 Pi 预留缓冲上限，并以零新增依赖的纯 Go Zero-Mutation 只读 SQLite3/WAL + Protobuf 解析器采集 Agy 本地对话指标，将四端上下文预算对账、分层 Token Breakdown 与压缩/TTFT 诊断统一呈现在 `agent-hud -p`。
+统一四个宿主（Antigravity CLI `agy`、Claude Code、Pi、Codex CLI）的上下文预算语义与本地遥测准确度：以「有效自动压缩上限」为默认口径（同时支持配置切回「物理窗口」），消除 Claude Code v2.1.336+ / Agy v1.5.30+ 百分比与物理分母错位、修复 Codex 压缩后上下文归零与可用窗口双重折扣问题、补齐 Pi 预留缓冲上限与 `cacheWrite1h` 重复计数缺陷，并以零新增依赖的纯 Go Zero-Mutation 只读 SQLite3/WAL + Protobuf 解析器采集 Agy 本地对话指标，将四端上下文预算对账、分层 Token Breakdown 与压缩/TTFT 诊断统一呈现在 `agent-hud -p`。
 
 **成功标准**：
-1. 默认 `context.budgetMode = "autoCompact"` 下，四宿主 `ctx` 进度条、百分比与容量分母统一对齐各自真实自动压缩上限，冷启动、切模型或无法对齐时诚实降级为纯 `%`（绝不拿物理窗口或 `pct × limit` 伪造分数）；配置 `context.budgetMode = "physical"`（支持全局、工作区与 `hostOverrides.<host>`）即可切回物理窗口且百分比与分数自洽。
-2. Agy 在 `behavior.agyLocalDb = true`（默认）下，通过零新增 `go.mod` 依赖的纯 Go 只读 SQLite3 B-tree + WAL-frame + Protobuf 解析器读取 `<agyCLIDir>/conversations/<convId>.db`（`gen_metadata` 与 `steps`），准确输出有效 `ctxMax`（含 Orchestrator `planner`/`executor` 双角色取 `min`）、`max(ctxUsed, providerInputTokens)`、压缩后固定开销+摘要 `~` 估算、10 类 `TokenBreakdown` 与原生实测 `ttft`/`stream` 速率；全程不创建/修改宿主目录 `-wal`/`-shm`、不拷贝整库到 `/tmp`、不接触任何凭据；读失败、格式不支持或配置关闭时静默降级至现有 `stdin + transcript.jsonl`。
-3. Codex 压缩后识别 `last_token_usage.total_tokens` 本地估算并带 `~` 前缀展示（不再归零）；Claude Code 解析自动压缩环境变量与 `settings.json` 并与宿主 `used_percentage` 对账消除错位；Pi 解析全局与工作区 `compaction` 配置（含 `reserveTokens` 与 `modelOverrides`）并维持压缩后诚实 `?`；二进制容量 `1_048_576` 与 `2_097_152` 均精确格式化为 `1M` / `2M`。
-4. 状态栏严格维持 `#1 final-hud-v8` 宽/窄布局与 76/80 列不超宽约束（以及 Claude `minimal` 预设零 Transcript 扫描门控）；`agent-hud -p`（TUI 弹窗、`--plain` 与 `--json`）完整展示四端上下文预算对账详情、Layer 1 统一 API Token 维度（含 `uncachedInput` 与 `reasoning` 子集）、Layer 2 Agy 10 类精确分项、压缩态与 MCP，且保持零写盘、全量脱敏与 5 语词典键一致。
-5. 全量 Go 测试（含 `-race`、真实 `sqlite3` CLI 差分测试、SQLite/WAL/Protobuf Fuzz 种子测试与 `TestASTArchitectureBoundaries`）、Pi 适配器测试及 `CGO_ENABLED=0` 6 平台交叉构建全绿，无新增 `go.mod` 第三方依赖。
+1. 默认 `context.budgetMode = "autoCompact"` 下，四宿主 `ctx` 进度条、百分比与容量分母统一对齐各自真实有效预算口径（区分宿主状态栏百分比分母与实际触发阈值），冷启动、切模型或无法对齐时诚实降级为纯 `%`（绝不拿物理窗口或 `pct × limit` 伪造分数，且后续兜底逻辑绝不覆盖已降级的纯 `%` 状态）；配置 `context.budgetMode = "physical"`（支持全局、工作区与 `hostOverrides.<host>`，并在 CLI `preview` / TUI Studio 实时生效）即可切回物理窗口且百分比与分数自洽。
+2. Agy 在 `behavior.agyLocalDb = true`（默认，且受全局/工作区/IPC/Inspect 全链路非放宽策略门控）下，通过零新增 `go.mod` 依赖、基于身份钉住目录（`paths.OpenPinnedRoot`）的纯 Go 只读 SQLite3 B-tree + WAL-frame + Protobuf 流式解析器读取 `<agyCLIDir>/conversations/<convId>.db`（`gen_metadata` 与 `steps`），准确输出有效 `ctxMax`（含 Orchestrator `planner`/`executor` 双角色取 `min`）、`max(ctxUsed, providerInputTokens)`、压缩后固定开销+摘要 `~` 估算、10 类 `TokenBreakdown` 与原生实测 `ttft`/`stream` 速率；全程不创建/修改宿主目录 `-wal`/`-shm`/`-journal`、不拷贝整库到 `/tmp`、不接触任何凭据；读失败、格式不支持或配置关闭时静默降级至现有 `stdin + transcript.jsonl`。
+3. Codex 正确区分原始物理窗口与宿主已缩减可用窗口（不对 `usable_context_window` 双重乘以 90%），压缩后识别 `last_token_usage.total_tokens` 本地估算并带 `~` 前缀展示（在后续真实轮次与运行中 Inspect 中可被最新实测覆盖），混合 rollout 推理 Token 去重不双算且不破坏既有 v3 游标 `SourceGen`；Claude Code 独立读取 `settings.json` 与自动压缩环境变量并对账区分窗口分母与触发阈值、正确处理压缩后 `null` 与全 0 对象；Pi 严格按精确 `provider/id` 键与工作区信任边界应用 `compaction` 配置、修复 `cacheWrite1h` 重复计数并透传 `reasoning_tokens`；二进制容量 `1_048_576` 与 `2_097_152` 均精确格式化为 `1M` / `2M`。
+4. 状态栏严格维持 `#1 final-hud-v8` 宽/窄/L4/极窄布局与 76/80 列不超宽约束（以及既有 Claude 窄屏 `minimal` 与含 stdin effort 宽屏 `minimal` 零 Transcript 扫描门控）；`agent-hud -p`（TUI 弹窗、`--plain` 与 `--json`）完整展示四端上下文预算对账详情、Layer 1 口径自洽的统一 API Token 维度（含 `uncachedInput` 与 `reasoning` 子集）、Layer 2 Agy 10 类精确分项、压缩态与 MCP，支持无原宿主环境变量下的双向 `budgetMode` 无损重投影，且保持零写盘、全量脱敏与 5 语词典键一致。
+5. 全量 Go 测试（含 `-race -shuffle=on`、真实 `sqlite3` CLI 差分测试、SQLite/WAL/Protobuf Fuzz 种子测试、独立构造的非自循环 Protobuf 二进制夹具测试与 `TestASTArchitectureBoundaries`）、Pi 适配器测试及 `CGO_ENABLED=0` 6 平台交叉构建全绿，无新增 `go.mod` 第三方依赖。
 
 ## 非目标
 
 - 不读取任何宿主的 OAuth、Cookie、Token 或账户凭据文件（继续严守零凭据红线）。
 - 不引入常驻本地 OTLP 监听端口或修改宿主 OpenTelemetry 配置（Claude Code 与 Codex 的精准 TTFT 仅存在于 OTel，本次保持零监听端口：Pi 原生流式实测、Agy 开启 DB 时原生实测、Claude 沿用多块/thinking 反推估算、Codex 保持 TTFT `unavailable`）。
-- 不为 Claude Code 或 Pi 伪造压缩后启发式 Token 估算（两宿主压缩后官方显式返回 `null`，维持诚实 `?`）；不为 Pi 或 Codex 伪造类目级 Token Breakdown。
+- 不为 Claude Code 或 Pi 伪造压缩后启发式 Token 估算（两宿主压缩后官方显式返回 `null` 或全 0，维持诚实 `?` 或显式 `0%`）；不为 Pi 或 Codex 伪造类目级 Token Breakdown。
 - 不扫描 Agy `conversation_summaries.db`（Agy 子代理继续沿用既有 `.system_generated/subagents/*.json` 采集）。
 - 不改动 `#1 final-hud-v8` 既定行骨架、默认模块集合与状态栏无 TTFT 约束（不在状态栏新增 `cmp:N` 徽章或有效/物理双分母文字）。
-- 不改动计费引擎 10 维双桶 `CostState` CAS、`SourceGen` 水位、账本 v2 因果 Outbox 或 `cost.enabled` 默认关闭契约（上下文窗口解析继续与 `cost.enabled` 完全解耦）。
+- 不改动计费引擎 10 维双桶 `CostState` CAS、`SourceGen` 水位、账本 v2 因果 Outbox 或 `cost.enabled` 默认关闭契约（上下文窗口解析继续与 `cost.enabled` 完全解耦；既有 v3 Transcript 游标升级新遥测字段绝不推进 `SourceGen`）。
 - **不可接受的结果（由下方 Scenario 验证）**：
-  - 打开 Agy DB 时在宿主 `conversations/` 目录生成、修改或触摸 `-shm`/`-wal`/`-journal` 文件，或将整库拷贝至 `/tmp`；
-  - 将冷启动物理窗口（如 `1M`）伪装为有效压缩上限，或在 `!hasUsed` 时用 `used_percentage × physical_window` 反算虚假 `used`；
-  - 工作区 `.agent-hud.jsonc` 放宽全局关闭的 `behavior.agyLocalDb: false`，或配置加载异常（`loadErr != nil`）时 fail-open 读取私有 DB；
+  - 打开 Agy DB/WAL/journal 或执行快速探测时在宿主 `conversations/` 目录生成、修改或触摸 `-shm`/`-wal`/`-journal` 文件，或将整库拷贝至 `/tmp`，或允许符号链接祖先/叶节点逃逸；
+  - 将冷启动物理窗口（如 `1M`）伪装为有效压缩上限、在 `!hasUsed` 时用 `used_percentage × limit` 反算虚假 `used`，或渲染后置兜底重新覆写已刻意降级的纯 `%` 状态；
+  - 工作区 `.agent-hud.jsonc` 放宽全局关闭的 `behavior.agyLocalDb: false`、工作区根 `false` 被全局 `hostOverrides.agy: true` 覆盖、JSONC `null` 静默转为默认允许、IPC 非默认 `ConfigPath` 绕过全局禁读、独立 `agent-hud -p` 对显式 `--config` 或未通过 HMAC 验签的脱敏工作区快照 fail-open 探测私有 DB、或渲染中途配置重载撤权后仍发布已采集的 DB 遥测；
   - Agy DB 摘要正文、`errorText` 或原始未脱敏模型名被写入缓存文件、`SessionSnapshot` 或 `agent-hud -p` 输出；
-  - `agydb` 与 `transcript` 并行采集调度顺序影响最终渲染结果，或导致 Claude `minimal` 预设触发 Transcript 扫描；
+  - 同 CWD 下不同 Agy 会话在 `SWRCoordinator` 串用缓存、WAL 复写旧页未穿透、取消的生成行污染 `CurrentTokSec` 阻止 Hook 回退、或 `agydb` 与 `transcript` 并行调度顺序影响最终渲染结果；
   - 引入任何第三方 SQLite 或 Protobuf 依赖破坏零新依赖与 `CGO_ENABLED=0` 静态体积约束，或违反 `TestASTArchitectureBoundaries` 与 `ADR-0013` 全局两层锁序。
 
 ## 关键决策
 
-- **上下文默认口径修订（用户明确决定，取代 `2026-12-25-02` Agy 仅物理窗口决定）**：新增配置项 `context.budgetMode`（枚举 `"autoCompact" | "physical"`，默认 `"autoCompact"`，支持全局、工作区 `.agent-hud.jsonc` 与 `hostOverrides.<host>`）。默认对齐各宿主真实自动压缩上限并复刻 `agy-hud` 的对账与诚实降级原则，取代 `.spec-dev/2026-12-25-02-agy-display-and-threshold-accuracy/spec/agy-display-and-threshold-accuracy-design.md` 中“Agy 仅维持物理窗口口径”的旧决定；用户随时可设为 `"physical"` 切回物理窗口。
-- **有条件放行 Agy 私有对话指标只读采集并同步修订 Daemon 环境白名单（用户明确决定，新建 [ADR-0014](../../adr/0014-four-host-effective-context-and-readonly-agy-db.md) 取代 `ADR-0010` 并增补修订 `ADR-0011`）**：新增配置项 `behavior.agyLocalDb`（`*bool`，默认 `true`，支持全局与 `hostOverrides.<host>`，工作区 `.agent-hud.jsonc` 仅允许单调收紧 `true → false`、禁止放宽全局 `false` 并记录 `config.SecurityWarning`；凡 `loadErr != nil` 均与 `ResolveEffectiveNetworkPolicy` 对称 fail-closed 关闭，含 `ErrWorkspaceConfigInvalid`、`ErrConfigRecoveredFromUndo` 及显式 `--config` 缺失 `os.ErrNotExist`）。新建 `ADR-0014` 完整重述并延续 `ADR-0010` 其余全部有效决策，仅将“一律禁止读取 Agy `conversations/*.db`”修订为允许在零凭据与 Zero-Mutation 红线下只读采集 `gen_metadata`/`steps`；同时在 `ADR-0014` 中显式修订 `ADR-0011` 第 1 条的 Daemon 5 键环境白名单为 6 键白名单（`adapters/pi/client.ts` 的 `DISPLAY_ENV_ALLOWLIST` 与 `internal/adapter/inbound/daemon/server.go` 的 `allowedDaemonEnvKeys` 同步加入非敏感路径键 `PI_CODING_AGENT_DIR`）。
-- **零依赖纯 Go 只读 SQLite3 B-tree + WAL 与 Protobuf wire 解码器（用户明确决定，记入 `ADR-0014`）**：放弃 `github.com/ncruces/go-sqlite3`（v0.39.1 `wasm2go` 需嵌入 ~4.9 MB 生成代码并整库拷贝 `/tmp`）与 `modernc.org/sqlite`（依赖重且同样需 `/tmp` 拷贝），采用纯 Go 自研只读 SQLite3 B-tree + WAL-frame 解析器（仅依赖 Go 标准库与既有 `golang.org/x/sys`）配合零依赖 Protobuf wire 解码器（复用 `encoding/binary.Uvarint`，严格以 `agy-hud` `src/collectors/proto.ts` 源码字段为准，修正其文档中 `ChatModel.18` 与 `PlannerConfig` 字符串两处漂移）。遇到 `WITHOUT ROWID`、虚拟表、非 UTF-8 编码或非空 `-journal` 热日志一律 fail-closed 降级；以真实 `sqlite3` CLI 夹具差分测试与 Go Fuzz 保障解析正确性。
-- **HUD 状态栏与 `agent-hud -p` 分工（用户明确决定）**：状态栏严格保持 `#1 final-hud-v8` 布局与模块不变，仅升级 `ctx` 有效预算口径、纯 `%` 诚实降级、压缩估算 `~` 前缀（仅 Agy 与 Codex 官方估算）、`1M`/`2M` 二进制友好格式化与 Agy DB 实测速率；所有预算对账明细、分层 Token Breakdown（Layer 1 四端 API 维度 + Layer 2 Agy 10 类精确分项）及补齐 `--plain` 缺失的 `Tokens`/`MCP` 统一在 `agent-hud -p`（TUI / `--plain` / `--json`）呈现。
-- **两段式解耦求值、原始宿主百分比保留与 `RenderFallback` 一致性（代理设计选择）**：
-  - 在 `hud.MetricRatio` 增加非序列化内部字段 `HostUsedPct float64`、`HasHostUsedPct bool`、`HasHostUsed bool`；各宿主 normalizer 保留原始 `HostUsedPct` 不做破坏性覆盖，同时将宿主预算输入（环境变量/配置文件解析出的自动压缩配置）挂载在 `CanonicalState.HostContextHints`（非序列化内部结构体）。
-  - `RenderService` 解除 `s.costResolver != nil` 对上下文对账的门控，始终在 `EvaluateTelemetryReadOnly` 内执行两段求值：**Step A** 经 `cost.enabled`-解耦的 `ResolveContextWindow`（或无 `CostResolver` 时的 `DefaultContextWindow` 兜底）求得 `PhysicalLimit`；**Step B** 调用纯领域无 IO 函数 `hud.ReconcileContextBudget` 结合 `HostContextHints` 与 `AgyDBTelemetry` 一次性投影最终 `state.Context` 与 `state.ContextDiagnostics`。`RenderFallback` 无盘路径同样调用无 IO 的 `hud.ReconcileContextBudget` 保证口径一致。
-  - `pricing.overrides.<model>.contextWindow`（`PhysicalLimitSource == "override"`）规则：恒覆写 `PhysicalLimit`（与 `cost.enabled` 解耦）；在 `physical` 模式下直接作分母并重算百分比；在 `autoCompact` 模式下，当宿主未配置显式自动压缩覆盖且无权威 Agy DB `ctxMax` 时，显式 `pricing.overrides.<model>.contextWindow` 优先作 `EffectiveLimit`（`EffectiveLimitSource = "override"`）并重算百分比，保护既有用户显式窗口覆写与 `TestContextWindowOverrideRecalculatesHostPercentage`；当宿主存在显式自动压缩覆写时以该覆写物理窗口作为 `nominalWindow` 参与换算与封顶。
-- **独立 `agydb` 采集器、双文件 WAL 穿透 SWR 与 `InspectService` 前置配置门控（代理设计选择）**：
-  - `agydb` 缓存写入 `FileCache` 新增受管 bucket `"agydb"`（同步加入 `internal/adapter/outbound/storage/cache/file_cache.go` 与 `internal/adapter/outbound/storage/paths/sweeper.go` 的 `managedCacheBuckets`，维持 `ADR-0013` 1:1 生产者白名单与 `L2 → 条纹锁 → 条目 .lock` 锁序）。
-  - `SWRCoordinator` 的 `"agydb"` 域（1s TTL、64 项上限、3 失败/30s 熔断）通过联合快速探测 `<convId>.db`（size/mtimeNs + DB 头 24..28 字节 file change counter）与 `<convId>.db-wal`（存在性/size/mtimeNs + WAL 头 32 字节）实现 WAL 追加即时穿透，避免主 `.db` mtime 未变导致命中陈旧缓存。
-  - `InspectService` 在完成可信 host/CWD 身份与 `CWDDigest` 验签后、调用 `supplementState` **之前**统一加载 `effProfile` 并执行 `behavior.agyLocalDb` / `loadErr != nil` 门控；`SessionSnapshot` 序列化并脱敏持久化 `ContextDiagnostics`；`Inspect` 重算时以快照中保存的 `OverrideRaw`/`AutoCompactDisabled`/`TokenBreakdown`/`Orchestrator` 为基底（本次只读补采有更新数据时优先采用新值），确保独立终端缺少原会话环境变量时不抹除快照已捕获诊断。
-- **四宿主配置路径与无盘边界（代理设计选择）**：
-  - **Claude Code**：扩展现有 `claude.SettingsEffortCache` 为 `SettingsCache`，单次 mtime+size 缓存读取 `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json` 的 `effortLevel`、`autoCompactWindow` 与 `modelSettings[modelID].autoCompactWindow`（`NormalizeDiskless` 跳过）。
-  - **Pi**：在 `host/pi/normalizer.go` 新增 mtime+size 缓存的 `SettingsCompactionCache`，读取全局 `${PI_CODING_AGENT_DIR:-~/.pi/agent}/settings.json` 并按字段级合并工作区 `<cwd>/.pi/settings.json`（含 `compaction.enabled`、`compaction.reserveTokens` 支持显式 `0`、及 `compaction.modelOverrides` 按键合并，查找优先级为精确 `provider/id` → 小写 `provider/id` → 精确 `id` → 小写 `id` → 字典序最小 `EqualFold`；`NormalizeDiskless` 跳过）；`adapters/pi/state.ts` 汇总 Pi SDK 原生 `entry.message.usage.reasoning`（output 子集）并通过 IPC 字段 `usage.reasoning_tokens` 透传（Go 端优先读 `reasoning_tokens` 并兼容 `reasoning`）。
-  - **Codex CLI**：在 `host/codex/normalizer.go` 新增 mtime+size 缓存的 `ConfigCache`（复用 `github.com/BurntSushi/toml`）读取 `${CODEX_HOME:-~/.codex}/config.toml` 顶层及当前活动 `[profiles.<profile>]` 的 `model_context_window` 与 `model_auto_compact_token_limit`（`NormalizeDiskless` 跳过）。
-  - **Agy CLI**：统一 `agyCLIDir` 优先级为 `ANTIGRAVITY_CLI_CONFIG_DIR` > `AGY_CONFIG_DIR` > `GEMINI_CLI_HOME/.gemini/antigravity-cli` > `<HOME>/.gemini/antigravity-cli`。
+- **上下文默认口径修订（用户明确决定，取代 `2026-12-25-02` Agy 仅物理窗口决定）**：新增配置项 `context.budgetMode`（枚举 `"autoCompact" | "physical"`，默认 `"autoCompact"`，支持全局、工作区 `.agent-hud.jsonc` 与 `hostOverrides.<host>`，接入 `jsonc/store.go` 原始 AST 校验拒绝 `null`/空串/非法值，接入 `schemas/config.schema.json` 根级与 `hostOverrideProfile` 双层级，以及 CLI `preview` 与 TUI Studio 实时预览）。取代 `.spec-dev/2026-12-25-02-agy-display-and-threshold-accuracy/spec/agy-display-and-threshold-accuracy-design.md` 中“Agy 仅维持物理窗口口径”的旧决定；用户随时可设为 `"physical"` 切回物理窗口。
+- **有条件放行 Agy 私有对话指标只读采集、全链路隐私权限门控与 Daemon 环境白名单扩展（用户明确决定，新建 [ADR-0014](../../adr/0014-four-host-effective-context-and-readonly-agy-db.md) 取代 `ADR-0010` 并增补修订 `ADR-0011`）**：
+  - 新增配置项 `behavior.agyLocalDb`（`*bool`，默认 `true`，接入 `jsonc/store.go` 原始 AST 校验强制真实 JSON 布尔、拒绝 `null`）。
+  - **独立于显示展平的单一权威隐私裁决函数** `config.ResolveEffectiveAgyLocalDb(global, workspace Profile, hostID string, loadErr error) bool`：
+    - 真值表：若 `loadErr != nil`（含 `ErrWorkspaceConfigInvalid`、`ErrConfigRecoveredFromUndo` 与显式 `--config` 缺失 `os.ErrNotExist`）→ `false`；若全局根、全局 `hostOverrides[hostID]`、工作区根、工作区 `hostOverrides[hostID]` 四者中**任一**显式为 `false` → `false`（彻底消除工作区根 `false` 被全局 `hostOverrides.agy: true` 覆盖的隐患）；其余 → `true`。
+    - `MergeWorkspaceOverlay` 同时执行单调收紧（阻止工作区根或工作区 host 放宽全局根/全局 host 的 `false` 并记 `config.SecurityWarning`，且当工作区根为 `false` 时同步收紧合并态 `HostOverrides`）。
+    - **IPC 信任边界**：与 `netPolicy` 对称，当 `strings.TrimSpace(req.ConfigPath) != "" && !req.IsCLIExplicitConfig`（Daemon IPC 传入非默认 `ConfigPath`）时强制 `agyLocalDbAllowed = false`。
+    - **渲染中途配置重载撤权**：`RenderService` 采集后有界重载配置时，无论重载成功或失败均重新计算 `agyLocalDbAllowed`（重载失败 fail-closed 置 `false`）；若变为 `false`，立即清空 `state.AgyDB = nil` 并丢弃对应的延迟 SWR 后台刷新与暂存缓存提交（诚实声明：仅阻断结果发布与后续探测，不追溯中止重载前已开始的只读句柄）。
+    - **`InspectService` 非放宽边界**：`port.SessionSnapshot` 新增非放宽持久化标志 `AgyLocalDbDenied bool`、`ExplicitConfigUsed bool`、`WorkspaceConfigMayApply bool`；`InspectService` 仅在 `!snap.AgyLocalDbDenied && !snap.ExplicitConfigUsed && (!snap.WorkspaceConfigMayApply || cwdVerified) && ResolveEffectiveAgyLocalDb(...) == true` 时允许实时 `agydb` 采集与 `ChangeSignature` 探测，否则零接触 `conversations/`。
+  - 新建 `ADR-0014` 显式规范性吸纳并完整延续 `ADR-0010` 全部其余有效条款，与 `ADR-0013` 的 `agent-hud update --background` 联网通道保持一致；同时增补修订 `ADR-0011` 第 1 条的 Daemon 5 键环境白名单为 6 键白名单（`adapters/pi/client.ts` 与 `internal/adapter/inbound/daemon/server.go` 同步放行非敏感路径键 `PI_CODING_AGENT_DIR`）。
+- **零依赖纯 Go 只读 SQLite3 B-tree + WAL 与 Protobuf 流式解码器（用户明确决定，记入 `ADR-0014`）**：在当前 `CGO_ENABLED=0` 静态二进制 13.4 MB、6 平台交叉构建、零新增 `go.mod` 依赖及无条件 Zero-Mutation 约束下（说明：标准 SQLite 虽在既有可读 `-shm` 等受限条件下支持只读 WAL，但无法在任意 WAL/缺 `-shm` 态提供无 `/tmp` 拷贝的无条件零修改保证，且嵌入式引擎显著增大静态体积与构建成本），采用基于 `paths.OpenPinnedRoot` 目录身份钉住的纯 Go 流式 SQLite3 B-tree + WAL 解析器与零依赖 Protobuf 解码器（锁定参考 `ifelseboyxx/agy-hud@399a32189b0e0f57a9f0c22b83bf5bae2833c31a`，面向 Agy CLI `v1.5.15–v1.5.30+`），遇到 `WITHOUT ROWID`/虚拟表/非 UTF-8/非空 `-journal`/生成列/非常量列默认值一律 fail-closed 静默降级至现有 `stdin + transcript.jsonl`。
+- **HUD 状态栏与 `agent-hud -p` 分工（用户明确决定）**：状态栏严守 `#1 final-hud-v8` 布局、模块及宽/窄/L4/极窄降级契约（普通 76–109 列窄屏按 `#1` 既有行为在空间允许时保留分数，仅 L4 `stripDetails` 与 `<76` 列 `tiny` 剥离分数）；所有预算对账明细、触发阈值、Layer 1 统一 API Token 维度、Layer 2 Agy 10 类精确分项及补齐 `--plain` 缺失的 `Tokens`/`MCP` 统一在 `agent-hud -p`（TUI / `--plain` / `--json`）呈现。
+- **两段式解耦上下文求值、共享物理窗口解析、无盘回退与快照无损重投影（代理设计选择）**：
+  - 提取共享纯领域物理窗口解析函数 `hud.ResolvePhysicalContextWindow(overrideLimit, hostLimit int64, hostLimitSource, modelID string, catalogLimit, usedTokens int64) (limit int64, source string)`（实现 `override > host > model_tag > catalog > builtin`，保留 Agy 512k `provisional` 保护），解除 `EvaluateTelemetryReadOnly` 对 `CostResolver != nil` 的依赖，并**移除**评估后的 `applyContextWindowFallback(&state)` 调用，彻底杜绝后置兜底破坏 `stdin_pct_only`/`degraded` 降级态。
+  - `RenderFallback`（无盘应急路径）同样调用无 IO 的 `ResolvePhysicalContextWindow` + `ReconcileContextBudget`（传入 stdin、env 与内存 `lastKnownProfile`），对无法无盘读取的宿主配置文件与 Agy DB 诚实降级（不宣称冷应急路径与有 DB 正常渲染等价）。
+  - CLI `preview`（`PreviewService`）与 TUI Studio 预览样本提供确定性原始上下文证据并经 `ReconcileContextBudget` 投影，确保切换 `context.budgetMode` 时实时预览同步反映差异且保持零写盘。
+  - `ContextDiagnostics` 嵌入版本化脱敏结构 `Evidence *ContextSourceEvidence`（记录脱敏后的原始宿主百分比/用量/上限与四宿主数值型预算提示），使独立终端运行的 `agent-hud -p` 无需原宿主环境变量即可在 `autoCompact ↔ physical` 间双向无损重投影；历史旧快照（`Evidence == nil`）按保守兼容路径展示而不覆盖原上下文。
+- **独立 `agydb` 采集器、会话级 SWR 隔离、带锁缓存连续性与统一 Agy 根目录（代理设计选择）**：
+  - `hud.WorkspaceInfo` 新增 `ConversationID string`（保留 `SessionID` 供 Hook/计费使用，`agydb` 优先用 `ConversationID`、缺省回退 `SessionID`）；新增统一函数 `paths.AgyCLIConfigDir(env)`（`ANTIGRAVITY_CLI_CONFIG_DIR > AGY_CONFIG_DIR > GEMINI_CLI_HOME/.gemini/antigravity-cli > <HOME>/.gemini/antigravity-cli`）被 `agydb`、`transcript/agy.go` 与 `storage/settings/json_settings.go` 三处共用。
+  - `agydb` 缓存与 `SWRCoordinator` 域键均以 `sha256(canonicalConvRoot + "\x00" + convId)[:16]` 隔离（绝不按 CWD 共享，且禁止 SWR 为 `agydb` 替换 `Workspace.TranscriptPath`）；缓存写入经 `port.LockedCacheStore.WithEntryLock("agydb", key, ...)` 做基线复验防旧写覆盖新写；`FileCache.PruneOlderThan` 对 `"agydb"` 同步启用与 `"transcript"` 同等的锁内身份与过期复验，并同步注册 `"agydb"` 至 `file_cache.go` 与 `paths/sweeper.go` 的 `managedCacheBuckets`。
+- **四宿主边界精确对齐（代理设计选择）**：
+  - **Claude Code**：`SettingsCache` 独立于 stdin effort 解析结果始终按需读取 `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json`（`NormalizeDiskless` 跳过）；`CLAUDE_CODE_AUTO_COMPACT_WINDOW` 正值 `< 100_000` 向上钳制至 `100_000`（`<= 0` 或非法忽略）；`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` 严格校验 `[1, 100]`；区分 `EffectiveLimit`（状态栏百分比分母）与 `CompactTriggerTokens`（诊断触发阈值）；将全 0 `current_usage` 对象视同 `null`（避免伪造 `0% 0/400k`），仅在存在后续 `compact_boundary` 或显式宿主 `0%` 时阻断旧 transcript 回填（保留正常无边界场景下的 transcript 回填）。
+  - **Pi**：`SettingsCompactionCache` 仅按精确 `provider + "/" + modelID` 匹配 `modelOverrides`、校验非负安全整数；未获 Pi 扩展显式传入项目信任标志时，Go normalizer 仅读取受信任全局 `${PI_CODING_AGENT_DIR:-~/.pi/agent}/settings.json`（不无条件读取未信任 `<cwd>/.pi/settings.json`）；在 `adapters/pi/state.ts` 同步修复 `cacheWrite1h` 重复计入 `cacheWrite5m` 的既有缺陷、补齐缺失 `totalTokens` 时的缓存维度、并在 `getContextUsage()` 返回 `undefined`/异常时清空旧模型上下文。
+  - **Codex CLI**：区分已知原始物理窗口与宿主已缩减 `usable_context_window`（不对已缩减可用窗口再乘 90%）；`codex_speed.go` 使用独立 `AppliedReasoning`/`AuthoritativeReasoning` 水位对混合 rollout 去重，并在 `turn_context` 切模型时清除旧上下文观测；以独立 `TelemetryFieldsVersion` 校准旧 v3 游标而不推进 `SourceGen`；rollout 上下文观测独立存储于 `CanonicalState` 内部字段，确保运行中 `Inspect` 可用最新真实观测替换旧非零估算值。
 
 ## 术语
 
-- **有效上下文预算（Effective Context Budget）**：宿主实际触发自动压缩的 Token 上限，区别于模型原始物理窗口（Physical Context Window）。_Avoid_：HardLimit、NominalBudget。
-- **零污染只读 SQLite 扫描（Zero-Mutation Read-Only SQLite Scan）**：以纯 Go 只读方式直接按页解析 SQLite3 B-tree 与 WAL 帧叠加、并经读写前后文件版本签名校验并发一致性的采集机制，永不向宿主目录创建 `-shm`/`-wal` 且不向临时目录拷贝整库。_Avoid_：TempCopySQLite、DirectROOpen。
+- **有效上下文预算（Effective Context Budget）**：宿主状态栏与上下文容量条所对齐的有效窗口分母（区别于模型原始物理窗口 `Physical Context Window`；当宿主将百分比分母与实际自动压缩触发线分离时，触发阈值另行记录于 `CompactTriggerTokens`）。_Avoid_：HardLimit、NominalBudget。
+- **零污染只读 SQLite 扫描（Zero-Mutation Read-Only SQLite Scan）**：以纯 Go 经身份钉住目录句柄只读按页流式解析 SQLite3 B-tree 与 WAL 帧叠加、并结合逻辑 WAL 提交水位与读写前后快照校验（有界重试防并发撕裂，不宣称替代内核级原子快照锁）的采集机制，全程不向宿主目录创建或修改 `-shm`/`-wal`/`-journal` 且不向临时目录拷贝整库。_Avoid_：TempCopySQLite、DirectROOpen。
 
 ## 关键接口与数据契约
 
 ### 1. 配置项与 CLI 接口
 
 调用方正常用法：
-- `agent-hud config get context.budgetMode`（默认返回 `"autoCompact"`）、`agent-hud config get behavior.agyLocalDb`（默认返回 `"true"`，均比照 `cost.enabled` 在 `ConfigService.Get` 补填默认值）
+- `agent-hud config get context.budgetMode`（默认 `"autoCompact"`）、`agent-hud config get behavior.agyLocalDb`（默认 `"true"`）
 - `agent-hud config set context.budgetMode=physical` / `autoCompact`、`agent-hud config set hostOverrides.claude.context.budgetMode=physical`、`agent-hud config unset context.budgetMode`
 - `agent-hud config set behavior.agyLocalDb=false` / `true`、`agent-hud config set hostOverrides.agy.behavior.agyLocalDb=false`、`agent-hud config unset behavior.agyLocalDb`
 - `agent-hud config apply --patch-json '{"set":{"context.budgetMode":"physical","behavior.agyLocalDb":false}}' --json`
-- 失败结果：非法枚举值或非布尔值返回非零退出码与校验错误；工作区 `.agent-hud.jsonc` 尝试放宽全局 `behavior.agyLocalDb: false` 时被静默忽略并记录 `config.SecurityWarning`（不中断渲染）。
+- 失败结果：非法枚举、`null`（如 `{"behavior":{"agyLocalDb":null}}` 或 `{"context":{"budgetMode":null}}`）、空字符串或非布尔值均在 JSONC 原始 AST 校验阶段返回错误（fail-closed）；工作区 `.agent-hud.jsonc` 试图放宽全局 `behavior.agyLocalDb: false` 时被忽略并记录 `config.SecurityWarning`。
 
 ```go
 type ContextSpec struct {
@@ -71,9 +78,11 @@ type ContextSpec struct {
 }
 // BehaviorSpec adds:
 // AgyLocalDb *bool `json:"agyLocalDb,omitempty"` // nil defaults to true
+// Policy resolver (domain/config):
+func ResolveEffectiveAgyLocalDb(global, workspace Profile, hostID string, loadErr error) bool
 ```
 
-### 2. 领域模型与纯函数契约（`internal/domain/hud/`）
+### 2. 领域模型与共享结构冻结契约（`internal/domain/hud/`）
 
 ```go
 // MetricRatio adds:
@@ -82,9 +91,106 @@ type ContextSpec struct {
 // HasHostUsedPct bool    `json:"-"`
 // HasHostUsed    bool    `json:"-"`
 
-// TokenStats adds (Layer 1 unified API dimensions):
+// WorkspaceInfo adds:
+// ConversationID string `json:"conversationId,omitempty"` // Agy conversation_id (preserved alongside SessionID)
+
+// TokenStats adds (Layer 1 unified coherent API dimensions):
 // UncachedInput int64 `json:"uncachedInput,omitempty"` // prompt input excluding cache read/write
-// Reasoning     int64 `json:"reasoning,omitempty"`     // thinking/reasoning tokens (subset of Output, never double-counted in Total)
+// Reasoning     int64 `json:"reasoning,omitempty"`     // thinking/reasoning subset of Output (never added into Total)
+
+// CanonicalState adds:
+// ContextDiagnostics      *ContextDiagnostics `json:"contextDiagnostics,omitempty"` // persisted & redacted in SessionSnapshot
+// HostContextHints        *HostContextHints   `json:"-"` // internal host env/settings inputs, never serialized
+// AgyDB                   *AgyDBTelemetry     `json:"-"` // internal agydb collector payload, never serialized
+// RolloutContextUsed      int64               `json:"-"` // internal transcript/rollout latest prompt observation
+// RolloutContextLimit     int64               `json:"-"` // internal transcript/rollout latest window observation
+// RolloutContextEstimated bool                `json:"-"` // true when Codex post-compaction local estimate
+// HasRolloutContext       bool                `json:"-"` // distinguishes fresh rollout observation from stale snapshot
+
+type HostContextHints struct {
+    AutoCompactDisabled   bool
+    // Claude
+    ClaudeEnvWindow       int64  // clamped >= 100_000 when positive
+    ClaudeSettingsWindow  int64  // modelSettings > top-level, >= 100_000
+    ClaudePctOverride     int    // 1..100 when valid, 0 = unset
+    ClaudeOverrideRaw     string
+    // Pi
+    PiReserveTokens       *int64 // non-nil when explicitly set in settings/payload (allows explicit 0)
+    PiHasExplicitSetting  bool
+    PiProjectTrusted      bool
+    // Codex
+    CodexConfigWindow     int64  // config.toml model_context_window (raw physical)
+    CodexAutoCompactLimit int64  // config.toml model_auto_compact_token_limit
+    CodexWindowIsUsable   bool   // true when host/rollout window is Codex usable_context_window
+    // Agy
+    AgyOverrideRaw        string // raw AGY_CLI_AUTO_COMPACT_OVERRIDE
+}
+
+type AgyDBTelemetry struct {
+    Available           bool
+    DBReadFailed        bool
+    ScanChangeSig       string // validated pre/post snapshot signature for SWR publication
+    PhysicalRowCount    int64
+    MaxSQLIdx           int64
+    UsableGenCount      int64
+    LatestUsableGenIdx  int64
+    CtxUsed             int64
+    CtxMax              int64
+    ProviderInputTokens int64
+    LastModelName       string // sanitized via SanitizeExternalModelIdentifier
+    LastModelFamily     string
+    IsOrchestrator      bool
+    PlannerLimit        int64
+    ExecutorLimit       int64
+    ActiveRole          string // "planner" | "executor" | ""
+    CompactionActive    bool
+    CompactionCount     int
+    CompactionSummaryEst int64
+    PreCompactionIn     int64
+    PreCompactionUsed   int64
+    TokenBreakdown      *ContextTokenBreakdown
+    Speed               *SpeedInfo // nil if no eligible non-canceled speed sample
+    CumulativeReasoning int64
+    CumulativeUncached  int64
+    CumulativeCacheRead int64
+    CumulativeCacheWrite int64
+    CumulativeOutput    int64
+}
+
+type SanitizedHostBudgetHints struct {
+    AutoCompactDisabled   bool   `json:"autoCompactDisabled,omitempty"`
+    ClaudeExplicitWindow  int64  `json:"claudeExplicitWindow,omitempty"`
+    ClaudeExplicitSource  string `json:"claudeExplicitSource,omitempty"` // "claude_env" | "claude_settings" | ""
+    ClaudePctOverride     int    `json:"claudePctOverride,omitempty"`
+    PiReserveTokens       *int64 `json:"piReserveTokens,omitempty"`
+    PiHasExplicitSetting  bool   `json:"piHasExplicitSetting,omitempty"`
+    CodexConfigWindow     int64  `json:"codexConfigWindow,omitempty"`
+    CodexAutoCompactLimit int64  `json:"codexAutoCompactLimit,omitempty"`
+    CodexWindowIsUsable   bool   `json:"codexWindowIsUsable,omitempty"`
+    AgyOverrideRaw        string `json:"agyOverrideRaw,omitempty"`
+    AgyDBAvailable        bool   `json:"agyDbAvailable,omitempty"`
+    AgyDBUsableGenCount   int64  `json:"agyDbUsableGenCount,omitempty"`
+    AgyDBCtxUsed          int64  `json:"agyDbCtxUsed,omitempty"`
+    AgyDBCtxMax           int64  `json:"agyDbCtxMax,omitempty"`
+    AgyDBProviderInput    int64  `json:"agyDbProviderInput,omitempty"`
+    AgyDBModelSwitched    bool   `json:"agyDbModelSwitched,omitempty"`
+    AgyDBCompactedActive  bool   `json:"agyDbCompactedActive,omitempty"`
+    AgyDBCompactionEst    int64  `json:"agyDbCompactionEst,omitempty"`
+    AgyDBIsOrchestrator   bool   `json:"agyDbIsOrchestrator,omitempty"`
+}
+
+type ContextSourceEvidence struct {
+    SchemaVersion     int                       `json:"schemaVersion"` // 1
+    HostUsed          int64                     `json:"hostUsed,omitempty"`
+    HasHostUsed       bool                      `json:"hasHostUsed,omitempty"`
+    HostLimit         int64                     `json:"hostLimit,omitempty"`
+    HostLimitSource   string                    `json:"hostLimitSource,omitempty"`
+    HostUsedPct       float64                   `json:"hostUsedPct,omitempty"`
+    HasHostUsedPct    bool                      `json:"hasHostUsedPct,omitempty"`
+    ObservedUsed      int64                     `json:"observedUsed,omitempty"`
+    ObservedEstimated bool                      `json:"observedEstimated,omitempty"`
+    Hints             *SanitizedHostBudgetHints `json:"hints,omitempty"`
+}
 
 type OrchestratorContextInfo struct {
     PlannerLimit  int64  `json:"plannerLimit,omitempty"`
@@ -104,7 +210,7 @@ type ContextTokenBreakdown struct {
     Workflows     int64  `json:"workflows,omitempty"`
     Plugins       int64  `json:"plugins,omitempty"`
     Flows         int64  `json:"flows,omitempty"`
-    FixedOverhead int64  `json:"fixedOverhead,omitempty"` // sum of all 9 non-message categories
+    FixedOverhead int64  `json:"fixedOverhead,omitempty"`
     Total         int64  `json:"total,omitempty"`
 }
 
@@ -114,173 +220,184 @@ type ContextDiagnostics struct {
     PhysicalLimitSource     string                   `json:"physicalLimitSource,omitempty"`
     EffectiveLimit          int64                    `json:"effectiveLimit,omitempty"`
     EffectiveLimitSource    string                   `json:"effectiveLimitSource,omitempty"`    // "override" | "host" | "agy_db" | "agy_db_orchestrator" | "agy_override" | "claude_env" | "claude_settings" | "claude_default" | "pi_settings" | "pi_default" | "codex_config" | "codex_default" | "disabled" | "unknown"
+    CompactTriggerTokens    int64                    `json:"compactTriggerTokens,omitempty"`    // optional diagnostic trigger threshold when distinct from EffectiveLimit
     AutoCompactDisabled     bool                     `json:"autoCompactDisabled,omitempty"`
     OverrideRaw             string                   `json:"overrideRaw,omitempty"`
     ReconcileState          string                   `json:"reconcileState,omitempty"`          // "authoritative" | "override" | "compacted_estimated" | "compacted_unknown" | "stdin_pct_only" | "physical_mode" | "degraded"
     CompactedActive         bool                     `json:"compactedActive,omitempty"`
     CompactionEstimatedUsed int64                    `json:"compactionEstimatedUsed,omitempty"`
+    ObservedUsed            int64                    `json:"observedUsed,omitempty"`            // preserves known raw usage even when display degrades to pure "%"
     ProviderInputTokens     int64                    `json:"providerInputTokens,omitempty"`
     Orchestrator            *OrchestratorContextInfo `json:"orchestrator,omitempty"`
     TokenBreakdown          *ContextTokenBreakdown   `json:"tokenBreakdown,omitempty"`
+    Evidence                *ContextSourceEvidence   `json:"evidence,omitempty"`
+}
+
+type ContextReconcileInput struct {
+    HostID              string
+    BudgetMode          string // "autoCompact" | "physical"
+    ActiveModelID       string
+    ActiveModelDisplay  string
+    Current             MetricRatio
+    PhysicalLimit       int64
+    PhysicalLimitSource string
+    CatalogRawLimit     int64 // optional catalog/builtin raw window for Codex usable-window disambiguation
+    AgyLocalDbEnabled   bool
+    Hints               *HostContextHints
+    AgyDB               *AgyDBTelemetry
 }
 ```
 
-纯领域函数契约：
-- `ParseAgyAutoCompactOverride(raw string, nominalWindow int64) (tokens int64, normalizedLabel string, ok bool)`：去除首尾 ASCII 空格/制表符后，拒绝任意 ASCII 控制字符（`< 0x20` 或 `0x7f`）、空串或长度 `> 32`；使用 `math/big.Int` 精确十进制向下取整：
-  1. 百分比 `^(\d+)(?:\.(\d+))?%$`：严格 `(0, 100]%`（拒 `0%`、`100.1%`、整数段 `> 100`）；须已知 `nominalWindow > 0` 计算 `floor(scaled * nominalWindow / (100 * 10^fracLen))`，否则返 `ok=false`；
-  2. 大小写不敏感十进制缩写 `^(\d+)(?:\.(\d+))?([kKmM])$`（`K=1_000`, `M=1_000_000`）；
-  3. 纯整数 `^(\d+)$`。
-  校验 `1 <= tokens <= 0xffff_ffff` 且已知 `nominalWindow > 0` 时 `tokens <= nominalWindow`，越界直接返 `ok=false`（绝不截断）；`normalizedLabel` 返回规范化无首尾空白且单位大写的表达式（如 `"800K"`、`"0.5M"`、`"75.5%"`、`"700000"`）。
-- `ReconcileContextBudget(in ContextReconcileInput) (MetricRatio, ContextDiagnostics)`：四宿主共享的无 IO 纯函数，按 `BudgetMode` 与下方精确规则产出权威 `MetricRatio` 与 `ContextDiagnostics`。
+**各 `ReconcileState` 对应 `MetricRatio` 精确输出真值表**：
 
-### 3. Agy SQLite 表结构、Protobuf 线格式与吞吐/对账规范（`internal/adapter/outbound/collector/agydb/`）
+| `ReconcileState` | `Used` | `Limit` | `HasLimit` | `HasPct` | `UsedUnknown` | `Estimated` | 宽屏显示示例 |
+|---|---|---|---|---|---|---|---|
+| `authoritative` / `override` / `physical_mode` | `> 0` 或显式 `0` | `> 0` | `true` | `true` | `false` | `false` | `42% 215k/512k` |
+| `compacted_estimated` | `est > 0` | `> 0` | `true` | `true` | `false` | `true` | `~12% ~61.4k/512k` |
+| `compacted_unknown` | `0`（估算存于 `CompactionEstimatedUsed`） | `0` | `false` | `false` | `true` | `true` | `?`（隐藏压缩前陈旧 `%`） |
+| `stdin_pct_only` | `0`（原始已知用量保留于 `ObservedUsed`） | `0` | `false` | `true` | `true` | `false` | `61%`（纯 `%`） |
+| `degraded` | `0` | `0` 或 `effLimit`（仅 Pi/Claude 压缩后已知窗） | 按需 | `false` | `true` | `false` | `?` 或 `? ?/183.6k` |
 
-1. **目标表与列（经 Page 1 `sqlite_schema` 动态解析 `CREATE TABLE` 映射列位，识别 `INTEGER PRIMARY KEY` 绑定至 cell `rowid`）**：
-   - `gen_metadata`：`idx`（整型主键）、`data`（BLOB，单行超 `16 MiB` 跳过）；增量扫描时 `COUNT(*) >= cachedCount` 查 `idx >= maxCachedIdx`（重读尾行防原地更新），否则全扫。
-   - `steps`：`idx`（整型主键）、`step_type`（`15=PLANNER`, `23=CHECKPOINT`）、`status`（`3=DONE`, `6=CANCELED`）、`step_payload`（BLOB）。
-2. **Protobuf 线格式精确字段表（上限 `16 MiB`、varint `<= 10` 字节、递归深度 `<= 32`、拒绝 wire type `3/4` 或 `>5`）**：
-   - **`gen_metadata.data` 外层消息**：
-     - `1` (`wt=2`, `ChatModel`，缺失或空则整行跳过)：跳过 `1.1/1.2/1.8/1.10/1.16` 重载荷；`1.3` (`wt=0` varint `modelEnum`)；`1.4` (`wt=2` `Usage`：`2=in` 未缓存输入, `3=out` 含推理总输出, `4=cw` 缓存写, `5=cr` 缓存读, `9=think` 推理子集, `10=resp`，全 `wt=0`)；`1.9` (`wt=2`) → `1.9.10` (`wt=2` `CtxWindow`：`1=ctxUsed` `wt=0`, `2=truncationReason` `wt=0`, `3=TokenBreakdown` `wt=2` 仅 `idx==maxIdx` 解码, `4=ctxMax` `wt=0`)；`1.11` (`wt=2` `Duration` `ttft`：`1=seconds` `wt=0`, `2=nanos` `wt=0`)；`1.12` (`wt=2` `Duration` `stream`：同 `1.11`)；`1.14` (`wt=0` `retries`)；`1.17` (`wt=2` repeated `RetryInfo`：`2` `Usage` 读 `3=out`，若 `nonZeroOutAttempts >= 2` 置 `quarantinedRate=true`，仅隔离吞吐率、不排除上下文与 TTFT；`3` UTF-8 `errorText` 仅内存检查不落盘)；`1.19` (`wt=2` UTF-8 `responseModel`)；`1.20` (`wt=2` repeated `KeyValue` `1=key, 2=value`：解析 `last_step_index` 为整型 `stepIdx` 及 `model_enum` 备选)；`1.21` (`wt=2` UTF-8 `displayName`)。
-     - 外层 `2`（`wt=2` packed varint 或 `wt=0` repeated varint）：`step_indices` → 取最小值 `minStepIdx`（**不读 `1.18`**）。
-     - 外层 `3`（`wt=2` `PlannerConfig`，仅 `idx==maxIdx` 解码）：`3.1` (`wt=0` varint `planModelEnum`)、`3.60` (`wt=2`) → `3.60.1` (`wt=0` varint `execModelEnum`)（**均为 varint 枚举，非字符串**）。
-     - 外层 `5`（`wt=2` UTF-8 `generationError`）：非空且包含 `"cancel"` 或 `"abort"`（大小写不敏感）时置 `canceled=true`（不计入 `avgTps`，不落盘原文本）。
-   - **`TokenBreakdown`（`1.9.10.3`）**：repeated `1` (`wt=2` `TokenGroup`：`1=name` UTF-8, `2=tokenType` `wt=0` `1=system, 2=tools, 3=rules, 4=mcp, 5=skills, 6=subagents, 7=messages, 8=workflows, 9=plugins, 10=flows`；`0` 按 `name` 映射含 `"Legacy workflows"->"workflows"`，未知归 `system`；`4=numTokens` `wt=0`；`5` repeated `ChildTokenGroup`：`1=childName` UTF-8, `3=childTokens` `wt=0`)。顶层为 `Tools(2)` 时累加 `strings.HasPrefix(childName, "mcp_")` 的 `mcpChildTokens`，执行 `mcpPart = min(numTokens, mcpChildTokens)`，计入 `MCP += mcpPart`、`Tools += max(0, numTokens - mcpPart)`；`FixedOverhead` 为除 `Messages` 外其余 9 项之和。
-   - **`steps.step_payload`（`step_type == 23` `CHECKPOINT`）**：外层 `30` (`wt=2`) 内提取 `30.5`（UTF-8 摘要）、全部 repeated `30.30` → `.1`（UTF-8）与全部 repeated `30.31` → `.1`（UTF-8），**将全部解码出的 UTF-8 字节长度累加求和**计算 `max(1, floor((utf8Bytes + 2) / 3))`（若三者均未解出非空文本，回退 `max(1, floor((len(step_payload) + 2) / 3))`）。
-   - **`CompactedActive` 判定与清除**：取最大 `idx` 的 `step_type == 23` 行 `ckpt`；若 `lastGenRow.stepIdx >= 0` 则当 `ckpt.idx > lastGenRow.stepIdx` 为真，否则当 `steps` 中不存在 `idx > ckpt.idx && step_type == 15 && status == 3` 的行时为真；出现后续完成 Planner 步或更高 `last_step_index` 的生成行后自动清除。
-3. **Orchestrator 双角色与非 Orchestrator 切模型检测**：
-   - Orchestrator 判定：`tail.execModelEnum > 0` OR `lastRow.modelEnum ∈ {1667, 1669}` OR `strings.HasPrefix(strings.ToLower(activeModelName), "orchestrator")`。
-   - 角色归属：`tail.execModelEnum > 0` 时 `modelEnum == execModelEnum -> "executor"`、`modelEnum == planModelEnum -> "planner"`；否则旧枚举 `1667 -> "planner"`、`1669 -> "executor"`。双角色均有正 `ctxMax` 时 `EffectiveLimit = min(plannerCtxMax, executorCtxMax)`（仅见过单角色取该角色 `ctxMax`，否则 `0`），禁用单角色 override 采纳；`ctxUsed`、`providerInputTokens`、`ActiveRole` 与 `TokenBreakdown` 始终取最新尾行（`maxIdx`）。
-   - 非 Orchestrator 切模型检测：`canonicalModelFamily` 剥离渠道前缀与括号/版本变体后缀提取模型家族（未识别时保留 `<= 512` 字节规范小写名）；当 `lastGenRow`（取 `responseModel > displayName`）的规范家族同时不等于当前活动 `state.Model.ID` 与 `state.Model.DisplayName` 的规范家族时判为 `modelSwitched = true`。
-4. **Agy DB 吞吐率与 TTFT 精确公式**：
-   - `isBurst := ttftSec > streamSec && (streamSec < 0.5 || float64(out)/streamSec > 400.0)`
-   - `isTailFlush := streamSec < 1.5 && (ttftSec+streamSec > 0) && (streamSec/(ttftSec+streamSec) < 0.06) && out >= 500`
-   - `effSec := streamSec`；若 `quarantinedRate || streamSec <= 0 || isBurst || isTailFlush` 则 `effSec = ttftSec + streamSec`；分母下限 `0.5s`（对齐 `SpeedMinEffectiveDenomMs = 500ms`）；`out <= 0` 或 `ttftSec+streamSec <= 0` 跳过。
-   - `CurrentTokSec = float64(out) / effSec`（最新有效行，`CurrentProvenance = "measured"`）；`SessionAvgTokSec` 在所有非 `canceled`、非 `quarantinedRate` 且 `out > 0` 的有效行 `count >= 2` 时取 `sum(out) / sum(effSec)`；`TTFTMs = round(ttftSec * 1000)`（最新有效行 `ttftSec > 0` 标 `"measured"`，否则 `"unavailable"`）。
-5. **Agy 对账状态机精确优先级（`BudgetMode == "autoCompact"`）**：
-   - (1) `!agyLocalDbEnabled || dbReadFailed || genCount == 0`：有合法 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 且 `hasUsed` → `override`（`used / overrideTokens`）；否则有 `HasHostUsedPct` → `stdin_pct_only`（纯 `%`，隐藏分母）；否则 → `degraded`（`?`）。
-   - (2) `genCount > 0` 且（非 Orchestrator `modelSwitched` OR `nominalWindow > 0 && sqliteCtxMax > nominalWindow`）：有 `HasHostUsedPct` → `stdin_pct_only`，否则 → `degraded`。
-   - (3) `CompactedActive == true`：`used = fixedOverhead + max(1, summaryEstimate)`（无 breakdown 时 `fixedOverhead = max(0, preIn - preCtxUsed)`）；`sqliteCtxMax > 0` → `compacted_estimated`（`Estimated=true` 标 `~`）；`sqliteCtxMax == 0` → `compacted_unknown`（`Estimated=true, HasPct=false, UsedUnknown=true`，隐藏压缩前陈旧 `HostUsedPct`）。
-   - (4) 非压缩且 `sqliteCtxMax == 0`：有 `HasHostUsedPct` → `stdin_pct_only`，否则 → `degraded`。
-   - (5) 非 Orchestrator、非压缩、有 `HasHostUsedPct` 且 `effectiveUsed = max(sqliteCtxUsed, providerInputTokens) > 0` 时执行 `/resume` 对账（`sqlitePct = min(100, effectiveUsed*100/sqliteCtxMax)`、`nominalPct = nominal>0 ? min(100, effectiveUsed*100/nominal) : -1`）：
-     - Override 采纳（`overrideTokens > 0 && overrideTokens != sqliteCtxMax`）：令 `overridePct = min(100, effectiveUsed*100/overrideTokens)`、`overrideErr = |hostPct - overridePct|`、`sqliteErr = |hostPct - sqlitePct|`；若非老主机物理窗（`!(nominalPct >= 0 && |hostPct - nominalPct| <= max(1.5, overrideErr*2))`）且 `|overridePct - sqlitePct| >= 2.0` 且 `overrideErr <= max(2.0, overridePct*0.12)` 且 `overrideErr*2.5 < sqliteErr` → `override`（`Limit = overrideTokens`, `EffectiveLimitSource = "agy_override"`）。
-     - Override 抬升/取消失配：若非老主机物理窗（`!(nominalPct >= 0 && |hostPct - nominalPct| <= max(1.0, nominalPct*0.25))`）且 `sqlitePct - hostPct >= 4.0` 且 `sqlitePct > 0 && hostPct/sqlitePct <= 0.85` → `stdin_pct_only`。
-   - (6) 其余 → `authoritative`（`Used = effectiveUsed`, `Limit = sqliteCtxMax`, `EffectiveLimitSource = "agy_db"` 或 `"agy_db_orchestrator"`, `PctSource = "derived"`）。
-6. **`agydb` 与 `transcript`/Hook 并行合并顺序无关优先级（在 `EvaluateTelemetryReadOnly` 执行）**：
-   - **Speed/TTFT**：`agydb` 产出有效速度样本（`AgyDB.Speed != nil && CurrentTokSec > 0`）时采用 `AgyDB.Speed` 且跳过 Hook 步匹配覆盖；否则回退既有 Hook 步区间匹配（`TTFTProvenance = "unavailable"`）。
-   - **Tokens & Reasoning**：`TokenStats.Reasoning` 为所有非 `canceled` DB 行 `Usage.think` 累加值（取 `max(Tokens.Reasoning, AgyDB.CumulativeReasoning)`，永不计入 `Total`）；`UncachedInput`/`CacheRead`/`CacheWrite`/`Input`/`Output`/`Total` 保留 `transcript`（含子代理）较大值，`agydb` 仅在缺失或更大时补齐。
-   - **Compactions**：`Session.Compactions = max(Session.Compactions, AgyDB.CompactionCount)`。
+**四宿主 × 双模式统一优先级总表（含 `pricing.overrides.<m>.contextWindow`）**：
+- **`physical` 模式（四宿主统一）**：`Limit = PhysicalLimit`（`override > host > model_tag > catalog > builtin`），`UsedPct` 由 `used / PhysicalLimit` 派生；`!hasUsed` 时不反推 `used`。
+- **`autoCompact` 模式**：
+  1. **Agy**：`AGY_CLI_AUTO_COMPACT_OVERRIDE`（无 DB 或 `/resume` 对账命中）> 权威 Agy DB `ctxMax`（Orchestrator 双角色 `min`）> 显式 `pricing.overrides.<m>.contextWindow`（`PhysicalLimitSource == "override"` 且 `hasUsed`）> `stdin_pct_only`（纯 `%`）> `degraded`（`?`）。
+  2. **Claude**：`DISABLE_AUTO_COMPACT`/`DISABLE_COMPACT`（`PhysicalLimit`, `"disabled"`）> `CLAUDE_CODE_AUTO_COMPACT_WINDOW`（`>=100k`，正值 `<100k` 向上钳制至 `100k`，超过 `PhysicalLimit` 时封顶于 `PhysicalLimit`）> `settings.json`（`modelSettings[model].autoCompactWindow` > `autoCompactWindow`）> 显式 `pricing.overrides.<m>.contextWindow`（无 Claude 自动压缩覆写时直接作分母并重算 `%`）> 默认窗口（`PhysicalLimit >= 1_000_000` 且未设 `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` 时候选 `400_000`，其余为 `PhysicalLimit`）；有实测 `used > 0 && hostPct > 0` 且非 `pricing.overrides` 强制覆写时，按容差 `max(1.5, pct*0.05)` 依次对账 `candidateWindow` 与 `PhysicalLimit`（命中前者标对应源，命中后者标 `"host"`，双失配降级 `stdin_pct_only`）；`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`（`1..100`）写入 `CompactTriggerTokens = min(defaultTrigger, floor(window * pct / 100))` 供 `agent-hud -p` 诊断，并在 1M 无显式窗口时将默认基准窗切回 `PhysicalLimit`。
+  3. **Pi**：`AutoCompactDisabled`（`PhysicalLimit`）> 显式 Pi `settings.json` `compaction`（`PhysicalLimit - reserveTokens`，支持显式 `0`）> 显式 `pricing.overrides.<m>.contextWindow`（无显式 Pi 配置时）> 默认 `PhysicalLimit - 16384`（若 `PhysicalLimit <= 16384` 则 `PhysicalLimit`）。
+  4. **Codex**：`config.toml` `model_auto_compact_token_limit`（有已验证原始物理窗口时钳制 `<= floor(rawPhysical * 9 / 10)`；仅有已缩减 `usable` 窗口时钳制 `<= usable`；无窗口时独立生效）> 显式 `pricing.overrides.<m>.contextWindow`（无 `config.toml` compact limit 时）> 已验证原始物理窗口的 `90%`（当来源为 `config.toml` `model_context_window`、`override` 或与报告窗口一致的原始窗口时）> 宿主已缩减 `usable_context_window`（`"host"`，绝不二次乘以 90%）。
+
+### 3. Layer 1 统一 API Token 核算不变式
+
+- 统一优先采用同一相干数据源（会话累计维度：transcript/rollout/Pi branch/Agy DB/Codex `total`，缺累计源时才用单轮 stdin），严禁拼凑不同时间作用域的独立字段最大值导致 `Total < UncachedInput + CacheRead + CacheWrite + Output`：
+  - `UncachedInput` = 不含缓存读写的未缓存输入；`CacheRead` = 缓存读；`CacheWrite` = 缓存写（`CacheRead == 0` 且 `CacheWrite > 0` 时仍须完整保留 `CacheWrite`）；`Output` = 输出（含 `Reasoning` 子集）；`Reasoning` = 推理子集（永不加进 `Total`）；`Input = UncachedInput + CacheRead + CacheWrite`；`Total >= Input + Output`；`CacheRatio` 仅从获胜相干源的 `CacheRead / Input` 计算。
+
+### 4. Agy SQLite3/WAL 流式解析、Protobuf 线格式与 `agydb` 缓存契约
+
+1. **统一目录身份钉住打开器**：对 `<convId>.db`、`-wal`、`-journal` 及 `FastChangeSignature`/`ReadFileVersionTag` 统一经 `paths.OpenPinnedRoot(convDir)` 打开（校验 `convDir` 规范路径在 `<agyCLIDir>` 下且本身非符号链接；校验叶名合法；`root.Lstat` 非符号链接常规文件 → `root.OpenFile(leaf, os.O_RDONLY, 0)` → `f.Stat()` 与 `os.SameFile` 句柄一致校验）。任何非空 `-journal` 在快速探测与最终校验阶段一律 fail-closed 拒绝（包括阻断命中旧缓存）。
+2. **WAL 逻辑提交水位、缩容与 Page 1 权威性**：
+   - 仅当有效帧的 `dbSize > 0` 时将该事务全部缓冲帧提交至 `pageOverlay`，更新 `logicalDBPages = dbSize`，**删除 `pageOverlay` 中全部 `pgno > logicalDBPages` 的过期页**，并拒绝后续越界页访问；
+   - WAL 校验支持 `0x377f0682`（小端输入字）与 `0x377f0683`（大端输入字）两种魔数，存储校验和恒大端；遇到首个 salt/checksum 失配帧立即停止并丢弃末尾未提交帧；
+   - WAL 回放完成后从**已提交的 Page 1**（`pageOverlay[1]` 优先于主库 Page 1）读取 100B DB 头与 `sqlite_schema` 根页（处理 `pageSize == 1 → 65536`、`U = pageSize - reserved >= 480`、`cellContentOffset == 0 → 65536`、1–9 字节大端 varint 与 `X/M/K` 全部 3 条本地载荷分支）。
+3. **DDL 词法解析、Rowid 别名与缺失尾列默认值**：
+   - 词法解析 `CREATE TABLE`（处理引号/反引号/方括号标识符、字符串字面量、嵌套括号、注释、换行与表级约束）；拒绝 `WITHOUT ROWID`、虚拟表、生成列与非常量表达式默认值；
+   - 严格区分 SQLite rowid 别名规则：仅精确类型 `"INTEGER"`（非 `"INT"`）配合行内 `PRIMARY KEY`（无 `DESC`）或单列表级 `PRIMARY KEY(col [ASC|DESC])` 为 rowid 别名；
+   - 记录尾列缺失时应用解析到的常量 `DEFAULT`（如 `DEFAULT 3`），无默认值时补 `NULL`；解析器通过流式回调直接输出强类型 `GenMetadataRow` / `StepRow`，全程遵守 `ctx` 取消、`200ms` 截止、累计 `128 MiB` 读字节、`32_768` 页、`100_000` 行、`16 MiB` 单 BLOB 与分配前长度校验上限。
+4. **Protobuf 线格式精确规范（参考 `ifelseboyxx/agy-hud@399a32189b` `src/collectors/{proto-wire,proto,proto-steps}.ts`，覆盖 Agy `v1.5.15–v1.5.30+`）**：
+   - 校验字段号 `1..(1<<29-1)`、varint `<= 10B`、fixed32/fixed64 边界、checked `uint64→int64`、`<= 32` 递归深度、拒绝 wire type `3/4` 或 `>5`；重复标量 last-wins、重复内嵌消息按字段合并；`Duration` 校验有符号 `seconds`/`nanos`（`|nanos| < 1e9` 且同号或零，单次耗时 `[0, 900s]`）。
+   - 字段映射：`gen_metadata.data` 外层 `1` (`ChatModel`，跳过 `1.1/1.2/1.8/1.10/1.16`；`1.3=modelEnum`；`1.4` `Usage{2=in, 3=out, 4=cw, 5=cr, 9=think, 10=resp}`；`1.9.10` `CtxWindow{1=ctxUsed, 2=truncationReason, 3=TokenBreakdown, 4=ctxMax}`；`1.11=ttft Duration`；`1.12=stream Duration`；`1.14=retries`；`1.17` repeated `RetryInfo{2.3=out, 3=errorText}` 判 `nonZeroOutAttempts>=2 → quarantinedRate`；`1.19=responseModel`；`1.20` `KeyValue{last_step_index, model_enum}`；`1.21=displayName`)、外层 `2` (`step_indices` packed/repeated varint，非 `1.18`)、外层 `3` (`PlannerConfig{3.1=planModelEnum, 3.60.1=execModelEnum}` varint)、外层 `5` (`generationError` 判 `"cancel"`/`"abort"` → `canceled`)；`TokenBreakdown` (`1.9.10.3`) 10 类枚举 + `Tools(2)` 中 `mcp_` 子组拆入 `MCP(4)`；`steps.step_payload` (`step_type=23`) `30.5` + 全部 `30.30.1` + 全部 `30.31.1` UTF-8 字节数总和 → `max(1, floor((utf8Bytes+2)/3))`（均空回退 `payloadLen`）。
+   - **尾行与跳过规则**：区分 `PhysicalRowCount`/`MaxSQLIdx` 与 `UsableGenCount`/`LatestUsableGenIdx`；若最大 SQL 索引行因超 `16 MiB` 或空 `ChatModel` 被跳过，向前取最近一条可用生成行作为尾行解码 `TokenBreakdown` 与 `PlannerConfig`。
+   - **`CompactedActive` 精确判定**：仅认非取消/非失败的 `CHECKPOINT`（`step_type == 23 && status ∈ {0, 3}`）；取最大 `idx` 有效 checkpoint `ckpt`，`CompactedActive = (ckpt != nil) && !(lastUsableGen.stepIdx > ckpt.idx) && !hasCompletedPostPlanner(steps, ckpt.idx)`（后续完成 `PLANNER` 步 `step_type==15 && status==3` 或更高 `last_step_index` 的生成行均可独立清除压缩态）。
+   - **Orchestrator 切出检测**：仅当当前活动模型仍为 Orchestrator（或与尾行 `planModelEnum`/`execModelEnum` 兼容且活动模型未切往非 Orchestrator 模型家族）时维持 Orchestrator 模式；从 Orchestrator 切往普通单模型时按模型切换降级为 `stdin_pct_only`。
+   - **吞吐率与 TTFT 独立准入谓词**：`CurrentTokSec` 仅取最新 `!canceled && out > 0 && (ttft+stream) ∈ (0, 900s]` 行（`isBurst` / `isTailFlush` / `quarantinedRate` 改用 `ttft+stream` 分母，下限 `0.5s`）；`SessionAvgTokSec` 仅聚合 `!canceled && !quarantinedRate` 有效行且需 `>= 2` 行；`TTFTMs` 仅取最新 `!canceled && ttft ∈ (0, 900s]` 行（`"measured"`）；`CumulativeReasoning` 仅累加 `!canceled` 行的 `Usage.think`。
+5. **可证明连续性增量缓存、锁控发布与双文件 SWR 穿透**：
+   - `DBVersionIdentity` 绑定 `(dbDevIno, dbHeader100, journalAbsentOrEmpty, walDevIno, walSalt1, walSalt2, maxCommittedFrame, committedDBPages, lastCommitChecksumS0, lastCommitChecksumS1)`；
+   - `agydbCacheState` 保存 `SchemaCookie`、`DBIdentity`、`MainDBSnap`（主库 dev/ino/size/mtime/header100）、`HistoricalPages`（缓存中 `idx < MaxSQLIdx` 历史行读取过的全部叶页与溢出页号集合）、`PhysicalRowCount`、`MinSQLIdx`、`MaxSQLIdx` 及有界数值行摘要映射 `RowsByIdx`（重读尾行直接替换旧项，汇总指标每次由 `RowsByIdx` 重算零漂移）；**仅当可证明历史行未被原位改写**——即 `MainDBSnap` 与 `SchemaCookie` 不变、当前 WAL `pageOverlay` 页号集合与 `HistoricalPages` 完全不相交、且 `liveCount >= cachedCount && liveMinIdx == cachedMinIdx && liveCount - cachedCount <= 64` 时——允许增量扫 `idx >= maxCachedIdx`（仍始终扫 `steps` 变更）；凡主库变动（如 checkpoint）、任一历史页被 WAL 覆写（如 row 1 原位更新）或行数/最小索引漂移，一律自动执行有界全扫，保证增量结果与全新全扫数学等价；
+   - 经 `port.LockedCacheStore.WithEntryLock("agydb", key, ...)` 校验水位单调后原子写盘（防并发旧扫描覆写新扫描）；`FileCache.PruneOlderThan` 对 `"agydb"` 同步执行锁内复验；`SWRCoordinator` 仅发布与验证扫描绑定的 `ScanChangeSig`。
 
 ## ADDED Requirements
 
-### Requirement: `context.budgetMode` 与 `behavior.agyLocalDb` 配置契约及单调安全门控
+### Requirement: `context.budgetMode` 与 `behavior.agyLocalDb` 配置契约、AST 防空与全链路单调隐私门控
 
-The configuration system SHALL support `context.budgetMode` (`"autoCompact"` default or `"physical"`, overridable at global, workspace `.agent-hud.jsonc`, and `hostOverrides.<host>`) and `behavior.agyLocalDb` (boolean, default `true`, overridable at global and `hostOverrides.<host>`, strictly monotonic-tightening only in workspace `.agent-hud.jsonc` with `config.SecurityWarning` on blocked relaxation, and fail-closed `false` on any config `loadErr != nil`), exposed consistently across JSON Schema, `ConfigService.Get` defaults, `config get/set/unset`, and `config apply --patch-json/--patch-stdin`.
+The configuration and policy system SHALL support `context.budgetMode` (`"autoCompact"` default or `"physical"`, overridable at global, workspace `.agent-hud.jsonc`, and `hostOverrides.<host>`, reflected in CLI `preview` and TUI Studio) and `behavior.agyLocalDb` (boolean, default `true`), reject JSONC `null`/empty/non-matching types in raw AST validation before decoding, enforce a single authoritative `config.ResolveEffectiveAgyLocalDb` policy independent of display flattening (denying whenever any of global root, global host, workspace root, workspace host is `false`, or `loadErr != nil`, or IPC untrusted `ConfigPath`, or mid-render config reload revokes/fails), record `config.SecurityWarning` on blocked workspace relaxation, and expose defaults in `ConfigService.Get`, `config get/set/unset`, `config apply --patch-json/--patch-stdin`, and both profile levels of `schemas/config.schema.json`.
 
-#### Scenario: 配置读写、校验、工作区防放宽与配置损坏 Fail-Closed
+#### Scenario: 配置读写、JSONC `null` 拒绝、工作区根禁读压制全局 host、IPC 与中途撤权 Fail-Closed
 
-- **GIVEN** 全局配置设置了 `behavior.agyLocalDb = false` 且未设置 `context.budgetMode`
-- **WHEN** 依次执行：(a) `config get context.budgetMode` 与 `config get behavior.agyLocalDb`；(b) 工作区 `.agent-hud.jsonc` 声明 `{"context":{"budgetMode":"physical"},"behavior":{"agyLocalDb":true}}` 并执行配置合并；(c) 全局或工作区配置解析损坏（触发 `loadErr != nil`）；(d) 执行 `config set context.budgetMode=invalid`
-- **THEN** (a) 分别返回 `"autoCompact"` 与 `"false"`；(b) 合并后生效 `context.budgetMode == "physical"`，但 `behavior.agyLocalDb` 保持 `false` 并记录 `config.SecurityWarning`；(c) 加载异常时 fail-closed 强制 `AgyLocalDbEnabled() == false`；(d) 返回非零校验错误
+- **GIVEN** (a) 全局设 `behavior.agyLocalDb = false`；(b) 全局 `hostOverrides.agy.behavior.agyLocalDb = true` 而工作区根设 `behavior.agyLocalDb = false`；(c) 配置文件含 `{"behavior":{"agyLocalDb":null}}` 或 `{"context":{"budgetMode":null}}`；(d) Daemon IPC 传入不含 `agyLocalDb` 的非默认 `ConfigPath`；(e) 渲染采集后通过 `SetTestAfterCollectHook` 将磁盘配置改为 `behavior.agyLocalDb = false` 或损坏 JSONC
+- **WHEN** 分别执行配置加载、合并、CLI `config get/set/unset/apply`、Daemon 渲染与中途重载渲染
+- **THEN** (a) `config get` 默认返回 `"autoCompact"` / `"true"`，工作区试图放宽 `false → true` 被忽略并记 `config.SecurityWarning`；(b) 权威裁决返回 `false`（不被全局 host `true` 覆盖）；(c) AST 校验直接报错并 fail-closed 关闭 DB 采集；(d) IPC 强制 `agyLocalDbAllowed = false`；(e) 重载后立即丢弃已采 `state.AgyDB` 且不发布延迟 SWR/缓存
 
-### Requirement: 零依赖纯 Go Zero-Mutation 只读 SQLite3 B-tree 与 WAL 帧解析
+### Requirement: 零依赖纯 Go 身份钉住 Zero-Mutation 只读 SQLite3 B-tree 与 WAL 流式解析
 
-When reading Agy `<agyCLIDir>/conversations/<convId>.db`, the pure-Go read-only SQLite reader SHALL verify symlink-free regular-file containment inside `<agyCLIDir>/conversations/` (using `O_RDONLY | O_NOFOLLOW` + `fstat` dev/ino match on POSIX, and `Lstat` reparse-point check + `EvalSymlinks` root containment on Windows), apply committed WAL frames validated by header salt and cumulative checksum (stopping at the first invalid frame and discarding uncommitted trailing frames), traverse standard rowid Table B-trees with overflow chains via Page 1 `sqlite_schema` column mapping to read `gen_metadata` and `steps`, verify pre/post file version snapshots across `.db` and `-wal` (retrying up to 4 times within 200ms and 128 MiB cap), use joint `.db` + `-wal` change signatures for SWR stale bypass, and NEVER create or modify `-shm`, `-wal`, `-journal`, or `/tmp` copies.
+When reading Agy `<agyCLIDir>/conversations/<convId>.db`, the pure-Go read-only SQLite reader SHALL open `.db`, `-wal`, and `-journal` exclusively through a single containment-preserving opener backed by `paths.OpenPinnedRoot` (verifying non-symlink directory ancestry, validated single-segment leaf name, and post-open `os.SameFile` handle identity on POSIX and Windows), fail closed on any non-empty `-journal` (including blocking cache reuse), apply committed WAL frames validated by `0x377f0682`/`0x377f0683` endianness-aware checksum and salt (evicting overlay pages above committed `dbSize` on shrink and re-parsing Page 1 from the committed view), lexically parse `sqlite_schema` DDL with exact SQLite `INTEGER PRIMARY KEY` alias rules and literal `DEFAULT` values for missing trailing columns, stream rows under shared `context.Context` / `200ms` / `128 MiB` / page / allocation bounds, verify pre/post logical WAL commit identity (retrying up to 4 times), and NEVER create or modify `-shm`, `-wal`, `-journal`, or `/tmp` copies.
 
-#### Scenario: 真实 `sqlite3` WAL 叠加、WAL reset、未提交尾帧、SWR WAL 穿透与大 BLOB Overflow 差分一致
+#### Scenario: 真实 `sqlite3` WAL 叠加、缩容防复活、复写旧帧、列默认值与多主键形式差分一致
 
-- **GIVEN** 使用系统 `sqlite3` CLI 创建启用 `PRAGMA journal_mode=WAL` 的真实数据库，包含 `gen_metadata` 与 `steps` 表，写入多级 Table B-tree 记录、`> 64 KiB` 跨多页 overflow BLOB、经历一次 WAL checkpoint + WAL reset（新 salt 覆盖旧帧头部且残留历史帧尾部），以及末尾一组未提交事务帧（`dbSize == 0`）；随后在 `.db` mtime 不变的情况下仅向 `-wal` 追加一条新已提交行
-- **WHEN** 先后通过纯 Go 只读解析器及 `SWRCoordinator` 读取该数据库，并比对宿主目录文件列表与 mtime/inode
-- **THEN** 首次解析出的 `gen_metadata` 与 `steps` 行数、rowid 与 BLOB 字节与真实 `sqlite3` 查询结果逐字节一致（自动忽略旧 salt 残留与未提交尾帧）；追加 WAL 后 `SWRCoordinator` 立即穿透陈旧缓存读到新增行；全过程宿主目录未新建或修改任何 `-shm`/`-wal` 文件、未在 `/tmp` 生成数据库副本
+- **GIVEN** 保持受控活跃 `sqlite3` 连接（`PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0`）创建包含 `gen_metadata` 与 `steps` 的真实数据库，分别覆盖：(a) 多级 B-tree、Page 1 100B 偏移、reserved 字节、9 字节 varint、3 条本地/overflow 分支与 `> 64 KiB` 多页 BLOB；(b) 分别验证有效未提交尾帧（`dbSize==0`）、旧 salt 残留尾帧、校验和损坏帧、以及保持物理大小与物理尾部不变的 WAL 内部页复写（recycled WAL）；(c) 事务缩容后再增长（验证已删页不复活）及仅在 WAL 中建表初始化 Page 1；(d) `ALTER TABLE steps ADD COLUMN status INTEGER DEFAULT 3` 缺失尾列；(e) `INTEGER PRIMARY KEY`、`INT PRIMARY KEY`、`INTEGER PRIMARY KEY DESC` 与 `INTEGER, PRIMARY KEY(idx DESC)` 四种主键定义与重排列顺序
+- **WHEN** 在不关闭活跃连接的情况下执行纯 Go 只读流式扫描并与真实 `sqlite3` 查询结果逐行比对，同时检测扫描前后目录文件列表与 mtime/inode
+- **THEN** 全部场景结果与真实 `sqlite3` 逐字节一致（recycled WAL 准确识别最新逻辑提交水位、`status` 补默认 `3`、四种主键行号精确匹配），宿主目录零新增/修改 `-shm`/`-wal`/`-journal`，`/tmp` 零副本
 
-#### Scenario: 并发撕裂重试与非常规格式及符号链接逃逸 Fail-Closed 降级
+#### Scenario: 祖先/叶符号链接逃逸、非空 `-journal`、冷门格式、并发撕裂与上下文取消 Fail-Closed
 
-- **GIVEN** 分别构造：(a) 指向 `<agyCLIDir>/conversations/` 外部的符号链接 `.db` 或 `-wal`；(b) `WITHOUT ROWID` 表；(c) 存在非空 `-journal` 热日志的 rollback 模式数据库；(d) 扫描期间通过钩子模拟文件 mtime/尾字节连续 4 次变更
-- **WHEN** 执行 `agydb` 采集器读取
-- **THEN** 四种情况均返回降级/错误而不崩溃、不读取越界或撕裂数据，且 `RenderService` 静默降级至现有 `stdin + transcript.jsonl` 并返回退出码 `0`
+- **GIVEN** 分别构造：(a) 指向外部的叶符号链接 `.db`/`-wal`、祖先目录符号链接重定向与目录替换；(b) `WITHOUT ROWID` 表、生成列与非常量默认值；(c) 非空 `-journal`（含首次扫描与缓存命中前新出现 `-journal`）；(d) 扫描期间 4 次并发修改撕裂与已取消 `context.Context`
+- **WHEN** 执行 `agydb` 扫描与 `RenderService`
+- **THEN** 全部 fail-closed 返回受控降级，绝不越界读取、不复用被 `-journal` 污染的旧缓存、不在 `ctx` 取消后继续分配或扫描，`RenderService` 静默降级至现有 `stdin + transcript.jsonl` 并返回退出码 `0`
 
-### Requirement: Agy Protobuf 对话指标、Orchestrator 双角色、压缩估算、10 类 Breakdown 与原生 TTFT/吞吐采集
+### Requirement: Agy Protobuf 对话指标、Orchestrator 双角色、压缩估算、10 类 Breakdown、原生 TTFT/吞吐与锁控连续缓存
 
-When `agydb` decodes `gen_metadata.data` and `steps.step_payload` per Section 3 of Key Interfaces & Data Contracts using the zero-dependency Protobuf wire decoder, it SHALL extract Orchestrator dual-role limits (`min(planner, executor)` with latest tail row for `ctxUsed`/`ActiveRole`/`TokenBreakdown`), post-compaction `~` usage (`fixedOverhead + max(1, floor((utf8Bytes + 2) / 3))`), 10-category `TokenBreakdown` (`mcp_` child splitting from `Tools` into `MCP`), cumulative `Reasoning` (`1.4.9`), and native measured TTFT and buffered/tail-flush/quarantine-guarded throughput; persist only numeric/sanitized metadata into managed `FileCache` bucket `"agydb"` (registered in `managedCacheBuckets`) keyed by `versionTag` without ever persisting summary plaintext or raw error text; and fall back to Hook step-range speed whenever DB yields no valid speed samples or is disabled.
+When `agydb` decodes `gen_metadata.data` and `steps.step_payload` using the zero-dependency Protobuf wire decoder (implementing `port.Collector`, `port.StatusCollector`, `port.CacheScopedCollector`, and `port.ChangeSignatureCollector`), it SHALL enforce full wire/merging/signed-Duration validation, fall back to the latest usable generation row if `MaxSQLIdx` is skipped, independently clear `CompactedActive` on either a subsequent completed `PLANNER` step (`step_type==15 && status==3`) or an advanced generation `stepIdx`, detect Orchestrator-to-ordinary switches, exclude canceled rows from `CurrentTokSec`/`SessionAvgTokSec`/`TTFTMs`/`CumulativeReasoning`, isolate `RetryInfo` (`nonZeroOutAttempts >= 2`) only from throughput, persist only bounded numeric/sanitized summaries via `LockedCacheStore.WithEntryLock("agydb", ...)` with provable continuity and reread replacement (falling back to bounded full rescan on unchanged-count rewrites or schema changes, and locked pruning in `FileCache`), isolate SWR by canonical `(convRoot, convId)` with validated-scan `ScanChangeSig` publication, and fall back to Hook step-range speed whenever DB is disabled or yields no eligible speed sample.
 
-#### Scenario: Agy 正常会话、Orchestrator 双角色与 10 类 TokenBreakdown 拆分
+#### Scenario: 独立二进制夹具验证 Agy 正常/Orchestrator/10 类 MCP 拆分/取消隔离/跳过尾行与锁控增量等价
 
-- **GIVEN** 构造合法 Agy SQLite DB：包含 `planner`（`modelEnum=1667`, `ctxMax=512_000`, `ctxUsed=180_000`, `in=190_000, cr=10_000, cw=0, out=1200, think=300`, `ttft=1.2s, stream=4.0s`）与 `executor`（`modelEnum=1669`, `ctxMax=480_000`, `ctxUsed=200_000`, `in=180_000, cr=40_000, cw=5_000, out=900, think=200`, `ttft=0.8s, stream=3.0s`），尾行含 `TokenBreakdown`（`Tools=30_000` 内含子组 `mcp_github=12_000`、`System=15_000`、`Messages=155_000`）且 `3.1=1667, 3.60.1=1669`
-- **WHEN** 在默认 `context.budgetMode = "autoCompact"` 下执行渲染与 `agent-hud -p --json`
-- **THEN** `Context.Limit == 480_000`（`EffectiveLimitSource == "agy_db_orchestrator"`）、`Context.Used == 225_000`（`max(200_000, 180_000+40_000+5_000)`）、`Tokens.Reasoning == 500`、`TokenBreakdown.Tools == 18_000` 且 `TokenBreakdown.MCP == 12_000`、`Speed.TTFTMs == 800`（`"measured"`）、`Speed.CurrentTokSec == 300`（`"measured"`），且 `agydb` 缓存文件不含任何摘要正文或原始错误明文
+- **GIVEN** 预置独立构造并脱敏的 Agy 二进制 Protobuf 测试夹具（参考 `agy-hud@399a32189b`）：涵盖 `planner(1667, 512k)` + `executor(1669, 480k)`、`Tools=30k` 含 `mcp_github=12k`、`isBurst`/`isTailFlush`、`RetryInfo` 双非零重试、`canceled` 尾行、以及超限被跳过的最大 `idx` 尾行
+- **WHEN** 通过 `agydb.Collector` 采集、执行不变行数原位改写/尾行更新/删除重建，并与全新全量扫描结果及 Hook 步匹配回退比对
+- **THEN** 产出精确 `Limit=480_000`、`Used=225_000`、`Tools=18_000`/`MCP=12_000`、`TTFTMs=800 ("measured")`、`CurrentTokSec=300`；`canceled` 行不覆盖 Hook 回退；`RetryInfo` 仅隔离吞吐并保留上下文/TTFT；跳过损坏尾行时正确回退最近可用行；增量与全扫结果逐字段等价；`agydb` 缓存无摘要/错误明文且锁内防并发旧写覆盖
 
-#### Scenario: Agy `CHECKPOINT` 压缩后估算、`versionTag` 缓存命中与后续 Planner 清除压缩态
+#### Scenario: Agy `CHECKPOINT` 独立清除、总字节求和公式与同 CWD 多会话 SWR 隔离
 
-- **GIVEN** 上述 DB 新增 `steps`（`step_type=23`, `idx > lastRow.stepIdx`），`step_payload` `30.5` 含 9,000 字节 UTF-8 摘要（无后续 `step_type=15, status=3`），前序尾行 9 项固定分项合计 `45_000`；随后再追加一条新完成 `PLANNER` 步与新 `gen_metadata` 行
-- **WHEN** 压缩后首次渲染、未修改 DB 二次渲染、以及新 `PLANNER` 步后第三次渲染
-- **THEN** 首次产出 `CompactedActive == true`、`Context.Estimated == true`、`Context.Used == 48_000` 并带 `~` 前缀；二次命中 `versionTag` 缓存（DB 页读取次数为 `0` 且缓存无摘要明文）；第三次 `CompactedActive == false` 且 `Context.Estimated == false`
+- **GIVEN** DB 含有效 `CHECKPOINT`（`step_type=23, status=3`，`30.5`=6,000B、`30.30.1`=2,000B、`30.31.1`=1,000B，总计 9,000B），前序 9 项固定分项 45,000；同 CWD 下并发运行 `conv-A` 与 `conv-B`（各自仅追加 `-wal`）
+- **WHEN** 依次执行：(a) 压缩后首次渲染；(b) 仅在 `steps` 追加已完成 `PLANNER` 步（不新增 `gen_metadata` 行）后二次渲染；(c) 同 CWD 下交替渲染 `conv-A` 与 `conv-B` 并验证 WAL 追加即时穿透
+- **THEN** (a) `CompactedActive == true`、`Used == 48_000`（`45_000 + floor((9000+2)/3)`）标 `~`；(b) 仅 `steps` 新增完成 `PLANNER` 步即清除 `CompactedActive == false`；(c) `conv-A` 与 `conv-B` 互不串用 SWR 缓存且 WAL 追加立即生效
 
-#### Scenario: Agy 缓冲突发隔离吞吐率，禁用 DB 或无有效速度样本时回退 Hook 步匹配
+### Requirement: `AGY_CLI_AUTO_COMPACT_OVERRIDE` 精确大整数解析与统一上下文预算对账
 
-- **GIVEN** (a) Agy DB 最新行含 `out=800, ttft=3.0s, stream=0.2s`（触发 `isBurst`）；(b) `behavior.agyLocalDb = false` 或 DB 全为 `canceled`/无输出行，且存在有效 Hook `PreInvocation`/`PostInvocation` 与 `transcript.jsonl` `PLANNER_RESPONSE`
-- **WHEN** 分别执行遥测评估
-- **THEN** (a) 吞吐率使用整轮耗时 `800 / (3.0 + 0.2) = 250 tok/s`，`TTFTMs == 3000`；(b) 速度回退既有 Hook 步区间匹配且 `TTFTProvenance == "unavailable"`（当 `behavior.agyLocalDb == false` 时 `agydb` 零磁盘读取）
+When reconciling Agy context budget in `autoCompact` mode, the domain reconciler SHALL parse `AGY_CLI_AUTO_COMPACT_OVERRIDE` via exact `math/big.Int` decimal floor arithmetic (rejecting control characters, lengths `> 32`, and out-of-range values without clamping), execute the unified precedence table (including `pricing.overrides.<m>.contextWindow` when no DB/env override exists, `behavior.agyLocalDb = false` -> `stdin_pct_only` pure `%` without post-reconciliation fallback restoring `1M`, cold start, Orchestrator-to-ordinary & ordinary-to-ordinary model switches, `ctxMax > nominalWindow`, `/resume` override adoption and override-lift mismatch), and NEVER substitute `nominalWindow` as `EffectiveLimit` or fabricate `used = pct * limit`.
 
-### Requirement: `AGY_CLI_AUTO_COMPACT_OVERRIDE` 精确大整数解析与上下文预算对账状态机
-
-When reconciling Agy context budget in `autoCompact` mode, the domain reconciler SHALL parse `AGY_CLI_AUTO_COMPACT_OVERRIDE` via exact `math/big.Int` decimal floor arithmetic (rejecting control characters, lengths `> 32`, and out-of-range values without clamping), execute the 6-step priority reconciliation table defined in Section 3 (including `behavior.agyLocalDb = false` -> `stdin_pct_only` pure `%`, cold start, non-Orchestrator model family switch, `ctxMax > nominalWindow`, `/resume` override adoption and override-lift mismatch), and NEVER substitute `nominalWindow` as `EffectiveLimit` or fabricate `used = pct * limit`.
-
-#### Scenario: `AGY_CLI_AUTO_COMPACT_OVERRIDE` 精确取整、越界拒绝、无 DB 降级与切模型纯 `%`
+#### Scenario: `AGY_CLI_AUTO_COMPACT_OVERRIDE` 精确取整、无 DB 降级不被后置兜底破坏、切出 Orchestrator 与显式模型覆写
 
 - **GIVEN** 名义物理窗口 `nominal = 1_048_576`
-- **WHEN** 分别测试：(a) `AGY_CLI_AUTO_COMPACT_OVERRIDE="75.5%"`、`"0.5m"`、`"800K"`；(b) `"105%"`、`"2000000"`、`"0%"`、`"80%\n"`；(c) `behavior.agyLocalDb = false` 无 override，stdin 含 `current_usage=289_400, context_window_size=1_048_576, used_percentage=61`；(d) `behavior.agyLocalDb = false` 但设 `AGY_CLI_AUTO_COMPACT_OVERRIDE="800K"` 且 stdin 含 `current_usage=200_000`；(e) DB 上一行为 `gemini-4`（`ctxMax=512_000`）而当前活动模型切换为 `claude-opus` 且 stdin 给 `used_percentage=22`
-- **THEN** (a) 分别解析为 `791_674` (`"75.5%"`)、`500_000` (`"0.5M"`)、`800_000` (`"800K"`)；(b) 全部拒绝返回 `ok=false`；(c) 进入 `stdin_pct_only` 渲染纯 `61%`（隐藏 `/1M`，`ContextDiagnostics.PhysicalLimit == 1_048_576`）；(d) 进入 `override` 渲染 `25% 200k/800k`；(e) 进入 `stdin_pct_only` 渲染纯 `22%`
+- **WHEN** 分别测试：(a) `"75.5%"`、`"0.5m"`、`" 800K "` 与非法 `"105%"`/`"2000000"`/`"0%"`/`"80%\n"`；(b) `behavior.agyLocalDb = false` 无 override，stdin 含 `current_usage=289_400, context_window_size=1_048_576, used_percentage=61`；(c) 同 (b) 但设置 `pricing.overrides.*.contextWindow = 256_000`（`cost.enabled = false`）；(d) 从 Orchestrator 切往普通模型 `claude-opus` 且 stdin 给 `used_percentage = 22`
+- **THEN** (a) 分别解析为 `791_674`/`500_000`/`800_000` 与全部拒绝；(b) 完整端到端渲染后最终状态栏严格输出纯 `61%`（不被后置兜底还原 `/1M`，`ObservedUsed == 289_400` 与 `PhysicalLimit == 1_048_576` 保留于诊断）；(c) 显式模型覆写生效使用 `256_000`；(d) 识别切出 Orchestrator 降级为纯 `22%`
 
-### Requirement: 四端统一 `agent-hud -p` 上下文诊断、分层 Token Breakdown 与 `--plain` 完整对齐
+### Requirement: 四端统一 `agent-hud -p` 上下文诊断、双向无损重投影、非放宽隐私门控与 `--plain` 完整对齐
 
-When `agent-hud -p` / `inspect` renders a session in TUI, `--plain`, or `--json` mode, `InspectService` SHALL resolve `effProfile` (with fail-closed `behavior.agyLocalDb` gating) before running read-only `supplementState`, preserve snapshot-captured `ContextDiagnostics` (`OverrideRaw`, `AutoCompactDisabled`, `Orchestrator`, `TokenBreakdown`) when standalone inspect lacks original host env vars while re-projecting if `context.budgetMode` changed or fresh read-only probes arrived, and display without any disk writes: (1) context budget reconciliation summary; (2) Layer 1 unified API token breakdown across all 4 hosts (`total`, `uncachedInput`, `cacheRead`, `cacheWrite`, `output`, `reasoning` subset when `> 0`, cache hit rate); (3) Layer 2 Agy DB 10-category `TokenBreakdown` when present; and (4) `Tokens` and `MCP` sections in `--plain` parity with TUI, with all strings redacted via `RedactExternalDTO` and all new UI labels synchronized across all 5 locale catalogs (`en`, `zh-CN`, `zh-TW`, `ja`, `ko`).
+When `agent-hud -p` / `inspect` renders a session in TUI, `--plain`, or `--json` mode, `InspectService` SHALL resolve configuration and enforce the non-relaxing `SessionSnapshot` privacy latches (`AgyLocalDbDenied`, `ExplicitConfigUsed`, verified-CWD `WorkspaceConfigMayApply`) BEFORE running read-only `supplementState` or any `ChangeSignature` probe, preserve and reproject `ContextDiagnostics` cleanly in both `autoCompact ↔ physical` directions from sanitized `ContextSourceEvidence` without requiring original host env vars, allow newer real rollout observations to replace stale non-zero Codex estimates during live inspect, and display without any disk writes: (1) context budget reconciliation summary (incl. optional `CompactTriggerTokens`); (2) coherent Layer 1 API token breakdown across all 4 hosts (`total`, `uncachedInput`, `cacheRead`, `cacheWrite`, `output`, `reasoning` subset, cache hit rate); (3) Layer 2 Agy DB 10-category `TokenBreakdown`; and (4) `Tokens` and `MCP` in `--plain` parity with TUI, with all strings redacted via `RedactExternalDTO` and all new UI labels synchronized across all 5 locale catalogs (`en`, `zh-CN`, `zh-TW`, `ja`, `ko`).
 
-#### Scenario: `agent-hud -p` 零写盘、保留快照诊断、门控 `agyLocalDb=false`、脱敏与 5 语键对齐
+#### Scenario: `agent-hud -p` 非放宽隐私门控、无 env 双向模式重投影、Codex 估算被新实测替换与 5 语对齐
 
-- **GIVEN** 存在已落盘且含 `ContextDiagnostics`（Agy 10 类 `TokenBreakdown` + Orchestrator 双角色 + 含凭据样式 `OverrideRaw`）的 `SessionSnapshot`，以及含 `reasoning` 与 `MCP` 的 Codex/Pi 快照；独立终端无原宿主环境变量
-- **WHEN** 分别在 `behavior.agyLocalDb = true` 与 `behavior.agyLocalDb = false` 下运行 `agent-hud -p --plain`、`--json` 与 TUI `InspectModel`（底层 `ReadOnlyCacheStore`），并校验 5 语词典键集合
-- **THEN** 全程零文件写入；`behavior.agyLocalDb = false` 时 `agydb` 零磁盘读取；快照里的 `TokenBreakdown`、`Orchestrator` 与 `OverrideRaw` 不被无 env 的重算抹除且经 `RedactExternalDTO` 全量脱敏；`--plain` 与 TUI 均完整展示上下文预算对账、`Tokens`（含 `uncached` 与 `reasoning` 子集）、Agy 10 类 `TokenBreakdown` 与 `MCP`；5 语词典键集合完全一致
+- **GIVEN** (a) 使用 `--config`（含 `agyLocalDb=false`）生成的快照，以及 CWD 脱敏且 HMAC 验签失败的工作区禁读快照；(b) 含完整 `ContextSourceEvidence`（Agy 10 类 `TokenBreakdown` + Orchestrator + 含敏感样式 `OverrideRaw`）的快照与 Pi `reserveTokens` 快照；(c) 记录了 Codex `Estimated=true, Used=42_000` 的快照，随后 rollout 追加了真实 `input_tokens=55_000` 轮次（中间无新渲染）
+- **WHEN** 在无原宿主环境变量的独立终端下分别运行 `agent-hud -p --plain`、`--json` 与 TUI `InspectModel`（含切换 `context.budgetMode` `autoCompact ↔ physical`），并校验 5 语词典键
+- **THEN** 全程零写盘；(a) 两种受限快照均零调用 `agydb` 采集与签名探测；(b) 无 env 环境下两个方向重投影均准确恢复有效/物理分母，且 `OverrideRaw` 经 `RedactExternalDTO` 全量脱敏；(c) 实时 Inspect 用真实 `55_000`（`Estimated=false`）替换旧估算 `42_000`；`--plain` 与 TUI 均完整展示对账、Layer 1/2 Token 与 `MCP`；5 语词典键一致
 
 ## MODIFIED Requirements
 
-### Requirement: 四宿主上下文窗口归一化、自动压缩对齐与禁止反推 `used`（取代 `2026-12-25-02` Agy 仅物理窗口约定并修复 Claude/Pi/Codex 语义错位）
+### Requirement: 四宿主上下文窗口归一化、自动压缩对齐、Layer 1 相干核算与模型切换清理（取代 `2026-12-25-02` Agy 仅物理窗口约定并修复四端错位）
 
-Across all four hosts (`agy`, `claude`, `pi`, `codex`) and `RenderFallback`, the context normalization and reconciliation pipeline SHALL preserve `PhysicalLimit` decoupled from `cost.enabled` (`pricing.overrides.<m>.contextWindow > host > model_tag > catalog > builtin`), preserve raw `HostUsedPct`, SHALL NEVER fabricate `Context.Used` via `used_percentage × limit` when the host omits or nulls current usage, and SHALL compute `Context.Limit` and `Context.UsedPct` according to `context.budgetMode`:
-- **显式 `pricing.overrides.<model>.contextWindow` 交互**：覆写 `PhysicalLimit`；在 `physical` 模式下直接作分母并重算百分比；在 `autoCompact` 模式下若宿主无显式自动压缩覆写配置且无权威 Agy DB `ctxMax`，优先作 `EffectiveLimit`（`EffectiveLimitSource = "override"`）并重算百分比；若存在显式宿主自动压缩覆写则以该覆写物理窗口作为 `nominalWindow` 参与计算与封顶。
-- **Claude Code**：解析 `DISABLE_AUTO_COMPACT`/`DISABLE_COMPACT`、`CLAUDE_CODE_AUTO_COMPACT_WINDOW`（`>= 100_000`，支持整数与十进制 `K`/`M`，钳制至 `<= PhysicalLimit`）> `settings.json`（`modelSettings[model].autoCompactWindow` > 顶层 `autoCompactWindow`）、`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`（`(0, 100]` 仅下调；无显式窗口且 `PhysicalLimit >= 1_000_000` 时基准窗切回 `PhysicalLimit`，否则默认 `auto` 窗在 `PhysicalLimit >= 1_000_000` 为 `400_000`、`< 1_000_000` 为 `PhysicalLimit`）。在 `autoCompact` 模式下当 `hasUsed && used > 0 && HasHostUsedPct && hostPct > 0` 时按容差 `max(1.5, pct*0.05)` 依次对账 `candidateWindow` 与 `PhysicalLimit`（命中前者标 `claude_env`/`claude_settings`/`claude_default`，命中后者标 `host`，均失配降级 `stdin_pct_only` 纯 `%`）；`used == 0` 直接采用 `candidateWindow`；`current_usage == nil && used_percentage == 0` 标 `UsedUnknown=true, HasPct=true, UsedPct=0`（输出纯 `0%` 且阻止旧 transcript 行回填覆盖显式 `0%`）；`current_usage == nil && used_percentage == nil` 维持诚实 `?`；`physical` 模式按 `used / PhysicalLimit` 派生百分比。
-- **Pi**：两端环境白名单同步放行 `PI_CODING_AGENT_DIR`；按字段级合并全局 `${PI_CODING_AGENT_DIR:-~/.pi/agent}/settings.json` 与工作区 `<cwd>/.pi/settings.json` 的 `compaction.{enabled, reserveTokens, modelOverrides}`（默认 `enabled=true, reserveTokens=16384`，支持显式 `reserveTokens: 0`）；在 `autoCompact` 模式下且 `enabled && PhysicalLimit > reserveTokens` 时以 `PhysicalLimit - reserveTokens` 为 `EffectiveLimit` 重算百分比（`enabled=false` 时回退 `PhysicalLimit`）；压缩后 `tokens == null && percent == null` 维持诚实 `?`；透传 `entry.message.usage.reasoning` 至 IPC `usage.reasoning_tokens` → `TokenStats.Reasoning`。
-- **Codex CLI**：读取 `${CODEX_HOME:-~/.codex}/config.toml` 顶层及活动 `[profiles.<profile>]` 的 `model_context_window`（优先级位于 rollout `info.model_context_window` 之后、`model_tag` 之前）与 `model_auto_compact_token_limit`；在 `autoCompact` 模式下以 `min(model_auto_compact_token_limit, floor(PhysicalLimit * 9 / 10))`（无配置时 `90%`）为 `EffectiveLimit`；rollout `token_count` 当 `last_token_usage` 的 `input_tokens == 0 && output_tokens == 0 && total_tokens > 0` 时识别为压缩后估算，回填 `Context.Used = total_tokens` 并置 `Context.Estimated = true`（可覆盖 stdin 压缩后瞬态 `used_tokens == 0`，并在下一轮 `input_tokens > 0` 时自动清除 `Estimated`）；同步归一化 `UncachedInput` 与 `Reasoning`（不双算入 `Total`）。
-- **Antigravity CLI**：按 Section 3 状态机执行 `autoCompact` 对账；`physical` 模式以 `PhysicalLimit` 派生百分比（保留 512k `provisional` 防误缩规则）。
+Across all four hosts (`agy`, `claude`, `pi`, `codex`), `RenderFallback`, and `PreviewService`, the context normalization and reconciliation pipeline SHALL compute `PhysicalLimit` decoupled from `cost.enabled` via shared pure `ResolvePhysicalContextWindow`, preserve raw `HostUsedPct`, NEVER fabricate `Context.Used` via `used_percentage × limit`, invalidate stale context evidence on model switches, maintain coherent Layer 1 `TokenStats` accounting (never double-counting Pi `cacheWrite1h` or Codex hybrid reasoning, preserving write-only cache activity), and reconcile `Context` per the unified precedence table:
+- **Claude Code**：独立于 stdin effort 读取 `${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json`（`NormalizeDiskless` 跳过）；解析 `DISABLE_AUTO_COMPACT`/`DISABLE_COMPACT`、`CLAUDE_CODE_AUTO_COMPACT_WINDOW`（正值 `<100k` 钳至 `100k`，上限封顶 `PhysicalLimit`）与 `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`（`1..100`）；区分 `EffectiveLimit` 分母与 `CompactTriggerTokens` 诊断阈值；将全 0 `current_usage` 对象视同 `null`；仅在显式宿主 `0%` 或 `compact_boundary` 之后阻断旧 transcript 回填（保留正常无边界 transcript 回填）。
+- **Pi**：两端白名单（`adapters/pi/client.ts` 与 `daemon/server.go`）同步放行 `PI_CODING_AGENT_DIR`；按精确 `provider/id` 键与非负安全整数读取受信任全局（及仅获宿主显式信任的项目）`compaction` 设置；切模型后 `getContextUsage()` 返回 `undefined`/异常时清空旧上下文；修复 `cacheWrite1h` 重复计入 `cacheWrite5m` 与缺 `totalTokens` 漏计缓存，透传 `entry.message.usage.reasoning` 至 IPC `usage.reasoning_tokens` → `TokenStats.Reasoning`。
+- **Codex CLI**：读取 `${CODEX_HOME:-~/.codex}/config.toml` 顶层及活动 `[profiles.<profile>]`；区分已验证原始物理窗口与宿主已缩减 `usable_context_window`（不对已缩减窗口二次乘以 90%）；`codex_speed.go` 使用独立 `AppliedReasoning`/`AuthoritativeReasoning` 水位对混合 rollout 去重、`turn_context` 切模型清除旧上下文、识别压缩后 `last_token_usage.total_tokens` 标 `Estimated=true` 并支持覆盖 stdin `0` 且在下一轮真实输入时清除；旧 v3 游标经 `TelemetryFieldsVersion` 原位补齐新遥测而不推进 `SourceGen`。
+- **Antigravity CLI**：共享 `paths.AgyCLIConfigDir(env)` 与 `WorkspaceInfo.ConversationID`；按上述统一优先级与 Agy DB 契约执行对账与 `physical` 模式渲染（保留 512k `provisional` 防误缩）。
 
-#### Scenario: Claude Code 1M 模型对账、显式窗口覆写、`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` 与空/0% 守卫
+#### Scenario: Claude Code 1M 窗口与触发阈值分离、全 0 对象、stdin effort 并发读 settings 与正常/压缩回填区分
 
 - **GIVEN** Claude Code stdin 上报 `model.id = "claude-sonnet-5"`, `context_window_size = 1_000_000`, `current_usage = 320_000`, `used_percentage = 80`
-- **WHEN** 分别测试：(a) 默认 `autoCompact` 无覆写；(b) `context.budgetMode = "physical"`；(c) `autoCompact` 下 `used_percentage = 53`（未知 CLI `--autocompact 600K`）；(d) `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE="50"` 且 `used_percentage = 64`；(e) `claude-sonnet-4-6`（`200k/100k/50%`）配置 `pricing.overrides.*.contextWindow = 1_000_000`（无 Claude 自动压缩覆写）；(f) 压缩后 `current_usage = null, used_percentage = 0` 且旧 transcript 含 150k 历史行；(g) 压缩后 `current_usage = null, used_percentage = null`
-- **THEN** (a) 命中 `400_000` 显示 `80% 320k/400k`；(b) 物理模式显示 `32% 320k/1M`；(c) 失配诚实降级纯 `53%`；(d) 1M 基准 × 50% = `500_000` 且与 `64%` 对齐，显示 `64% 320k/500k`；(e) 显式模型窗口覆写生效显示 `10% 100k/1M`；(f) 渲染纯 `0%` 且阻止旧 transcript 150k 回填；(g) 维持 `UsedUnknown=true` 展示 `?`
+- **WHEN** 分别测试：(a) 默认 `autoCompact` 无覆写；(b) `context.budgetMode = "physical"`；(c) `autoCompact` 下 `used_percentage = 53`（未知 `--autocompact 600K`）；(d) `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE="50"` + `used_percentage = 32`；(e) stdin 已含 `effort="high"` 同时 `settings.json` 配 `autoCompactWindow=600000`；(f) 压缩后 `current_usage = {0,0,0,0}, used_percentage = null`（有 `compact_boundary`）vs 非压缩无 `current_usage`/`used_percentage` 但 transcript 含 80k 有效轮次；(g) 压缩后 `current_usage = null, used_percentage = 0` 且旧 transcript 含 150k；(h) `pricing.overrides.*.contextWindow = 1_000_000`（`cost.enabled = false`）
+- **THEN** (a) 显示 `80% 320k/400k`；(b) 显示 `32% 320k/1M`；(c) 失配降级纯 `53%`；(d) 1M 基准对齐 `32% 320k/1M` 且诊断 `CompactTriggerTokens == 500_000`；(e) 仍读取 `settings.json` 得到 `600_000`；(f) 压缩态全 0 对象展示 `?`（不伪造 `0% 0/400k`），非压缩无边界态仍回填 `40% 80k/200k`；(g) 渲染纯 `0%` 且阻止 150k 泄露；(h) 显示 `10% 100k/1M`
 
-#### Scenario: Pi 全局/工作区字段级合并 `compaction`、Daemon 白名单与 `reasoning_tokens`
+#### Scenario: Pi 精确 `provider/id`、信任边界、`cacheWrite1h` 去双算、切模型清空与 Daemon 6 键白名单
 
-- **GIVEN** Pi 会话使用 `anthropic/claude-sonnet-4-5`（`contextWindow = 200_000`），当前 `used_tokens = 91_808`，`entry.message.usage.reasoning = 1_200`；全局 `${PI_CODING_AGENT_DIR}/settings.json` 与工作区 `<cwd>/.pi/settings.json` 分别配置 `compaction`
-- **WHEN** 分别测试：(a) 无配置默认 `reserveTokens = 16_384`；(b) 全局设 `reserveTokens = 20_000`、工作区设 `modelOverrides["anthropic/claude-sonnet-4-5"].reserveTokens = 30_000`；(c) 设显式 `reserveTokens = 0`；(d) `compaction.enabled = false`；(e) 经 Daemon IPC 发送含 `PI_CODING_AGENT_DIR` 的请求；(f) `session_compact` 后 `getContextUsage()` 返回 `{tokens: null, contextWindow: 200_000, percent: null}`
-- **THEN** (a) `EffectiveLimit == 183_616`、`UsedPct == 50.0%`；(b) `EffectiveLimit == 170_000`；(c) `EffectiveLimit == 200_000`（`pi_settings`）；(d) `EffectiveLimit == 200_000`（`AutoCompactDisabled == true`）；(e) Daemon 完整保留并透传 `PI_CODING_AGENT_DIR` 至 normalizer；(f) 维持 `UsedUnknown=true` 渲染 `? ?/183.6k`（宽屏）/`?`（窄屏）；非压缩态 `TokenStats.Reasoning == 1_200` 且未重复计入 `Tokens.Total`
+- **GIVEN** Pi 会话 `anthropic/claude-sonnet-4-5`（`contextWindow = 200_000`），某轮 `usage = {input: 1000, output: 500, reasoning: 200, cacheRead: 400, cacheWrite: 1000, cacheWrite1h: 600}`（无 `cacheWrite5m` 与 `totalTokens`）
+- **WHEN** 分别测试：(a) `settings.json` 含裸键 `"claude-sonnet-4-5"` vs 精确键 `"anthropic/claude-sonnet-4-5"` 与未信任项目 `<cwd>/.pi/settings.json`；(b) 显式 `reserveTokens = 0` 与 `compaction.enabled = false`；(c) 经 Daemon IPC 传 `PI_CODING_AGENT_DIR`；(d) 切换至 `getContextUsage()` 返回 `undefined` 的模型；(e) 校验 Layer 1 `CacheWrite`、`Total`、`Reasoning` 与 `model_usage` 5m/1h 分桶
+- **THEN** (a) 仅精确 `"anthropic/claude-sonnet-4-5"` 生效，未信任项目配置被忽略；(b) 分别输出 `200_000`（`pi_settings`/`disabled`）；(c) Daemon 透传 `PI_CODING_AGENT_DIR` 且拒收 API Key；(d) 清除旧上下文不残留前模型用量；(e) `cacheWrite5m == 400`、`cacheWrite1h == 600`、`CacheWrite == 1000`、`Total == 2900`、`Reasoning == 200`（无双算）
 
-#### Scenario: Codex CLI `config.toml` profile 90% 钳制、压缩后覆盖 stdin `0` 标 `~` 与下一轮清除
+#### Scenario: Codex 已缩减可用窗口不双扣 90%、混合 rollout 推理去重、v3 游标保 `SourceGen` 与切模型清理
 
-- **GIVEN** Codex rollout 包含 `model_context_window = 400_000`、`config.toml` 活动 `[profiles.work]` 分别设 `model_auto_compact_token_limit = 380_000` 与 `250_000`；压缩发生时 MCP stdin 报 `used_tokens = 0`，rollout 含 `context_compacted` 及随后 `token_count` 的 `last_token_usage = {input_tokens: 0, output_tokens: 0, total_tokens: 42_000}`；下一轮收到 `last_token_usage = {input_tokens: 55_000, cached_input_tokens: 10_000, output_tokens: 800, reasoning_output_tokens: 300, total_tokens: 55_800}`
-- **WHEN** 在默认 `autoCompact` 模式下分别渲染压缩态与下一轮
-- **THEN** `380_000` 被向下钳制为 `360_000`、`250_000` 保持 `250_000`；压缩态 rollout 估算成功覆盖 stdin `0`，产出 `Context.Used == 42_000, Context.Estimated == true` 渲染 `~42k/360k`（或 `~42k/250k`）；下一轮自动清除 `Estimated = false`，`Context.Used == 55_000`、`Tokens.UncachedInput == 45_000`、`Tokens.Reasoning == 300` 且未重复计入 `Tokens.Total`
+- **GIVEN** (a) Codex rollout 报 `model_context_window = 258_400`（已缩减可用窗，无 `config.toml` 原始窗口）；(b) `config.toml` `[profiles.work]` 配 `model_context_window = 400_000` 与 `model_auto_compact_token_limit = 380_000`/`250_000`，压缩时 MCP stdin 报 `used_tokens = 0`、rollout 报 `last_token_usage.total_tokens = 42_000`，下轮报真实 `input=55_000, cached=10_000, output=800, reasoning=300` 及 `total_token_usage`；(c) 既有混合夹具 `codex_rollout_hybrid.jsonl` 与既有 v3 游标（`cost.enabled = true/false`）；(d) `turn_context` 切换模型
+- **WHEN** 执行默认 `autoCompact` 渲染与增量/全量/逆序解析
+- **THEN** (a) 不对 `258_400` 再乘 90%，保留 `25% 64.6k/258.4k`；(b) `380_000` 钳至 `360_000`、`250_000` 保持，压缩态覆盖 stdin `0` 渲染 `~42k/360k`，下轮清 `Estimated=false` 得 `Used=55_000, UncachedInput=45_000, Reasoning=300`；(c) 混合夹具推理 Token 精确等于 `200` 且 v3 游标升级不推进 `SourceGen`；(d) 切模型后清除旧上下文观测
 
-#### Scenario: Claude `minimal` 预设零 Transcript 门控与 Agy 并行采集顺序无关
+#### Scenario: Claude `minimal` 既有零 Transcript 门控、`PreviewService` 双模式与 Agy 并行顺序无关
 
-- **GIVEN** (a) Claude Code 官方会话使用内置 `minimal` 预设且 stdin 提供完整 `current_usage`、`used_percentage` 与 `context_window_size`；(b) Agy 会话启用 `agydb` 与 `transcript` 并行采集
-- **WHEN** (a) 执行默认 `Render`；(b) 分别以 `agydb` 先完成与 `transcript` 先完成两种调度顺序执行 `Render`
-- **THEN** (a) `transcript.Collector` 调用次数严格为 `0`、`agydb` 零磁盘读取；(b) 两种调度顺序产出的 `CanonicalState.Context`、`ContextDiagnostics`、`Speed`、`Tokens`、`Session.Compactions` 与最终渲染文本完全逐字节一致
+- **GIVEN** (a) Claude `minimal` 窄屏（80 列）与含 stdin `effort` 宽屏（120 列）；(b) Agy 并行执行 `agydb` 与 `transcript`；(c) CLI `preview` 与 Studio 分别配置 `context.budgetMode = "autoCompact"` 与 `"physical"`
+- **WHEN** 执行渲染与预览
+- **THEN** (a) `transcript.Collector` 调用次数严格为 `0`、`agydb` 零读盘（保留宽屏缺 stdin effort 时的既有回填）；(b) Agy 两种完成顺序输出逐字节一致；(c) `preview` 清晰反映两种 `budgetMode` 差异且零写盘
 
-### Requirement: 二进制容量友好格式化与压缩估算 `~` 渲染（由固定十进制 `2.1M` 与无估算前缀改为精确 `1M`/`2M` 与 `~` 标注）
+### Requirement: 二进制容量友好格式化与压缩估算 `~` 渲染（保留 `#1` 窄屏有空留分数、仅 L4/极窄剥离）
 
-When formatting token capacities and `MetricRatio` in the layout engine, `FormatCompactCount` SHALL format exact binary-power capacities `1_048_576` (`1 MiB`) as `"1M"` and `2_097_152` (`2 MiB`) as `"2M"` while preserving existing decimal `B`/`M`/`k` formatting for all other values; AND `formatMetricEx` SHALL prefix `"~"` to the percentage and used-token numerator whenever `MetricRatio.Estimated == true` and `!unknownState`, while maintaining strict zero-overflow single-line degradation across 120-column wide, 76/80-column narrow, and `<76`-column tiny viewports.
+When formatting token capacities and `MetricRatio` in the layout engine, `FormatCompactCount` SHALL format exact binary-power capacities `1_048_576` (`1 MiB`) as `"1M"` and `2_097_152` (`2 MiB`) as `"2M"` while preserving existing decimal `B`/`M`/`k` formatting for all other values; AND `formatMetricEx` SHALL prefix `"~"` to the percentage and used-token numerator whenever `MetricRatio.Estimated == true` and `!unknownState`, preserving `#1 final-hud-v8` narrow-viewport behavior (retaining the fraction in ordinary 76–109-column narrow layouts when space permits, stripping to `~12%` under L4 `stripDetails` or `<76`-column `tiny`) across both ANSI and Codex `UiTree` emitters with strict zero-overflow single-line degradation.
 
-#### Scenario: `1_048_576` / `2_097_152` 格式化与 `~` 估算在宽/窄/极窄视口零超宽
+#### Scenario: `1_048_576` / `2_097_152` 格式化与 `~` 估算在宽/窄/L4/极窄双发射器零超宽
 
-- **GIVEN** 分别输入容量 `1_048_576`、`2_097_152`、`2_100_000`、`512_000`，以及带有 `Estimated: true, Used: 61_400, Limit: 512_000, UsedPct: 12.0` 的 `Context`
-- **WHEN** 在 120 列宽屏、76/80 列窄屏与 64 列极窄屏渲染 `full`/`compact`/`minimal`/`zen` 预设
-- **THEN** `FormatCompactCount` 分别输出 `"1M"`、`"2M"`、`"2.1M"`、`"512k"`；估算态宽屏输出 `~12% ~61.4k/512k`、窄屏/L4 降级输出 `~12%`，所有视口均满足 0 超宽、0 折行、0 尾随空格
+- **GIVEN** 容量 `1_048_576`、`2_097_152`、`2_100_000`、`512_000`，以及 `Estimated: true, Used: 61_400, Limit: 512_000, UsedPct: 12.0` 的 `Context`
+- **WHEN** 经 `Builder.Build` 与 ANSI / Codex `UiTree` 双发射器在 120 列宽屏、80 列普通窄屏、触发 L4 `stripDetails` 的紧凑行与 64 列极窄屏渲染 4 套内置预设
+- **THEN** `FormatCompactCount` 分别输出 `"1M"`、`"2M"`、`"2.1M"`、`"512k"`；120 列与空间充裕的 80 列输出 `~12% ~61.4k/512k`，L4 `stripDetails` 与 64 列极窄屏输出 `~12%`；双发射器所有视口均 0 超宽、0 折行、0 尾随空格且阈值色准确
