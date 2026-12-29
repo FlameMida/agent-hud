@@ -65,9 +65,12 @@ type effectiveCacheKey struct {
 }
 
 type effectiveCacheEntry struct {
-	profile  config.Profile
-	warnings []config.SecurityWarning
-	err      error
+	profile     config.Profile
+	warnings    []config.SecurityWarning
+	domainKey   string
+	fileHash    string
+	digestValid bool
+	err         error
 }
 
 const maxEffectiveCacheEntries = 32
@@ -167,6 +170,13 @@ func (s *Store) targetPaths(targetProject bool, cwd string) (cfgPath, undoPath s
 // - Corrupt workspace .agent-hud.jsonc returns (globalEffective, warnings, ErrWorkspaceConfigInvalid).
 // - Corrupt global config.jsonc with valid sibling undo recovers and wraps ErrConfigRecoveredFromUndo.
 func (s *Store) LoadEffective(cwd string, overridePath string) (config.Profile, []config.SecurityWarning, error) {
+	prof, warnings, _, _, _, err := s.LoadEffectiveWithDigest(cwd, overridePath)
+	return prof, warnings, err
+}
+
+// LoadEffectiveWithDigest implements port.ConfigSnapshotLoader by computing both the effective
+// Profile and pure-disk config domain digest from the exact same single file snapshot read.
+func (s *Store) LoadEffectiveWithDigest(cwd string, overridePath string) (config.Profile, []config.SecurityWarning, string, string, bool, error) {
 	globalPath := overridePath
 	undoPath := ""
 	wsPath := ""
@@ -175,7 +185,7 @@ func (s *Store) LoadEffective(cwd string, overridePath string) (config.Profile, 
 			globalPath, undoPath = s.globalPaths()
 		}
 		if strings.TrimSpace(cwd) != "" {
-			wsPath = filepath.Join(cwd, ".agent-hud.jsonc")
+			wsPath = filepath.Join(filepath.Clean(cwd), ".agent-hud.jsonc")
 		}
 	}
 
@@ -201,12 +211,17 @@ func (s *Store) LoadEffective(cwd string, overridePath string) (config.Profile, 
 		if entry, ok := s.cache[key]; ok {
 			s.cacheHits++
 			s.mu.Unlock()
-			return config.CloneProfile(entry.profile), cloneWarnings(entry.warnings), entry.err
+			return config.CloneProfile(entry.profile), cloneWarnings(entry.warnings), entry.domainKey, entry.fileHash, entry.digestValid, entry.err
 		}
 		s.mu.Unlock()
 	}
 
 	prof, warnings, loadErr := s.loadEffectiveFromSnaps(globalPath, gSnap, undoPath, uSnap, wsPath, wSnap, overridePath != "")
+	domainKey, fileHash, digestValid := computeDigestFromSnaps(cwd, overridePath, gSnap, wSnap)
+	if loadErr != nil {
+		digestValid = false
+		fileHash = ""
+	}
 
 	s.mu.Lock()
 	s.parseCount++
@@ -218,43 +233,34 @@ func (s *Store) LoadEffective(cwd string, overridePath string) (config.Profile, 
 			clear(s.cache)
 		}
 		s.cache[key] = effectiveCacheEntry{
-			profile:  config.CloneProfile(prof),
-			warnings: cloneWarnings(warnings),
-			err:      loadErr,
+			profile:     config.CloneProfile(prof),
+			warnings:    cloneWarnings(warnings),
+			domainKey:   domainKey,
+			fileHash:    fileHash,
+			digestValid: digestValid,
+			err:         loadErr,
 		}
 	}
 	s.mu.Unlock()
 
-	return prof, warnings, loadErr
+	return prof, warnings, domainKey, fileHash, digestValid, loadErr
 }
 
-// ConfigDomainDigest computes a pure-disk SHA-256 digest identifying the active configuration
-// domain and raw file contents (immune to same-second mtime collisions).
-func (s *Store) ConfigDomainDigest(cwd string, overridePath string) (domainKey string, fileHash string, valid bool) {
+func computeDigestFromSnaps(cwd string, overridePath string, gSnap, wSnap readFileSnap) (domainKey string, fileHash string, valid bool) {
 	if overridePath != "" {
 		clean := filepath.Clean(overridePath)
 		if abs, err := filepath.Abs(clean); err == nil {
 			clean = abs
 		}
-		snap := readFingerprint(clean)
-		if snap.err != nil {
+		if gSnap.err != nil {
 			return "explicit:" + clean, "", false
 		}
-		return "explicit:" + clean, hex.EncodeToString(snap.fp.sha256[:]), true
-	}
-	globalPath := ""
-	if s.configDir != "" {
-		globalPath, _ = s.globalPaths()
+		return "explicit:" + clean, hex.EncodeToString(gSnap.fp.sha256[:]), true
 	}
 	key := "global"
-	wsPath := ""
 	if strings.TrimSpace(cwd) != "" {
-		cleanCWD := filepath.Clean(cwd)
-		key = "ws:" + cleanCWD
-		wsPath = filepath.Join(cleanCWD, ".agent-hud.jsonc")
+		key = "ws:" + filepath.Clean(cwd)
 	}
-	gSnap := readFingerprint(globalPath)
-	wSnap := readFingerprint(wsPath)
 	if (gSnap.err != nil && !errors.Is(gSnap.err, os.ErrNotExist)) ||
 		(wSnap.err != nil && !errors.Is(wSnap.err, os.ErrNotExist)) {
 		return key, "", false
@@ -269,6 +275,30 @@ func (s *Store) ConfigDomainDigest(cwd string, overridePath string) (domainKey s
 		h.Write(wSnap.raw)
 	}
 	return key, hex.EncodeToString(h.Sum(nil)), true
+}
+
+// ConfigDomainDigest computes a pure-disk SHA-256 digest identifying the active configuration
+// domain and raw file contents (immune to same-second mtime collisions).
+func (s *Store) ConfigDomainDigest(cwd string, overridePath string) (domainKey string, fileHash string, valid bool) {
+	if overridePath != "" {
+		clean := filepath.Clean(overridePath)
+		if abs, err := filepath.Abs(clean); err == nil {
+			clean = abs
+		}
+		gSnap := readFingerprint(clean)
+		return computeDigestFromSnaps("", clean, gSnap, readFileSnap{})
+	}
+	globalPath := ""
+	if s.configDir != "" {
+		globalPath, _ = s.globalPaths()
+	}
+	wsPath := ""
+	if strings.TrimSpace(cwd) != "" {
+		wsPath = filepath.Join(filepath.Clean(cwd), ".agent-hud.jsonc")
+	}
+	gSnap := readFingerprint(globalPath)
+	wSnap := readFingerprint(wsPath)
+	return computeDigestFromSnaps(cwd, "", gSnap, wSnap)
 }
 
 // VerifyCurrentFileHash implements port.PricingPolicyVerifier by re-reading the pure-disk
@@ -290,7 +320,10 @@ func (s *Store) VerifyCurrentFileHash(configDomainKey string) (fileHash string, 
 	}
 }
 
-var _ port.PricingPolicyVerifier = (*Store)(nil)
+var (
+	_ port.PricingPolicyVerifier = (*Store)(nil)
+	_ port.ConfigSnapshotLoader  = (*Store)(nil)
+)
 
 func (s *Store) loadEffectiveFromSnaps(globalPath string, gSnap readFileSnap, undoPath string, uSnap readFileSnap, wsPath string, wSnap readFileSnap, isOverride bool) (config.Profile, []config.SecurityWarning, error) {
 	base, _ := config.PresetProfile("full")
@@ -423,6 +456,7 @@ func validateAndNormalizeProfileAST(val *hujson.Value, inHostOverride bool, pref
 		}
 		return fmt.Errorf("%s must be a JSON object", strings.TrimSuffix(prefix, "."))
 	}
+	var seenHostOverrides, seenContext, seenBehavior bool
 	for i := range obj.Members {
 		nameLit, ok := obj.Members[i].Name.Value.(hujson.Literal)
 		if !ok {
@@ -430,8 +464,15 @@ func validateAndNormalizeProfileAST(val *hujson.Value, inHostOverride bool, pref
 		}
 		key := nameLit.String()
 		mv := &obj.Members[i].Value
-		switch key {
-		case "hostOverrides":
+		switch {
+		case strings.EqualFold(key, "hostOverrides"):
+			if key != "hostOverrides" {
+				return fmt.Errorf("non-canonical key %q at %s (expected \"hostOverrides\")", key, prefix)
+			}
+			if seenHostOverrides {
+				return fmt.Errorf("duplicate key %q at %s", key, prefix)
+			}
+			seenHostOverrides = true
 			if inHostOverride {
 				return fmt.Errorf("nested hostOverrides is not allowed at %shostOverrides", prefix)
 			}
@@ -439,6 +480,7 @@ func validateAndNormalizeProfileAST(val *hujson.Value, inHostOverride bool, pref
 			if !ok {
 				return fmt.Errorf("%shostOverrides must be a JSON object", prefix)
 			}
+			seenHosts := make([]string, 0, len(hoObj.Members))
 			for j := range hoObj.Members {
 				hLit, ok := hoObj.Members[j].Name.Value.(hujson.Literal)
 				if !ok {
@@ -448,19 +490,47 @@ func validateAndNormalizeProfileAST(val *hujson.Value, inHostOverride bool, pref
 				if strings.TrimSpace(hostKey) == "" {
 					return fmt.Errorf("hostOverrides host key cannot be empty")
 				}
+				for _, prev := range seenHosts {
+					if strings.EqualFold(prev, hostKey) {
+						return fmt.Errorf("duplicate hostOverrides key %q (conflicts with %q)", hostKey, prev)
+					}
+				}
+				seenHosts = append(seenHosts, hostKey)
 				if err := validateAndNormalizeProfileAST(&hoObj.Members[j].Value, true, "hostOverrides."+hostKey+"."); err != nil {
 					return err
 				}
 			}
-		case "layout":
+		case strings.EqualFold(key, "context"):
+			if key != "context" {
+				return fmt.Errorf("non-canonical key %q at %s (expected \"context\")", key, prefix)
+			}
+			if seenContext {
+				return fmt.Errorf("duplicate key %q at %s", key, prefix)
+			}
+			seenContext = true
+			if err := validateContextAST(mv, prefix+"context."); err != nil {
+				return err
+			}
+		case strings.EqualFold(key, "behavior"):
+			if key != "behavior" {
+				return fmt.Errorf("non-canonical key %q at %s (expected \"behavior\")", key, prefix)
+			}
+			if seenBehavior {
+				return fmt.Errorf("duplicate key %q at %s", key, prefix)
+			}
+			seenBehavior = true
+			if err := validateBehaviorAST(mv, prefix+"behavior."); err != nil {
+				return err
+			}
+		case key == "layout":
 			if err := validateLayoutAST(mv, prefix+"layout."); err != nil {
 				return err
 			}
-		case "theme":
+		case key == "theme":
 			if err := validateThemeAST(mv, prefix+"theme."); err != nil {
 				return err
 			}
-		case "update":
+		case key == "update":
 			if inHostOverride {
 				return fmt.Errorf("%supdate is not allowed inside hostOverrides", prefix)
 			}
@@ -468,6 +538,76 @@ func validateAndNormalizeProfileAST(val *hujson.Value, inHostOverride bool, pref
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+func validateContextAST(val *hujson.Value, prefix string) error {
+	obj, ok := val.Value.(*hujson.Object)
+	if !ok {
+		return fmt.Errorf("%s must be a JSON object", strings.TrimSuffix(prefix, "."))
+	}
+	seenBudgetMode := false
+	for i := range obj.Members {
+		nameLit, ok := obj.Members[i].Name.Value.(hujson.Literal)
+		if !ok {
+			continue
+		}
+		key := nameLit.String()
+		mv := &obj.Members[i].Value
+		if strings.EqualFold(key, "budgetMode") {
+			if key != "budgetMode" {
+				return fmt.Errorf("non-canonical key %q at %s (expected \"budgetMode\")", key, prefix)
+			}
+			if seenBudgetMode {
+				return fmt.Errorf("duplicate key %q at %s", key, prefix)
+			}
+			seenBudgetMode = true
+			if err := validateNonEmptyJSONString(mv, prefix+key); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateBehaviorAST(val *hujson.Value, prefix string) error {
+	obj, ok := val.Value.(*hujson.Object)
+	if !ok {
+		return fmt.Errorf("%s must be a JSON object", strings.TrimSuffix(prefix, "."))
+	}
+	seenAgyLocalDb := false
+	for i := range obj.Members {
+		nameLit, ok := obj.Members[i].Name.Value.(hujson.Literal)
+		if !ok {
+			continue
+		}
+		key := nameLit.String()
+		mv := &obj.Members[i].Value
+		if strings.EqualFold(key, "agyLocalDb") {
+			if key != "agyLocalDb" {
+				return fmt.Errorf("non-canonical key %q at %s (expected \"agyLocalDb\")", key, prefix)
+			}
+			if seenAgyLocalDb {
+				return fmt.Errorf("duplicate key %q at %s", key, prefix)
+			}
+			seenAgyLocalDb = true
+			if err := validateJSONBool(mv, prefix+key); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateJSONBool(val *hujson.Value, field string) error {
+	lit, ok := val.Value.(hujson.Literal)
+	if !ok {
+		return fmt.Errorf("%s must be a JSON boolean", field)
+	}
+	raw := string(lit)
+	if raw != "true" && raw != "false" {
+		return fmt.Errorf("%s must be a JSON boolean", field)
 	}
 	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,22 +31,22 @@ type pendingCommitEntry struct {
 // CostLedger maintains cross-session daily and weekly spend totals in version-isolated
 // daily-cost-v2.json using fixed-point int64 nanoUSD arithmetic, pure-disk ConfigSeq
 // lineage verification, causal FIFO outbox batches, per-session sparse archived watermarks,
-// and lock-free memVersion/flushedVersion disk flushes.
+// session-scoped persistence prefixes, and lock-free memVersion/flushedVersion disk flushes.
 type CostLedger struct {
-	cacheDir           string
-	writeThrottle      time.Duration
-	mu                 sync.Mutex
-	flushMu            sync.Mutex // serializes disk flush Phase 2 without holding l.mu on hot paths
-	inMemoryHotPath    bool
-	policyVerifier     port.PricingPolicyVerifier
-	recorder           port.PersistenceErrorRecorder
-	mem                *ledgerV2Payload
-	pendingCommits     []pendingCommitEntry
-	nextPendingSeq     uint64
-	persistedCommitIDs map[string]struct{}
-	memVersion         uint64
-	flushedVersion     uint64
-	dirty              bool
+	cacheDir                   string
+	writeThrottle              time.Duration
+	mu                         sync.Mutex
+	flushMu                    sync.Mutex // serializes disk flush Phase 2 without holding l.mu on hot paths
+	inMemoryHotPath            bool
+	policyVerifier             port.PricingPolicyVerifier
+	recorder                   port.PersistenceErrorRecorder
+	mem                        *ledgerV2Payload
+	pendingCommits             []pendingCommitEntry
+	nextPendingSeq             uint64
+	lastDiskPersistedBySession map[string]map[string]struct{}
+	memVersion                 uint64
+	flushedVersion             uint64
+	dirty                      bool
 
 	// testBeforeDiskWriteHook is an optional test hook invoked in FlushWithContext
 	// right after snapshotting V1 and releasing l.mu, before writing disk.
@@ -112,6 +113,92 @@ func (l *CostLedger) IsDirty() bool {
 	return l.dirty
 }
 
+// LookupSessionWatermark implements port.LedgerSessionReader read-only without writing or creating files.
+// Explicitly propagates non-ENOENT read/parse/future-schema errors so callers fail closed.
+func (l *CostLedger) LookupSessionWatermark(ledgerSessionID string) (port.LedgerSessionWatermark, bool, error) {
+	if l == nil || l.cacheDir == "" {
+		return port.LedgerSessionWatermark{}, false, nil
+	}
+	sid := strings.TrimSpace(ledgerSessionID)
+	if sid == "" {
+		return port.LedgerSessionWatermark{}, false, nil
+	}
+
+	l.mu.Lock()
+	inMem := l.inMemoryHotPath
+	verifier := l.policyVerifier
+	var data *ledgerV2Payload
+	if inMem && l.mem != nil {
+		data = cloneLedgerV2(l.mem)
+		l.mu.Unlock()
+	} else {
+		pendingCopy := make([]pendingCommitEntry, len(l.pendingCommits))
+		copy(pendingCopy, l.pendingCommits)
+		l.mu.Unlock()
+
+		disk, err := loadLedgerV2Strict(l.cacheDir)
+		if err != nil {
+			return port.LedgerSessionWatermark{}, false, err
+		}
+		if len(pendingCopy) > 0 {
+			replayPendingEntries(disk, pendingCopy, time.Now().UTC(), verifier)
+		}
+		data = disk
+	}
+
+	if sess, ok := data.Sessions[sid]; ok && sess != nil {
+		return port.LedgerSessionWatermark{
+			Exists:                     true,
+			Archived:                   false,
+			TotalNano:                  sess.TotalNano,
+			TrustTier:                  sess.TrustTier,
+			SourceGen:                  sess.SourceGen,
+			ConfigDomainKey:            sess.ConfigDomainKey,
+			ConfigSeq:                  sess.ConfigSeq,
+			LastAppliedConfigHash:      sess.LastAppliedConfigHash,
+			BoundChannelHost:           sess.BoundChannelHost,
+			LastAppliedCommitID:        sess.LastAppliedCommitID,
+			RecoveryBaselineVersion:    sess.RecoveryBaselineVersion,
+			LockedUsage:                cloneModelUsageV2(sess.LockedUsage),
+			HasAuthoritativeModelUsage: sess.HasAuthoritativeModelUsage,
+			HasLockedBaselineNano:      sess.HasLockedBaselineNano,
+			LockedBaselineNano:         sess.LockedBaselineNano,
+			PricingPolicyHash:          sess.PricingPolicyHash,
+			StateRevision:              sess.StateRevision,
+			LastLeafEntryID:            sess.LastLeafEntryID,
+			LastBranchDepth:            sess.LastBranchDepth,
+			LastBranchPathHash:         sess.LastBranchPathHash,
+			PiUsageAccountingVersion:   sess.PiUsageAccountingVersion,
+		}, true, nil
+	}
+	if arch, ok := data.ArchivedSessionWatermarks[sid]; ok && arch != nil {
+		return port.LedgerSessionWatermark{
+			Exists:                     true,
+			Archived:                   true,
+			TotalNano:                  arch.TotalNano,
+			TrustTier:                  arch.TrustTier,
+			SourceGen:                  arch.SourceGen,
+			ConfigDomainKey:            arch.ConfigDomainKey,
+			ConfigSeq:                  arch.ConfigSeq,
+			LastAppliedConfigHash:      arch.LastAppliedConfigHash,
+			BoundChannelHost:           arch.BoundChannelHost,
+			LastAppliedCommitID:        arch.LastAppliedCommitID,
+			RecoveryBaselineVersion:    arch.RecoveryBaselineVersion,
+			LockedUsage:                cloneModelUsageV2(arch.LockedUsage),
+			HasAuthoritativeModelUsage: arch.HasAuthoritativeModelUsage,
+			HasLockedBaselineNano:      arch.HasLockedBaselineNano,
+			LockedBaselineNano:         arch.LockedBaselineNano,
+			PricingPolicyHash:          arch.PricingPolicyHash,
+			StateRevision:              arch.StateRevision,
+			LastLeafEntryID:            arch.LastLeafEntryID,
+			LastBranchDepth:            arch.LastBranchDepth,
+			LastBranchPathHash:         arch.LastBranchPathHash,
+			PiUsageAccountingVersion:   arch.PiUsageAccountingVersion,
+		}, true, nil
+	}
+	return port.LedgerSessionWatermark{}, false, nil
+}
+
 // RecordAndSummarize implements backward-compatible port.LedgerStore over fixed-point v2 storage.
 func (l *CostLedger) RecordAndSummarize(sessionID string, sessionUSD float64, now time.Time) (todayUSD, weekUSD float64, err error) {
 	if l == nil || l.cacheDir == "" {
@@ -154,24 +241,24 @@ func (l *CostLedger) RecordSessionCost(commit port.LedgerOutboxCommit, now time.
 			l.mu.Unlock()
 			return 0, 0, lErr
 		}
-		l.recordPersistedFromPayloadLocked(loaded)
+		l.rebuildPersistedFromPayloadLocked(loaded)
 		l.mem = loaded
 	} else if !inMem {
-		// Short-process mode refreshes from disk before applying if no unpersisted changes or merges pending.
 		disk, lErr := loadLedgerV2FromDisk(l.cacheDir)
 		if lErr != nil {
 			l.mu.Unlock()
 			return 0, 0, lErr
 		}
-		l.recordPersistedFromPayloadLocked(disk)
+		l.rebuildPersistedFromPayloadLocked(disk)
 		replayPendingEntries(disk, l.pendingCommits, now, verifier)
 		l.mem = disk
 	}
 
-	outcome := applyCommitToLedgerV2(l.mem, commit, now, verifier)
+	outcomes := applyOutboxBatchToPayload(l.mem, []port.LedgerOutboxCommit{commit}, now, verifier)
+	outcome := outcomes[0]
 	if outcome.changed || outcome.isCriticalRevision {
 		l.nextPendingSeq++
-		l.pendingCommits = append(l.pendingCommits, pendingCommitEntry{seq: l.nextPendingSeq, commit: commit})
+		l.pendingCommits = append(l.pendingCommits, pendingCommitEntry{seq: l.nextPendingSeq, commit: cloneOutboxCommit(commit)})
 		l.memVersion++
 		l.dirty = l.memVersion > l.flushedVersion
 	}
@@ -199,9 +286,8 @@ func (l *CostLedger) RecordSessionCost(commit port.LedgerOutboxCommit, now time.
 	return NanoToUSD(todayNano), NanoToUSD(weekNano), nil
 }
 
-// ApplyOutboxBatch applies a causal FIFO batch of commits: first idempotently acknowledging
-// any leading prefix already present in AppliedCommitIDs, then verifying PrevCommitID
-// sequentially for the remaining commits.
+// ApplyOutboxBatch applies a causal FIFO batch of commits using unified batch replay,
+// session-scoped persisted prefix confirmation, and bounded cross-instance disk reload in hot-path mode.
 func (l *CostLedger) ApplyOutboxBatch(commits []port.LedgerOutboxCommit, now time.Time) (ackedIDs []string, todayUSD, weekUSD float64, err error) {
 	if l == nil || l.cacheDir == "" {
 		return nil, 0, 0, nil
@@ -219,7 +305,7 @@ func (l *CostLedger) ApplyOutboxBatch(commits []port.LedgerOutboxCommit, now tim
 			l.mu.Unlock()
 			return nil, 0, 0, lErr
 		}
-		l.recordPersistedFromPayloadLocked(loaded)
+		l.rebuildPersistedFromPayloadLocked(loaded)
 		l.mem = loaded
 	} else if !inMem {
 		disk, lErr := loadLedgerV2FromDisk(l.cacheDir)
@@ -227,37 +313,50 @@ func (l *CostLedger) ApplyOutboxBatch(commits []port.LedgerOutboxCommit, now tim
 			l.mu.Unlock()
 			return nil, 0, 0, lErr
 		}
-		l.recordPersistedFromPayloadLocked(disk)
+		l.rebuildPersistedFromPayloadLocked(disk)
 		replayPendingEntries(disk, l.pendingCommits, now, verifier)
 		l.mem = disk
 	}
 
-	laterCurrent := computeHasLaterCurrentConfig(commits, verifier)
-	var appliedIDs []string
-	var persistedPrefix []string
-	prefixPersisted := true
-	anyCritical := false
-	for i, c := range commits {
-		if c.UTCDay == "" {
-			c.UTCDay = now.UTC().Format("2006-01-02")
-		}
-		out := applyCommitToLedgerV2WithContext(l.mem, c, now, verifier, laterCurrent[i])
-		if !out.acked {
-			break
-		}
-		if c.CommitID != "" {
-			appliedIDs = append(appliedIDs, c.CommitID)
-			if prefixPersisted {
-				if _, ok := l.persistedCommitIDs[c.CommitID]; ok {
-					persistedPrefix = append(persistedPrefix, c.CommitID)
-				} else {
-					prefixPersisted = false
-				}
+	// Execute against a working clone first in inMem mode so a predecessor mismatch can perform
+	// at most 1 bounded disk reload + local pending merge cleanly without partial mutation.
+	workMem := l.mem
+	if inMem {
+		workMem = cloneLedgerV2(l.mem)
+	}
+	outcomes := applyOutboxBatchToPayload(workMem, commits, now, verifier)
+
+	if inMem {
+		hasPredMismatch := false
+		for _, o := range outcomes {
+			if o.predMismatch {
+				hasPredMismatch = true
+				break
 			}
 		}
+		if hasPredMismatch {
+			if disk, lErr := loadLedgerV2FromDisk(l.cacheDir); lErr == nil {
+				l.rebuildPersistedFromPayloadLocked(disk)
+				replayPendingEntries(disk, l.pendingCommits, now, verifier)
+				workMem = disk
+				outcomes = applyOutboxBatchToPayload(workMem, commits, now, verifier)
+			}
+		}
+		l.mem = workMem
+	}
+
+	anyCritical := false
+	for i, c := range commits {
+		out := outcomes[i]
+		if !out.acked {
+			continue
+		}
 		if out.changed || out.isCriticalRevision {
+			if c.UTCDay == "" {
+				c.UTCDay = now.UTC().Format("2006-01-02")
+			}
 			l.nextPendingSeq++
-			l.pendingCommits = append(l.pendingCommits, pendingCommitEntry{seq: l.nextPendingSeq, commit: c})
+			l.pendingCommits = append(l.pendingCommits, pendingCommitEntry{seq: l.nextPendingSeq, commit: cloneOutboxCommit(c)})
 			l.memVersion++
 			l.dirty = l.memVersion > l.flushedVersion
 		}
@@ -265,34 +364,26 @@ func (l *CostLedger) ApplyOutboxBatch(commits []port.LedgerOutboxCommit, now tim
 			anyCritical = true
 		}
 	}
+	persistedPrefix := l.computePersistedPrefixLocked(commits)
 	todayNano, weekNano := summarizeDaysV2(l.mem.Days, now.UTC())
 	dirty := l.dirty
-	targetVer := l.memVersion
 	l.mu.Unlock()
 
 	if !inMem && (dirty || anyCritical) {
 		if fToday, fWeek, fErr := l.flushReturningSummary(context.Background(), now, 150*time.Millisecond); fErr == nil {
 			l.mu.Lock()
-			persisted := l.flushedVersion >= targetVer
+			ackedOnDisk := l.computePersistedPrefixLocked(commits)
 			l.mu.Unlock()
-			if persisted {
-				return appliedIDs, fToday, fWeek, nil
-			}
-			return persistedPrefix, fToday, fWeek, nil
+			return ackedOnDisk, fToday, fWeek, nil
 		} else if isFutureSchemaErr(fErr) {
 			return nil, 0, 0, fErr
 		}
-		// Flush failed (e.g. daily-cost-v2.json.lock contention): only ack already-persisted prefix
-		// so unpersisted commits remain in CostState.PendingLedgerCommits for lossless replay.
+		// Flush failed (e.g. lock contention): return ONLY session-scoped commits already persisted on disk.
 		return persistedPrefix, NanoToUSD(todayNano), NanoToUSD(weekNano), nil
 	}
 
-	if inMem {
-		// Long-lived in-memory hot path: never prematurely ack commits before FlushWithContext persists them to disk.
-		return persistedPrefix, NanoToUSD(todayNano), NanoToUSD(weekNano), nil
-	}
-
-	return appliedIDs, NanoToUSD(todayNano), NanoToUSD(weekNano), nil
+	// Both long-lived in-memory hot path and no-op idempotent calls ack ONLY commits truly persisted on disk.
+	return persistedPrefix, NanoToUSD(todayNano), NanoToUSD(weekNano), nil
 }
 
 // PreviewOutboxBatch computes exact (todayUSD, weekUSD) for a causal FIFO commit batch with zero
@@ -316,7 +407,7 @@ func (l *CostLedger) PreviewOutboxBatch(commits []port.LedgerOutboxCommit, now t
 	if inMem {
 		if l.mem == nil {
 			loaded, _ := loadLedgerV2FromDisk(l.cacheDir)
-			l.recordPersistedFromPayloadLocked(loaded)
+			l.rebuildPersistedFromPayloadLocked(loaded)
 			l.mem = loaded
 		}
 		base = cloneLedgerV2(l.mem)
@@ -331,53 +422,117 @@ func (l *CostLedger) PreviewOutboxBatch(commits []port.LedgerOutboxCommit, now t
 	}
 	l.mu.Unlock()
 
-	laterCurrent := computeHasLaterCurrentConfig(commits, verifier)
-	for i, c := range commits {
-		if c.UTCDay == "" {
-			c.UTCDay = now.UTC().Format("2006-01-02")
-		}
-		out := applyCommitToLedgerV2WithContext(base, c, now, verifier, laterCurrent[i])
-		if !out.acked {
-			break
-		}
-	}
+	applyOutboxBatchToPayload(base, commits, now, verifier)
 	todayNano, weekNano := summarizeDaysV2(base.Days, now.UTC())
 	return NanoToUSD(todayNano), NanoToUSD(weekNano)
 }
 
-func (l *CostLedger) recordPersistedFromPayloadLocked(p *ledgerV2Payload) {
+func (l *CostLedger) rebuildPersistedFromPayloadLocked(p *ledgerV2Payload) {
+	next := make(map[string]map[string]struct{})
 	if p == nil {
+		l.lastDiskPersistedBySession = next
 		return
 	}
-	if l.persistedCommitIDs == nil {
-		l.persistedCommitIDs = make(map[string]struct{})
+	add := func(sid, id string) {
+		if id == "" {
+			return
+		}
+		if sid == "" {
+			sid = "_anonymous"
+		}
+		m := next[sid]
+		if m == nil {
+			m = make(map[string]struct{})
+			next[sid] = m
+		}
+		m[id] = struct{}{}
 	}
-	for _, s := range p.Sessions {
+	for sid, s := range p.Sessions {
 		if s == nil {
 			continue
 		}
-		if s.LastAppliedCommitID != "" {
-			l.persistedCommitIDs[s.LastAppliedCommitID] = struct{}{}
-		}
+		add(sid, s.LastAppliedCommitID)
 		for _, id := range s.AppliedCommitIDs {
-			if id != "" {
-				l.persistedCommitIDs[id] = struct{}{}
-			}
+			add(sid, id)
 		}
 	}
-	for _, a := range p.ArchivedSessionWatermarks {
+	for sid, a := range p.ArchivedSessionWatermarks {
 		if a == nil {
 			continue
 		}
-		if a.LastAppliedCommitID != "" {
-			l.persistedCommitIDs[a.LastAppliedCommitID] = struct{}{}
-		}
+		add(sid, a.LastAppliedCommitID)
 		for _, id := range a.AppliedCommitIDs {
-			if id != "" {
-				l.persistedCommitIDs[id] = struct{}{}
+			add(sid, id)
+		}
+	}
+	l.lastDiskPersistedBySession = next
+}
+
+// computePersistedPrefixLocked computes the exact session-scoped persisted commit prefix
+// strictly from the latest on-disk snapshot, including unbroken over-64-window prefixes whose
+// anchor commit is confirmed persisted for that exact session.
+func (l *CostLedger) computePersistedPrefixLocked(commits []port.LedgerOutboxCommit) []string {
+	if len(commits) == 0 || len(l.lastDiskPersistedBySession) == 0 {
+		return nil
+	}
+	bySession := make(map[string][]int)
+	for i, c := range commits {
+		if c.CommitID == "" {
+			continue
+		}
+		sid := c.SessionID
+		if sid == "" {
+			sid = "_anonymous"
+		}
+		bySession[sid] = append(bySession[sid], i)
+	}
+
+	persistedIdx := make([]bool, len(commits))
+	for sid, idxs := range bySession {
+		sessSet := l.lastDiskPersistedBySession[sid]
+		if len(sessSet) == 0 {
+			continue
+		}
+		// Find last index in this session's commits confirmed on disk.
+		anchorPos := -1
+		for pos, idx := range idxs {
+			if _, ok := sessSet[commits[idx].CommitID]; ok {
+				anchorPos = pos
+			}
+		}
+		if anchorPos < 0 {
+			continue
+		}
+		unbroken := true
+		for pos := 1; pos <= anchorPos; pos++ {
+			if commits[idxs[pos]].PrevCommitID != commits[idxs[pos-1]].CommitID {
+				unbroken = false
+				break
+			}
+		}
+		if unbroken {
+			for pos := 0; pos <= anchorPos; pos++ {
+				persistedIdx[idxs[pos]] = true
+			}
+		} else {
+			// Fallback: strictly contiguous leading persisted commits only.
+			for _, idx := range idxs {
+				if _, ok := sessSet[commits[idx].CommitID]; ok {
+					persistedIdx[idx] = true
+				} else {
+					break
+				}
 			}
 		}
 	}
+
+	var out []string
+	for i, c := range commits {
+		if persistedIdx[i] && c.CommitID != "" {
+			out = append(out, c.CommitID)
+		}
+	}
+	return out
 }
 
 // PreviewSessionCost computes exact (todayUSD, weekUSD) for a hypothetical commit with zero
@@ -401,6 +556,7 @@ func (l *CostLedger) PreviewSessionCost(commit port.LedgerOutboxCommit, now time
 	if inMem {
 		if l.mem == nil {
 			loaded, _ := loadLedgerV2FromDisk(l.cacheDir)
+			l.rebuildPersistedFromPayloadLocked(loaded)
 			l.mem = loaded
 		}
 		base = cloneLedgerV2(l.mem)
@@ -415,7 +571,7 @@ func (l *CostLedger) PreviewSessionCost(commit port.LedgerOutboxCommit, now time
 	}
 	l.mu.Unlock()
 
-	applyCommitToLedgerV2(base, commit, now, verifier)
+	applyOutboxBatchToPayload(base, []port.LedgerOutboxCommit{commit}, now, verifier)
 	todayNano, weekNano := summarizeDaysV2(base.Days, now.UTC())
 	return NanoToUSD(todayNano), NanoToUSD(weekNano)
 }
@@ -550,8 +706,8 @@ func (l *CostLedger) flushReturningSummary(ctx context.Context, now time.Time, l
 
 	// Phase 3: Re-acquire l.mu and merge disk into current memory without overwriting concurrent V2!
 	l.mu.Lock()
-	// Record ONLY commit IDs truly persisted into disk payload (never blind snapPending IDs).
-	l.recordPersistedFromPayloadLocked(disk)
+	// Rebuild session-scoped persisted map STRICTLY from what was truly persisted onto disk!
+	l.rebuildPersistedFromPayloadLocked(disk)
 	if snapVer > l.flushedVersion {
 		l.flushedVersion = snapVer
 	}
@@ -582,29 +738,12 @@ func (l *CostLedger) flushReturningSummary(ctx context.Context, now time.Time, l
 	return NanoToUSD(todayNano), NanoToUSD(weekNano), nil
 }
 
-func computeHasLaterCurrentConfig(commits []port.LedgerOutboxCommit, verifier port.PricingPolicyVerifier) []bool {
-	res := make([]bool, len(commits))
-	if verifier == nil || len(commits) < 2 {
-		return res
+func cloneOutboxCommit(c port.LedgerOutboxCommit) port.LedgerOutboxCommit {
+	cp := c
+	if len(c.LockedUsage) > 0 {
+		cp.LockedUsage = cloneModelUsageV2(c.LockedUsage)
 	}
-	hasLater := make(map[string]bool)
-	for i := len(commits) - 1; i >= 0; i-- {
-		c := commits[i]
-		sid := c.SessionID
-		if hasLater[sid] {
-			res[i] = true
-		}
-		if c.ConfigFileHash != "" {
-			domainKey := c.ConfigDomainKey
-			if domainKey == "" {
-				domainKey = "default"
-			}
-			if liveHash, valid := verifier.VerifyCurrentFileHash(domainKey); valid && liveHash == c.ConfigFileHash {
-				hasLater[sid] = true
-			}
-		}
-	}
-	return res
+	return cp
 }
 
 func replayPendingEntries(p *ledgerV2Payload, entries []pendingCommitEntry, now time.Time, verifier port.PricingPolicyVerifier) {
@@ -615,10 +754,7 @@ func replayPendingEntries(p *ledgerV2Payload, entries []pendingCommitEntry, now 
 	for i, e := range entries {
 		commits[i] = e.commit
 	}
-	laterCurrent := computeHasLaterCurrentConfig(commits, verifier)
-	for i, c := range commits {
-		applyCommitToLedgerV2WithContext(p, c, now, verifier, laterCurrent[i])
-	}
+	applyOutboxBatchToPayload(p, commits, now, verifier)
 }
 
 // FlushContext satisfies port.Flusher.
@@ -676,6 +812,7 @@ func (l *CostLedger) Summarize(now time.Time) (todayUSD, weekUSD float64, sessio
 	if l.inMemoryHotPath {
 		if l.mem == nil {
 			loaded, _ := loadLedgerV2FromDisk(l.cacheDir)
+			l.rebuildPersistedFromPayloadLocked(loaded)
 			l.mem = loaded
 		}
 		data = cloneLedgerV2(l.mem)
@@ -722,4 +859,5 @@ var (
 	_ port.Flusher              = (*CostLedger)(nil)
 	_ port.LedgerStore          = (*CostLedger)(nil)
 	_ port.VersionedLedgerStore = (*CostLedger)(nil)
+	_ port.LedgerSessionReader  = (*CostLedger)(nil)
 )

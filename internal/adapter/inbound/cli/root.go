@@ -23,6 +23,7 @@ import (
 	"github.com/FlameMida/agent-hud/internal/adapter/inbound/mcp"
 	"github.com/FlameMida/agent-hud/internal/adapter/inbound/tui"
 
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/collector/agydb"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/collector/custom"
 	gitcol "github.com/FlameMida/agent-hud/internal/adapter/outbound/collector/git"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/collector/sysmem"
@@ -143,28 +144,29 @@ func NewRunner(deps Deps) *Runner {
 }
 
 type renderPipeline struct {
-	cfgStore          *jsonc.Store
-	fileCache         *cache.FileCache
-	ledger            *cache.CostLedger
-	costState         *cache.CostStateStore
-	pricingCatalog    *pricingadapter.CatalogStore
-	costResolver      *app.CostResolver
-	quotaSnap         *cache.QuotaSnapshotStore
-	sessionSnap       port.SessionSnapshotStore
-	hookStore         *cache.HookEventStore
-	updStateStore     *updateadapter.StateStore
-	syncTrigger       *syncadapter.BackgroundTrigger
-	updateTrigger     *syncadapter.BackgroundUpdateTrigger
-	collectors        []port.Collector
-	renderSvc         *app.RenderService
-	builder           *layout.Builder
-	emitter           port.TargetEmitter
-	uiEmitter         port.TargetEmitter
-	tr                port.Translator
-	swrFlusher        port.Flusher
-	queueFlushers     []port.Flusher
-	flushers          []port.Flusher
-	persistenceErrors port.PersistenceErrorRecorder
+	cfgStore            *jsonc.Store
+	fileCache           *cache.FileCache
+	ledger              *cache.CostLedger
+	costState           *cache.CostStateStore
+	pricingCatalog      *pricingadapter.CatalogStore
+	costResolver        *app.CostResolver
+	quotaSnap           *cache.QuotaSnapshotStore
+	sessionSnap         port.SessionSnapshotStore
+	hookStore           *cache.HookEventStore
+	updStateStore       *updateadapter.StateStore
+	syncTrigger         *syncadapter.BackgroundTrigger
+	updateTrigger       *syncadapter.BackgroundUpdateTrigger
+	collectors          []port.Collector
+	agyConvRootResolver port.AgyConvRootResolver
+	renderSvc           *app.RenderService
+	builder             *layout.Builder
+	emitter             port.TargetEmitter
+	uiEmitter           port.TargetEmitter
+	tr                  port.Translator
+	swrFlusher          port.Flusher
+	queueFlushers       []port.Flusher
+	flushers            []port.Flusher
+	persistenceErrors   port.PersistenceErrorRecorder
 }
 
 // buildRenderPipeline is the unified render assembly shared by NewDefaultRunner and newFastRenderRunner.
@@ -231,8 +233,21 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 	collectors := []port.Collector{
 		gitcol.NewCollector(fileCache, gitCmdTimeout),
 		transcript.NewCollector(fileCache, transcript.WithEnv(env)),
+		agydb.NewCollector(fileCache, agydb.WithEnv(env)),
 		workspace.NewCollector(fileCache),
 		sysmem.NewCollector(fileCache),
+	}
+
+	agyConvRootResolver := func(_ map[string]string) (string, bool) {
+		cliDir := paths.AgyCLIConfigDir(env)
+		if cliDir == "" {
+			return "", false
+		}
+		rawConv := filepath.Join(cliDir, "conversations")
+		if canon, err := paths.ResolveCanonicalTarget(rawConv); err == nil && canon != "" {
+			return canon, true
+		}
+		return filepath.Clean(rawConv), true
 	}
 
 	stagingFactory := func() port.StagingCacheStore {
@@ -273,31 +288,33 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 		renderSvc.SetUpdateSupport(Version, updStateStore, updateTrigger)
 		renderSvc.SetCommitQueue(commitQueue)
 		renderSvc.SetStagingFactory(stagingFactory)
+		renderSvc.SetAgyConvRootResolver(agyConvRootResolver)
 		renderSvc.SetPersistenceErrorRecorder(persistenceTracker)
 
 		return &renderPipeline{
-			cfgStore:          cfgStore,
-			fileCache:         fileCache,
-			ledger:            ledger,
-			costState:         costState,
-			pricingCatalog:    pricingCatalog,
-			costResolver:      costResolver,
-			quotaSnap:         quotaSnap,
-			sessionSnap:       sessionSnap,
-			hookStore:         hookStore,
-			updStateStore:     updStateStore,
-			syncTrigger:       syncTrigger,
-			updateTrigger:     updateTrigger,
-			collectors:        collectors,
-			renderSvc:         renderSvc,
-			builder:           builder,
-			emitter:           emitter,
-			uiEmitter:         uiEmitter,
-			tr:                tr,
-			swrFlusher:        swrFlusher,
-			queueFlushers:     queueFlushers,
-			flushers:          flushers,
-			persistenceErrors: persistenceTracker,
+			cfgStore:            cfgStore,
+			fileCache:           fileCache,
+			ledger:              ledger,
+			costState:           costState,
+			pricingCatalog:      pricingCatalog,
+			costResolver:        costResolver,
+			quotaSnap:           quotaSnap,
+			sessionSnap:         sessionSnap,
+			hookStore:           hookStore,
+			updStateStore:       updStateStore,
+			syncTrigger:         syncTrigger,
+			updateTrigger:       updateTrigger,
+			collectors:          collectors,
+			agyConvRootResolver: agyConvRootResolver,
+			renderSvc:           renderSvc,
+			builder:             builder,
+			emitter:             emitter,
+			uiEmitter:           uiEmitter,
+			tr:                  tr,
+			swrFlusher:          swrFlusher,
+			queueFlushers:       queueFlushers,
+			flushers:            flushers,
+			persistenceErrors:   persistenceTracker,
 		}
 	}
 
@@ -310,29 +327,31 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 	renderSvc.SetSyncTrigger(syncTrigger)
 	renderSvc.SetUpdateSupport(Version, updStateStore, updateTrigger)
 	renderSvc.SetStagingFactory(stagingFactory)
+	renderSvc.SetAgyConvRootResolver(agyConvRootResolver)
 
 	return &renderPipeline{
-		cfgStore:       cfgStore,
-		fileCache:      fileCache,
-		ledger:         ledger,
-		costState:      costState,
-		pricingCatalog: pricingCatalog,
-		costResolver:   costResolver,
-		quotaSnap:      quotaSnap,
-		sessionSnap:    sessionSnap,
-		hookStore:      hookStore,
-		updStateStore:  updStateStore,
-		syncTrigger:    syncTrigger,
-		updateTrigger:  updateTrigger,
-		collectors:     collectors,
-		renderSvc:      renderSvc,
-		builder:        builder,
-		emitter:        emitter,
-		uiEmitter:      uiEmitter,
-		tr:             tr,
-		swrFlusher:     swrFlusher,
-		queueFlushers:  queueFlushers,
-		flushers:       flushers,
+		cfgStore:            cfgStore,
+		fileCache:           fileCache,
+		ledger:              ledger,
+		costState:           costState,
+		pricingCatalog:      pricingCatalog,
+		costResolver:        costResolver,
+		quotaSnap:           quotaSnap,
+		sessionSnap:         sessionSnap,
+		hookStore:           hookStore,
+		updStateStore:       updStateStore,
+		syncTrigger:         syncTrigger,
+		updateTrigger:       updateTrigger,
+		collectors:          collectors,
+		agyConvRootResolver: agyConvRootResolver,
+		renderSvc:           renderSvc,
+		builder:             builder,
+		emitter:             emitter,
+		uiEmitter:           uiEmitter,
+		tr:                  tr,
+		swrFlusher:          swrFlusher,
+		queueFlushers:       queueFlushers,
+		flushers:            flushers,
 	}
 }
 
@@ -434,6 +453,7 @@ func NewDefaultRunnerWithOptions(env map[string]string, opts ...RunnerOption) *R
 	inspectSvc.SetConfigStore(p.cfgStore)
 	inspectSvc.SetTranslator(p.tr)
 	inspectSvc.SetCostResolver(p.costResolver)
+	inspectSvc.SetAgyConvRootResolver(p.agyConvRootResolver)
 
 	pricingFetcher := pricingadapter.NewFetcher()
 	syncStateStore := syncadapter.NewStateStore(cacheDir)

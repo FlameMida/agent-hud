@@ -56,8 +56,8 @@ func TestBuiltinThemesSixPalettesAndExplicitOverrideMask(t *testing.T) {
 		if preset.Name != name {
 			t.Errorf("ThemePreset(%q).Name = %q", name, preset.Name)
 		}
-		if preset.Icons != "unicode" || preset.Separator != " │ " {
-			t.Errorf("ThemePreset(%q) icons=%q sep=%q, want unicode / ' │ '", name, preset.Icons, preset.Separator)
+		if preset.Icons != "unicode" || preset.Separator != "  " {
+			t.Errorf("ThemePreset(%q) icons=%q sep=%q, want unicode / '  '", name, preset.Icons, preset.Separator)
 		}
 		if preset.Colors != wantPalettes[name] {
 			t.Errorf("ThemePreset(%q).Colors = %+v, want %+v", name, preset.Colors, wantPalettes[name])
@@ -375,14 +375,25 @@ func TestLayoutAndPathValidationMergeDiffZeroPreservation(t *testing.T) {
 		}
 	}
 
-	// 5. PresetProfile("full") matches R5 three-row balanced anchors & narrow hideSegments.
+	// 5. PresetProfile("full") matches Material 3 four-row balanced wide/narrow anchors & narrow hideSegments.
 	wantRows := []config.RowSpec{
-		{Left: []string{"status", "model", "context", "project", "git"}, Right: []string{"duration", "cost"}},
-		{Left: []string{"quota", "cache", "tokens"}, Right: []string{"speed"}},
-		{Left: []string{"tools", "agents", "tasks", "mcp"}, Right: []string{"environment", "session"}},
+		{Left: []string{"status", "model", "project", "git"}, Right: []string{"duration", "cost"}},
+		{Left: []string{"context", "cache", "tokens"}, Right: []string{"quota:primary"}},
+		{Left: []string{"tools", "agents", "tasks"}, Right: []string{"quota:secondary"}},
+		{Left: []string{"mcp", "environment"}, Right: []string{"sandbox", "speed"}},
 	}
 	if !reflect.DeepEqual(base.Layout.Rows, wantRows) {
 		t.Fatalf("PresetProfile(full).Layout.Rows = %+v, want %+v", base.Layout.Rows, wantRows)
+	}
+	wantNarrowRows := []config.RowSpec{
+		{Left: []string{"status", "model"}, Right: []string{"duration", "cost"}},
+		{Left: []string{"project", "git"}, Right: []string{"context"}},
+		{Left: []string{"cache", "tokens"}, Right: []string{"quota:primary"}},
+		{Left: []string{"tools", "agents", "tasks"}, Right: []string{"quota:secondary"}},
+		{Left: []string{"mcp", "environment"}, Right: []string{"sandbox", "speed"}},
+	}
+	if !reflect.DeepEqual(base.Layout.Narrow.Rows, wantNarrowRows) {
+		t.Fatalf("PresetProfile(full).Layout.Narrow.Rows = %+v, want %+v", base.Layout.Narrow.Rows, wantNarrowRows)
 	}
 	wantHide := []string{"environment", "session"}
 	if !reflect.DeepEqual(base.Layout.Narrow.HideSegments, wantHide) {

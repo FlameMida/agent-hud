@@ -39,7 +39,7 @@ func (b *Builder) Build(state hud.CanonicalState, profile config.Profile, widthB
 		if ascii {
 			rawSep = " | "
 		} else {
-			rawSep = " │ "
+			rawSep = "  "
 		}
 	}
 	sep := SanitizeSeparator(rawSep)
@@ -48,12 +48,11 @@ func (b *Builder) Build(state hud.CanonicalState, profile config.Profile, widthB
 		ellipsis = "."
 	}
 
-	padL := effProfile.EffectivePaddingLeft()
-	padR := effProfile.EffectivePaddingRight()
+	padL, padR := effProfile.EffectivePaddingForWidth(widthBudget)
 	padT := effProfile.EffectivePaddingTop()
 	rowGap := effProfile.EffectiveRowGap()
 	alignMode := effProfile.EffectiveAlignMode()
-	minGap := effProfile.EffectiveMinGap()
+	minGap := effProfile.EffectiveMinGapForWidth(widthBudget)
 
 	hostWidth := widthBudget
 	contentWidth := 0
@@ -63,9 +62,16 @@ func (b *Builder) Build(state hud.CanonicalState, profile config.Profile, widthB
 	}
 
 	narrow := effProfile.IsNarrow(hostWidth)
+	tiny := hostWidth > 0 && hostWidth < 76
 	effectivePathMaxLen := effProfile.EffectivePathMaxLength()
-	if narrow && effectivePathMaxLen > 16 {
-		effectivePathMaxLen = 16
+	if tiny {
+		if effectivePathMaxLen > 14 {
+			effectivePathMaxLen = 14
+		}
+	} else if narrow {
+		if effectivePathMaxLen > 24 {
+			effectivePathMaxLen = 24
+		}
 	}
 
 	baseRC := renderCtx{
@@ -75,19 +81,86 @@ func (b *Builder) Build(state hud.CanonicalState, profile config.Profile, widthB
 		thresholds:          thresholds,
 		sep:                 sep,
 		narrow:              narrow,
+		tiny:                tiny,
 		ascii:               ascii,
 		effectivePathMaxLen: effectivePathMaxLen,
 		tr:                  b.tr,
 	}
 
-	rowSpecs := effProfile.EffectiveRows(state.HostID, hostWidth)
-	var rows []RowNode
-	for _, rs := range rowSpecs {
-		row, ok := buildSingleRow(rs, baseRC, contentWidth, alignMode, minGap, ellipsis)
-		if !ok {
+	var hidden map[string]struct{}
+	if narrow {
+		hidden = config.ExpandHiddenSegments(effProfile.Layout.Narrow.HideSegments)
+	}
+
+	var rowPlans []adaptiveRowPlan
+	if effProfile.UsesExplicitRowsForWidth(state.HostID, hostWidth) {
+		unfilteredRows := unfilteredExplicitRows(effProfile, narrow)
+		baseRC.hasDeclaredSandbox = rowsDeclareSegment(unfilteredRows, "sandbox") || hasHiddenSegment(hidden, "sandbox")
+		rowSpecs := effProfile.EffectiveRows(state.HostID, hostWidth)
+		rowPlans = make([]adaptiveRowPlan, 0, len(rowSpecs))
+		for _, rs := range rowSpecs {
+			cg := map[string]string{
+				"tools":       "activity",
+				"agents":      "activity",
+				"tasks":       "activity",
+				"mcp":         "bottom_left",
+				"environment": "bottom_left",
+			}
+			if narrow {
+				cg["cache"] = "metric"
+				cg["tokens"] = "metric"
+			}
+			rowPlans = append(rowPlans, adaptiveRowPlan{
+				RowSpec:       rs,
+				role:          inferRowRole(len(rowPlans), rs),
+				compactGroups: cg,
+			})
+		}
+	} else {
+		presetName := effProfile.EffectivePreset(state.HostID)
+		baseRC.hasDeclaredSandbox = presetDeclaresSandbox(presetName) || hasHiddenSegment(hidden, "sandbox")
+		facts := computeLayoutStateFacts(baseRC, hidden)
+		rowPlans = resolveAdaptivePresetRows(presetName, narrow, tiny, facts, hidden)
+	}
+
+	// Identify dual-row quota pair (quota:primary + quota:secondary on two distinct rows) for
+	// bounded <=3-step shared degradation convergence and cross-row window-semantic alignment.
+	primaryIdx, secondaryIdx := findDualQuotaRowIndices(rowPlans)
+	fams := splitQuotaFamilies(state.Quotas, baseRC)
+	hasDualQuotaPair := primaryIdx >= 0 && secondaryIdx >= 0 && primaryIdx != secondaryIdx && len(fams) >= 2
+
+	builtRows := make([]RowNode, len(rowPlans))
+	builtOK := make([]bool, len(rowPlans))
+
+	if hasDualQuotaPair {
+		builtRows[primaryIdx], builtOK[primaryIdx], builtRows[secondaryIdx], builtOK[secondaryIdx] =
+			buildDualQuotaRowsConverged(rowPlans[primaryIdx], rowPlans[secondaryIdx], baseRC, fams, contentWidth, alignMode, minGap, ellipsis)
+		if builtOK[primaryIdx] {
+			builtRows[primaryIdx].Role = rowPlans[primaryIdx].role
+		}
+		if builtOK[secondaryIdx] {
+			builtRows[secondaryIdx].Role = rowPlans[secondaryIdx].role
+		}
+	}
+
+	for i, rp := range rowPlans {
+		if hasDualQuotaPair && (i == primaryIdx || i == secondaryIdx) {
 			continue
 		}
-		rows = append(rows, row)
+		rowRC := makeRowRenderCtx(baseRC, rp)
+		row, _, ok := buildSingleRowWithDiag(rp.RowSpec, rowRC, contentWidth, alignMode, minGap, ellipsis)
+		if ok {
+			row.Role = rp.role
+		}
+		builtRows[i] = row
+		builtOK[i] = ok
+	}
+
+	var rows []RowNode
+	for i := range builtRows {
+		if builtOK[i] {
+			rows = append(rows, builtRows[i])
+		}
 	}
 
 	hostVersion := ""
@@ -135,21 +208,552 @@ func shrinkMarginsDeterministic(hostWidth, padL, padR int) (int, int) {
 	return padL, padR
 }
 
+type layoutStateFacts struct {
+	QuotaFamilyCount int
+	HasQuota         bool
+	HasTools         bool
+	HasAgents        bool
+	HasTasks         bool
+	HasSpeed         bool
+	HasSandbox       bool
+	HasCost          bool
+	HasTokens        bool
+	HasCache         bool
+}
+
+type adaptiveRowPlan struct {
+	config.RowSpec
+	role                  RowRole
+	compactGroups         map[string]string
+	tokensShortOnly       bool
+	speedShort            bool
+	costCompact           bool
+	quotaForcePercentOnly bool
+	quotaOmitReset        bool
+	quotaFirstOnly        bool
+}
+
+func inferRowRole(rowIdx int, rs config.RowSpec) RowRole {
+	if rowIdx == 0 {
+		return RowRoleIdentity
+	}
+	hasContext := rowSpecContains(rs, "context")
+	if hasContext {
+		return RowRoleMetrics
+	}
+	hasSecQuota := rowSpecContains(rs, "quota:secondary")
+	hasPriQuota := rowSpecContains(rs, "quota:primary") || rowSpecContains(rs, "quota")
+	hasBottom := rowSpecContains(rs, "mcp") || rowSpecContains(rs, "sandbox") || rowSpecContains(rs, "speed")
+	if hasSecQuota {
+		return RowRoleSecondaryQuota
+	}
+	if hasPriQuota {
+		return RowRolePrimaryQuota
+	}
+	if hasBottom {
+		return RowRoleBottom
+	}
+	return RowRoleActivity
+}
+
+func hasHiddenSegment(hidden map[string]struct{}, id string) bool {
+	if len(hidden) == 0 {
+		return false
+	}
+	_, ok := hidden[id]
+	return ok
+}
+
+func unfilteredExplicitRows(eff config.Profile, narrow bool) []config.RowSpec {
+	hasExplicitNarrow := len(eff.Layout.Narrow.Rows) > 0
+	if eff.ProvenanceResolved {
+		hasExplicitNarrow = eff.ExplicitNarrowRows && len(eff.Layout.Narrow.Rows) > 0
+	}
+	if narrow && hasExplicitNarrow {
+		return eff.Layout.Narrow.Rows
+	}
+	return eff.Layout.Rows
+}
+
+func rowsDeclareSegment(rows []config.RowSpec, id string) bool {
+	for _, r := range rows {
+		for _, s := range r.Left {
+			if s == id {
+				return true
+			}
+		}
+		for _, s := range r.Right {
+			if s == id {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func presetDeclaresSandbox(presetName string) bool {
+	switch strings.ToLower(strings.TrimSpace(presetName)) {
+	case "full", "compact":
+		return true
+	default:
+		return false
+	}
+}
+
+func computeLayoutStateFacts(rc renderCtx, hidden map[string]struct{}) layoutStateFacts {
+	canShow := func(id string) bool {
+		return !hasHiddenSegment(hidden, id)
+	}
+	var facts layoutStateFacts
+	fams := splitQuotaFamilies(rc.state.Quotas, rc)
+	if len(fams) >= 1 && canShow("quota:primary") {
+		facts.QuotaFamilyCount = 1
+		if len(fams) >= 2 && canShow("quota:secondary") {
+			facts.QuotaFamilyCount = 2
+		}
+		facts.HasQuota = true
+	}
+	if canShow("tools") {
+		_, facts.HasTools = renderTools(rc)
+	}
+	if canShow("agents") {
+		_, facts.HasAgents = renderAgents(rc)
+	}
+	if canShow("tasks") {
+		_, facts.HasTasks = renderTasks(rc)
+	}
+	if canShow("speed") {
+		_, facts.HasSpeed = renderSpeed(rc)
+	}
+	if canShow("sandbox") {
+		_, facts.HasSandbox = renderSandbox(rc)
+	}
+	if canShow("cost") {
+		_, facts.HasCost = renderCost(rc)
+	}
+	if canShow("tokens") {
+		_, facts.HasTokens = renderTokens(rc)
+	}
+	if canShow("cache") {
+		_, facts.HasCache = renderCache(rc)
+	}
+	return facts
+}
+
+func filterRowPlanByHidden(rp adaptiveRowPlan, hidden map[string]struct{}) (adaptiveRowPlan, bool) {
+	if len(hidden) == 0 {
+		return rp, len(rp.Left) > 0 || len(rp.Right) > 0
+	}
+	filterSide := func(ids []string) []string {
+		var out []string
+		for _, id := range ids {
+			if !hasHiddenSegment(hidden, id) {
+				out = append(out, id)
+			}
+		}
+		return out
+	}
+	rp.Left = filterSide(rp.Left)
+	rp.Right = filterSide(rp.Right)
+	return rp, len(rp.Left) > 0 || len(rp.Right) > 0
+}
+
+func resolveAdaptivePresetRows(presetName string, narrow, tiny bool, facts layoutStateFacts, hidden map[string]struct{}) []adaptiveRowPlan {
+	hasActivity := facts.HasTools || facts.HasAgents || facts.HasTasks
+	hasBottomRight := facts.HasSandbox || facts.HasSpeed
+	isBusy := facts.HasCache || facts.HasTokens || facts.HasSpeed || hasActivity
+
+	actGroup := map[string]string{"tools": "activity", "agents": "activity", "tasks": "activity"}
+	botLeftGroup := map[string]string{"mcp": "bottom_left", "environment": "bottom_left"}
+	agyBotLeftGroup := map[string]string{"mcp": "bottom_left", "agents": "bottom_left", "tasks": "bottom_left"}
+	metricGroup := map[string]string{"cache": "metric", "tokens": "metric", "speed": "metric"}
+
+	var raw []adaptiveRowPlan
+
+	switch strings.ToLower(strings.TrimSpace(presetName)) {
+	case "zen":
+		if !narrow {
+			raw = []adaptiveRowPlan{
+				{RowSpec: config.RowSpec{Left: []string{"status", "model", "context"}}, role: RowRoleIdentity},
+			}
+		} else {
+			raw = []adaptiveRowPlan{
+				{RowSpec: config.RowSpec{Left: []string{"status", "model"}, Right: []string{"context"}}, role: RowRoleIdentity},
+			}
+		}
+
+	case "minimal":
+		rightChoice := []string{"duration"}
+		costCompact := false
+		if facts.HasQuota {
+			rightChoice = []string{"quota:primary"}
+		} else if facts.HasCost {
+			rightChoice = []string{"cost"}
+			costCompact = true
+		}
+		if !narrow {
+			raw = []adaptiveRowPlan{
+				{
+					RowSpec:               config.RowSpec{Left: []string{"status", "model", "context", "project", "git"}, Right: rightChoice},
+					role:                  RowRoleIdentity,
+					costCompact:           costCompact,
+					quotaForcePercentOnly: true,
+					quotaFirstOnly:        true,
+				},
+			}
+		} else {
+			raw = []adaptiveRowPlan{
+				{RowSpec: config.RowSpec{Left: []string{"status", "model"}, Right: []string{"context"}}, role: RowRoleIdentity},
+				{
+					RowSpec:               config.RowSpec{Left: []string{"project", "git"}, Right: rightChoice},
+					role:                  RowRoleMetrics,
+					costCompact:           costCompact,
+					quotaForcePercentOnly: true,
+					quotaOmitReset:        true,
+				},
+			}
+		}
+
+	case "compact":
+		if !narrow {
+			raw = append(raw, adaptiveRowPlan{
+				RowSpec: config.RowSpec{Left: []string{"status", "model", "project", "git"}, Right: []string{"duration", "cost"}},
+				role:    RowRoleIdentity,
+			})
+			if facts.HasQuota {
+				raw = append(raw, adaptiveRowPlan{
+					RowSpec: config.RowSpec{Left: []string{"context", "cache"}, Right: []string{"quota:primary"}},
+					role:    RowRoleMetrics,
+				})
+			} else {
+				raw = append(raw, adaptiveRowPlan{
+					RowSpec: config.RowSpec{Left: []string{"context", "cache"}, Right: []string{"sandbox", "speed"}},
+					role:    RowRoleMetrics,
+				})
+			}
+			if facts.QuotaFamilyCount >= 2 {
+				if hasActivity {
+					raw = append(raw, adaptiveRowPlan{
+						RowSpec:       config.RowSpec{Left: []string{"tools", "agents", "tasks"}, Right: []string{"quota:secondary"}},
+						role:          RowRoleSecondaryQuota,
+						compactGroups: actGroup,
+					})
+				} else {
+					raw = append(raw, adaptiveRowPlan{
+						RowSpec: config.RowSpec{Left: []string{"sandbox", "speed"}, Right: []string{"quota:secondary"}},
+						role:    RowRoleSecondaryQuota,
+					})
+				}
+			}
+		} else {
+			raw = append(raw,
+				adaptiveRowPlan{RowSpec: config.RowSpec{Left: []string{"status", "model"}, Right: []string{"duration", "cost"}}, role: RowRoleIdentity},
+				adaptiveRowPlan{RowSpec: config.RowSpec{Left: []string{"project", "git"}, Right: []string{"context"}}, role: RowRoleMetrics},
+			)
+			switch {
+			case facts.QuotaFamilyCount >= 2:
+				raw = append(raw, adaptiveRowPlan{
+					RowSpec:               config.RowSpec{Left: []string{"cache", "speed"}, Right: []string{"quota:primary"}},
+					role:                  RowRolePrimaryQuota,
+					compactGroups:         metricGroup,
+					speedShort:            true,
+					quotaForcePercentOnly: true,
+				})
+				if hasActivity {
+					raw = append(raw, adaptiveRowPlan{
+						RowSpec:               config.RowSpec{Left: []string{"tools", "agents", "tasks"}, Right: []string{"quota:secondary"}},
+						role:                  RowRoleSecondaryQuota,
+						compactGroups:         actGroup,
+						quotaForcePercentOnly: true,
+					})
+				} else {
+					raw = append(raw, adaptiveRowPlan{
+						RowSpec:               config.RowSpec{Left: []string{"mcp"}, Right: []string{"quota:secondary"}},
+						role:                  RowRoleSecondaryQuota,
+						quotaForcePercentOnly: true,
+					})
+				}
+			case facts.QuotaFamilyCount == 1:
+				raw = append(raw, adaptiveRowPlan{
+					RowSpec:               config.RowSpec{Left: []string{"quota:primary"}, Right: []string{"speed"}},
+					role:                  RowRolePrimaryQuota,
+					speedShort:            true,
+					quotaForcePercentOnly: tiny,
+				})
+			case isBusy:
+				raw = append(raw, adaptiveRowPlan{
+					RowSpec:         config.RowSpec{Left: []string{"cache", "tokens"}, Right: []string{"sandbox", "speed"}},
+					role:            RowRoleBottom,
+					compactGroups:   metricGroup,
+					tokensShortOnly: true,
+				})
+			}
+		}
+
+	default: // "full"
+		if !narrow {
+			raw = append(raw, adaptiveRowPlan{
+				RowSpec: config.RowSpec{Left: []string{"status", "model", "project", "git"}, Right: []string{"duration", "cost"}},
+				role:    RowRoleIdentity,
+			})
+			if facts.HasQuota {
+				raw = append(raw, adaptiveRowPlan{
+					RowSpec:         config.RowSpec{Left: []string{"context", "cache", "tokens"}, Right: []string{"quota:primary"}},
+					role:            RowRoleMetrics,
+					tokensShortOnly: true,
+				})
+			} else {
+				raw = append(raw, adaptiveRowPlan{
+					RowSpec: config.RowSpec{Left: []string{"context", "cache"}, Right: []string{"tokens"}},
+					role:    RowRoleMetrics,
+				})
+			}
+			if !hasActivity && !hasBottomRight && facts.QuotaFamilyCount >= 2 {
+				raw = append(raw, adaptiveRowPlan{
+					RowSpec:       config.RowSpec{Left: []string{"mcp", "environment"}, Right: []string{"quota:secondary"}},
+					role:          RowRoleBottom,
+					compactGroups: botLeftGroup,
+				})
+			} else {
+				if hasActivity || facts.QuotaFamilyCount >= 2 {
+					r3Role := RowRoleActivity
+					if facts.QuotaFamilyCount >= 2 {
+						r3Role = RowRoleSecondaryQuota
+					}
+					raw = append(raw, adaptiveRowPlan{
+						RowSpec:       config.RowSpec{Left: []string{"tools", "agents", "tasks"}, Right: []string{"quota:secondary"}},
+						role:          r3Role,
+						compactGroups: actGroup,
+					})
+				}
+				raw = append(raw, adaptiveRowPlan{
+					RowSpec:       config.RowSpec{Left: []string{"mcp", "environment"}, Right: []string{"sandbox", "speed"}},
+					role:          RowRoleBottom,
+					compactGroups: botLeftGroup,
+				})
+			}
+		} else {
+			raw = append(raw,
+				adaptiveRowPlan{RowSpec: config.RowSpec{Left: []string{"status", "model"}, Right: []string{"duration", "cost"}}, role: RowRoleIdentity},
+				adaptiveRowPlan{RowSpec: config.RowSpec{Left: []string{"project", "git"}, Right: []string{"context"}}, role: RowRoleMetrics},
+			)
+			switch {
+			case facts.QuotaFamilyCount >= 2:
+				r3Left := []string{"cache", "tokens"}
+				if tiny {
+					r3Left = []string{"cache"}
+				}
+				raw = append(raw, adaptiveRowPlan{
+					RowSpec:               config.RowSpec{Left: r3Left, Right: []string{"quota:primary"}},
+					role:                  RowRolePrimaryQuota,
+					compactGroups:         metricGroup,
+					tokensShortOnly:       true,
+					quotaForcePercentOnly: true,
+				})
+				raw = append(raw, adaptiveRowPlan{
+					RowSpec:               config.RowSpec{Left: []string{"tools"}, Right: []string{"quota:secondary"}},
+					role:                  RowRoleSecondaryQuota,
+					quotaForcePercentOnly: true,
+				})
+				botLeft := []string{"mcp", "agents", "tasks"}
+				if tiny {
+					botLeft = []string{"mcp"}
+				}
+				raw = append(raw, adaptiveRowPlan{
+					RowSpec:       config.RowSpec{Left: botLeft, Right: []string{"sandbox", "speed"}},
+					role:          RowRoleBottom,
+					compactGroups: agyBotLeftGroup,
+				})
+			case facts.QuotaFamilyCount == 1:
+				r3Right := []string{"cache", "tokens"}
+				if tiny {
+					r3Right = []string{"tokens"}
+				}
+				raw = append(raw, adaptiveRowPlan{
+					RowSpec:               config.RowSpec{Left: []string{"quota:primary"}, Right: r3Right},
+					role:                  RowRolePrimaryQuota,
+					compactGroups:         metricGroup,
+					tokensShortOnly:       true,
+					quotaForcePercentOnly: tiny,
+				})
+				if hasActivity {
+					raw = append(raw, adaptiveRowPlan{
+						RowSpec:       config.RowSpec{Left: []string{"tools", "agents", "tasks"}},
+						role:          RowRoleActivity,
+						compactGroups: actGroup,
+					})
+				}
+				raw = append(raw, adaptiveRowPlan{
+					RowSpec: config.RowSpec{Left: []string{"mcp"}, Right: []string{"sandbox", "speed"}},
+					role:    RowRoleBottom,
+				})
+			default:
+				if isBusy {
+					raw = append(raw, adaptiveRowPlan{
+						RowSpec: config.RowSpec{Left: []string{"cache"}, Right: []string{"tokens"}},
+						role:    RowRoleActivity,
+					})
+					if hasActivity {
+						raw = append(raw, adaptiveRowPlan{
+							RowSpec:       config.RowSpec{Left: []string{"tools", "agents", "tasks"}},
+							role:          RowRoleActivity,
+							compactGroups: actGroup,
+						})
+					}
+				}
+				raw = append(raw, adaptiveRowPlan{
+					RowSpec: config.RowSpec{Left: []string{"mcp"}, Right: []string{"sandbox", "speed"}},
+					role:    RowRoleBottom,
+				})
+			}
+		}
+	}
+
+	if !narrow || len(hidden) == 0 {
+		return raw
+	}
+	out := make([]adaptiveRowPlan, 0, len(raw))
+	for _, rp := range raw {
+		if filtered, ok := filterRowPlanByHidden(rp, hidden); ok {
+			out = append(out, filtered)
+		}
+	}
+	return out
+}
+
 var (
 	l5aDropOrder = []string{
 		"session", "environment", "memory", "custom:*",
-		"mcp", "tasks", "agents", "duration", "tokens", "cache",
+		"mcp", "tasks", "agents", "duration", "tokens", "cache", "sandbox",
 	}
 	l5cDropOrder = []string{
-		"speed", "git", "project", "tools", "quota", "cost",
+		"speed", "git", "project", "tools", "quota:secondary", "quota:primary", "quota", "cost",
 	}
 )
 
-func buildSingleRow(rs config.RowSpec, baseRC renderCtx, contentWidth int, alignMode string, minGap int, ellipsis string) (RowNode, bool) {
+type sharedQuotaMode uint8
+
+const (
+	sharedQuotaFull sharedQuotaMode = iota
+	sharedQuotaPercentWithReset
+	sharedQuotaPercentNoReset
+	sharedQuotaUnalignedCompact
+)
+
+func makeRowRenderCtx(baseRC renderCtx, rp adaptiveRowPlan) renderCtx {
+	rc := baseRC
+	rc.compactGroups = rp.compactGroups
+	rc.tokensShortOnly = rp.tokensShortOnly
+	rc.speedShort = rp.speedShort
+	rc.costCompact = rp.costCompact
+	rc.quotaForcePercentOnly = rp.quotaForcePercentOnly
+	rc.quotaOmitReset = rp.quotaOmitReset
+	rc.quotaFirstOnly = rp.quotaFirstOnly
+	return rc
+}
+
+func rowSpecContains(rs config.RowSpec, id string) bool {
+	for _, s := range rs.Left {
+		if s == id {
+			return true
+		}
+	}
+	for _, s := range rs.Right {
+		if s == id {
+			return true
+		}
+	}
+	return false
+}
+
+func findDualQuotaRowIndices(plans []adaptiveRowPlan) (primaryIdx, secondaryIdx int) {
+	primaryIdx, secondaryIdx = -1, -1
+	for i, rp := range plans {
+		if primaryIdx < 0 && rowSpecContains(rp.RowSpec, "quota:primary") {
+			primaryIdx = i
+		}
+		if secondaryIdx < 0 && rowSpecContains(rp.RowSpec, "quota:secondary") {
+			secondaryIdx = i
+		}
+	}
+	return primaryIdx, secondaryIdx
+}
+
+func applySharedQuotaModeToRC(rc *renderCtx, mode sharedQuotaMode) {
+	switch mode {
+	case sharedQuotaFull:
+		rc.sharedQuotaLock = true
+	case sharedQuotaPercentWithReset:
+		rc.sharedQuotaLock = true
+		rc.quotaForcePercentOnly = true
+	case sharedQuotaPercentNoReset:
+		rc.sharedQuotaLock = true
+		rc.quotaForcePercentOnly = true
+		rc.quotaOmitReset = true
+	case sharedQuotaUnalignedCompact:
+		rc.sharedQuotaLock = false
+		rc.quotaForcePercentOnly = true
+		rc.quotaOmitReset = true
+	}
+}
+
+func buildDualQuotaRowsConverged(
+	pPlan, sPlan adaptiveRowPlan,
+	baseRC renderCtx,
+	fams [][]hud.QuotaBucket,
+	contentWidth int,
+	alignMode string,
+	minGap int,
+	ellipsis string,
+) (pRow RowNode, pOK bool, sRow RowNode, sOK bool) {
+	mode := sharedQuotaFull
+	if baseRC.tiny {
+		mode = sharedQuotaPercentNoReset
+	} else if pPlan.quotaForcePercentOnly || sPlan.quotaForcePercentOnly {
+		mode = sharedQuotaPercentWithReset
+		if pPlan.quotaOmitReset || sPlan.quotaOmitReset {
+			mode = sharedQuotaPercentNoReset
+		}
+	}
+
+	// Strictly bounded convergence: at most 3 step-down transitions (0 -> 1 -> 2 -> 3).
+	for step := 0; step <= 3; step++ {
+		pRC := makeRowRenderCtx(baseRC, pPlan)
+		sRC := makeRowRenderCtx(baseRC, sPlan)
+		applySharedQuotaModeToRC(&pRC, mode)
+		applySharedQuotaModeToRC(&sRC, mode)
+
+		if mode < sharedQuotaUnalignedCompact {
+			alignRC := pRC
+			alignRC.quotaForcePercentOnly = pRC.quotaForcePercentOnly || sRC.quotaForcePercentOnly
+			alignRC.quotaOmitReset = pRC.quotaOmitReset || sRC.quotaOmitReset
+			alignSpec := computeQuotaAlignSpec(fams, alignRC)
+			pRC.quotaAlign = alignSpec
+			sRC.quotaAlign = alignSpec
+		} else {
+			pRC.quotaAlign = nil
+			sRC.quotaAlign = nil
+		}
+
+		var pNeedStepDown, sNeedStepDown bool
+		pRow, pNeedStepDown, pOK = buildSingleRowWithDiag(pPlan.RowSpec, pRC, contentWidth, alignMode, minGap, ellipsis)
+		sRow, sNeedStepDown, sOK = buildSingleRowWithDiag(sPlan.RowSpec, sRC, contentWidth, alignMode, minGap, ellipsis)
+
+		if contentWidth <= 0 || mode >= sharedQuotaUnalignedCompact || (!pNeedStepDown && !sNeedStepDown) {
+			return pRow, pOK, sRow, sOK
+		}
+		mode++
+	}
+	return pRow, pOK, sRow, sOK
+}
+
+func buildSingleRowWithDiag(rs config.RowSpec, baseRC renderCtx, contentWidth int, alignMode string, minGap int, ellipsis string) (RowNode, bool, bool) {
 	ds := degradeState{
 		rowMinGap: minGap,
 	}
-	if baseRC.narrow {
+	// Narrow (76..109) keeps full narrow details and only triggers L1->L5 on overflow.
+	// Only tiny (<76) enables compact tiny defaults up front.
+	if baseRC.tiny {
 		ds.gitCompact = true
 		ds.compactBars = true
 		ds.stripDetails = true
@@ -166,18 +770,19 @@ func buildSingleRow(rs config.RowSpec, baseRC renderCtx, contentWidth int, align
 
 	leftSegs, rightSegs := renderWith(ds)
 	if len(leftSegs) == 0 && len(rightSegs) == 0 {
-		return RowNode{}, false
+		return RowNode{}, false, false
 	}
 	if contentWidth <= 0 {
-		return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+		return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 	}
 
 	sep := baseRC.sep
+	ascii := baseRC.ascii
 	fits := func() bool {
-		return rowEffectiveWidth(leftSegs, rightSegs, sep, alignMode, ds.rowMinGap) <= contentWidth
+		return rowEffectiveWidth(leftSegs, rightSegs, sep, alignMode, ds.rowMinGap, ascii) <= contentWidth
 	}
 	if fits() {
-		return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+		return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 	}
 
 	// Helper for L1 dynamic path compression (with 8-col floor and L2 git escalation guard).
@@ -187,7 +792,7 @@ func buildSingleRow(rs config.RowSpec, baseRC renderCtx, contentWidth int, align
 			return false
 		}
 		naturalPathW := SpanVisibleWidth(projSeg.Spans[0])
-		rowW := rowEffectiveWidth(leftSegs, rightSegs, sep, alignMode, ds.rowMinGap)
+		rowW := rowEffectiveWidth(leftSegs, rightSegs, sep, alignMode, ds.rowMinGap, ascii)
 		siblingW := rowW - naturalPathW
 		availPathCols := contentWidth - siblingW
 
@@ -218,7 +823,7 @@ func buildSingleRow(rs config.RowSpec, baseRC renderCtx, contentWidth int, align
 
 	// L1: Dynamic path compression.
 	if runL1() {
-		return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+		return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 	}
 
 	// L2: Git compact (without prematurely shrinking bars or stripping details), then re-run L1 once.
@@ -227,10 +832,10 @@ func buildSingleRow(rs config.RowSpec, baseRC renderCtx, contentWidth int, align
 		ds.pathBudget = 0
 		leftSegs, rightSegs = renderWith(ds)
 		if fits() {
-			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 		}
 		if runL1() {
-			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 		}
 	}
 
@@ -239,7 +844,7 @@ func buildSingleRow(rs config.RowSpec, baseRC renderCtx, contentWidth int, align
 		ds.compactBars = true
 		leftSegs, rightSegs = renderWith(ds)
 		if fits() {
-			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 		}
 	}
 
@@ -249,43 +854,56 @@ func buildSingleRow(rs config.RowSpec, baseRC renderCtx, contentWidth int, align
 		ds.pathBudget = 0
 		leftSegs, rightSegs = renderWith(ds)
 		if fits() {
-			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 		}
 		if runL1() {
-			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 		}
 	}
 
-	// L5a: Low-priority segment drop (first fit stops immediately).
+	// Dual-row shared quota convergence hook: when quota format is locked by sharedQuotaMode
+	// and the row still overflows after L1..L4, signal the dual-row coordinator to step down
+	// BOTH rows symmetrically before dropping segments on only one row.
+	if baseRC.sharedQuotaLock && !fits() {
+		return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true, true
+	}
+
+	// L5a: Low-priority segment drop (first fit stops immediately; empty row collapses).
 	for _, target := range l5aDropOrder {
 		if target == "custom:*" {
 			for removeOneCustomSegment(&leftIDs, &rightIDs, &leftSegs, &rightSegs) {
+				if len(leftSegs) == 0 && len(rightSegs) == 0 {
+					return RowNode{}, false, false
+				}
 				if fits() {
-					return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+					return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 				}
 			}
 			continue
 		}
 		if removeSegmentByID(&leftIDs, &rightIDs, &leftSegs, &rightSegs, target) {
+			if len(leftSegs) == 0 && len(rightSegs) == 0 {
+				return RowNode{}, false, false
+			}
 			if fits() {
-				return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+				return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 			}
 		}
 	}
 
-	// L5b: Row2 right-anchor speed protection when both quota and speed are present.
-	if hasSegmentNode(leftSegs, rightSegs, "speed") && hasSegmentNode(leftSegs, rightSegs, "quota") && !fits() {
+	// L5b: Quota/speed protection across all quota capability slots (quota, quota:primary, quota:secondary).
+	if hasSegmentNode(leftSegs, rightSegs, "speed") && hasQuotaSegmentNode(leftSegs, rightSegs) && !fits() {
 		if !ds.quotaPrimaryPercentOnly {
 			ds.quotaPrimaryPercentOnly = true
 			leftSegs, rightSegs = renderWith(ds)
 			if fits() {
-				return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+				return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 			}
 		}
 		if alignMode == "between" && len(leftSegs) > 0 && len(rightSegs) > 0 && ds.rowMinGap > 1 {
 			ds.rowMinGap = 1
 			if fits() {
-				return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+				return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 			}
 		}
 	}
@@ -293,15 +911,18 @@ func buildSingleRow(rs config.RowSpec, baseRC renderCtx, contentWidth int, align
 	// L5c: Remaining non-core drop, then rowMinGap step-down, then core segment feasible allocation.
 	for _, target := range l5cDropOrder {
 		if removeSegmentByID(&leftIDs, &rightIDs, &leftSegs, &rightSegs, target) {
+			if len(leftSegs) == 0 && len(rightSegs) == 0 {
+				return RowNode{}, false, false
+			}
 			if fits() {
-				return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+				return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 			}
 		}
 	}
 	if alignMode == "between" && len(leftSegs) > 0 && len(rightSegs) > 0 && ds.rowMinGap > 1 {
 		ds.rowMinGap = 1
 		if fits() {
-			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 		}
 	}
 
@@ -310,22 +931,42 @@ func buildSingleRow(rs config.RowSpec, baseRC renderCtx, contentWidth int, align
 		ds.contextPercentOnly = true
 		leftSegs, rightSegs = renderWith(ds)
 		if fits() {
-			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+			return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
 		}
 	}
 
 	// Core segment feasible elimination & budget allocation.
-	leftSegs, rightSegs = allocateCoreRow(leftSegs, rightSegs, contentWidth, sep, alignMode, ds.rowMinGap, ellipsis)
+	leftSegs, rightSegs = allocateCoreRow(leftSegs, rightSegs, contentWidth, sep, alignMode, ds.rowMinGap, ellipsis, ascii)
+	leftSegs = pruneEmptySegments(leftSegs)
+	rightSegs = pruneEmptySegments(rightSegs)
 	if len(leftSegs) == 0 && len(rightSegs) == 0 {
-		return RowNode{}, false
+		return RowNode{}, false, false
 	}
 
 	// Final whole-line plain-text re-measure guard (catches any cross-segment grapheme inflation).
-	leftSegs, rightSegs = enforceWholeLineWidthGuard(leftSegs, rightSegs, contentWidth, sep, alignMode, ds.rowMinGap, ellipsis)
+	leftSegs, rightSegs = enforceWholeLineWidthGuard(leftSegs, rightSegs, contentWidth, sep, alignMode, ds.rowMinGap, ellipsis, ascii)
+	leftSegs = pruneEmptySegments(leftSegs)
+	rightSegs = pruneEmptySegments(rightSegs)
 	if len(leftSegs) == 0 && len(rightSegs) == 0 {
-		return RowNode{}, false
+		return RowNode{}, false, false
 	}
-	return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, true
+	return RowNode{Left: leftSegs, Right: rightSegs, MinGap: ds.rowMinGap}, false, true
+}
+
+func pruneEmptySegments(segs []SegmentNode) []SegmentNode {
+	if len(segs) == 0 {
+		return nil
+	}
+	out := segs[:0]
+	for _, s := range segs {
+		if segmentVisibleWidth(s) > 0 {
+			out = append(out, s)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func coreMinWidth(id string) int {
@@ -341,7 +982,7 @@ func coreMinWidth(id string) int {
 	}
 }
 
-func allocateCoreRow(left, right []SegmentNode, contentWidth int, sep, alignMode string, rowMinGap int, ellipsis string) ([]SegmentNode, []SegmentNode) {
+func allocateCoreRow(left, right []SegmentNode, contentWidth int, sep, alignMode string, rowMinGap int, ellipsis string, ascii bool) ([]SegmentNode, []SegmentNode) {
 	totalSegs := func() int { return len(left) + len(right) }
 	sumMinW := func() int {
 		sum := 0
@@ -386,14 +1027,14 @@ func allocateCoreRow(left, right []SegmentNode, contentWidth int, sep, alignMode
 	}
 
 	for totalSegs() > 1 {
-		overhead := rowOverhead(len(left), len(right), sep, alignMode, rowMinGap)
+		overhead := rowOverhead(left, right, sep, alignMode, rowMinGap, ascii)
 		if sumMinW()+overhead <= contentWidth {
 			break
 		}
 		if !dropLowestCore() {
 			break
 		}
-		if rowEffectiveWidth(left, right, sep, alignMode, rowMinGap) <= contentWidth {
+		if rowEffectiveWidth(left, right, sep, alignMode, rowMinGap, ascii) <= contentWidth {
 			return left, right
 		}
 	}
@@ -410,7 +1051,7 @@ func allocateCoreRow(left, right []SegmentNode, contentWidth int, sep, alignMode
 		return left, right
 	}
 
-	overhead := rowOverhead(len(left), len(right), sep, alignMode, rowMinGap)
+	overhead := rowOverhead(left, right, sep, alignMode, rowMinGap, ascii)
 	avail := contentWidth - overhead
 	if avail < totalSegs() {
 		avail = totalSegs()
@@ -484,9 +1125,9 @@ func allocateCoreRow(left, right []SegmentNode, contentWidth int, sep, alignMode
 	return left, right
 }
 
-func enforceWholeLineWidthGuard(left, right []SegmentNode, contentWidth int, sep, alignMode string, rowMinGap int, ellipsis string) ([]SegmentNode, []SegmentNode) {
+func enforceWholeLineWidthGuard(left, right []SegmentNode, contentWidth int, sep, alignMode string, rowMinGap int, ellipsis string, ascii bool) ([]SegmentNode, []SegmentNode) {
 	for iter := 0; iter < 64; iter++ {
-		w := rowEffectiveWidth(left, right, sep, alignMode, rowMinGap)
+		w := rowEffectiveWidth(left, right, sep, alignMode, rowMinGap, ascii)
 		if w <= contentWidth {
 			return left, right
 		}
@@ -525,17 +1166,17 @@ func enforceWholeLineWidthGuard(left, right []SegmentNode, contentWidth int, sep
 
 func truncateSegmentToBudget(seg SegmentNode, maxCols int, ellipsis string) SegmentNode {
 	if maxCols <= 0 {
-		return SegmentNode{ID: seg.ID}
+		return SegmentNode{ID: seg.ID, CompactGroup: seg.CompactGroup}
 	}
-	if segmentVisibleWidth(seg) <= maxCols && MeasureVisibleWidth(rowPlainText([]SegmentNode{seg}, nil, "", "flow", 0)) <= maxCols {
+	if segmentVisibleWidth(seg) <= maxCols && MeasureVisibleWidth(rowPlainText([]SegmentNode{seg}, nil, "", "flow", 0, false)) <= maxCols {
 		return seg
 	}
 	if len(seg.Spans) == 1 {
 		sp := TruncateSpanToWidth(seg.Spans[0], maxCols, ellipsis)
 		if sp.Text == "" {
-			return SegmentNode{ID: seg.ID}
+			return SegmentNode{ID: seg.ID, CompactGroup: seg.CompactGroup}
 		}
-		return SegmentNode{ID: seg.ID, Spans: []Span{sp}}
+		return SegmentNode{ID: seg.ID, Spans: []Span{sp}, CompactGroup: seg.CompactGroup}
 	}
 
 	var out []Span
@@ -562,8 +1203,8 @@ func truncateSegmentToBudget(seg SegmentNode, maxCols int, ellipsis string) Segm
 			out = append(out, tr)
 		}
 	}
-	res := SegmentNode{ID: seg.ID, Spans: out}
-	if MeasureVisibleWidth(rowPlainText([]SegmentNode{res}, nil, "", "flow", 0)) > maxCols {
+	res := SegmentNode{ID: seg.ID, Spans: out, CompactGroup: seg.CompactGroup}
+	if MeasureVisibleWidth(rowPlainText([]SegmentNode{res}, nil, "", "flow", 0, false)) > maxCols {
 		var sb strings.Builder
 		for _, sp := range seg.Spans {
 			sb.WriteString(sp.Text)
@@ -573,7 +1214,8 @@ func truncateSegmentToBudget(seg SegmentNode, maxCols int, ellipsis string) Segm
 			role = seg.Spans[0].Role
 		}
 		res = SegmentNode{
-			ID: seg.ID,
+			ID:           seg.ID,
+			CompactGroup: seg.CompactGroup,
 			Spans: []Span{{
 				Kind: SpanText,
 				Text: TruncateVisible(sb.String(), maxCols, ellipsis),
@@ -640,6 +1282,28 @@ func ApplyVerticalBudget(ir *LayoutIR, heightBudget, hostReservedLines int, hasV
 	}
 
 	hudCapacity := max(0, targetMax-extRows)
+	ApplyVerticalBudgetWithCapacity(ir, hudCapacity)
+}
+
+// ApplyVerticalBudgetWithCapacity enforces a direct HUD line capacity budget on ir,
+// stripping PaddingTop and RowGap first, then dropping body rows strictly in semantic priority order:
+// activity -> secondary_quota -> primary_quota -> bottom -> metrics (preserving identity last).
+func ApplyVerticalBudgetWithCapacity(ir *LayoutIR, hudCapacity int) {
+	if ir == nil {
+		return
+	}
+	if hudCapacity < 0 {
+		hudCapacity = 0
+	}
+	hasNotice := strings.TrimSpace(SanitizeText(ir.Notice)) != ""
+	noticeRows := 0
+	if hasNotice {
+		noticeRows = 1
+	}
+	if len(ir.Rows) == 0 {
+		ir.PaddingTop = 0
+		ir.RowGap = 0
+	}
 	switch hudCapacity {
 	case 0:
 		ir.Rows = nil
@@ -650,7 +1314,9 @@ func ApplyVerticalBudget(ir *LayoutIR, heightBudget, hostReservedLines int, hasV
 		ir.PaddingTop = 0
 		ir.RowGap = 0
 		if len(ir.Rows) > 0 {
-			ir.Rows = ir.Rows[:1]
+			for len(ir.Rows) > 1 {
+				ir.Rows = dropLowestPriorityRow(ir.Rows)
+			}
 			ir.Notice = ""
 		}
 	default: // hudCapacity >= 2
@@ -668,15 +1334,61 @@ func ApplyVerticalBudget(ir *LayoutIR, heightBudget, hostReservedLines int, hasV
 			ir.RowGap--
 		}
 		for hudLines() > hudCapacity && len(ir.Rows) > 1 {
-			ir.Rows = ir.Rows[:len(ir.Rows)-1]
+			ir.Rows = dropLowestPriorityRow(ir.Rows)
 		}
 	}
+}
+
+func verticalDropRank(role RowRole, idx int) int {
+	switch role {
+	case RowRoleActivity:
+		return 1
+	case RowRoleSecondaryQuota:
+		return 2
+	case RowRolePrimaryQuota:
+		return 3
+	case RowRoleBottom:
+		return 4
+	case RowRoleMetrics:
+		return 5
+	case RowRoleIdentity:
+		return 6
+	default:
+		if idx == 0 {
+			return 6
+		}
+		return 1
+	}
+}
+
+func dropLowestPriorityRow(rows []RowNode) []RowNode {
+	if len(rows) <= 1 {
+		return rows
+	}
+	dropIdx := len(rows) - 1
+	minRank := verticalDropRank(rows[dropIdx].Role, dropIdx)
+	for i := len(rows) - 2; i >= 0; i-- {
+		rank := verticalDropRank(rows[i].Role, i)
+		if rank < minRank {
+			minRank = rank
+			dropIdx = i
+		}
+	}
+	out := make([]RowNode, 0, len(rows)-1)
+	out = append(out, rows[:dropIdx]...)
+	out = append(out, rows[dropIdx+1:]...)
+	return out
 }
 
 func renderSegmentList(ids []string, rc renderCtx) []SegmentNode {
 	var segs []SegmentNode
 	for _, id := range ids {
 		if seg, ok := renderSegment(id, rc); ok {
+			if rc.compactGroups != nil {
+				if grp, ok := rc.compactGroups[id]; ok {
+					seg.CompactGroup = grp
+				}
+			}
 			segs = append(segs, seg)
 		}
 	}
@@ -691,33 +1403,31 @@ func segmentVisibleWidth(seg SegmentNode) int {
 	return w
 }
 
-func segmentsVisibleWidth(segs []SegmentNode, sep string) int {
+func segmentsVisibleWidth(segs []SegmentNode, mainSep string, ascii bool) int {
 	if len(segs) == 0 {
 		return 0
 	}
-	sepW := MeasureVisibleWidth(sep)
 	total := 0
 	for i, seg := range segs {
 		if i > 0 {
-			total += sepW
+			total += MeasureVisibleWidth(InterSegmentSeparator(segs[i-1], seg, mainSep, ascii))
 		}
 		total += segmentVisibleWidth(seg)
 	}
 	return total
 }
 
-func rowOverhead(leftCount, rightCount int, sep, alignMode string, rowMinGap int) int {
-	sepW := MeasureVisibleWidth(sep)
+func rowOverhead(left, right []SegmentNode, mainSep, alignMode string, rowMinGap int, ascii bool) int {
 	overhead := 0
-	if leftCount > 1 {
-		overhead += (leftCount - 1) * sepW
+	for i := 1; i < len(left); i++ {
+		overhead += MeasureVisibleWidth(InterSegmentSeparator(left[i-1], left[i], mainSep, ascii))
 	}
-	if rightCount > 1 {
-		overhead += (rightCount - 1) * sepW
+	for i := 1; i < len(right); i++ {
+		overhead += MeasureVisibleWidth(InterSegmentSeparator(right[i-1], right[i], mainSep, ascii))
 	}
-	if leftCount > 0 && rightCount > 0 {
+	if len(left) > 0 && len(right) > 0 {
 		if alignMode == "flow" {
-			overhead += sepW
+			overhead += MeasureVisibleWidth(mainSep)
 		} else {
 			overhead += rowMinGap
 		}
@@ -725,14 +1435,16 @@ func rowOverhead(leftCount, rightCount int, sep, alignMode string, rowMinGap int
 	return overhead
 }
 
-func rowPlainText(left, right []SegmentNode, sep, alignMode string, rowMinGap int) string {
+func rowPlainText(left, right []SegmentNode, mainSep, alignMode string, rowMinGap int, ascii bool) string {
 	joinSegs := func(segs []SegmentNode) string {
 		if len(segs) == 0 {
 			return ""
 		}
-		var parts []string
-		for _, seg := range segs {
-			var sb strings.Builder
+		var sb strings.Builder
+		for i, seg := range segs {
+			if i > 0 {
+				sb.WriteString(InterSegmentSeparator(segs[i-1], seg, mainSep, ascii))
+			}
 			for _, sp := range seg.Spans {
 				if sp.Capsule && sp.Text != "" {
 					sb.WriteByte('[')
@@ -742,15 +1454,14 @@ func rowPlainText(left, right []SegmentNode, sep, alignMode string, rowMinGap in
 					sb.WriteString(sp.Text)
 				}
 			}
-			parts = append(parts, sb.String())
 		}
-		return strings.Join(parts, sep)
+		return sb.String()
 	}
 	l := joinSegs(left)
 	r := joinSegs(right)
 	if len(left) > 0 && len(right) > 0 {
 		if alignMode == "flow" {
-			return l + sep + r
+			return l + mainSep + r
 		}
 		gap := rowMinGap
 		if gap < 1 {
@@ -761,18 +1472,18 @@ func rowPlainText(left, right []SegmentNode, sep, alignMode string, rowMinGap in
 	return l + r
 }
 
-func rowEffectiveWidth(left, right []SegmentNode, sep, alignMode string, rowMinGap int) int {
-	leftW := segmentsVisibleWidth(left, sep)
-	rightW := segmentsVisibleWidth(right, sep)
+func rowEffectiveWidth(left, right []SegmentNode, mainSep, alignMode string, rowMinGap int, ascii bool) int {
+	leftW := segmentsVisibleWidth(left, mainSep, ascii)
+	rightW := segmentsVisibleWidth(right, mainSep, ascii)
 	sumW := leftW + rightW
 	if len(left) > 0 && len(right) > 0 {
 		if alignMode == "flow" {
-			sumW += MeasureVisibleWidth(sep)
+			sumW += MeasureVisibleWidth(mainSep)
 		} else {
 			sumW += rowMinGap
 		}
 	}
-	plainW := MeasureVisibleWidth(rowPlainText(left, right, sep, alignMode, rowMinGap))
+	plainW := MeasureVisibleWidth(rowPlainText(left, right, mainSep, alignMode, rowMinGap, ascii))
 	if plainW > sumW {
 		return plainW
 	}
@@ -796,6 +1507,12 @@ func findSegmentNode(left, right []SegmentNode, id string) (SegmentNode, bool) {
 func hasSegmentNode(left, right []SegmentNode, id string) bool {
 	_, ok := findSegmentNode(left, right, id)
 	return ok
+}
+
+func hasQuotaSegmentNode(left, right []SegmentNode) bool {
+	return hasSegmentNode(left, right, "quota") ||
+		hasSegmentNode(left, right, "quota:primary") ||
+		hasSegmentNode(left, right, "quota:secondary")
 }
 
 func removeSegmentByID(leftIDs, rightIDs *[]string, leftSegs, rightSegs *[]SegmentNode, id string) bool {

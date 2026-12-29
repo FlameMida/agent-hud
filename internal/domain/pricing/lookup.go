@@ -59,9 +59,16 @@ func NormalizeModelCandidates(modelID string) []string {
 	noRoute := stripRouteSuffix(noBracket)
 	add(noRoute)
 
+	// Strip internal sanitized model prefixes (redacted-model[-c]-<12hex>/, ext-model-<12hex>/)
+	// ONLY after preserving raw as candidate #0 so per-hash overrides remain uncollided.
+	cur := noRoute
+	if stripped, ok := stripSanitizedModelPrefix(cur); ok {
+		add(stripped)
+		cur = stripped
+	}
+
 	// Progressively strip gateway/provider path prefixes (e.g. "openrouter/anthropic/claude-sonnet-4-5"
 	// -> "anthropic/claude-sonnet-4-5" -> "claude-sonnet-4-5").
-	cur := noRoute
 	for {
 		idx := strings.Index(cur, "/")
 		if idx < 0 || idx+1 >= len(cur) {
@@ -145,71 +152,182 @@ func isAllDigits(s string) bool {
 	return true
 }
 
-func lookupMapPrice(models map[string]ModelPrice, candidates []string) (ModelPrice, bool) {
+func stripSanitizedModelPrefix(low string) (string, bool) {
+	prefixes := []string{"redacted-model-c-", "redacted-model-", "ext-model-"}
+	for _, p := range prefixes {
+		if !strings.HasPrefix(low, p) {
+			continue
+		}
+		rest := low[len(p):]
+		if len(rest) > 13 && rest[12] == '/' && isHex12(rest[:12]) {
+			return rest[13:], true
+		}
+	}
+	return low, false
+}
+
+func isHex12(s string) bool {
+	if len(s) != 12 {
+		return false
+	}
+	for i := 0; i < 12; i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func lookupMapPrice(models map[string]ModelPrice, rawModelID string, candidates []string) (ModelPrice, bool) {
 	if len(models) == 0 {
 		return ModelPrice{}, false
 	}
+	// Step 1: Original-case trimmed exact match before lowercasing.
+	if rawTrimmed := strings.TrimSpace(rawModelID); rawTrimmed != "" {
+		if p, ok := models[rawTrimmed]; ok && p.IsValid() {
+			return p, true
+		}
+	}
+	// Step 2: Lowercase candidate exact match.
 	for _, c := range candidates {
 		if p, ok := models[c]; ok && p.IsValid() {
 			return p, true
 		}
 	}
-	// Case-insensitive fallback scan when caller provided mixed-case keys.
+	// Step 3: Deterministic EqualFold scan choosing lexicographically smallest key.
 	for _, c := range candidates {
+		bestKey := ""
+		var bestVal ModelPrice
+		found := false
 		for k, p := range models {
-			if strings.EqualFold(k, c) && p.IsValid() {
-				return p, true
+			if strings.EqualFold(strings.TrimSpace(k), c) && p.IsValid() {
+				if !found || k < bestKey {
+					bestKey = k
+					bestVal = p
+					found = true
+				}
 			}
+		}
+		if found {
+			return bestVal, true
 		}
 	}
 	return ModelPrice{}, false
 }
 
-// FindOverride finds the most specific matching PriceOverride for modelID using normalized candidates.
+// FindOverride finds the most specific matching PriceOverride for modelID using normalized candidates
+// with deterministic 3-step lookup: original-case exact -> lowercase candidate exact -> lexicographically smallest EqualFold.
 func FindOverride(overrides map[string]PriceOverride, modelID string) (PriceOverride, bool) {
 	if len(overrides) == 0 {
 		return PriceOverride{}, false
 	}
+	// Step 1: Original-case trimmed exact match before lowercasing.
+	if rawTrimmed := strings.TrimSpace(modelID); rawTrimmed != "" {
+		if ov, ok := overrides[rawTrimmed]; ok {
+			return ov, true
+		}
+	}
 	candidates := NormalizeModelCandidates(modelID)
+	// Step 2: Lowercase candidate exact match.
 	for _, c := range candidates {
 		if ov, ok := overrides[c]; ok {
 			return ov, true
 		}
 	}
+	// Step 3: Deterministic EqualFold scan choosing lexicographically smallest key.
 	for _, c := range candidates {
+		bestKey := ""
+		var bestVal PriceOverride
+		found := false
 		for k, ov := range overrides {
-			if strings.EqualFold(k, c) {
-				return ov, true
+			if strings.EqualFold(strings.TrimSpace(k), c) {
+				if !found || k < bestKey {
+					bestKey = k
+					bestVal = ov
+					found = true
+				}
 			}
+		}
+		if found {
+			return bestVal, true
 		}
 	}
 	return PriceOverride{}, false
+}
+
+func extractSafeChannelPrefix(rawModelID string) string {
+	trimmed := strings.TrimSpace(rawModelID)
+	if trimmed == "" {
+		return ""
+	}
+	low := strings.ToLower(trimmed)
+	if strings.HasPrefix(low, "redacted-model-c-") && len(trimmed) > len("redacted-model-c-")+13 &&
+		trimmed[len("redacted-model-c-")+12] == '/' && isHex12(low[len("redacted-model-c-"):len("redacted-model-c-")+12]) {
+		after := trimmed[len("redacted-model-c-")+13:]
+		if idx := strings.Index(after, "/"); idx > 0 {
+			return after[:idx]
+		}
+		return ""
+	}
+	if strings.HasPrefix(low, "redacted-model-") || strings.HasPrefix(low, "ext-model-") {
+		return ""
+	}
+	if idx := strings.Index(trimmed, "/"); idx > 0 {
+		return trimmed[:idx]
+	}
+	return ""
 }
 
 func lookupChannelMultiplier(multipliers map[string]float64, req LookupRequest) (float64, bool) {
 	if len(multipliers) == 0 {
 		return 1.0, false
 	}
-	keys := make([]string, 0, 3)
-	if gw := strings.ToLower(strings.TrimSpace(req.GatewayHost)); gw != "" {
-		keys = append(keys, gw)
+	type chKey struct {
+		orig string
+		low  string
 	}
-	if prov := strings.ToLower(strings.TrimSpace(req.Provider)); prov != "" {
-		keys = append(keys, prov)
+	keys := make([]chKey, 0, 3)
+	if gw := strings.TrimSpace(req.GatewayHost); gw != "" {
+		keys = append(keys, chKey{orig: gw, low: strings.ToLower(gw)})
 	}
-	rawModel := strings.ToLower(strings.TrimSpace(req.ModelID))
-	if idx := strings.Index(rawModel, "/"); idx > 0 {
-		keys = append(keys, rawModel[:idx])
+	if prov := strings.TrimSpace(req.Provider); prov != "" {
+		keys = append(keys, chKey{orig: prov, low: strings.ToLower(prov)})
+	}
+	if seg0 := extractSafeChannelPrefix(req.ModelID); seg0 != "" {
+		keys = append(keys, chKey{orig: seg0, low: strings.ToLower(seg0)})
+	}
+
+	validMult := func(m float64) bool {
+		return !math.IsNaN(m) && !math.IsInf(m, 0) && m >= 0
 	}
 
 	for _, key := range keys {
-		if m, ok := multipliers[key]; ok && !math.IsNaN(m) && !math.IsInf(m, 0) && m >= 0 {
+		// Step 1: Original-case exact match.
+		if m, ok := multipliers[key.orig]; ok && validMult(m) {
 			return m, true
 		}
-		for mk, m := range multipliers {
-			if strings.EqualFold(strings.TrimSpace(mk), key) && !math.IsNaN(m) && !math.IsInf(m, 0) && m >= 0 {
+		// Step 2: Lowercase exact match.
+		if key.low != key.orig {
+			if m, ok := multipliers[key.low]; ok && validMult(m) {
 				return m, true
 			}
+		}
+		// Step 3: Lexicographically smallest EqualFold match.
+		bestKey := ""
+		var bestVal float64
+		found := false
+		for mk, m := range multipliers {
+			if strings.EqualFold(strings.TrimSpace(mk), key.low) && validMult(m) {
+				if !found || mk < bestKey {
+					bestKey = mk
+					bestVal = m
+					found = true
+				}
+			}
+		}
+		if found {
+			return bestVal, true
 		}
 	}
 	return 1.0, false
@@ -234,7 +352,7 @@ func LookupPrice(req LookupRequest) LookupResult {
 	baseFound := false
 
 	if req.Catalog != nil && len(req.Catalog.Models) > 0 {
-		if p, ok := lookupMapPrice(req.Catalog.Models, candidates); ok {
+		if p, ok := lookupMapPrice(req.Catalog.Models, req.ModelID, candidates); ok {
 			basePrice = p
 			baseTier = 3
 			baseSource = "catalog"
@@ -243,7 +361,7 @@ func LookupPrice(req LookupRequest) LookupResult {
 	}
 	if !baseFound {
 		builtin := BuiltinCatalog()
-		if p, ok := lookupMapPrice(builtin.Models, candidates); ok {
+		if p, ok := lookupMapPrice(builtin.Models, req.ModelID, candidates); ok {
 			basePrice = p
 			baseTier = 2
 			baseSource = "builtin"
@@ -339,6 +457,18 @@ func parseModelTagContextWindow(modelID string) int64 {
 	}
 }
 
+// LookupCatalogContextWindow returns the raw contextWindow from catalog ONLY (no builtin fallback).
+func LookupCatalogContextWindow(modelID string, catalog *Catalog) int64 {
+	if catalog == nil || len(catalog.Models) == 0 || strings.TrimSpace(modelID) == "" {
+		return 0
+	}
+	candidates := NormalizeModelCandidates(modelID)
+	if p, ok := lookupMapPrice(catalog.Models, modelID, candidates); ok && p.ContextWindow > 0 {
+		return p.ContextWindow
+	}
+	return 0
+}
+
 // ResolveContextWindow resolves the effective context window limit strictly following:
 // override(contextWindow) > host > model_tag([1m]) > catalog(max_input_tokens) > builtin(DefaultContextWindow) > unknown("").
 func ResolveContextWindow(modelID string, overrideWin int64, hostLimit int64, catalog *Catalog) (limit int64, source string) {
@@ -353,12 +483,12 @@ func ResolveContextWindow(modelID string, overrideWin int64, hostLimit int64, ca
 	}
 	candidates := NormalizeModelCandidates(modelID)
 	if catalog != nil && len(catalog.Models) > 0 {
-		if p, ok := lookupMapPrice(catalog.Models, candidates); ok && p.ContextWindow > 0 {
+		if p, ok := lookupMapPrice(catalog.Models, modelID, candidates); ok && p.ContextWindow > 0 {
 			return p.ContextWindow, "catalog"
 		}
 	}
 	builtin := BuiltinCatalog()
-	if p, ok := lookupMapPrice(builtin.Models, candidates); ok && p.ContextWindow > 0 {
+	if p, ok := lookupMapPrice(builtin.Models, modelID, candidates); ok && p.ContextWindow > 0 {
 		return p.ContextWindow, "builtin"
 	}
 	if fallback := hud.DefaultContextWindow(modelID); fallback > 0 {

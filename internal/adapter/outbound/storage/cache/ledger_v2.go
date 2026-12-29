@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/FlameMida/agent-hud/internal/domain/hud"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
@@ -33,32 +34,56 @@ type dayContributionV2 struct {
 }
 
 type sessionRecordV2 struct {
-	SessionID            string                       `json:"sessionId"`
-	TotalNano            int64                        `json:"totalNano"`
-	PrunedHistoricalNano int64                        `json:"prunedHistoricalNano,omitempty"`
-	DayBreakdown         map[string]dayContributionV2 `json:"dayBreakdown,omitempty"`
-	TrustTier            int                          `json:"trustTier,omitempty"`
-	SourceGen            uint64                       `json:"sourceGen,omitempty"`
-	ConfigDomainKey      string                       `json:"configDomainKey,omitempty"`
-	ConfigSeq            uint64                       `json:"configSeq,omitempty"`
-	BoundChannelHost     string                       `json:"boundChannelHost,omitempty"`
-	LastAppliedCommitID  string                       `json:"lastAppliedCommitId,omitempty"`
-	AppliedCommitIDs     []string                     `json:"appliedCommitIds,omitempty"`
-	UpdatedAtUnix        int64                        `json:"updatedAtUnix"`
+	SessionID                  string                         `json:"sessionId"`
+	TotalNano                  int64                          `json:"totalNano"`
+	PrunedHistoricalNano       int64                          `json:"prunedHistoricalNano,omitempty"`
+	DayBreakdown               map[string]dayContributionV2   `json:"dayBreakdown,omitempty"`
+	TrustTier                  int                            `json:"trustTier,omitempty"`
+	SourceGen                  uint64                         `json:"sourceGen,omitempty"`
+	ConfigDomainKey            string                         `json:"configDomainKey,omitempty"`
+	ConfigSeq                  uint64                         `json:"configSeq,omitempty"`
+	LastAppliedConfigHash      string                         `json:"lastAppliedConfigHash,omitempty"`
+	BoundChannelHost           string                         `json:"boundChannelHost,omitempty"`
+	LastAppliedCommitID        string                         `json:"lastAppliedCommitId,omitempty"`
+	AppliedCommitIDs           []string                       `json:"appliedCommitIds,omitempty"`
+	RecoveryBaselineVersion    int                            `json:"recoveryBaselineVersion,omitempty"`
+	LockedUsage                map[string]hud.ModelTokenUsage `json:"lockedUsage,omitempty"`
+	HasAuthoritativeModelUsage bool                           `json:"hasAuthoritativeModelUsage,omitempty"`
+	HasLockedBaselineNano      bool                           `json:"hasLockedBaselineNano,omitempty"`
+	LockedBaselineNano         int64                          `json:"lockedBaselineNano,omitempty"`
+	PricingPolicyHash          string                         `json:"pricingPolicyHash,omitempty"`
+	StateRevision              uint64                         `json:"stateRevision,omitempty"`
+	LastLeafEntryID            string                         `json:"lastLeafEntryId,omitempty"`
+	LastBranchDepth            int                            `json:"lastBranchDepth,omitempty"`
+	LastBranchPathHash         string                         `json:"lastBranchPathHash,omitempty"`
+	PiUsageAccountingVersion   int                            `json:"piUsageAccountingVersion,omitempty"`
+	UpdatedAtUnix              int64                          `json:"updatedAtUnix"`
 }
 
 type archivedWatermarkV2 struct {
-	TotalNano           int64            `json:"totalNano"`
-	UnappliedCreditNano int64            `json:"unappliedCreditNano,omitempty"`
-	UpdatedAtUnix       int64            `json:"updatedAtUnix"`
-	RetainedDaysNano    map[string]int64 `json:"retainedDaysNano,omitempty"`
-	TrustTier           int              `json:"trustTier,omitempty"`
-	SourceGen           uint64           `json:"sourceGen,omitempty"`
-	ConfigDomainKey     string           `json:"configDomainKey,omitempty"`
-	ConfigSeq           uint64           `json:"configSeq,omitempty"`
-	BoundChannelHost    string           `json:"boundChannelHost,omitempty"`
-	LastAppliedCommitID string           `json:"lastAppliedCommitId,omitempty"`
-	AppliedCommitIDs    []string         `json:"appliedCommitIds,omitempty"`
+	TotalNano                  int64                          `json:"totalNano"`
+	UnappliedCreditNano        int64                          `json:"unappliedCreditNano,omitempty"`
+	UpdatedAtUnix              int64                          `json:"updatedAtUnix"`
+	RetainedDaysNano           map[string]int64               `json:"retainedDaysNano,omitempty"`
+	TrustTier                  int                            `json:"trustTier,omitempty"`
+	SourceGen                  uint64                         `json:"sourceGen,omitempty"`
+	ConfigDomainKey            string                         `json:"configDomainKey,omitempty"`
+	ConfigSeq                  uint64                         `json:"configSeq,omitempty"`
+	LastAppliedConfigHash      string                         `json:"lastAppliedConfigHash,omitempty"`
+	BoundChannelHost           string                         `json:"boundChannelHost,omitempty"`
+	LastAppliedCommitID        string                         `json:"lastAppliedCommitId,omitempty"`
+	AppliedCommitIDs           []string                       `json:"appliedCommitIds,omitempty"`
+	RecoveryBaselineVersion    int                            `json:"recoveryBaselineVersion,omitempty"`
+	LockedUsage                map[string]hud.ModelTokenUsage `json:"lockedUsage,omitempty"`
+	HasAuthoritativeModelUsage bool                           `json:"hasAuthoritativeModelUsage,omitempty"`
+	HasLockedBaselineNano      bool                           `json:"hasLockedBaselineNano,omitempty"`
+	LockedBaselineNano         int64                          `json:"lockedBaselineNano,omitempty"`
+	PricingPolicyHash          string                         `json:"pricingPolicyHash,omitempty"`
+	StateRevision              uint64                         `json:"stateRevision,omitempty"`
+	LastLeafEntryID            string                         `json:"lastLeafEntryId,omitempty"`
+	LastBranchDepth            int                            `json:"lastBranchDepth,omitempty"`
+	LastBranchPathHash         string                         `json:"lastBranchPathHash,omitempty"`
+	PiUsageAccountingVersion   int                            `json:"piUsageAccountingVersion,omitempty"`
 }
 
 type configDomainLineageV2 struct {
@@ -139,6 +164,48 @@ func ensureLedgerV2Maps(p *ledgerV2Payload) {
 	}
 }
 
+// backfillLegacyLedgerV2 deterministically populates missing LastAppliedConfigHash for pre-upgrade
+// records whose ConfigSeq matches the domain's current lineage LastSeq, and sanitizes LockedUsage.
+func backfillLegacyLedgerV2(p *ledgerV2Payload) {
+	if p == nil {
+		return
+	}
+	for _, sess := range p.Sessions {
+		if sess == nil {
+			continue
+		}
+		if len(sess.LockedUsage) > 0 {
+			sess.LockedUsage = sanitizeModelUsageMap(sess.LockedUsage, sess.RecoveryBaselineVersion >= 1)
+		}
+		if sess.LastAppliedConfigHash == "" && sess.ConfigSeq > 0 {
+			dk := sess.ConfigDomainKey
+			if dk == "" {
+				dk = "default"
+			}
+			if lineage, ok := p.ConfigLineage[dk]; ok && lineage.LastSeq == sess.ConfigSeq && lineage.CurrentFileHash != "" {
+				sess.LastAppliedConfigHash = lineage.CurrentFileHash
+			}
+		}
+	}
+	for _, arch := range p.ArchivedSessionWatermarks {
+		if arch == nil {
+			continue
+		}
+		if len(arch.LockedUsage) > 0 {
+			arch.LockedUsage = sanitizeModelUsageMap(arch.LockedUsage, arch.RecoveryBaselineVersion >= 1)
+		}
+		if arch.LastAppliedConfigHash == "" && arch.ConfigSeq > 0 {
+			dk := arch.ConfigDomainKey
+			if dk == "" {
+				dk = "default"
+			}
+			if lineage, ok := p.ConfigLineage[dk]; ok && lineage.LastSeq == arch.ConfigSeq && lineage.CurrentFileHash != "" {
+				arch.LastAppliedConfigHash = lineage.CurrentFileHash
+			}
+		}
+	}
+}
+
 // loadLedgerV2FromDisk loads daily-cost-v2.json, or imports legacy daily-cost.json read-only when v2 is absent.
 // Returns errLedgerFutureSchema if on-disk schemaVersion > 2.
 func loadLedgerV2FromDisk(cacheDir string) (*ledgerV2Payload, error) {
@@ -150,6 +217,7 @@ func loadLedgerV2FromDisk(cacheDir string) (*ledgerV2Payload, error) {
 				return nil, fmt.Errorf("%w: %d", errLedgerFutureSchema, p.SchemaVersion)
 			}
 			ensureLedgerV2Maps(&p)
+			backfillLegacyLedgerV2(&p)
 			return &p, nil
 		}
 		return newEmptyLedgerV2(), nil
@@ -164,6 +232,45 @@ func loadLedgerV2FromDisk(cacheDir string) (*ledgerV2Payload, error) {
 		}
 	}
 
+	return newEmptyLedgerV2(), nil
+}
+
+// loadLedgerV2Strict loads daily-cost-v2.json / daily-cost.json returning explicit I/O or parse errors
+// so read-only watermark lookups fail closed rather than mistaking read errors for !wm.Exists.
+func loadLedgerV2Strict(cacheDir string) (*ledgerV2Payload, error) {
+	v2Path := filepath.Join(cacheDir, ledgerV2FileName)
+	raw, err := os.ReadFile(v2Path)
+	if err == nil {
+		var p ledgerV2Payload
+		if uErr := json.Unmarshal(raw, &p); uErr != nil {
+			return nil, fmt.Errorf("parse %s: %w", ledgerV2FileName, uErr)
+		}
+		if p.SchemaVersion > ledgerV2SchemaVersion {
+			return nil, fmt.Errorf("%w: %d", errLedgerFutureSchema, p.SchemaVersion)
+		}
+		ensureLedgerV2Maps(&p)
+		backfillLegacyLedgerV2(&p)
+		return &p, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+
+	v1Path := filepath.Join(cacheDir, ledgerV1FileName)
+	v1Raw, v1Err := os.ReadFile(v1Path)
+	if v1Err == nil {
+		var v1 legacyLedgerV1Payload
+		if uErr := json.Unmarshal(v1Raw, &v1); uErr != nil {
+			return nil, fmt.Errorf("parse %s: %w", ledgerV1FileName, uErr)
+		}
+		if len(v1.Days) > 0 {
+			return importLegacyV1Ledger(v1), nil
+		}
+		return newEmptyLedgerV2(), nil
+	}
+	if !errors.Is(v1Err, os.ErrNotExist) {
+		return nil, v1Err
+	}
 	return newEmptyLedgerV2(), nil
 }
 
@@ -250,11 +357,166 @@ func appendAppliedCommitID(ids []string, commitID string) []string {
 	return ids
 }
 
+func sessionCommitHeadV2(p *ledgerV2Payload, sid string) (lastApplied string, appliedIDs []string) {
+	if p == nil {
+		return "", nil
+	}
+	if sid == "" {
+		sid = "_anonymous"
+	}
+	if arch, ok := p.ArchivedSessionWatermarks[sid]; ok && arch != nil {
+		return arch.LastAppliedCommitID, arch.AppliedCommitIDs
+	}
+	if sess, ok := p.Sessions[sid]; ok && sess != nil {
+		return sess.LastAppliedCommitID, sess.AppliedCommitIDs
+	}
+	return "", nil
+}
+
 type applyOutcome struct {
 	changed            bool
 	isBrandNewSession  bool
 	isCriticalRevision bool
 	acked              bool
+	idempotent         bool
+	predMismatch       bool
+}
+
+// applyOutboxBatchToPayload replays a batch of causal commits onto p with:
+//   - over-64-window idempotent prefix detection (while strictly rejecting orphan old roots);
+//   - forward-verified continuous causal prefix for hasLaterCurrentConfig (preventing broken-chain auth borrowing);
+//   - per-session failure isolation so a rejected commit in one session never stalls another session.
+func applyOutboxBatchToPayload(
+	p *ledgerV2Payload,
+	commits []port.LedgerOutboxCommit,
+	now time.Time,
+	verifier port.PricingPolicyVerifier,
+) []applyOutcome {
+	outcomes := make([]applyOutcome, len(commits))
+	if len(commits) == 0 {
+		return outcomes
+	}
+	ensureLedgerV2Maps(p)
+
+	bySession := make(map[string][]int)
+	for i, c := range commits {
+		sid := c.SessionID
+		if sid == "" {
+			sid = "_anonymous"
+		}
+		bySession[sid] = append(bySession[sid], i)
+	}
+
+	// 1. Identify unbroken over-64-window already-applied idempotent prefixes per session.
+	idempotentSkip := make([]bool, len(commits))
+	for sid, idxs := range bySession {
+		lastApplied, appliedIDs := sessionCommitHeadV2(p, sid)
+		if lastApplied == "" && len(appliedIDs) == 0 {
+			continue
+		}
+		anchorPos := -1
+		for pos, idx := range idxs {
+			cid := commits[idx].CommitID
+			if cid != "" && (cid == lastApplied || containsCommitID(appliedIDs, cid)) {
+				anchorPos = pos
+			}
+		}
+		if anchorPos >= 0 {
+			unbroken := true
+			for pos := 1; pos <= anchorPos; pos++ {
+				prevCID := commits[idxs[pos-1]].CommitID
+				if prevCID == "" || commits[idxs[pos]].PrevCommitID != prevCID {
+					unbroken = false
+					break
+				}
+			}
+			if unbroken {
+				for pos := 0; pos <= anchorPos; pos++ {
+					idempotentSkip[idxs[pos]] = true
+				}
+			}
+		}
+	}
+
+	// 2. Forward-verify continuous causal prefix per session BEFORE back-propagating hasLaterCurrentConfig.
+	laterCurrent := computeHasLaterCurrentConfigV2(p, commits, bySession, idempotentSkip, verifier)
+
+	// 3. Apply sequentially in batch order with per-session stop-on-reject isolation.
+	stoppedSession := make(map[string]bool)
+	for i, c := range commits {
+		sid := c.SessionID
+		if sid == "" {
+			sid = "_anonymous"
+		}
+		if stoppedSession[sid] {
+			continue
+		}
+		if idempotentSkip[i] {
+			outcomes[i] = applyOutcome{acked: true, idempotent: true}
+			continue
+		}
+		if c.UTCDay == "" {
+			c.UTCDay = now.UTC().Format("2006-01-02")
+		}
+		out := applyCommitToLedgerV2WithContext(p, c, now, verifier, laterCurrent[i])
+		outcomes[i] = out
+		if !out.acked {
+			stoppedSession[sid] = true
+		}
+	}
+	return outcomes
+}
+
+func computeHasLaterCurrentConfigV2(
+	p *ledgerV2Payload,
+	commits []port.LedgerOutboxCommit,
+	bySession map[string][]int,
+	idempotentSkip []bool,
+	verifier port.PricingPolicyVerifier,
+) []bool {
+	res := make([]bool, len(commits))
+	if verifier == nil || len(commits) < 2 {
+		return res
+	}
+	for sid, idxs := range bySession {
+		if len(idxs) < 2 {
+			continue
+		}
+		simHead, _ := sessionCommitHeadV2(p, sid)
+		validPrefix := make([]int, 0, len(idxs))
+		for _, idx := range idxs {
+			c := commits[idx]
+			if idempotentSkip[idx] {
+				continue
+			}
+			if c.CommitID != "" {
+				if c.PrevCommitID != simHead {
+					// Causal chain broken: c and any later commits for sid CANNOT lend config auth!
+					break
+				}
+				simHead = c.CommitID
+			}
+			validPrefix = append(validPrefix, idx)
+		}
+		hasLater := false
+		for k := len(validPrefix) - 1; k >= 0; k-- {
+			idx := validPrefix[k]
+			if hasLater {
+				res[idx] = true
+			}
+			c := commits[idx]
+			if c.ConfigFileHash != "" {
+				dk := c.ConfigDomainKey
+				if dk == "" {
+					dk = "default"
+				}
+				if liveHash, valid := verifier.VerifyCurrentFileHash(dk); valid && liveHash == c.ConfigFileHash {
+					hasLater = true
+				}
+			}
+		}
+	}
+	return res
 }
 
 // resolveCommitConfigPolicy verifies pure-disk ConfigFileHash via verifier (when non-nil) and
@@ -308,30 +570,102 @@ func resolveCommitConfigPolicy(p *ledgerV2Payload, c port.LedgerOutboxCommit, ve
 	return effSeq, true, false
 }
 
-// isHistoricalOutboxSuperseded reports whether a stale-config Outbox commit in a multi-commit
-// causal batch has already been superseded on the ledger by a newer applied config generation.
-// When false (e.g., Day 1 pending commit under hash H1 while ledger lineage is still at H1 and
-// Day 2's H2 commit follows immediately in the same batch), the historical commit must still
-// attribute its positive delta to its own UTCDay before the newer H2 commit applies.
-func isHistoricalOutboxSuperseded(p *ledgerV2Payload, sessConfigSeq uint64, c port.LedgerOutboxCommit) bool {
-	if c.ConfigSeq > 0 && sessConfigSeq > c.ConfigSeq {
-		return true
+func updateSessionRecoveryBaseline(sess *sessionRecordV2, c port.LedgerOutboxCommit) bool {
+	changed := false
+	if c.RecoveryBaselineVersion > 0 {
+		if c.RecoveryBaselineVersion != sess.RecoveryBaselineVersion {
+			sess.RecoveryBaselineVersion = c.RecoveryBaselineVersion
+			changed = true
+		}
+		sanitized := sanitizeModelUsageMap(c.LockedUsage, true)
+		if !modelUsageMapsEqual(sess.LockedUsage, sanitized) {
+			sess.LockedUsage = sanitized
+			changed = true
+		}
+		if sess.HasAuthoritativeModelUsage != c.HasAuthoritativeModelUsage {
+			sess.HasAuthoritativeModelUsage = c.HasAuthoritativeModelUsage
+			changed = true
+		}
+		if sess.HasLockedBaselineNano != c.HasLockedBaselineNano {
+			sess.HasLockedBaselineNano = c.HasLockedBaselineNano
+			changed = true
+		}
+		if sess.LockedBaselineNano != c.LockedBaselineNano {
+			sess.LockedBaselineNano = c.LockedBaselineNano
+			changed = true
+		}
+		if c.PricingPolicyHash != "" && sess.PricingPolicyHash != c.PricingPolicyHash {
+			sess.PricingPolicyHash = c.PricingPolicyHash
+			changed = true
+		}
 	}
-	domainKey := c.ConfigDomainKey
-	if domainKey == "" {
-		domainKey = "default"
+	if c.StateRevision > 0 && (c.StateRevision != sess.StateRevision || c.LastLeafEntryID != sess.LastLeafEntryID) {
+		sess.StateRevision = c.StateRevision
+		sess.LastLeafEntryID = c.LastLeafEntryID
+		sess.LastBranchDepth = c.LastBranchDepth
+		sess.LastBranchPathHash = c.LastBranchPathHash
+		changed = true
 	}
-	if lineage, ok := p.ConfigLineage[domainKey]; ok &&
-		lineage.CurrentFileHash != "" && c.ConfigFileHash != "" &&
-		lineage.CurrentFileHash != c.ConfigFileHash {
-		return true
+	if c.PiUsageAccountingVersion > sess.PiUsageAccountingVersion {
+		sess.PiUsageAccountingVersion = c.PiUsageAccountingVersion
+		changed = true
 	}
-	return false
+	return changed
 }
 
-// applyCommitToLedgerV2 applies a single LedgerOutboxCommit onto p using exact fixed-point int64 nanoUSD arithmetic.
-func applyCommitToLedgerV2(p *ledgerV2Payload, c port.LedgerOutboxCommit, now time.Time, verifier port.PricingPolicyVerifier) applyOutcome {
-	return applyCommitToLedgerV2WithContext(p, c, now, verifier, false)
+func updateArchivedRecoveryBaseline(arch *archivedWatermarkV2, c port.LedgerOutboxCommit) bool {
+	changed := false
+	if c.RecoveryBaselineVersion > 0 {
+		if c.RecoveryBaselineVersion != arch.RecoveryBaselineVersion {
+			arch.RecoveryBaselineVersion = c.RecoveryBaselineVersion
+			changed = true
+		}
+		sanitized := sanitizeModelUsageMap(c.LockedUsage, true)
+		if !modelUsageMapsEqual(arch.LockedUsage, sanitized) {
+			arch.LockedUsage = sanitized
+			changed = true
+		}
+		if arch.HasAuthoritativeModelUsage != c.HasAuthoritativeModelUsage {
+			arch.HasAuthoritativeModelUsage = c.HasAuthoritativeModelUsage
+			changed = true
+		}
+		if arch.HasLockedBaselineNano != c.HasLockedBaselineNano {
+			arch.HasLockedBaselineNano = c.HasLockedBaselineNano
+			changed = true
+		}
+		if arch.LockedBaselineNano != c.LockedBaselineNano {
+			arch.LockedBaselineNano = c.LockedBaselineNano
+			changed = true
+		}
+		if c.PricingPolicyHash != "" && arch.PricingPolicyHash != c.PricingPolicyHash {
+			arch.PricingPolicyHash = c.PricingPolicyHash
+			changed = true
+		}
+	}
+	if c.StateRevision > 0 && (c.StateRevision != arch.StateRevision || c.LastLeafEntryID != arch.LastLeafEntryID) {
+		arch.StateRevision = c.StateRevision
+		arch.LastLeafEntryID = c.LastLeafEntryID
+		arch.LastBranchDepth = c.LastBranchDepth
+		arch.LastBranchPathHash = c.LastBranchPathHash
+		changed = true
+	}
+	if c.PiUsageAccountingVersion > arch.PiUsageAccountingVersion {
+		arch.PiUsageAccountingVersion = c.PiUsageAccountingVersion
+		changed = true
+	}
+	return changed
+}
+
+func modelUsageMapsEqual(a, b map[string]hud.ModelTokenUsage) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || va != vb {
+			return false
+		}
+	}
+	return true
 }
 
 func applyCommitToLedgerV2WithContext(p *ledgerV2Payload, c port.LedgerOutboxCommit, now time.Time, verifier port.PricingPolicyVerifier, hasLaterCurrentConfig bool) applyOutcome {
@@ -362,41 +696,45 @@ func applyCommitToLedgerV2WithContext(p *ledgerV2Payload, c port.LedgerOutboxCom
 	lastApplied := ""
 	if existed && sess != nil {
 		// Idempotent CommitID prefix check.
-		if c.CommitID != "" && containsCommitID(sess.AppliedCommitIDs, c.CommitID) {
-			return applyOutcome{acked: true}
+		if c.CommitID != "" && (c.CommitID == sess.LastAppliedCommitID || containsCommitID(sess.AppliedCommitIDs, c.CommitID)) {
+			return applyOutcome{acked: true, idempotent: true}
 		}
 		lastApplied = sess.LastAppliedCommitID
 	}
-	// Strict causal predecessor check even when session does not yet exist or LastAppliedCommitID is empty.
-	if c.PrevCommitID != "" && c.PrevCommitID != lastApplied {
-		return applyOutcome{acked: false}
+	// Strict causal predecessor check:
+	// - Any non-empty PrevCommitID must match lastApplied (even on brand-new sessions).
+	// - When lastApplied is already non-empty, any causal CommitID with empty PrevCommitID (e.g. evicted old root) MUST be rejected!
+	if c.CommitID != "" {
+		if c.PrevCommitID != lastApplied {
+			return applyOutcome{acked: false, predMismatch: true}
+		}
+	} else if c.PrevCommitID != "" && c.PrevCommitID != lastApplied {
+		return applyOutcome{acked: false, predMismatch: true}
 	}
 
 	effSeq, isCurrentDisk, staleRejected := resolveCommitConfigPolicy(p, c, verifier)
 	if staleRejected {
 		if !hasLaterCurrentConfig {
-			// Standalone stale process P1 with obsolete ConfigFileHash is rejected without corrupting newer state.
-			return applyOutcome{acked: c.CommitID != ""}
+			// Standalone stale process with obsolete ConfigFileHash MUST be strictly rejected (acked: false).
+			return applyOutcome{acked: false}
 		}
-		if existed && sess != nil && isHistoricalOutboxSuperseded(p, sess.ConfigSeq, c) {
-			var skipOut applyOutcome
-			skipOut.acked = true
-			if c.CommitID != "" {
-				sess.AppliedCommitIDs = appendAppliedCommitID(sess.AppliedCommitIDs, c.CommitID)
-				sess.LastAppliedCommitID = c.CommitID
-				sess.UpdatedAtUnix = nowUnix
-				skipOut.changed = true
-			}
-			return skipOut
-		}
+		// Historical causal commit followed by a valid current-config commit in the continuous causal prefix:
+		// NEVER skip; apply faithfully to its own UTCDay with isCurrentDisk = false!
 		isCurrentDisk = false
 		effSeq = c.ConfigSeq
 	}
 
-	// BoundChannelHost anti-ping-pong check.
+	// BoundChannelHost anti-ping-pong check: for causal commits, record zero-spend checkpoint so
+	// subsequent valid commits on the bound channel never deadlock.
 	if existed && sess != nil && sess.BoundChannelHost != "" && c.BoundChannelHost != "" &&
 		!strings.EqualFold(sess.BoundChannelHost, c.BoundChannelHost) {
-		return applyOutcome{acked: c.CommitID != ""}
+		if c.CommitID != "" {
+			sess.AppliedCommitIDs = appendAppliedCommitID(sess.AppliedCommitIDs, c.CommitID)
+			sess.LastAppliedCommitID = c.CommitID
+			sess.UpdatedAtUnix = nowUnix
+			return applyOutcome{acked: true, changed: true}
+		}
+		return applyOutcome{acked: false}
 	}
 
 	var outcome applyOutcome
@@ -404,14 +742,16 @@ func applyCommitToLedgerV2WithContext(p *ledgerV2Payload, c port.LedgerOutboxCom
 
 	if !existed || sess == nil {
 		sess = &sessionRecordV2{
-			SessionID:        c.SessionID,
-			DayBreakdown:     make(map[string]dayContributionV2),
-			TrustTier:        c.TrustTier,
-			SourceGen:        c.SourceGen,
-			ConfigDomainKey:  c.ConfigDomainKey,
-			ConfigSeq:        effSeq,
-			BoundChannelHost: c.BoundChannelHost,
-			UpdatedAtUnix:    nowUnix,
+			SessionID:                c.SessionID,
+			DayBreakdown:             make(map[string]dayContributionV2),
+			TrustTier:                c.TrustTier,
+			SourceGen:                c.SourceGen,
+			ConfigDomainKey:          c.ConfigDomainKey,
+			ConfigSeq:                effSeq,
+			LastAppliedConfigHash:    c.ConfigFileHash,
+			BoundChannelHost:         c.BoundChannelHost,
+			PiUsageAccountingVersion: c.PiUsageAccountingVersion,
+			UpdatedAtUnix:            nowUnix,
 		}
 		p.Sessions[c.SessionID] = sess
 		outcome.isBrandNewSession = true
@@ -422,18 +762,30 @@ func applyCommitToLedgerV2WithContext(p *ledgerV2Payload, c port.LedgerOutboxCom
 	}
 	if sess.BoundChannelHost == "" && c.BoundChannelHost != "" {
 		sess.BoundChannelHost = c.BoundChannelHost
+		outcome.changed = true
 	}
 
 	prevTotal := sess.TotalNano
 	newTotal := c.TotalNano
 
-	downwardAuthorized := c.SourceGen > sess.SourceGen ||
+	prevHash := sess.LastAppliedConfigHash
+	if prevHash == "" {
+		prevHash = c.PrevConfigFileHash
+	}
+	sessConfigSwitched := (isCurrentDisk || (hasLaterCurrentConfig && c.CommitID != "")) &&
+		c.ConfigFileHash != "" && prevHash != "" && prevHash != c.ConfigFileHash
+
+	downwardAuthorized := (sess.SourceGen > 0 && c.SourceGen > sess.SourceGen) ||
 		c.TrustTier > sess.TrustTier ||
-		(isCurrentDisk && effSeq > sess.ConfigSeq)
+		sessConfigSwitched
 
 	if newTotal < prevTotal && !downwardAuthorized {
 		// Ordinary non-authorized lower reading: keep existing watermark without regressing,
-		// and persist causal LastAppliedCommitID so subsequent Outbox commits never deadlock.
+		// record first-time config hash if unset, and advance causal LastAppliedCommitID.
+		if sess.LastAppliedConfigHash == "" && c.ConfigFileHash != "" && (isCurrentDisk || (hasLaterCurrentConfig && c.CommitID != "")) {
+			sess.LastAppliedConfigHash = c.ConfigFileHash
+			outcome.changed = true
+		}
 		if c.CommitID != "" {
 			sess.AppliedCommitIDs = appendAppliedCommitID(sess.AppliedCommitIDs, c.CommitID)
 			sess.LastAppliedCommitID = c.CommitID
@@ -484,14 +836,31 @@ func applyCommitToLedgerV2WithContext(p *ledgerV2Payload, c port.LedgerOutboxCom
 		outcome.isCriticalRevision = true
 		outcome.changed = true
 	}
-	if isCurrentDisk && effSeq > sess.ConfigSeq {
-		sess.ConfigSeq = effSeq
+	if sessConfigSwitched {
+		sess.LastAppliedConfigHash = c.ConfigFileHash
 		sess.ConfigDomainKey = c.ConfigDomainKey
 		sess.TrustTier = c.TrustTier
+		if isCurrentDisk && effSeq > sess.ConfigSeq {
+			sess.ConfigSeq = effSeq
+		}
 		outcome.isCriticalRevision = true
 		outcome.changed = true
-	} else if c.TrustTier > sess.TrustTier {
-		sess.TrustTier = c.TrustTier
+	} else {
+		if c.ConfigFileHash != "" && sess.LastAppliedConfigHash == "" && (isCurrentDisk || (hasLaterCurrentConfig && c.CommitID != "")) {
+			sess.LastAppliedConfigHash = c.ConfigFileHash
+			outcome.changed = true
+		}
+		if isCurrentDisk && effSeq > sess.ConfigSeq {
+			sess.ConfigSeq = effSeq
+			sess.ConfigDomainKey = c.ConfigDomainKey
+			outcome.changed = true
+		}
+		if c.TrustTier > sess.TrustTier {
+			sess.TrustTier = c.TrustTier
+			outcome.changed = true
+		}
+	}
+	if updateSessionRecoveryBaseline(sess, c) {
 		outcome.changed = true
 	}
 	if c.CommitID != "" {
@@ -610,46 +979,62 @@ func deductDayBucketV2(days map[string]map[string]int64, day, sid string, overfl
 }
 
 func applyCommitToArchivedSession(p *ledgerV2Payload, arch *archivedWatermarkV2, c port.LedgerOutboxCommit, dayKey string, nowUnix int64, verifier port.PricingPolicyVerifier, hasLaterCurrentConfig bool) applyOutcome {
-	if c.CommitID != "" && containsCommitID(arch.AppliedCommitIDs, c.CommitID) {
-		return applyOutcome{acked: true}
+	if c.CommitID != "" && (c.CommitID == arch.LastAppliedCommitID || containsCommitID(arch.AppliedCommitIDs, c.CommitID)) {
+		return applyOutcome{acked: true, idempotent: true}
 	}
-	if c.PrevCommitID != "" && c.PrevCommitID != arch.LastAppliedCommitID {
-		return applyOutcome{acked: false}
+	if c.CommitID != "" {
+		if c.PrevCommitID != arch.LastAppliedCommitID {
+			return applyOutcome{acked: false, predMismatch: true}
+		}
+	} else if c.PrevCommitID != "" && c.PrevCommitID != arch.LastAppliedCommitID {
+		return applyOutcome{acked: false, predMismatch: true}
 	}
 
 	effSeq, isCurrentDisk, staleRejected := resolveCommitConfigPolicy(p, c, verifier)
 	if staleRejected {
 		if !hasLaterCurrentConfig {
-			return applyOutcome{acked: c.CommitID != ""}
-		}
-		if isHistoricalOutboxSuperseded(p, arch.ConfigSeq, c) {
-			var skipOut applyOutcome
-			skipOut.acked = true
-			if c.CommitID != "" {
-				arch.AppliedCommitIDs = appendAppliedCommitID(arch.AppliedCommitIDs, c.CommitID)
-				arch.LastAppliedCommitID = c.CommitID
-				arch.UpdatedAtUnix = nowUnix
-				skipOut.changed = true
-			}
-			return skipOut
+			return applyOutcome{acked: false}
 		}
 		isCurrentDisk = false
 		effSeq = c.ConfigSeq
 	}
 	if arch.BoundChannelHost != "" && c.BoundChannelHost != "" &&
 		!strings.EqualFold(arch.BoundChannelHost, c.BoundChannelHost) {
-		return applyOutcome{acked: c.CommitID != ""}
+		if c.CommitID != "" {
+			arch.AppliedCommitIDs = appendAppliedCommitID(arch.AppliedCommitIDs, c.CommitID)
+			arch.LastAppliedCommitID = c.CommitID
+			arch.UpdatedAtUnix = nowUnix
+			capArchivedWatermarksV2(p)
+			return applyOutcome{acked: true, changed: true}
+		}
+		return applyOutcome{acked: false}
 	}
 
 	outcome := applyOutcome{acked: true}
+	if arch.BoundChannelHost == "" && c.BoundChannelHost != "" {
+		arch.BoundChannelHost = c.BoundChannelHost
+		outcome.changed = true
+	}
+
 	delta := c.TotalNano - arch.TotalNano
 
-	downwardAuthorized := c.SourceGen > arch.SourceGen ||
+	prevHash := arch.LastAppliedConfigHash
+	if prevHash == "" {
+		prevHash = c.PrevConfigFileHash
+	}
+	sessConfigSwitched := (isCurrentDisk || (hasLaterCurrentConfig && c.CommitID != "")) &&
+		c.ConfigFileHash != "" && prevHash != "" && prevHash != c.ConfigFileHash
+
+	downwardAuthorized := (arch.SourceGen > 0 && c.SourceGen > arch.SourceGen) ||
 		c.TrustTier > arch.TrustTier ||
-		(isCurrentDisk && effSeq > arch.ConfigSeq)
+		sessConfigSwitched
 
 	if delta < 0 {
 		if !downwardAuthorized {
+			if arch.LastAppliedConfigHash == "" && c.ConfigFileHash != "" && (isCurrentDisk || (hasLaterCurrentConfig && c.CommitID != "")) {
+				arch.LastAppliedConfigHash = c.ConfigFileHash
+				outcome.changed = true
+			}
 			if c.CommitID != "" {
 				arch.AppliedCommitIDs = appendAppliedCommitID(arch.AppliedCommitIDs, c.CommitID)
 				arch.LastAppliedCommitID = c.CommitID
@@ -723,14 +1108,31 @@ func applyCommitToArchivedSession(p *ledgerV2Payload, arch *archivedWatermarkV2,
 		outcome.isCriticalRevision = true
 		outcome.changed = true
 	}
-	if isCurrentDisk && effSeq > arch.ConfigSeq {
-		arch.ConfigSeq = effSeq
+	if sessConfigSwitched {
+		arch.LastAppliedConfigHash = c.ConfigFileHash
 		arch.ConfigDomainKey = c.ConfigDomainKey
 		arch.TrustTier = c.TrustTier
+		if isCurrentDisk && effSeq > arch.ConfigSeq {
+			arch.ConfigSeq = effSeq
+		}
 		outcome.isCriticalRevision = true
 		outcome.changed = true
-	} else if c.TrustTier > arch.TrustTier {
-		arch.TrustTier = c.TrustTier
+	} else {
+		if c.ConfigFileHash != "" && arch.LastAppliedConfigHash == "" && (isCurrentDisk || (hasLaterCurrentConfig && c.CommitID != "")) {
+			arch.LastAppliedConfigHash = c.ConfigFileHash
+			outcome.changed = true
+		}
+		if isCurrentDisk && effSeq > arch.ConfigSeq {
+			arch.ConfigSeq = effSeq
+			arch.ConfigDomainKey = c.ConfigDomainKey
+			outcome.changed = true
+		}
+		if c.TrustTier > arch.TrustTier {
+			arch.TrustTier = c.TrustTier
+			outcome.changed = true
+		}
+	}
+	if updateArchivedRecoveryBaseline(arch, c) {
 		outcome.changed = true
 	}
 	if c.CommitID != "" {
@@ -828,16 +1230,28 @@ func archiveOverflowSessionsV2(p *ledgerV2Payload, protectSID string) {
 			continue
 		}
 		arch := &archivedWatermarkV2{
-			TotalNano:           sess.TotalNano,
-			UpdatedAtUnix:       sess.UpdatedAtUnix,
-			RetainedDaysNano:    make(map[string]int64, len(sess.DayBreakdown)),
-			TrustTier:           sess.TrustTier,
-			SourceGen:           sess.SourceGen,
-			ConfigDomainKey:     sess.ConfigDomainKey,
-			ConfigSeq:           sess.ConfigSeq,
-			BoundChannelHost:    sess.BoundChannelHost,
-			LastAppliedCommitID: sess.LastAppliedCommitID,
-			AppliedCommitIDs:    append([]string(nil), sess.AppliedCommitIDs...),
+			TotalNano:                  sess.TotalNano,
+			UpdatedAtUnix:              sess.UpdatedAtUnix,
+			RetainedDaysNano:           make(map[string]int64, len(sess.DayBreakdown)),
+			TrustTier:                  sess.TrustTier,
+			SourceGen:                  sess.SourceGen,
+			ConfigDomainKey:            sess.ConfigDomainKey,
+			ConfigSeq:                  sess.ConfigSeq,
+			LastAppliedConfigHash:      sess.LastAppliedConfigHash,
+			BoundChannelHost:           sess.BoundChannelHost,
+			LastAppliedCommitID:        sess.LastAppliedCommitID,
+			AppliedCommitIDs:           append([]string(nil), sess.AppliedCommitIDs...),
+			RecoveryBaselineVersion:    sess.RecoveryBaselineVersion,
+			LockedUsage:                sanitizeModelUsageMap(sess.LockedUsage, sess.RecoveryBaselineVersion >= 1),
+			HasAuthoritativeModelUsage: sess.HasAuthoritativeModelUsage,
+			HasLockedBaselineNano:      sess.HasLockedBaselineNano,
+			LockedBaselineNano:         sess.LockedBaselineNano,
+			PricingPolicyHash:          sess.PricingPolicyHash,
+			StateRevision:              sess.StateRevision,
+			LastLeafEntryID:            sess.LastLeafEntryID,
+			LastBranchDepth:            sess.LastBranchDepth,
+			LastBranchPathHash:         sess.LastBranchPathHash,
+			PiUsageAccountingVersion:   sess.PiUsageAccountingVersion,
 		}
 		for day, dc := range sess.DayBreakdown {
 			if dc.Nano <= 0 {
@@ -932,6 +1346,17 @@ func summarizeDaysV2(days map[string]map[string]int64, nowUTC time.Time) (todayN
 	return todayNano, weekNano
 }
 
+func cloneModelUsageV2(in map[string]hud.ModelTokenUsage) map[string]hud.ModelTokenUsage {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]hud.ModelTokenUsage, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
 func cloneLedgerV2(src *ledgerV2Payload) *ledgerV2Payload {
 	if src == nil {
 		return newEmptyLedgerV2()
@@ -964,6 +1389,7 @@ func cloneLedgerV2(src *ledgerV2Payload) *ledgerV2Payload {
 			rc.DayBreakdown[d] = dc
 		}
 		rc.AppliedCommitIDs = append([]string(nil), rec.AppliedCommitIDs...)
+		rc.LockedUsage = cloneModelUsageV2(rec.LockedUsage)
 		cp.Sessions[sid] = &rc
 	}
 	for sid, arch := range src.ArchivedSessionWatermarks {
@@ -978,6 +1404,7 @@ func cloneLedgerV2(src *ledgerV2Payload) *ledgerV2Payload {
 			}
 		}
 		ac.AppliedCommitIDs = append([]string(nil), arch.AppliedCommitIDs...)
+		ac.LockedUsage = cloneModelUsageV2(arch.LockedUsage)
 		cp.ArchivedSessionWatermarks[sid] = &ac
 	}
 	return cp

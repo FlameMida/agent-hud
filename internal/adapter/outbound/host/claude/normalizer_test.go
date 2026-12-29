@@ -119,7 +119,8 @@ func TestClaudeNormalizePostCompactUnknownVsExplicitZeroContext(t *testing.T) {
 		t.Fatalf("Claude unknown context mismatch: %+v", stUnknown.Context)
 	}
 
-	// Explicit 0%: current_usage=null, used_percentage=0 -> UsedUnknown=false, Used=0, HasPct=true, UsedPct=0.
+	// Explicit 0%: current_usage=null, used_percentage=0 -> UsedUnknown=true (no measured tokens),
+	// HasHostUsed=false, Used=0, HasPct=true, UsedPct=0, HasHostUsedPct=true, HostUsedPct=0, PctSource="host".
 	stZero, err := norm.Normalize([]byte(`{
 		"context_window": {
 			"context_window_size": 200000,
@@ -130,7 +131,26 @@ func TestClaudeNormalizePostCompactUnknownVsExplicitZeroContext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Normalize explicit zero failed: %v", err)
 	}
-	if stZero.Context.UsedUnknown || !stZero.Context.HasPct || stZero.Context.UsedPct != 0 || stZero.Context.Used != 0 || stZero.Context.PctSource != "host" {
+	if !stZero.Context.UsedUnknown || stZero.Context.HasHostUsed || !stZero.Context.HasPct ||
+		stZero.Context.UsedPct != 0 || !stZero.Context.HasHostUsedPct || stZero.Context.HostUsedPct != 0 ||
+		stZero.Context.Used != 0 || stZero.Context.PctSource != "host" {
 		t.Fatalf("Claude explicit 0%% context mismatch: %+v", stZero.Context)
+	}
+}
+
+func TestClaudeSettingsAutoCompactWindowHugeExponentGuard(t *testing.T) {
+	cfgDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cfgDir, "settings.json"), []byte(`{"autoCompactWindow":1e999999999}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	norm := claude.NewNormalizer()
+	st, err := norm.Normalize([]byte(`{"model":{"id":"claude-sonnet-5"}}`), map[string]string{
+		"CLAUDE_CONFIG_DIR": cfgDir,
+	})
+	if err != nil {
+		t.Fatalf("Normalize failed: %v", err)
+	}
+	if st.HostContextHints != nil && st.HostContextHints.ClaudeSettingsWindow != 0 {
+		t.Fatalf("expected huge-exponent autoCompactWindow to be ignored safely, got %d", st.HostContextHints.ClaudeSettingsWindow)
 	}
 }

@@ -211,10 +211,17 @@ func TestReviewAgyStopOmittedFullyIdleSubagentMutualExclusionAndTasksMerge(t *te
 		t.Fatal(err)
 	}
 	snapStore := cache.NewSessionSnapshotStoreWithClock(filepath.Join(tmp, "cache"), func() time.Time { return now })
+	cfgDirAgy := filepath.Join(tmp, "cfg")
+	if err := os.MkdirAll(cfgDirAgy, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDirAgy, "config.jsonc"), []byte(`{"cost":{"enabled":true}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	tr, _ := i18n.NewEmbedTranslator("")
 	renderSvc := app.NewRenderService(
 		map[string]port.HostNormalizer{"agy": agy.NewNormalizer()},
-		jsonc.NewStore(filepath.Join(tmp, "cfg")),
+		jsonc.NewStore(cfgDirAgy),
 		[]port.Collector{transcript.NewCollector(cache.NewFileCache(filepath.Join(tmp, "cache")))},
 		cache.NewCostLedger(filepath.Join(tmp, "cache")),
 		cache.NewQuotaSnapshotStore(filepath.Join(tmp, "cache"), 5*time.Minute),

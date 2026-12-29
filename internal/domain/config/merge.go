@@ -17,6 +17,7 @@ const (
 	blockedRelaxAgyAutoSyncReason    = "workspace .agent-hud.jsonc cannot re-enable globally disabled quota.agyAutoSync"
 	blockedRelaxUpdateModeReason     = "workspace .agent-hud.jsonc cannot relax global update.mode"
 	blockedRelaxUpdateIntervalReason = "workspace .agent-hud.jsonc cannot shorten global update.checkIntervalHours"
+	blockedRelaxAgyLocalDbReason     = "workspace .agent-hud.jsonc cannot re-enable globally disabled behavior.agyLocalDb"
 )
 
 func updateModeRank(mode string) int {
@@ -34,6 +35,7 @@ type globalNetRestrictions struct {
 	offline                bool
 	pricingDisabled        bool
 	agyDisabled            bool
+	agyLocalDbDisabled     bool
 	updateModeRank         int
 	updateIntervalBaseline int
 }
@@ -48,6 +50,7 @@ func computeNetRestrictions(root, host Profile) globalNetRestrictions {
 		offline:                offline,
 		pricingDisabled:        offline || boolPtrFalse(root.Pricing.AutoRefresh) || boolPtrFalse(host.Pricing.AutoRefresh),
 		agyDisabled:            offline || boolPtrFalse(root.Quota.AgyAutoSync) || boolPtrFalse(host.Quota.AgyAutoSync),
+		agyLocalDbDisabled:     boolPtrFalse(root.Behavior.AgyLocalDb) || boolPtrFalse(host.Behavior.AgyLocalDb),
 		updateModeRank:         modeRank,
 		updateIntervalBaseline: root.UpdateCheckIntervalHoursValue(),
 	}
@@ -135,6 +138,13 @@ func mergeWorkspaceWithRestrictions(global, workspace Profile, hasWorkspaceCusto
 			Reason:     blockedRelaxOfflineReason,
 		})
 	}
+	if restrict.agyLocalDbDisabled && boolPtrTrue(wsCopy.Behavior.AgyLocalDb) {
+		wsCopy.Behavior.AgyLocalDb = nil
+		warnings = append(warnings, SecurityWarning{
+			BlockedKey: keyPrefix + "behavior.agyLocalDb",
+			Reason:     blockedRelaxAgyLocalDbReason,
+		})
+	}
 	if restrict.pricingDisabled && boolPtrTrue(wsCopy.Pricing.AutoRefresh) {
 		wsCopy.Pricing.AutoRefresh = nil
 		warnings = append(warnings, SecurityWarning{
@@ -190,6 +200,7 @@ func mergeWorkspaceWithRestrictions(global, workspace Profile, hasWorkspaceCusto
 				offline:                restrict.offline || boolPtrTrue(existingGlobalHost.Behavior.Offline),
 				pricingDisabled:        restrict.pricingDisabled || boolPtrTrue(existingGlobalHost.Behavior.Offline) || boolPtrFalse(existingGlobalHost.Pricing.AutoRefresh),
 				agyDisabled:            restrict.agyDisabled || boolPtrTrue(existingGlobalHost.Behavior.Offline) || boolPtrFalse(existingGlobalHost.Quota.AgyAutoSync),
+				agyLocalDbDisabled:     restrict.agyLocalDbDisabled || boolPtrFalse(existingGlobalHost.Behavior.AgyLocalDb),
 				updateModeRank:         restrict.updateModeRank,
 				updateIntervalBaseline: restrict.updateIntervalBaseline,
 			}
@@ -205,17 +216,58 @@ func mergeWorkspaceWithRestrictions(global, workspace Profile, hasWorkspaceCusto
 		}
 	}
 
+	// 5. Monotonic root tightening: when root behavior.agyLocalDb is explicitly false in the
+	// merged profile (e.g., workspace root sets false over global hostOverrides.agy: true),
+	// clamp all merged HostOverrides[*].Behavior.AgyLocalDb to false so display flattening
+	// agrees with ResolveEffectiveAgyLocalDb.
+	if keyPrefix == "" && boolPtrFalse(merged.Behavior.AgyLocalDb) && len(merged.HostOverrides) > 0 {
+		for _, ov := range merged.HostOverrides {
+			if ov != nil {
+				f := false
+				ov.Behavior.AgyLocalDb = &f
+			}
+		}
+	}
+
 	return merged, warnings
 }
 
 func overlayProfileFields(dst *Profile, src Profile) {
-	if src.Preset != "" {
-		dst.Preset = src.Preset
-		if base, err := PresetProfile(src.Preset); err == nil && len(src.Layout.Rows) == 0 {
-			dst.Layout.Rows = cloneRows(base.Layout.Rows)
-			if src.Layout.Narrow.HideSegments == nil && len(src.Layout.Narrow.Rows) == 0 {
-				dst.Layout.Narrow.HideSegments = cloneStringSlice(base.Layout.Narrow.HideSegments)
+	if src.ProvenanceResolved {
+		if src.Preset != "" {
+			dst.Preset = src.Preset
+			if base, err := PresetProfile(src.Preset); err == nil {
+				if !src.ExplicitWideRows {
+					dst.Layout.Rows = cloneRows(base.Layout.Rows)
+					dst.ExplicitWideRows = false
+				}
+				if !src.ExplicitNarrowRows {
+					dst.Layout.Narrow.Rows = cloneRows(base.Layout.Narrow.Rows)
+					dst.ExplicitNarrowRows = false
+				}
+				if !src.ExplicitHideSegments {
+					dst.Layout.Narrow.HideSegments = cloneStringSlice(base.Layout.Narrow.HideSegments)
+					dst.ExplicitHideSegments = false
+				}
 			}
+		}
+		dst.ProvenanceResolved = true
+	} else if src.Preset != "" {
+		dst.Preset = src.Preset
+		if base, err := PresetProfile(src.Preset); err == nil {
+			if len(src.Layout.Rows) == 0 {
+				dst.Layout.Rows = cloneRows(base.Layout.Rows)
+				dst.ExplicitWideRows = false
+			}
+			if len(src.Layout.Narrow.Rows) == 0 {
+				dst.Layout.Narrow.Rows = cloneRows(base.Layout.Narrow.Rows)
+				dst.ExplicitNarrowRows = false
+			}
+			if src.Layout.Narrow.HideSegments == nil {
+				dst.Layout.Narrow.HideSegments = cloneStringSlice(base.Layout.Narrow.HideSegments)
+				dst.ExplicitHideSegments = false
+			}
+			dst.ProvenanceResolved = true
 		}
 	}
 	if src.Locale != "" {
@@ -224,8 +276,17 @@ func overlayProfileFields(dst *Profile, src Profile) {
 	if src.HUDLocale != "" {
 		dst.HUDLocale = src.HUDLocale
 	}
-	if len(src.Layout.Rows) > 0 {
+	if src.ProvenanceResolved {
+		if src.ExplicitWideRows {
+			dst.Layout.Rows = cloneRows(src.Layout.Rows)
+			dst.ExplicitWideRows = true
+		} else if src.Preset == "" && len(src.Layout.Rows) > 0 {
+			dst.Layout.Rows = cloneRows(src.Layout.Rows)
+			dst.ExplicitWideRows = false
+		}
+	} else if len(src.Layout.Rows) > 0 {
 		dst.Layout.Rows = cloneRows(src.Layout.Rows)
+		dst.ExplicitWideRows = true
 	}
 	if src.Layout.HorizontalPadding > 0 {
 		dst.Layout.HorizontalPadding = src.Layout.HorizontalPadding
@@ -267,11 +328,30 @@ func overlayProfileFields(dst *Profile, src Profile) {
 	if src.Layout.Narrow.Breakpoint > 0 {
 		dst.Layout.Narrow.Breakpoint = src.Layout.Narrow.Breakpoint
 	}
-	if len(src.Layout.Narrow.Rows) > 0 {
-		dst.Layout.Narrow.Rows = cloneRows(src.Layout.Narrow.Rows)
-	}
-	if src.Layout.Narrow.HideSegments != nil {
-		dst.Layout.Narrow.HideSegments = cloneStringSlice(src.Layout.Narrow.HideSegments)
+	if src.ProvenanceResolved {
+		if src.ExplicitNarrowRows {
+			dst.Layout.Narrow.Rows = cloneRows(src.Layout.Narrow.Rows)
+			dst.ExplicitNarrowRows = true
+		} else if src.Preset == "" && len(src.Layout.Narrow.Rows) > 0 {
+			dst.Layout.Narrow.Rows = cloneRows(src.Layout.Narrow.Rows)
+			dst.ExplicitNarrowRows = false
+		}
+		if src.ExplicitHideSegments {
+			dst.Layout.Narrow.HideSegments = cloneStringSlice(src.Layout.Narrow.HideSegments)
+			dst.ExplicitHideSegments = true
+		} else if src.Preset == "" && src.Layout.Narrow.HideSegments != nil {
+			dst.Layout.Narrow.HideSegments = cloneStringSlice(src.Layout.Narrow.HideSegments)
+			dst.ExplicitHideSegments = false
+		}
+	} else {
+		if len(src.Layout.Narrow.Rows) > 0 {
+			dst.Layout.Narrow.Rows = cloneRows(src.Layout.Narrow.Rows)
+			dst.ExplicitNarrowRows = true
+		}
+		if src.Layout.Narrow.HideSegments != nil {
+			dst.Layout.Narrow.HideSegments = cloneStringSlice(src.Layout.Narrow.HideSegments)
+			dst.ExplicitHideSegments = true
+		}
 	}
 
 	// Metrics
@@ -300,7 +380,16 @@ func overlayProfileFields(dst *Profile, src Profile) {
 	// Thresholds
 	mergeThresholds(&dst.Thresholds, src.Thresholds)
 
+	// Context
+	if src.Context.BudgetMode != "" {
+		dst.Context.BudgetMode = src.Context.BudgetMode
+	}
+
 	// Cost
+	if src.Cost.Enabled != nil {
+		v := *src.Cost.Enabled
+		dst.Cost.Enabled = &v
+	}
 	if src.Cost.Currency != "" {
 		dst.Cost.Currency = src.Cost.Currency
 	}
@@ -327,6 +416,10 @@ func overlayProfileFields(dst *Profile, src Profile) {
 	if src.Behavior.Offline != nil {
 		v := *src.Behavior.Offline
 		dst.Behavior.Offline = &v
+	}
+	if src.Behavior.AgyLocalDb != nil {
+		v := *src.Behavior.AgyLocalDb
+		dst.Behavior.AgyLocalDb = &v
 	}
 
 	// Pricing, Quota & Update
@@ -482,6 +575,10 @@ func cloneProfile(p Profile) Profile {
 			out.Metrics.Modules[k] = v
 		}
 	}
+	if p.Cost.Enabled != nil {
+		v := *p.Cost.Enabled
+		out.Cost.Enabled = &v
+	}
 	if p.Cost.ShowDaily != nil {
 		v := *p.Cost.ShowDaily
 		out.Cost.ShowDaily = &v
@@ -497,6 +594,10 @@ func cloneProfile(p Profile) Profile {
 	if p.Behavior.Offline != nil {
 		v := *p.Behavior.Offline
 		out.Behavior.Offline = &v
+	}
+	if p.Behavior.AgyLocalDb != nil {
+		v := *p.Behavior.AgyLocalDb
+		out.Behavior.AgyLocalDb = &v
 	}
 	if p.Pricing.AutoRefresh != nil {
 		v := *p.Pricing.AutoRefresh

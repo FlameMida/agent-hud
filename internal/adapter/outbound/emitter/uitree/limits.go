@@ -6,6 +6,7 @@ import (
 	json "encoding/json/v2"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -373,17 +374,22 @@ func enforceLimits(root *element, ellipsis string, effWidth int) ([]byte, error)
 		}
 	}
 
-	// 3. Iteratively drop trailing whole segments/rows (stripping adjacent separators) until JSON <= MaxJSONBytes.
+	// 3. Iteratively drop lowest-priority whole segments/rows (stripping adjacent separators) until JSON <= MaxJSONBytes.
 	dropped := false
-	for attempt := 0; attempt < MaxNodes*2; attempt++ {
-		if !dropLastLeafOrRow(root) {
+	var lastModifiedRow *element
+	for attempt := 0; attempt < MaxNodes*4; attempt++ {
+		okDrop, modRow := dropLowestPriorityUnit(root)
+		if !okDrop {
 			break
 		}
 		dropped = true
+		if modRow != nil {
+			lastModifiedRow = modRow
+		}
 		stripOrphanSeparators(root)
 		if raw, ok := tryMarshalWithinLimits(root); ok {
 			if dropped {
-				applyWidthAwareEllipsis(root, ellipsis, effWidth)
+				applyWidthAwareEllipsisTarget(root, lastModifiedRow, ellipsis, effWidth)
 				if rawEll, okEll := tryMarshalWithinLimits(root); okEll {
 					return rawEll, nil
 				}
@@ -427,6 +433,41 @@ func pruneExcessNodes(root *element, maxNodes int, ellipsis string, effWidth int
 	if maxNodes < 4 {
 		maxNodes = 4
 	}
+	truncated := false
+	var lastModifiedRow *element
+
+	// Priority-aware iterative pruning: drop lowest-priority segments/rows first so high-priority
+	// identity and bottom rows (mcp/sandbox/speed) survive intact.
+	for attempt := 0; attempt < 4096; attempt++ {
+		nodes, _, _ := measureElement(root)
+		if nodes <= maxNodes {
+			break
+		}
+		okDrop, modRow := dropLowestPriorityUnit(root)
+		if !okDrop {
+			break
+		}
+		truncated = true
+		if modRow != nil {
+			lastModifiedRow = modRow
+		}
+		stripOrphanSeparators(root)
+	}
+
+	// Structural fallback if a single surviving atomic unit still exceeds maxNodes.
+	if nodes, _, _ := measureElement(root); nodes > maxNodes {
+		if pruneExcessNodesStructuralFallback(root, maxNodes) {
+			truncated = true
+		}
+		stripOrphanSeparators(root)
+	}
+
+	if truncated {
+		applyWidthAwareEllipsisTarget(root, lastModifiedRow, ellipsis, effWidth)
+	}
+}
+
+func pruneExcessNodesStructuralFallback(root *element, maxNodes int) bool {
 	used := 0
 	truncated := false
 
@@ -435,26 +476,22 @@ func pruneExcessNodes(root *element, maxNodes int, ellipsis string, effWidth int
 		if el == nil {
 			return nil
 		}
-		// Keep atomic units (segment / bar / separator) whole whenever possible.
 		if el.Role == roleSegment || el.Role == roleBar || el.Role == roleSeparator {
 			subNodes, _, _ := measureElement(el)
 			if used+subNodes <= maxNodes {
 				used += subNodes
 				return el
 			}
-			// If this is a separator, never keep partial separator.
 			if el.Role == roleSeparator {
 				truncated = true
 				return nil
 			}
-			// If we already kept something else, drop this whole segment cleanly.
 			if used > 2 {
 				truncated = true
 				return nil
 			}
 		}
 
-		// Need room for this element plus at least 1 child.
 		if used+2 > maxNodes {
 			truncated = true
 			return nil
@@ -463,7 +500,6 @@ func pruneExcessNodes(root *element, maxNodes int, ellipsis string, effWidth int
 		var kept []uiChild
 		for i := 0; i < len(el.Children); i++ {
 			c := el.Children[i]
-			// Inside a roleSide container, check separator + following segment together so we never leave an orphan separator.
 			if el.Role == roleSide && c.elem != nil && c.elem.Role == roleSeparator {
 				if i+1 < len(el.Children) && el.Children[i+1].elem != nil {
 					sepNodes, _, _ := measureElement(c.elem)
@@ -494,7 +530,7 @@ func pruneExcessNodes(root *element, maxNodes int, ellipsis string, effWidth int
 		}
 
 		if el.Role == roleSide {
-			kept = trimTrailingSeparators(kept)
+			kept = cleanSideSeparators(kept)
 		}
 		if len(kept) == 0 {
 			used--
@@ -504,30 +540,31 @@ func pruneExcessNodes(root *element, maxNodes int, ellipsis string, effWidth int
 		return el
 	}
 
-	if res := keepElem(root); res != nil && truncated {
-		stripOrphanSeparators(root)
-		applyWidthAwareEllipsis(root, ellipsis, effWidth)
-	}
+	keepElem(root)
+	return truncated
 }
 
-func trimTrailingSeparators(kids []uiChild) []uiChild {
-	for len(kids) > 0 {
-		last := kids[len(kids)-1]
-		if last.elem != nil && last.elem.Role == roleSeparator {
-			kids = kids[:len(kids)-1]
+func cleanSideSeparators(kids []uiChild) []uiChild {
+	// 1. Strip leading separators.
+	for len(kids) > 0 && kids[0].elem != nil && kids[0].elem.Role == roleSeparator {
+		kids = kids[1:]
+	}
+	// 2. Collapse consecutive separators (can arise after middle-segment priority pruning).
+	out := make([]uiChild, 0, len(kids))
+	prevSep := false
+	for _, k := range kids {
+		isSep := k.elem != nil && k.elem.Role == roleSeparator
+		if isSep && prevSep {
 			continue
 		}
-		break
+		out = append(out, k)
+		prevSep = isSep
 	}
-	for len(kids) > 0 {
-		first := kids[0]
-		if first.elem != nil && first.elem.Role == roleSeparator {
-			kids = kids[1:]
-			continue
-		}
-		break
+	// 3. Strip trailing separators.
+	for len(out) > 0 && out[len(out)-1].elem != nil && out[len(out)-1].elem.Role == roleSeparator {
+		out = out[:len(out)-1]
 	}
-	return kids
+	return out
 }
 
 func stripOrphanSeparators(el *element) {
@@ -539,32 +576,46 @@ func stripOrphanSeparators(el *element) {
 			stripOrphanSeparators(el.Children[i].elem)
 		}
 	}
-	// Prune any child elements that became empty.
+	// Prune empty string leaves and empty element subtrees.
 	var nonEmpty []uiChild
 	for _, c := range el.Children {
-		if c.elem != nil && len(c.elem.Children) == 0 {
+		if c.elem != nil {
+			if len(c.elem.Children) == 0 {
+				continue
+			}
+		} else if c.text == "" {
 			continue
 		}
 		nonEmpty = append(nonEmpty, c)
 	}
 	if el.Role == roleSide {
-		nonEmpty = trimTrailingSeparators(nonEmpty)
+		nonEmpty = cleanSideSeparators(nonEmpty)
 	}
 	el.Children = nonEmpty
 }
 
-// applyWidthAwareEllipsis places ellipsis on the true last surviving row while keeping
-// that row's logical column width strictly <= effWidth (when effWidth > 0) and truncating
-// strictly on Unicode grapheme boundaries so Emoji/ZWJ clusters are never torn.
+// applyWidthAwareEllipsis places ellipsis on the lowest-priority surviving row while keeping
+// that row's logical column width strictly <= effWidth (when effWidth > 0), truncating
+// strictly on Unicode grapheme boundaries, and protecting high-priority bottom-row core
+// segments (sandbox and speed numeric values).
 func applyWidthAwareEllipsis(root *element, ellipsis string, effWidth int) {
+	applyWidthAwareEllipsisTarget(root, nil, ellipsis, effWidth)
+}
+
+func applyWidthAwareEllipsisTarget(root *element, preferredRow *element, ellipsis string, effWidth int) {
 	if root == nil {
 		return
 	}
-	targetRow := findLastSurvivingRow(root)
+	targetRow := selectEllipsisTargetRow(root, preferredRow)
 	if targetRow == nil {
 		return
 	}
 	ellW := layout.MeasureVisibleWidth(ellipsis)
+
+	if rowHasBottomCore(targetRow) {
+		applyEllipsisProtectingBottomCore(targetRow, ellipsis, ellW, effWidth)
+		return
+	}
 
 	for attempt := 0; attempt < 32; attempt++ {
 		lastLeaf := findLastTextLeaf(targetRow)
@@ -593,11 +644,8 @@ func applyWidthAwareEllipsis(root *element, ellipsis string, effWidth int) {
 			return
 		}
 
-		// Preceding segments already consume >= effWidth - ellW; drop the trailing segment + separator and retry.
-		if !dropLastLeafOrRow(targetRow) {
-			// Only one surviving element/segment left (possibly a multi-run roleSegment/roleBar whose
-			// preceding runs already exceed effWidth - ellW): flatten into a single text node and
-			// hard-fit strictly to effWidth so the row width invariant holds unconditionally.
+		// Preceding segments already consume >= effWidth - ellW; drop the lowest-priority segment and retry.
+		if !dropLowestPrioritySegmentInSubtree(targetRow, false) {
 			flatText := collectPlainText(targetRow)
 			var fitted string
 			if effWidth >= ellW {
@@ -617,6 +665,135 @@ func applyWidthAwareEllipsis(root *element, ellipsis string, effWidth int) {
 		}
 		stripOrphanSeparators(targetRow)
 	}
+}
+
+func applyEllipsisProtectingBottomCore(targetRow *element, ellipsis string, ellW, effWidth int) {
+	for attempt := 0; attempt < 32; attempt++ {
+		parent, childIdx, seg := findLowestNonCoreSegment(targetRow)
+		if seg == nil {
+			// Only protected bottom-core segments (sandbox/speed) remain; never damage them.
+			return
+		}
+		leaf := findLastTextLeaf(seg)
+		if leaf == nil {
+			return
+		}
+		if strings.HasSuffix(*leaf, ellipsis) {
+			if effWidth <= 0 || logicalElemWidth(targetRow) <= effWidth {
+				return
+			}
+		}
+
+		curRowW := logicalElemWidth(targetRow)
+		if effWidth <= 0 || curRowW+ellW <= effWidth {
+			*leaf = *leaf + ellipsis
+			return
+		}
+
+		leafW := layout.MeasureVisibleWidth(*leaf)
+		otherW := curRowW - leafW
+		availForLeaf := effWidth - otherW
+		if availForLeaf >= ellW {
+			prefixBudget := availForLeaf - ellW
+			prefix := truncateGraphemesByWidth(*leaf, prefixBudget)
+			*leaf = prefix + ellipsis
+			return
+		}
+
+		// Non-core segment cannot even hold ellipsis within effWidth; drop it and try next non-core segment.
+		parent.Children = append(parent.Children[:childIdx], parent.Children[childIdx+1:]...)
+		stripOrphanSeparators(targetRow)
+	}
+}
+
+func containsElement(root, target *element) bool {
+	if root == nil || target == nil {
+		return false
+	}
+	if root == target {
+		return true
+	}
+	for _, c := range root.Children {
+		if c.elem != nil && containsElement(c.elem, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func selectEllipsisTargetRow(root, preferredRow *element) *element {
+	if root == nil {
+		return nil
+	}
+	if preferredRow != nil && len(preferredRow.Children) > 0 && containsElement(root, preferredRow) {
+		return preferredRow
+	}
+	if root.Role == roleRoot || root.Type == "col" {
+		// Pick surviving row with lowest PrunePriority (tie-break: last/bottom-most row).
+		var best *element
+		for i := len(root.Children) - 1; i >= 0; i-- {
+			sub := root.Children[i].elem
+			if sub == nil || len(sub.Children) == 0 {
+				continue
+			}
+			if best == nil || sub.PrunePriority < best.PrunePriority {
+				best = sub
+			}
+		}
+		return best
+	}
+	return root
+}
+
+func rowHasBottomCore(el *element) bool {
+	if el == nil {
+		return false
+	}
+	if el.Role == roleSegment && el.PrunePriority == prioBottomCore {
+		return true
+	}
+	for _, c := range el.Children {
+		if c.elem != nil && rowHasBottomCore(c.elem) {
+			return true
+		}
+	}
+	return false
+}
+
+func findLowestNonCoreSegment(root *element) (bestParent *element, bestIdx int, bestSeg *element) {
+	bestIdx = -1
+	order := 0
+	bestOrder := -1
+	var walk func(el *element)
+	walk = func(el *element) {
+		if el == nil {
+			return
+		}
+		for i, c := range el.Children {
+			sub := c.elem
+			if sub == nil || sub.Role == roleSeparator {
+				continue
+			}
+			if sub.Role == roleSegment || sub.Role == roleBar || sub.Role == roleNotice {
+				order++
+				if sub.PrunePriority < prioBottomCore {
+					if bestSeg == nil || sub.PrunePriority < bestSeg.PrunePriority ||
+						(sub.PrunePriority == bestSeg.PrunePriority && order > bestOrder) {
+						bestParent = el
+						bestIdx = i
+						bestSeg = sub
+						bestOrder = order
+					}
+				}
+				continue
+			}
+			if sub.Type == "row" || sub.Type == "col" {
+				walk(sub)
+			}
+		}
+	}
+	walk(root)
+	return bestParent, bestIdx, bestSeg
 }
 
 func collectPlainText(el *element) string {
@@ -673,21 +850,6 @@ func firstTextProps(el *element) *textProps {
 		}
 	}
 	return nil
-}
-
-func findLastSurvivingRow(root *element) *element {
-	if root == nil {
-		return nil
-	}
-	if root.Role == roleRoot || root.Type == "col" {
-		for i := len(root.Children) - 1; i >= 0; i-- {
-			if sub := root.Children[i].elem; sub != nil && len(sub.Children) > 0 {
-				return sub
-			}
-		}
-		return nil
-	}
-	return root
 }
 
 func findLastTextLeaf(el *element) *string {
@@ -777,76 +939,189 @@ func truncateGraphemesByWidth(s string, maxCols int) string {
 	return b.String()
 }
 
+// capLeafBytes trims leaf UTF-8 bytes down to budget by reserving budget for higher-priority
+// elements (identity and bottom rows) first and shrinking/dropping lowest-priority activity
+// leaves first on Unicode grapheme boundaries.
 func capLeafBytes(root *element, budget int, ellipsis string) {
-	rem := budget
-	truncated := false
-	var walk func(el *element) *element
-	walk = func(el *element) *element {
-		if el == nil {
-			return nil
-		}
-		var kept []uiChild
-		for _, c := range el.Children {
-			if c.elem != nil {
-				if ke := walk(c.elem); ke != nil {
-					kept = append(kept, uiChild{elem: ke})
-				}
-			} else {
-				if rem <= 0 {
-					truncated = true
-				} else if len(c.text) <= rem {
-					rem -= len(c.text)
-					kept = append(kept, c)
-				} else {
-					cut := truncateUTF8Bytes(c.text, rem, ellipsis)
-					rem = 0
-					truncated = true
-					if cut != "" {
-						kept = append(kept, uiChild{text: cut})
-					}
-				}
-			}
-			if truncated && rem <= 0 {
-				break
-			}
-		}
-		if el.Role == roleSide {
-			kept = trimTrailingSeparators(kept)
-		}
-		if len(kept) == 0 {
-			return nil
-		}
-		el.Children = kept
-		return el
+	if root == nil || budget < 0 {
+		return
 	}
-	walk(root)
+	type leafRef struct {
+		textPtr *string
+		prio    int
+		order   int
+	}
+	var leaves []leafRef
+	totalBytes := 0
+	order := 0
+
+	var collect func(el *element, inheritedPrio int)
+	collect = func(el *element, inheritedPrio int) {
+		if el == nil || el.Role == roleSeparator {
+			return
+		}
+		prio := inheritedPrio
+		if el.PrunePriority > 0 {
+			prio = el.PrunePriority
+		}
+		for i := range el.Children {
+			if el.Children[i].elem != nil {
+				collect(el.Children[i].elem, prio)
+			} else {
+				order++
+				totalBytes += len(el.Children[i].text)
+				leaves = append(leaves, leafRef{
+					textPtr: &el.Children[i].text,
+					prio:    prio,
+					order:   order,
+				})
+			}
+		}
+	}
+	collect(root, prioActivity)
+
+	if totalBytes <= budget {
+		return
+	}
+	excess := totalBytes - budget
+
+	// Sort lowest priority first; within equal priority, trim latest/rightmost leaves first.
+	slices.SortFunc(leaves, func(a, b leafRef) int {
+		if a.prio != b.prio {
+			return a.prio - b.prio
+		}
+		return b.order - a.order
+	})
+
+	for _, lf := range leaves {
+		if excess <= 0 {
+			break
+		}
+		curLen := len(*lf.textPtr)
+		if curLen == 0 {
+			continue
+		}
+		if curLen <= excess {
+			*lf.textPtr = ""
+			excess -= curLen
+		} else {
+			targetBytes := curLen - excess
+			*lf.textPtr = truncateUTF8Bytes(*lf.textPtr, targetBytes, ellipsis)
+			excess = 0
+		}
+	}
+	stripOrphanSeparators(root)
 }
 
-func dropLastLeafOrRow(el *element) bool {
+func dropLowestPriorityUnit(el *element) (bool, *element) {
 	if el == nil || len(el.Children) == 0 {
+		return false, nil
+	}
+	// Multi-row root container: target the lowest-priority row (tie-break: bottom-most/highest index).
+	if el.Role == roleRoot || el.Type == "col" {
+		victimIdx := -1
+		for i := len(el.Children) - 1; i >= 0; i-- {
+			sub := el.Children[i].elem
+			if sub == nil || len(sub.Children) == 0 {
+				continue
+			}
+			if victimIdx < 0 || sub.PrunePriority < el.Children[victimIdx].elem.PrunePriority {
+				victimIdx = i
+			}
+		}
+		if victimIdx < 0 {
+			return false, nil
+		}
+		victimRow := el.Children[victimIdx].elem
+		allowEmpty := len(el.Children) > 1
+		if dropLowestPrioritySegmentInSubtree(victimRow, allowEmpty) {
+			stripOrphanSeparators(victimRow)
+			if len(victimRow.Children) == 0 {
+				el.Children = append(el.Children[:victimIdx], el.Children[victimIdx+1:]...)
+				return true, nil
+			}
+			return true, victimRow
+		}
+		if allowEmpty {
+			el.Children = append(el.Children[:victimIdx], el.Children[victimIdx+1:]...)
+			return true, nil
+		}
+		return false, nil
+	}
+
+	// Single row or side container: drop its lowest-priority segment while keeping >= 1 surviving segment.
+	if dropLowestPrioritySegmentInSubtree(el, false) {
+		stripOrphanSeparators(el)
+		return true, el
+	}
+	return false, nil
+}
+
+func dropLowestPrioritySegmentInSubtree(container *element, allowEmpty bool) bool {
+	type segCandidate struct {
+		parent   *element
+		childIdx int
+		prio     int
+		order    int
+	}
+	var cands []segCandidate
+	order := 0
+
+	var collect func(el *element)
+	collect = func(el *element) {
+		if el == nil {
+			return
+		}
+		for i, c := range el.Children {
+			sub := c.elem
+			if sub == nil {
+				order++
+				cands = append(cands, segCandidate{
+					parent:   el,
+					childIdx: i,
+					prio:     el.PrunePriority,
+					order:    order,
+				})
+				continue
+			}
+			if sub.Role == roleSeparator {
+				continue
+			}
+			if sub.Role == roleSegment || sub.Role == roleBar || sub.Role == roleNotice ||
+				(sub.Type != "row" && sub.Type != "col") {
+				order++
+				cands = append(cands, segCandidate{
+					parent:   el,
+					childIdx: i,
+					prio:     sub.PrunePriority,
+					order:    order,
+				})
+				continue
+			}
+			collect(sub)
+		}
+	}
+	collect(container)
+
+	if len(cands) == 0 {
 		return false
 	}
-	last := el.Children[len(el.Children)-1]
-	// Descend into structural containers (root/row/side) to drop whole trailing segments rather than collapsing the tree.
-	if sub := last.elem; sub != nil && (sub.Type == "col" || (sub.Type == "row" && sub.Role != roleSegment && sub.Role != roleBar)) && len(sub.Children) > 0 {
-		if dropLastLeafOrRow(sub) {
-			if len(sub.Children) == 0 {
-				el.Children = el.Children[:len(el.Children)-1]
-				if el.Role == roleSide {
-					el.Children = trimTrailingSeparators(el.Children)
-				}
-			}
-			return true
+	if !allowEmpty && len(cands) <= 1 {
+		return false
+	}
+
+	// Pick lowest PrunePriority; tie-break by rightmost/latest order.
+	best := cands[len(cands)-1]
+	for i := len(cands) - 2; i >= 0; i-- {
+		if cands[i].prio < best.prio {
+			best = cands[i]
 		}
 	}
-	if len(el.Children) > 1 {
-		el.Children = el.Children[:len(el.Children)-1]
-		if el.Role == roleSide {
-			el.Children = trimTrailingSeparators(el.Children)
-		}
-		return true
+	best.parent.Children = append(best.parent.Children[:best.childIdx], best.parent.Children[best.childIdx+1:]...)
+	if best.parent.Role == roleSide {
+		best.parent.Children = cleanSideSeparators(best.parent.Children)
 	}
-	return false
+	return true
 }
 
 func flattenText(root *element) string {

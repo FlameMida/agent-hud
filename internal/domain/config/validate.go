@@ -152,6 +152,15 @@ func validateProfileRecursive(p Profile, targetProject bool, inHostOverride bool
 		return err
 	}
 
+	// Context
+	if p.Context.BudgetMode != "" {
+		switch p.Context.BudgetMode {
+		case "autoCompact", "physical":
+		default:
+			return fmt.Errorf("invalid %scontext.budgetMode %q (expected autoCompact or physical)", prefix, p.Context.BudgetMode)
+		}
+	}
+
 	// Cost
 	if p.Cost.Currency != "" {
 		switch p.Cost.Currency {
@@ -511,13 +520,15 @@ func isKnownPath(parts []string) bool {
 			return true
 		}
 		return false
+	case "context":
+		return len(parts) == 2 && parts[1] == "budgetMode"
 	case "cost":
-		if len(parts) == 2 && (parts[1] == "currency" || parts[1] == "fxRateCNY" || parts[1] == "showDaily" || parts[1] == "showWeekly" || parts[1] == "source") {
+		if len(parts) == 2 && (parts[1] == "enabled" || parts[1] == "currency" || parts[1] == "fxRateCNY" || parts[1] == "showDaily" || parts[1] == "showWeekly" || parts[1] == "source") {
 			return true
 		}
 		return false
 	case "behavior":
-		if len(parts) == 2 && (parts[1] == "activityRetentionSec" || parts[1] == "offline") {
+		if len(parts) == 2 && (parts[1] == "activityRetentionSec" || parts[1] == "offline" || parts[1] == "agyLocalDb") {
 			return true
 		}
 		return false
@@ -753,6 +764,16 @@ func validatePartsAndCoerce(parts []string, raw string) (any, error) {
 			return f, nil
 		}
 
+	case "context":
+		if len(parts) == 2 && parts[1] == "budgetMode" {
+			switch raw {
+			case "autoCompact", "physical":
+				return raw, nil
+			default:
+				return nil, fmt.Errorf("invalid context.budgetMode %q (expected autoCompact or physical)", raw)
+			}
+		}
+
 	case "cost":
 		if len(parts) == 2 {
 			switch parts[1] {
@@ -769,7 +790,7 @@ func validatePartsAndCoerce(parts []string, raw string) (any, error) {
 					return nil, fmt.Errorf("cost.fxRateCNY must be > 0")
 				}
 				return f, nil
-			case "showDaily", "showWeekly":
+			case "enabled", "showDaily", "showWeekly":
 				b, err := strconv.ParseBool(raw)
 				if err != nil {
 					return nil, fmt.Errorf("%s must be true or false", strings.Join(parts, "."))
@@ -798,6 +819,12 @@ func validatePartsAndCoerce(parts []string, raw string) (any, error) {
 				b, err := strconv.ParseBool(raw)
 				if err != nil {
 					return nil, fmt.Errorf("behavior.offline must be true or false")
+				}
+				return b, nil
+			case "agyLocalDb":
+				b, err := strconv.ParseBool(raw)
+				if err != nil {
+					return nil, fmt.Errorf("behavior.agyLocalDb must be true or false")
 				}
 				return b, nil
 			}

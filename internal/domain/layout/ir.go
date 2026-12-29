@@ -94,8 +94,22 @@ func firstGraphemeWidth(s string) int {
 
 // SegmentNode represents a single rendered HUD module.
 type SegmentNode struct {
-	ID    string
-	Spans []Span
+	ID           string
+	Spans        []Span
+	CompactGroup string
+}
+
+// InterSegmentSeparator returns the single authoritative separator between two adjacent
+// segments on the same side of a row. Adjacent segments sharing a non-empty CompactGroup
+// use the muted dot separator (" · " in Unicode, " . " in ASCII); all other pairs use mainSep.
+func InterSegmentSeparator(prev, next SegmentNode, mainSep string, ascii bool) string {
+	if prev.CompactGroup != "" && prev.CompactGroup == next.CompactGroup {
+		if ascii {
+			return " . "
+		}
+		return " · "
+	}
+	return mainSep
 }
 
 // MetricNode represents the formatted output of a ratio/capacity metric.
@@ -106,11 +120,24 @@ type MetricNode struct {
 	Spans     []Span
 }
 
+// RowRole identifies the semantic role of a body row for priority-aware vertical budgeting.
+type RowRole string
+
+const (
+	RowRoleIdentity       RowRole = "identity"
+	RowRoleMetrics        RowRole = "metrics"
+	RowRolePrimaryQuota   RowRole = "primary_quota"
+	RowRoleSecondaryQuota RowRole = "secondary_quota"
+	RowRoleActivity       RowRole = "activity"
+	RowRoleBottom         RowRole = "bottom"
+)
+
 // RowNode represents a horizontal line split into left- and right-aligned segments.
 type RowNode struct {
 	Left   []SegmentNode
 	Right  []SegmentNode
 	MinGap int
+	Role   RowRole
 }
 
 // LayoutIR is the emitter-agnostic intermediate layout tree.

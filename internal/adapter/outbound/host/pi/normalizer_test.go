@@ -2,6 +2,8 @@ package pi_test
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -168,7 +170,9 @@ func TestPiNormalizerSessionStateAndGracefulDegradation(t *testing.T) {
 	if st.Cost == nil || !st.Cost.HasSession || st.Cost.SessionUSD != 0.42 {
 		t.Fatalf("unexpected cost: %+v", st.Cost)
 	}
-	if st.Tokens == nil || st.Tokens.Total != 100000 || st.Tokens.SpeedTokSec != 74.5 || st.Tokens.CacheRatio == nil {
+	// Undersized total_tokens (100000 < 80k+20k+60k+10k) normalizes upward to coherent Layer 1 Total=170000.
+	if st.Tokens == nil || st.Tokens.UncachedInput != 80000 || !st.Tokens.HasUncachedInput ||
+		st.Tokens.Input != 150000 || st.Tokens.Total != 170000 || st.Tokens.SpeedTokSec != 74.5 || st.Tokens.CacheRatio == nil {
 		t.Fatalf("unexpected tokens: %+v", st.Tokens)
 	}
 	if len(st.Tools) != 1 || st.Tools[0].Name != "bash" || !st.Tools[0].Running {
@@ -264,5 +268,25 @@ func TestPiDetectWidthCompositeAndRawCWD(t *testing.T) {
 	}
 	if stLines.Workspace.CWD != "/tmp/pwd " || stLines.Workspace.ProjectName != "pwd " {
 		t.Fatalf("PWD trailing-space lost: CWD=%q ProjectName=%q", stLines.Workspace.CWD, stLines.Workspace.ProjectName)
+	}
+}
+
+func TestPiCompactionSettingsHugeExponentGuard(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"compaction":{"enabled":1e999999999,"reserveTokens":1e999999999}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	norm := pi.NewNormalizer()
+	st, err := norm.Normalize([]byte(`{"model":{"provider":"anthropic","id":"claude-sonnet-4-5"}}`), map[string]string{
+		"PI_CODING_AGENT_DIR": dir,
+	})
+	if err != nil {
+		t.Fatalf("Normalize failed: %v", err)
+	}
+	if st.HostContextHints == nil || !st.HostContextHints.PiInvalidCompactionSetting {
+		t.Fatalf("expected huge-exponent reserveTokens to mark PiInvalidCompactionSetting=true, got %+v", st.HostContextHints)
+	}
+	if st.HostContextHints.AutoCompactDisabled {
+		t.Fatalf("expected huge-exponent enabled=1e999999999 to be truthy (not disabled)")
 	}
 }

@@ -498,3 +498,43 @@ test("Plan4 review: host theme override uses canonical backend theme names and d
   assert.equal(res.exitCode, 2);
   assert.equal(res.stderr.includes(secretArg), false, `stderr leaked raw argv: ${res.stderr}`);
 });
+
+test("Pi /agent-hud config exposes cost.enabled tri-state true/false/inherit via set/unset", async () => {
+  for (const tc of [
+    { choice: "true", wantFlag: "--set", wantVal: "cost.enabled=true" },
+    { choice: "false", wantFlag: "--set", wantVal: "cost.enabled=false" },
+    { choice: "inherit", wantFlag: "--unset", wantVal: "cost.enabled" },
+  ]) {
+    const h = makeHarness({
+      selectQueue: [
+        "4. Pricing & Sync",
+        "Cost tracking (cost.enabled)",
+        tc.choice,
+        "Apply",
+      ],
+      execCli: async (_bin, args) => {
+        if (args[0] === "config" && args[1] === "inspect") {
+          return { exitCode: 0, stdout: JSON.stringify({ ok: true, valid: true, rawSha256: "sha-cost" }), stderr: "" };
+        }
+        if (args[0] === "config" && args[1] === "apply") {
+          return { exitCode: 0, stdout: JSON.stringify({ ok: true, newSha256: "sha-cost-2" }), stderr: "" };
+        }
+        return { exitCode: 0, stdout: "{}", stderr: "" };
+      },
+    });
+    await h.run("config");
+    const pricingPrompt = h.selectPrompts.find((p) => p.title === "Pricing & Sync");
+    assert.ok(pricingPrompt, `expected Pricing & Sync prompt for ${tc.choice}`);
+    assert.ok(
+      pricingPrompt.items.includes("Cost tracking (cost.enabled)"),
+      `Pricing & Sync menu missing cost.enabled item: ${JSON.stringify(pricingPrompt.items)}`,
+    );
+    const applyCall = h.calls.find((c) => c.args[0] === "config" && c.args[1] === "apply");
+    assert.ok(applyCall, `expected config apply call for ${tc.choice}`);
+    const flagIdx = applyCall.args.indexOf(tc.wantFlag);
+    assert.ok(
+      flagIdx >= 0 && applyCall.args[flagIdx + 1] === tc.wantVal,
+      `choice=${tc.choice} expected ${tc.wantFlag} ${tc.wantVal}, got args=${JSON.stringify(applyCall.args)}`,
+    );
+  }
+});

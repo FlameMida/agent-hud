@@ -429,8 +429,22 @@ async function handleConfig(hooks: LifecycleCommandHooks, ctx: any): Promise<voi
     }
 
     if (choice === "4. Pricing & Sync") {
-      const sub = await selectDialog(ctx, "Pricing & Sync", ["Pricing auto-refresh", "Agy quota auto-sync", "Offline mode"]);
-      if (sub) {
+      const sub = await selectDialog(ctx, "Pricing & Sync", [
+        "Cost tracking (cost.enabled)",
+        "Pricing auto-refresh",
+        "Agy quota auto-sync",
+        "Offline mode",
+      ]);
+      if (sub === "Cost tracking (cost.enabled)") {
+        const val = await selectDialog(ctx, "Cost tracking (cost.enabled)", ["true", "false", "inherit"]);
+        if (val === "true" || val === "false") {
+          pendingSet["cost.enabled"] = val;
+          pendingUnset.delete("cost.enabled");
+        } else if (val === "inherit") {
+          delete pendingSet["cost.enabled"];
+          pendingUnset.add("cost.enabled");
+        }
+      } else if (sub) {
         const val = await selectDialog(ctx, sub, ["true", "false"]);
         if (val) {
           const key =

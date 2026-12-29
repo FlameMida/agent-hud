@@ -77,3 +77,28 @@ func (u ModelTokenUsage) SubClamped(base ModelTokenUsage) ModelTokenUsage {
 func (u ModelTokenUsage) IsZero() bool {
 	return u.Normal.IsZero() && u.LongContext.IsZero()
 }
+
+// Max returns the element-wise maximum of two 5-dimensional pricing vectors.
+func (v TokenPricingVector) Max(other TokenPricingVector) TokenPricingVector {
+	mx := func(a, b int64) int64 {
+		if b > a {
+			return b
+		}
+		return a
+	}
+	return TokenPricingVector{
+		UncachedInput: mx(v.UncachedInput, other.UncachedInput),
+		Output:        mx(v.Output, other.Output),
+		CacheRead:     mx(v.CacheRead, other.CacheRead),
+		CacheWrite5m:  mx(v.CacheWrite5m, other.CacheWrite5m),
+		CacheWrite1h:  mx(v.CacheWrite1h, other.CacheWrite1h),
+	}
+}
+
+// Max returns the element-wise maximum of two 10-dimensional dual-bucket model token vectors.
+func (u ModelTokenUsage) Max(other ModelTokenUsage) ModelTokenUsage {
+	return ModelTokenUsage{
+		Normal:      u.Normal.Max(other.Normal),
+		LongContext: u.LongContext.Max(other.LongContext),
+	}
+}

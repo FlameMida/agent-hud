@@ -140,7 +140,8 @@ func TestRenderServiceRealWidthPiSlotAndRenderFallbackZeroDiskZeroAppLock(t *tes
 		"context_window": {"context_window_size": 200000, "used_percentage": 40}
 	}`)
 
-	// 1. Real width parity: Claude COLUMNS=104 vs WidthOverride=100 must match geometry (top=0, padL=2, <=98 <= 100).
+	// 1. Real width parity: Claude COLUMNS=104 vs WidthOverride=100 (<110 narrow -> top=0, padL=1, w<=99 <= 100),
+	//    and wide COLUMNS=124 (120 >= 110 -> padL=2, w<=118 <= 120).
 	resCols, err := svc.RenderWithMeta(ctx, port.RenderRequest{
 		HostID:       "claude",
 		RawStdin:     claudeStdin,
@@ -169,12 +170,32 @@ func TestRenderServiceRealWidthPiSlotAndRenderFallbackZeroDiskZeroAppLock(t *tes
 	if len(lines100) < 1 || lines100[0] == "" {
 		t.Fatalf("expected default paddingTop=0 content on first line without leading blank, got lines=%q", lines100)
 	}
-	if !strings.HasPrefix(lines100[0], "  ") {
-		t.Fatalf("expected 2-space left indent, got %q", lines100[0])
+	if !strings.HasPrefix(lines100[0], " ") || strings.HasPrefix(lines100[0], "  ") {
+		t.Fatalf("expected 1-space narrow left indent at 100 cols (<110), got %q", lines100[0])
 	}
 	for _, l := range lines100 {
-		if w := uniseg.StringWidth(l); w > 98 {
-			t.Fatalf("line width %d > 98 (100 - padR=2): %q", w, l)
+		if w := uniseg.StringWidth(l); w > 99 {
+			t.Fatalf("line width %d > 99 (100 - padR=1): %q", w, l)
+		}
+	}
+
+	resWide120, err := svc.RenderWithMeta(ctx, port.RenderRequest{
+		HostID:       "claude",
+		RawStdin:     claudeStdin,
+		Env:          map[string]string{"COLUMNS": "124"},
+		SkipSnapshot: true,
+		ReadOnly:     true,
+	})
+	if err != nil || !resWide120.EmitSucceeded {
+		t.Fatalf("Render COLUMNS=124 failed: err=%v emitOK=%v", err, resWide120.EmitSucceeded)
+	}
+	lines120 := strings.Split(strings.TrimSuffix(stripPhase3ANSI(string(resWide120.Output)), "\n"), "\n")
+	if len(lines120) < 1 || !strings.HasPrefix(lines120[0], "  ") {
+		t.Fatalf("expected 2-space wide left indent at 120 cols (>=110), got %q", lines120)
+	}
+	for _, l := range lines120 {
+		if w := uniseg.StringWidth(l); w > 118 {
+			t.Fatalf("wide line width %d > 118 (120 - padR=2): %q", w, l)
 		}
 	}
 
@@ -204,8 +225,8 @@ func TestRenderServiceRealWidthPiSlotAndRenderFallbackZeroDiskZeroAppLock(t *tes
 	if strings.HasPrefix(string(resPiBelow.Output), "\n") {
 		t.Fatalf("Pi surface=below should suppress paddingTop=0 by default, got %q", string(resPiBelow.Output))
 	}
-	if resPiBelow.HudNormalHeight != 1 {
-		t.Fatalf("Pi surface=below HudNormalHeight = %d, want 1", resPiBelow.HudNormalHeight)
+	if resPiBelow.HudNormalHeight != 2 {
+		t.Fatalf("Pi surface=below HudNormalHeight = %d, want 2", resPiBelow.HudNormalHeight)
 	}
 
 	// Now write explicit hostOverrides.pi.layout.paddingTop=1 in global config and verify top blank line is restored.
@@ -228,8 +249,8 @@ func TestRenderServiceRealWidthPiSlotAndRenderFallbackZeroDiskZeroAppLock(t *tes
 	if !strings.HasPrefix(string(resPiExplicit.Output), "\n") {
 		t.Fatalf("explicit hostOverrides.pi.layout.paddingTop=1 must restore top blank line, got %q", string(resPiExplicit.Output))
 	}
-	if resPiExplicit.HudNormalHeight != 2 {
-		t.Fatalf("Pi below explicit paddingTop=1 HudNormalHeight = %d, want 2", resPiExplicit.HudNormalHeight)
+	if resPiExplicit.HudNormalHeight != 3 {
+		t.Fatalf("Pi below explicit paddingTop=1 HudNormalHeight = %d, want 3", resPiExplicit.HudNormalHeight)
 	}
 	// Reset global config for fallback isolation tests.
 	_ = os.Remove(filepath.Join(cfgDir, "config.jsonc"))
@@ -378,6 +399,42 @@ func TestRenderServiceRealWidthPiSlotAndRenderFallbackZeroDiskZeroAppLock(t *tes
 	if !strings.Contains(plainFB, "Opus 4.6") {
 		t.Fatalf("RenderFallback missing model output: %q", plainFB)
 	}
+
+	// 6. Real Codex RenderFallback MUST use DisklessNormalizer (ZERO config.toml reads) AND
+	//    reconcile context through shared pure ResolvePhysicalContextWindow + ReconcileContextBudget!
+	var codexCfgReads atomic.Int32
+	codexNorm := codex.NewNormalizer(codex.WithConfigFileReader(func(path string) ([]byte, error) {
+		codexCfgReads.Add(1)
+		<-releaseRead
+		return nil, os.ErrNotExist
+	}))
+	codexSvc := app.NewRenderService(
+		map[string]port.HostNormalizer{"codex": codexNorm},
+		cfgStore, nil, nil, nil, layout.NewBuilder(tr), ansi.NewEmitter(), tr,
+	)
+	codexOut, codexErr := codexSvc.RenderFallback(port.RenderRequest{
+		HostID: "codex",
+		RawStdin: []byte(`{
+			"thread": {
+				"id": "thr-fb",
+				"model": {"id": "gpt-5.4", "display_name": "GPT-5.4"},
+				"usage": {"context": {"used_tokens": 100000, "context_window_size": 258400}}
+			}
+		}`),
+		WidthOverride: 140,
+		CWD:           wsB,
+		Format:        "ansi",
+		Env:           map[string]string{"CODEX_HOME": tmp},
+	})
+	if codexErr != nil {
+		t.Fatalf("Codex RenderFallback failed: %v", codexErr)
+	}
+	if codexCfgReads.Load() != 0 {
+		t.Fatalf("Codex RenderFallback read config.toml (%d times), want 0!", codexCfgReads.Load())
+	}
+	if plainCodex := stripPhase3ANSI(string(codexOut)); !strings.Contains(plainCodex, "39% 100k/258.4k") {
+		t.Fatalf("Codex RenderFallback reconciled context mismatch (want 39%% 100k/258.4k), got:\n%s", plainCodex)
+	}
 }
 
 func TestPreviewServiceWorkspaceInvalidParityAndCLIThemePrecedence(t *testing.T) {
@@ -422,7 +479,7 @@ func TestPreviewServiceWorkspaceInvalidParityAndCLIThemePrecedence(t *testing.T)
 	renderSvc := app.NewRenderService(map[string]port.HostNormalizer{"claude": claude.NewNormalizer()}, cfgStore, nil, nil, nil, builder, ansiEm, tr)
 
 	ctx := context.Background()
-	// 1. ErrWorkspaceConfigInvalid parity: both Preview and Render retain global nord + #FF5500 (RGB 255;85;0 and nord ok #a3be8c = 163;190;140).
+	// 1. ErrWorkspaceConfigInvalid parity: both Preview and Render retain global nord + #FF5500 (RGB 255;85;0 and nord project #8fbcbb = 143;188;187).
 	prevBad, err := previewSvc.Preview(ctx, port.PreviewRequest{HostID: "claude", CWD: wsBad, Width: 120})
 	if err != nil {
 		t.Fatalf("Preview wsBad: %v", err)
@@ -442,8 +499,8 @@ func TestPreviewServiceWorkspaceInvalidParityAndCLIThemePrecedence(t *testing.T)
 		if !strings.Contains(out, "38;2;255;85;0") {
 			t.Fatalf("%s on invalid workspace lost global explicit model color #FF5500:\n%q", label, out)
 		}
-		if !strings.Contains(out, "38;2;163;190;140") {
-			t.Fatalf("%s on invalid workspace lost global nord ok color #a3be8c:\n%q", label, out)
+		if !strings.Contains(out, "38;2;143;188;187") {
+			t.Fatalf("%s on invalid workspace lost global nord project color #8fbcbb:\n%q", label, out)
 		}
 	}
 
@@ -994,8 +1051,8 @@ func TestExplicitPaddingTopStillHonoredAndPiBelowSuppressed(t *testing.T) {
 	if err != nil || !resAgy.EmitSucceeded {
 		t.Fatalf("agy explicit paddingTop=1 failed: err=%v emitOK=%v", err, resAgy.EmitSucceeded)
 	}
-	if !strings.HasPrefix(string(resAgy.Output), "\n") || resAgy.HudNormalHeight != 2 {
-		t.Errorf("agy explicit paddingTop=1: prefixNL=%v HudNormalHeight=%d, want true / 2 (out=%q)",
+	if !strings.HasPrefix(string(resAgy.Output), "\n") || resAgy.HudNormalHeight != 3 {
+		t.Errorf("agy explicit paddingTop=1: prefixNL=%v HudNormalHeight=%d, want true / 3 (out=%q)",
 			strings.HasPrefix(string(resAgy.Output), "\n"), resAgy.HudNormalHeight, string(resAgy.Output))
 	}
 
@@ -1003,8 +1060,8 @@ func TestExplicitPaddingTopStillHonoredAndPiBelowSuppressed(t *testing.T) {
 	if err != nil || !resPiFooter.EmitSucceeded {
 		t.Fatalf("pi footer explicit paddingTop=1 failed: err=%v emitOK=%v", err, resPiFooter.EmitSucceeded)
 	}
-	if !strings.HasPrefix(string(resPiFooter.Output), "\n") || resPiFooter.HudNormalHeight != 2 {
-		t.Errorf("pi footer explicit paddingTop=1: prefixNL=%v HudNormalHeight=%d, want true / 2 (out=%q)",
+	if !strings.HasPrefix(string(resPiFooter.Output), "\n") || resPiFooter.HudNormalHeight != 3 {
+		t.Errorf("pi footer explicit paddingTop=1: prefixNL=%v HudNormalHeight=%d, want true / 3 (out=%q)",
 			strings.HasPrefix(string(resPiFooter.Output), "\n"), resPiFooter.HudNormalHeight, string(resPiFooter.Output))
 	}
 
@@ -1012,8 +1069,8 @@ func TestExplicitPaddingTopStillHonoredAndPiBelowSuppressed(t *testing.T) {
 	if err != nil || !resPiBelow.EmitSucceeded {
 		t.Fatalf("pi below global paddingTop=1 failed: err=%v emitOK=%v", err, resPiBelow.EmitSucceeded)
 	}
-	if strings.HasPrefix(string(resPiBelow.Output), "\n") || resPiBelow.HudNormalHeight != 1 {
-		t.Errorf("pi below without host override should suppress global paddingTop=1: prefixNL=%v HudNormalHeight=%d, want false / 1 (out=%q)",
+	if strings.HasPrefix(string(resPiBelow.Output), "\n") || resPiBelow.HudNormalHeight != 2 {
+		t.Errorf("pi below without host override should suppress global paddingTop=1: prefixNL=%v HudNormalHeight=%d, want false / 2 (out=%q)",
 			strings.HasPrefix(string(resPiBelow.Output), "\n"), resPiBelow.HudNormalHeight, string(resPiBelow.Output))
 	}
 
@@ -1024,8 +1081,8 @@ func TestExplicitPaddingTopStillHonoredAndPiBelowSuppressed(t *testing.T) {
 	if err != nil || !resPiBelowExplicit.EmitSucceeded {
 		t.Fatalf("pi below hostOverride paddingTop=1 failed: err=%v emitOK=%v", err, resPiBelowExplicit.EmitSucceeded)
 	}
-	if !strings.HasPrefix(string(resPiBelowExplicit.Output), "\n") || resPiBelowExplicit.HudNormalHeight != 2 {
-		t.Errorf("pi below hostOverride paddingTop=1: prefixNL=%v HudNormalHeight=%d, want true / 2 (out=%q)",
+	if !strings.HasPrefix(string(resPiBelowExplicit.Output), "\n") || resPiBelowExplicit.HudNormalHeight != 3 {
+		t.Errorf("pi below hostOverride paddingTop=1: prefixNL=%v HudNormalHeight=%d, want true / 3 (out=%q)",
 			strings.HasPrefix(string(resPiBelowExplicit.Output), "\n"), resPiBelowExplicit.HudNormalHeight, string(resPiBelowExplicit.Output))
 	}
 }

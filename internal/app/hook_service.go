@@ -144,20 +144,21 @@ func parseClaudeHookAllowlist(evSlug string, raw []byte, now time.Time) (port.Ho
 	agentRole = layout.RedactSensitive(agentRole)
 
 	return port.HookEvent{
-		HostID:          "claude",
-		SessionID:       sid,
-		Event:           evSlug,
-		TimestampUnixMs: now.UnixMilli(),
-		ToolID:          strings.TrimSpace(p.ToolUseID),
-		ToolName:        toolName,
-		Target:          target,
-		Category:        cat,
-		IsMCP:           isMCP,
-		HasError:        p.IsError || evSlug == "post-tool-failure",
-		AgentID:         strings.TrimSpace(p.AgentID),
-		AgentRole:       agentRole,
-		CWD:             strings.TrimSpace(p.CWD),
-		TranscriptPath:  strings.TrimSpace(p.TranscriptPath),
+		HostID:               "claude",
+		SessionID:            sid,
+		Event:                evSlug,
+		TimestampUnixMs:      now.UnixMilli(),
+		IdentifiersSanitized: true,
+		ToolID:               layout.SanitizeExternalToolCallID(p.ToolUseID),
+		ToolName:             toolName,
+		Target:               target,
+		Category:             cat,
+		IsMCP:                isMCP,
+		HasError:             p.IsError || evSlug == "post-tool-failure",
+		AgentID:              layout.SanitizeExternalToolCallID(p.AgentID),
+		AgentRole:            agentRole,
+		CWD:                  strings.TrimSpace(p.CWD),
+		TranscriptPath:       strings.TrimSpace(p.TranscriptPath),
 	}, true
 }
 
@@ -209,23 +210,24 @@ func parseAgyHookAllowlist(evSlug string, raw []byte, now time.Time) (port.HookE
 
 	hasError := hasTruthyJSONError(p.Error)
 	return port.HookEvent{
-		HostID:          "agy",
-		SessionID:       sid,
-		Event:           evSlug,
-		TimestampUnixMs: now.UnixMilli(),
-		ToolID:          toolID,
-		ToolName:        toolName,
-		Target:          target,
-		Category:        cat,
-		IsMCP:           isMCP,
-		HasError:        hasError,
-		FullyIdle:       p.FullyIdle,
-		CWD:             strings.TrimSpace(p.CWD),
-		TranscriptPath:  strings.TrimSpace(p.TranscriptPath),
-		ModelName:       strings.TrimSpace(p.ModelName),
-		InvocationNum:   p.InvocationNum,
-		InitialNumSteps: p.InitialNumSteps,
-		StepIdx:         p.StepIdx,
+		HostID:               "agy",
+		SessionID:            sid,
+		Event:                evSlug,
+		TimestampUnixMs:      now.UnixMilli(),
+		IdentifiersSanitized: true,
+		ToolID:               layout.SanitizeExternalToolCallID(toolID),
+		ToolName:             toolName,
+		Target:               target,
+		Category:             cat,
+		IsMCP:                isMCP,
+		HasError:             hasError,
+		FullyIdle:            p.FullyIdle,
+		CWD:                  strings.TrimSpace(p.CWD),
+		TranscriptPath:       strings.TrimSpace(p.TranscriptPath),
+		ModelName:            strings.TrimSpace(p.ModelName),
+		InvocationNum:        p.InvocationNum,
+		InitialNumSteps:      p.InitialNumSteps,
+		StepIdx:              p.StepIdx,
 	}, true
 }
 
@@ -239,7 +241,7 @@ func classifyHookToolName(rawName string, args map[string]any) (displayName stri
 	// Agy call_mcp_tool -> extract ServerName from allowlisted args.
 	if low == "call_mcp_tool" {
 		srv := extractStringField(args, "ServerName", "serverName", "server_name", "server")
-		srv = layout.RedactSensitive(srv)
+		srv = layout.RedactMCPServerName(srv)
 		if srv != "" {
 			return "mcp:" + srv, true, "mcp"
 		}
@@ -253,7 +255,7 @@ func classifyHookToolName(rawName string, args map[string]any) (displayName stri
 		if idx := strings.Index(rest, "__"); idx > 0 {
 			srv = rest[:idx]
 		}
-		srv = layout.RedactSensitive(srv)
+		srv = layout.RedactMCPServerName(srv)
 		if srv != "" {
 			return "mcp:" + srv, true, "mcp"
 		}
@@ -267,7 +269,7 @@ func classifyHookToolName(rawName string, args map[string]any) (displayName stri
 		if idx := strings.IndexByte(rest, '_'); idx > 0 {
 			srv = rest[:idx]
 		}
-		srv = layout.RedactSensitive(srv)
+		srv = layout.RedactMCPServerName(srv)
 		if srv != "" {
 			return "mcp:" + srv, true, "mcp"
 		}

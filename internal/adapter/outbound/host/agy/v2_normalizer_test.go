@@ -87,8 +87,10 @@ func TestAgyNormalizeFullOfficialSchemaAndEmailHash(t *testing.T) {
 		!st.Context.HasPct || st.Context.UsedPct != 4.5 || st.Context.PctSource != "derived" {
 		t.Fatalf("Context = %+v, want Used=45000 Limit=1000000 UsedPct=4.5 PctSource=derived", st.Context)
 	}
-	if st.Tokens == nil || st.Tokens.Input != 50000 || st.Tokens.Output != 12000 || st.Tokens.CacheRatio == nil || !st.Tokens.CacheRatio.HasPct {
-		t.Fatalf("Tokens = %+v, want non-empty Tokens and CacheRatio", st.Tokens)
+	if st.Tokens == nil || st.Tokens.UncachedInput != 50000 || !st.Tokens.HasUncachedInput ||
+		st.Tokens.Input != 85000 || st.Tokens.Output != 12000 || st.Tokens.Total != 97000 ||
+		st.Tokens.CacheRatio == nil || !st.Tokens.CacheRatio.HasPct {
+		t.Fatalf("Tokens = %+v, want coherent UncachedInput=50000 Input=85000 Output=12000 Total=97000 and CacheRatio", st.Tokens)
 	}
 
 	// Subagents: running=1 (Explorer), completed=1 (Planner), unknown ignored -> Total=2

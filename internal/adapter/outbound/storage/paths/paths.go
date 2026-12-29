@@ -195,6 +195,61 @@ func CacheDir(env map[string]string) string {
 	return ""
 }
 
+// AgyCLIConfigDir resolves the Antigravity CLI configuration root following the frozen 4-level
+// precedence order:
+//  1. ANTIGRAVITY_CLI_CONFIG_DIR
+//  2. AGY_CONFIG_DIR
+//  3. GEMINI_CLI_HOME/.gemini/antigravity-cli
+//  4. HomeDir(env)/.gemini/antigravity-cli
+//
+// Any non-empty relative path, control character, or missing home directory fails closed to ""
+// without falling back to lower-priority variables or the process CWD.
+func AgyCLIConfigDir(env map[string]string) string {
+	validateAbs := func(raw string) (string, bool) {
+		if hasControlChars(raw) {
+			return "", false
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return "", false
+		}
+		if !filepath.IsAbs(trimmed) {
+			return "", false
+		}
+		return filepath.Clean(trimmed), true
+	}
+
+	if raw := envVal(env, "ANTIGRAVITY_CLI_CONFIG_DIR"); strings.TrimSpace(raw) != "" {
+		clean, ok := validateAbs(raw)
+		if !ok {
+			return ""
+		}
+		return clean
+	}
+	if raw := envVal(env, "AGY_CONFIG_DIR"); strings.TrimSpace(raw) != "" {
+		clean, ok := validateAbs(raw)
+		if !ok {
+			return ""
+		}
+		return clean
+	}
+	if raw := envVal(env, "GEMINI_CLI_HOME"); strings.TrimSpace(raw) != "" {
+		clean, ok := validateAbs(raw)
+		if !ok {
+			return ""
+		}
+		return filepath.Join(clean, ".gemini", "antigravity-cli")
+	}
+	if raw := HomeDir(env); strings.TrimSpace(raw) != "" {
+		clean, ok := validateAbs(raw)
+		if !ok {
+			return ""
+		}
+		return filepath.Join(clean, ".gemini", "antigravity-cli")
+	}
+	return ""
+}
+
 // ErrInvalidDataDir indicates AGENT_HUD_DATA_DIR or the resolved data directory is empty or not an absolute path.
 var ErrInvalidDataDir = errors.New("invalid data directory")
 

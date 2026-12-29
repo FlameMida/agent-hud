@@ -18,6 +18,7 @@ import (
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/agy"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/claude"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/codex"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/pi"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/i18n"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/cache"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/jsonc"
@@ -511,7 +512,7 @@ func TestFiveSecondTransientExpiryCountersAndSubagentChip(t *testing.T) {
 		t.Fatalf("T=103s NextActivityExpiryUnixMs = %d, want 105000", res103.NextActivityExpiryUnixMs)
 	}
 
-	// 2. T=106s (past 5s retention): transient chips cleared, counters remain, renderMCP shows mcp:3 (no err badge), NextActivityExpiryUnixMs == 0.
+	// 2. T=106s (past 5s retention): transient chips cleared, counters remain, renderMCP recovers to used named mcp:codegraph (no err badge), NextActivityExpiryUnixMs == 0.
 	now = time.Unix(106, 0).UTC()
 	res106, err := svc.RenderWithMeta(context.Background(), port.RenderRequest{
 		HostID:        "claude",
@@ -528,7 +529,7 @@ func TestFiveSecondTransientExpiryCountersAndSubagentChip(t *testing.T) {
 			t.Fatalf("T=106s expired output MUST NOT contain %q, got:\n%s", forbid, out106)
 		}
 	}
-	for _, want := range []string{"tools×1", "mcp×1", "agents×1", "mcp:3"} {
+	for _, want := range []string{"tools×1", "mcp×1", "agents×1", "mcp:codegraph"} {
 		if !strings.Contains(out106, want) {
 			t.Fatalf("T=106s output missing %q, got:\n%s", want, out106)
 		}
@@ -536,6 +537,35 @@ func TestFiveSecondTransientExpiryCountersAndSubagentChip(t *testing.T) {
 	if res106.NextActivityExpiryUnixMs != 0 {
 		t.Fatalf("T=106s NextActivityExpiryUnixMs = %d, want 0", res106.NextActivityExpiryUnixMs)
 	}
+
+	// 2b. Fallback count-only subcase: when host reports ServerCount=3 without names, renderMCP falls back to mcp:3.
+	t.Run("count_only_fallback_when_no_names", func(t *testing.T) {
+		countDir := t.TempDir()
+		svcPi := app.NewRenderService(
+			map[string]port.HostNormalizer{"pi": pi.NewNormalizer()},
+			staticConfigStore{profile: prof},
+			nil,
+			nil,
+			nil,
+			layout.NewBuilder(tr),
+			plainCaptureEmitter{},
+			tr,
+		)
+		svcPi.SetNowFn(func() time.Time { return time.Unix(106, 0).UTC() })
+		piIn := []byte(`{"session_id":"pi-cnt","model":{"display_name":"Sonnet 4.5"},"mcp":{"server_count":3}}`)
+		resPi, pErr := svcPi.RenderWithMeta(context.Background(), port.RenderRequest{
+			HostID:        "pi",
+			RawStdin:      piIn,
+			WidthOverride: 160,
+			CWD:           countDir,
+		})
+		if pErr != nil {
+			t.Fatalf("RenderWithMeta count fallback failed: %v", pErr)
+		}
+		if !strings.Contains(string(resPi.Output), "mcp:3") {
+			t.Fatalf("expected mcp:3 fallback without names, got:\n%s", string(resPi.Output))
+		}
+	})
 
 	// 3. activityRetentionSec=0 at T=100s -> immediately cleared!
 	now = time.Unix(100, 0).UTC()
@@ -577,10 +607,13 @@ func TestConditionalTranscriptBackfillRespectsNarrowPruning(t *testing.T) {
 	}
 
 	// Minimal narrow preset that hides ALL transcript.RequiredBy() segments (only status/model/context visible!).
+	// Explicitly set physical budgetMode to test physical 1M transcript backfill without Agy DB.
 	narrowProf, _ := config.PresetProfile("minimal")
+	narrowProf.Context.BudgetMode = "physical"
 	narrowProf.Layout.Rows = []config.RowSpec{
 		{Left: []string{"model", "context"}},
 	}
+	narrowProf.ExplicitWideRows = true
 	narrowProf.Layout.Narrow = config.NarrowSpec{
 		Breakpoint:   100,
 		HideSegments: []string{"git", "tools", "tokens", "speed", "cache", "duration", "agents", "tasks", "mcp", "session"},

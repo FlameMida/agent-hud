@@ -36,16 +36,43 @@ func (m *StudioModel) activeWideRows() []config.RowSpec {
 }
 
 func (m *StudioModel) activeMatrixRows() []config.RowSpec {
-	if m.editingNarrowRows {
-		target := m.readEditTarget()
-		if len(target.Layout.Narrow.Rows) > 0 {
-			return target.Layout.Narrow.Rows
-		}
-		eff := m.effectiveEditProfile()
-		if len(eff.Layout.Narrow.Rows) > 0 {
+	if !m.editingNarrowRows {
+		return m.activeWideRows()
+	}
+	target := m.readEditTarget()
+	eff := m.effectiveEditProfile()
+
+	// Tier 1: Explicit narrow rows in current edit target or effective merged profile.
+	if len(target.Layout.Narrow.Rows) > 0 {
+		return target.Layout.Narrow.Rows
+	}
+	if eff.ProvenanceResolved {
+		if eff.ExplicitNarrowRows && len(eff.Layout.Narrow.Rows) > 0 {
 			return eff.Layout.Narrow.Rows
 		}
-		return m.activeWideRows()
+	} else if len(eff.Layout.Narrow.Rows) > 0 {
+		return eff.Layout.Narrow.Rows
+	}
+
+	// Tier 2: Only explicit wide rows configured -> inherit user wide rows (never clobber custom segments).
+	if len(target.Layout.Rows) > 0 {
+		return target.Layout.Rows
+	}
+	if eff.ProvenanceResolved {
+		if eff.ExplicitWideRows && len(eff.Layout.Rows) > 0 {
+			return eff.Layout.Rows
+		}
+	} else if len(eff.Layout.Rows) > 0 {
+		return eff.Layout.Rows
+	}
+
+	// Tier 3: Built-in preset narrow rows (without materializing or setting Explicit*).
+	preset := eff.Preset
+	if preset == "" {
+		preset = "full"
+	}
+	if p, err := config.PresetProfile(preset); err == nil && len(p.Layout.Narrow.Rows) > 0 {
+		return p.Layout.Narrow.Rows
 	}
 	return m.activeWideRows()
 }
@@ -70,6 +97,7 @@ func (m *StudioModel) ensureEditableMatrix() *[]config.RowSpec {
 			}
 			target.Layout.Narrow.Rows = cp
 		}
+		target.ExplicitNarrowRows = true
 		return &target.Layout.Narrow.Rows
 	}
 	if len(target.Layout.Rows) == 0 {
@@ -83,20 +111,35 @@ func (m *StudioModel) ensureEditableMatrix() *[]config.RowSpec {
 		}
 		target.Layout.Rows = cp
 	}
+	target.ExplicitWideRows = true
 	return &target.Layout.Rows
 }
 
-// ModulePlacement returns the 0-based row index and side ("L" or "R") if modID is placed anywhere in the active matrix.
+// ModulePlacement returns the 0-based row index and side ("L" or "R") if modID (or a mutually
+// exclusive quota variant: legacy "quota" vs "quota:primary"/"quota:secondary") is placed
+// anywhere in the active matrix.
 func (m *StudioModel) ModulePlacement(modID string) (rowIdx int, side string, found bool) {
 	rows := m.activeMatrixRows()
+	matches := func(id string) bool {
+		if id == modID {
+			return true
+		}
+		switch modID {
+		case "quota":
+			return id == "quota:primary" || id == "quota:secondary"
+		case "quota:primary", "quota:secondary":
+			return id == "quota"
+		}
+		return false
+	}
 	for rIdx, r := range rows {
 		for _, id := range r.Left {
-			if id == modID {
+			if matches(id) {
 				return rIdx, "L", true
 			}
 		}
 		for _, id := range r.Right {
-			if id == modID {
+			if matches(id) {
 				return rIdx, "R", true
 			}
 		}
@@ -104,7 +147,7 @@ func (m *StudioModel) ModulePlacement(modID string) (rowIdx int, side string, fo
 	return -1, "", false
 }
 
-// AllPaletteModules returns the 18 built-in module IDs followed by sorted global custom:<name> IDs.
+// AllPaletteModules returns the built-in module IDs followed by sorted global custom:<name> IDs.
 func (m *StudioModel) AllPaletteModules() []string {
 	out := make([]string, 0, len(BuiltInModules)+len(m.draft.CustomSegments))
 	out = append(out, BuiltInModules...)
@@ -233,23 +276,29 @@ func (m *StudioModel) reorderSelectedModule(delta int) bool {
 	if !ok {
 		return false
 	}
+	// Validate target bounds BEFORE materializing sparse rows into draft.
+	curRows := m.activeMatrixRows()
+	if rowIdx < 0 || rowIdx >= len(curRows) {
+		return false
+	}
+	sideLen := len(curRows[rowIdx].Left)
+	if isRight {
+		sideLen = len(curRows[rowIdx].Right)
+	}
+	target := localIdx + delta
+	if target < 0 || target >= sideLen {
+		return false
+	}
+
 	rowsPtr := m.ensureEditableMatrix()
 	rows := *rowsPtr
 	if isRight {
 		s := rows[rowIdx].Right
-		target := localIdx + delta
-		if target < 0 || target >= len(s) {
-			return false
-		}
 		s[localIdx], s[target] = s[target], s[localIdx]
 		rows[rowIdx].Right = s
 		m.selectedChip = len(rows[rowIdx].Left) + target
 	} else {
 		s := rows[rowIdx].Left
-		target := localIdx + delta
-		if target < 0 || target >= len(s) {
-			return false
-		}
 		s[localIdx], s[target] = s[target], s[localIdx]
 		rows[rowIdx].Left = s
 		m.selectedChip = target
@@ -268,6 +317,10 @@ func (m *StudioModel) addLayoutRow() {
 }
 
 func (m *StudioModel) deleteCurrentLayoutRow() {
+	// Validate row count BEFORE materializing sparse rows into draft.
+	if len(m.activeMatrixRows()) <= 1 {
+		return
+	}
 	rowsPtr := m.ensureEditableMatrix()
 	rows := *rowsPtr
 	if len(rows) <= 1 {
@@ -286,18 +339,23 @@ func (m *StudioModel) deleteCurrentLayoutRow() {
 }
 
 func (m *StudioModel) moveLayoutRow(delta int) bool {
+	// Validate row count and target bounds BEFORE materializing sparse rows into draft.
+	curRows := m.activeMatrixRows()
+	if len(curRows) < 2 {
+		return false
+	}
+	selRow := m.selectedRow
+	if selRow < 0 || selRow >= len(curRows) {
+		selRow = 0
+	}
+	target := selRow + delta
+	if target < 0 || target >= len(curRows) {
+		return false
+	}
+
 	rowsPtr := m.ensureEditableMatrix()
 	rows := *rowsPtr
-	if len(rows) < 2 {
-		return false
-	}
-	if m.selectedRow < 0 || m.selectedRow >= len(rows) {
-		m.selectedRow = 0
-	}
-	target := m.selectedRow + delta
-	if target < 0 || target >= len(rows) {
-		return false
-	}
+	m.selectedRow = selRow
 	rows[m.selectedRow], rows[target] = rows[target], rows[m.selectedRow]
 	*rowsPtr = rows
 	m.selectedRow = target
@@ -331,6 +389,7 @@ func (m *StudioModel) toggleHideSegment(modID string) {
 	}
 	m.mutateEditTarget(func(p *config.Profile) {
 		p.Layout.Narrow.HideSegments = next
+		p.ExplicitHideSegments = true
 	})
 }
 
@@ -647,7 +706,10 @@ var layoutSettingFields = []layoutSettingField{
 		prop:       "layout.narrow.hideSegments",
 		kind:       layoutSettingHideSegments,
 		isExplicit: func(t config.Profile) bool { return t.Layout.Narrow.HideSegments != nil },
-		reset:      func(p *config.Profile) { p.Layout.Narrow.HideSegments = nil },
+		reset: func(p *config.Profile) {
+			p.Layout.Narrow.HideSegments = nil
+			p.ExplicitHideSegments = false
+		},
 	},
 }
 

@@ -119,3 +119,25 @@ func ResolveEffectiveNetworkPolicy(global, workspace Profile, hostID string, env
 		UpdateMode:         effUpdateMode,
 	}
 }
+
+// ResolveEffectiveAgyLocalDb is the single authoritative privacy gate deciding whether
+// read-only local Antigravity CLI conversation DB telemetry is permitted.
+//
+// Invariants:
+//   - Any loadErr != nil forces fail-closed false.
+//   - Any explicit false across global root, global hostOverrides[hostID], workspace root,
+//     or workspace hostOverrides[hostID] forces false (strict monotonic tightening).
+func ResolveEffectiveAgyLocalDb(global, workspace Profile, hostID string, loadErr error) bool {
+	if loadErr != nil {
+		return false
+	}
+	gHost := hostOverrideOf(global, hostID)
+	wHost := hostOverrideOf(workspace, hostID)
+	if boolPtrFalse(global.Behavior.AgyLocalDb) ||
+		boolPtrFalse(gHost.Behavior.AgyLocalDb) ||
+		boolPtrFalse(workspace.Behavior.AgyLocalDb) ||
+		boolPtrFalse(wHost.Behavior.AgyLocalDb) {
+		return false
+	}
+	return true
+}

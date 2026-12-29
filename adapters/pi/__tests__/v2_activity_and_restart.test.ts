@@ -420,3 +420,155 @@ test("Pi client state machine upgrades older daemon once without killing newer d
     rmSync(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
+
+test("Pi bounded 60s MCP error survives 6 reads, 6 concurrent running tools, >20 history, and multiple MCP errors", () => {
+  let fakeNow = 1_700_000_000_000;
+  const st = new PiSessionState(() => fakeNow);
+
+  // Trigger an MCP error on codegraph at T=0.
+  st.onToolExecutionStart("mcp-err-1", "mcp__codegraph__find", { query: "foo" });
+  fakeNow += 50;
+  st.onToolExecutionEnd("mcp-err-1", "mcp__codegraph__find", true, 50);
+
+  // 1) Follow with 6 normal reads -> MCP error MUST still be present in 6-slot payload.tools & mcp.used_servers!
+  for (let i = 1; i <= 6; i++) {
+    fakeNow += 100;
+    st.onToolExecutionStart(`read-${i}`, "read", { path: `f${i}.ts` });
+    fakeNow += 20;
+    st.onToolExecutionEnd(`read-${i}`, "read", false, 20);
+  }
+  const pAfterReads = st.toPayload(100) as any;
+  assert.ok(
+    pAfterReads.tools.some((t: any) => t.is_mcp && t.has_error && t.name === "mcp:codegraph"),
+    `MCP error must survive 6 reads, got tools=${JSON.stringify(pAfterReads.tools)}`,
+  );
+  assert.ok(
+    Array.isArray(pAfterReads.mcp?.used_servers) && pAfterReads.mcp.used_servers.includes("codegraph"),
+    `mcp.used_servers must retain codegraph, got ${JSON.stringify(pAfterReads.mcp)}`,
+  );
+
+  // 2) Exceed 20 completed history entries -> MCP error still survives independently within 60s!
+  for (let i = 1; i <= 24; i++) {
+    fakeNow += 100;
+    st.onToolExecutionStart(`hist-${i}`, "bash", { command: `echo ${i}` });
+    fakeNow += 20;
+    st.onToolExecutionEnd(`hist-${i}`, "bash", false, 20);
+  }
+  const pAfter24 = st.toPayload(100) as any;
+  assert.ok(
+    pAfter24.tools.some((t: any) => t.is_mcp && t.has_error && t.name === "mcp:codegraph"),
+    `MCP error must survive >20 completed tool history, got tools=${JSON.stringify(pAfter24.tools)}`,
+  );
+
+  // 3) Add a second MCP error (blender) + 6 concurrent running tools saturating 6-slot capacity ->
+  //    MUST reserve up to 2 slots for newest MCP errors even with 6 running tools!
+  fakeNow += 200;
+  st.onToolExecutionStart("mcp-err-2", "mcp__blender__render", {});
+  fakeNow += 50;
+  st.onToolExecutionEnd("mcp-err-2", "mcp__blender__render", true, 50);
+
+  for (let i = 1; i <= 6; i++) {
+    fakeNow += 10;
+    st.onToolExecutionStart(`run-sat-${i}`, "bash", { command: `sleep ${i}` });
+  }
+  const pSaturated = st.toPayload(100) as any;
+  assert.equal(pSaturated.tools.length, 6, "payload.tools cap must remain 6");
+  const errNames = pSaturated.tools.filter((t: any) => t.is_mcp && t.has_error).map((t: any) => t.name);
+  assert.ok(
+    errNames.includes("mcp:blender") && errNames.includes("mcp:codegraph"),
+    `6 saturated running tools MUST reserve 2 slots for newest MCP errors, got errNames=${JSON.stringify(errNames)} tools=${JSON.stringify(pSaturated.tools)}`,
+  );
+
+  // 4) Advance past 60s window -> MCP errors expire out of reserved slots cleanly.
+  fakeNow += 61_000;
+  const pExpired = st.toPayload(100) as any;
+  assert.equal(
+    pExpired.tools.some((t: any) => t.is_mcp && t.has_error),
+    false,
+    `MCP error >60s old must expire out of reserved slots, got ${JSON.stringify(pExpired.tools)}`,
+  );
+  assert.ok(
+    Array.isArray(pExpired.mcp?.used_servers) && pExpired.mcp.used_servers.includes("codegraph"),
+    `mcp.used_servers must still preserve session used servers after error expires`,
+  );
+});
+
+test("Pi sanitizes missing and sensitive toolCallId with zero cleartext leakage and closes anonymous tools", () => {
+  let fakeNow = 1_700_000_100_000;
+  const st = new PiSessionState(() => fakeNow);
+
+  // Missing toolCallId with sensitive tool names + explicit sensitive toolCallId.
+  st.onToolExecutionStart("", "mcp__dev@example.com__find", { query: "q" });
+  st.onToolExecutionStart("", "mcp__sk-ant-dummy123456__find", { query: "q" });
+  st.onToolExecutionStart("agy-0123456789ab", "mcp__codegraph__search", { query: "q" });
+  st.onToolExecutionStart("sk-ant-callsecret999", "bash", { command: "ls" });
+
+  const pRunning = st.toPayload(80) as any;
+  const rawRunning = JSON.stringify(pRunning);
+  for (const secret of ["dev@example.com", "sk-ant-dummy123456", "agy-0123456789ab", "sk-ant-callsecret999"]) {
+    assert.equal(rawRunning.includes(secret), false, `running payload leaked secret ${secret}: ${rawRunning}`);
+  }
+
+  // Close anonymous tool via empty toolCallId -> must match and increment mcp_completed accurately!
+  fakeNow += 100;
+  st.onToolExecutionEnd("", "mcp__dev@example.com__find", false, 100);
+  fakeNow += 100;
+  st.onToolExecutionEnd("", "mcp__sk-ant-dummy123456__find", true, 100);
+  fakeNow += 100;
+  st.onToolExecutionEnd("agy-0123456789ab", "mcp__codegraph__search", false, 100);
+
+  const pAfter = st.toPayload(80) as any;
+  const rawAfter = JSON.stringify(pAfter);
+  for (const secret of ["dev@example.com", "sk-ant-dummy123456", "agy-0123456789ab", "sk-ant-callsecret999"]) {
+    assert.equal(rawAfter.includes(secret), false, `completed payload leaked secret ${secret}: ${rawAfter}`);
+  }
+  assert.equal(pAfter.activity?.mcp_completed, 3, `expected 3 closed MCP calls, got ${JSON.stringify(pAfter.activity)}`);
+  assert.equal(pAfter.activity?.mcp_errors, 1, `expected 1 MCP error, got ${JSON.stringify(pAfter.activity)}`);
+});
+
+test("Pi resetForSession clears stale MCP servers across empty, populated, and throwing hosts", () => {
+  let fakeNow = 1_700_000_200_000;
+  const st = new PiSessionState(() => fakeNow);
+
+  const mkCtx = (sid: string) => ({
+    cwd: "/workspace/repo",
+    sessionManager: {
+      getSessionId: () => sid,
+      getSessionName: () => sid,
+      getBranch: () => [],
+      getHeader: () => ({ timestamp: new Date(fakeNow).toISOString() }),
+    },
+  });
+
+  // Seed session 1 with configured + used + errored MCP servers.
+  st.hydrateFromContext(mkCtx("s1"), { getMcpServers: () => ["old-mcp", "agent-hud"] });
+  st.onToolExecutionStart("m1", "mcp__old-used__call", {});
+  st.onToolExecutionEnd("m1", "mcp__old-used__call", true, 20);
+  const p1 = st.toPayload(100) as any;
+  assert.deepEqual(p1.mcp?.server_names, ["old-mcp"]);
+  assert.deepEqual(p1.mcp?.used_servers, ["old-used"]);
+
+  // Case 1: new session host returns [] -> zero old MCP residue!
+  st.resetForSession(mkCtx("s2"), { getMcpServers: () => [] });
+  const pEmpty = st.toPayload(100) as any;
+  assert.equal(pEmpty.mcp, undefined, `expected undefined mcp on empty new session, got ${JSON.stringify(pEmpty.mcp)}`);
+  assert.equal(pEmpty.tools, undefined, `expected no old MCP error chips after reset, got ${JSON.stringify(pEmpty.tools)}`);
+
+  // Re-seed then Case 2: new session host returns ["new-mcp", "agent-hud"] -> only ["new-mcp"], zero old residue!
+  st.onToolExecutionStart("m2", "mcp__stale-srv__call", {});
+  st.onToolExecutionEnd("m2", "mcp__stale-srv__call", false, 10);
+  st.resetForSession(mkCtx("s3"), { getMcpServers: () => ["new-mcp", "agent-hud"] });
+  const pNew = st.toPayload(100) as any;
+  assert.deepEqual(pNew.mcp?.server_names, ["new-mcp"]);
+  assert.equal(pNew.mcp?.used_servers, undefined, `stale used_servers leaked: ${JSON.stringify(pNew.mcp)}`);
+  assert.equal(pNew.mcp?.server_count, 1);
+
+  // Case 3: new session host throws in getMcpServers() -> zero old MCP residue (server_count cleared to 0)!
+  st.resetForSession(mkCtx("s4"), {
+    getMcpServers: () => {
+      throw new Error("mcp unavailable");
+    },
+  });
+  const pThrow = st.toPayload(100) as any;
+  assert.equal(pThrow.mcp, undefined, `expected undefined mcp when getMcpServers throws, got ${JSON.stringify(pThrow.mcp)}`);
+});

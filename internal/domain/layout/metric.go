@@ -49,7 +49,7 @@ func formatMetricEx(ratio hud.MetricRatio, spec config.MetricDisplaySpec, compac
 	if barStyle != "none" {
 		cells := spec.BarWidth
 		if cells <= 0 {
-			cells = 10
+			cells = 8
 		}
 		if compactBars {
 			narrowCells := spec.NarrowBarWidth
@@ -78,10 +78,14 @@ func formatMetricEx(ratio hud.MetricRatio, spec config.MetricDisplaySpec, compac
 	hasLimit := ratio.HasLimit && ratio.Limit > 0
 	hasFrac := hasLimit && !ratio.UsedUnknown
 	unknownState := ratio.UsedUnknown && !hasPct
-	pctStr := fmt.Sprintf("%.0f%%", math.Round(pct))
+	estPrefix := ""
+	if ratio.Estimated && !unknownState {
+		estPrefix = "~"
+	}
+	pctStr := estPrefix + fmt.Sprintf("%.0f%%", math.Round(pct))
 	fracStr := ""
 	if hasFrac {
-		fracStr = FormatCompactCount(ratio.Used) + "/" + FormatCompactCount(ratio.Limit)
+		fracStr = estPrefix + FormatCompactCount(ratio.Used) + "/" + FormatCompactCount(ratio.Limit)
 	}
 
 	switch valFmt {
@@ -121,12 +125,12 @@ func formatMetricEx(ratio hud.MetricRatio, spec config.MetricDisplaySpec, compac
 		if unknownState {
 			node.ValueText = "?"
 			if hasLimit && !omitExtra {
-				node.ExtraText = "(?/" + FormatCompactCount(ratio.Limit) + ")"
+				node.ExtraText = "?/" + FormatCompactCount(ratio.Limit)
 			}
 		} else if hasFrac {
 			node.ValueText = pctStr
 			if !omitExtra {
-				node.ExtraText = "(" + fracStr + ")"
+				node.ExtraText = fracStr
 			}
 		} else if hasPct {
 			node.ValueText = pctStr
@@ -211,11 +215,16 @@ func barGlyphs(barStyle, customFilled, customEmpty string, asciiIcons bool) (str
 }
 
 // FormatCompactCount formats token/item counts like 0, 512, 100k, 142.5k, 1M.
+// Exact binary-power capacities 1_048_576 (1 MiB) and 2_097_152 (2 MiB) format cleanly as "1M" and "2M".
 func FormatCompactCount(n int64) string {
 	if n < 0 {
 		n = 0
 	}
 	switch {
+	case n == 1_048_576:
+		return "1M"
+	case n == 2_097_152:
+		return "2M"
 	case n >= 1_000_000_000:
 		return trimDecimal(float64(n)/1e9) + "B"
 	case n >= 1_000_000:

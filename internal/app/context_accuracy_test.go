@@ -33,8 +33,10 @@ func TestAgyLiveRealTranscriptOverridesHostCompactionPctAndFallbackShowsPctOnly(
 	now := time.Date(2026, 12, 14, 14, 0, 0, 0, time.UTC)
 	nowFn := func() time.Time { return now }
 
-	// Minimal layout with ONLY model + context (verifying conditional supplement triggers for Agy pct-only stdin).
+	// Minimal layout with ONLY model + context (explicit physical mode verifying physical window semantics;
+	// default autoCompact behavior without Agy DB is paired in TestContextAccuracyFourHosts).
 	prof, _ := config.PresetProfile("zen")
+	prof.Context.BudgetMode = "physical"
 	prof.Layout.Rows = []config.RowSpec{{Left: []string{"model", "context"}}}
 
 	txPath := filepath.Join(tmp, "agy-live.jsonl")
@@ -87,8 +89,8 @@ func TestAgyLiveRealTranscriptOverridesHostCompactionPctAndFallbackShowsPctOnly(
 		t.Fatalf("Render Scenario A failed: %v", err)
 	}
 	plainA := stripTestANSI(string(outA))
-	if !strings.Contains(plainA, "24% (250.3k/1M)") {
-		t.Fatalf("Agy with transcript MUST show real 24%% (250.3k/1M), got:\n%s", plainA)
+	if !strings.Contains(plainA, "24% 250.3k/1M") {
+		t.Fatalf("Agy with transcript MUST show real 24%% 250.3k/1M, got:\n%s", plainA)
 	}
 	if strings.Contains(plainA, "45%") || strings.Contains(plainA, "471") || strings.Contains(plainA, "472") {
 		t.Fatalf("Agy with transcript leaked bogus 45%%/472k: %s", plainA)
@@ -116,7 +118,21 @@ func TestAgyLiveRealTranscriptOverridesHostCompactionPctAndFallbackShowsPctOnly(
 		t.Fatalf("Inspect context parity mismatch: %+v", rep.State.Context)
 	}
 
-	// Scenario B: Agy WITHOUT transcript (turn 0 / missing file) -> MUST show host 45% ONLY (no 0/1M and no 471.9k/1M).
+	// Scenario B: Agy WITHOUT transcript (turn 0 / missing file) under default autoCompact -> MUST show host 45% ONLY (no 0/1M and no 471.9k/1M).
+	profAutoB := config.CloneProfile(prof)
+	profAutoB.Context.BudgetMode = "autoCompact"
+	svcAutoB := app.NewRenderService(
+		map[string]port.HostNormalizer{"agy": agy.NewNormalizer()},
+		staticConfigStore{profile: profAutoB},
+		[]port.Collector{trCol},
+		ledger,
+		nil,
+		layout.NewBuilder(tr),
+		ansi.NewEmitter(),
+		tr,
+	)
+	svcAutoB.SetCostResolver(costResolver)
+	svcAutoB.SetNowFn(nowFn)
 	agyNoTx, _ := json.Marshal(map[string]any{
 		"conversation_id": "agy-turn0",
 		"model":           map[string]any{"display_name": "Gemini 4 Neon (XHigh)"},
@@ -125,7 +141,7 @@ func TestAgyLiveRealTranscriptOverridesHostCompactionPctAndFallbackShowsPctOnly(
 			"used_percentage":     45.0,
 		},
 	})
-	outB, err := svc.Render(context.Background(), port.RenderRequest{
+	outB, err := svcAutoB.Render(context.Background(), port.RenderRequest{
 		HostID:        "agy",
 		RawStdin:      agyNoTx,
 		WidthOverride: 140,
@@ -150,6 +166,7 @@ func TestAgyCurrentUsageDerivesPctInsteadOfHostCompactionPct(t *testing.T) {
 	nowFn := func() time.Time { return now }
 
 	prof, _ := config.PresetProfile("zen")
+	prof.Context.BudgetMode = "physical"
 	prof.Layout.Rows = []config.RowSpec{{Left: []string{"model", "context"}}}
 
 	fc := cache.NewFileCache(cacheDir)
@@ -203,8 +220,8 @@ func TestAgyCurrentUsageDerivesPctInsteadOfHostCompactionPct(t *testing.T) {
 		t.Fatalf("Render Case A failed: %v", err)
 	}
 	plainA := stripTestANSI(string(outA))
-	if !strings.Contains(plainA, "28% (289.4k/1M)") {
-		t.Fatalf("Agy with current_usage MUST show 28%% (289.4k/1M), got:\n%s", plainA)
+	if !strings.Contains(plainA, "28% 289.4k/1M") {
+		t.Fatalf("Agy with current_usage MUST show 28%% 289.4k/1M, got:\n%s", plainA)
 	}
 	if strings.Contains(plainA, "61%") {
 		t.Fatalf("Agy with current_usage leaked compaction ceiling 61%%:\n%s", plainA)
@@ -258,8 +275,8 @@ func TestAgyCurrentUsageDerivesPctInsteadOfHostCompactionPct(t *testing.T) {
 		t.Fatalf("Render Case B failed: %v", err)
 	}
 	plainB := stripTestANSI(string(outB))
-	if !strings.Contains(plainB, "29% (289.4k/1M)") || strings.Contains(plainB, "61%") {
-		t.Fatalf("Agy zero-limit with CostResolver MUST recalculate to 29%% (289.4k/1M), got:\n%s", plainB)
+	if !strings.Contains(plainB, "29% 289.4k/1M") || strings.Contains(plainB, "61%") {
+		t.Fatalf("Agy zero-limit with CostResolver MUST recalculate to 29%% 289.4k/1M, got:\n%s", plainB)
 	}
 
 	// Case C: Same zero-limit payload WITHOUT CostResolver (transcript + applyContextWindowFallback only).
@@ -283,12 +300,26 @@ func TestAgyCurrentUsageDerivesPctInsteadOfHostCompactionPct(t *testing.T) {
 		t.Fatalf("Render Case C failed: %v", err)
 	}
 	plainC := stripTestANSI(string(outC))
-	if !strings.Contains(plainC, "29% (289.4k/1M)") || strings.Contains(plainC, "61%") {
-		t.Fatalf("Agy zero-limit without CostResolver MUST recalculate to 29%% (289.4k/1M), got:\n%s", plainC)
+	if !strings.Contains(plainC, "29% 289.4k/1M") || strings.Contains(plainC, "61%") {
+		t.Fatalf("Agy zero-limit without CostResolver MUST recalculate to 29%% 289.4k/1M, got:\n%s", plainC)
 	}
 
 	// Case D: Unknown model + context_window_size=0 + current_usage + used_percentage=61.0
-	// -> no limit can be resolved, so fallback cleanly displays host 61% without fabricating a fraction.
+	// under default autoCompact -> no limit can be resolved, so fallback cleanly displays host 61% without fabricating a fraction.
+	profAutoD := config.CloneProfile(prof)
+	profAutoD.Context.BudgetMode = "autoCompact"
+	svcAutoD := app.NewRenderService(
+		map[string]port.HostNormalizer{"agy": agy.NewNormalizer()},
+		staticConfigStore{profile: profAutoD},
+		[]port.Collector{trCol},
+		ledger,
+		nil,
+		layout.NewBuilder(tr),
+		ansi.NewEmitter(),
+		tr,
+	)
+	svcAutoD.SetCostResolver(costResolver)
+	svcAutoD.SetNowFn(nowFn)
 	agyUnknownModel, _ := json.Marshal(map[string]any{
 		"conversation_id": "agy-unknown-model",
 		"model":           map[string]any{"id": "custom-unlisted-model-x", "display_name": "Custom X"},
@@ -301,7 +332,7 @@ func TestAgyCurrentUsageDerivesPctInsteadOfHostCompactionPct(t *testing.T) {
 			},
 		},
 	})
-	outD, err := svc.Render(context.Background(), port.RenderRequest{
+	outD, err := svcAutoD.Render(context.Background(), port.RenderRequest{
 		HostID:        "agy",
 		RawStdin:      agyUnknownModel,
 		WidthOverride: 140,
@@ -323,6 +354,7 @@ func TestAgyProvisional512kStartupWindowResolvesToRealModelWindowImmediately(t *
 	nowFn := func() time.Time { return now }
 
 	prof, _ := config.PresetProfile("zen")
+	prof.Context.BudgetMode = "physical"
 	prof.Layout.Rows = []config.RowSpec{{Left: []string{"model", "context"}}}
 
 	catStore := pricing.NewCatalogStore(cacheDir)
@@ -383,8 +415,8 @@ func TestAgyProvisional512kStartupWindowResolvesToRealModelWindowImmediately(t *
 		t.Fatalf("Render Case A failed: %v", err)
 	}
 	plainA := stripTestANSI(string(outA))
-	if !strings.Contains(plainA, "24% (252k/1M)") || strings.Contains(plainA, "512k") || strings.Contains(plainA, "49%") {
-		t.Fatalf("Agy cold-start 512k with catalog MUST show 24%% (252k/1M), got:\n%s", plainA)
+	if !strings.Contains(plainA, "24% 252k/1M") || strings.Contains(plainA, "512k") || strings.Contains(plainA, "49%") {
+		t.Fatalf("Agy cold-start 512k with catalog MUST show 24%% 252k/1M, got:\n%s", plainA)
 	}
 	snap, ok := snapStore.LoadLatest("agy", "agy-cold-512k")
 	if !ok {
@@ -418,8 +450,8 @@ func TestAgyProvisional512kStartupWindowResolvesToRealModelWindowImmediately(t *
 		t.Fatalf("Render Case B failed: %v", err)
 	}
 	plainB := stripTestANSI(string(outB))
-	if !strings.Contains(plainB, "25% (252k/1M)") || strings.Contains(plainB, "512k") {
-		t.Fatalf("Agy cold-start 512k offline MUST expand via builtin to 25%% (252k/1M), got:\n%s", plainB)
+	if !strings.Contains(plainB, "25% 252k/1M") || strings.Contains(plainB, "512k") {
+		t.Fatalf("Agy cold-start 512k offline MUST expand via builtin to 25%% 252k/1M, got:\n%s", plainB)
 	}
 
 	// Case C: Offline without catalog for Claude model whose builtin fallback is 200k (< 512k) -> MUST NOT shrink 512k to 200k!
@@ -444,7 +476,7 @@ func TestAgyProvisional512kStartupWindowResolvesToRealModelWindowImmediately(t *
 		t.Fatalf("Render Case C failed: %v", err)
 	}
 	plainC := stripTestANSI(string(outC))
-	if !strings.Contains(plainC, "49% (252k/512k)") || strings.Contains(plainC, "200k") {
+	if !strings.Contains(plainC, "49% 252k/512k") || strings.Contains(plainC, "200k") {
 		t.Fatalf("Agy provisional 512k MUST NOT shrink to coarse 200k builtin, got:\n%s", plainC)
 	}
 
@@ -470,8 +502,8 @@ func TestAgyProvisional512kStartupWindowResolvesToRealModelWindowImmediately(t *
 		t.Fatalf("Render Case D failed: %v", err)
 	}
 	plainD := stripTestANSI(string(outD))
-	if !strings.Contains(plainD, "49% (252k/512k)") {
-		t.Fatalf("Agy unknown 512k model MUST preserve 49%% (252k/512k), got:\n%s", plainD)
+	if !strings.Contains(plainD, "49% 252k/512k") {
+		t.Fatalf("Agy unknown 512k model MUST preserve 49%% 252k/512k, got:\n%s", plainD)
 	}
 
 	// Case E: RenderService without CostResolver -> applyContextWindowFallback still expands provisional 512k to 1M.
@@ -495,8 +527,8 @@ func TestAgyProvisional512kStartupWindowResolvesToRealModelWindowImmediately(t *
 		t.Fatalf("Render Case E failed: %v", err)
 	}
 	plainE := stripTestANSI(string(outE))
-	if !strings.Contains(plainE, "25% (252k/1M)") || strings.Contains(plainE, "512k") {
-		t.Fatalf("Agy cold-start without CostResolver MUST expand provisional 512k to 25%% (252k/1M), got:\n%s", plainE)
+	if !strings.Contains(plainE, "25% 252k/1M") || strings.Contains(plainE, "512k") {
+		t.Fatalf("Agy cold-start without CostResolver MUST expand provisional 512k to 25%% 252k/1M, got:\n%s", plainE)
 	}
 }
 
@@ -550,8 +582,8 @@ func TestContextWindowOverrideRecalculatesHostPercentage(t *testing.T) {
 		t.Fatalf("Render failed: %v", err)
 	}
 	plain := stripTestANSI(string(out))
-	if !strings.Contains(plain, "10% (100k/1M)") {
-		t.Fatalf("contextWindow override failed to recalculate host percentage: want 10%% (100k/1M), got:\n%s", plain)
+	if !strings.Contains(plain, "10% 100k/1M") {
+		t.Fatalf("contextWindow override failed to recalculate host percentage: want 10%% 100k/1M, got:\n%s", plain)
 	}
 	if strings.Contains(plain, "50%") {
 		t.Fatalf("stale host 50%% leaked despite 1M override:\n%s", plain)
@@ -565,6 +597,7 @@ func TestTranscriptBuiltinLimitDoesNotBlockCatalogOrModelTag(t *testing.T) {
 	nowFn := func() time.Time { return now }
 
 	prof, _ := config.PresetProfile("zen")
+	prof.Context.BudgetMode = "physical"
 	prof.Layout.Rows = []config.RowSpec{{Left: []string{"model", "context"}}}
 
 	catStore := pricing.NewCatalogStore(cacheDir)
@@ -618,7 +651,7 @@ func TestTranscriptBuiltinLimitDoesNotBlockCatalogOrModelTag(t *testing.T) {
 		t.Fatalf("Render failed: %v", err)
 	}
 	plain := stripTestANSI(string(out))
-	if !strings.Contains(plain, "10% (100k/1M)") {
+	if !strings.Contains(plain, "10% 100k/1M") {
 		t.Fatalf("transcript builtin fallback blocked catalog 1M limit! got:\n%s", plain)
 	}
 }
@@ -679,8 +712,8 @@ func TestMinimalLayoutBackfillsContextForCodexAndClaudeAndPiUnknownRendersQuesti
 	if err != nil {
 		t.Fatalf("Codex minimal render failed: %v", err)
 	}
-	if plain := stripTestANSI(string(outCodex)); !strings.Contains(plain, "25% (64.6k/258.4k)") {
-		t.Fatalf("Codex minimal layout failed to backfill rollout context (want 25%% (64.6k/258.4k)), got:\n%s", plain)
+	if plain := stripTestANSI(string(outCodex)); !strings.Contains(plain, "25% 64.6k/258.4k") {
+		t.Fatalf("Codex minimal layout failed to backfill rollout context (want 25%% 64.6k/258.4k), got:\n%s", plain)
 	}
 
 	// 2. Claude minimal layout with context_window_size=200000 and null current_usage/used_percentage -> backfills 80k/200k = 40%.
@@ -699,11 +732,11 @@ func TestMinimalLayoutBackfillsContextForCodexAndClaudeAndPiUnknownRendersQuesti
 	if err != nil {
 		t.Fatalf("Claude minimal render failed: %v", err)
 	}
-	if plain := stripTestANSI(string(outClaude)); !strings.Contains(plain, "40% (80k/200k)") {
-		t.Fatalf("Claude minimal layout failed to backfill transcript context (want 40%% (80k/200k)), got:\n%s", plain)
+	if plain := stripTestANSI(string(outClaude)); !strings.Contains(plain, "40% 80k/200k") {
+		t.Fatalf("Claude minimal layout failed to backfill transcript context (want 40%% 80k/200k), got:\n%s", plain)
 	}
 
-	// 3. Pi post-compaction null context -> renders ? (?/200k), NOT 0% (0/200k).
+	// 3. Pi post-compaction null context -> under autoCompact renders ? ?/183.6k (physical: ? ?/200k), NEVER 0% 0/200k.
 	piRaw := []byte(`{"model":{"id":"gpt-5","display_name":"GPT-5"},"context":{"used_tokens":null,"max_tokens":200000,"used_percentage":null}}`)
 	outPi, err := svc.Render(context.Background(), port.RenderRequest{
 		HostID:        "pi",
@@ -715,11 +748,11 @@ func TestMinimalLayoutBackfillsContextForCodexAndClaudeAndPiUnknownRendersQuesti
 		t.Fatalf("Pi post-compaction render failed: %v", err)
 	}
 	plainPi := stripTestANSI(string(outPi))
-	if !strings.Contains(plainPi, "? (?/200k)") {
-		t.Fatalf("Pi post-compaction null context MUST render ? (?/200k), got:\n%s", plainPi)
+	if !strings.Contains(plainPi, "? ?/183.6k") {
+		t.Fatalf("Pi post-compaction null context under autoCompact MUST render ? ?/183.6k, got:\n%s", plainPi)
 	}
-	if strings.Contains(plainPi, "0% (0/200k)") {
-		t.Fatalf("Pi post-compaction null context wrongly rendered 0%% (0/200k):\n%s", plainPi)
+	if strings.Contains(plainPi, "0% 0/200k") || strings.Contains(plainPi, "0%") {
+		t.Fatalf("Pi post-compaction null context wrongly rendered 0%%:\n%s", plainPi)
 	}
 
 	// Keep hud import used for sanity check on LimitSource serialization round-trip.
@@ -729,4 +762,307 @@ func TestMinimalLayoutBackfillsContextForCodexAndClaudeAndPiUnknownRendersQuesti
 	if ratio.LimitSource != "builtin" || ratio.PctSource != "derived" || !ratio.UsedUnknown {
 		t.Fatalf("MetricRatio JSON round-trip lost provenance: %+v", ratio)
 	}
+}
+
+type countingTranscriptCollector struct {
+	inner port.Collector
+	calls int
+}
+
+func (c *countingTranscriptCollector) Name() string         { return "transcript" }
+func (c *countingTranscriptCollector) RequiredBy() []string { return c.inner.RequiredBy() }
+func (c *countingTranscriptCollector) Collect(ctx context.Context, st *hud.CanonicalState) error {
+	c.calls++
+	return c.inner.Collect(ctx, st)
+}
+
+func TestContextAccuracyFourHosts(t *testing.T) {
+	now := time.Date(2026, 12, 29, 14, 30, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+	tr, _ := i18n.NewEmbedTranslator("")
+
+	// 1. Claude native 1M 400K autoCompact vs physical + minimal zero-transcript gate (including official host cost + cost.enabled=true auto).
+	t.Run("claude_400k_autoCompact_vs_physical_and_minimal_zero_transcript", func(t *testing.T) {
+		tmp := t.TempDir()
+		cacheDir := filepath.Join(tmp, "cache")
+		fc := cache.NewFileCache(cacheDir)
+		txPath := filepath.Join(tmp, "claude-s5.jsonl")
+		_ = os.WriteFile(txPath, []byte(`{"type":"assistant","timestamp":"2026-12-29T14:30:00Z","message":{"id":"m1","role":"assistant","model":"claude-sonnet-5","usage":{"input_tokens":320000,"output_tokens":100}}}`+"\n"), 0o600)
+
+		rawClaude, _ := json.Marshal(map[string]any{
+			"session_id":      "c-400k",
+			"transcript_path": txPath,
+			"version":         "2.1.354",
+			"model":           map[string]any{"id": "claude-sonnet-5", "display_name": "Sonnet 5", "effort": "high"},
+			"cost":            map[string]any{"total_cost_usd": 0.42},
+			"context_window": map[string]any{
+				"context_window_size": 1_000_000,
+				"used_percentage":     80.0,
+				"current_usage":       map[string]any{"input_tokens": 320_000},
+			},
+		})
+
+		// autoCompact (default) + minimal + cost.enabled=true (source=auto) + official host cost -> 80% 320k/400k AND 0 transcript calls!
+		costOn := true
+		profAuto, _ := config.PresetProfile("minimal")
+		profAuto.Cost.Enabled = &costOn
+		profAuto.Cost.Source = "auto"
+		ct := &countingTranscriptCollector{inner: transcript.NewCollector(fc, transcript.WithNowFn(nowFn))}
+		catStore := &stubCatalogStore{ok: true, cat: domainpricing.BuiltinCatalog()}
+		res := app.NewCostResolver(catStore, cache.NewCostStateStore(cacheDir), cache.NewCostLedger(cacheDir))
+		svcAuto := app.NewRenderService(
+			map[string]port.HostNormalizer{"claude": claude.NewNormalizer()},
+			staticConfigStore{profile: profAuto},
+			[]port.Collector{ct},
+			nil, nil, layout.NewBuilder(tr), ansi.NewEmitter(), tr,
+		)
+		svcAuto.SetCostResolver(res)
+		svcAuto.SetNowFn(nowFn)
+		outAuto, err := svcAuto.Render(context.Background(), port.RenderRequest{
+			HostID: "claude", RawStdin: rawClaude, WidthOverride: 140, CWD: tmp,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ct.calls != 0 {
+			t.Fatalf("Claude minimal + official host cost (cost.enabled=true, source=auto) MUST make 0 transcript calls, got %d", ct.calls)
+		}
+		if plain := stripTestANSI(string(outAuto)); !strings.Contains(plain, "80% 320k/400k") {
+			t.Fatalf("Claude 1M native autoCompact want 80%% 320k/400k, got:\n%s", plain)
+		}
+
+		// Positive check: cost.source="catalog" triggers transcript!
+		profCat := config.CloneProfile(profAuto)
+		profCat.Cost.Source = "catalog"
+		ctCat := &countingTranscriptCollector{inner: transcript.NewCollector(fc, transcript.WithNowFn(nowFn))}
+		svcCat := app.NewRenderService(
+			map[string]port.HostNormalizer{"claude": claude.NewNormalizer()},
+			staticConfigStore{profile: profCat},
+			[]port.Collector{ctCat},
+			nil, nil, layout.NewBuilder(tr), ansi.NewEmitter(), tr,
+		)
+		svcCat.SetCostResolver(res)
+		svcCat.SetNowFn(nowFn)
+		if _, err := svcCat.Render(context.Background(), port.RenderRequest{
+			HostID: "claude", RawStdin: rawClaude, WidthOverride: 140, CWD: tmp,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if ctCat.calls != 1 {
+			t.Fatalf("Claude cost.source=catalog MUST trigger transcript (1 call), got %d", ctCat.calls)
+		}
+
+		// Positive check 2: missing context triggers transcript on minimal!
+		rawMissingCtx, _ := json.Marshal(map[string]any{
+			"session_id":      "c-miss-ctx",
+			"transcript_path": txPath,
+			"model":           map[string]any{"id": "claude-sonnet-5", "effort": "high"},
+			"context_window":  map[string]any{"context_window_size": 200_000, "current_usage": nil, "used_percentage": nil},
+		})
+		ctMissCtx := &countingTranscriptCollector{inner: transcript.NewCollector(fc, transcript.WithNowFn(nowFn))}
+		svcMissCtx := app.NewRenderService(
+			map[string]port.HostNormalizer{"claude": claude.NewNormalizer()},
+			staticConfigStore{profile: profAuto},
+			[]port.Collector{ctMissCtx},
+			nil, nil, layout.NewBuilder(tr), ansi.NewEmitter(), tr,
+		)
+		if _, err := svcMissCtx.Render(context.Background(), port.RenderRequest{HostID: "claude", RawStdin: rawMissingCtx, WidthOverride: 140, CWD: tmp}); err != nil {
+			t.Fatal(err)
+		}
+		if ctMissCtx.calls != 1 {
+			t.Fatalf("Claude missing context MUST trigger transcript (1 call), got %d", ctMissCtx.calls)
+		}
+
+		// Positive check 3: wide layout missing stdin effort triggers transcript on minimal!
+		rawNoEffort, _ := json.Marshal(map[string]any{
+			"session_id":      "c-no-eff",
+			"transcript_path": txPath,
+			"model":           map[string]any{"id": "claude-sonnet-5"},
+			"cost":            map[string]any{"total_cost_usd": 0.42},
+			"context_window":  map[string]any{"context_window_size": 200_000, "current_usage": map[string]any{"input_tokens": 50_000}},
+		})
+		ctNoEff := &countingTranscriptCollector{inner: transcript.NewCollector(fc, transcript.WithNowFn(nowFn))}
+		svcNoEff := app.NewRenderService(
+			map[string]port.HostNormalizer{"claude": claude.NewNormalizer()},
+			staticConfigStore{profile: profAuto},
+			[]port.Collector{ctNoEff},
+			nil, nil, layout.NewBuilder(tr), ansi.NewEmitter(), tr,
+		)
+		if _, err := svcNoEff.Render(context.Background(), port.RenderRequest{HostID: "claude", RawStdin: rawNoEffort, WidthOverride: 140, CWD: tmp}); err != nil {
+			t.Fatal(err)
+		}
+		if ctNoEff.calls != 1 {
+			t.Fatalf("Claude wide missing effort MUST trigger transcript (1 call), got %d", ctNoEff.calls)
+		}
+
+		// physical mode -> 32% 320k/1M!
+		profPhys, _ := config.PresetProfile("zen")
+		profPhys.Layout.Rows = []config.RowSpec{{Left: []string{"model", "context"}}}
+		profPhys.Context.BudgetMode = "physical"
+		svcPhys := app.NewRenderService(
+			map[string]port.HostNormalizer{"claude": claude.NewNormalizer()},
+			staticConfigStore{profile: profPhys},
+			nil, nil, nil, layout.NewBuilder(tr), ansi.NewEmitter(), tr,
+		)
+		svcPhys.SetNowFn(nowFn)
+		outPhys, err := svcPhys.Render(context.Background(), port.RenderRequest{
+			HostID: "claude", RawStdin: rawClaude, WidthOverride: 140, CWD: tmp,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if plain := stripTestANSI(string(outPhys)); !strings.Contains(plain, "32% 320k/1M") {
+			t.Fatalf("Claude physical mode want 32%% 320k/1M, got:\n%s", plain)
+		}
+	})
+
+	// 2. Pi autoCompact (default reserve 16384 -> 183.6k), physical (200k), post-compaction null (? ?/183.6k, zero fake 0%), and explicit override!
+	t.Run("pi_autoCompact_physical_null_and_override", func(t *testing.T) {
+		tmp := t.TempDir()
+		rawPi := []byte(`{"model":{"provider":"anthropic","id":"claude-sonnet-4-5","display_name":"Sonnet 4.5"},"context":{"used_tokens":100000,"max_tokens":200000,"used_percentage":50}}`)
+		profAuto, _ := config.PresetProfile("zen")
+		profAuto.Layout.Rows = []config.RowSpec{{Left: []string{"model", "context"}}}
+		svcAuto := app.NewRenderService(
+			map[string]port.HostNormalizer{"pi": pi.NewNormalizer()},
+			staticConfigStore{profile: profAuto},
+			nil, nil, nil, layout.NewBuilder(tr), ansi.NewEmitter(), tr,
+		)
+		outAuto, _ := svcAuto.Render(context.Background(), port.RenderRequest{HostID: "pi", RawStdin: rawPi, WidthOverride: 140, CWD: tmp})
+		if plain := stripTestANSI(string(outAuto)); !strings.Contains(plain, "55% 100k/183.6k") {
+			t.Fatalf("Pi autoCompact want 55%% 100k/183.6k, got:\n%s", plain)
+		}
+
+		// Pi post-compaction {used_tokens: null, max_tokens: 200000, used_percentage: null} -> ? ?/183.6k (NEVER 0%!)
+		rawNull := []byte(`{"model":{"provider":"anthropic","id":"claude-sonnet-4-5","display_name":"Sonnet 4.5"},"context":{"used_tokens":null,"max_tokens":200000,"used_percentage":null}}`)
+		outNull, _ := svcAuto.Render(context.Background(), port.RenderRequest{HostID: "pi", RawStdin: rawNull, WidthOverride: 140, CWD: tmp})
+		plainNull := stripTestANSI(string(outNull))
+		if !strings.Contains(plainNull, "? ?/183.6k") || strings.Contains(plainNull, "0%") {
+			t.Fatalf("Pi post-compaction null want ? ?/183.6k with zero 0%%, got:\n%s", plainNull)
+		}
+
+		// Pi physical -> 50% 100k/200k
+		profPhys := config.CloneProfile(profAuto)
+		profPhys.Context.BudgetMode = "physical"
+		svcPhys := app.NewRenderService(
+			map[string]port.HostNormalizer{"pi": pi.NewNormalizer()},
+			staticConfigStore{profile: profPhys},
+			nil, nil, nil, layout.NewBuilder(tr), ansi.NewEmitter(), tr,
+		)
+		outPhys, _ := svcPhys.Render(context.Background(), port.RenderRequest{HostID: "pi", RawStdin: rawPi, WidthOverride: 140, CWD: tmp})
+		if plain := stripTestANSI(string(outPhys)); !strings.Contains(plain, "50% 100k/200k") {
+			t.Fatalf("Pi physical want 50%% 100k/200k, got:\n%s", plain)
+		}
+	})
+
+	// 3. Codex used_tokens=0 post-compaction triggers rollout ~42k estimate and preserves ~ in BOTH autoCompact & physical!
+	t.Run("codex_post_compaction_zero_stdin_triggers_rollout_estimate_in_both_modes", func(t *testing.T) {
+		tmp := t.TempDir()
+		cacheDir := filepath.Join(tmp, "cache")
+		codexHome := filepath.Join(tmp, "codex-home")
+		sessDir := filepath.Join(codexHome, "sessions", "2026", "12", "29")
+		_ = os.MkdirAll(sessDir, 0o700)
+		rollout := filepath.Join(sessDir, "rollout-2026-12-29-thr-cmp.jsonl")
+		lines := "" +
+			`{"ordinal":1,"type":"session_meta","timestamp":"2026-12-29T10:00:00Z","payload":{"id":"thr-cmp"}}` + "\n" +
+			`{"ordinal":2,"type":"turn_context","timestamp":"2026-12-29T10:00:01Z","payload":{"turn_id":"t1","model":"gpt-5.4"}}` + "\n" +
+			`{"ordinal":3,"type":"event_msg","timestamp":"2026-12-29T10:00:02Z","payload":{"type":"context_compacted"}}` + "\n" +
+			`{"ordinal":4,"type":"event_msg","timestamp":"2026-12-29T10:00:03Z","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":42000},"model_context_window":258400}}}` + "\n"
+		_ = os.WriteFile(rollout, []byte(lines), 0o600)
+		// Write config.toml with model_context_window = 400000
+		_ = os.WriteFile(filepath.Join(codexHome, "config.toml"), []byte("model_context_window = 400000\n"), 0o600)
+
+		rawCodex := []byte(`{
+			"thread": {
+				"id": "thr-cmp",
+				"model": {"id": "gpt-5.4", "display_name": "GPT-5.4"},
+				"usage": {"context": {"used_tokens": 0, "used_percentage": 0, "context_window_size": 258400}}
+			}
+		}`)
+		env := map[string]string{"CODEX_HOME": codexHome}
+		fc := cache.NewFileCache(cacheDir)
+		trCol := transcript.NewCollector(fc, transcript.WithEnv(env))
+
+		// autoCompact: 400k * 0.9 = 360k -> ~12% ~42k/360k
+		profAuto, _ := config.PresetProfile("zen")
+		profAuto.Layout.Rows = []config.RowSpec{{Left: []string{"model", "context"}}}
+		svcAuto := app.NewRenderService(
+			map[string]port.HostNormalizer{"codex": codex.NewNormalizerWithClock(nowFn)},
+			staticConfigStore{profile: profAuto},
+			[]port.Collector{trCol},
+			nil, nil, layout.NewBuilder(tr), ansi.NewEmitter(), tr,
+		)
+		outAuto, _ := svcAuto.Render(context.Background(), port.RenderRequest{
+			HostID: "codex", RawStdin: rawCodex, Env: env, WidthOverride: 140, CWD: tmp, Format: "ansi",
+		})
+		if plain := stripTestANSI(string(outAuto)); !strings.Contains(plain, "~12% ~42k/360k") {
+			t.Fatalf("Codex post-compaction autoCompact want ~12%% ~42k/360k, got:\n%s", plain)
+		}
+
+		// physical: 400k (from config.toml) STILL keeps ~ prefix -> ~11% ~42k/400k!
+		profPhys := config.CloneProfile(profAuto)
+		profPhys.Context.BudgetMode = "physical"
+		svcPhys := app.NewRenderService(
+			map[string]port.HostNormalizer{"codex": codex.NewNormalizerWithClock(nowFn)},
+			staticConfigStore{profile: profPhys},
+			[]port.Collector{trCol},
+			nil, nil, layout.NewBuilder(tr), ansi.NewEmitter(), tr,
+		)
+		outPhys, _ := svcPhys.Render(context.Background(), port.RenderRequest{
+			HostID: "codex", RawStdin: rawCodex, Env: env, WidthOverride: 140, CWD: tmp, Format: "ansi",
+		})
+		if plain := stripTestANSI(string(outPhys)); !strings.Contains(plain, "~11% ~42k/400k") {
+			t.Fatalf("Codex post-compaction physical want ~11%% ~42k/400k, got:\n%s", plain)
+		}
+	})
+
+	// 4. Explicit pricing.overrides.*.contextWindow works across Agy (even with agyLocalDb=false & cost.enabled=false), Pi, and Codex!
+	t.Run("explicit_pricing_contextWindow_override_across_agy_pi_codex", func(t *testing.T) {
+		tmp := t.TempDir()
+		win256 := int64(256_000)
+		off := false
+		prof, _ := config.PresetProfile("zen")
+		prof.Layout.Rows = []config.RowSpec{{Left: []string{"model", "context"}}}
+		prof.Behavior.AgyLocalDb = &off
+		prof.Pricing.Overrides = map[string]config.PricingOverrideSpec{
+			"gemini-4-neon":     {ContextWindow: &win256},
+			"claude-sonnet-4-5": {ContextWindow: &win256},
+			"gpt-5.4":           {ContextWindow: &win256},
+		}
+		svc := app.NewRenderService(
+			map[string]port.HostNormalizer{
+				"agy":   agy.NewNormalizer(),
+				"pi":    pi.NewNormalizer(),
+				"codex": codex.NewNormalizerWithClock(nowFn),
+			},
+			staticConfigStore{profile: prof},
+			nil, nil, nil, layout.NewBuilder(tr), ansi.NewEmitter(), tr,
+		)
+
+		outAgy, _ := svc.Render(context.Background(), port.RenderRequest{
+			HostID:        "agy",
+			RawStdin:      []byte(`{"model":{"id":"gemini-4-neon"},"context_window":{"context_window_size":1048576,"used_percentage":61,"current_usage":{"input_tokens":128000}}}`),
+			WidthOverride: 140, CWD: tmp,
+		})
+		if plain := stripTestANSI(string(outAgy)); !strings.Contains(plain, "50% 128k/256k") {
+			t.Fatalf("Agy override want 50%% 128k/256k, got:\n%s", plain)
+		}
+
+		outPi, _ := svc.Render(context.Background(), port.RenderRequest{
+			HostID:        "pi",
+			RawStdin:      []byte(`{"model":{"provider":"anthropic","id":"claude-sonnet-4-5"},"context":{"used_tokens":128000,"max_tokens":200000,"used_percentage":64}}`),
+			WidthOverride: 140, CWD: tmp,
+		})
+		if plain := stripTestANSI(string(outPi)); !strings.Contains(plain, "50% 128k/256k") {
+			t.Fatalf("Pi override want 50%% 128k/256k, got:\n%s", plain)
+		}
+
+		outCodex, _ := svc.Render(context.Background(), port.RenderRequest{
+			HostID:        "codex",
+			RawStdin:      []byte(`{"thread":{"id":"ov-c","model":{"id":"gpt-5.4"},"usage":{"context":{"used_tokens":128000,"context_window_size":258400}}}}`),
+			WidthOverride: 140, CWD: tmp, Format: "ansi",
+		})
+		if plain := stripTestANSI(string(outCodex)); !strings.Contains(plain, "50% 128k/256k") {
+			t.Fatalf("Codex override want 50%% 128k/256k, got:\n%s", plain)
+		}
+	})
 }

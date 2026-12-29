@@ -9,7 +9,100 @@ import (
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
-const hookWatermarkSlackMs int64 = 5000
+const (
+	hookWatermarkSlackMs int64 = 5000
+	maxMergedMCPServers  int   = 16
+)
+
+func extractMCPServerFromChipName(name string, isMCP bool, cat string) string {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return ""
+	}
+	low := strings.ToLower(trimmed)
+	if !isMCP && !strings.EqualFold(strings.TrimSpace(cat), "mcp") &&
+		!strings.HasPrefix(low, "mcp:") && !strings.HasPrefix(low, "mcp__") && !strings.HasPrefix(low, "mcp_") {
+		return ""
+	}
+	var srv string
+	switch {
+	case strings.HasPrefix(low, "mcp:"):
+		srv = trimmed[4:]
+	case strings.HasPrefix(low, "mcp__"):
+		rest := trimmed[5:]
+		if idx := strings.Index(rest, "__"); idx > 0 {
+			srv = rest[:idx]
+		} else {
+			srv = rest
+		}
+	case strings.HasPrefix(low, "mcp_") && len(trimmed) > 4:
+		rest := trimmed[4:]
+		if idx := strings.IndexByte(rest, '_'); idx > 0 {
+			srv = rest[:idx]
+		} else {
+			srv = rest
+		}
+	case low == "mcp" || low == "call_mcp_tool":
+		return ""
+	default:
+		srv = trimmed
+	}
+	safe := layout.RedactMCPServerName(srv)
+	if safe == "" || strings.EqualFold(safe, "agent-hud") {
+		return ""
+	}
+	return safe
+}
+
+func mergeMCPServerListBounded(primary, secondary []string, capLen int) []string {
+	if len(primary) == 0 && len(secondary) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(primary)+len(secondary))
+	out := make([]string, 0, min(len(primary)+len(secondary), capLen))
+	add := func(list []string) {
+		for _, raw := range list {
+			s := layout.RedactMCPServerName(raw)
+			if s == "" || strings.EqualFold(s, "agent-hud") {
+				continue
+			}
+			if _, dup := seen[s]; dup {
+				continue
+			}
+			seen[s] = struct{}{}
+			out = append(out, s)
+			if len(out) >= capLen {
+				return
+			}
+		}
+	}
+	add(primary)
+	if len(out) < capLen {
+		add(secondary)
+	}
+	return out
+}
+
+func collectHookMCPUsedServers(hs *port.HookSessionState) []string {
+	if hs == nil {
+		return nil
+	}
+	var raw []string
+	// Most recent first: active tools, then completed events in reverse order.
+	for i := len(hs.ActiveTools) - 1; i >= 0; i-- {
+		t := hs.ActiveTools[i]
+		if srv := extractMCPServerFromChipName(t.Name, t.IsMCP, t.Category); srv != "" {
+			raw = append(raw, srv)
+		}
+	}
+	for i := len(hs.CompletedEvents) - 1; i >= 0; i-- {
+		ev := hs.CompletedEvents[i]
+		if srv := extractMCPServerFromChipName(ev.Name, ev.IsMCP, ev.Category); srv != "" {
+			raw = append(raw, srv)
+		}
+	}
+	return mergeMCPServerListBounded(raw, nil, maxMergedMCPServers)
+}
 
 // mergeHookActivity merges a fresh per-session HookSessionState into state using:
 //   - Agy: Hook sidecar as the single authoritative source for tool/MCP counts & chips
@@ -51,6 +144,7 @@ func mergeAgyHookAuthoritative(state *hud.CanonicalState, hs *port.HookSessionSt
 	var mergedTools []hud.ToolChip
 	hasHookCompletedAgent := false
 	for _, t := range hs.ActiveTools {
+		t.ID = layout.EnsureInternalToolCallIDSanitized(t.ID)
 		t.Name = layout.RedactSensitive(t.Name)
 		t.Target = layout.RedactSensitive(t.Target)
 		t.Running = true
@@ -72,12 +166,16 @@ func mergeAgyHookAuthoritative(state *hud.CanonicalState, hs *port.HookSessionSt
 	}
 	state.Tools = mergedTools
 
-	if hs.MCPErrors > 0 {
+	hookUsedMCP := collectHookMCPUsedServers(hs)
+	if hs.MCPErrors > 0 || len(hookUsedMCP) > 0 {
 		if state.MCP == nil {
 			state.MCP = &hud.MCPInfo{}
 		}
 		if hs.MCPErrors > state.MCP.ErrorCount {
 			state.MCP.ErrorCount = hs.MCPErrors
+		}
+		if len(hookUsedMCP) > 0 {
+			state.MCP.UsedServers = mergeMCPServerListBounded(hookUsedMCP, state.MCP.UsedServers, maxMergedMCPServers)
 		}
 	}
 
@@ -96,8 +194,8 @@ func mergeWatermarkHookActivity(state *hud.CanonicalState, hs *port.HookSessionS
 	var watermarkMs int64
 	if state.Activity != nil {
 		for _, id := range state.Activity.TranscriptSeenIDs {
-			if id != "" {
-				seenSet[id] = struct{}{}
+			if sid := layout.EnsureInternalToolCallIDSanitized(id); sid != "" {
+				seenSet[sid] = struct{}{}
 			}
 		}
 		if state.Activity.TranscriptLastTsMs > 0 {
@@ -116,8 +214,9 @@ func mergeWatermarkHookActivity(state *hud.CanonicalState, hs *port.HookSessionS
 		}
 	} else {
 		for _, ev := range hs.CompletedEvents {
-			if ev.ID != "" {
-				if _, seen := seenSet[ev.ID]; seen {
+			evID := layout.EnsureInternalToolCallIDSanitized(ev.ID)
+			if evID != "" {
+				if _, seen := seenSet[evID]; seen {
 					continue
 				}
 			}
@@ -144,11 +243,20 @@ func mergeWatermarkHookActivity(state *hud.CanonicalState, hs *port.HookSessionS
 	// 1) Filter transcript running tools tombstoned by Hook (completed/stopped in hook before transcript flush).
 	// 2) Add Hook active tools not already completed in transcript.
 	// 3) Add Hook completed chips not already present by ID.
-	tombstones := hs.Tombstones
+	var tombstones map[string]int64
+	if len(hs.Tombstones) > 0 {
+		tombstones = make(map[string]int64, len(hs.Tombstones))
+		for k, ts := range hs.Tombstones {
+			if sk := layout.EnsureInternalToolCallIDSanitized(k); sk != "" && ts > tombstones[sk] {
+				tombstones[sk] = ts
+			}
+		}
+	}
 	existingCompletedIDs := make(map[string]struct{}, len(state.Tools))
 	existingRunningIDs := make(map[string]struct{}, len(state.Tools))
 	var keptTools []hud.ToolChip
 	for _, t := range state.Tools {
+		t.ID = layout.EnsureInternalToolCallIDSanitized(t.ID)
 		if t.Running && t.ID != "" && tombstones != nil && tombstones[t.ID] > 0 {
 			continue
 		}
@@ -164,6 +272,7 @@ func mergeWatermarkHookActivity(state *hud.CanonicalState, hs *port.HookSessionS
 
 	var activeFromHook []hud.ToolChip
 	for _, t := range hs.ActiveTools {
+		t.ID = layout.EnsureInternalToolCallIDSanitized(t.ID)
 		if t.ID != "" {
 			if _, seen := seenSet[t.ID]; seen {
 				continue
@@ -183,8 +292,9 @@ func mergeWatermarkHookActivity(state *hud.CanonicalState, hs *port.HookSessionS
 
 	var completedFromHook []hud.ToolChip
 	for _, ev := range hs.CompletedEvents {
-		if ev.ID != "" {
-			if _, already := existingCompletedIDs[ev.ID]; already {
+		evID := layout.EnsureInternalToolCallIDSanitized(ev.ID)
+		if evID != "" {
+			if _, already := existingCompletedIDs[evID]; already {
 				continue
 			}
 		}
@@ -204,12 +314,16 @@ func mergeWatermarkHookActivity(state *hud.CanonicalState, hs *port.HookSessionS
 		state.Tools = keptTools
 	}
 
-	if state.Activity != nil && state.Activity.MCPErrors > 0 {
+	hookUsedMCP := collectHookMCPUsedServers(hs)
+	if (state.Activity != nil && state.Activity.MCPErrors > 0) || len(hookUsedMCP) > 0 {
 		if state.MCP == nil {
 			state.MCP = &hud.MCPInfo{}
 		}
-		if state.Activity.MCPErrors > state.MCP.ErrorCount {
+		if state.Activity != nil && state.Activity.MCPErrors > state.MCP.ErrorCount {
 			state.MCP.ErrorCount = state.Activity.MCPErrors
+		}
+		if len(hookUsedMCP) > 0 {
+			state.MCP.UsedServers = mergeMCPServerListBounded(hookUsedMCP, state.MCP.UsedServers, maxMergedMCPServers)
 		}
 	}
 
@@ -222,11 +336,13 @@ func mergeHookActiveAgents(state *hud.CanonicalState, hs *port.HookSessionState,
 	}
 	var add []port.HookActiveAgent
 	for _, ag := range hs.ActiveAgents {
-		if ag.ID != "" && seenSet != nil {
-			if _, seen := seenSet[ag.ID]; seen {
+		agID := layout.EnsureInternalToolCallIDSanitized(ag.ID)
+		if agID != "" && seenSet != nil {
+			if _, seen := seenSet[agID]; seen {
 				continue
 			}
 		}
+		ag.ID = agID
 		add = append(add, ag)
 	}
 	if len(add) == 0 {
@@ -264,7 +380,7 @@ func hookCompletedToChip(ev port.HookCompletedRecord) hud.ToolChip {
 		durMs = ev.CompletedAtMs - ev.StartedAtUnixMs
 	}
 	return hud.ToolChip{
-		ID:                ev.ID,
+		ID:                layout.EnsureInternalToolCallIDSanitized(ev.ID),
 		Name:              layout.RedactSensitive(ev.Name),
 		Target:            layout.RedactSensitive(ev.Target),
 		Running:           false,

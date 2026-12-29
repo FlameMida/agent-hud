@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
 )
 
 const maxCodexSeenResponses = 256
@@ -15,15 +16,17 @@ type timeInterval struct {
 }
 
 type codexRolloutState struct {
-	SessionMetaID       string                 `json:"sessionMetaId,omitempty"`
-	ModelProvider       string                 `json:"modelProvider,omitempty"`
-	HistoryStartOrdinal int64                  `json:"historyStartOrdinal,omitempty"`
-	SessionMismatch     bool                   `json:"sessionMismatch,omitempty"`
-	CurrentTurnID       string                 `json:"currentTurnId,omitempty"`
-	CurrentModel        string                 `json:"currentModel,omitempty"`
-	AuthoritativeTotal  hud.TokenPricingVector `json:"authoritativeTotal"`
-	AppliedTotal        hud.TokenPricingVector `json:"appliedTotal"`
-	SeenResponseIDs     []string               `json:"seenResponseIds,omitempty"`
+	SessionMetaID          string                 `json:"sessionMetaId,omitempty"`
+	ModelProvider          string                 `json:"modelProvider,omitempty"`
+	HistoryStartOrdinal    int64                  `json:"historyStartOrdinal,omitempty"`
+	SessionMismatch        bool                   `json:"sessionMismatch,omitempty"`
+	CurrentTurnID          string                 `json:"currentTurnId,omitempty"`
+	CurrentModel           string                 `json:"currentModel,omitempty"`
+	AuthoritativeTotal     hud.TokenPricingVector `json:"authoritativeTotal"`
+	AppliedTotal           hud.TokenPricingVector `json:"appliedTotal"`
+	AuthoritativeReasoning int64                  `json:"authoritativeReasoning,omitempty"`
+	AppliedReasoning       int64                  `json:"appliedReasoning,omitempty"`
+	SeenResponseIDs        []string               `json:"seenResponseIds,omitempty"`
 
 	// Active turn timing & token accumulators for Union(gen) \ Union(tool).
 	TurnActive        bool             `json:"turnActive,omitempty"`
@@ -103,13 +106,13 @@ func (cs *CursorState) applyCodexLine(rec *rawTranscriptLine, tsMs int64, lineOr
 		}
 		st := cs.ensureCodexState()
 		if id := strings.TrimSpace(rec.Payload.ID); id != "" {
-			st.SessionMetaID = id
 			if expectedSessionID != "" && !strings.EqualFold(id, expectedSessionID) {
 				st.SessionMismatch = true
 			}
+			st.SessionMetaID = layout.EncodeCorrelationID(id)
 		}
 		if prov := strings.TrimSpace(rec.Payload.ModelProvider); prov != "" {
-			st.ModelProvider = prov
+			st.ModelProvider = layout.SanitizeExternalModelIdentifier(prov, "provider")
 		}
 		if rec.Payload.SubagentHistoryStartOrdinal > 0 {
 			st.HistoryStartOrdinal = rec.Payload.SubagentHistoryStartOrdinal
@@ -119,6 +122,7 @@ func (cs *CursorState) applyCodexLine(rec *rawTranscriptLine, tsMs int64, lineOr
 	case "compacted":
 		cs.Compactions++
 		cs.LatestContextUsed = 0
+		cs.LatestContextEstimated = false
 		return true
 
 	case "turn_context", "token_usage_record", "response_item", "event_msg":
@@ -135,12 +139,20 @@ func (cs *CursorState) applyCodexLine(rec *rawTranscriptLine, tsMs int64, lineOr
 		}
 		switch rec.Type {
 		case "turn_context":
-			if m := strings.TrimSpace(rec.Payload.Model); m != "" {
+			if m := layout.SanitizeExternalModelIdentifier(rec.Payload.Model, "model"); m != "" {
+				if st.CurrentModel != "" && !strings.EqualFold(st.CurrentModel, m) {
+					cs.LatestContextUsed = 0
+					cs.LatestContextEstimated = false
+					cs.LatestContextLimit = 0
+					cs.LatestContextModel = m
+				} else if cs.LatestContextModel == "" {
+					cs.LatestContextModel = m
+				}
 				st.CurrentModel = m
 				cs.LatestModel = m
 			}
 			if tid := strings.TrimSpace(rec.Payload.TurnID); tid != "" {
-				st.CurrentTurnID = tid
+				st.CurrentTurnID = layout.EncodeCorrelationID(tid)
 			}
 		case "token_usage_record":
 			cs.applyCodexTokenUsageRecord(st, rec.Payload)
@@ -177,14 +189,14 @@ func (cs *CursorState) applyCodexUsageDelta(st *codexRolloutState, model string,
 }
 
 func (cs *CursorState) applyCodexTokenUsageRecord(st *codexRolloutState, p *codexPayload) {
-	respID := strings.TrimSpace(p.ResponseID)
+	respID := layout.EncodeCorrelationID(p.ResponseID)
 	if respID != "" && st.hasSeenResponse(respID) {
 		return
 	}
 	if respID != "" {
 		st.markSeenResponse(respID)
 	}
-	model := strings.TrimSpace(p.Model)
+	model := layout.SanitizeExternalModelIdentifier(p.Model, "model")
 	if model != "" {
 		st.CurrentModel = model
 		cs.LatestModel = model
@@ -195,6 +207,12 @@ func (cs *CursorState) applyCodexTokenUsageRecord(st *codexRolloutState, p *code
 		_, promptForTier = codexUsageToVector(p.Usage)
 		if promptForTier > 0 {
 			cs.LatestContextUsed = promptForTier
+			cs.LatestContextEstimated = false
+			if model != "" {
+				cs.LatestContextModel = model
+			} else if st.CurrentModel != "" {
+				cs.LatestContextModel = st.CurrentModel
+			}
 		}
 	}
 
@@ -203,6 +221,15 @@ func (cs *CursorState) applyCodexTokenUsageRecord(st *codexRolloutState, p *code
 		delta := tVec.SubClamped(st.AppliedTotal)
 		st.AppliedTotal = maxTokenVector(st.AppliedTotal, tVec)
 		st.AuthoritativeTotal = maxTokenVector(st.AuthoritativeTotal, tVec)
+		if tReason := maxInt64(0, p.ThreadTokenUsage.ReasoningOutputTokens); tReason > 0 {
+			if tReason > st.AppliedReasoning {
+				cs.ReasoningTokens += tReason - st.AppliedReasoning
+				st.AppliedReasoning = tReason
+			}
+			if tReason > st.AuthoritativeReasoning {
+				st.AuthoritativeReasoning = tReason
+			}
+		}
 		if promptForTier == 0 {
 			promptForTier = tPrompt
 		}
@@ -215,6 +242,14 @@ func (cs *CursorState) applyCodexTokenUsageRecord(st *codexRolloutState, p *code
 		delta := newAuth.SubClamped(st.AppliedTotal)
 		st.AuthoritativeTotal = newAuth
 		st.AppliedTotal = maxTokenVector(st.AppliedTotal, newAuth)
+		if uReason := maxInt64(0, p.Usage.ReasoningOutputTokens); uReason > 0 {
+			newAuthR := st.AuthoritativeReasoning + uReason
+			if newAuthR > st.AppliedReasoning {
+				cs.ReasoningTokens += newAuthR - st.AppliedReasoning
+				st.AppliedReasoning = newAuthR
+			}
+			st.AuthoritativeReasoning = newAuthR
+		}
 		cs.applyCodexUsageDelta(st, model, delta, promptForTier)
 	}
 }
@@ -226,17 +261,32 @@ func (cs *CursorState) applyCodexTokenCount(st *codexRolloutState, p *codexPaylo
 	if p.Info.ModelContextWindow > 0 {
 		cs.LatestContextLimit = p.Info.ModelContextWindow
 	}
+	ctxModel := st.CurrentModel
+	if ctxModel == "" {
+		ctxModel = cs.LatestModel
+	}
 	var promptForTier int64
 	if p.Info.LastTokenUsage != nil {
 		_, promptForTier = codexUsageToVector(p.Info.LastTokenUsage)
 		if promptForTier > 0 {
 			cs.LatestContextUsed = promptForTier
+			cs.LatestContextEstimated = false
+			cs.LatestContextModel = ctxModel
+		} else if p.Info.LastTokenUsage.TotalTokens > 0 {
+			// Post-compaction Codex emits last_token_usage with total_tokens estimate and zero input_tokens.
+			cs.LatestContextUsed = p.Info.LastTokenUsage.TotalTokens
+			cs.LatestContextEstimated = true
+			cs.LatestContextModel = ctxModel
 		}
 	}
 	if p.Info.TotalTokenUsage != nil {
 		tVec, tPrompt := codexUsageToVector(p.Info.TotalTokenUsage)
 		delta := tVec.SubClamped(st.AppliedTotal)
 		st.AppliedTotal = maxTokenVector(st.AppliedTotal, tVec)
+		if tReason := maxInt64(0, p.Info.TotalTokenUsage.ReasoningOutputTokens); tReason > st.AppliedReasoning {
+			cs.ReasoningTokens += tReason - st.AppliedReasoning
+			st.AppliedReasoning = tReason
+		}
 		if promptForTier == 0 {
 			promptForTier = tPrompt
 		}
@@ -314,6 +364,7 @@ func (cs *CursorState) applyCodexRolloutEventV3(st *codexRolloutState, lineType 
 		case "context_compacted":
 			cs.Compactions++
 			cs.LatestContextUsed = 0
+			cs.LatestContextEstimated = false
 		case "item_completed":
 			if p.Item != nil {
 				itemType := strings.ToLower(strings.TrimSpace(p.Item.Type))
@@ -330,35 +381,34 @@ func (cs *CursorState) applyCodexRolloutEventV3(st *codexRolloutState, lineType 
 			}
 		case "task_complete":
 			clear(cs.ActiveTools)
+			clear(cs.AnonQueues)
 			cs.finalizeCodexTurn(st, tsMs)
 		case "turn_aborted":
 			clear(cs.ActiveTools)
+			clear(cs.AnonQueues)
 			cs.resetCodexTurn(st)
 		}
 		return
 	}
 
-	// response_item
+	// response_item: reuse sanitized/opaque callID returned by applyCodexRolloutEvent for TurnOpenTools.
 	switch p.Type {
 	case "function_call", "custom_tool_call":
-		callID := strings.TrimSpace(p.CallID)
-		if callID == "" {
-			callID = p.Name
-		}
+		callID := cs.applyCodexRolloutEvent(lineType, p, tsMs)
 		if tsMs > 0 && callID != "" {
 			st.TurnOpenTools[callID] = tsMs
 		}
-		cs.applyCodexRolloutEvent(lineType, p, tsMs)
 
 	case "function_call_output", "custom_tool_call_output":
-		callID := strings.TrimSpace(p.CallID)
-		if startMs, ok := st.TurnOpenTools[callID]; ok {
-			delete(st.TurnOpenTools, callID)
-			if startMs > 0 && tsMs > startMs {
-				st.TurnToolIntervals = append(st.TurnToolIntervals, timeInterval{StartMs: startMs, EndMs: tsMs})
+		callID := cs.applyCodexRolloutEvent(lineType, p, tsMs)
+		if callID != "" {
+			if startMs, ok := st.TurnOpenTools[callID]; ok {
+				delete(st.TurnOpenTools, callID)
+				if startMs > 0 && tsMs > startMs {
+					st.TurnToolIntervals = append(st.TurnToolIntervals, timeInterval{StartMs: startMs, EndMs: tsMs})
+				}
 			}
 		}
-		cs.applyCodexRolloutEvent(lineType, p, tsMs)
 	}
 }
 

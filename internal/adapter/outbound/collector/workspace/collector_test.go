@@ -2,9 +2,11 @@ package workspace_test
 
 import (
 	"context"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -129,5 +131,72 @@ func TestWorkspaceTrailingSpaceAndAbsCWDCacheIsolation(t *testing.T) {
 	}
 	if stB.Env == nil || stB.Env.RuleFiles != 2 {
 		t.Fatalf("projB dot RuleFiles = %+v, want 2 (must not collide with projA cache entry for '.')", stB.Env)
+	}
+}
+
+func TestWorkspaceCollectorExtractsRedactedMCPNames(t *testing.T) {
+	wsDir := t.TempDir()
+	cacheDir := t.TempDir()
+
+	mcpJSON := `{
+		"mcpServers": {
+			"agent-hud": {"command": "agent-hud"},
+			"context7": {"command": "npx"},
+			"blender": {"command": "uvx"},
+			"sk-ant-dummy123456": {"command": "x"},
+			"dev@example.com": {"command": "y"},
+			"agy-0123456789ab": {"command": "z"}
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(wsDir, ".mcp.json"), []byte(mcpJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fc := cache.NewFileCache(cacheDir)
+	col := workspace.NewCollector(fc)
+	st := hud.CanonicalState{Workspace: hud.WorkspaceInfo{CWD: wsDir}}
+	if err := col.Collect(context.Background(), &st); err != nil {
+		t.Fatalf("Collect failed: %v", err)
+	}
+	if st.MCP == nil || len(st.MCP.ConfiguredServers) == 0 {
+		t.Fatalf("expected non-empty MCP.ConfiguredServers, got %+v", st.MCP)
+	}
+
+	joined := strings.Join(st.MCP.ConfiguredServers, ",")
+	if strings.Contains(strings.ToLower(joined), "agent-hud") {
+		t.Fatalf("agent-hud must be filtered from ConfiguredServers, got %v", st.MCP.ConfiguredServers)
+	}
+	for _, want := range []string{"blender", "context7"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("ConfiguredServers %v missing %q", st.MCP.ConfiguredServers, want)
+		}
+	}
+	for _, secret := range []string{"sk-ant-dummy123456", "dev@example.com", "agy-0123456789ab"} {
+		if strings.Contains(joined, secret) {
+			t.Fatalf("ConfiguredServers leaked secret %q: %v", secret, st.MCP.ConfiguredServers)
+		}
+	}
+
+	// Verify persisted workspace cache bytes on disk contain ZERO cleartext secrets and exclude agent-hud.
+	foundCacheFile := false
+	_ = filepath.WalkDir(filepath.Join(cacheDir, "buckets", "workspace"), func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".json") {
+			return nil
+		}
+		foundCacheFile = true
+		raw, rErr := os.ReadFile(p)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		text := string(raw)
+		for _, forbid := range []string{"sk-ant-dummy123456", "dev@example.com", "agy-0123456789ab", "agent-hud"} {
+			if strings.Contains(text, forbid) {
+				t.Errorf("persisted workspace cache leaked %q:\n%s", forbid, text)
+			}
+		}
+		return nil
+	})
+	if !foundCacheFile {
+		t.Fatalf("expected persisted workspace cache file in %s", cacheDir)
 	}
 }

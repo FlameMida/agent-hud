@@ -106,7 +106,11 @@ func diffProfileAt(prefix string, base, draft Profile, inHostOverride bool, out 
 	diffFloat(prefix+"/thresholds/memory/warn", base.Thresholds.Memory.Warn, draft.Thresholds.Memory.Warn, out)
 	diffFloat(prefix+"/thresholds/memory/critical", base.Thresholds.Memory.Critical, draft.Thresholds.Memory.Critical, out)
 
+	// Context
+	diffString(prefix+"/context/budgetMode", base.Context.BudgetMode, draft.Context.BudgetMode, out)
+
 	// Cost
+	diffBoolPtr(prefix+"/cost/enabled", base.Cost.Enabled, draft.Cost.Enabled, out)
 	diffString(prefix+"/cost/currency", base.Cost.Currency, draft.Cost.Currency, out)
 	diffFloat(prefix+"/cost/fxRateCNY", base.Cost.FXRateCNY, draft.Cost.FXRateCNY, out)
 	diffBoolPtr(prefix+"/cost/showDaily", base.Cost.ShowDaily, draft.Cost.ShowDaily, out)
@@ -116,6 +120,7 @@ func diffProfileAt(prefix string, base, draft Profile, inHostOverride bool, out 
 	// Behavior
 	diffOptInt(prefix+"/behavior/activityRetentionSec", base.Behavior.ActivityRetentionSec, draft.Behavior.ActivityRetentionSec, out)
 	diffBoolPtr(prefix+"/behavior/offline", base.Behavior.Offline, draft.Behavior.Offline, out)
+	diffBoolPtr(prefix+"/behavior/agyLocalDb", base.Behavior.AgyLocalDb, draft.Behavior.AgyLocalDb, out)
 
 	// Pricing
 	diffBoolPtr(prefix+"/pricing/autoRefresh", base.Pricing.AutoRefresh, draft.Pricing.AutoRefresh, out)
@@ -372,10 +377,13 @@ func isEmptyProfile(p Profile) bool {
 		p.Thresholds != (ThresholdsSpec{}) {
 		return false
 	}
-	if p.Cost.Currency != "" || p.Cost.FXRateCNY != 0 || p.Cost.ShowDaily != nil || p.Cost.ShowWeekly != nil || p.Cost.Source != "" {
+	if p.Context.BudgetMode != "" {
 		return false
 	}
-	if p.Behavior.ActivityRetentionSec != nil || p.Behavior.Offline != nil {
+	if p.Cost.Enabled != nil || p.Cost.Currency != "" || p.Cost.FXRateCNY != 0 || p.Cost.ShowDaily != nil || p.Cost.ShowWeekly != nil || p.Cost.Source != "" {
+		return false
+	}
+	if p.Behavior.ActivityRetentionSec != nil || p.Behavior.Offline != nil || p.Behavior.AgyLocalDb != nil {
 		return false
 	}
 	if p.Pricing.AutoRefresh != nil || p.Pricing.RefreshHours != nil || len(p.Pricing.ChannelMultipliers) > 0 {

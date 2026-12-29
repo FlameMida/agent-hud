@@ -106,6 +106,10 @@ func (s *PreviewService) Preview(_ context.Context, req port.PreviewRequest) ([]
 		effProf.Preset = p.Preset
 		effProf.Layout.Rows = p.Layout.Rows
 		effProf.Layout.Narrow = p.Layout.Narrow
+		effProf.ProvenanceResolved = true
+		effProf.ExplicitWideRows = false
+		effProf.ExplicitNarrowRows = false
+		effProf.ExplicitHideSegments = false
 	}
 
 	// Apply explicit CLI theme override (supersedes hostOverrides.<host>.theme.name while keeping explicit color slots).
@@ -131,7 +135,7 @@ func (s *PreviewService) Preview(_ context.Context, req port.PreviewRequest) ([]
 		switch strings.ToLower(req.Icons) {
 		case "nerd", "unicode", "ascii":
 			effProf.Theme.Icons = strings.ToLower(req.Icons)
-			if effProf.Theme.Icons == "ascii" {
+			if effProf.Theme.Icons == "ascii" && effProf.Theme.Separator == "" {
 				effProf.Theme.Separator = " | "
 			}
 		default:
@@ -173,7 +177,11 @@ func (s *PreviewService) Preview(_ context.Context, req port.PreviewRequest) ([]
 		}
 		state.Custom = clonedCustom
 	}
+	reconcileStateContextPure(&state, state.Context, effProf, 0, effProf.AgyLocalDbEnabled())
 	ir := s.builder.Build(state, effProf, width)
+	if req.HeightBudget > 0 {
+		layout.ApplyVerticalBudgetWithCapacity(&ir, req.HeightBudget)
+	}
 	return targetEmitter.Emit(ir, effProf.EffectiveTheme(), width)
 }
 
@@ -208,19 +216,29 @@ func applyDraftProfile(base, draft config.Profile) config.Profile {
 }
 
 func sampleState(hostID string, width int) hud.CanonicalState {
+	modelID := "claude-opus-4-6"
 	modelName := "Opus 4.6"
 	provider := "anthropic"
+	effort := "high"
+	fastMode := false
 	hostVersion := ""
 	switch hostID {
 	case "agy":
-		modelName = "Gemini 4 Carbon"
+		modelID = "gemini-3-pro"
+		modelName = "Gemini 3 Pro"
 		provider = ""
+		effort = "xhigh"
 	case "pi":
+		modelID = "claude-sonnet-4-5"
 		modelName = "Sonnet 4.5"
 		provider = "anthropic"
+		effort = "high"
 	case "codex":
+		modelID = "gpt-5.4"
 		modelName = "GPT-5.4"
 		provider = "openai"
+		effort = "xhigh"
+		fastMode = true
 		hostVersion = "0.174.0"
 	}
 	quotas := []hud.QuotaBucket{
@@ -237,18 +255,19 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 			ResetText: "4d",
 		},
 	}
-	if hostID == "agy" {
+	switch hostID {
+	case "agy":
 		quotas = []hud.QuotaBucket{
 			{
 				ID:        "gemini-5h",
 				Label:     "gemini-5h",
-				Ratio:     hud.MetricRatio{UsedPct: 8, HasPct: true},
-				ResetText: "4h41m",
+				Ratio:     hud.MetricRatio{UsedPct: 62, HasPct: true},
+				ResetText: "1h47m",
 			},
 			{
 				ID:        "gemini-weekly",
 				Label:     "gemini-weekly",
-				Ratio:     hud.MetricRatio{UsedPct: 62, HasPct: true},
+				Ratio:     hud.MetricRatio{UsedPct: 75, HasPct: true},
 				ResetText: "4d",
 			},
 			{
@@ -264,64 +283,193 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 				ResetText: "5d",
 			},
 		}
+	case "pi":
+		quotas = []hud.QuotaBucket{
+			{
+				ID:        "5h",
+				Label:     "5h",
+				Ratio:     hud.MetricRatio{UsedPct: 34, HasPct: true},
+				ResetText: "2h45m",
+			},
+			{
+				ID:        "7d",
+				Label:     "7d",
+				Ratio:     hud.MetricRatio{UsedPct: 19, HasPct: true},
+				ResetText: "5d",
+			},
+		}
+	case "codex":
+		quotas = []hud.QuotaBucket{
+			{
+				ID:        "5h",
+				Label:     "5h",
+				Ratio:     hud.MetricRatio{UsedPct: 48, HasPct: true},
+				ResetText: "3h10m",
+			},
+			{
+				ID:        "7d",
+				Label:     "7d",
+				Ratio:     hud.MetricRatio{UsedPct: 55, HasPct: true},
+				ResetText: "2d4h",
+			},
+		}
 	}
 	speedSample := &hud.SpeedInfo{
 		CurrentTokSec:     68,
 		CurrentProvenance: hud.SpeedProvenanceMeasured,
 		SessionAvgTokSec:  54,
 		SampleCount:       4,
-		TTFTMs:            1200,
-		TTFTProvenance:    hud.SpeedProvenanceMeasured,
+		TTFTMs:            420,
+		TTFTProvenance:    hud.SpeedProvenanceEstimated,
 	}
 	switch hostID {
-	case "agy", "codex":
+	case "agy":
+		speedSample.CurrentTokSec = 92
+		speedSample.SessionAvgTokSec = 78
 		speedSample.TTFTMs = 0
 		speedSample.TTFTProvenance = hud.SpeedProvenanceUnavailable
-	case "claude":
-		speedSample.TTFTProvenance = hud.SpeedProvenanceEstimated
+	case "pi":
+		speedSample.CurrentTokSec = 74
+		speedSample.SessionAvgTokSec = 62
+		speedSample.TTFTMs = 310
+		speedSample.TTFTProvenance = hud.SpeedProvenanceMeasured
+	case "codex":
+		speedSample.CurrentTokSec = 84
+		speedSample.SessionAvgTokSec = 71
+		speedSample.TTFTMs = 0
+		speedSample.TTFTProvenance = hud.SpeedProvenanceUnavailable
 	}
+
+	envInfo := &hud.EnvInfo{
+		SandboxKnown: false,
+		SandboxOn:    false,
+		RuleFiles:    2,
+		HookCount:    1,
+	}
+	switch hostID {
+	case "agy":
+		envInfo.SandboxKnown = true
+		envInfo.SandboxOn = true
+	case "codex":
+		envInfo.SandboxKnown = true
+		envInfo.SandboxOn = false
+	}
+
+	var tools []hud.ToolChip
+	var activity *hud.ActivitySummary
+	var agents *hud.AgentCounts
+	var tasks *hud.TaskCounts
+	mcpInfo := &hud.MCPInfo{
+		ServerCount: 2,
+		ErrorCount:  0,
+	}
+	switch hostID {
+	case "agy":
+		tools = []hud.ToolChip{
+			{ID: "preview-read", Name: "read_file", Target: "builder.go", Running: true, DurationMs: 400, StartedAtUnixMs: previewNow.Add(-400 * time.Millisecond).UnixMilli(), Category: "tool"},
+		}
+		activity = &hud.ActivitySummary{ToolsCompleted: 6}
+		agents = &hud.AgentCounts{
+			Running: 2,
+			Total:   3,
+			Items: []hud.AgentItem{
+				{Role: "researcher", Running: true},
+				{Role: "reviewer", Running: true},
+				{Role: "planner", Running: false},
+			},
+		}
+		tasks = &hud.TaskCounts{Done: 3, Total: 5}
+		mcpInfo.UsedServers = []string{"codegraph", "blender"}
+		mcpInfo.ConfiguredServers = []string{"blender", "context7"}
+	case "claude":
+		tools = []hud.ToolChip{
+			{ID: "preview-bash", Name: "Bash", Target: "go test ./...", Running: true, DurationMs: 1200, StartedAtUnixMs: previewNow.Add(-1200 * time.Millisecond).UnixMilli(), Category: "tool"},
+		}
+		activity = &hud.ActivitySummary{ToolsCompleted: 4}
+		agents = &hud.AgentCounts{
+			Running: 2,
+			Total:   3,
+			Items: []hud.AgentItem{
+				{Role: "researcher", Running: true},
+				{Role: "reviewer", Running: true},
+				{Role: "planner", Running: false},
+			},
+		}
+		tasks = &hud.TaskCounts{Done: 3, Total: 5}
+		mcpInfo.UsedServers = []string{"context7", "blender"}
+		mcpInfo.ConfiguredServers = []string{"context7", "blender"}
+	case "pi":
+		tools = []hud.ToolChip{
+			{ID: "preview-edit", Name: "edit", Target: "presets.go", Running: true, DurationMs: 600, StartedAtUnixMs: previewNow.Add(-600 * time.Millisecond).UnixMilli(), Category: "tool"},
+			{ID: "preview-mcp-cg", Name: "mcp:codegraph", Running: true, StartedAtUnixMs: previewNow.Add(-300 * time.Millisecond).UnixMilli(), IsMCP: true, Category: "mcp"},
+		}
+		activity = &hud.ActivitySummary{ToolsCompleted: 5}
+		mcpInfo.UsedServers = []string{"codegraph"}
+		mcpInfo.ConfiguredServers = []string{"codegraph", "context7"}
+	case "codex":
+		// Codex sample has no active tool/agent/task row (matching final-hud-v8).
+		mcpInfo.ServerCount = 1
+		mcpInfo.UsedServers = []string{"blender"}
+		mcpInfo.ConfiguredServers = []string{"blender"}
+	}
+
+	var agyDBSample *hud.AgyDBTelemetry
+	if hostID == "agy" {
+		agyDBSample = &hud.AgyDBTelemetry{
+			Available:       true,
+			UsableGenCount:  1,
+			CtxUsed:         420_000,
+			CtxMax:          1_000_000,
+			LastModelName:   modelID,
+			LastModelFamily: hud.CanonicalModelFamily(modelID),
+		}
+	}
+
 	return hud.CanonicalState{
 		HostID:      hostID,
 		WidthBudget: width,
 		NowUnixMs:   previewNow.UnixMilli(),
 		Status: hud.AgentStatus{
-			State:     "working",
-			CycleMode: "PLAN",
-			VimMode:   "N",
+			State: "working",
 		},
 		Model: hud.ModelInfo{
+			ID:          modelID,
 			DisplayName: modelName,
 			Provider:    provider,
-			Effort:      "high",
+			Effort:      effort,
+			FastMode:    fastMode,
 		},
 		Context: hud.MetricRatio{
-			Used:     100_000,
-			Limit:    1_000_000,
-			HasLimit: true,
-			UsedPct:  10,
-			HasPct:   true,
+			Used:           420_000,
+			Limit:          1_000_000,
+			HasLimit:       true,
+			UsedPct:        42,
+			HasPct:         true,
+			LimitSource:    "host",
+			HasHostUsed:    true,
+			HostUsedPct:    42,
+			HasHostUsedPct: true,
 		},
+		AgyDB: agyDBSample,
 		Workspace: hud.WorkspaceInfo{
-			CWD:         "/Users/dev/workspace/platform/services/agent-hud",
-			ProjectDir:  "/Users/dev/workspace/platform/services/agent-hud",
+			CWD:         "/Users/dev/workspace/agent-hud",
+			ProjectDir:  "/Users/dev/workspace/agent-hud",
 			ProjectName: "agent-hud",
 			HomeDir:     "/Users/dev",
 		},
 		Git: &hud.GitInfo{
-			Branch:     "feat/hexagonal-ddd",
-			Staged:     2,
-			Modified:   3,
-			Ahead:      1,
-			AddedLines: 48,
-			DelLines:   12,
-			Dirty:      true,
+			Branch:   "feat/layout-v3",
+			Staged:   2,
+			Modified: 3,
+			Ahead:    1,
+			Dirty:    true,
 		},
 		Quotas: quotas,
 		Tokens: &hud.TokenStats{
 			Total:       142_500,
 			Input:       118_000,
 			Output:      24_500,
-			SpeedTokSec: 68,
+			SpeedTokSec: speedSample.CurrentTokSec,
 			CacheHot:    true,
 			CacheRatio:  &hud.MetricRatio{UsedPct: 88, HasPct: true},
 		},
@@ -335,45 +483,12 @@ func sampleState(hostID string, width int) hud.CanonicalState {
 			HasWeek:    true,
 		},
 		DurationSec: 840, // 14m
-		Tools: []hud.ToolChip{
-			{ID: "preview-bash", Name: "Bash", Target: "go test ./...", Running: true, DurationMs: 1200, StartedAtUnixMs: previewNow.Add(-1200 * time.Millisecond).UnixMilli(), Category: "tool"},
-			{ID: "preview-read", Name: "Read", Target: "builder.go", Running: false, Count: 4, CompletedAtUnixMs: previewNow.Add(-2 * time.Second).UnixMilli(), Category: "tool"},
-		},
-		Activity: &hud.ActivitySummary{
-			ToolsCompleted:  4,
-			AgentsCompleted: 1,
-		},
-		Agents: &hud.AgentCounts{
-			Running: 2,
-			Total:   3,
-			Roles:   []string{"researcher", "reviewer"},
-			Items: []hud.AgentItem{
-				{Role: "researcher", Running: true},
-				{Role: "reviewer", Running: true},
-				{Role: "planner", Running: false},
-			},
-		},
-		Tasks: &hud.TaskCounts{
-			Done:  3,
-			Total: 5,
-			Items: []hud.TaskItem{
-				{Text: "Design hexagonal ports", Done: true},
-				{Text: "Implement JSONC patcher", Done: true},
-				{Text: "Verify 5-language catalog", Done: true},
-				{Text: "Build Config Studio TUI", Done: false},
-				{Text: "Wire CLI entrypoints", Done: false},
-			},
-		},
-		MCP: &hud.MCPInfo{
-			ServerCount: 3,
-			ErrorCount:  0,
-		},
-		Env: &hud.EnvInfo{
-			SandboxKnown: true,
-			SandboxOn:    true,
-			RuleFiles:    2,
-			HookCount:    1,
-		},
+		Tools:       tools,
+		Activity:    activity,
+		Agents:      agents,
+		Tasks:       tasks,
+		MCP:         mcpInfo,
+		Env:         envInfo,
 		Memory: &hud.MetricRatio{
 			Used:     10_000,
 			Limit:    16_000,

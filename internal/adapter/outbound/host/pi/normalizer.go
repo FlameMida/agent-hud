@@ -12,18 +12,23 @@ import (
 
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
 	"github.com/FlameMida/agent-hud/internal/domain/layout"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 const defaultWidth = 120
 
 // Normalizer adapts Pi session payloads and allowlisted rate-limit headers into CanonicalState.
 type Normalizer struct {
-	nowFn func() time.Time
+	nowFn           func() time.Time
+	compactionCache *SettingsCompactionCache
 }
 
 // NewNormalizer creates a Pi host normalizer.
 func NewNormalizer() *Normalizer {
-	return &Normalizer{nowFn: time.Now}
+	return &Normalizer{
+		nowFn:           time.Now,
+		compactionCache: NewSettingsCompactionCache(),
+	}
 }
 
 // ID returns the canonical host identifier.
@@ -106,6 +111,7 @@ type payload struct {
 	Usage *struct {
 		InputTokens      int64    `json:"input_tokens"`
 		OutputTokens     int64    `json:"output_tokens"`
+		ReasoningTokens  int64    `json:"reasoning_tokens"`
 		CacheReadTokens  int64    `json:"cache_read_tokens"`
 		CacheWriteTokens int64    `json:"cache_write_tokens"`
 		TotalTokens      int64    `json:"total_tokens"`
@@ -136,8 +142,10 @@ type payload struct {
 	} `json:"activity"`
 
 	MCP *struct {
-		ServerCount int `json:"server_count"`
-		ErrorCount  int `json:"error_count"`
+		ServerCount int      `json:"server_count"`
+		ErrorCount  int      `json:"error_count"`
+		ServerNames []string `json:"server_names"`
+		UsedServers []string `json:"used_servers"`
 	} `json:"mcp"`
 
 	RateLimitStatus       int               `json:"rate_limit_status"`
@@ -145,9 +153,32 @@ type payload struct {
 	RateLimitObservedAtMs int64             `json:"rate_limit_observed_at_ms"`
 	GatewayHost           string            `json:"gateway_host"`
 
-	Speed       *piSpeedPayload                `json:"speed"`
-	ModelUsage  map[string]piModelUsagePayload `json:"model_usage"`
-	BranchProof *hud.PiBranchProof             `json:"branch_proof"`
+	Speed                  *piSpeedPayload                `json:"speed"`
+	ModelUsage             map[string]piModelUsagePayload `json:"model_usage"`
+	ModelUsageIncomplete   bool                           `json:"model_usage_incomplete"`
+	SanitizedIdentifiers   bool                           `json:"sanitized_identifiers"`
+	BranchProof            *hud.PiBranchProof             `json:"branch_proof"`
+	UsageAccountingVersion int                            `json:"usage_accounting_version"`
+	PiMigration            *piMigrationPayload            `json:"pi_migration"`
+}
+
+type piMigrationPaidPayload struct {
+	H string   `json:"h"`
+	M bool     `json:"m"`
+	V *[]int64 `json:"v,omitempty"`
+}
+
+type piMigrationEntryPayload struct {
+	V2   *[]int64                `json:"v2,omitempty"`
+	V0   *[]int64                `json:"v0,omitempty"`
+	Paid *piMigrationPaidPayload `json:"paid,omitempty"`
+}
+
+type piMigrationPayload struct {
+	BaseLeafSameAsCurrent bool                               `json:"base_leaf_same_as_current,omitempty"`
+	Incomplete            bool                               `json:"incomplete,omitempty"`
+	BudgetExceeded        bool                               `json:"budget_exceeded,omitempty"`
+	Entries               map[string]piMigrationEntryPayload `json:"entries,omitempty"`
 }
 
 type piSpeedPayload struct {
@@ -215,6 +246,17 @@ func maxInt64(a, b int64) int64 {
 
 // Normalize translates Pi JSON payload and allowlisted rate-limit headers into CanonicalState.
 func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.CanonicalState, error) {
+	return n.normalize(rawStdin, env, true)
+}
+
+// NormalizeDiskless translates Pi JSON payload strictly in memory without reading global Pi settings.json.
+func (n *Normalizer) NormalizeDiskless(rawStdin []byte, env map[string]string) (hud.CanonicalState, error) {
+	return n.normalize(rawStdin, env, false)
+}
+
+var _ port.DisklessNormalizer = (*Normalizer)(nil)
+
+func (n *Normalizer) normalize(rawStdin []byte, env map[string]string, allowDisk bool) (hud.CanonicalState, error) {
 	nowFn := n.nowFn
 	if nowFn == nil {
 		nowFn = time.Now
@@ -270,14 +312,24 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		}
 	}
 
+	sanitizeModel := func(raw, kind string) string {
+		if p.SanitizedIdentifiers {
+			return layout.EnsureInternalModelSanitized(raw, kind)
+		}
+		return layout.SanitizeExternalModelIdentifier(raw, kind)
+	}
+
 	// Model
+	var rawModelID, rawModelProvider string
 	if p.Model != nil {
+		rawModelID = strings.TrimSpace(p.Model.ID)
+		rawModelProvider = strings.TrimSpace(p.Model.Provider)
 		displayName := strings.TrimSpace(p.Model.DisplayName)
 		if displayName == "" {
 			displayName = strings.TrimSpace(p.Model.Name)
 		}
 		if displayName == "" {
-			displayName = strings.TrimSpace(p.Model.ID)
+			displayName = rawModelID
 		}
 		effort := strings.TrimSpace(p.Model.Effort)
 		if effort == "" {
@@ -287,14 +339,18 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 			effort = ""
 		}
 		state.Model = hud.ModelInfo{
-			ID:          strings.TrimSpace(p.Model.ID),
-			DisplayName: displayName,
-			Provider:    strings.TrimSpace(p.Model.Provider),
-			Effort:      effort,
-			Thinking:    strings.TrimSpace(p.Model.ThinkingLevel),
+			ID:          sanitizeModel(rawModelID, "model"),
+			DisplayName: sanitizeModel(displayName, "model"),
+			Provider:    sanitizeModel(rawModelProvider, "provider"),
+			Effort:      layout.RedactText(effort),
+			Thinking:    layout.RedactText(strings.TrimSpace(p.Model.ThinkingLevel)),
 			FastMode:    p.Model.FastMode,
-			RouteTag:    strings.TrimSpace(p.Model.RouteTag),
+			RouteTag:    layout.RedactText(strings.TrimSpace(p.Model.RouteTag)),
 		}
+	}
+
+	if allowDisk && env != nil && n.compactionCache != nil {
+		state.HostContextHints = n.compactionCache.Lookup(env, rawModelProvider, rawModelID)
 	}
 
 	if env != nil {
@@ -305,7 +361,7 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		state.GatewayHost = gw
 	}
 
-	// Context window (tolerate null tokens/percent right after compaction).
+	// Context window (tolerate null tokens/percent right after compaction; NEVER back-calc used from pct * limit).
 	if p.Context != nil {
 		var used int64
 		var hasUsed bool
@@ -314,63 +370,70 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 			hasUsed = true
 		}
 		limit := p.Context.MaxTokens
-		var usedPct float64
-		var hasPct bool
+		var usedPct, hostUsedPct float64
+		var hasPct, hasHostUsedPct bool
 		pctSource := ""
-		if p.Context.UsedPercentage != nil {
+		if p.Context.UsedPercentage != nil && !math.IsNaN(*p.Context.UsedPercentage) && !math.IsInf(*p.Context.UsedPercentage, 0) {
 			usedPct = clampPct(*p.Context.UsedPercentage)
+			hostUsedPct = usedPct
 			hasPct = true
+			hasHostUsedPct = true
 			pctSource = "host"
 		} else if limit > 0 && hasUsed {
 			usedPct = clampPct(float64(used) * 100.0 / float64(limit))
 			hasPct = true
 			pctSource = "derived"
 		}
-		if !hasUsed && hasPct && limit > 0 {
-			used = int64(math.Round(usedPct / 100.0 * float64(limit)))
-			hasUsed = true
-		}
-		usedUnknown := !hasUsed && !hasPct && limit > 0
+		usedUnknown := !hasUsed && (hasPct || limit > 0)
 		limitSource := ""
 		if limit > 0 {
 			limitSource = "host"
 		}
 		state.Context = hud.MetricRatio{
-			Used:        used,
-			Limit:       limit,
-			HasLimit:    limit > 0,
-			UsedPct:     usedPct,
-			HasPct:      hasPct,
-			UsedUnknown: usedUnknown,
-			Unit:        "tokens",
-			LimitSource: limitSource,
-			PctSource:   pctSource,
+			Used:           used,
+			Limit:          limit,
+			HasLimit:       limit > 0,
+			UsedPct:        usedPct,
+			HasPct:         hasPct,
+			UsedUnknown:    usedUnknown,
+			Unit:           "tokens",
+			LimitSource:    limitSource,
+			PctSource:      pctSource,
+			HostUsedPct:    hostUsedPct,
+			HasHostUsedPct: hasHostUsedPct,
+			HasHostUsed:    hasUsed,
 		}
 	}
 
-	// Usage: tokens, cache ratio, speed, and cost
+	// Usage: coherent Layer 1 tokens (normalizing undersized total_tokens upward, preserving write-only cache & reasoning), cache ratio, speed, and cost.
 	if p.Usage != nil {
-		total := p.Usage.TotalTokens
-		if total == 0 {
-			total = p.Usage.InputTokens + p.Usage.OutputTokens
-		}
-		if total > 0 || p.Usage.InputTokens > 0 || p.Usage.OutputTokens > 0 || p.Usage.SpeedTokSec > 0 || p.Usage.CacheReadTokens > 0 {
+		uncached := maxInt64(0, p.Usage.InputTokens)
+		out := maxInt64(0, p.Usage.OutputTokens)
+		cr := maxInt64(0, p.Usage.CacheReadTokens)
+		cw := maxInt64(0, p.Usage.CacheWriteTokens)
+		reasoning := maxInt64(0, p.Usage.ReasoningTokens)
+		inTotal := uncached + cr + cw
+		dimSum := inTotal + out
+		total := maxInt64(maxInt64(0, p.Usage.TotalTokens), dimSum)
+		if total > 0 || cr > 0 || cw > 0 || reasoning > 0 || p.Usage.SpeedTokSec > 0 {
 			ts := &hud.TokenStats{
-				Total:       total,
-				Input:       p.Usage.InputTokens,
-				Output:      p.Usage.OutputTokens,
-				CacheRead:   p.Usage.CacheReadTokens,
-				CacheWrite:  p.Usage.CacheWriteTokens,
-				TurnDelta:   p.Usage.TurnDelta,
-				SpeedTokSec: p.Usage.SpeedTokSec,
+				Total:            total,
+				UncachedInput:    uncached,
+				HasUncachedInput: true,
+				Input:            inTotal,
+				Output:           out,
+				CacheRead:        cr,
+				CacheWrite:       cw,
+				Reasoning:        reasoning,
+				TurnDelta:        p.Usage.TurnDelta,
+				SpeedTokSec:      p.Usage.SpeedTokSec,
 			}
-			denom := p.Usage.InputTokens + p.Usage.CacheReadTokens + p.Usage.CacheWriteTokens
-			if denom > 0 && p.Usage.CacheReadTokens > 0 {
-				pct := clampPct(float64(p.Usage.CacheReadTokens) * 100.0 / float64(denom))
+			if inTotal > 0 && cr > 0 {
+				pct := clampPct(float64(cr) * 100.0 / float64(inTotal))
 				ts.CacheHot = true
 				ts.CacheRatio = &hud.MetricRatio{
-					Used:     p.Usage.CacheReadTokens,
-					Limit:    denom,
+					Used:     cr,
+					Limit:    inTotal,
 					HasLimit: false,
 					UsedPct:  pct,
 					HasPct:   true,
@@ -428,10 +491,11 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 	}
 
 	// 10-dimensional dual-bucket per-model usage from Pi's refreshUsageFromBranch.
+	state.ModelUsageIncomplete = p.ModelUsageIncomplete
 	if len(p.ModelUsage) > 0 {
 		mu := make(map[string]hud.ModelTokenUsage, len(p.ModelUsage))
 		for rawModel, entry := range p.ModelUsage {
-			m := strings.TrimSpace(rawModel)
+			m := sanitizeModel(strings.TrimSpace(rawModel), "model")
 			if m == "" {
 				continue
 			}
@@ -445,7 +509,11 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 				LongContext: lcVec,
 			}
 			if !combined.IsZero() {
-				mu[m] = combined
+				if prev, ok := mu[m]; ok {
+					mu[m] = prev.Add(combined)
+				} else {
+					mu[m] = combined
+				}
 			}
 		}
 		if len(mu) > 0 {
@@ -460,6 +528,14 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 			bp.RecentAncestorIDs = append([]string(nil), p.BranchProof.RecentAncestorIDs...)
 		}
 		state.BranchProof = &bp
+	}
+
+	// Pi v2 accounting version & compact pi_migration evidence.
+	if p.UsageAccountingVersion > 0 {
+		state.PiUsageAccountingVersion = p.UsageAccountingVersion
+	}
+	if p.PiMigration != nil {
+		state.PiMigration = decodePiMigrationPayload(p.PiMigration)
 	}
 
 	// Duration
@@ -491,8 +567,12 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 					cat = "tool"
 				}
 			}
+			sanitizeToolID := layout.SanitizeExternalToolCallID
+			if p.SanitizedIdentifiers {
+				sanitizeToolID = layout.EnsureInternalToolCallIDSanitized
+			}
 			state.Tools = append(state.Tools, hud.ToolChip{
-				ID:                strings.TrimSpace(t.ID),
+				ID:                sanitizeToolID(t.ID),
 				Name:              layout.RedactSensitive(name),
 				Target:            layout.RedactSensitive(t.Target),
 				Running:           t.Running,
@@ -517,11 +597,21 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		}
 	}
 
-	// MCP (host-authoritative read-only count from pi.getMcpServers())
-	if p.MCP != nil && (p.MCP.ServerCount > 0 || p.MCP.ErrorCount > 0) {
-		state.MCP = &hud.MCPInfo{
-			ServerCount: p.MCP.ServerCount,
-			ErrorCount:  p.MCP.ErrorCount,
+	// MCP (host-authoritative read-only servers/names/used list from pi.getMcpServers() & tool lifecycle)
+	if p.MCP != nil {
+		cfgNames := sanitizePiMCPServerNames(p.MCP.ServerNames)
+		usedNames := sanitizePiMCPServerNames(p.MCP.UsedServers)
+		if p.MCP.ServerCount > 0 || p.MCP.ErrorCount > 0 || len(cfgNames) > 0 || len(usedNames) > 0 {
+			srvCount := p.MCP.ServerCount
+			if srvCount == 0 && len(cfgNames) > 0 {
+				srvCount = len(cfgNames)
+			}
+			state.MCP = &hud.MCPInfo{
+				ServerCount:       srvCount,
+				ErrorCount:        p.MCP.ErrorCount,
+				ConfiguredServers: cfgNames,
+				UsedServers:       usedNames,
+			}
 		}
 	}
 
@@ -865,4 +955,133 @@ func shortVimMode(m string) string {
 	default:
 		return strings.TrimSpace(m)
 	}
+}
+
+func isLowerHexLen(s string, wantLen int) bool {
+	if len(s) != wantLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func decode10IntTuple(ptr *[]int64) (hud.ModelTokenUsage, bool) {
+	if ptr == nil || len(*ptr) != 10 {
+		return hud.ModelTokenUsage{}, false
+	}
+	t := *ptr
+	for i := 0; i < 10; i++ {
+		if t[i] < 0 {
+			return hud.ModelTokenUsage{}, false
+		}
+	}
+	return hud.ModelTokenUsage{
+		Normal: hud.TokenPricingVector{
+			UncachedInput: t[0],
+			Output:        t[1],
+			CacheRead:     t[2],
+			CacheWrite5m:  t[3],
+			CacheWrite1h:  t[4],
+		},
+		LongContext: hud.TokenPricingVector{
+			UncachedInput: t[5],
+			Output:        t[6],
+			CacheRead:     t[7],
+			CacheWrite5m:  t[8],
+			CacheWrite1h:  t[9],
+		},
+	}, true
+}
+
+func decodePiMigrationPayload(p *piMigrationPayload) *hud.PiMigrationEvidence {
+	ev := &hud.PiMigrationEvidence{
+		BaseLeafSameAsCurrent: p.BaseLeafSameAsCurrent,
+		Incomplete:            p.Incomplete,
+		BudgetExceeded:        p.BudgetExceeded,
+	}
+	if len(p.Entries) == 0 {
+		return ev
+	}
+	entries := make(map[string]hud.PiMigrationEntry, len(p.Entries))
+	for rawKH, rawEnt := range p.Entries {
+		kh := strings.ToLower(strings.TrimSpace(rawKH))
+		if !isLowerHexLen(kh, 24) {
+			ev.Incomplete = true
+			continue
+		}
+		var ent hud.PiMigrationEntry
+		if rawEnt.V2 != nil {
+			u, ok := decode10IntTuple(rawEnt.V2)
+			if !ok {
+				ev.Incomplete = true
+				continue
+			}
+			ent.V2Base = u
+		}
+		if rawEnt.V0 != nil {
+			u, ok := decode10IntTuple(rawEnt.V0)
+			if !ok {
+				ev.Incomplete = true
+				continue
+			}
+			ent.LegacyV0 = u
+			ent.HasExplicitLegacyV0 = true
+		} else {
+			ent.LegacyV0 = ent.V2Base
+		}
+		if rawEnt.Paid != nil {
+			h := strings.ToLower(strings.TrimSpace(rawEnt.Paid.H))
+			if !isLowerHexLen(h, 16) {
+				ev.Incomplete = true
+				continue
+			}
+			paid := &hud.PiPaidPrefixResolution{
+				TargetLegacyV0Hash: h,
+				Matched:            rawEnt.Paid.M,
+			}
+			if rawEnt.Paid.M {
+				u, ok := decode10IntTuple(rawEnt.Paid.V)
+				if !ok {
+					ev.Incomplete = true
+					continue
+				}
+				paid.PaidV2 = u
+			}
+			ent.PaidPrefix = paid
+		}
+		entries[kh] = ent
+	}
+	if len(entries) > 0 {
+		ev.EntriesByKeyHash = entries
+	}
+	return ev
+}
+
+func sanitizePiMCPServerNames(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	const maxNames = 16
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, min(len(raw), maxNames))
+	for _, item := range raw {
+		s := layout.RedactMCPServerName(item)
+		if s == "" || strings.EqualFold(s, "agent-hud") {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+		if len(out) >= maxNames {
+			break
+		}
+	}
+	return out
 }

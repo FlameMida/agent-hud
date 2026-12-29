@@ -163,14 +163,17 @@ func TestCodexMissingOptionalFieldsAndMalformedJSON(t *testing.T) {
 		t.Fatalf("corrupt fallback = %+v", corrupt)
 	}
 
-	// Missing used_tokens with used_percentage + context_window_size MUST back-compute Used (no "20% (0/200k)").
+	// Missing used_tokens with used_percentage + context_window_size MUST NOT back-compute Used;
+	// keep Used=0/UsedUnknown=true while preserving raw HostUsedPct=20.
 	pctOnly, _ := norm.Normalize([]byte(`{
 		"thread": {
 			"usage": { "context": { "context_window_size": 200000, "used_percentage": 20 } }
 		}
 	}`), nil)
-	if pctOnly.Context.Used != 40000 || !pctOnly.Context.HasLimit || !pctOnly.Context.HasPct {
-		t.Fatalf("expected back-computed Used=40000, got %+v", pctOnly.Context)
+	if pctOnly.Context.Used != 0 || pctOnly.Context.HasHostUsed || !pctOnly.Context.UsedUnknown ||
+		!pctOnly.Context.HasLimit || !pctOnly.Context.HasPct || pctOnly.Context.UsedPct != 20 ||
+		!pctOnly.Context.HasHostUsedPct || pctOnly.Context.HostUsedPct != 20 {
+		t.Fatalf("expected pct-only context without back-computed Used, got %+v", pctOnly.Context)
 	}
 
 	// Negative used_tokens MUST NOT set HasPct=true with 0%.

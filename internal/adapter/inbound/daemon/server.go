@@ -491,18 +491,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, triggerShutdown 
 				Version:      s.cfg.Version,
 				PID:          os.Getpid(),
 				InstanceID:   s.instanceID,
-				Capabilities: []string{"render", "ping", "shutdown"},
-			}
-			if s.cfg.CostState != nil && strings.TrimSpace(req.SessionID) != "" {
-				host := strings.TrimSpace(req.Host)
-				if host == "" {
-					host = "pi"
-				}
-				if cs, ok := s.cfg.CostState.Load(host, strings.TrimSpace(req.SessionID)); ok {
-					helloResp.SessionStateRevision = cs.StateRevision
-					helloResp.SessionSourceGen = cs.SourceGen
-					helloResp.SessionLeafEntryID = cs.LastLeafEntryID
-				}
+				Capabilities: []string{"render", "ping", "shutdown", "pi_usage_v2"},
 			}
 			if wErr := writeJSON(helloResp); wErr != nil {
 				return
@@ -648,10 +637,14 @@ func (s *Server) executeRender(ctx context.Context, req Request) RenderResponse 
 		out = res.Output
 		resp.HudNormalHeight = res.HudNormalHeight
 		resp.HudHasNotice = res.HudHasNotice
+		resp.HudLineRoles = res.HudLineRoles
 		resp.NextActivityExpiryUnixMs = res.NextActivityExpiryUnixMs
 		resp.SessionStateRevision = res.SessionStateRevision
 		resp.SessionSourceGen = res.SessionSourceGen
 		resp.SessionLeafEntryID = res.SessionLeafEntryID
+		resp.SessionRevisionResyncNeeded = res.SessionRevisionResyncNeeded
+		resp.SessionMigrationPrefixTargets = res.SessionMigrationPrefixTargets
+		resp.SessionAccountingVersion = res.SessionAccountingVersion
 		err = rErr
 	} else {
 		out, err = s.cfg.Render.Render(renderCtx, renderReq)
@@ -669,11 +662,12 @@ func (s *Server) executeRender(ctx context.Context, req Request) RenderResponse 
 }
 
 var allowedDaemonEnvKeys = map[string]struct{}{
-	"NO_COLOR":    {},
-	"TERM":        {},
-	"HOME":        {},
-	"USERPROFILE": {},
-	"LINES":       {},
+	"NO_COLOR":            {},
+	"TERM":                {},
+	"HOME":                {},
+	"USERPROFILE":         {},
+	"LINES":               {},
+	"PI_CODING_AGENT_DIR": {},
 }
 
 func mergeAllowlistedEnv(base, overlay map[string]string) map[string]string {

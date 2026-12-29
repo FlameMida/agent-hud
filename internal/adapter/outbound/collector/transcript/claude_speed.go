@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/domain/layout"
 )
 
 const longContextThresholdTokens int64 = 200_000
@@ -112,6 +113,7 @@ func (cs *CursorState) applyClaudeAPIRequest(rec *rawTranscriptLine, tsMs int64)
 		id = strings.TrimSpace(rec.UUID)
 	}
 	if id != "" {
+		id = layout.EncodeCorrelationID(id)
 		if _, exists := ct.APIRequests[id]; !exists {
 			ct.APIRequestOrder = append(ct.APIRequestOrder, id)
 		}
@@ -205,15 +207,16 @@ func collectClaudeAliasIDs(rec *rawTranscriptLine) []string {
 		if id == "" {
 			continue
 		}
+		enc := layout.EncodeCorrelationID(id)
 		dup := false
 		for _, prev := range ids {
-			if prev == id {
+			if prev == enc {
 				dup = true
 				break
 			}
 		}
 		if !dup {
-			ids = append(ids, id)
+			ids = append(ids, enc)
 		}
 	}
 	return ids

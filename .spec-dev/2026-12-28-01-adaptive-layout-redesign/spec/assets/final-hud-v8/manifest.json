@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "source": {
+    "screen_file": "final-hud-v8.html",
+    "screen_sha256": "8278d758d84df5c61f2462727f1028d2ea3abb20399df1213b378a8635e9a795",
+    "render_sha256": "8278d758d84df5c61f2462727f1028d2ea3abb20399df1213b378a8635e9a795"
+  },
+  "files": [
+    {
+      "path": "index.html",
+      "sha256": "97a80dd37532be32c59e865c5314d802b2075ff14291c4f4a0f9dbc6323e2c70"
+    }
+  ],
+  "runtime_review_required": true,
+  "approval": "not_recorded"
+}

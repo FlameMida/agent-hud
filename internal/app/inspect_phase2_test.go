@@ -63,11 +63,11 @@ func TestInspectZeroDiskWritesParityWithRenderAndZeroSensitiveLeakage(t *testing
 	// including two distinct model keys that contain secrets (must NOT collide during internal pricing!).
 	cfgContent := `{
   "preset": "full",
-  "cost": {"source": "catalog"},
+  "cost": {"enabled": true, "source": "catalog"},
   "pricing": {
     "overrides": {
       "claude-sonnet-4-20250514": {"input": 3.0, "output": 15.0},
-      "custom/relay-model?token=sk-livekey999999": {"input": 10.0, "output": 20.0},
+      "custom/relay-model?token=sk-livekey999999": {"input": 10.0, "output": 20.0, "contextWindow": 512000},
       "custom/relay-model?token=sk-otherkey888888": {"input": 100.0, "output": 200.0}
     }
   }
@@ -361,6 +361,8 @@ func TestInspectZeroDiskWritesParityWithRenderAndZeroSensitiveLeakage(t *testing
 			CWD:            workDir,
 			State: hud.CanonicalState{
 				HostID:    "pi",
+				Model:     hud.ModelInfo{ID: "custom/relay-model?token=sk-livekey999999"},
+				Context:   hud.MetricRatio{Used: 128_000},
 				Workspace: hud.WorkspaceInfo{CWD: workDir, SessionID: "sess-collision-check"},
 				ModelUsage: map[string]hud.ModelTokenUsage{
 					// Two distinct override keys that BOTH redact to "custom/relay-model?token=***":
@@ -390,6 +392,10 @@ func TestInspectZeroDiskWritesParityWithRenderAndZeroSensitiveLeakage(t *testing
 		}
 		if repColl.State.Cost == nil || math.Abs(repColl.State.Cost.SessionUSD-110.0) > 1e-4 {
 			t.Fatalf("expected uncollided internal pricing $110.00, got %+v", repColl.State.Cost)
+		}
+		// Verify sensitive model ContextWindow override hit (R12-02) alongside $110 uncollided pricing!
+		if repColl.State.Context.Limit != 512_000 || repColl.State.Context.LimitSource != "override" {
+			t.Fatalf("expected sensitive model ContextWindow override 512000, got %+v", repColl.State.Context)
 		}
 		// External JSON DTO MUST NOT contain either raw secret key, yet preserves both display entries!
 		b, _ := json.Marshal(repColl)

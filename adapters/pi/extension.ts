@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { resolveAgentHudBinary } from "./binary.ts";
 import { DaemonClient, type DaemonClientOptions, type DaemonClientStatus, type RenderResult } from "./client.ts";
 import {
@@ -29,6 +30,13 @@ export interface ExtensionClientLike {
     sessionSourceGen: number;
     sessionLeafEntryId: string;
   } | null;
+  recordSessionRevision?(
+    sessionId: string,
+    stateRevision: number,
+    sourceGen: number,
+    leafEntryId: string,
+    authoritative?: boolean,
+  ): void;
   isConnected(): boolean;
   getStatus(): DaemonClientStatus;
 }
@@ -184,6 +192,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
     let cachedSurface: SurfaceMode | null = null;
     let cachedHudNormalHeight: number | undefined = undefined;
     let cachedHudHasNotice = false;
+    let cachedHudLineRoles: string[] | undefined = undefined;
 
     let lastWidth =
       process.stdout?.isTTY && typeof process.stdout.columns === "number" && process.stdout.columns > 0
@@ -203,6 +212,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
     let hasSettledRender = false;
     let hasValidEmptyFrame = false;
     let sessionGeneration = 0;
+    let lastResyncKey = "";
     let uninstalling = false;
 
     function detectTerminalHeight(): number {
@@ -241,6 +251,39 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
       return { hasVisible: true, line: parts.join(" · ") };
     }
 
+    function verticalDropRank(role: string, idx: number): number {
+      switch (role) {
+        case "activity":
+          return 1;
+        case "secondary_quota":
+          return 2;
+        case "primary_quota":
+          return 3;
+        case "bottom":
+          return 4;
+        case "metrics":
+          return 5;
+        case "identity":
+          return 6;
+        default:
+          return idx === 0 ? 6 : 1;
+      }
+    }
+
+    function dropLowestPriorityEntry(entries: Array<{ line: string; role: string }>): void {
+      if (entries.length <= 1) return;
+      let dropIdx = entries.length - 1;
+      let minRank = verticalDropRank(entries[dropIdx]!.role, dropIdx);
+      for (let i = entries.length - 2; i >= 0; i--) {
+        const rank = verticalDropRank(entries[i]!.role, i);
+        if (rank < minRank) {
+          minRank = rank;
+          dropIdx = i;
+        }
+      }
+      entries.splice(dropIdx, 1);
+    }
+
     function capCachedLinesForSync(lines: string[], height: number, curSurface: SurfaceMode, extRows: number): string[] {
       if (lines.length === 0) return [];
       let syncTargetMax = Number.POSITIVE_INFINITY;
@@ -272,28 +315,70 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
         return [];
       }
 
-      const work = [...lines];
+      const hasRoles = Array.isArray(cachedHudLineRoles) && cachedHudLineRoles.length === lines.length;
+      const entries = lines.map((line, i) => ({
+        line,
+        role: hasRoles ? (cachedHudLineRoles![i] ?? "") : "",
+      }));
+      const isBlank = (e: { line: string; role: string }) =>
+        hasRoles ? e.role === "blank" : !hasVisibleText(e.line);
+
       // 1. Strip leading paddingTop blank lines first.
-      while (work.length > syncHudCap && work.length > 0 && !hasVisibleText(work[0]!)) {
-        work.shift();
+      while (entries.length > syncHudCap && entries.length > 0 && isBlank(entries[0]!)) {
+        entries.shift();
       }
       // 2. Strip internal rowGap blank lines next.
-      for (let i = work.length - 1; i >= 0 && work.length > syncHudCap; i--) {
-        if (!hasVisibleText(work[i]!)) {
-          work.splice(i, 1);
+      for (let i = entries.length - 1; i >= 0 && entries.length > syncHudCap; i--) {
+        if (isBlank(entries[i]!)) {
+          entries.splice(i, 1);
         }
       }
-      if (work.length <= syncHudCap) {
-        return work;
+      if (entries.length <= syncHudCap) {
+        return entries.map((e) => e.line);
       }
-      // 3. Truncate body rows while keeping trailing Notice when syncHudCap >= 2 && cachedHudHasNotice.
+
+      // 3. Legacy daemon compatibility path when hudLineRoles is omitted.
+      if (!hasRoles) {
+        if (syncHudCap === 1) {
+          return [entries[0]!.line];
+        }
+        if (syncHudCap >= 2 && cachedHudHasNotice && entries.length >= 2) {
+          return [...entries.slice(0, syncHudCap - 1).map((e) => e.line), entries[entries.length - 1]!.line];
+        }
+        return entries.slice(0, syncHudCap).map((e) => e.line);
+      }
+
+      // 4. Semantic priority-aware vertical budget matching Go layout.ApplyVerticalBudgetWithCapacity:
+      //    activity -> secondary_quota -> primary_quota -> bottom -> metrics (identity survives last).
+      let noticeEntry: { line: string; role: string } | undefined;
+      const body: Array<{ line: string; role: string }> = [];
+      for (const e of entries) {
+        if (e.role === "notice") {
+          noticeEntry = e;
+        } else if (e.role !== "blank") {
+          body.push(e);
+        }
+      }
+
       if (syncHudCap === 1) {
-        return [work[0]!];
+        if (body.length > 0) {
+          while (body.length > 1) {
+            dropLowestPriorityEntry(body);
+          }
+          return [body[0]!.line];
+        }
+        return noticeEntry ? [noticeEntry.line] : [];
       }
-      if (syncHudCap >= 2 && cachedHudHasNotice && work.length >= 2) {
-        return [...work.slice(0, syncHudCap - 1), work[work.length - 1]!];
+
+      const bodyCap = noticeEntry ? syncHudCap - 1 : syncHudCap;
+      while (body.length > bodyCap && body.length > 1) {
+        dropLowestPriorityEntry(body);
       }
-      return work.slice(0, syncHudCap);
+      const out = body.map((e) => e.line);
+      if (noticeEntry) {
+        out.push(noticeEntry.line);
+      }
+      return out;
     }
 
     function clearTimer(): void {
@@ -382,6 +467,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
       const reqGen = sessionGeneration;
       const reqLayoutGen = layoutGeneration;
       const reqSurface = surface;
+      const reqSessionId = state.sessionId;
       const reqWidth = lastWidth > 0 ? lastWidth : 120;
       const reqHeight = detectTerminalHeight();
       const extStatus = extractVisibleExtensionStatus(activeFooterData);
@@ -389,7 +475,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
       lastSurface = reqSurface;
       lastHasExtStatus = extStatus.hasVisible;
 
-      const helloRev = c.getLastSessionRevision?.(state.sessionId);
+      const helloRev = c.getLastSessionRevision?.(reqSessionId);
       if (helloRev) {
         state.syncDaemonSessionRevision(
           helloRev.sessionStateRevision,
@@ -404,19 +490,63 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
         terminalHeight: reqHeight,
         hasExtensionStatus: extStatus.hasVisible,
       });
+      if (payload === null) {
+        // Fail-closed Stage 4 envelope overflow: zero IPC transmit, zero retry loop; fall back cleanly to modelLabel.
+        initialRenderPending = false;
+        hasSettledRender = true;
+        hasValidEmptyFrame = false;
+        inFlight = false;
+        activeTui?.requestRender?.();
+        return;
+      }
 
       let supersededByLayoutGen = false;
       try {
         const res = await c.render({
-          sessionId: state.sessionId,
+          sessionId: reqSessionId,
           width: reqWidth,
           cwd: state.cwd,
           payload,
           gatewayHost: state.gatewayHost || undefined,
         });
-        // Drop late responses from a previous session, stale layout quad generation, reload, or /agent-hud off.
-        if (uninstalling || reqGen !== sessionGeneration || !isTuiActive || surface === "off") {
+        // Drop late responses from a previous session, stale generation, reload, or /agent-hud off
+        // BEFORE updating either DaemonClient or PiSessionState revision caches!
+        if (
+          uninstalling ||
+          reqGen !== sessionGeneration ||
+          !isTuiActive ||
+          surface === "off" ||
+          state.sessionId !== reqSessionId
+        ) {
           return;
+        }
+        if (res && res.ok) {
+          const auth = Boolean(res.sessionRevisionResyncNeeded);
+          const rev = typeof res.sessionStateRevision === "number" ? res.sessionStateRevision : 0;
+          const gen = typeof res.sessionSourceGen === "number" ? res.sessionSourceGen : 0;
+          const leaf = typeof res.sessionLeafEntryId === "string" ? res.sessionLeafEntryId : "";
+          const acctVer = typeof res.sessionAccountingVersion === "number" ? res.sessionAccountingVersion : 0;
+          if (rev > 0 || leaf !== "") {
+            c.recordSessionRevision?.(reqSessionId, rev, gen, leaf, auth);
+            state.syncDaemonSessionRevision(rev, gen, leaf, latestCtx, auth);
+          }
+          state.syncDaemonAccounting(acctVer, res.sessionMigrationPrefixTargets, latestCtx);
+          if (auth) {
+            const curLeaf = state.getCurrentLeafEntryId();
+            let targetsSig = "";
+            if (res.sessionMigrationPrefixTargets && Object.keys(res.sessionMigrationPrefixTargets).length > 0) {
+              const canon = Object.keys(res.sessionMigrationPrefixTargets)
+                .sort()
+                .map((k) => `${k}:${res.sessionMigrationPrefixTargets![k]!.join(",")}`)
+                .join(";");
+              targetsSig = createHash("sha256").update(canon, "utf8").digest("hex").slice(0, 16);
+            }
+            const resyncKey = `${reqSessionId}|${curLeaf}|${rev}|${targetsSig}`;
+            if (resyncKey !== lastResyncKey) {
+              lastResyncKey = resyncKey;
+              dirty = true;
+            }
+          }
         }
         if (reqLayoutGen !== layoutGeneration) {
           supersededByLayoutGen = true;
@@ -426,18 +556,14 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
         initialRenderPending = false;
         hasSettledRender = true;
         if (res && res.ok) {
-          if (typeof res.sessionStateRevision === "number" && res.sessionStateRevision > 0) {
-            state.syncDaemonSessionRevision(
-              res.sessionStateRevision,
-              res.sessionSourceGen ?? 0,
-              res.sessionLeafEntryId ?? "",
-              latestCtx,
-            );
-          }
           cachedLines = res.lines;
           cachedSurface = reqSurface;
           cachedHudNormalHeight = typeof res.hudNormalHeight === "number" ? res.hudNormalHeight : undefined;
           cachedHudHasNotice = Boolean(res.hudHasNotice);
+          cachedHudLineRoles =
+            Array.isArray(res.hudLineRoles) && res.hudLineRoles.length === res.lines.length
+              ? res.hudLineRoles
+              : undefined;
           hasValidEmptyFrame = res.lines.length === 0;
           scheduleExpiryRedraw(res.nextActivityExpiryUnixMs ?? 0, reqGen);
           activeTui?.requestRender?.();
@@ -501,7 +627,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
         if ((initialRenderPending && !hasSettledRender) || hasValidEmptyFrame) {
           return [];
         }
-        const modelLabel = state.model.displayName || state.model.id || "agent-hud";
+        const modelLabel = state.getSafeModelDisplayLabel();
         out.push(safeTruncate(modelLabel, width));
       }
       return out;
@@ -594,10 +720,12 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
       if (uninstalling) return;
       sessionGeneration++;
       layoutGeneration++;
+      lastResyncKey = "";
       cachedLines = [];
       cachedSurface = null;
       cachedHudNormalHeight = undefined;
       cachedHudHasNotice = false;
+      cachedHudLineRoles = undefined;
       hasValidEmptyFrame = false;
       inFlight = false;
       disconnectClient();
@@ -632,6 +760,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
       cachedSurface = null;
       cachedHudNormalHeight = undefined;
       cachedHudHasNotice = false;
+      cachedHudLineRoles = undefined;
       hasValidEmptyFrame = false;
       inFlight = false;
       dirty = false;
@@ -700,10 +829,12 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
     pi.on("session_start", (_event: any, ctx: any) => {
       sessionGeneration++;
       layoutGeneration++;
+      lastResyncKey = "";
       cachedLines = [];
       cachedSurface = null;
       cachedHudNormalHeight = undefined;
       cachedHudHasNotice = false;
+      cachedHudLineRoles = undefined;
       hasValidEmptyFrame = false;
       inFlight = false;
       clearTimer();
@@ -742,6 +873,7 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
     pi.on("session_tree", (_event: any, ctx: any) => {
       if (!isTuiActive) return;
       sessionGeneration++;
+      lastResyncKey = "";
       inFlight = false;
       clearTimer();
       latestCtx = ctx;

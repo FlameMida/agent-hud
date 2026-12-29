@@ -53,21 +53,28 @@ func renderPlainRows(ir layout.LayoutIR, widthBudget int) []string {
 }
 
 func joinPlain(segs []layout.SegmentNode, sep string) string {
-	var parts []string
+	var sb strings.Builder
+	var prev layout.SegmentNode
+	hasPrev := false
 	for _, s := range segs {
-		var sb strings.Builder
+		var segBuf strings.Builder
 		for _, sp := range s.Spans {
 			if sp.Capsule && sp.Text != "" {
-				sb.WriteString("[" + sp.Text + "]")
+				segBuf.WriteString("[" + sp.Text + "]")
 			} else {
-				sb.WriteString(sp.Text)
+				segBuf.WriteString(sp.Text)
 			}
 		}
-		if sb.Len() > 0 {
-			parts = append(parts, sb.String())
+		if segBuf.Len() > 0 {
+			if hasPrev {
+				sb.WriteString(layout.InterSegmentSeparator(prev, s, sep, false))
+			}
+			sb.WriteString(segBuf.String())
+			prev = s
+			hasPrev = true
 		}
 	}
-	return strings.Join(parts, sep)
+	return sb.String()
 }
 
 func TestTwoColumnRightAlignFallsBackOnNarrowTerminal(t *testing.T) {
@@ -85,6 +92,7 @@ func TestTwoColumnRightAlignFallsBackOnNarrowTerminal(t *testing.T) {
 			Left: []string{"tools", "agents", "tasks"},
 		},
 	}
+	prof.ExplicitWideRows = true
 	prof.Layout.Narrow = config.NarrowSpec{
 		Breakpoint: 100,
 	}
@@ -153,12 +161,14 @@ func TestRenderSpeedWideCompactASCIIAndEstimatedCostPrefix(t *testing.T) {
 		prof.Layout.Rows = []config.RowSpec{
 			{Left: []string{"speed", "cost"}},
 		}
+		prof.ExplicitWideRows = true
 		prof.Layout.Narrow = config.NarrowSpec{Breakpoint: breakpoint}
 		prof.Theme.Icons = icons
+		prof.Cost.Enabled = boolPtrT03(true)
 		return prof
 	}
 
-	// 1. Wide Unicode: combined tok/s · TTFT · avg + estimated cost ~ prefix.
+	// 1. Wide Unicode: unified rate · avg (zero HUD TTFT) + estimated cost ~ prefix.
 	stFull := hud.CanonicalState{
 		HostID: "pi",
 		Speed: &hud.SpeedInfo{
@@ -177,14 +187,14 @@ func TestRenderSpeedWideCompactASCIIAndEstimatedCostPrefix(t *testing.T) {
 	}
 	irWide := b.Build(stFull, makeProf("unicode", 80), 120)
 	lineWide := strings.Join(renderPlainRows(irWide, 120), "\n")
-	if !strings.Contains(lineWide, "68 tok/s · TTFT 1.2s · avg 54") {
+	if !strings.Contains(lineWide, "⚡ 68 tok/s · avg 54") || strings.Contains(lineWide, "TTFT") {
 		t.Errorf("wide Unicode speed mismatch: %q", lineWide)
 	}
 	if !strings.Contains(lineWide, "~$0.48") {
 		t.Errorf("estimated cost missing ~ prefix: %q", lineWide)
 	}
 
-	// 2. Wide ASCII with estimated speed & estimated TTFT.
+	// 2. Wide ASCII with estimated speed (zero HUD TTFT).
 	stEst := stFull
 	spEst := *stFull.Speed
 	spEst.CurrentProvenance = hud.SpeedProvenanceEstimated
@@ -192,7 +202,7 @@ func TestRenderSpeedWideCompactASCIIAndEstimatedCostPrefix(t *testing.T) {
 	stEst.Speed = &spEst
 	irASCII := b.Build(stEst, makeProf("ascii", 80), 120)
 	lineASCII := strings.Join(renderPlainRows(irASCII, 120), "\n")
-	if !strings.Contains(lineASCII, "~68 tok/s . TTFT ~1.2s . avg 54") {
+	if !strings.Contains(lineASCII, "~68 tok/s . avg 54") || strings.Contains(lineASCII, "TTFT") {
 		t.Errorf("wide ASCII estimated speed mismatch: %q", lineASCII)
 	}
 
@@ -210,33 +220,55 @@ func TestRenderSpeedWideCompactASCIIAndEstimatedCostPrefix(t *testing.T) {
 	}
 	irAgy := b.Build(stAgy, makeProf("unicode", 80), 120)
 	lineAgy := strings.Join(renderPlainRows(irAgy, 120), "\n")
-	if strings.Contains(lineAgy, "TTFT") || strings.Contains(lineAgy, "avg") || !strings.Contains(lineAgy, "68 tok/s") {
+	if strings.Contains(lineAgy, "TTFT") || strings.Contains(lineAgy, "avg") || !strings.Contains(lineAgy, "⚡ 68 tok/s") {
 		t.Errorf("Agy/SampleCount<2 speed should omit TTFT & avg: %q", lineAgy)
 	}
 
-	// 4. Narrow (width <= breakpoint) OR compact (width > breakpoint but row overflows wide format) -> shows ONLY rate.
+	// 4. Tiny (<76) OR overflow L4 compact -> shows ONLY short rate (⚡ 68/s).
 	irNarrow := b.Build(stFull, makeProf("unicode", 80), 60)
 	lineNarrow := strings.Join(renderPlainRows(irNarrow, 60), "\n")
-	if strings.Contains(lineNarrow, "TTFT") || strings.Contains(lineNarrow, "avg") || !strings.Contains(lineNarrow, "68 tok/s") {
-		t.Errorf("narrow speed should show rate only: %q", lineNarrow)
+	if strings.Contains(lineNarrow, "TTFT") || strings.Contains(lineNarrow, "avg") || !strings.Contains(lineNarrow, "⚡ 68/s") {
+		t.Errorf("tiny speed should show short rate only: %q", lineNarrow)
 	}
-	// Breakpoint=20, width=25: !narrow, wide line (~38 cols) overflows 25 -> triggers compactRC (rc.compact=true), fitting "68 tok/s │ ~$0.48" (~17 cols)!
 	irCompact := b.Build(stFull, makeProf("unicode", 20), 25)
 	lineCompact := strings.Join(renderPlainRows(irCompact, 25), "\n")
-	if strings.Contains(lineCompact, "TTFT") || strings.Contains(lineCompact, "avg") || !strings.Contains(lineCompact, "68 tok/s") {
-		t.Errorf("compact speed should show rate only: %q", lineCompact)
+	if strings.Contains(lineCompact, "TTFT") || strings.Contains(lineCompact, "avg") || !strings.Contains(lineCompact, "⚡ 68/s") {
+		t.Errorf("compact speed should show short rate only: %q", lineCompact)
 	}
 
-	// 5. Existing presets without 'speed' activated (compact, minimal, zen) MUST NOT render speed,
-	// while R5 narrow 'full' preset retains Row 2 right-anchored compact speed.
-	for _, presetName := range []string{"compact", "minimal", "zen"} {
+	// 5. Built-in minimal/zen NEVER activate speed; no-quota compact wide activates speed on Row 2 right (per final-hud-v8 H:917-929),
+	//    while subscription compact wide (with quota) does not; narrow full retains bottom right speed.
+	for _, presetName := range []string{"minimal", "zen"} {
 		p, _ := config.PresetProfile(presetName)
 		irPreset := b.Build(stFull, p, 120)
 		for _, r := range irPreset.Rows {
-			for _, seg := range append(r.Left, r.Right...) {
+			for _, seg := range append(append([]layout.SegmentNode(nil), r.Left...), r.Right...) {
 				if seg.ID == "speed" {
 					t.Errorf("preset %q unexpectedly activated speed segment", presetName)
 				}
+			}
+		}
+	}
+	compProf, _ := config.PresetProfile("compact")
+	irCompNoQuota := b.Build(stFull, compProf, 120)
+	foundCompSpeed := false
+	for _, r := range irCompNoQuota.Rows {
+		for _, seg := range r.Right {
+			if seg.ID == "speed" {
+				foundCompSpeed = true
+			}
+		}
+	}
+	if !foundCompSpeed {
+		t.Errorf("no-quota compact wide preset should display speed on Row 2 right per prototype")
+	}
+	stWithQuota := stFull
+	stWithQuota.Quotas = []hud.QuotaBucket{{ID: "5h", Ratio: hud.MetricRatio{UsedPct: 40, HasPct: true}}}
+	irCompWithQuota := b.Build(stWithQuota, compProf, 120)
+	for _, r := range irCompWithQuota.Rows {
+		for _, seg := range append(append([]layout.SegmentNode(nil), r.Left...), r.Right...) {
+			if seg.ID == "speed" {
+				t.Errorf("single-family subscription compact wide preset should not display speed")
 			}
 		}
 	}
@@ -244,13 +276,13 @@ func TestRenderSpeedWideCompactASCIIAndEstimatedCostPrefix(t *testing.T) {
 	irFullNarrow := b.Build(stFull, fullProf, 80)
 	foundSpeed := false
 	for _, r := range irFullNarrow.Rows {
-		for _, seg := range append(r.Left, r.Right...) {
+		for _, seg := range append(append([]layout.SegmentNode(nil), r.Left...), r.Right...) {
 			if seg.ID == "speed" {
 				foundSpeed = true
 			}
 		}
 	}
 	if !foundSpeed {
-		t.Errorf("R5 narrow 'full' preset should retain Row 2 right-anchored speed")
+		t.Errorf("narrow 'full' preset should retain bottom right-anchored speed")
 	}
 }

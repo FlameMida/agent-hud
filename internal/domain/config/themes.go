@@ -78,8 +78,8 @@ func ThemeNames() []string {
 	}
 }
 
-// ThemePreset returns a built-in R5 TrueColor theme preset by canonical name.
-// All built-in themes keep default full-height progress bars (█░) and vertical separators (" │ "),
+// ThemePreset returns a built-in Material 3 TrueColor theme preset by canonical name.
+// All built-in themes keep default full-height progress bars (█░) and double-space separators ("  "),
 // with the empty progress rail reusing the Separator color slot.
 func ThemePreset(name string) (ThemeSpec, bool) {
 	switch name {
@@ -87,7 +87,7 @@ func ThemePreset(name string) (ThemeSpec, bool) {
 		return ThemeSpec{
 			Name:      "default",
 			Icons:     "unicode",
-			Separator: " │ ",
+			Separator: "  ",
 			Colors: ColorPalette{
 				OK:        "#9ece6a",
 				Warn:      "#e0af68",
@@ -105,7 +105,7 @@ func ThemePreset(name string) (ThemeSpec, bool) {
 		return ThemeSpec{
 			Name:      "tokyo-night",
 			Icons:     "unicode",
-			Separator: " │ ",
+			Separator: "  ",
 			Colors: ColorPalette{
 				OK:        "#9ece6a",
 				Warn:      "#e0af68",
@@ -123,7 +123,7 @@ func ThemePreset(name string) (ThemeSpec, bool) {
 		return ThemeSpec{
 			Name:      "catppuccin-mocha",
 			Icons:     "unicode",
-			Separator: " │ ",
+			Separator: "  ",
 			Colors: ColorPalette{
 				OK:        "#a6e3a1",
 				Warn:      "#f9e2af",
@@ -141,7 +141,7 @@ func ThemePreset(name string) (ThemeSpec, bool) {
 		return ThemeSpec{
 			Name:      "nord",
 			Icons:     "unicode",
-			Separator: " │ ",
+			Separator: "  ",
 			Colors: ColorPalette{
 				OK:        "#a3be8c",
 				Warn:      "#ebcb8b",
@@ -159,7 +159,7 @@ func ThemePreset(name string) (ThemeSpec, bool) {
 		return ThemeSpec{
 			Name:      "minimal-mono",
 			Icons:     "unicode",
-			Separator: " │ ",
+			Separator: "  ",
 			Colors: ColorPalette{
 				OK:        "#9ece6a",
 				Warn:      "#e0af68",
@@ -177,7 +177,7 @@ func ThemePreset(name string) (ThemeSpec, bool) {
 		return ThemeSpec{
 			Name:      "capsule",
 			Icons:     "unicode",
-			Separator: " │ ",
+			Separator: "  ",
 			Colors: ColorPalette{
 				OK:        "#9ece6a",
 				Warn:      "#f2c16b",

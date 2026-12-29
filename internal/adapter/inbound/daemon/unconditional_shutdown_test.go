@@ -119,7 +119,10 @@ func TestHelperDaemonProcess(t *testing.T) {
 			return nil
 		})}
 	case "render_err":
-		cfgStore := jsonc.NewStore(filepath.Join(cacheDir, "cfg"))
+		cfgDir := filepath.Join(cacheDir, "cfg")
+		_ = os.MkdirAll(cfgDir, 0o755)
+		_ = os.WriteFile(filepath.Join(cfgDir, "config.jsonc"), []byte(`{"cost":{"enabled":true}}`), 0o600)
+		cfgStore := jsonc.NewStore(cfgDir)
 		tr, _ := i18n.NewEmbedTranslator("")
 		resolver := app.NewCostResolver(errCatalog{}, errCostState{}, noopLedger{})
 		resolver.SetPersistenceErrorRecorder(tracker)

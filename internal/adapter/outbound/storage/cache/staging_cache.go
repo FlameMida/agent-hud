@@ -14,8 +14,9 @@ type stagingKey struct {
 }
 
 type stagingEntry struct {
-	data    []byte
-	modTime time.Time
+	data     []byte
+	modTime  time.Time
+	commitFn func(ctx context.Context) error
 }
 
 // StagingCacheStore provides a request-scoped read-through cache view that buffers all
@@ -55,6 +56,38 @@ func (s *StagingCacheStore) Read(bucket, key string) ([]byte, time.Time, bool) {
 	return s.base.Read(bucket, key)
 }
 
+// ReadBounded checks staged entries first with pre-copy maxBytes enforcement, then delegates
+// to an underlying port.BoundedCacheStore (failing closed if base is not bounded).
+func (s *StagingCacheStore) ReadBounded(bucket, key string, maxBytes int64) port.BoundedReadResult {
+	if s == nil || maxBytes <= 0 {
+		return port.BoundedReadResult{}
+	}
+	k := stagingKey{bucket: bucket, key: key}
+	s.mu.RLock()
+	if ent, ok := s.staged[k]; ok {
+		if int64(len(ent.data)) > maxBytes {
+			s.mu.RUnlock()
+			return port.BoundedReadResult{Oversized: true}
+		}
+		cp := make([]byte, len(ent.data))
+		copy(cp, ent.data)
+		mt := ent.modTime
+		s.mu.RUnlock()
+		return port.BoundedReadResult{
+			Data:       cp,
+			ModTime:    mt,
+			BytesRead:  int64(len(cp)),
+			AllocBytes: int64(cap(cp)),
+			Found:      true,
+		}
+	}
+	s.mu.RUnlock()
+	if bs, ok := s.base.(port.BoundedCacheStore); ok {
+		return bs.ReadBounded(bucket, key, maxBytes)
+	}
+	return port.BoundedReadResult{}
+}
+
 // WriteAtomic buffers a defensive copy of data in memory with zero disk side effects.
 func (s *StagingCacheStore) WriteAtomic(bucket, key string, data []byte) error {
 	if s == nil {
@@ -75,6 +108,29 @@ func (s *StagingCacheStore) WriteAtomic(bucket, key string, data []byte) error {
 	}
 	s.mu.Unlock()
 	return nil
+}
+
+// StageConditional buffers previewBytes in memory for read-your-writes while deferring
+// final verification and atomic persistence to commitFn during Commit.
+func (s *StagingCacheStore) StageConditional(bucket, key string, previewBytes []byte, commitFn func(ctx context.Context) error) {
+	if s == nil {
+		return
+	}
+	k := stagingKey{bucket: bucket, key: key}
+	cp := append([]byte(nil), previewBytes...)
+	s.mu.Lock()
+	if s.staged == nil {
+		s.staged = make(map[stagingKey]stagingEntry)
+	}
+	if _, exists := s.staged[k]; !exists {
+		s.order = append(s.order, k)
+	}
+	s.staged[k] = stagingEntry{
+		data:     cp,
+		modTime:  time.Now(),
+		commitFn: commitFn,
+	}
+	s.mu.Unlock()
 }
 
 // PruneOlderThan is a strict no-op during staged execution.
@@ -98,14 +154,19 @@ func (s *StagingCacheStore) Commit(ctx context.Context) error {
 		return nil
 	}
 	type item struct {
-		k    stagingKey
-		data []byte
+		k        stagingKey
+		data     []byte
+		commitFn func(ctx context.Context) error
 	}
 	s.mu.RLock()
 	items := make([]item, 0, len(s.order))
 	for _, k := range s.order {
 		if ent, ok := s.staged[k]; ok {
-			items = append(items, item{k: k, data: append([]byte(nil), ent.data...)})
+			items = append(items, item{
+				k:        k,
+				data:     append([]byte(nil), ent.data...),
+				commitFn: ent.commitFn,
+			})
 		}
 	}
 	s.mu.RUnlock()
@@ -113,6 +174,12 @@ func (s *StagingCacheStore) Commit(ctx context.Context) error {
 	for _, it := range items {
 		if ctx != nil && ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if it.commitFn != nil {
+			if err := it.commitFn(ctx); err != nil {
+				return err
+			}
+			continue
 		}
 		if err := s.base.WriteAtomic(it.k.bucket, it.k.key, it.data); err != nil {
 			return err
@@ -139,6 +206,17 @@ func (r *ReadOnlyCacheStore) Read(bucket, key string) ([]byte, time.Time, bool) 
 	return r.base.Read(bucket, key)
 }
 
+// ReadBounded delegates directly to an underlying port.BoundedCacheStore (failing closed otherwise).
+func (r *ReadOnlyCacheStore) ReadBounded(bucket, key string, maxBytes int64) port.BoundedReadResult {
+	if r == nil || r.base == nil || maxBytes <= 0 {
+		return port.BoundedReadResult{}
+	}
+	if bs, ok := r.base.(port.BoundedCacheStore); ok {
+		return bs.ReadBounded(bucket, key, maxBytes)
+	}
+	return port.BoundedReadResult{}
+}
+
 // WriteAtomic is a strict no-op returning nil with zero disk writes or .last-prune mutations.
 func (r *ReadOnlyCacheStore) WriteAtomic(string, string, []byte) error {
 	return nil
@@ -155,6 +233,9 @@ func (r *ReadOnlyCacheStore) IsReadOnly() bool {
 }
 
 var (
-	_ port.StagingCacheStore  = (*StagingCacheStore)(nil)
-	_ port.ReadOnlyCacheStore = (*ReadOnlyCacheStore)(nil)
+	_ port.StagingCacheStore            = (*StagingCacheStore)(nil)
+	_ port.ConditionalStagingCacheStore = (*StagingCacheStore)(nil)
+	_ port.BoundedCacheStore            = (*StagingCacheStore)(nil)
+	_ port.ReadOnlyCacheStore           = (*ReadOnlyCacheStore)(nil)
+	_ port.BoundedCacheStore            = (*ReadOnlyCacheStore)(nil)
 )

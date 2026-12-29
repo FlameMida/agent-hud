@@ -115,6 +115,34 @@ func RedactExternalDTO(report *port.InspectReport) {
 	st.Workspace.ProjectDir = redactStr(st.Workspace.ProjectDir)
 	st.Workspace.TranscriptPath = redactStr(st.Workspace.TranscriptPath)
 	st.Workspace.SessionID = redactStr(st.Workspace.SessionID)
+	st.Workspace.ConversationID = redactStr(st.Workspace.ConversationID)
+
+	if st.ContextDiagnostics != nil {
+		d := hud.CloneContextDiagnostics(st.ContextDiagnostics)
+		d.BudgetMode = redactStr(d.BudgetMode)
+		d.PhysicalLimitSource = redactStr(d.PhysicalLimitSource)
+		d.EffectiveLimitSource = redactStr(d.EffectiveLimitSource)
+		d.OverrideRaw = redactStr(d.OverrideRaw)
+		d.ReconcileState = redactStr(d.ReconcileState)
+		if d.Orchestrator != nil {
+			d.Orchestrator.ActiveRole = redactStr(d.Orchestrator.ActiveRole)
+		}
+		if d.TokenBreakdown != nil {
+			d.TokenBreakdown.Source = redactStr(d.TokenBreakdown.Source)
+		}
+		if d.Evidence != nil {
+			d.Evidence.ModelID = redactStr(d.Evidence.ModelID)
+			d.Evidence.HostLimitSource = redactStr(d.Evidence.HostLimitSource)
+			d.Evidence.RolloutModel = redactStr(d.Evidence.RolloutModel)
+			d.Evidence.RolloutPrefixFullSHA256 = redactStr(d.Evidence.RolloutPrefixFullSHA256)
+			if d.Evidence.Hints != nil {
+				d.Evidence.Hints.AgyOverrideRaw = redactStr(d.Evidence.Hints.AgyOverrideRaw)
+				d.Evidence.Hints.ClaudeExplicitSource = redactStr(d.Evidence.Hints.ClaudeExplicitSource)
+				d.Evidence.Hints.ClaudeVersion = redactStr(d.Evidence.Hints.ClaudeVersion)
+			}
+		}
+		st.ContextDiagnostics = d
+	}
 
 	for i := range st.Quotas {
 		st.Quotas[i].ID = redactStr(st.Quotas[i].ID)
@@ -158,9 +186,33 @@ func RedactExternalDTO(report *port.InspectReport) {
 	}
 
 	for i := range st.Tools {
-		st.Tools[i].ID = redactStr(st.Tools[i].ID)
+		st.Tools[i].ID = redactStr(layout.EnsureInternalToolCallIDSanitized(st.Tools[i].ID))
 		st.Tools[i].Name = redactStr(st.Tools[i].Name)
 		st.Tools[i].Target = redactStr(st.Tools[i].Target)
+	}
+
+	if st.MCP != nil {
+		redactMCPList := func(in []string) []string {
+			if len(in) == 0 {
+				return nil
+			}
+			out := make([]string, 0, len(in))
+			seen := make(map[string]struct{}, len(in))
+			for _, raw := range in {
+				s := layout.RedactMCPServerName(redactStr(raw))
+				if s == "" || strings.EqualFold(s, "agent-hud") {
+					continue
+				}
+				if _, dup := seen[s]; dup {
+					continue
+				}
+				seen[s] = struct{}{}
+				out = append(out, s)
+			}
+			return out
+		}
+		st.MCP.UsedServers = redactMCPList(st.MCP.UsedServers)
+		st.MCP.ConfiguredServers = redactMCPList(st.MCP.ConfiguredServers)
 	}
 
 	if st.Agents != nil {

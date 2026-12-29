@@ -38,7 +38,7 @@ func TestPhase2ReviewFixes_CatalogSourceAndLedgerNamespaceAndNoContextWindowRepr
 		cfg := `{
   "preset": "minimal",
   "layout": {"narrowRows": [{"left": ["model", "cost"]}]},
-  "cost": {"source": "catalog"}
+  "cost": {"enabled": true, "source": "catalog"}
 }`
 		if err := os.WriteFile(filepath.Join(cfgDir, "config.jsonc"), []byte(cfg), 0o600); err != nil {
 			t.Fatal(err)
@@ -229,7 +229,10 @@ func TestPhase2ReviewFixes_CatalogSourceAndLedgerNamespaceAndNoContextWindowRepr
 		catStore := pricing.NewCatalogStore(cacheDir)
 		resolver := app.NewCostResolver(catStore, costState, ledger)
 
-		prof, _, _ := jsonc.NewStore(filepath.Join(tmp, "cfg")).LoadEffective(tmp, "")
+		cfgDirH8 := filepath.Join(tmp, "cfg")
+		_ = os.MkdirAll(cfgDirH8, 0o700)
+		_ = os.WriteFile(filepath.Join(cfgDirH8, "config.jsonc"), []byte(`{"cost":{"enabled":true}}`), 0o600)
+		prof, _, _ := jsonc.NewStore(cfgDirH8).LoadEffective(tmp, "")
 
 		// Claude reports $1.50 on "shared-sid" -> MUST update "claude:shared-sid" (+0.50 -> total $1.50, NOT $2.50!).
 		stClaude := hud.CanonicalState{
@@ -265,7 +268,7 @@ func TestPhase2ReviewFixes_CatalogSourceAndLedgerNamespaceAndNoContextWindowRepr
 		cacheDir := filepath.Join(tmp, "cache")
 		_ = os.MkdirAll(cfgDir, 0o700)
 
-		cfg1 := `{"preset":"full","locale":"en"}`
+		cfg1 := `{"preset":"full","locale":"en","cost":{"enabled":true}}`
 		if err := os.WriteFile(filepath.Join(cfgDir, "config.jsonc"), []byte(cfg1), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -298,7 +301,7 @@ func TestPhase2ReviewFixes_CatalogSourceAndLedgerNamespaceAndNoContextWindowRepr
 
 		// Catalog refreshes to $5.00/M AND user edits ONLY contextWindow + preset in config.jsonc!
 		_ = catStore.Save(pricingCatalogWithPrice("gpt-5.4", 5.0))
-		cfg2 := `{"preset":"compact","locale":"zh-CN","pricing":{"overrides":{"gpt-5.4":{"contextWindow":400000}}}}`
+		cfg2 := `{"preset":"compact","locale":"zh-CN","cost":{"enabled":true},"pricing":{"overrides":{"gpt-5.4":{"contextWindow":400000}}}}`
 		if err := os.WriteFile(filepath.Join(cfgDir, "config.jsonc"), []byte(cfg2), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -328,6 +331,7 @@ func TestPhase2ReviewFixes_CatalogSourceAndLedgerNamespaceAndNoContextWindowRepr
 		// Tier 2 channel multiplier applies over catalog/builtin prices (Tier 1 price overrides bypass channelMultipliers).
 		cfg := `{
   "preset": "full",
+  "cost": {"enabled": true},
   "pricing": {
     "overrides": {"gpt-5.4": {"contextWindow": 400000}},
     "channelMultipliers": {"relay.example.com": 0.5}

@@ -441,9 +441,12 @@ func TestCLIConfigThemesAndPreviewPreservesSeparatorWhitespaceANSIAndMasksExtern
     "name": "nord",
     "separator": " | "
   },
+  "cost": {
+    "enabled": true
+  },
   "layout": {
     "rows": [
-      { "left": ["status", "model", "custom:probe"], "right": ["cost"] }
+      { "left": ["status", "model", "cache", "custom:probe"], "right": ["cost"] }
     ]
   },
   "customSegments": {
@@ -461,7 +464,7 @@ func TestCLIConfigThemesAndPreviewPreservesSeparatorWhitespaceANSIAndMasksExtern
 	if err := os.WriteFile(filepath.Join(wsDir, ".agent-hud.jsonc"), []byte(wsCfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	extLocale := `{"hud.status.working": "运行中 sk-localesecret789 alice@example.com"}`
+	extLocale := `{"hud.cache": "缓存 sk-localesecret789 alice@example.com"}`
 	if err := os.WriteFile(filepath.Join(cfgDir, "locales", "zh-CN.json"), []byte(extLocale), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -544,7 +547,7 @@ func TestCLIConfigThemesAndPreviewPreservesSeparatorWhitespaceANSIAndMasksExtern
 		t.Fatalf("uitree output is not valid non-null JSON: %v (%s)", err, uiRep.Output)
 	}
 	uiPlain := strings.Join(uiRep.PlainLines, "\n")
-	if !strings.Contains(uiPlain, "运行中") {
+	if !strings.Contains(uiPlain, "缓存") || !strings.Contains(uiPlain, "今日") {
 		t.Fatalf("uitree preview lost zh-CN baseline in plainLines: %q", uiPlain)
 	}
 	for _, secret := range []string{"sk-configsecret123", "sk-labelsecret456", "sk-localesecret789", "alice@example.com"} {

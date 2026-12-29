@@ -61,14 +61,18 @@ type RenderUseCase interface {
 
 // RenderResult carries rendered output bytes together with render-derived scheduling and session revision metadata.
 type RenderResult struct {
-	Output                   []byte
-	NextActivityExpiryUnixMs int64
-	SessionStateRevision     uint64
-	SessionSourceGen         uint64
-	SessionLeafEntryID       string
-	EmitSucceeded            bool
-	HudNormalHeight          int
-	HudHasNotice             bool
+	Output                        []byte
+	NextActivityExpiryUnixMs      int64
+	SessionStateRevision          uint64
+	SessionSourceGen              uint64
+	SessionLeafEntryID            string
+	SessionRevisionResyncNeeded   bool
+	SessionMigrationPrefixTargets map[string][10]int64
+	SessionAccountingVersion      int
+	EmitSucceeded                 bool
+	HudNormalHeight               int
+	HudHasNotice                  bool
+	HudLineRoles                  []string
 }
 
 // RenderWithMetaUseCase is an optional non-breaking extension of RenderUseCase that returns
@@ -80,15 +84,19 @@ type RenderWithMetaUseCase interface {
 // PreparedRender holds a computed HUD frame and a deferred commit callback.
 // Discarding PreparedRender without calling Commit guarantees zero disk writes or ledger updates.
 type PreparedRender struct {
-	Output                   []byte
-	NextActivityExpiryUnixMs int64
-	SessionStateRevision     uint64
-	SessionSourceGen         uint64
-	SessionLeafEntryID       string
-	EmitSucceeded            bool
-	HudNormalHeight          int
-	HudHasNotice             bool
-	Commit                   func()
+	Output                        []byte
+	NextActivityExpiryUnixMs      int64
+	SessionStateRevision          uint64
+	SessionSourceGen              uint64
+	SessionLeafEntryID            string
+	SessionRevisionResyncNeeded   bool
+	SessionMigrationPrefixTargets map[string][10]int64
+	SessionAccountingVersion      int
+	EmitSucceeded                 bool
+	HudNormalHeight               int
+	HudHasNotice                  bool
+	HudLineRoles                  []string
+	Commit                        func()
 }
 
 // DeferredCommitRenderUseCase is an optional extension of RenderUseCase separating read-only
@@ -103,6 +111,7 @@ type DeferredCommitRenderUseCase interface {
 type PreviewRequest struct {
 	HostID        string
 	Width         int
+	HeightBudget  int // Optional vertical HUD line capacity (0 = unbounded)
 	Preset        string
 	Theme         string
 	Locale        string
@@ -267,6 +276,7 @@ type CostLedgerSummary struct {
 // InspectReport is the complete unclipped detail view returned by InspectUseCase.
 type InspectReport struct {
 	FallbackEmpty   bool                  `json:"fallbackEmpty"`
+	CostEnabled     bool                  `json:"costEnabled"`
 	CapturedAtUnix  int64                 `json:"capturedAtUnix,omitempty"`
 	AgeSec          int64                 `json:"ageSec,omitempty"`
 	HostID          string                `json:"hostId,omitempty"`
@@ -625,20 +635,21 @@ type ThemeCatalogReport struct {
 
 // ConfigPreviewRequest configures a zero-write draft preview render.
 type ConfigPreviewRequest struct {
-	HostID    string
-	Width     int
-	Format    string
-	Preset    string
-	Theme     string
-	PathStyle string
-	Locale    string
-	HUDLocale string
-	Icons     string
-	Set       map[string]string
-	Unset     []string
-	Project   bool
-	CWD       string
-	Env       map[string]string
+	HostID        string
+	Width         int
+	Format        string
+	Preset        string
+	Theme         string
+	PathStyle     string
+	Locale        string
+	HUDLocale     string
+	Icons         string
+	Set           map[string]string
+	Unset         []string
+	Project       bool
+	CWD           string
+	Env           map[string]string
+	StateOverride *hud.CanonicalState
 }
 
 // ConfigPreviewReport carries redacted preview output and readable plain lines.
