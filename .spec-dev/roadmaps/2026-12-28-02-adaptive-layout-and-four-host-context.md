@@ -21,7 +21,7 @@ spec_dev_roadmap:
 
 | # | 子项目 | 范围（一句话） | 依赖 | 状态 | 特性目录 |
 |---|--------|--------------|------|------|---------|
-| 1 | adaptive-layout-redesign | 重设计材质 3 视觉、宽/窄双套独立预设与四宿主/3P API 自适应布局（定稿 `final-hud-v8`） | — | in-progress | `.spec-dev/2026-12-28-01-adaptive-layout-redesign` |
+| 1 | adaptive-layout-redesign | 重设计材质 3 视觉、宽/窄双套独立预设与四宿主/3P API 自适应布局（定稿 `final-hud-v8`） | — | delivered | `.spec-dev/2026-12-28-01-adaptive-layout-redesign` |
 | 2 | four-host-context-accuracy-and-telemetry | 借鉴 `agy-hud` 并面向 4 个 Agent（Agy/Claude/Pi/Codex）统一设计有效上下文预算、压缩后估算、分项 Token Breakdown 与本地遥测准确度增强 | #1 | pending | — |
 
 ## 原始需求
@@ -42,6 +42,9 @@ spec_dev_roadmap:
   - `.spec-dev/2026-12-28-01-adaptive-layout-redesign/spec/assets/final-hud-v8-mapping.md` — 组件映射表与还原要点。
 - **已扫范围**：已通读 `internal/domain/{hud,config,layout}`、`internal/app/{render_service,cost_resolver,telemetry_eval,activity_merge,preview_service,config_service}`、四宿主 normalizer、workspace/transcript 采集器、`adapters/pi/state.ts`、双发射器、TUI 配置工作室、Schema 与 5 语词典。
 - **留给后继的注意事项**：
+  - `cost.enabled` 默认 `false` 但上下文窗口解析 `ResolveContextWindow` 已完全解耦，`#2` 增强四宿主上下文预算与自动压缩阈值时请保持该解耦契约，不得重新绑定计费开关。
+  - `ActiveSegmentCapabilitiesForProfile` 与 `ProvenanceResolved`/`Explicit*` 负责采集剪枝与宽/窄行来源追踪；若 `#2` 在 `agent-hud -p` 或状态栏增加新上下文/遥测字段，需同步评估对 76/80 列窄屏与 `minimal` 零 Transcript 采集门控的影响。
+  - `CostStateBaseline` 已收敛为 Spec 6 字段 CAS，`layout.SanitizeExternalModelIdentifier` 与 `adapters/pi/state.ts` 保持双端对称防凭据泄露规则；`#2` 新增只读 SQLite/Protobuf 采集时须继续严守 `CGO_ENABLED=0` 与零敏感明文持久化红线。
 
 ### #2 four-host-context-accuracy-and-telemetry
 
