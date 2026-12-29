@@ -21,8 +21,18 @@ import (
 	"github.com/FlameMida/agent-hud/internal/adapter/inbound/cli"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/update"
+	"github.com/FlameMida/agent-hud/internal/domain/semver"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
+
+func nextPatchVersionForTest(t *testing.T, cur string) string {
+	t.Helper()
+	v, ok := semver.Parse(cur)
+	if !ok {
+		t.Fatalf("cli.Version %q is not valid semver", cur)
+	}
+	return fmt.Sprintf("%d.%d.%d", v.Major, v.Minor, v.Patch+1)
+}
 
 func buildUpdateTestTarGz(t *testing.T, files map[string][]byte) []byte {
 	t.Helper()
@@ -104,8 +114,11 @@ func TestCLIUpdate_MutualExclusionAndE2ESilentUpdate(t *testing.T) {
 		binDir := filepath.Join(dd, "bin")
 		_ = os.MkdirAll(binDir, 0o700)
 
-		// Pre-install managed v2.0.2 stub binary.
-		oldBin := []byte("#!/bin/sh\necho 'agent-hud 2.0.2'\n")
+		curVer := strings.TrimPrefix(strings.TrimSpace(cli.Version), "v")
+		nextVer := nextPatchVersionForTest(t, curVer)
+
+		// Pre-install managed stub binary matching current cli.Version.
+		oldBin := []byte(fmt.Sprintf("#!/bin/sh\necho 'agent-hud %s'\n", curVer))
 		oldSum := sha256.Sum256(oldBin)
 		oldSHA := hex.EncodeToString(oldSum[:])
 		bp := filepath.Join(binDir, "agent-hud")
@@ -115,18 +128,18 @@ func TestCLIUpdate_MutualExclusionAndE2ESilentUpdate(t *testing.T) {
 		})
 		_ = os.WriteFile(filepath.Join(binDir, ".agent-hud-managed.json"), mb, 0o600)
 
-		// New v2.0.3 stub binary handles both `--version` and `update --post-apply ... --json`!
-		newBin := []byte(`#!/bin/sh
+		// New nextVer stub binary handles both `--version` and `update --post-apply ... --json`!
+		newBin := []byte(fmt.Sprintf(`#!/bin/sh
 if [ "$1" = "--version" ]; then
-  echo "agent-hud 2.0.3"
+  echo "agent-hud %s"
   exit 0
 fi
 if [ "$1" = "update" ] && [ "$2" = "--post-apply" ]; then
-  echo '{"ok":true,"action":"post_applied","currentVersion":"2.0.3","postApplyActions":[{"id":"daemon.recycle","status":"skipped"}]}'
+  echo '{"ok":true,"action":"post_applied","currentVersion":"%s","postApplyActions":[{"id":"daemon.recycle","status":"skipped"}]}'
   exit 0
 fi
 exit 1
-`)
+`, nextVer, nextVer))
 		newSum := sha256.Sum256(newBin)
 		newSHA := hex.EncodeToString(newSum[:])
 		archiveBytes := buildUpdateTestTarGz(t, map[string][]byte{
@@ -136,18 +149,18 @@ exit 1
 		})
 		arcSum := sha256.Sum256(archiveBytes)
 		arcSHA := hex.EncodeToString(arcSum[:])
-		arcAsset := fmt.Sprintf("agent-hud-v2.0.3-%s-%s.tar.gz", runtime.GOOS, runtime.GOARCH)
+		arcAsset := fmt.Sprintf("agent-hud-v%s-%s-%s.tar.gz", nextVer, runtime.GOOS, runtime.GOARCH)
 		rawAsset := fmt.Sprintf("agent-hud-%s-%s", runtime.GOOS, runtime.GOARCH)
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/releases/latest":
-				w.Header().Set("Location", "/releases/tag/v2.0.3")
+				w.Header().Set("Location", "/releases/tag/v"+nextVer)
 				w.WriteHeader(http.StatusFound)
-			case "/releases/download/v2.0.3/checksums.txt":
+			case "/releases/download/v" + nextVer + "/checksums.txt":
 				w.WriteHeader(http.StatusOK)
 				_, _ = fmt.Fprintf(w, "%s  %s\n%s  %s\n", arcSHA, arcAsset, newSHA, rawAsset)
-			case "/releases/download/v2.0.3/" + arcAsset:
+			case "/releases/download/v" + nextVer + "/" + arcAsset:
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write(archiveBytes)
 			default:
@@ -185,8 +198,8 @@ exit 1
 		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
 			t.Fatalf("unmarshal update report: %v\n%s", err, out.String())
 		}
-		if !rep.OK || rep.Action != "updated" || rep.CurrentVersion != "2.0.3" || rep.PreviousVersion != "2.0.2" || rep.DownloadSource != "official" {
-			t.Fatalf("unexpected E2E UpdateReport: %+v", rep)
+		if !rep.OK || rep.Action != "updated" || rep.CurrentVersion != nextVer || rep.PreviousVersion != curVer || rep.DownloadSource != "official" {
+			t.Fatalf("unexpected E2E UpdateReport: %+v (want prev=%s cur=%s)", rep, curVer, nextVer)
 		}
 		if len(rep.PostApplyActions) == 0 || rep.PostApplyActions[0].ID != "daemon.recycle" {
 			t.Fatalf("expected Stage 3 postApplyActions from new binary, got %+v", rep.PostApplyActions)
@@ -194,7 +207,7 @@ exit 1
 		// Verify new binary on disk!
 		gotBytes, _ := os.ReadFile(bp)
 		if !bytes.Equal(gotBytes, newBin) {
-			t.Fatalf("stable binary on disk was not updated to v2.0.3!")
+			t.Fatalf("stable binary on disk was not updated to v%s!", nextVer)
 		}
 	})
 }

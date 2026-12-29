@@ -211,13 +211,16 @@ func TestCLIDoctor_ZeroNetworkUpdateSummaryAndManagedPathStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Preset cached <CacheDir>/sync-state/update.json with latestVersion="2.0.3" (and a secret in lastError to verify redaction).
+	curVer := strings.TrimPrefix(strings.TrimSpace(cli.Version), "v")
+	nextVer := nextPatchVersionForTest(t, curVer)
+
+	// Preset cached <CacheDir>/sync-state/update.json with latestVersion=nextVer (and a secret in lastError to verify redaction).
 	cacheDir := paths.CacheDir(env)
 	syncDir := filepath.Join(cacheDir, "sync-state")
 	if err := os.MkdirAll(syncDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(syncDir, "update.json"), []byte(`{"schemaVersion":1,"lastCheckUnix":1700000000,"nextAllowedUnix":1700086400,"currentVersion":"2.0.2","latestVersion":"2.0.3","lastAction":"update_available","lastError":"token=sk-doc-secret-123 user=alice@example.com"}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(syncDir, "update.json"), []byte(`{"schemaVersion":1,"lastCheckUnix":1700000000,"nextAllowedUnix":1700086400,"currentVersion":"`+curVer+`","latestVersion":"`+nextVer+`","lastAction":"update_available","lastError":"token=sk-doc-secret-123 user=alice@example.com"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -264,8 +267,8 @@ func TestCLIDoctor_ZeroNetworkUpdateSummaryAndManagedPathStatus(t *testing.T) {
 	if rep.Update == nil {
 		t.Fatalf("DoctorReport.Update is nil; expected cached update summary")
 	}
-	if rep.Update.LatestVersion != "2.0.3" || !rep.Update.UpdateAvailable {
-		t.Fatalf("DoctorReport.Update = %+v, want latestVersion=2.0.3 updateAvailable=true", *rep.Update)
+	if rep.Update.LatestVersion != nextVer || !rep.Update.UpdateAvailable {
+		t.Fatalf("DoctorReport.Update = %+v, want latestVersion=%s updateAvailable=true", *rep.Update, nextVer)
 	}
 
 	// Three manual recovery boundaries -> read-only redacted binary.publishLockWarning.
@@ -291,7 +294,7 @@ func TestCLIDoctor_ZeroNetworkUpdateSummaryAndManagedPathStatus(t *testing.T) {
 				if runtime.GOOS == "windows" {
 					tmpName += ".exe"
 				}
-				txJSON := `{"schemaVersion":1,"txId":"0123456789abcdef","pid":99999999,"state":"prepared","targetName":"` + binName + `","oldName":"","tmpName":"` + tmpName + `","oldSha256":"","newSha256":"` + binSHA + `","newPublishGenId":"fedcba9876543210","newVersion":"2.0.3","createdAtUnix":1700000000}`
+				txJSON := `{"schemaVersion":1,"txId":"0123456789abcdef","pid":99999999,"state":"prepared","targetName":"` + binName + `","oldName":"","tmpName":"` + tmpName + `","oldSha256":"","newSha256":"` + binSHA + `","newPublishGenId":"fedcba9876543210","newVersion":"` + nextVer + `","createdAtUnix":1700000000}`
 				if err := os.WriteFile(filepath.Join(bDir, ".agent-hud-publish-tx.json"), []byte(txJSON), 0o600); err != nil {
 					t.Fatal(err)
 				}
