@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net"
 	"os"
@@ -210,17 +211,17 @@ func (s *spyLedgerStoreT02) totalCalls() int64 {
 
 var _ port.VersionedLedgerStore = (*spyLedgerStoreT02)(nil)
 
-func shortDaemonTestSockDir(t *testing.T) string {
+func testDaemonSocketPath(t *testing.T, name string) string {
 	t.Helper()
 	if runtime.GOOS == "windows" {
-		return t.TempDir()
+		return fmt.Sprintf(`\\.\pipe\ahud-t02-%s-%d-%d`, name, os.Getpid(), time.Now().UnixNano())
 	}
 	d, err := os.MkdirTemp("/tmp", "ahud-t02-*")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(d) })
-	return d
+	return filepath.Join(d, name+".sock")
 }
 
 type staticCfgStoreT02 struct {
@@ -862,9 +863,8 @@ func TestPiSameLeafSameRevDifferentLeafTriggersAuthoritativeResync(t *testing.T)
 			svc.SetCostResolver(resolver)
 			svc.SetNowFn(func() time.Time { return now })
 
-			// Spin up real daemon.Server over short /tmp Unix socket (macOS sun_path < 104B) or TempDir on Windows
-			sockDir := shortDaemonTestSockDir(t)
-			sockPath := filepath.Join(sockDir, "d.sock")
+			// Spin up real daemon.Server over short /tmp Unix socket (macOS sun_path < 104B) or Windows named pipe
+			sockPath := testDaemonSocketPath(t, "d")
 			srv := daemon.NewServer(daemon.ServerConfig{
 				SocketPath:  sockPath,
 				CacheDir:    cacheDir,
@@ -996,8 +996,7 @@ func TestCostEnabledTrueAndPiAuthoritativeRule3ResyncRecovery(t *testing.T) {
 		svc.SetCostResolver(resolver)
 		svc.SetNowFn(func() time.Time { return now })
 
-		sockDir := shortDaemonTestSockDir(t)
-		sockPath := filepath.Join(sockDir, "h.sock")
+		sockPath := testDaemonSocketPath(t, "h")
 		srv := daemon.NewServer(daemon.ServerConfig{
 			SocketPath:  sockPath,
 			CacheDir:    cacheDir,

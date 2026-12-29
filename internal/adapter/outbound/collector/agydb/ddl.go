@@ -436,7 +436,7 @@ func parseTableConstraint(item []sqlToken) (pkCols []string, isPK bool, err erro
 			return nil, false, nil
 		}
 	}
-	if !(isKW(item[i], "PRIMARY") && i+1 < len(item) && isKW(item[i+1], "KEY")) {
+	if !isKW(item[i], "PRIMARY") || i+1 >= len(item) || !isKW(item[i+1], "KEY") {
 		return nil, false, nil
 	}
 	i += 2

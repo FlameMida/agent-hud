@@ -1,0 +1,2 @@
+# Preserve exact binary bytes across all platforms (prevent Windows CRLF conversion on protobuf fixtures).
+*.bin binary

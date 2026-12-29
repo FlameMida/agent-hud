@@ -728,23 +728,28 @@ func (c *cellPayload) readInto(off uint64, dst []byte) error {
 		return nil
 	}
 
-	chunkCap := uint64(c.reader.usableSize - 4)
-	if chunkCap == 0 {
+	if c.reader.usableSize < 5 {
 		return fmt.Errorf("%w: invalid overflow chunk size", ErrCorruptDB)
 	}
+	chunkCapInt := c.reader.usableSize - 4
+	chunkCap := uint64(chunkCapInt)
 
 	for written < len(dst) {
 		if err := c.reader.budget.Check(); err != nil {
 			return err
 		}
 		rel := curOff - localLen
-		pageIdx := int(rel / chunkCap)
-		inPageOff := int(rel % chunkCap)
+		pageIdxU := rel / chunkCap
+		if pageIdxU > math.MaxInt {
+			return fmt.Errorf("%w: overflow page index overflow", ErrCorruptDB)
+		}
+		pageIdx := int(pageIdxU)
+		inPageOff := int(rel % chunkCap) //nolint:gosec // Bounded strictly below chunkCap <= 65532.
 		pgno, err := c.overflowPageAt(pageIdx)
 		if err != nil {
 			return err
 		}
-		avail := int(chunkCap) - inPageOff
+		avail := chunkCapInt - inPageOff
 		take := len(dst) - written
 		if avail < take {
 			take = avail
@@ -806,7 +811,7 @@ func (c *cellPayload) parseHeader() ([]recordColSpec, error) {
 		return nil, err
 	}
 	hdrSize, n1, ok := readSQLiteVarint(headPrefix[:preLen])
-	if !ok || hdrSize < uint64(n1) || hdrSize > c.totalSize || hdrSize > maxRecordHdrLen {
+	if !ok || n1 < 0 || hdrSize < uint64(n1) || hdrSize > c.totalSize || hdrSize > maxRecordHdrLen {
 		return nil, fmt.Errorf("%w: invalid record header size %d", ErrCorruptDB, hdrSize)
 	}
 
