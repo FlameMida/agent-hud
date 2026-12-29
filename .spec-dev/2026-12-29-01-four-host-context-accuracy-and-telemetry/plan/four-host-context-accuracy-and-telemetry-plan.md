@@ -393,7 +393,7 @@
 - 消费：T01 `ResolveEffectiveAgyLocalDb`、T06 `SnapshotPrivacyPolicy`/`AgyConvRootResolver`/`SnapshotAgyConvRootVerifier`/`RolloutContinuityVerifier`/`ScopedBudgetCollector`/`EvaluateTelemetryReadOnly`/`ContextDiagnostics`/`ContextSourceEvidence`
 - 产出：`agent-hud -p`（TUI / `--plain` / `--json`）完整上下文与分层遥测诊断视图、六边形根验签与完整显式策略隐私保证、单句柄完整前缀连续性校验、零写盘、全量脱敏与 5 语词典一致。
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
 
   1. `internal/app/inspect_context_diagnostics_test.go`：
      - `TestInspectAuthorizedAndDeniedPrivacyGatesSyncAndAsync`：(a) **正例端到端夹具**：经 `RenderService` 配合同步 `SessionSnapshotStore` 与异步 `AsyncSessionSnapshotStore`（`FlushContext`）保存合法授权 v1 快照后运行 `Inspect`，断言只读 `VerifyAgyConvRootDigest == true`、实时 `agydb` 采集执行（调用 `== 1`）并合并最新 DB 指标、且 `Inspect` 零写盘零创建 `.hmac.key`；(b) **9 类反例**：旧版无 `privacyPolicy`、`version=1` 含有效 `agyConvRootDigest` 但缺失布尔字段、`version=1` 布尔字段为 `null`、`version=1` 布尔字段为字符串 `"false"`、未知 `version=2`、显式 `--config`（`explicitConfigUsed=true`）、CWD 脱敏 HMAC 验签失败、`agyLocalDbDenied=true` 与 `agyConvRootDigest` 不匹配，在全局默认 `agyLocalDb=true` 下运行 `Inspect`，断言 `agydb` 采集与 `ChangeSignature` 探测调用均为 `0` 且零写盘，同时所有历史/残缺快照正文均正常展示；
@@ -401,25 +401,25 @@
   2. `internal/adapter/inbound/tui/inspect_test.go`（`TestInspectTUIAndPlainRenderContextBudgetTriggerBreakdownTokensAndMCP`）：断言 TUI `InspectModel` 与 `FormatInspectPlain` 均完整渲染有效/物理对账、触发阈值、Pi 超大与非法 reserve 回退诊断、Orchestrator 双角色、压缩态、相干 Layer 1 `Tokens`（含 `uncached` 与 `reasoning` 子集）、Layer 2 Agy 10 类 `TokenBreakdown` 与 `MCP`；
   3. 跑 `internal/adapter/outbound/i18n/translator_test.go` 校验 5 语词典键完全一致。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`go test -race -v ./internal/app -run 'TestInspectAuthorizedAndDeniedPrivacyGates|TestInspectBidirectionalReprojection' && go test -race -v ./internal/adapter/inbound/tui -run TestInspectTUIAndPlainRenderContextBudgetTriggerBreakdownTokensAndMCP`
   预期：断言失败。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   按文件列表完成 `inspect_service.go`、`cli/root.go`（解除 `InspectService` 的 `"agydb"` 过滤并注入 `SetAgyConvRootResolver`）、`inspect_redact.go`、`tui/inspect.go` 及全部 5 个 locale JSON 文件的新增文案键。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`go test -race -v ./internal/app -run TestInspect && go test -race -v ./internal/adapter/inbound/cli ./internal/adapter/inbound/tui ./internal/adapter/outbound/i18n && go vet ./... && go test ./internal -run TestASTArchitectureBoundaries`
   预期：全部通过，5 语键对齐测试绿，AST 架构守卫绿。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T07): add versioned inspect privacy gates, bidirectional reprojection, freshness-guarded rollout override, plain parity, and 5-locale keys"`
 
-红转绿记录：
+红转绿记录：先行红绿——红：`inspect_context_diagnostics_test.go` 编译失败（缺 `SetAgyConvRootResolver`）、`tui/inspect_test.go` 与 `cli/inspect_t06_zero_discovery_test.go` 断言失败；绿：`app` `TestInspect` 23 项 + `cli`/`tui`/`i18n` 3 包 245 项 + `go vet ./...` + `TestASTArchitectureBoundaries` + `go.mod`/`go.sum` 零改动全部通过。
 
 ---
 

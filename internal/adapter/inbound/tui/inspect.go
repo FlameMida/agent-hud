@@ -401,9 +401,12 @@ func (m *InspectModel) renderSections(cardW int) string {
 			tText(tr, loc, "inspect.label.context", "Context"), formatInspectContext(st.Context, true),
 			tText(tr, loc, "inspect.label.status", "Status"), nonEmptyOr(layout.RedactText(st.Status.State), "-"),
 		))
+		if st.ContextDiagnostics != nil {
+			rows = append(rows, formatContextDiagnosticsLines(st.ContextDiagnostics, st.Session, tr, loc)...)
+		}
 		if st.Tokens != nil {
-			rows = append(rows, fmt.Sprintf("%s: total=%d  in=%d  out=%d  speed=%.1f tok/s",
-				tText(tr, loc, "inspect.label.tokens", "Tokens"), st.Tokens.Total, st.Tokens.Input, st.Tokens.Output, st.Tokens.SpeedTokSec,
+			rows = append(rows, fmt.Sprintf("%s: %s",
+				tText(tr, loc, "inspect.label.tokens", "Tokens"), formatInspectTokensLine(st.Tokens),
 			))
 		}
 		if st.Speed != nil {
@@ -557,7 +560,9 @@ func (m *InspectModel) renderSections(cardW int) string {
 				tText(tr, loc, "inspect.label.env", "Env"), st.Env.SandboxOn, st.Env.SandboxKnown, st.Env.RuleFiles, st.Env.HookCount))
 		}
 		if st.MCP != nil {
-			eRows = append(eRows, fmt.Sprintf("  MCP: servers=%d  errors=%d", st.MCP.ServerCount, st.MCP.ErrorCount))
+			eRows = append(eRows, fmt.Sprintf("  %s: %s",
+				tText(tr, loc, "inspect.label.mcp", "MCP"), formatInspectMCPLine(st.MCP),
+			))
 		}
 		if st.Memory != nil {
 			eRows = append(eRows, fmt.Sprintf("  %s: %s",
@@ -609,6 +614,15 @@ func FormatInspectPlain(report port.InspectReport, tr port.Translator, locale st
 	}
 	if st.Context.HasPct || st.Context.HasLimit || st.Context.UsedUnknown {
 		fmt.Fprintf(&b, "Context: %s\n", formatInspectContext(st.Context, false))
+	}
+	if st.ContextDiagnostics != nil {
+		for _, ln := range formatContextDiagnosticsLines(st.ContextDiagnostics, st.Session, tr, locale) {
+			b.WriteString(ln)
+			b.WriteByte('\n')
+		}
+	}
+	if st.Tokens != nil {
+		fmt.Fprintf(&b, "%s: %s\n", tText(tr, locale, "inspect.label.tokens", "Tokens"), formatInspectTokensLine(st.Tokens))
 	}
 	if st.Speed != nil {
 		fmt.Fprintf(&b, "Speed: %s\n", formatSpeedSummary(st.Speed))
@@ -672,13 +686,16 @@ func FormatInspectPlain(report port.InspectReport, tr port.Translator, locale st
 		fmt.Fprintf(&b, "  Quota %s: %s\n", layout.RedactText(nonEmptyOr(report.HostID, "session")), strings.Join(parts, ", "))
 	}
 
-	if st.Git != nil || st.Env != nil || st.Memory != nil {
+	if st.Git != nil || st.Env != nil || st.MCP != nil || st.Memory != nil {
 		b.WriteString("\n" + tText(tr, locale, "inspect.sec.env", "Workspace Environment, Git & Memory") + ":\n")
 		if st.Git != nil {
 			fmt.Fprintf(&b, "  Git: %s (staged=%d mod=%d ahead=%d)\n", layout.RedactText(st.Git.Branch), st.Git.Staged, st.Git.Modified, st.Git.Ahead)
 		}
 		if st.Env != nil {
 			fmt.Fprintf(&b, "  Env: sandbox=%v rules=%d hooks=%d\n", st.Env.SandboxOn, st.Env.RuleFiles, st.Env.HookCount)
+		}
+		if st.MCP != nil {
+			fmt.Fprintf(&b, "  %s: %s\n", tText(tr, locale, "inspect.label.mcp", "MCP"), formatInspectMCPLine(st.MCP))
 		}
 		if st.Memory != nil {
 			fmt.Fprintf(&b, "  Memory: %s\n", formatMemoryRatio(st.Memory))
@@ -793,5 +810,131 @@ func formatInspectContext(ctx hud.MetricRatio, spaced bool) string {
 		}
 		return "?"
 	}
-	return fmt.Sprintf("%.0f%% (%d%s%d)", ctx.UsedPct, ctx.Used, sep, ctx.Limit)
+	prefix := ""
+	if ctx.Estimated {
+		prefix = "~"
+	}
+	return fmt.Sprintf("%s%.0f%% (%s%d%s%d)", prefix, ctx.UsedPct, prefix, ctx.Used, sep, ctx.Limit)
+}
+
+func formatContextDiagnosticsLines(d *hud.ContextDiagnostics, sess *hud.SessionMeta, tr port.Translator, loc string) []string {
+	if d == nil {
+		return nil
+	}
+	var lines []string
+	var parts []string
+	if d.BudgetMode != "" {
+		parts = append(parts, "mode="+layout.RedactText(d.BudgetMode))
+	}
+	if d.ReconcileState != "" {
+		parts = append(parts, "state="+layout.RedactText(d.ReconcileState))
+	}
+	if d.EffectiveLimit > 0 || d.EffectiveLimitSource != "" {
+		parts = append(parts, fmt.Sprintf("effective=%d (%s)", d.EffectiveLimit, nonEmptyOr(layout.RedactText(d.EffectiveLimitSource), "unknown")))
+	}
+	if d.PhysicalLimit > 0 || d.PhysicalLimitSource != "" {
+		parts = append(parts, fmt.Sprintf("physical=%d (%s)", d.PhysicalLimit, nonEmptyOr(layout.RedactText(d.PhysicalLimitSource), "unknown")))
+	}
+	if d.CompactTriggerTokens > 0 {
+		tPfx := ""
+		if d.CompactTriggerEstimated {
+			tPfx = "~"
+		}
+		parts = append(parts, fmt.Sprintf("%s=%s%d", tText(tr, loc, "inspect.label.trigger", "Trigger"), tPfx, d.CompactTriggerTokens))
+	}
+	if d.AutoCompactDisabled {
+		parts = append(parts, "autoCompact=disabled")
+	}
+	if strings.TrimSpace(d.OverrideRaw) != "" {
+		parts = append(parts, "override="+layout.RedactText(d.OverrideRaw))
+	}
+	if len(parts) > 0 {
+		lines = append(lines, fmt.Sprintf("%s: %s", tText(tr, loc, "inspect.label.budget", "Context Budget"), strings.Join(parts, " | ")))
+	}
+
+	switch d.EffectiveLimitSource {
+	case "pi_oversized_reserve":
+		lines = append(lines, "  "+tText(tr, loc, "inspect.diag.pi_oversized_reserve", "Pi reserveTokens >= context window; falling back to physical window display"))
+	case "pi_invalid_settings":
+		lines = append(lines, "  "+tText(tr, loc, "inspect.diag.pi_invalid_settings", "Pi compaction settings invalid; falling back to physical window display"))
+	}
+
+	if d.Orchestrator != nil {
+		lines = append(lines, fmt.Sprintf("%s: planner=%d | executor=%d | active=%s",
+			tText(tr, loc, "inspect.label.orchestrator", "Orchestrator"),
+			d.Orchestrator.PlannerLimit,
+			d.Orchestrator.ExecutorLimit,
+			nonEmptyOr(layout.RedactText(d.Orchestrator.ActiveRole), "-"),
+		))
+	}
+
+	compactions := 0
+	if sess != nil {
+		compactions = sess.Compactions
+	}
+	if d.CompactedActive || d.CompactionEstimatedUsed > 0 || compactions > 0 {
+		var cParts []string
+		cParts = append(cParts, fmt.Sprintf("active=%v", d.CompactedActive))
+		if d.CompactionEstimatedUsed > 0 {
+			cParts = append(cParts, fmt.Sprintf("est=~%d", d.CompactionEstimatedUsed))
+		}
+		if compactions > 0 {
+			cParts = append(cParts, fmt.Sprintf("count=%d", compactions))
+		}
+		lines = append(lines, fmt.Sprintf("%s: %s", tText(tr, loc, "inspect.label.compaction", "Compaction"), strings.Join(cParts, " | ")))
+	}
+
+	if tb := d.TokenBreakdown; tb != nil && tb.Total > 0 {
+		src := nonEmptyOr(layout.RedactText(tb.Source), "agy_db")
+		lines = append(lines, fmt.Sprintf("%s (%s): system=%d tools=%d mcp=%d rules=%d skills=%d subagents=%d messages=%d workflows=%d plugins=%d flows=%d (fixed=%d total=%d)",
+			tText(tr, loc, "inspect.label.breakdown", "Context Breakdown"),
+			src,
+			tb.System, tb.Tools, tb.MCP, tb.Rules, tb.Skills, tb.Subagents, tb.Messages, tb.Workflows, tb.Plugins, tb.Flows,
+			tb.FixedOverhead, tb.Total,
+		))
+	}
+	return lines
+}
+
+func formatInspectTokensLine(t *hud.TokenStats) string {
+	if t == nil {
+		return "-"
+	}
+	parts := []string{
+		fmt.Sprintf("total=%d", t.Total),
+		fmt.Sprintf("in=%d", t.Input),
+	}
+	if t.HasUncachedInput || t.UncachedInput > 0 {
+		parts = append(parts, fmt.Sprintf("uncached=%d", t.UncachedInput))
+	}
+	parts = append(parts, fmt.Sprintf("out=%d", t.Output))
+	if t.CacheRead > 0 || t.CacheWrite > 0 {
+		parts = append(parts, fmt.Sprintf("cache_r=%d", t.CacheRead), fmt.Sprintf("cache_w=%d", t.CacheWrite))
+	}
+	if t.Reasoning > 0 {
+		parts = append(parts, fmt.Sprintf("reasoning=%d", t.Reasoning))
+	}
+	if t.SpeedTokSec > 0 {
+		parts = append(parts, fmt.Sprintf("speed=%.1f tok/s", t.SpeedTokSec))
+	}
+	return strings.Join(parts, "  ")
+}
+
+func formatInspectMCPLine(m *hud.MCPInfo) string {
+	if m == nil {
+		return "-"
+	}
+	out := fmt.Sprintf("servers=%d  errors=%d", m.ServerCount, m.ErrorCount)
+	if len(m.UsedServers) > 0 {
+		clean := make([]string, 0, len(m.UsedServers))
+		for _, s := range m.UsedServers {
+			if rs := layout.RedactText(s); rs != "" {
+				clean = append(clean, rs)
+			}
+		}
+		if len(clean) > 0 {
+			out += "  used=[" + strings.Join(clean, ", ") + "]"
+		}
+	}
+	return out
 }

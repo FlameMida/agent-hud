@@ -156,8 +156,9 @@ type renderPipeline struct {
 	updStateStore     *updateadapter.StateStore
 	syncTrigger       *syncadapter.BackgroundTrigger
 	updateTrigger     *syncadapter.BackgroundUpdateTrigger
-	collectors        []port.Collector
-	renderSvc         *app.RenderService
+	collectors          []port.Collector
+	agyConvRootResolver port.AgyConvRootResolver
+	renderSvc           *app.RenderService
 	builder           *layout.Builder
 	emitter           port.TargetEmitter
 	uiEmitter         port.TargetEmitter
@@ -307,8 +308,9 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 			updStateStore:     updStateStore,
 			syncTrigger:       syncTrigger,
 			updateTrigger:     updateTrigger,
-			collectors:        collectors,
-			renderSvc:         renderSvc,
+			collectors:          collectors,
+			agyConvRootResolver: agyConvRootResolver,
+			renderSvc:           renderSvc,
 			builder:           builder,
 			emitter:           emitter,
 			uiEmitter:         uiEmitter,
@@ -344,8 +346,9 @@ func buildRenderPipeline(env map[string]string, singleHost string, longLived boo
 		updStateStore:  updStateStore,
 		syncTrigger:    syncTrigger,
 		updateTrigger:  updateTrigger,
-		collectors:     collectors,
-		renderSvc:      renderSvc,
+		collectors:          collectors,
+		agyConvRootResolver: agyConvRootResolver,
+		renderSvc:           renderSvc,
 		builder:        builder,
 		emitter:        emitter,
 		uiEmitter:      uiEmitter,
@@ -442,11 +445,6 @@ func NewDefaultRunnerWithOptions(env map[string]string, opts ...RunnerOption) *R
 	roCache := cache.NewReadOnlyCacheStore(p.fileCache)
 	roCollectors := make([]port.Collector, 0, len(p.collectors))
 	for _, col := range p.collectors {
-		// T06 fail-closed staged rollout: explicitly exclude agydb from InspectService until
-		// T07 lands mandatory pre-collection SnapshotPrivacyPolicy + AgyConvRootDigest gating.
-		if strings.EqualFold(col.Name(), "agydb") {
-			continue
-		}
 		if sc, ok := col.(port.CacheScopedCollector); ok {
 			roCollectors = append(roCollectors, sc.WithCacheStore(roCache))
 		} else {
@@ -459,6 +457,7 @@ func NewDefaultRunnerWithOptions(env map[string]string, opts ...RunnerOption) *R
 	inspectSvc.SetConfigStore(p.cfgStore)
 	inspectSvc.SetTranslator(p.tr)
 	inspectSvc.SetCostResolver(p.costResolver)
+	inspectSvc.SetAgyConvRootResolver(p.agyConvRootResolver)
 
 	pricingFetcher := pricingadapter.NewFetcher()
 	syncStateStore := syncadapter.NewStateStore(cacheDir)

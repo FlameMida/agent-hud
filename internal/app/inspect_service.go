@@ -13,19 +13,20 @@ import (
 )
 
 // InspectService implements port.InspectUseCase by loading recent render snapshots,
-// supplementing narrow-skipped local probes strictly read-only, evaluating shared speed/cost
-// telemetry, and redacting all external DTOs.
+// enforcing pre-collection versioned privacy gates, supplementing narrow-skipped local probes
+// strictly read-only, evaluating/reprojecting shared context & telemetry, and redacting external DTOs.
 type InspectService struct {
-	sessionSnap  port.SessionSnapshotStore
-	collectors   []port.Collector
-	ledger       port.LedgerStore
-	quotaSnap    port.QuotaSnapshotStore
-	hookStore    port.HookEventStore
-	cfgStore     port.ConfigStore
-	costResolver *CostResolver
-	roCache      port.ReadOnlyCacheStore
-	tr           port.Translator
-	nowFn        func() time.Time
+	sessionSnap         port.SessionSnapshotStore
+	collectors          []port.Collector
+	ledger              port.LedgerStore
+	quotaSnap           port.QuotaSnapshotStore
+	hookStore           port.HookEventStore
+	cfgStore            port.ConfigStore
+	costResolver        *CostResolver
+	roCache             port.ReadOnlyCacheStore
+	agyConvRootResolver port.AgyConvRootResolver
+	tr                  port.Translator
+	nowFn               func() time.Time
 }
 
 // NewInspectService constructs an InspectService.
@@ -62,6 +63,12 @@ func (s *InspectService) SetCostResolver(r *CostResolver) {
 // SetReadOnlyCacheStore enforces strictly zero-disk-write collector supplementation.
 func (s *InspectService) SetReadOnlyCacheStore(ro port.ReadOnlyCacheStore) {
 	s.roCache = ro
+}
+
+// SetAgyConvRootResolver injects the canonical Antigravity CLI conversations root resolver
+// for pre-collection read-only AgyConvRootDigest verification.
+func (s *InspectService) SetAgyConvRootResolver(fn port.AgyConvRootResolver) {
+	s.agyConvRootResolver = fn
 }
 
 // SetTranslator configures locale resolution for InspectReport.EffectiveLocale.
@@ -105,8 +112,50 @@ func (s *InspectService) ListSessions(_ context.Context) ([]port.SessionSummary,
 	return RedactSessionSummaries(out), nil
 }
 
+type inspectLoadedConfig struct {
+	prof         config.Profile
+	effProfile   config.Profile
+	cfgDomainKey string
+	cfgFileHash  string
+	cfgLoadErr   error
+	hasCfgStore  bool
+}
+
+func (s *InspectService) loadConfigReadOnly(configCWD, hostID string) inspectLoadedConfig {
+	res := inspectLoadedConfig{}
+	res.prof, _ = config.PresetProfile("full")
+	if s.cfgStore != nil {
+		res.hasCfgStore = true
+		if snapLoader, ok := s.cfgStore.(port.ConfigSnapshotLoader); ok {
+			loaded, _, dk, fh, valid, err := snapLoader.LoadEffectiveWithDigest(configCWD, "")
+			res.cfgLoadErr = err
+			if err == nil || loaded.Preset != "" {
+				res.prof = loaded
+			}
+			if valid {
+				res.cfgDomainKey, res.cfgFileHash = dk, fh
+			}
+		} else {
+			loaded, _, err := s.cfgStore.LoadEffective(configCWD, "")
+			res.cfgLoadErr = err
+			if err == nil || loaded.Preset != "" {
+				res.prof = loaded
+			}
+			if digester, ok := s.cfgStore.(configDomainDigester); ok {
+				if dk, fh, valid := digester.ConfigDomainDigest(configCWD, ""); valid {
+					res.cfgDomainKey, res.cfgFileHash = dk, fh
+				}
+			}
+		}
+	}
+	res.effProfile = config.ResolveForHost(res.prof, hostID)
+	return res
+}
+
 // Inspect returns full unclipped session details or an empty-fallback live workspace probe,
-// performing strictly zero disk writes and full external DTO redaction.
+// performing strictly zero disk writes, enforcing versioned privacy gates before any agydb probe,
+// reprojecting context diagnostics bidirectionally, verifying single-FD rollout continuity,
+// and redacting all external DTOs.
 func (s *InspectService) Inspect(ctx context.Context, req port.InspectRequest) (port.InspectReport, error) {
 	now := s.nowFn().UTC()
 	sessions, _ := s.ListSessions(ctx)
@@ -139,6 +188,10 @@ func (s *InspectService) Inspect(ctx context.Context, req port.InspectRequest) (
 			state.Workspace.SessionID = snap.SessionID
 		}
 
+		// Preserve immutable snapshot diagnostics/evidence before live supplementation mutates state.
+		snapDiag := hud.CloneContextDiagnostics(snap.State.ContextDiagnostics)
+		snapCtx := snap.State.Context
+
 		// Determine verified directory identity (fail-closed for NoWorkspace, redacted-unverified,
 		// or legacy relative-path snapshots — NEVER borrow caller directory or trust "***").
 		allowDirOps := false
@@ -163,6 +216,37 @@ func (s *InspectService) Inspect(ctx context.Context, req port.InspectRequest) (
 				dirCWD = snapCWD
 			}
 		}
+		cwdVerified := allowDirOps
+
+		configCWD := ""
+		if allowDirOps {
+			configCWD = dirCWD
+		}
+
+		// Load effective config BEFORE supplementState so pre-collection privacy gates run first!
+		cfg := s.loadConfigReadOnly(configCWD, state.HostID)
+		configAllowsAgyDB := config.ResolveEffectiveAgyLocalDb(cfg.prof, config.Profile{}, state.HostID, cfg.cfgLoadErr)
+
+		// Mandatory pre-collection versioned privacy gate for live agydb discovery:
+		// Denies legacy v0, incomplete/null/wrong-type v1, unknown versions, explicit --config,
+		// unverified redacted workspace, agyLocalDbDenied=true, and mismatched/unverified CLI root.
+		allowLiveAgyDB := false
+		if strings.EqualFold(strings.TrimSpace(state.HostID), "agy") && configAllowsAgyDB {
+			if snap.PrivacyPolicy != nil && snap.PrivacyPolicy.IsCompleteV1() &&
+				!*snap.PrivacyPolicy.AgyLocalDbDenied &&
+				!*snap.PrivacyPolicy.ExplicitConfigUsed &&
+				(!*snap.PrivacyPolicy.WorkspaceConfigMayApply || cwdVerified) {
+				if s.agyConvRootResolver != nil && strings.TrimSpace(snap.PrivacyPolicy.AgyConvRootDigest) != "" {
+					if verifier, ok := s.sessionSnap.(port.SnapshotAgyConvRootVerifier); ok {
+						if convRoot, okRoot := s.agyConvRootResolver(req.Env); okRoot && strings.TrimSpace(convRoot) != "" {
+							if verifier.VerifyAgyConvRootDigest(convRoot, snap.PrivacyPolicy.AgyConvRootDigest) {
+								allowLiveAgyDB = true
+							}
+						}
+					}
+				}
+			}
+		}
 
 		origDisplayCWD := snap.CWD
 		if origDisplayCWD == "" {
@@ -181,18 +265,40 @@ func (s *InspectService) Inspect(ctx context.Context, req port.InspectRequest) (
 			state.Workspace.TranscriptPath = ""
 		}
 
-		roCols := s.readOnlyCollectorsFiltered(allowDirOps, snap.TranscriptPathRedacted)
-		s.supplementState(ctx, &state, roCols)
+		// Configure single-FD full-prefix continuity check when snapshot carries a Codex rollout anchor.
+		var continuityCheck *port.RolloutContinuityCheck
+		if strings.EqualFold(strings.TrimSpace(state.HostID), "codex") &&
+			snapDiag != nil && snapDiag.Evidence != nil &&
+			snapDiag.Evidence.RolloutOffset > 0 &&
+			strings.TrimSpace(snapDiag.Evidence.RolloutPrefixFullSHA256) != "" {
+			continuityCheck = &port.RolloutContinuityCheck{
+				ExpectedOffset:        snapDiag.Evidence.RolloutOffset,
+				ExpectedFullPrefixSHA: snapDiag.Evidence.RolloutPrefixFullSHA256,
+			}
+		}
+
+		roCols := s.readOnlyCollectorsFiltered(allowDirOps, snap.TranscriptPathRedacted, allowLiveAgyDB)
+		supRes := s.supplementState(ctx, &state, roCols, continuityCheck, snapDiag, snapCtx)
 		if s.hookStore != nil && state.HostID != "" && strings.TrimSpace(state.Workspace.SessionID) != "" {
 			if hs, ok := s.hookStore.LoadFresh(state.HostID, state.Workspace.SessionID, now); ok {
 				mergeHookActivity(&state, &hs)
 			}
 		}
-		configCWD := ""
-		if allowDirOps {
-			configCWD = dirCWD
-		}
-		effLocale, costEnabled := s.evaluateTelemetry(&state, roCols, configCWD, snap.TranscriptPathRedacted, req.Env, now)
+
+		effLocale, costEnabled := s.evaluateInspectTelemetry(
+			&state,
+			roCols,
+			cfg,
+			snap.TranscriptPathRedacted,
+			req.Env,
+			now,
+			snapDiag,
+			snapCtx,
+			allowLiveAgyDB,
+			configAllowsAgyDB,
+			supRes.codexRolloutUpgraded,
+			supRes.codexLiveState,
+		)
 		report.EffectiveLocale = effLocale
 		report.CostEnabled = costEnabled
 
@@ -230,9 +336,11 @@ func (s *InspectService) Inspect(ctx context.Context, req port.InspectRequest) (
 		if strings.TrimSpace(effCWD) != "" {
 			state.Workspace.ProjectName = filepath.Base(effCWD)
 		}
-		roCols := s.readOnlyCollectorsFiltered(strings.TrimSpace(effCWD) != "", false)
-		s.supplementState(ctx, &state, roCols)
-		effLocale, costEnabled := s.evaluateTelemetry(&state, roCols, effCWD, false, req.Env, now)
+		cfg := s.loadConfigReadOnly(effCWD, state.HostID)
+		// Empty fallback never has an authorized snapshot, so agydb is strictly denied.
+		roCols := s.readOnlyCollectorsFiltered(strings.TrimSpace(effCWD) != "", false, false)
+		s.supplementState(ctx, &state, roCols, nil, nil, hud.MetricRatio{})
+		effLocale, costEnabled := s.evaluateInspectTelemetry(&state, roCols, cfg, false, req.Env, now, nil, hud.MetricRatio{}, false, false, false, hud.CanonicalState{})
 		report.EffectiveLocale = effLocale
 		report.CostEnabled = costEnabled
 		report.FallbackEmpty = true
@@ -258,7 +366,7 @@ func (s *InspectService) Inspect(ctx context.Context, req port.InspectRequest) (
 	return report, nil
 }
 
-func (s *InspectService) readOnlyCollectorsFiltered(allowDirOps, transcriptRedacted bool) []port.Collector {
+func (s *InspectService) readOnlyCollectorsFiltered(allowDirOps, transcriptRedacted, allowLiveAgyDB bool) []port.Collector {
 	if len(s.collectors) == 0 {
 		return nil
 	}
@@ -268,6 +376,9 @@ func (s *InspectService) readOnlyCollectorsFiltered(allowDirOps, transcriptRedac
 			continue
 		}
 		name := strings.ToLower(strings.TrimSpace(c.Name()))
+		if name == "agydb" && !allowLiveAgyDB {
+			continue
+		}
 		if !allowDirOps && (name == "git" || name == "workspace" || name == "custom") {
 			continue
 		}
@@ -330,44 +441,27 @@ func (s *InspectService) resolveLocaleTag(configured string, env map[string]stri
 	}
 }
 
-func (s *InspectService) evaluateTelemetry(
+func (s *InspectService) evaluateInspectTelemetry(
 	state *hud.CanonicalState,
 	cols []port.Collector,
-	configCWD string,
+	cfg inspectLoadedConfig,
 	transcriptRedacted bool,
 	env map[string]string,
 	now time.Time,
+	snapDiag *hud.ContextDiagnostics,
+	snapCtx hud.MetricRatio,
+	allowLiveAgyDB bool,
+	configAllowsAgyDB bool,
+	codexRolloutUpgraded bool,
+	codexLiveState hud.CanonicalState,
 ) (string, bool) {
 	if state == nil {
 		return s.resolveLocaleTag("en", env), false
 	}
-	// Resolve effProfile FIRST (using already-verified trusted configCWD) BEFORE calling
-	// BoundChannelHost or CostResolver so cost.enabled=false performs ZERO CostState/Ledger IO!
-	prof, _ := config.PresetProfile("full")
-	var cfgDomainKey, cfgFileHash string
-	if s.cfgStore != nil {
-		if snapLoader, ok := s.cfgStore.(port.ConfigSnapshotLoader); ok {
-			if loaded, _, dk, fh, valid, err := snapLoader.LoadEffectiveWithDigest(configCWD, ""); err == nil || loaded.Preset != "" {
-				prof = loaded
-				if valid {
-					cfgDomainKey, cfgFileHash = dk, fh
-				}
-			}
-		} else {
-			if loaded, _, err := s.cfgStore.LoadEffective(configCWD, ""); err == nil || loaded.Preset != "" {
-				prof = loaded
-			}
-			if digester, ok := s.cfgStore.(configDomainDigester); ok {
-				if dk, fh, valid := digester.ConfigDomainDigest(configCWD, ""); valid {
-					cfgDomainKey, cfgFileHash = dk, fh
-				}
-			}
-		}
-	}
-	effProfile := config.ResolveForHost(prof, state.HostID)
+	effProfile := cfg.effProfile
 	costEnabled := effProfile.CostEnabled()
 	effLocale := ""
-	if s.cfgStore != nil {
+	if cfg.hasCfgStore {
 		effLocale = s.resolveLocaleTag(effProfile.Locale, env)
 	}
 
@@ -396,18 +490,203 @@ func (s *InspectService) evaluateTelemetry(
 		}
 	}
 
-	_ = EvaluateTelemetryReadOnly(state, effProfile, TelemetryReadOnlyDeps{
-		CostResolver:    s.costResolver,
-		QuotaSnap:       s.quotaSnap,
-		HookStore:       s.hookStore,
-		AgySteps:        agySteps,
-		ConfigDomainKey: cfgDomainKey,
-		ConfigFileHash:  cfgFileHash,
+	// Determine whether we have versioned ContextSourceEvidence enabling lossless offline
+	// bidirectional autoCompact <-> physical reprojection without original host env or live catalog.
+	hasEvidence := snapDiag != nil && snapDiag.Evidence != nil && snapDiag.Evidence.SchemaVersion == 1
+	liveAgyReady := allowLiveAgyDB && state.AgyDB != nil && state.AgyDB.Available
+
+	var reproCatalogRawLimit int64
+	reproAgyEnabled := allowLiveAgyDB
+	if hasEvidence {
+		ev := snapDiag.Evidence
+		reproCatalogRawLimit = ev.CatalogRawLimit
+		reconstructStateFromEvidence(state, snapDiag, snapCtx, liveAgyReady, configAllowsAgyDB, codexRolloutUpgraded, codexLiveState)
+		if !liveAgyReady && configAllowsAgyDB && ev.Hints != nil && ev.Hints.AgyDBAvailable {
+			reproAgyEnabled = true
+		}
+	}
+
+	evalRes := EvaluateTelemetryReadOnly(state, effProfile, TelemetryReadOnlyDeps{
+		CostResolver:      s.costResolver,
+		QuotaSnap:         s.quotaSnap,
+		HookStore:         s.hookStore,
+		AgySteps:          agySteps,
+		ConfigDomainKey:   cfg.cfgDomainKey,
+		ConfigFileHash:    cfg.cfgFileHash,
+		AgyLocalDbEnabled: reproAgyEnabled,
 	}, now)
+
+	// If snapshot carried CatalogRawLimit and CostResolver had no/different catalog, re-reconcile
+	// with snapshot's immutable CatalogRawLimit to stay immune to offline catalog drift!
+	if hasEvidence && reproCatalogRawLimit > 0 && evalRes.CostCandidate.CatalogRawLimit != reproCatalogRawLimit {
+		rawCtx := buildRawContextFromEvidence(snapDiag.Evidence, snapCtx, codexRolloutUpgraded, codexLiveState)
+		reconcileStateContextPure(state, rawCtx, effProfile, reproCatalogRawLimit, reproAgyEnabled)
+	}
+
+	// Preserve snapshot's rollout continuity evidence onto reprojected diagnostics when not upgraded.
+	if hasEvidence && !codexRolloutUpgraded && state.ContextDiagnostics != nil && state.ContextDiagnostics.Evidence != nil {
+		ev := snapDiag.Evidence
+		if ev.RolloutOffset > 0 && state.ContextDiagnostics.Evidence.RolloutOffset == 0 {
+			state.ContextDiagnostics.Evidence.RolloutUsed = ev.RolloutUsed
+			state.ContextDiagnostics.Evidence.RolloutLimit = ev.RolloutLimit
+			state.ContextDiagnostics.Evidence.RolloutEstimated = ev.RolloutEstimated
+			state.ContextDiagnostics.Evidence.RolloutModel = ev.RolloutModel
+			state.ContextDiagnostics.Evidence.RolloutCompactions = ev.RolloutCompactions
+			state.ContextDiagnostics.Evidence.RolloutOffset = ev.RolloutOffset
+			state.ContextDiagnostics.Evidence.RolloutSourceGen = ev.RolloutSourceGen
+			state.ContextDiagnostics.Evidence.RolloutPrefixFullSHA256 = ev.RolloutPrefixFullSHA256
+		}
+	}
+
 	if !costEnabled {
 		state.Cost = nil
 	}
 	return effLocale, costEnabled
+}
+
+func buildRawContextFromEvidence(
+	ev *hud.ContextSourceEvidence,
+	snapCtx hud.MetricRatio,
+	codexRolloutUpgraded bool,
+	codexLiveState hud.CanonicalState,
+) hud.MetricRatio {
+	if codexRolloutUpgraded && codexLiveState.HasRolloutContext && codexLiveState.RolloutContextUsed > 0 {
+		lim := ev.HostLimit
+		limSrc := ev.HostLimitSource
+		if lim <= 0 && codexLiveState.RolloutContextLimit > 0 {
+			lim = codexLiveState.RolloutContextLimit
+			limSrc = "host"
+		}
+		return hud.MetricRatio{
+			Used:           codexLiveState.RolloutContextUsed,
+			HasHostUsed:    true,
+			UsedUnknown:    false,
+			Estimated:      codexLiveState.RolloutContextEstimated,
+			Limit:          lim,
+			HasLimit:       lim > 0,
+			LimitSource:    limSrc,
+			HostUsedPct:    ev.HostUsedPct,
+			HasHostUsedPct: ev.HasHostUsedPct,
+			Unit:           "tokens",
+		}
+	}
+	used := ev.HostUsed
+	hasHostUsed := ev.HasHostUsed
+	estimated := ev.ObservedEstimated
+	if ev.ObservedUsed > 0 && (!hasHostUsed || estimated) {
+		used = ev.ObservedUsed
+		hasHostUsed = true
+	}
+	usedUnknown := !hasHostUsed && (ev.HasHostUsedPct || ev.HostLimit > 0 || snapCtx.UsedUnknown)
+	return hud.MetricRatio{
+		Used:           used,
+		HasHostUsed:    hasHostUsed,
+		UsedUnknown:    usedUnknown,
+		Estimated:      estimated,
+		Limit:          ev.HostLimit,
+		HasLimit:       ev.HostLimit > 0,
+		LimitSource:    ev.HostLimitSource,
+		HostUsedPct:    ev.HostUsedPct,
+		HasHostUsedPct: ev.HasHostUsedPct,
+		UsedPct:        ev.HostUsedPct,
+		HasPct:         ev.HasHostUsedPct,
+		PctSource: func() string {
+			if ev.HasHostUsedPct {
+				return "host"
+			}
+			return ""
+		}(),
+		Unit: "tokens",
+	}
+}
+
+func reconstructStateFromEvidence(
+	state *hud.CanonicalState,
+	snapDiag *hud.ContextDiagnostics,
+	snapCtx hud.MetricRatio,
+	liveAgyReady bool,
+	configAllowsAgyDB bool,
+	codexRolloutUpgraded bool,
+	codexLiveState hud.CanonicalState,
+) {
+	if state == nil || snapDiag == nil || snapDiag.Evidence == nil {
+		return
+	}
+	ev := snapDiag.Evidence
+	if strings.TrimSpace(state.Model.ID) == "" && strings.TrimSpace(ev.ModelID) != "" {
+		state.Model.ID = ev.ModelID
+	}
+
+	// Reconstruct HostContextHints from SanitizedHostBudgetHints (zero original env needed!).
+	if ev.Hints != nil {
+		sh := ev.Hints
+		hints := &hud.HostContextHints{
+			AutoCompactDisabled:        sh.AutoCompactDisabled,
+			ClaudePctOverride:          sh.ClaudePctOverride,
+			ClaudeIsOfficialAPI:        sh.ClaudeIsOfficialAPI,
+			ClaudeVersion:              sh.ClaudeVersion,
+			PiHasExplicitReserve:       sh.PiHasExplicitReserve,
+			PiInvalidCompactionSetting: sh.PiInvalidCompactionSetting,
+			CodexConfigWindow:          sh.CodexConfigWindow,
+			CodexAutoCompactLimit:      sh.CodexAutoCompactLimit,
+			CodexWindowIsUsable:        sh.CodexWindowIsUsable,
+			AgyOverrideRaw:             sh.AgyOverrideRaw,
+		}
+		switch sh.ClaudeExplicitSource {
+		case "claude_env":
+			hints.ClaudeEnvWindow = sh.ClaudeExplicitWindow
+		case "claude_settings":
+			hints.ClaudeSettingsWindow = sh.ClaudeExplicitWindow
+		}
+		if sh.PiReserveTokens != nil {
+			v := *sh.PiReserveTokens
+			hints.PiReserveTokens = &v
+		}
+		state.HostContextHints = hints
+
+		// Reconstruct read-only snapshot AgyDBTelemetry when live DB was not re-fetched
+		// and current config allows agyLocalDb, so autoCompact <-> physical reprojection is lossless.
+		if !liveAgyReady && configAllowsAgyDB && sh.AgyDBAvailable && !sh.AgyDBModelSwitched {
+			var fixedOverhead int64
+			if snapDiag.TokenBreakdown != nil {
+				fixedOverhead = snapDiag.TokenBreakdown.FixedOverhead
+			}
+			summaryEst := sh.AgyDBCompactionEst - fixedOverhead
+			if summaryEst < 0 {
+				summaryEst = 0
+			}
+			db := &hud.AgyDBTelemetry{
+				Available:            true,
+				UsableGenCount:       max(int64(1), sh.AgyDBUsableGenCount),
+				CtxUsed:              sh.AgyDBCtxUsed,
+				CtxMax:               sh.AgyDBCtxMax,
+				ProviderInputTokens:  sh.AgyDBProviderInput,
+				IsOrchestrator:       sh.AgyDBIsOrchestrator,
+				CompactionActive:     sh.AgyDBCompactedActive,
+				CompactionSummaryEst: summaryEst,
+				TokenBreakdown:       hud.CloneContextTokenBreakdown(snapDiag.TokenBreakdown),
+			}
+			if snapDiag.Orchestrator != nil {
+				db.PlannerLimit = snapDiag.Orchestrator.PlannerLimit
+				db.ExecutorLimit = snapDiag.Orchestrator.ExecutorLimit
+				db.ActiveRole = snapDiag.Orchestrator.ActiveRole
+			}
+			state.AgyDB = db
+		}
+	}
+
+	// Restore pre-reconcile raw context so EvaluateTelemetryReadOnly reprojects cleanly.
+	state.Context = buildRawContextFromEvidence(ev, snapCtx, codexRolloutUpgraded, codexLiveState)
+	if codexRolloutUpgraded && codexLiveState.HasRolloutContext {
+		state.HasRolloutContext = true
+		state.RolloutContextUsed = codexLiveState.RolloutContextUsed
+		state.RolloutContextLimit = codexLiveState.RolloutContextLimit
+		state.RolloutContextEstimated = codexLiveState.RolloutContextEstimated
+		state.RolloutContextModel = codexLiveState.RolloutContextModel
+		state.RolloutContextCompactions = codexLiveState.RolloutContextCompactions
+		state.RolloutContextOffset = codexLiveState.RolloutContextOffset
+		state.RolloutPrefixFullSHA256 = codexLiveState.RolloutPrefixFullSHA256
+	}
 }
 
 func extractInspectGatewayHost(env map[string]string) string {
@@ -423,35 +702,109 @@ func extractInspectGatewayHost(env map[string]string) string {
 	return ""
 }
 
-func (s *InspectService) supplementState(ctx context.Context, state *hud.CanonicalState, active []port.Collector) {
+type supplementOutcome struct {
+	codexRolloutUpgraded bool
+	codexLiveState       hud.CanonicalState
+}
+
+func shouldAcceptLiveCodexRolloutReplacement(
+	snapDiag *hud.ContextDiagnostics,
+	live hud.CanonicalState,
+	continuityVerified bool,
+) bool {
+	if !continuityVerified || snapDiag == nil || snapDiag.Evidence == nil {
+		return false
+	}
+	ev := snapDiag.Evidence
+	if !live.HasRolloutContext || live.RolloutContextUsed <= 0 || live.RolloutContextEstimated {
+		return false
+	}
+	if live.RolloutContextOffset <= ev.RolloutOffset {
+		return false
+	}
+	if ev.RolloutSourceGen > 0 && live.SourceGen > 0 && live.SourceGen != ev.RolloutSourceGen {
+		return false
+	}
+	if live.RolloutContextCompactions < ev.RolloutCompactions {
+		return false
+	}
+	snapModel := strings.TrimSpace(ev.RolloutModel)
+	if snapModel == "" {
+		snapModel = strings.TrimSpace(ev.ModelID)
+	}
+	liveModel := strings.TrimSpace(live.RolloutContextModel)
+	if snapModel != "" && liveModel != "" && hud.CanonicalModelFamily(snapModel) != hud.CanonicalModelFamily(liveModel) {
+		return false
+	}
+	return true
+}
+
+func (s *InspectService) supplementState(
+	ctx context.Context,
+	state *hud.CanonicalState,
+	active []port.Collector,
+	continuityCheck *port.RolloutContinuityCheck,
+	snapDiag *hud.ContextDiagnostics,
+	snapCtx hud.MetricRatio,
+) supplementOutcome {
+	var outcome supplementOutcome
 	if len(active) == 0 || state == nil {
-		return
+		return outcome
 	}
 
 	colCtx, cancel := context.WithTimeout(ctx, collectorBudget)
 	defer cancel()
 
 	type colDone struct {
-		idx   int
-		state hud.CanonicalState
-		ok    bool
+		idx                int
+		name               string
+		state              hud.CanonicalState
+		ok                 bool
+		continuityVerified bool
+		usedContinuityAPI  bool
 	}
 	ch := make(chan colDone, len(active))
 	for i, col := range active {
 		local := cloneStateForCollector(*state)
-		go func(idx int, c port.Collector, st hud.CanonicalState) {
+		colName := strings.ToLower(strings.TrimSpace(col.Name()))
+		go func(idx int, name string, c port.Collector, st hud.CanonicalState) {
 			ok := true
+			contOK := false
+			usedCont := false
 			defer func() {
 				if recover() != nil {
 					ok = false
 				}
-				ch <- colDone{idx: idx, state: st, ok: ok}
+				ch <- colDone{
+					idx:                idx,
+					name:               name,
+					state:              st,
+					ok:                 ok,
+					continuityVerified: contOK,
+					usedContinuityAPI:  usedCont,
+				}
 			}()
-			_ = c.Collect(colCtx, &st)
-		}(i, col, local)
+			runCtx := colCtx
+			if sbc, okSBC := c.(port.ScopedBudgetCollector); okSBC {
+				runCtx = sbc.WithOperationBudget(runCtx)
+			}
+			if name == "transcript" && continuityCheck != nil {
+				if rcv, okRCV := c.(port.RolloutContinuityVerifier); okRCV {
+					usedCont = true
+					_, verified, err := rcv.CollectWithContinuityCheck(runCtx, &st, *continuityCheck)
+					if err != nil {
+						ok = false
+						return
+					}
+					contOK = verified
+					return
+				}
+			}
+			_ = c.Collect(runCtx, &st)
+		}(i, colName, col, local)
 	}
 
-	results := make([]hud.CanonicalState, len(active))
+	results := make([]colDone, len(active))
 	collected := make([]bool, len(active))
 	remaining := len(active)
 
@@ -460,7 +813,7 @@ waitLoop:
 		select {
 		case done := <-ch:
 			if done.ok {
-				results[done.idx] = done.state
+				results[done.idx] = done
 				collected[done.idx] = true
 			}
 			remaining--
@@ -469,7 +822,7 @@ waitLoop:
 				select {
 				case done := <-ch:
 					if done.ok {
-						results[done.idx] = done.state
+						results[done.idx] = done
 						collected[done.idx] = true
 					}
 				default:
@@ -479,9 +832,38 @@ waitLoop:
 		}
 	}
 
+	hasSnapEstimate := strings.EqualFold(strings.TrimSpace(state.HostID), "codex") &&
+		((snapCtx.Estimated && snapCtx.Used > 0) ||
+			(snapDiag != nil && snapDiag.Evidence != nil && snapDiag.Evidence.RolloutEstimated && snapDiag.Evidence.RolloutUsed > 0))
+
 	for i := range active {
-		if collected[i] {
-			mergeCollectorResult(state, &results[i])
+		if !collected[i] {
+			continue
 		}
+		done := results[i]
+		if done.name == "transcript" && hasSnapEstimate && continuityCheck != nil {
+			if done.usedContinuityAPI && shouldAcceptLiveCodexRolloutReplacement(snapDiag, done.state, done.continuityVerified) {
+				outcome.codexRolloutUpgraded = true
+				outcome.codexLiveState = cloneCanonicalState(done.state)
+				mergeCollectorResult(state, &done.state)
+			} else {
+				// Continuity/freshness check failed: NEVER overwrite the snapshot's estimated context
+				// or rollout evidence with an unverified/shorter/tampered/model-switched rollout!
+				sanitized := cloneCanonicalState(done.state)
+				sanitized.Context = hud.MetricRatio{}
+				sanitized.HasRolloutContext = false
+				sanitized.RolloutContextUsed = 0
+				sanitized.RolloutContextLimit = 0
+				sanitized.RolloutContextEstimated = false
+				sanitized.RolloutContextModel = ""
+				sanitized.RolloutContextCompactions = 0
+				sanitized.RolloutContextOffset = 0
+				sanitized.RolloutPrefixFullSHA256 = ""
+				mergeCollectorResult(state, &sanitized)
+			}
+			continue
+		}
+		mergeCollectorResult(state, &done.state)
 	}
+	return outcome
 }

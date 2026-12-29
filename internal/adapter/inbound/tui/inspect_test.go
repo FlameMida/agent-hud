@@ -177,3 +177,130 @@ func TestInspectPopupSingleKeyFilterSessionSwitchPollingAndQuit(t *testing.T) {
 		}
 	})
 }
+
+func TestInspectTUIAndPlainRenderContextBudgetTriggerBreakdownTokensAndMCP(t *testing.T) {
+	tr, _ := i18n.NewEmbedTranslator("")
+
+	// 1. Full Agy Orchestrator + compaction + 10-category TokenBreakdown + coherent Layer 1 Tokens (uncached + reasoning) + MCP.
+	agyRep := port.InspectReport{
+		HostID:    "agy",
+		SessionID: "conv-diag",
+		AgeSec:    2,
+		CWD:       "/repo",
+		State: hud.CanonicalState{
+			HostID: "agy",
+			Model:  hud.ModelInfo{DisplayName: "Orchestrator"},
+			Context: hud.MetricRatio{
+				Used: 48_000, Limit: 480_000, HasLimit: true, UsedPct: 10, HasPct: true, Estimated: true,
+			},
+			ContextDiagnostics: &hud.ContextDiagnostics{
+				BudgetMode:              "autoCompact",
+				PhysicalLimit:           1_048_576,
+				PhysicalLimitSource:     "host",
+				EffectiveLimit:          480_000,
+				EffectiveLimitSource:    "agy_db_orchestrator",
+				CompactTriggerTokens:    447_000,
+				CompactTriggerEstimated: true,
+				ReconcileState:          "compacted_estimated",
+				CompactedActive:         true,
+				CompactionEstimatedUsed: 48_000,
+				Orchestrator: &hud.OrchestratorContextInfo{
+					PlannerLimit:  512_000,
+					ExecutorLimit: 480_000,
+					ActiveRole:    "executor",
+				},
+				TokenBreakdown: &hud.ContextTokenBreakdown{
+					Source:        "agy_db",
+					System:        15_000,
+					Tools:         18_000,
+					MCP:           12_000,
+					Rules:         1_000,
+					Skills:        2_000,
+					Subagents:     3_000,
+					Messages:      75_000,
+					Workflows:     4_000,
+					Plugins:       5_000,
+					Flows:         6_000,
+					FixedOverhead: 45_000,
+					Total:         141_000,
+				},
+			},
+			Tokens: &hud.TokenStats{
+				UncachedInput:    150_000,
+				HasUncachedInput: true,
+				Input:            225_000,
+				Output:           1_500,
+				CacheRead:        50_000,
+				CacheWrite:       25_000,
+				Reasoning:        500,
+				Total:            226_500,
+				SpeedTokSec:      300,
+			},
+			MCP: &hud.MCPInfo{
+				ServerCount: 2,
+				ErrorCount:  1,
+				UsedServers: []string{"codegraph", "github"},
+			},
+		},
+	}
+
+	stubAgy := &stubInspectUseCase{
+		reports:  map[string]port.InspectReport{"agy:conv-diag": agyRep},
+		sessions: []port.SessionSummary{{HostID: "agy", SessionID: "conv-diag", Model: "Orchestrator", AgeSec: 2}},
+	}
+	m := tui.NewInspectModel(tui.Deps{Inspect: stubAgy, Translator: tr}, tui.InspectOptions{
+		Host: "agy", SessionID: "conv-diag", CWD: "/repo", ReducedMotion: true,
+	})
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 48})
+	tuiOut := plainView(m)
+	plainOut := tui.FormatInspectPlain(agyRep, tr, "en")
+
+	for label, rendered := range map[string]string{"TUI": tuiOut, "Plain": plainOut} {
+		for _, want := range []string{
+			"autoCompact", "480000", "1048576", "agy_db_orchestrator",
+			"447000", // CompactTriggerTokens
+			"512000", "executor", // Orchestrator
+			"48000", // Compaction estimate
+			"uncached=150000", "reasoning=500", // Coherent Layer 1 Tokens
+			"system=15000", "tools=18000", "mcp=12000", "flows=6000", // Layer 2 10-cat breakdown
+			"MCP", "servers=2", // MCP parity in both TUI & Plain
+		} {
+			if !strings.Contains(rendered, want) {
+				t.Errorf("%s inspect output missing %q:\n%s", label, want, rendered)
+			}
+		}
+	}
+
+	// 2. Pi oversized & invalid reserve diagnostics in BOTH TUI and Plain!
+	for _, src := range []string{"pi_oversized_reserve", "pi_invalid_settings"} {
+		piRep := port.InspectReport{
+			HostID: "pi", SessionID: "pi-" + src, AgeSec: 1, CWD: "/repo",
+			State: hud.CanonicalState{
+				HostID:  "pi",
+				Model:   hud.ModelInfo{DisplayName: "Sonnet 4.5"},
+				Context: hud.MetricRatio{Used: 100_000, Limit: 200_000, HasLimit: true, UsedPct: 50, HasPct: true},
+				ContextDiagnostics: &hud.ContextDiagnostics{
+					BudgetMode:           "autoCompact",
+					PhysicalLimit:        200_000,
+					PhysicalLimitSource:  "host",
+					EffectiveLimit:       0,
+					EffectiveLimitSource: src,
+					ReconcileState:       "display_fallback",
+				},
+			},
+		}
+		stubPi := &stubInspectUseCase{
+			reports:  map[string]port.InspectReport{"pi:pi-" + src: piRep},
+			sessions: []port.SessionSummary{{HostID: "pi", SessionID: "pi-" + src, Model: "Sonnet 4.5", AgeSec: 1}},
+		}
+		pm := tui.NewInspectModel(tui.Deps{Inspect: stubPi, Translator: tr}, tui.InspectOptions{
+			Host: "pi", SessionID: "pi-" + src, CWD: "/repo", ReducedMotion: true,
+		})
+		pm.Update(tea.WindowSizeMsg{Width: 140, Height: 36})
+		for label, rendered := range map[string]string{"TUI": plainView(pm), "Plain": tui.FormatInspectPlain(piRep, tr, "en")} {
+			if !strings.Contains(rendered, src) || !strings.Contains(rendered, "display_fallback") {
+				t.Errorf("%s (%s) missing diagnostic fallback text:\n%s", label, src, rendered)
+			}
+		}
+	}
+}
