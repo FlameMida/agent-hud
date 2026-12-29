@@ -1,0 +1,1134 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-hud CLI 定稿总览（final-cli-v1）</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --surface: #171b26;
+    --surface-2: #1d2230;
+    --border: #2c344a;
+    --text: #e6ebf5;
+    --muted: #8b95b5;
+    --accent: #7aa2f7;
+    --cyan: #7dcfff;
+    --ok: #9ece6a;
+    --warn: #e0af68;
+    --crit: #f7768e;
+    --purple: #bb9af7;
+  }
+  html[data-theme="light"] {
+    --bg: #f4f6fb;
+    --surface: #ffffff;
+    --surface-2: #eef2f9;
+    --border: #d5dce9;
+    --text: #1b2234;
+    --muted: #5a647e;
+    --accent: #2f5bd3;
+    --cyan: #0e7490;
+    --ok: #2e7d32;
+    --warn: #b26a00;
+    --crit: #c62828;
+    --purple: #6d28d9;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px 28px 64px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans SC", sans-serif;
+    font-size: 14px;
+    line-height: 1.55;
+  }
+  .page { max-width: 1260px; margin: 0 auto; }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 16px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 18px;
+  }
+  h1 { margin: 0 0 6px; font-size: 22px; letter-spacing: -0.01em; }
+  .subtitle { margin: 0; color: var(--muted); font-size: 13.5px; }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+  .ctrl-group {
+    display: inline-flex;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 3px;
+    gap: 3px;
+  }
+  .ctrl-btn {
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    padding: 5px 10px;
+    border-radius: 6px;
+    font-size: 12.5px;
+    cursor: pointer;
+    font-weight: 500;
+    transition: all 0.12s ease;
+  }
+  .ctrl-btn:hover { color: var(--text); }
+  .ctrl-btn.active {
+    background: var(--accent);
+    color: #ffffff;
+    font-weight: 600;
+  }
+  .section-nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 20px;
+  }
+  .nav-pill {
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+    padding: 7px 14px;
+    border-radius: 999px;
+    font-size: 13px;
+    cursor: pointer;
+    font-weight: 500;
+    transition: all 0.12s ease;
+  }
+  .nav-pill:hover { border-color: var(--accent); }
+  .nav-pill.active {
+    background: rgba(122, 162, 247, 0.16);
+    border-color: var(--accent);
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .panel { display: none; }
+  .panel.active { display: block; }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(520px, 1fr));
+    gap: 16px;
+    margin-bottom: 18px;
+  }
+  .grid-1 {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 16px;
+    margin-bottom: 18px;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px;
+  }
+  .card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  .card-title { margin: 0; font-size: 15px; font-weight: 600; }
+  .badge {
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    color: var(--muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  .badge.ok { border-color: rgba(158,206,106,0.45); color: var(--ok); }
+  .badge.warn { border-color: rgba(224,175,104,0.45); color: var(--warn); }
+  .badge.crit { border-color: rgba(247,118,142,0.45); color: var(--crit); }
+  .card-desc { margin: 0 0 10px; font-size: 12.5px; color: var(--muted); }
+  .term-win {
+    background: #141824;
+    color: #e6ebf5;
+    border: 1px solid #2c3449;
+    border-radius: 9px;
+    overflow: hidden;
+  }
+  .term-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 6px 12px;
+    background: #1a1f2c;
+    border-bottom: 1px solid #2c3449;
+    font-size: 11.5px;
+    color: #7982a9;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  .dots { display: inline-flex; gap: 5px; margin-right: 8px; }
+  .dots i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; font-style: normal; }
+  .dots .r { background: #f7768e; }
+  .dots .y { background: #e0af68; }
+  .dots .g { background: #9ece6a; }
+  pre.term {
+    margin: 0;
+    padding: 13px 15px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "PingFang SC", "Hiragino Kaku Gothic ProN", "Noto Sans Mono CJK SC", monospace;
+    font-size: 12.5px;
+    line-height: 1.6;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: #e6ebf5;
+    background: #141824;
+  }
+  /* Colored TTY tokens (matching internal/adapter/inbound/tui/theme.go) */
+  .t-prompt { color: #9ece6a; font-weight: 600; }
+  .t-cmd    { color: #e6ebf5; }
+  .t-ok     { color: #9ece6a; font-weight: 600; }
+  .t-warn   { color: #e0af68; font-weight: 600; }
+  .t-crit   { color: #f7768e; font-weight: 600; }
+  .t-accent { color: #7aa2f7; font-weight: 600; }
+  .t-cyan   { color: #7dcfff; font-weight: 600; }
+  .t-purple { color: #bb9af7; font-weight: 600; }
+  .t-muted  { color: #7982a9; }
+  .t-bold   { color: #e6ebf5; font-weight: 700; }
+  .t-badge  { background: #223454; color: #7aa2f7; padding: 0 5px; border-radius: 3px; font-weight: 600; }
+  /* Plain / NO_COLOR downgrade simulation */
+  body.plain-mode pre.term span {
+    color: #d7dde8 !important;
+    background: transparent !important;
+    font-weight: 400 !important;
+    padding: 0 !important;
+  }
+  body.plain-mode pre.term .t-prompt { color: #8b95b5 !important; }
+  table.spec-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+    margin-top: 8px;
+  }
+  table.spec-table th, table.spec-table td {
+    border: 1px solid var(--border);
+    padding: 9px 11px;
+    text-align: left;
+    vertical-align: top;
+  }
+  table.spec-table th {
+    background: var(--surface-2);
+    font-weight: 600;
+  }
+  code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 12px;
+    background: var(--surface-2);
+    padding: 1px 5px;
+    border-radius: 4px;
+  }
+  .info-list { margin: 8px 0 0; padding-left: 20px; }
+  .info-list li { margin: 5px 0; }
+  .callout {
+    padding: 11px 14px;
+    border-radius: 8px;
+    border-left: 3px solid var(--accent);
+    background: var(--surface-2);
+    margin-bottom: 16px;
+    font-size: 13px;
+  }
+  @media (max-width: 640px) {
+    .grid-2 { grid-template-columns: 1fr; }
+    body { padding: 14px; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+  <header>
+    <div>
+      <h1>agent-hud CLI 定稿总览（final-cli-v1）</h1>
+      <p class="subtitle">Cobra v1.10.2 分组命令树 · 统一 CLI Presenter（方案 A 现代简洁风格）· 全量 5 语言自动识别与本地化</p>
+    </div>
+    <div class="controls">
+      <div class="ctrl-group" id="langCtrl" aria-label="语言切换">
+        <button type="button" class="ctrl-btn active" data-lang="zh">简体中文</button>
+        <button type="button" class="ctrl-btn" data-lang="en">English</button>
+        <button type="button" class="ctrl-btn" data-lang="ja">日本語</button>
+      </div>
+      <div class="ctrl-group" id="ttyCtrl" aria-label="终端模式切换">
+        <button type="button" class="ctrl-btn active" data-mode="tty">TTY 彩色</button>
+        <button type="button" class="ctrl-btn" data-mode="plain">NO_COLOR / 非 TTY</button>
+      </div>
+      <div class="ctrl-group" id="themeCtrl" aria-label="页面主题切换">
+        <button type="button" class="ctrl-btn active" data-theme="dark">深色</button>
+        <button type="button" class="ctrl-btn" data-theme="light">浅色</button>
+      </div>
+    </div>
+  </header>
+
+  <nav class="section-nav" id="secNav">
+    <button type="button" class="nav-pill active" data-sec="help">1. 帮助与分组 (--help)</button>
+    <button type="button" class="nav-pill" data-sec="update">2. update 全状态</button>
+    <button type="button" class="nav-pill" data-sec="doctor">3. doctor &amp; --fix</button>
+    <button type="button" class="nav-pill" data-sec="lifecycle">4. 生命周期与配置命令</button>
+    <button type="button" class="nav-pill" data-sec="mapping">5. 约定摘要、组件映射与已知偏差</button>
+  </nav>
+
+  <!-- Section 1: Help & Command Groups -->
+  <section class="panel active" id="sec-help">
+    <div class="callout">
+      <strong>审查要点：</strong>首次未配置 <code>locale</code> 时按系统语言自动显示；内部命令（<code>render</code>/<code>hook</code>/<code>daemon</code>/<code>mcp</code>）与内部 flag（<code>--post-apply</code>/<code>--background</code> 等）默认隐藏但保持完整可执行；根级 <code>agent-hud</code> 无参数与 <code>--help</code> 一致（输出分组帮助，退出码 0），<code>agent-hud -p</code> 仍等价于 <code>inspect</code>。
+    </div>
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">根命令帮助：agent-hud / agent-hud --help</h3>
+          <span class="badge ok">exit 0 · stdout</span>
+        </div>
+        <p class="card-desc">3 组分层（常用命令 / 宿主接入与维护 / 其他命令），每个命令均带本地化一句话说明。</p>
+        <div class="term-win">
+          <div class="term-bar"><span><span class="dots"><i class="r"></i><i class="y"></i><i class="g"></i></span>root --help</span><span>Cobra AddGroup</span></div>
+          <pre class="term" data-key="help_root"></pre>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">子命令帮助：agent-hud update --help</h3>
+          <span class="badge ok">exit 0 · 隐藏内部 flag</span>
+        </div>
+        <p class="card-desc">公开参数说明全量 5 语言本地化；内部 Stage-3 参数（<code>--post-apply</code> / <code>--expected-sha256</code> / <code>--background</code> 等）标记 <code>MarkHidden</code>。</p>
+        <div class="term-win">
+          <div class="term-bar"><span><span class="dots"><i class="r"></i><i class="y"></i><i class="g"></i></span>update --help</span><span>Localized Flags</span></div>
+          <pre class="term" data-key="help_update"></pre>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">嵌套子命令帮助：agent-hud config --help</h3>
+          <span class="badge ok">修正旧版缺失子命令</span>
+        </div>
+        <p class="card-desc">补全全部 10 个子命令（<code>inspect</code>/<code>apply</code>/<code>themes</code>/<code>preview</code>/<code>get</code>/<code>set</code>/<code>unset</code>/<code>undo</code>/<code>reset</code>/<code>schema</code>）与交互参数说明。</p>
+        <div class="term-win">
+          <div class="term-bar"><span><span class="dots"><i class="r"></i><i class="y"></i><i class="g"></i></span>config --help</span><span>Nested Subcommands</span></div>
+          <pre class="term" data-key="help_config"></pre>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">参数错误与 --json 错误信封</h3>
+          <span class="badge crit">exit 2 · 契约守卫</span>
+        </div>
+        <p class="card-desc">人类模式下给本地化简洁错误与 <code>--help</code> 提示（不刷满屏 usage）；<code>--json</code> 模式下 stderr 为空、stdout 单行 JSON 错误信封。</p>
+        <div class="term-win">
+          <div class="term-bar"><span><span class="dots"><i class="r"></i><i class="y"></i><i class="g"></i></span>error handling</span><span>SilenceUsage + SilenceErrors</span></div>
+          <pre class="term" data-key="help_err"></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 2: update states -->
+  <section class="panel" id="sec-update">
+    <div class="callout">
+      <strong>审查要点：</strong>彻底修复原截图的 4 个问题——展示真实 <code>PreviousVersion → CurrentVersion</code>（同版重装显式说明）；非 Windows 隐藏 <code>windows.old_cleanup</code>；消除 <code>skipped (skipped)</code> 复读；默认折叠无变更 <code>skipped</code> 项，<code>--verbose</code> 展开完整明细。
+    </div>
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">正常升级（截图同款场景，默认简洁）</h3>
+          <span class="badge ok">exit 0</span>
+        </div>
+        <p class="card-desc">当所有 post-apply 步骤均为跳过时，折叠为单行灰字提示并引导 <code>--verbose</code>。</p>
+        <div class="term-win">
+          <div class="term-bar"><span><span class="dots"><i class="r"></i><i class="y"></i><i class="g"></i></span>agent-hud update</span><span>Default Concise</span></div>
+          <pre class="term" data-key="upd_ok"></pre>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">升级含真实联动 + --verbose 全明细</h3>
+          <span class="badge ok">exit 0</span>
+        </div>
+        <p class="card-desc">默认模式直接展示已更新/失败项并折叠其余跳过项；<code>--verbose</code> 展开所有当前平台相关步骤。</p>
+        <div class="term-win">
+          <div class="term-bar"><span><span class="dots"><i class="r"></i><i class="y"></i><i class="g"></i></span>agent-hud update --verbose</span><span>Verbose</span></div>
+          <pre class="term" data-key="upd_verbose"></pre>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">已是最新 / 检查更新 / 同版重装 / 离线跳过</h3>
+          <span class="badge ok">exit 0</span>
+        </div>
+        <p class="card-desc">区分 <code>up_to_date</code>、<code>update_available</code>、同版重装（<code>PreviousVersion == CurrentVersion</code>）与离线策略跳过。</p>
+        <div class="term-win">
+          <div class="term-bar"><span><span class="dots"><i class="r"></i><i class="y"></i><i class="g"></i></span>update variants</span><span>All Non-Error Actions</span></div>
+          <pre class="term" data-key="upd_variants"></pre>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">部分警告与更新失败</h3>
+          <span class="badge warn">warn / exit 1</span>
+        </div>
+        <p class="card-desc">二进制已升级但某项 post-apply 失败时清晰标黄警告；Stage 1/2 失败时输出脱敏原因与退避提示。</p>
+        <div class="term-win">
+          <div class="term-bar"><span><span class="dots"><i class="r"></i><i class="y"></i><i class="g"></i></span>update warnings &amp; errors</span><span>Redacted</span></div>
+          <pre class="term" data-key="upd_fail"></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 3: doctor & --fix -->
+  <section class="panel" id="sec-doctor">
+    <div class="callout">
+      <strong>审查要点：</strong>按“运行环境 / 宿主接入”两段清晰呈现；正常时紧凑无冗余，异常项高亮并紧跟可执行修复建议（<code>agent-hud update</code> / <code>agent-hud doctor --fix</code>）；未检测到的宿主默认折叠为一行，<code>--verbose</code> 展开全部 4 宿主与完整路径细节。
+    </div>
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">doctor 混合告警态（更新可用 + Daemon 落后）</h3>
+          <span class="badge warn">exit 1</span>
+        </div>
+        <p class="card-desc">一眼定位异常项与对应修复命令，未安装的宿主不刷屏。</p>
+        <div class="term-win">
+          <div class="term-bar"><span><span class="dots"><i class="r"></i><i class="y"></i><i class="g"></i></span>agent-hud doctor</span><span>Issues Found</span></div>
+          <pre class="term" data-key="doc_warn"></pre>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">doctor 全部健康态 + doctor --fix 修复结果</h3>
+          <span class="badge ok">exit 0</span>
+        </div>
+        <p class="card-desc"><code>--fix</code> 重点突出实际修复项与失败项，默认折叠无动作的 skipped 修复步骤。</p>
+        <div class="term-win">
+          <div class="term-bar"><span><span class="dots"><i class="r"></i><i class="y"></i><i class="g"></i></span>agent-hud doctor --fix</span><span>Safe Self-Heal</span></div>
+          <pre class="term" data-key="doc_fix"></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 4: lifecycle & config -->
+  <section class="panel" id="sec-lifecycle">
+    <div class="callout">
+      <strong>审查要点：</strong>覆盖全部剩余非 TUI 文本输出命令（<code>path</code>、<code>init</code>、<code>wire</code>/<code>unwire</code>、<code>sync</code>、<code>uninstall</code>、<code>config inspect|apply|themes|undo|reset</code>），彻底告别 <code>action=... ok=true exists=false</code> 调试格式。
+    </div>
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">path &amp; init</h3>
+          <span class="badge ok">PATH 与无头初始化</span>
+        </div>
+        <div class="term-win">
+          <div class="term-bar"><span><span class="dots"><i class="r"></i><i class="y"></i><i class="g"></i></span>path / init</span><span>Lifecycle</span></div>
+          <pre class="term" data-key="lc_path_init"></pre>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">wire / unwire &amp; sync</h3>
+          <span class="badge ok">宿主绑定与同步</span>
+        </div>
+        <div class="term-win">
+          <div class="term-bar"><span><span class="dots"><i class="r"></i><i class="y"></i><i class="g"></i></span>wire / sync</span><span>Integration</span></div>
+          <pre class="term" data-key="lc_wire_sync"></pre>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">uninstall --plan &amp; --apply</h3>
+          <span class="badge warn">两阶段可恢复卸载</span>
+        </div>
+        <div class="term-win">
+          <div class="term-bar"><span><span class="dots"><i class="r"></i><i class="y"></i><i class="g"></i></span>uninstall</span><span>Two-Phase</span></div>
+          <pre class="term" data-key="lc_uninstall"></pre>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">config inspect / apply / themes / undo</h3>
+          <span class="badge ok">配置子命令</span>
+        </div>
+        <div class="term-win">
+          <div class="term-bar"><span><span class="dots"><i class="r"></i><i class="y"></i><i class="g"></i></span>config *</span><span>JSONC Config</span></div>
+          <pre class="term" data-key="lc_config"></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Section 5: Conventions, Component Mapping & Known Deviations -->
+  <section class="panel" id="sec-mapping">
+    <div class="grid-1">
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">项目界面约定摘要</h3>
+          <span class="badge">等价演示档（终端 ANSI 模拟）</span>
+        </div>
+        <ul class="info-list">
+          <li><strong>技术栈与架构</strong>：Go 1.27（<code>CGO_ENABLED=0</code> 静态单二进制），六边形入站 CLI 适配器（<code>internal/adapter/inbound/cli</code>）；引入 <code>github.com/spf13/cobra v1.10.2</code>（及直接依赖 <code>github.com/spf13/pflag v1.1.0</code>），严格遵守 <code>internal/arch_test.go</code>（禁止 <code>func init()</code>，全部显式构造）。</li>
+          <li><strong>视觉与样式复用</strong>：直接复用已有 <code>charm.land/lipgloss/v2 v2.1.1</code>、<code>github.com/charmbracelet/x/term v0.2.2</code> 与 <code>internal/adapter/inbound/tui/theme.go</code> 语义色盘（<code>#9ece6a</code>/<code>#e0af68</code>/<code>#f7768e</code>/<code>#7aa2f7</code>/<code>#7dcfff</code>/<code>#7982a9</code>）；非 TTY 管道或 <code>NO_COLOR</code> / <code>TERM=dumb</code> 自动降级无色纯文本。</li>
+          <li><strong>5 语言国际化与系统语言探测</strong>：复用 <code>internal/adapter/outbound/i18n</code>（<code>en</code> / <code>zh-CN</code> / <code>zh-TW</code> / <code>ja</code> / <code>ko</code>，100% 键一致守护）；扩展 <code>ResolveLocale</code> 支持 <code>LANGUAGE</code> 与进程入口级 OS 兜底（Windows <code>GetUserDefaultLocaleName</code> / macOS 系统语言），同时保证单元测试传入隔离 <code>env</code> 时 100% 确定性。</li>
+          <li><strong>热路径与契约红线</strong>：<code>render</code> / <code>hook</code> / <code>--version</code> 在 <code>cli.Run</code> 入口保持极速直通（零 Cobra 构建开销，兼容 <code>-host</code> 单横杠，恒返退出码 0）；<code>daemon</code> / <code>mcp</code> 保持 <code>newFastRenderRunner</code> 守卫；全部 <code>--json</code> 结构、单行错误信封与退出码 <code>0/1/2/3</code> 保持向后兼容。</li>
+        </ul>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">组件映射表（原型区域 → 真实 Go 模块）</h3>
+          <span class="badge">实现还原依据</span>
+        </div>
+        <table class="spec-table">
+          <thead>
+            <tr>
+              <th>原型区域</th>
+              <th>项目组件与职责</th>
+              <th>源码路径</th>
+              <th>类型</th>
+              <th>说明</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>入口快慢分流与系统语言探测</td>
+              <td><code>main()</code> + <code>detectOSLocale()</code> + <code>cli.Run()</code></td>
+              <td><code>cmd/agent-hud/main.go</code><br><code>cmd/agent-hud/locale_{windows,darwin,other}.go</code><br><code>internal/adapter/inbound/cli/root.go</code></td>
+              <td>扩展</td>
+              <td>仅非热路径且 POSIX 语言变量为空时探测 OS 语言；<code>render</code>/<code>hook</code>/<code>daemon</code>/<code>mcp</code> 保持热路径直通与 AST 守卫。</td>
+            </tr>
+            <tr>
+              <td>Cobra 命令树、分组、隐藏项与本地化 Help 模板</td>
+              <td><code>newRootCmd(r, env, locale)</code> + 各命令独立文件（无 <code>init()</code>）</td>
+              <td><code>internal/adapter/inbound/cli/cobra_root.go</code><br><code>internal/adapter/inbound/cli/*_cmd.go</code></td>
+              <td>新增/重构</td>
+              <td>注册 <code>core</code>/<code>lifecycle</code> 分组；<code>SilenceUsage: true</code> + <code>SilenceErrors: true</code>；兼容根级 <code>-p</code>；隐藏内部命令与内部 flag；本地化 Usage/Help 模板与公开 flag 描述；附带 <code>completion</code> 命令。</td>
+            </tr>
+            <tr>
+              <td>统一 CLI 人类输出 Presenter</td>
+              <td><code>cliPresenter</code>（TTY/<code>NO_COLOR</code> 检测、语义图标、Lip Gloss 样式、skipped 折叠、<code>--verbose</code> 开关、凭据/路径脱敏）</td>
+              <td><code>internal/adapter/inbound/cli/presenter.go</code><br><code>internal/adapter/inbound/cli/presenter_*.go</code></td>
+              <td>新增</td>
+              <td>复用 <code>tui.ThemeStyles</code> 同源色值，负责 <code>update</code>/<code>doctor</code>/<code>doctor --fix</code>/<code>path</code>/<code>init</code>/<code>wire</code>/<code>unwire</code>/<code>sync</code>/<code>uninstall</code>/<code>config</code> 的人类视图渲染与无色降级。</td>
+            </tr>
+            <tr>
+              <td>5 语言 CLI 帮助与结果词典</td>
+              <td><code>EmbedTranslator</code> + 5 份 <code>locales/*.json</code></td>
+              <td><code>internal/adapter/outbound/i18n/translator.go</code><br><code>internal/adapter/outbound/i18n/locales/{en,zh-CN,zh-TW,ja,ko}.json</code></td>
+              <td>扩展</td>
+              <td>新增 <code>LANGUAGE</code> 列表与 OS 兜底解析；补齐全部 <code>cli.help.*</code>、<code>cli.flag.*</code>、<code>cli.out.*</code> 5 语词条并纳入 100% key parity 单测。</td>
+            </tr>
+            <tr>
+              <td><code>--json</code> 统一错误信封拦截</td>
+              <td><code>executeCobra()</code> + <code>classifyCLIError()</code> + <code>writeJSONError()</code></td>
+              <td><code>internal/adapter/inbound/cli/json_error.go</code><br><code>internal/adapter/inbound/cli/cobra_root.go</code></td>
+              <td>扩展</td>
+              <td>在 <code>pflag</code> 解析失败或参数数量校验失败时按 <code>--json</code> 预检精准输出单行 JSON 错误（stderr 为空，exit 2），保住全部既有自动化契约。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h3 class="card-title">还原要点、模拟边界与已知偏差</h3>
+          <span class="badge warn">审校清单</span>
+        </div>
+        <ul class="info-list">
+          <li><strong>还原要点</strong>：TTY 下使用 Unicode 语义符号（<code>✓</code> / <code>!</code> / <code>✗</code> / <code>–</code> / <code>·</code>）与 Tokyo Night 克制配色；非 TTY 或 <code>NO_COLOR</code> 降级为纯文本（保留符号与对齐，剥离所有 ANSI 转义码）；<code>update</code> 跳过列表按当前 <code>runtime.GOOS</code> 过滤非本平台无动作项（如非 Windows 跳过 <code>windows.old_cleanup</code>），并对 <code>Message == Status</code> 去复读。</li>
+          <li><strong>模拟边界</strong>：本页面中的所有版本号、路径、PID、宿主状态均为静态演示数据；语言切换演示 <code>zh-CN</code> / <code>en</code> / <code>ja</code> 三语，实际实现覆盖完整 5 语（含 <code>zh-TW</code> / <code>ko</code>）。</li>
+          <li><strong>已知偏差</strong>：① 浏览器等宽字体与真实终端（iTerm2/Kitty/Windows Terminal）在 CJK 对齐和字距上存在微小渲染差异，实现时列宽对齐采用 <code>rivo/uniseg</code> 东亚宽计算；② <code>NO_COLOR</code> 模式在页面中用浅灰单色模拟真实终端默认前景色，实际实现不输出任何 ANSI 转义序列。</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+(function() {
+  const S = {
+    zh: {
+      help_root: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud --help</span>
+<span class="t-bold">agent-hud</span> <span class="t-badge">v2.2.0</span> <span class="t-muted">— 面向多端 AI 编程助手的统一终端状态栏</span>
+
+<span class="t-accent">用法</span>
+  agent-hud [命令] [参数]
+
+<span class="t-accent">常用命令</span>
+  <span class="t-cyan">setup</span>        启动 5 步交互式初始化向导
+  <span class="t-cyan">config</span>       打开可视化配置工作室，或通过子命令读写配置
+  <span class="t-cyan">inspect</span>      查看完整会话详情（支持快捷参数 <span class="t-muted">-p</span>）
+  <span class="t-cyan">preview</span>      离线预览不同宿主、主题与列宽下的状态栏效果
+  <span class="t-cyan">doctor</span>       检查二进制、PATH、配置与宿主状态（支持 <span class="t-muted">--fix</span> 修复）
+  <span class="t-cyan">update</span>       检查并安装经过校验的新版本
+
+<span class="t-accent">宿主接入与维护</span>
+  <span class="t-cyan">init</span>         无头检测与幂等初始化（适合脚本与 Agent 调用）
+  <span class="t-cyan">wire</span>         将状态栏绑定到指定宿主（自动备份原配置）
+  <span class="t-cyan">unwire</span>       解除宿主绑定并还原原有状态栏配置
+  <span class="t-cyan">path</span>         管理用户级 PATH 软链接与 Shell 配置
+  <span class="t-cyan">sync</span>         刷新本地价格目录与 Agy 配额缓存
+  <span class="t-cyan">uninstall</span>    规划或执行两阶段可恢复卸载
+
+<span class="t-accent">其他命令</span>
+  <span class="t-cyan">version</span>      显示当前版本号
+  <span class="t-cyan">completion</span>   生成 bash / zsh / fish / PowerShell 自动补全脚本
+  <span class="t-cyan">help</span>         查看任意命令的详细说明
+
+<span class="t-accent">全局参数</span>
+  <span class="t-cyan">-p, --popup</span>      快捷打开会话详情检查器（等价于 inspect）
+  <span class="t-cyan">-v, --version</span>    显示当前版本号
+  <span class="t-cyan">    --verbose</span>    展开完整执行明细（包含已跳过的步骤）
+  <span class="t-cyan">-h, --help</span>       显示帮助信息
+
+<span class="t-muted">运行</span> <span class="t-cmd">agent-hud &lt;命令&gt; --help</span> <span class="t-muted">查看具体参数说明。</span>`,
+
+      help_update: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --help</span>
+检查并安装经过官方校验和验证的 agent-hud 新版本。
+
+<span class="t-accent">用法</span>
+  agent-hud update [参数]
+
+<span class="t-accent">参数</span>
+  <span class="t-cyan">    --check</span>            仅检查最新版本，不下载或替换程序
+  <span class="t-cyan">    --force</span>            忽略 update.mode=off 限制强制检查并更新
+  <span class="t-cyan">    --offline</span>          禁用全部外网请求
+  <span class="t-cyan">    --host string</span>      按指定宿主读取网络覆写策略 (claude|agy|pi|codex)
+  <span class="t-cyan">    --config string</span>    指定配置文件路径
+  <span class="t-cyan">    --cwd string</span>       指定工作区目录以解析项目配置策略
+  <span class="t-cyan">    --json</span>             输出结构化 JSON（供脚本与 Agent 解析）
+  <span class="t-cyan">    --verbose</span>          展开全部后续同步步骤明细（含跳过项）
+  <span class="t-cyan">-h, --help</span>             显示帮助信息`,
+
+      help_config: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config --help</span>
+打开全屏可视化配置工作室（TTY），或使用子命令无损读写 JSONC 配置。
+
+<span class="t-accent">用法</span>
+  agent-hud config [参数]
+  agent-hud config [子命令]
+
+<span class="t-accent">可用子命令</span>
+  <span class="t-cyan">inspect</span>    检查当前生效配置、路径、校验状态与 SHA-256 指纹
+  <span class="t-cyan">apply</span>      以补丁方式原子更新配置（支持乐观锁与 --dry-run）
+  <span class="t-cyan">themes</span>     列出全部内置配色主题及语义色槽
+  <span class="t-cyan">preview</span>    基于临时草稿覆盖预览状态栏渲染效果
+  <span class="t-cyan">get</span>        按点路径读取单个配置值
+  <span class="t-cyan">set</span>        按 key=value 写入配置项
+  <span class="t-cyan">unset</span>      删除指定配置项以恢复默认继承
+  <span class="t-cyan">undo</span>       从最近一次写入备份恢复配置
+  <span class="t-cyan">reset</span>      重置当前作用域配置为默认值
+  <span class="t-cyan">schema</span>     输出配置文件 JSON Schema
+
+<span class="t-accent">参数</span>
+  <span class="t-cyan">    --project</span>          操作当前工作区 .agent-hud.jsonc
+  <span class="t-cyan">    --wizard</span>           改为启动 5 步初始化向导
+  <span class="t-cyan">    --no-modify-path</span>   配合 --wizard 跳过自动配置 PATH`,
+
+      help_err: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --bogus</span>
+<span class="t-crit">✗ 参数错误：</span>未知参数 --bogus
+  <span class="t-muted">运行</span> <span class="t-cmd">agent-hud update --help</span> <span class="t-muted">查看可用参数。</span>
+<span class="t-muted"># exit code = 2 (stderr)</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --bogus --json</span>
+{"error":"unknown flag: --bogus","errorCode":"invalid_args","ok":false}
+<span class="t-muted"># exit code = 2 (stdout 单行 JSON，stderr 为空)</span>`,
+
+      upd_ok: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update</span>
+<span class="t-ok">✓</span> <span class="t-bold">agent-hud 已更新</span>  <span class="t-muted">v2.1.0</span> <span class="t-accent">→</span> <span class="t-cyan">v2.2.0</span>
+  <span class="t-muted">· 无需额外变更（已跳过 6 项未启用的宿主/环境同步，使用 --verbose 查看明细）</span>`,
+
+      upd_verbose: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --verbose</span>
+<span class="t-ok">✓</span> <span class="t-bold">agent-hud 已更新</span>  <span class="t-muted">v2.1.0</span> <span class="t-accent">→</span> <span class="t-cyan">v2.2.0</span>  <span class="t-muted">(来源：official)</span>
+  <span class="t-muted">安装路径</span>  ~/.local/share/agent-hud/bin/agent-hud
+
+<span class="t-accent">后续同步明细</span>
+  <span class="t-ok">✓</span> Claude Code Skill   已同步至 v2.2.0
+  <span class="t-ok">✓</span> 伴生守护进程         已安全回收旧版本进程
+  <span class="t-muted">–</span> PATH 软链接         跳过（已是最新）
+  <span class="t-muted">–</span> Pi 扩展包           跳过（未安装）
+  <span class="t-muted">–</span> Agy CLI Skill       跳过（未安装）
+  <span class="t-muted">–</span> Codex CLI Skill     跳过（未安装）`,
+
+      upd_variants: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --check</span>
+<span class="t-ok">✓</span> <span class="t-bold">已是最新版本</span>  <span class="t-cyan">v2.2.0</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --check</span>
+<span class="t-accent">↑</span> <span class="t-bold">发现新版本</span>  <span class="t-muted">v2.2.0</span> <span class="t-accent">→</span> <span class="t-cyan">v2.3.0</span>
+  <span class="t-muted">→ 运行</span> <span class="t-cmd">agent-hud update</span> <span class="t-muted">立即升级</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --force</span>
+<span class="t-ok">✓</span> <span class="t-bold">已重新安装</span>  <span class="t-cyan">v2.2.0</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --offline</span>
+<span class="t-muted">– 已跳过更新检查（当前处于离线模式）</span>`,
+
+      upd_fail: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update</span>
+<span class="t-ok">✓</span> <span class="t-bold">agent-hud 已更新</span>  <span class="t-muted">v2.1.0</span> <span class="t-accent">→</span> <span class="t-cyan">v2.2.0</span>
+  <span class="t-warn">!</span> Claude Code Skill   同步失败（权限不足，请检查 ~/.claude/skills/）
+  <span class="t-muted">· 另有 5 项跳过（使用 --verbose 查看明细）</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update</span>
+<span class="t-crit">✗ 更新失败：</span>无法校验官方发布清单（网络超时）
+  <span class="t-muted">→ 稍后重试，或运行</span> <span class="t-cmd">agent-hud doctor</span> <span class="t-muted">排查网络与目录状态</span>`,
+
+      doc_warn: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud doctor</span>
+<span class="t-bold">agent-hud 环境诊断</span> <span class="t-badge">v2.2.0</span>
+
+<span class="t-accent">运行环境</span>
+  <span class="t-ok">✓</span> 程序与 PATH    已就绪 <span class="t-muted">(~/.local/share/agent-hud/bin/agent-hud)</span>
+  <span class="t-ok">✓</span> 配置文件       语法正常，渲染冒烟通过
+  <span class="t-warn">!</span> 自动更新       发现新版本 <span class="t-cyan">v2.2.1</span> <span class="t-muted">(当前 v2.2.0 · 模式 auto)</span>
+                   <span class="t-muted">→ 运行</span> <span class="t-cmd">agent-hud update</span> <span class="t-muted">升级</span>
+  <span class="t-warn">!</span> 伴生守护进程   版本落后 <span class="t-muted">(运行中 v2.1.0，PID 48210，1 个连接)</span>
+                   <span class="t-muted">→ 运行</span> <span class="t-cmd">agent-hud doctor --fix</span> <span class="t-muted">安全重启</span>
+
+<span class="t-accent">宿主接入</span>
+  <span class="t-ok">✓</span> Claude Code    已绑定 <span class="t-muted">(~/.claude/settings.json)</span>
+  <span class="t-ok">✓</span> Codex CLI      已绑定 <span class="t-muted">(~/.codex/config.toml)</span>
+  <span class="t-muted">· 另有 2 个宿主未检测到（Agy CLI、Pi；使用 --verbose 查看全部）</span>
+
+<span class="t-warn">! 检测到 2 项需要关注</span>，运行 <span class="t-cyan">agent-hud doctor --fix</span> 可自动修复安全项。`,
+
+      doc_fix: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud doctor</span>
+<span class="t-bold">agent-hud 环境诊断</span> <span class="t-badge">v2.2.0</span>
+
+<span class="t-accent">运行环境</span>
+  <span class="t-ok">✓</span> 程序与 PATH    已就绪 <span class="t-muted">(~/.local/bin/agent-hud)</span>
+  <span class="t-ok">✓</span> 配置文件       语法正常，渲染冒烟通过
+  <span class="t-ok">✓</span> 自动更新       已是最新 <span class="t-muted">(模式 auto)</span>
+  <span class="t-ok">✓</span> 伴生守护进程   未运行（按需启动）
+
+<span class="t-accent">宿主接入</span>
+  <span class="t-ok">✓</span> Claude Code    已绑定 <span class="t-muted">(~/.claude/settings.json)</span>
+  <span class="t-muted">· 另有 3 个宿主未检测到（使用 --verbose 查看全部）</span>
+
+<span class="t-ok">✓ 所有检查项通过。</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud doctor --fix</span>
+<span class="t-bold">agent-hud 安全修复</span> <span class="t-badge">v2.2.0</span>
+  <span class="t-ok">✓</span> 伴生守护进程   已重启旧版进程（v2.1.0 → v2.2.0）
+  <span class="t-muted">· 其余 4 项检查正常已跳过（使用 --verbose 查看明细）</span>
+<span class="t-ok">✓ 修复完成：已修复 1 项，跳过 4 项，失败 0 项。</span>`,
+
+      lc_path_init: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud path status</span>
+<span class="t-ok">✓</span> <span class="t-bold">PATH 已就绪</span>  <span class="t-muted">~/.local/bin/agent-hud → ~/.local/share/agent-hud/bin/agent-hud</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud path install</span>
+<span class="t-ok">✓</span> <span class="t-bold">已配置用户级 PATH</span>  <span class="t-muted">软链接 ~/.local/bin/agent-hud · 已写入 ~/.zshrc</span>
+  <span class="t-muted">→ 新开终端或执行</span> <span class="t-cmd">source ~/.zshrc</span> <span class="t-muted">后立即生效</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud init --detect</span>
+<span class="t-ok">✓</span> <span class="t-bold">环境检测完成</span>  程序已安装并在 PATH 中 · 全局配置有效
+  <span class="t-ok">✓</span> Claude Code    已检测到 · 已绑定
+  <span class="t-warn">!</span> Codex CLI      已检测到 · 存在第三方 statusLine（需 <span class="t-cmd">--replace-hosts codex</span>）
+  <span class="t-muted">· 未检测到 Agy CLI、Pi（使用 --verbose 查看全部）</span>`,
+
+      lc_wire_sync: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud wire --host claude</span>
+<span class="t-ok">✓</span> <span class="t-bold">已绑定 Claude Code</span>  <span class="t-muted">(~/.claude/settings.json)</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud unwire --host claude</span>
+<span class="t-ok">✓</span> <span class="t-bold">已解除 Claude Code 绑定</span>  <span class="t-muted">并已还原原有 statusLine 配置</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud sync</span>
+<span class="t-ok">✓</span> <span class="t-bold">同步完成</span>
+  <span class="t-ok">✓</span> 价格目录       已更新 <span class="t-muted">(148 个模型)</span>
+  <span class="t-muted">–</span> Agy 配额缓存   跳过 <span class="t-muted">(未检测到 Agy CLI)</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud sync --offline</span>
+<span class="t-muted">– 已跳过同步（离线模式已启用）</span>`,
+
+      lc_uninstall: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud uninstall --plan --purge all</span>
+<span class="t-bold">卸载计划预览</span>  <span class="t-muted">(只读预检，未修改磁盘)</span>
+  <span class="t-accent">Phase A</span>  解除宿主绑定：Claude Code、Codex CLI
+  <span class="t-accent">Phase A</span>  停止伴生守护进程
+  <span class="t-warn">Phase B</span>  清理缓存、配置与稳定二进制（不可逆）
+  <span class="t-warn">! 需要确认：</span>执行不可逆清理请追加 <span class="t-cmd">--confirm-purge</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud uninstall --apply</span>
+<span class="t-ok">✓</span> <span class="t-bold">卸载完成</span>  <span class="t-muted">(runId: 8f3a91c2)</span>
+  <span class="t-ok">✓</span> 已解除 2 个宿主绑定并停用守护进程
+  <span class="t-muted">· 其余 3 项已跳过（使用 --verbose 查看全部步骤）</span>`,
+
+      lc_config: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config inspect</span>
+<span class="t-bold">全局配置状态</span>  <span class="t-ok">✓ 有效</span>
+  <span class="t-muted">路径</span>    ~/.config/agent-hud/config.jsonc
+  <span class="t-muted">回滚点</span>  可用（可运行 agent-hud config undo）
+  <span class="t-muted">指纹</span>    8a4f2c9e…31b0
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config apply --set theme.name=tokyo-night</span>
+<span class="t-ok">✓</span> <span class="t-bold">已更新全局配置</span>  <span class="t-muted">(~/.config/agent-hud/config.jsonc)</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config themes</span>
+  <span class="t-cyan">default</span>          <span class="t-muted">模型色 #7aa2f7</span>
+  <span class="t-cyan">tokyo-night</span>      <span class="t-muted">模型色 #7dcfff</span>
+  <span class="t-cyan">catppuccin-mocha</span> <span class="t-muted">模型色 #89b4fa</span>
+  <span class="t-cyan">nord</span>             <span class="t-muted">模型色 #88c0d0</span>
+  <span class="t-cyan">minimal-mono</span>     <span class="t-muted">模型色 #e5e9f0</span>
+  <span class="t-cyan">capsule</span>          <span class="t-muted">胶囊徽章 · 模型色 #7dcfff</span>`
+    },
+    en: {
+      help_root: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud --help</span>
+<span class="t-bold">agent-hud</span> <span class="t-badge">v2.2.0</span> <span class="t-muted">— Unified terminal statusline for AI coding agents</span>
+
+<span class="t-accent">Usage</span>
+  agent-hud [command] [flags]
+
+<span class="t-accent">Core Commands</span>
+  <span class="t-cyan">setup</span>        Launch the 5-step interactive setup wizard
+  <span class="t-cyan">config</span>       Open Config Studio TUI or manage config values
+  <span class="t-cyan">inspect</span>      Inspect full session details (shortcut: <span class="t-muted">-p</span>)
+  <span class="t-cyan">preview</span>      Preview statusline offline across hosts, themes, and widths
+  <span class="t-cyan">doctor</span>       Diagnose binary, PATH, config, and host wiring (<span class="t-muted">--fix</span> to repair)
+  <span class="t-cyan">update</span>       Check for and install verified releases
+
+<span class="t-accent">Integration &amp; Lifecycle</span>
+  <span class="t-cyan">init</span>         Headless detection and idempotent setup for scripts/agents
+  <span class="t-cyan">wire</span>         Bind statusline to a host with automatic backup
+  <span class="t-cyan">unwire</span>       Remove host binding and restore previous statusline
+  <span class="t-cyan">path</span>         Manage user-level PATH symlink and shell rc block
+  <span class="t-cyan">sync</span>         Refresh local pricing catalog and Agy quota cache
+  <span class="t-cyan">uninstall</span>    Plan or run recoverable multi-phase uninstall
+
+<span class="t-accent">Additional Commands</span>
+  <span class="t-cyan">version</span>      Print version information
+  <span class="t-cyan">completion</span>   Generate shell completion scripts (bash/zsh/fish/powershell)
+  <span class="t-cyan">help</span>         Help about any command
+
+<span class="t-accent">Global Flags</span>
+  <span class="t-cyan">-p, --popup</span>      Open session inspector popup (alias for inspect)
+  <span class="t-cyan">-v, --version</span>    Print version information
+  <span class="t-cyan">    --verbose</span>    Show full step details including skipped items
+  <span class="t-cyan">-h, --help</span>       Show help information
+
+<span class="t-muted">Run</span> <span class="t-cmd">agent-hud &lt;command&gt; --help</span> <span class="t-muted">for flag details.</span>`,
+
+      help_update: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --help</span>
+Check for and install verified agent-hud releases from official GitHub checksums.
+
+<span class="t-accent">Usage</span>
+  agent-hud update [flags]
+
+<span class="t-accent">Flags</span>
+  <span class="t-cyan">    --check</span>            Check latest version without downloading or modifying binary
+  <span class="t-cyan">    --force</span>            Force update even when update.mode is off
+  <span class="t-cyan">    --offline</span>          Disable all outbound network requests
+  <span class="t-cyan">    --host string</span>      Host ID for hostOverrides network policy (claude|agy|pi|codex)
+  <span class="t-cyan">    --config string</span>    Explicit configuration file path
+  <span class="t-cyan">    --cwd string</span>       Workspace directory for project config policy
+  <span class="t-cyan">    --json</span>             Output structured JSON
+  <span class="t-cyan">    --verbose</span>          Show full post-update reconciliation details
+  <span class="t-cyan">-h, --help</span>             Show help information`,
+
+      help_config: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config --help</span>
+Open interactive Config Studio (TTY), or manage lossless JSONC configuration via subcommands.
+
+<span class="t-accent">Usage</span>
+  agent-hud config [flags]
+  agent-hud config [command]
+
+<span class="t-accent">Available Commands</span>
+  <span class="t-cyan">inspect</span>    Inspect effective config, path, validity, and SHA-256
+  <span class="t-cyan">apply</span>      Atomically patch config (optimistic lock &amp; --dry-run)
+  <span class="t-cyan">themes</span>     List built-in themes and semantic color slots
+  <span class="t-cyan">preview</span>    Render statusline preview with draft overrides
+  <span class="t-cyan">get</span>        Read a config value by dot path
+  <span class="t-cyan">set</span>        Set one or more key=value entries
+  <span class="t-cyan">unset</span>      Remove config keys to inherit defaults
+  <span class="t-cyan">undo</span>       Restore config from the last backup
+  <span class="t-cyan">reset</span>      Reset config to defaults
+  <span class="t-cyan">schema</span>     Print configuration JSON Schema
+
+<span class="t-accent">Flags</span>
+  <span class="t-cyan">    --project</span>          Target workspace .agent-hud.jsonc
+  <span class="t-cyan">    --wizard</span>           Launch the 5-step setup wizard instead
+  <span class="t-cyan">    --no-modify-path</span>   Skip PATH modification (requires --wizard)`,
+
+      help_err: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --bogus</span>
+<span class="t-crit">✗ Invalid arguments:</span> unknown flag: --bogus
+  <span class="t-muted">Run</span> <span class="t-cmd">agent-hud update --help</span> <span class="t-muted">for available flags.</span>
+<span class="t-muted"># exit code = 2 (stderr)</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --bogus --json</span>
+{"error":"unknown flag: --bogus","errorCode":"invalid_args","ok":false}
+<span class="t-muted"># exit code = 2 (single-line JSON on stdout, empty stderr)</span>`,
+
+      upd_ok: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update</span>
+<span class="t-ok">✓</span> <span class="t-bold">Updated agent-hud</span>  <span class="t-muted">v2.1.0</span> <span class="t-accent">→</span> <span class="t-cyan">v2.2.0</span>
+  <span class="t-muted">· No extra host updates needed (6 inactive items skipped; run with --verbose for details)</span>`,
+
+      upd_verbose: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --verbose</span>
+<span class="t-ok">✓</span> <span class="t-bold">Updated agent-hud</span>  <span class="t-muted">v2.1.0</span> <span class="t-accent">→</span> <span class="t-cyan">v2.2.0</span>  <span class="t-muted">(source: official)</span>
+  <span class="t-muted">Binary</span>  ~/.local/share/agent-hud/bin/agent-hud
+
+<span class="t-accent">Post-update reconciliation</span>
+  <span class="t-ok">✓</span> Claude Code skill   synced to v2.2.0
+  <span class="t-ok">✓</span> Companion daemon    recycled outdated process
+  <span class="t-muted">–</span> PATH symlink        skipped (up to date)
+  <span class="t-muted">–</span> Pi package          skipped (not installed)
+  <span class="t-muted">–</span> Agy CLI skill       skipped (not installed)
+  <span class="t-muted">–</span> Codex CLI skill     skipped (not installed)`,
+
+      upd_variants: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --check</span>
+<span class="t-ok">✓</span> <span class="t-bold">Already up to date</span>  <span class="t-cyan">v2.2.0</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --check</span>
+<span class="t-accent">↑</span> <span class="t-bold">Update available</span>  <span class="t-muted">v2.2.0</span> <span class="t-accent">→</span> <span class="t-cyan">v2.3.0</span>
+  <span class="t-muted">→ Run</span> <span class="t-cmd">agent-hud update</span> <span class="t-muted">to upgrade</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --force</span>
+<span class="t-ok">✓</span> <span class="t-bold">Reinstalled agent-hud</span>  <span class="t-cyan">v2.2.0</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --offline</span>
+<span class="t-muted">– Update check skipped (offline mode enabled)</span>`,
+
+      upd_fail: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update</span>
+<span class="t-ok">✓</span> <span class="t-bold">Updated agent-hud</span>  <span class="t-muted">v2.1.0</span> <span class="t-accent">→</span> <span class="t-cyan">v2.2.0</span>
+  <span class="t-warn">!</span> Claude Code skill   sync failed (permission denied on ~/.claude/skills/)
+  <span class="t-muted">· 5 other items skipped (run with --verbose for details)</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update</span>
+<span class="t-crit">✗ Update failed:</span> unable to verify official release checksums (network timeout)
+  <span class="t-muted">→ Retry later, or run</span> <span class="t-cmd">agent-hud doctor</span> <span class="t-muted">to inspect environment</span>`,
+
+      doc_warn: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud doctor</span>
+<span class="t-bold">agent-hud Diagnostics</span> <span class="t-badge">v2.2.0</span>
+
+<span class="t-accent">Environment</span>
+  <span class="t-ok">✓</span> Binary &amp; PATH  ready <span class="t-muted">(~/.local/share/agent-hud/bin/agent-hud)</span>
+  <span class="t-ok">✓</span> Config         valid, smoke render passed
+  <span class="t-warn">!</span> Updates        <span class="t-cyan">v2.2.1</span> available <span class="t-muted">(current v2.2.0 · mode: auto)</span>
+                   <span class="t-muted">→ Run</span> <span class="t-cmd">agent-hud update</span> <span class="t-muted">to upgrade</span>
+  <span class="t-warn">!</span> Daemon         outdated <span class="t-muted">(running v2.1.0, PID 48210, 1 conn)</span>
+                   <span class="t-muted">→ Run</span> <span class="t-cmd">agent-hud doctor --fix</span> <span class="t-muted">to recycle safely</span>
+
+<span class="t-accent">Host Integrations</span>
+  <span class="t-ok">✓</span> Claude Code    wired <span class="t-muted">(~/.claude/settings.json)</span>
+  <span class="t-ok">✓</span> Codex CLI      wired <span class="t-muted">(~/.codex/config.toml)</span>
+  <span class="t-muted">· 2 hosts not detected (Agy CLI, Pi; run with --verbose to list all)</span>
+
+<span class="t-warn">! 2 items need attention.</span> Run <span class="t-cyan">agent-hud doctor --fix</span> for safe repairs.`,
+
+      doc_fix: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud doctor</span>
+<span class="t-bold">agent-hud Diagnostics</span> <span class="t-badge">v2.2.0</span>
+
+<span class="t-accent">Environment</span>
+  <span class="t-ok">✓</span> Binary &amp; PATH  ready <span class="t-muted">(~/.local/bin/agent-hud)</span>
+  <span class="t-ok">✓</span> Config         valid, smoke render passed
+  <span class="t-ok">✓</span> Updates        up to date <span class="t-muted">(mode: auto)</span>
+  <span class="t-ok">✓</span> Daemon         not running (starts on demand)
+
+<span class="t-accent">Host Integrations</span>
+  <span class="t-ok">✓</span> Claude Code    wired <span class="t-muted">(~/.claude/settings.json)</span>
+  <span class="t-muted">· 3 hosts not detected (run with --verbose to list all)</span>
+
+<span class="t-ok">✓ All checks passed.</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud doctor --fix</span>
+<span class="t-bold">agent-hud Safe Repair</span> <span class="t-badge">v2.2.0</span>
+  <span class="t-ok">✓</span> Companion daemon  restarted outdated process (v2.1.0 → v2.2.0)
+  <span class="t-muted">· 4 other checks already clean (run with --verbose for details)</span>
+<span class="t-ok">✓ Repair complete: 1 fixed, 4 skipped, 0 failed.</span>`,
+
+      lc_path_init: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud path status</span>
+<span class="t-ok">✓</span> <span class="t-bold">PATH is configured</span>  <span class="t-muted">~/.local/bin/agent-hud → ~/.local/share/agent-hud/bin/agent-hud</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud path install</span>
+<span class="t-ok">✓</span> <span class="t-bold">User PATH configured</span>  <span class="t-muted">symlink ~/.local/bin/agent-hud · updated ~/.zshrc</span>
+  <span class="t-muted">→ Open a new terminal or run</span> <span class="t-cmd">source ~/.zshrc</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud init --detect</span>
+<span class="t-ok">✓</span> <span class="t-bold">Detection complete</span>  Binary in PATH · Global config valid
+  <span class="t-ok">✓</span> Claude Code    detected · wired
+  <span class="t-warn">!</span> Codex CLI      detected · foreign statusLine (use <span class="t-cmd">--replace-hosts codex</span>)
+  <span class="t-muted">· Not detected: Agy CLI, Pi (run with --verbose to list all)</span>`,
+
+      lc_wire_sync: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud wire --host claude</span>
+<span class="t-ok">✓</span> <span class="t-bold">Wired Claude Code</span>  <span class="t-muted">(~/.claude/settings.json)</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud unwire --host claude</span>
+<span class="t-ok">✓</span> <span class="t-bold">Unwired Claude Code</span>  <span class="t-muted">and restored previous statusLine</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud sync</span>
+<span class="t-ok">✓</span> <span class="t-bold">Sync complete</span>
+  <span class="t-ok">✓</span> Pricing catalog  updated <span class="t-muted">(148 models)</span>
+  <span class="t-muted">–</span> Agy quota cache  skipped <span class="t-muted">(Agy CLI not installed)</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud sync --offline</span>
+<span class="t-muted">– Sync skipped (offline mode enabled)</span>`,
+
+      lc_uninstall: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud uninstall --plan --purge all</span>
+<span class="t-bold">Uninstall Plan Preview</span>  <span class="t-muted">(read-only, no files modified)</span>
+  <span class="t-accent">Phase A</span>  Unwire hosts: Claude Code, Codex CLI
+  <span class="t-accent">Phase A</span>  Stop companion daemon
+  <span class="t-warn">Phase B</span>  Purge cache, config, and stable binary (irreversible)
+  <span class="t-warn">! Confirmation required:</span> pass <span class="t-cmd">--confirm-purge</span> to execute purge
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud uninstall --apply</span>
+<span class="t-ok">✓</span> <span class="t-bold">Uninstall complete</span>  <span class="t-muted">(runId: 8f3a91c2)</span>
+  <span class="t-ok">✓</span> Unwired 2 hosts and stopped daemon
+  <span class="t-muted">· 3 other steps skipped (run with --verbose for details)</span>`,
+
+      lc_config: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config inspect</span>
+<span class="t-bold">Global Config</span>  <span class="t-ok">✓ valid</span>
+  <span class="t-muted">Path</span>     ~/.config/agent-hud/config.jsonc
+  <span class="t-muted">Undo</span>     available (run agent-hud config undo)
+  <span class="t-muted">SHA-256</span>  8a4f2c9e…31b0
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config apply --set theme.name=tokyo-night</span>
+<span class="t-ok">✓</span> <span class="t-bold">Updated global config</span>  <span class="t-muted">(~/.config/agent-hud/config.jsonc)</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config themes</span>
+  <span class="t-cyan">default</span>          <span class="t-muted">model #7aa2f7</span>
+  <span class="t-cyan">tokyo-night</span>      <span class="t-muted">model #7dcfff</span>
+  <span class="t-cyan">catppuccin-mocha</span> <span class="t-muted">model #89b4fa</span>
+  <span class="t-cyan">nord</span>             <span class="t-muted">model #88c0d0</span>
+  <span class="t-cyan">minimal-mono</span>     <span class="t-muted">model #e5e9f0</span>
+  <span class="t-cyan">capsule</span>          <span class="t-muted">capsule badge · model #7dcfff</span>`
+    },
+    ja: {
+      help_root: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud --help</span>
+<span class="t-bold">agent-hud</span> <span class="t-badge">v2.2.0</span> <span class="t-muted">— マルチエージェント対応の統一ターミナルステータスライン</span>
+
+<span class="t-accent">使い方</span>
+  agent-hud [コマンド] [フラグ]
+
+<span class="t-accent">主要コマンド</span>
+  <span class="t-cyan">setup</span>        5 ステップの対話式セットアップウィザードを起動
+  <span class="t-cyan">config</span>       Config Studio を開くか、サブコマンドで設定を管理
+  <span class="t-cyan">inspect</span>      セッション詳細を表示（短縮: <span class="t-muted">-p</span>）
+  <span class="t-cyan">preview</span>      各ホスト・テーマ・幅でステータスラインをオフライン表示
+  <span class="t-cyan">doctor</span>       環境・PATH・設定・ホスト連携を診断（<span class="t-muted">--fix</span> で自動修復）
+  <span class="t-cyan">update</span>       検証済みリリースを確認して更新
+
+<span class="t-accent">連携・ライフサイクル</span>
+  <span class="t-cyan">init</span>         スクリプト / エージェント向けの非対話初期化
+  <span class="t-cyan">wire</span>         既存設定をバックアップしてホストへ連携
+  <span class="t-cyan">unwire</span>       ホスト連携を解除して元の設定を復元
+  <span class="t-cyan">path</span>         ユーザー PATH シンボリックリンクと Shell 設定を管理
+  <span class="t-cyan">sync</span>         価格カタログと Agy クォータキャッシュを更新
+  <span class="t-cyan">uninstall</span>    復旧可能な 2 段階アンインストールを計画・実行
+
+<span class="t-accent">その他</span>
+  <span class="t-cyan">version</span>      バージョンを表示
+  <span class="t-cyan">completion</span>   シェル補完スクリプトを生成 (bash/zsh/fish/powershell)
+  <span class="t-cyan">help</span>         コマンドのヘルプを表示
+
+<span class="t-muted">詳細は</span> <span class="t-cmd">agent-hud &lt;コマンド&gt; --help</span> <span class="t-muted">を実行してください。</span>`,
+
+      help_update: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --help</span>
+公式チェックサムで検証された最新リリースを確認・更新します。
+
+<span class="t-accent">使い方</span>
+  agent-hud update [フラグ]
+
+<span class="t-accent">フラグ</span>
+  <span class="t-cyan">    --check</span>            ダウンロードせずに最新バージョンのみ確認
+  <span class="t-cyan">    --force</span>            update.mode=off でも強制更新
+  <span class="t-cyan">    --offline</span>          外部ネットワーク通信を無効化
+  <span class="t-cyan">    --host string</span>      ネットワーク設定の参照先ホスト (claude|agy|pi|codex)
+  <span class="t-cyan">    --config string</span>    設定ファイルパスを明示指定
+  <span class="t-cyan">    --cwd string</span>       ワークスペースディレクトリを指定
+  <span class="t-cyan">    --json</span>             構造化 JSON を出力
+  <span class="t-cyan">    --verbose</span>          スキップ項目を含む詳細を表示
+  <span class="t-cyan">-h, --help</span>             ヘルプを表示`,
+
+      help_config: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config --help</span>
+Config Studio（TTY）を起動、またはサブコマンドで JSONC 設定を操作します。
+
+<span class="t-accent">サブコマンド</span>
+  <span class="t-cyan">inspect</span> / <span class="t-cyan">apply</span> / <span class="t-cyan">themes</span> / <span class="t-cyan">preview</span> / <span class="t-cyan">get</span> / <span class="t-cyan">set</span> / <span class="t-cyan">unset</span> / <span class="t-cyan">undo</span> / <span class="t-cyan">reset</span> / <span class="t-cyan">schema</span>`,
+
+      help_err: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --bogus</span>
+<span class="t-crit">✗ 引数エラー:</span> 不明なフラグ --bogus
+  <span class="t-muted">使用可能なフラグは</span> <span class="t-cmd">agent-hud update --help</span> <span class="t-muted">で確認できます。</span>`,
+
+      upd_ok: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update</span>
+<span class="t-ok">✓</span> <span class="t-bold">agent-hud を更新しました</span>  <span class="t-muted">v2.1.0</span> <span class="t-accent">→</span> <span class="t-cyan">v2.2.0</span>
+  <span class="t-muted">· 追加変更なし（未導入の 6 項目をスキップ；詳細は --verbose）</span>`,
+
+      upd_verbose: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --verbose</span>
+<span class="t-ok">✓</span> <span class="t-bold">agent-hud を更新しました</span>  <span class="t-muted">v2.1.0</span> <span class="t-accent">→</span> <span class="t-cyan">v2.2.0</span>  <span class="t-muted">(取得元: official)</span>
+  <span class="t-ok">✓</span> Claude Code Skill   v2.2.0 へ同期完了
+  <span class="t-muted">–</span> PATH シンボリック   スキップ（最新）
+  <span class="t-muted">–</span> Pi パッケージ       スキップ（未導入）`,
+
+      upd_variants: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --check</span>
+<span class="t-ok">✓</span> <span class="t-bold">最新バージョンです</span>  <span class="t-cyan">v2.2.0</span>
+
+<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update --force</span>
+<span class="t-ok">✓</span> <span class="t-bold">再インストールしました</span>  <span class="t-cyan">v2.2.0</span>`,
+
+      upd_fail: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud update</span>
+<span class="t-crit">✗ 更新に失敗しました:</span> 公式チェックサムの取得に失敗（タイムアウト）`,
+
+      doc_warn: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud doctor</span>
+<span class="t-bold">agent-hud 環境診断</span> <span class="t-badge">v2.2.0</span>
+  <span class="t-ok">✓</span> バイナリと PATH   正常
+  <span class="t-warn">!</span> 更新              <span class="t-cyan">v2.2.1</span> が利用可能（<span class="t-cmd">agent-hud update</span>）
+  <span class="t-ok">✓</span> Claude Code       連携済み`,
+
+      doc_fix: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud doctor --fix</span>
+<span class="t-ok">✓ 修復完了：1 件修復、4 件スキップ、0 件失敗。</span>`,
+
+      lc_path_init: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud path status</span>
+<span class="t-ok">✓</span> <span class="t-bold">PATH 設定済み</span>  <span class="t-muted">~/.local/bin/agent-hud</span>`,
+
+      lc_wire_sync: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud wire --host claude</span>
+<span class="t-ok">✓</span> <span class="t-bold">Claude Code へ連携しました</span>  <span class="t-muted">(~/.claude/settings.json)</span>`,
+
+      lc_uninstall: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud uninstall --apply</span>
+<span class="t-ok">✓</span> <span class="t-bold">アンインストール完了</span>  <span class="t-muted">(runId: 8f3a91c2)</span>`,
+
+      lc_config: `<span class="t-prompt">❯</span> <span class="t-cmd">agent-hud config inspect</span>
+<span class="t-bold">グローバル設定</span>  <span class="t-ok">✓ 正常</span>  <span class="t-muted">(~/.config/agent-hud/config.jsonc)</span>`
+    }
+  };
+
+  let curLang = 'zh';
+
+  function renderAll() {
+    const dict = S[curLang] || S.zh;
+    document.querySelectorAll('pre.term[data-key]').forEach(el => {
+      el.innerHTML = dict[el.dataset.key] || S.zh[el.dataset.key] || '';
+    });
+  }
+
+  document.getElementById('langCtrl').addEventListener('click', e => {
+    const btn = e.target.closest('.ctrl-btn');
+    if (!btn) return;
+    curLang = btn.dataset.lang;
+    document.querySelectorAll('#langCtrl .ctrl-btn').forEach(b => b.classList.toggle('active', b === btn));
+    renderAll();
+  });
+
+  document.getElementById('ttyCtrl').addEventListener('click', e => {
+    const btn = e.target.closest('.ctrl-btn');
+    if (!btn) return;
+    document.body.classList.toggle('plain-mode', btn.dataset.mode === 'plain');
+    document.querySelectorAll('#ttyCtrl .ctrl-btn').forEach(b => b.classList.toggle('active', b === btn));
+  });
+
+  document.getElementById('themeCtrl').addEventListener('click', e => {
+    const btn = e.target.closest('.ctrl-btn');
+    if (!btn) return;
+    document.documentElement.setAttribute('data-theme', btn.dataset.theme);
+    document.querySelectorAll('#themeCtrl .ctrl-btn').forEach(b => b.classList.toggle('active', b === btn));
+  });
+
+  document.getElementById('secNav').addEventListener('click', e => {
+    const btn = e.target.closest('.nav-pill');
+    if (!btn) return;
+    const sec = btn.dataset.sec;
+    document.querySelectorAll('#secNav .nav-pill').forEach(b => b.classList.toggle('active', b === btn));
+    document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'sec-' + sec));
+  });
+
+  renderAll();
+})();
+</script>
+</body>
+</html>
