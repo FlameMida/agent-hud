@@ -168,7 +168,9 @@ func TestPiNormalizerSessionStateAndGracefulDegradation(t *testing.T) {
 	if st.Cost == nil || !st.Cost.HasSession || st.Cost.SessionUSD != 0.42 {
 		t.Fatalf("unexpected cost: %+v", st.Cost)
 	}
-	if st.Tokens == nil || st.Tokens.Total != 100000 || st.Tokens.SpeedTokSec != 74.5 || st.Tokens.CacheRatio == nil {
+	// Undersized total_tokens (100000 < 80k+20k+60k+10k) normalizes upward to coherent Layer 1 Total=170000.
+	if st.Tokens == nil || st.Tokens.UncachedInput != 80000 || !st.Tokens.HasUncachedInput ||
+		st.Tokens.Input != 150000 || st.Tokens.Total != 170000 || st.Tokens.SpeedTokSec != 74.5 || st.Tokens.CacheRatio == nil {
 		t.Fatalf("unexpected tokens: %+v", st.Tokens)
 	}
 	if len(st.Tools) != 1 || st.Tools[0].Name != "bash" || !st.Tools[0].Running {

@@ -56,6 +56,7 @@ type sessionRecordV2 struct {
 	LastLeafEntryID            string                         `json:"lastLeafEntryId,omitempty"`
 	LastBranchDepth            int                            `json:"lastBranchDepth,omitempty"`
 	LastBranchPathHash         string                         `json:"lastBranchPathHash,omitempty"`
+	PiUsageAccountingVersion   int                            `json:"piUsageAccountingVersion,omitempty"`
 	UpdatedAtUnix              int64                          `json:"updatedAtUnix"`
 }
 
@@ -82,6 +83,7 @@ type archivedWatermarkV2 struct {
 	LastLeafEntryID            string                         `json:"lastLeafEntryId,omitempty"`
 	LastBranchDepth            int                            `json:"lastBranchDepth,omitempty"`
 	LastBranchPathHash         string                         `json:"lastBranchPathHash,omitempty"`
+	PiUsageAccountingVersion   int                            `json:"piUsageAccountingVersion,omitempty"`
 }
 
 type configDomainLineageV2 struct {
@@ -604,6 +606,10 @@ func updateSessionRecoveryBaseline(sess *sessionRecordV2, c port.LedgerOutboxCom
 		sess.LastBranchPathHash = c.LastBranchPathHash
 		changed = true
 	}
+	if c.PiUsageAccountingVersion > sess.PiUsageAccountingVersion {
+		sess.PiUsageAccountingVersion = c.PiUsageAccountingVersion
+		changed = true
+	}
 	return changed
 }
 
@@ -641,6 +647,10 @@ func updateArchivedRecoveryBaseline(arch *archivedWatermarkV2, c port.LedgerOutb
 		arch.LastLeafEntryID = c.LastLeafEntryID
 		arch.LastBranchDepth = c.LastBranchDepth
 		arch.LastBranchPathHash = c.LastBranchPathHash
+		changed = true
+	}
+	if c.PiUsageAccountingVersion > arch.PiUsageAccountingVersion {
+		arch.PiUsageAccountingVersion = c.PiUsageAccountingVersion
 		changed = true
 	}
 	return changed
@@ -743,9 +753,10 @@ func applyCommitToLedgerV2WithContext(p *ledgerV2Payload, c port.LedgerOutboxCom
 			SourceGen:             c.SourceGen,
 			ConfigDomainKey:       c.ConfigDomainKey,
 			ConfigSeq:             effSeq,
-			LastAppliedConfigHash: c.ConfigFileHash,
-			BoundChannelHost:      c.BoundChannelHost,
-			UpdatedAtUnix:         nowUnix,
+			LastAppliedConfigHash:    c.ConfigFileHash,
+			BoundChannelHost:         c.BoundChannelHost,
+			PiUsageAccountingVersion: c.PiUsageAccountingVersion,
+			UpdatedAtUnix:            nowUnix,
 		}
 		p.Sessions[c.SessionID] = sess
 		outcome.isBrandNewSession = true
@@ -1245,6 +1256,7 @@ func archiveOverflowSessionsV2(p *ledgerV2Payload, protectSID string) {
 			LastLeafEntryID:            sess.LastLeafEntryID,
 			LastBranchDepth:            sess.LastBranchDepth,
 			LastBranchPathHash:         sess.LastBranchPathHash,
+			PiUsageAccountingVersion:   sess.PiUsageAccountingVersion,
 		}
 		for day, dc := range sess.DayBreakdown {
 			if dc.Nano <= 0 {

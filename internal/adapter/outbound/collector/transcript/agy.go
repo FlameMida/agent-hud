@@ -53,23 +53,7 @@ func isValidSingleSegmentID(id string) bool {
 }
 
 func resolveAgyCLIConfigDir(env map[string]string) string {
-	get := func(k string) string {
-		if env != nil {
-			return strings.TrimSpace(env[k])
-		}
-		return strings.TrimSpace(os.Getenv(k))
-	}
-	if d := get("ANTIGRAVITY_CLI_CONFIG_DIR"); d != "" {
-		return filepath.Clean(d)
-	}
-	if d := get("AGY_CONFIG_DIR"); d != "" {
-		return filepath.Clean(d)
-	}
-	home := paths.HomeDir(env)
-	if home == "" {
-		return ""
-	}
-	return filepath.Join(home, ".gemini", "antigravity-cli")
+	return paths.AgyCLIConfigDir(env)
 }
 
 // resolveAgyTranscriptPath corrects missing "-cli" segments in Agy transcript paths

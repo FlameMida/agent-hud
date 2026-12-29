@@ -409,6 +409,7 @@ type LedgerOutboxEntry struct {
 	LastLeafEntryID            string                         `json:"lastLeafEntryId,omitempty"`
 	LastBranchDepth            int                            `json:"lastBranchDepth,omitempty"`
 	LastBranchPathHash         string                         `json:"lastBranchPathHash,omitempty"`
+	PiUsageAccountingVersion   int                            `json:"piUsageAccountingVersion,omitempty"`
 	CreatedAtUnix              int64                          `json:"createdAtUnix"`
 	ForceFlush                 bool                           `json:"forceFlush,omitempty"`
 }
@@ -442,6 +443,7 @@ type CostState struct {
 	LastTrustTier              int                            `json:"lastTrustTier,omitempty"`
 	LastOutboxCommitID         string                         `json:"lastOutboxCommitId,omitempty"`
 	PendingLedgerCommits       []LedgerOutboxEntry            `json:"pendingLedgerCommits,omitempty"`
+	PiUsageAccountingVersion   int                            `json:"piUsageAccountingVersion,omitempty"`
 	UpdatedAtUnix              int64                          `json:"updatedAtUnix"`
 }
 
@@ -592,6 +594,7 @@ type LedgerOutboxCommit struct {
 	LastLeafEntryID            string
 	LastBranchDepth            int
 	LastBranchPathHash         string
+	PiUsageAccountingVersion   int
 	ForceFlush                 bool
 }
 
@@ -617,6 +620,7 @@ type LedgerSessionWatermark struct {
 	LastLeafEntryID            string
 	LastBranchDepth            int
 	LastBranchPathHash         string
+	PiUsageAccountingVersion   int
 }
 
 // LedgerSessionReader is an optional non-breaking read-only extension of LedgerStore returning

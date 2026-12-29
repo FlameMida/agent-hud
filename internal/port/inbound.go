@@ -63,11 +63,13 @@ type RenderUseCase interface {
 type RenderResult struct {
 	Output                      []byte
 	NextActivityExpiryUnixMs    int64
-	SessionStateRevision        uint64
-	SessionSourceGen            uint64
-	SessionLeafEntryID          string
-	SessionRevisionResyncNeeded bool
-	EmitSucceeded               bool
+	SessionStateRevision          uint64
+	SessionSourceGen              uint64
+	SessionLeafEntryID            string
+	SessionRevisionResyncNeeded   bool
+	SessionMigrationPrefixTargets map[string][10]int64
+	SessionAccountingVersion      int
+	EmitSucceeded                 bool
 	HudNormalHeight             int
 	HudHasNotice                bool
 	HudLineRoles                []string
@@ -84,11 +86,13 @@ type RenderWithMetaUseCase interface {
 type PreparedRender struct {
 	Output                      []byte
 	NextActivityExpiryUnixMs    int64
-	SessionStateRevision        uint64
-	SessionSourceGen            uint64
-	SessionLeafEntryID          string
-	SessionRevisionResyncNeeded bool
-	EmitSucceeded               bool
+	SessionStateRevision          uint64
+	SessionSourceGen              uint64
+	SessionLeafEntryID            string
+	SessionRevisionResyncNeeded   bool
+	SessionMigrationPrefixTargets map[string][10]int64
+	SessionAccountingVersion      int
+	EmitSucceeded                 bool
 	HudNormalHeight             int
 	HudHasNotice                bool
 	HudLineRoles                []string

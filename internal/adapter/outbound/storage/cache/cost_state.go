@@ -297,9 +297,10 @@ func (s *CostStateStore) SaveIfBaselineMatches(
 					wm.StateRevision != expected.StateRevision ||
 					wm.LastLeafEntryID != expected.LastLeafEntryID {
 					latestWM := port.CostState{
-						StateRevision:   wm.StateRevision,
-						SourceGen:       wm.SourceGen,
-						LastLeafEntryID: wm.LastLeafEntryID,
+						StateRevision:            wm.StateRevision,
+						SourceGen:                wm.SourceGen,
+						LastLeafEntryID:          wm.LastLeafEntryID,
+						PiUsageAccountingVersion: wm.PiUsageAccountingVersion,
 					}
 					if latestWM.SourceGen == 0 && (latestWM.StateRevision > 0 || latestWM.LastLeafEntryID != "") {
 						latestWM.SourceGen = 1

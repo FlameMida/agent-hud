@@ -119,7 +119,8 @@ func TestClaudeNormalizePostCompactUnknownVsExplicitZeroContext(t *testing.T) {
 		t.Fatalf("Claude unknown context mismatch: %+v", stUnknown.Context)
 	}
 
-	// Explicit 0%: current_usage=null, used_percentage=0 -> UsedUnknown=false, Used=0, HasPct=true, UsedPct=0.
+	// Explicit 0%: current_usage=null, used_percentage=0 -> UsedUnknown=true (no measured tokens),
+	// HasHostUsed=false, Used=0, HasPct=true, UsedPct=0, HasHostUsedPct=true, HostUsedPct=0, PctSource="host".
 	stZero, err := norm.Normalize([]byte(`{
 		"context_window": {
 			"context_window_size": 200000,
@@ -130,7 +131,9 @@ func TestClaudeNormalizePostCompactUnknownVsExplicitZeroContext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Normalize explicit zero failed: %v", err)
 	}
-	if stZero.Context.UsedUnknown || !stZero.Context.HasPct || stZero.Context.UsedPct != 0 || stZero.Context.Used != 0 || stZero.Context.PctSource != "host" {
+	if !stZero.Context.UsedUnknown || stZero.Context.HasHostUsed || !stZero.Context.HasPct ||
+		stZero.Context.UsedPct != 0 || !stZero.Context.HasHostUsedPct || stZero.Context.HostUsedPct != 0 ||
+		stZero.Context.Used != 0 || stZero.Context.PctSource != "host" {
 		t.Fatalf("Claude explicit 0%% context mismatch: %+v", stZero.Context)
 	}
 }

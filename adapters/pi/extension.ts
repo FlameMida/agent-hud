@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { resolveAgentHudBinary } from "./binary.ts";
 import { DaemonClient, type DaemonClientOptions, type DaemonClientStatus, type RenderResult } from "./client.ts";
 import {
@@ -489,6 +490,15 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
         terminalHeight: reqHeight,
         hasExtensionStatus: extStatus.hasVisible,
       });
+      if (payload === null) {
+        // Fail-closed Stage 4 envelope overflow: zero IPC transmit, zero retry loop; fall back cleanly to modelLabel.
+        initialRenderPending = false;
+        hasSettledRender = true;
+        hasValidEmptyFrame = false;
+        inFlight = false;
+        activeTui?.requestRender?.();
+        return;
+      }
 
       let supersededByLayoutGen = false;
       try {
@@ -515,13 +525,23 @@ export function createAgentHudExtension(deps: ExtensionDeps = {}) {
           const rev = typeof res.sessionStateRevision === "number" ? res.sessionStateRevision : 0;
           const gen = typeof res.sessionSourceGen === "number" ? res.sessionSourceGen : 0;
           const leaf = typeof res.sessionLeafEntryId === "string" ? res.sessionLeafEntryId : "";
+          const acctVer = typeof res.sessionAccountingVersion === "number" ? res.sessionAccountingVersion : 0;
           if (rev > 0 || leaf !== "") {
             c.recordSessionRevision?.(reqSessionId, rev, gen, leaf, auth);
             state.syncDaemonSessionRevision(rev, gen, leaf, latestCtx, auth);
           }
+          state.syncDaemonAccounting(acctVer, res.sessionMigrationPrefixTargets, latestCtx);
           if (auth) {
-            const curLeaf = ((state.toPayload(reqWidth) as any)?.branch_proof?.leafEntryId as string) ?? "";
-            const resyncKey = `${reqSessionId}|${curLeaf}|${rev}`;
+            const curLeaf = state.getCurrentLeafEntryId();
+            let targetsSig = "";
+            if (res.sessionMigrationPrefixTargets && Object.keys(res.sessionMigrationPrefixTargets).length > 0) {
+              const canon = Object.keys(res.sessionMigrationPrefixTargets)
+                .sort()
+                .map((k) => `${k}:${res.sessionMigrationPrefixTargets![k]!.join(",")}`)
+                .join(";");
+              targetsSig = createHash("sha256").update(canon, "utf8").digest("hex").slice(0, 16);
+            }
+            const resyncKey = `${reqSessionId}|${curLeaf}|${rev}|${targetsSig}`;
             if (resyncKey !== lastResyncKey) {
               lastResyncKey = resyncKey;
               dirty = true;

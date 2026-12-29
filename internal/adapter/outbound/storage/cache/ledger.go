@@ -168,6 +168,7 @@ func (l *CostLedger) LookupSessionWatermark(ledgerSessionID string) (port.Ledger
 			LastLeafEntryID:            sess.LastLeafEntryID,
 			LastBranchDepth:            sess.LastBranchDepth,
 			LastBranchPathHash:         sess.LastBranchPathHash,
+			PiUsageAccountingVersion:   sess.PiUsageAccountingVersion,
 		}, true, nil
 	}
 	if arch, ok := data.ArchivedSessionWatermarks[sid]; ok && arch != nil {
@@ -192,6 +193,7 @@ func (l *CostLedger) LookupSessionWatermark(ledgerSessionID string) (port.Ledger
 			LastLeafEntryID:            arch.LastLeafEntryID,
 			LastBranchDepth:            arch.LastBranchDepth,
 			LastBranchPathHash:         arch.LastBranchPathHash,
+			PiUsageAccountingVersion:   arch.PiUsageAccountingVersion,
 		}, true, nil
 	}
 	return port.LedgerSessionWatermark{}, false, nil

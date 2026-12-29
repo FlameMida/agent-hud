@@ -2,6 +2,7 @@ package claude
 
 import (
 	"encoding/json"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,11 +12,20 @@ import (
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
 )
 
+type parsedAutoCompactWindow struct {
+	tokens  int64
+	isAuto  bool
+	present bool
+}
+
 type settingsEffortEntry struct {
-	modNano       int64
-	size          int64
-	topLevel      string
-	modelSettings map[string]string
+	modNano            int64
+	size               int64
+	topLevel           string
+	modelSettings      map[string]string
+	autoCompactEnabled *bool
+	topAutoCompactWin  parsedAutoCompactWindow
+	modelAutoCompact   map[string]parsedAutoCompactWindow
 }
 
 // SettingsEffortCache caches effortLevel and modelSettings[modelID].effortLevel from
@@ -54,19 +64,17 @@ func resolveClaudeSettingsPath(env map[string]string) string {
 	return ""
 }
 
-// Lookup returns (modelSpecificEffort, topLevelEffort) from Claude's settings.json.
-// Missing or malformed settings.json silently returns ("", "").
-func (c *SettingsEffortCache) Lookup(env map[string]string, modelID string) (modelEffort, topEffort string) {
+func (c *SettingsEffortCache) loadEntry(env map[string]string) (settingsEffortEntry, bool) {
 	if c == nil {
-		return "", ""
+		return settingsEffortEntry{}, false
 	}
 	sp := resolveClaudeSettingsPath(env)
 	if sp == "" {
-		return "", ""
+		return settingsEffortEntry{}, false
 	}
 	fi, err := os.Stat(sp)
 	if err != nil || fi.IsDir() {
-		return "", ""
+		return settingsEffortEntry{}, false
 	}
 
 	c.mu.Lock()
@@ -85,7 +93,16 @@ func (c *SettingsEffortCache) Lookup(env map[string]string, modelID string) (mod
 		c.mu.Unlock()
 		ent = parsed
 	}
+	return ent, true
+}
 
+// Lookup returns (modelSpecificEffort, topLevelEffort) from Claude's settings.json.
+// Missing or malformed settings.json silently returns ("", "").
+func (c *SettingsEffortCache) Lookup(env map[string]string, modelID string) (modelEffort, topEffort string) {
+	ent, ok := c.loadEntry(env)
+	if !ok {
+		return "", ""
+	}
 	topEffort = ent.topLevel
 	mid := strings.TrimSpace(modelID)
 	if mid != "" && len(ent.modelSettings) > 0 {
@@ -104,6 +121,165 @@ func (c *SettingsEffortCache) Lookup(env map[string]string, modelID string) (mod
 	return modelEffort, topEffort
 }
 
+// LookupCompaction returns (autoCompactEnabled, effectiveAutoCompactWindow) from Claude's
+// user settings.json independently of effort resolution.
+// modelSettings[canonicalModel].autoCompactWindow takes precedence over top-level autoCompactWindow;
+// setting it to "auto" explicitly clears any top-level autoCompactWindow in the same file.
+func (c *SettingsEffortCache) LookupCompaction(env map[string]string, modelID string) (autoCompactEnabled *bool, window int64) {
+	ent, ok := c.loadEntry(env)
+	if !ok {
+		return nil, 0
+	}
+	if ent.autoCompactEnabled != nil {
+		v := *ent.autoCompactEnabled
+		autoCompactEnabled = &v
+	}
+
+	// Model-specific override takes precedence over top-level autoCompactWindow.
+	if mid := strings.TrimSpace(modelID); mid != "" && len(ent.modelAutoCompact) > 0 {
+		if mWin, found := lookupClaudeModelAutoCompact(ent.modelAutoCompact, mid); found && mWin.present {
+			if mWin.isAuto {
+				return autoCompactEnabled, 0
+			}
+			return autoCompactEnabled, mWin.tokens
+		}
+	}
+	if ent.topAutoCompactWin.present && !ent.topAutoCompactWin.isAuto {
+		return autoCompactEnabled, ent.topAutoCompactWin.tokens
+	}
+	return autoCompactEnabled, 0
+}
+
+func canonicalClaudeSettingsModelKey(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	if idx := strings.IndexAny(s, "[("); idx >= 0 {
+		s = s[:idx]
+	}
+	s = strings.TrimSpace(s)
+	s = strings.TrimSuffix(s, ":1m")
+	s = strings.TrimSuffix(s, "-1m")
+	return strings.TrimSpace(s)
+}
+
+func lookupClaudeModelAutoCompact(m map[string]parsedAutoCompactWindow, modelID string) (parsedAutoCompactWindow, bool) {
+	if v, ok := m[modelID]; ok {
+		return v, true
+	}
+	low := strings.ToLower(modelID)
+	for k, v := range m {
+		if strings.ToLower(k) == low {
+			return v, true
+		}
+	}
+	canon := canonicalClaudeSettingsModelKey(modelID)
+	if canon != "" {
+		for k, v := range m {
+			if canonicalClaudeSettingsModelKey(k) == canon {
+				return v, true
+			}
+		}
+		fam := hud.CanonicalModelFamily(modelID)
+		if fam != "" {
+			for k, v := range m {
+				if hud.CanonicalModelFamily(k) == fam {
+					return v, true
+				}
+			}
+		}
+	}
+	return parsedAutoCompactWindow{}, false
+}
+
+func parseClaudeAutoCompactWindowString(raw string) (tokens int64, isAuto bool, ok bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false, false
+	}
+	if strings.EqualFold(s, "auto") {
+		return 0, true, true
+	}
+	last := s[len(s)-1]
+	mult := int64(1)
+	numPart := s
+	switch last {
+	case 'k', 'K':
+		mult = 1_000
+		numPart = strings.TrimSpace(s[:len(s)-1])
+	case 'm', 'M':
+		mult = 1_000_000
+		numPart = strings.TrimSpace(s[:len(s)-1])
+	}
+	if numPart == "" || numPart[0] == '-' || numPart[0] == '+' {
+		return 0, false, false
+	}
+	// Reject exponents or non-decimal syntax; allow digits and at most one decimal point.
+	dotSeen := false
+	hasDigit := false
+	for i := 0; i < len(numPart); i++ {
+		ch := numPart[i]
+		if ch == '.' {
+			if dotSeen || mult == 1 {
+				return 0, false, false
+			}
+			dotSeen = true
+			continue
+		}
+		if ch < '0' || ch > '9' {
+			return 0, false, false
+		}
+		hasDigit = true
+	}
+	if !hasDigit {
+		return 0, false, false
+	}
+	rat, valid := new(big.Rat).SetString(numPart)
+	if !valid || rat.Sign() <= 0 {
+		return 0, false, false
+	}
+	scaled := new(big.Rat).Mul(rat, big.NewRat(mult, 1))
+	q := new(big.Int).Quo(scaled.Num(), scaled.Denom())
+	if q.Sign() <= 0 || !q.IsInt64() {
+		return 0, false, false
+	}
+	val := q.Int64()
+	if val < 100_000 {
+		val = 100_000
+	}
+	return val, false, true
+}
+
+func parseClaudeAutoCompactWindowRaw(raw json.RawMessage) parsedAutoCompactWindow {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return parsedAutoCompactWindow{}
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		tok, isAuto, ok := parseClaudeAutoCompactWindowString(s)
+		if ok {
+			return parsedAutoCompactWindow{tokens: tok, isAuto: isAuto, present: true}
+		}
+		return parsedAutoCompactWindow{}
+	}
+	// JSON number
+	rat, ok := new(big.Rat).SetString(trimmed)
+	if !ok || rat.Sign() <= 0 {
+		return parsedAutoCompactWindow{}
+	}
+	q := new(big.Int).Quo(rat.Num(), rat.Denom())
+	if q.Sign() <= 0 || !q.IsInt64() {
+		return parsedAutoCompactWindow{}
+	}
+	val := q.Int64()
+	if val < 100_000 {
+		val = 100_000
+	}
+	return parsedAutoCompactWindow{tokens: val, present: true}
+}
+
 func readClaudeSettingsEffort(path string) settingsEffortEntry {
 	var out settingsEffortEntry
 	raw, err := os.ReadFile(path)
@@ -111,20 +287,32 @@ func readClaudeSettingsEffort(path string) settingsEffortEntry {
 		return out
 	}
 	var doc struct {
-		EffortLevel   string `json:"effortLevel"`
-		ModelSettings map[string]struct {
-			EffortLevel string `json:"effortLevel"`
+		EffortLevel        string          `json:"effortLevel"`
+		AutoCompactEnabled *bool           `json:"autoCompactEnabled"`
+		AutoCompactWindow  json.RawMessage `json:"autoCompactWindow"`
+		ModelSettings      map[string]struct {
+			EffortLevel       string          `json:"effortLevel"`
+			AutoCompactWindow json.RawMessage `json:"autoCompactWindow"`
 		} `json:"modelSettings"`
 	}
 	if json.Unmarshal(raw, &doc) != nil {
 		return out
 	}
 	out.topLevel = strings.TrimSpace(doc.EffortLevel)
+	if doc.AutoCompactEnabled != nil {
+		v := *doc.AutoCompactEnabled
+		out.autoCompactEnabled = &v
+	}
+	out.topAutoCompactWin = parseClaudeAutoCompactWindowRaw(doc.AutoCompactWindow)
 	if len(doc.ModelSettings) > 0 {
 		out.modelSettings = make(map[string]string, len(doc.ModelSettings))
+		out.modelAutoCompact = make(map[string]parsedAutoCompactWindow, len(doc.ModelSettings))
 		for k, v := range doc.ModelSettings {
 			if lvl := strings.TrimSpace(v.EffortLevel); lvl != "" {
 				out.modelSettings[k] = lvl
+			}
+			if acw := parseClaudeAutoCompactWindowRaw(v.AutoCompactWindow); acw.present {
+				out.modelAutoCompact[k] = acw
 			}
 		}
 	}

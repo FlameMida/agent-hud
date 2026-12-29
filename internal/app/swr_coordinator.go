@@ -804,6 +804,18 @@ func resolveGitRepoRoot(start string) string {
 
 func cloneCanonicalState(st hud.CanonicalState) hud.CanonicalState {
 	cp := st
+	if st.ContextDiagnostics != nil {
+		cp.ContextDiagnostics = hud.CloneContextDiagnostics(st.ContextDiagnostics)
+	}
+	if st.HostContextHints != nil {
+		cp.HostContextHints = hud.CloneHostContextHints(st.HostContextHints)
+	}
+	if st.AgyDB != nil {
+		cp.AgyDB = hud.CloneAgyDBTelemetry(st.AgyDB)
+	}
+	if st.PiMigration != nil {
+		cp.PiMigration = hud.ClonePiMigrationEvidence(st.PiMigration)
+	}
 	if st.Quotas != nil {
 		cp.Quotas = append([]hud.QuotaBucket(nil), st.Quotas...)
 	}

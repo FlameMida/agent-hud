@@ -13,26 +13,51 @@ import (
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 const defaultWidth = 120
 
+// Option configures a Codex host Normalizer.
+type Option func(*Normalizer)
+
+// WithConfigFileReader overrides config.toml file reads (useful for testing diskless guarantees).
+func WithConfigFileReader(fn func(string) ([]byte, error)) Option {
+	return func(n *Normalizer) {
+		if fn != nil {
+			n.configCache = NewConfigCache(fn)
+		}
+	}
+}
+
 // Normalizer adapts Codex CLI com.openai/codex-statusline-state snapshots into CanonicalState.
 type Normalizer struct {
-	nowFn func() time.Time
+	nowFn       func() time.Time
+	configCache *ConfigCache
 }
 
 // NewNormalizer creates a Codex host normalizer.
-func NewNormalizer() *Normalizer {
-	return &Normalizer{nowFn: time.Now}
+func NewNormalizer(opts ...Option) *Normalizer {
+	n := &Normalizer{
+		nowFn:       time.Now,
+		configCache: NewConfigCache(nil),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(n)
+		}
+	}
+	return n
 }
 
 // NewNormalizerWithClock creates a Codex host normalizer with an injectable clock for deterministic tests.
-func NewNormalizerWithClock(nowFn func() time.Time) *Normalizer {
+func NewNormalizerWithClock(nowFn func() time.Time, opts ...Option) *Normalizer {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	return &Normalizer{nowFn: nowFn}
+	n := NewNormalizer(opts...)
+	n.nowFn = nowFn
+	return n
 }
 
 // ID returns the canonical host identifier.
@@ -149,6 +174,18 @@ type threadInfo struct {
 
 // Normalize translates Codex StatuslineState JSON into CanonicalState, tolerating partial or malformed JSON.
 func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.CanonicalState, error) {
+	return n.normalize(rawStdin, env, true)
+}
+
+// NormalizeDiskless translates Codex StatuslineState JSON strictly in memory without reading config.toml
+// or acquiring config cache locks.
+func (n *Normalizer) NormalizeDiskless(rawStdin []byte, env map[string]string) (hud.CanonicalState, error) {
+	return n.normalize(rawStdin, env, false)
+}
+
+var _ port.DisklessNormalizer = (*Normalizer)(nil)
+
+func (n *Normalizer) normalize(rawStdin []byte, env map[string]string, allowDisk bool) (hud.CanonicalState, error) {
 	state := hud.CanonicalState{HostID: "codex"}
 	if env != nil {
 		if gw := extractGatewayHost(env["OPENAI_BASE_URL"], env["OPENAI_API_BASE"]); gw != "" {
@@ -166,6 +203,17 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 			}
 			return state, nil
 		}
+	}
+
+	hints := &hud.HostContextHints{}
+	if allowDisk && env != nil && n.configCache != nil {
+		profileName := ""
+		if snap.Config != nil {
+			profileName = strings.TrimSpace(snap.Config.Profile)
+		}
+		cfgWin, cfgCompact := n.configCache.Lookup(env, profileName)
+		hints.CodexConfigWindow = cfgWin
+		hints.CodexAutoCompactLimit = cfgCompact
 	}
 
 	if snap.App != nil && strings.TrimSpace(snap.App.CLIVersion) != "" {
@@ -231,48 +279,57 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 					state.Context.Used = *c.UsedTokens
 					hasUsed = true
 				}
+				state.Context.HasHostUsed = hasUsed
 				if c.ContextWindowSize != nil && *c.ContextWindowSize > 0 {
 					state.Context.Limit = *c.ContextWindowSize
 					state.Context.HasLimit = true
 					state.Context.LimitSource = "host"
+					hints.CodexWindowIsUsable = true
 				}
 				if c.UsedPercentage != nil && !math.IsNaN(*c.UsedPercentage) && !math.IsInf(*c.UsedPercentage, 0) {
-					state.Context.UsedPct = clampPct(*c.UsedPercentage)
+					pct := clampPct(*c.UsedPercentage)
+					state.Context.UsedPct = pct
+					state.Context.HostUsedPct = pct
 					state.Context.HasPct = true
+					state.Context.HasHostUsedPct = true
 					state.Context.PctSource = "host"
 				} else if state.Context.HasLimit && state.Context.Limit > 0 && hasUsed {
 					state.Context.UsedPct = clampPct(float64(state.Context.Used) * 100.0 / float64(state.Context.Limit))
 					state.Context.HasPct = true
 					state.Context.PctSource = "derived"
 				}
-				if !hasUsed && state.Context.HasPct && state.Context.HasLimit && state.Context.Limit > 0 {
-					state.Context.Used = int64(math.Round(state.Context.UsedPct / 100.0 * float64(state.Context.Limit)))
-					hasUsed = true
-				}
-				if !hasUsed && !state.Context.HasPct && state.Context.HasLimit && state.Context.Limit > 0 {
+				// NEVER back-calculate Used from used_percentage * limit when !hasUsed.
+				if !hasUsed && (state.Context.HasPct || (state.Context.HasLimit && state.Context.Limit > 0)) {
 					state.Context.UsedUnknown = true
 				}
 			}
 
 			if tot := t.Usage.Total; tot != nil {
-				sum := tot.TotalInputTokens + tot.OutputTokens
-				if sum > 0 || tot.CacheReadInputTokens > 0 || tot.CacheWriteInputToken > 0 {
+				cr := max(int64(0), tot.CacheReadInputTokens)
+				cw := max(int64(0), tot.CacheWriteInputToken)
+				uncached := max(int64(0), tot.OtherInputTokens)
+				if tot.OtherInputTokens <= 0 && tot.TotalInputTokens > cr+cw {
+					uncached = tot.TotalInputTokens - cr - cw
+				}
+				inTotal := max(max(int64(0), tot.TotalInputTokens), uncached+cr+cw)
+				out := max(int64(0), tot.OutputTokens)
+				reportedSum := max(int64(0), tot.TotalInputTokens) + out
+				total := max(reportedSum, inTotal+out)
+				if total > 0 || cr > 0 || cw > 0 {
 					ts := &hud.TokenStats{
-						Total:      sum,
-						Input:      tot.TotalInputTokens,
-						Output:     tot.OutputTokens,
-						CacheRead:  tot.CacheReadInputTokens,
-						CacheWrite: tot.CacheWriteInputToken,
+						Total:            total,
+						UncachedInput:    uncached,
+						HasUncachedInput: true,
+						Input:            inTotal,
+						Output:           out,
+						CacheRead:        cr,
+						CacheWrite:       cw,
 					}
-					denom := tot.CacheReadInputTokens + tot.CacheWriteInputToken + tot.OtherInputTokens
-					if denom <= 0 && tot.TotalInputTokens > 0 {
-						denom = tot.TotalInputTokens
-					}
-					if denom > 0 && tot.CacheReadInputTokens > 0 {
-						pct := clampPct(float64(tot.CacheReadInputTokens) * 100.0 / float64(denom))
+					if inTotal > 0 && cr > 0 {
+						pct := clampPct(float64(cr) * 100.0 / float64(inTotal))
 						ts.CacheRatio = &hud.MetricRatio{
-							Used:     tot.CacheReadInputTokens,
-							Limit:    denom,
+							Used:     cr,
+							Limit:    inTotal,
 							HasLimit: false,
 							UsedPct:  pct,
 							HasPct:   true,
@@ -307,6 +364,10 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 	} else if env != nil && strings.TrimSpace(env["PWD"]) != "" {
 		state.Workspace.CWD = env["PWD"]
 		state.Workspace.ProjectName = projectBaseName(state.Workspace.CWD)
+	}
+
+	if hints.CodexConfigWindow > 0 || hints.CodexAutoCompactLimit > 0 || hints.CodexWindowIsUsable {
+		state.HostContextHints = hints
 	}
 
 	if snap.Account != nil && len(snap.Account.RateLimits) > 0 {

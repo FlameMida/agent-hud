@@ -362,10 +362,12 @@ func (s *RenderService) RenderWithMeta(ctx context.Context, req port.RenderReque
 		HudHasNotice:                prep.HudHasNotice,
 		HudLineRoles:                prep.HudLineRoles,
 		NextActivityExpiryUnixMs:    prep.NextActivityExpiryUnixMs,
-		SessionStateRevision:        prep.SessionStateRevision,
-		SessionSourceGen:            prep.SessionSourceGen,
-		SessionLeafEntryID:          prep.SessionLeafEntryID,
-		SessionRevisionResyncNeeded: prep.SessionRevisionResyncNeeded,
+		SessionStateRevision:          prep.SessionStateRevision,
+		SessionSourceGen:              prep.SessionSourceGen,
+		SessionLeafEntryID:            prep.SessionLeafEntryID,
+		SessionRevisionResyncNeeded:   prep.SessionRevisionResyncNeeded,
+		SessionMigrationPrefixTargets: clonePrefixTargetsMap(prep.SessionMigrationPrefixTargets),
+		SessionAccountingVersion:      prep.SessionAccountingVersion,
 	}, nil
 }
 
@@ -1266,6 +1268,8 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 	pubStateRev := evalRes.CostCandidate.SessionStateRevision
 	pubSourceGen := evalRes.CostCandidate.SessionSourceGen
 	pubLeafID := evalRes.CostCandidate.SessionLeafEntryID
+	pubAccountingVer := evalRes.CostCandidate.SessionAccountingVersion
+	pubMigrationTargets := clonePrefixTargetsMap(evalRes.CostCandidate.SessionMigrationPrefixTargets)
 	resyncNeeded := evalRes.CostCandidate.RejectedByAncestry || evalRes.CostCandidate.NeedAuthoritativeResync
 
 	if !effProfile.CostEnabled() {
@@ -1273,6 +1277,8 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 		pubStateRev = 0
 		pubSourceGen = 0
 		pubLeafID = ""
+		pubAccountingVer = 0
+		pubMigrationTargets = nil
 		resyncNeeded = false
 	} else if s.costResolver != nil {
 		fallbackBaselineAnchor := func() {
@@ -1280,10 +1286,12 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 				pubStateRev = evalRes.CostCandidate.ExpectedBaseline.StateRevision
 				pubSourceGen = evalRes.CostCandidate.ExpectedBaseline.SourceGen
 				pubLeafID = evalRes.CostCandidate.ExpectedBaseline.LastLeafEntryID
+				pubAccountingVer = evalRes.CostCandidate.BaselineAccountingVersion
 			} else {
 				pubStateRev = 0
 				pubSourceGen = 0
 				pubLeafID = ""
+				pubAccountingVer = 0
 			}
 		}
 		if evalRes.CostCandidate.ShouldCommit && !evalRes.CostCandidate.RejectedByAncestry && !evalRes.CostCandidate.NeedAuthoritativeResync {
@@ -1319,6 +1327,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 						pubStateRev = cRes.SessionStateRevision
 						pubSourceGen = cRes.SessionSourceGen
 						pubLeafID = cRes.SessionLeafEntryID
+						pubAccountingVer = cRes.SessionAccountingVersion
 						if cErr == nil && state.Cost != nil {
 							state.Cost.TodayUSD = cRes.TodayUSD
 							state.Cost.HasToday = true
@@ -1330,6 +1339,7 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 						pubStateRev = cRes.SessionStateRevision
 						pubSourceGen = cRes.SessionSourceGen
 						pubLeafID = cRes.SessionLeafEntryID
+						pubAccountingVer = cRes.SessionAccountingVersion
 					} else {
 						// Non-conflict persistence failure (stale policy abort, lease unavailable, or I/O error):
 						// publish pre-existing disk baseline anchor only.
@@ -1577,14 +1587,16 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 	}
 
 	prep := port.PreparedRender{
-		HudNormalHeight:             hudNormalHeight,
-		HudHasNotice:                hudHasNotice,
-		NextActivityExpiryUnixMs:    nextExpiryMs,
-		SessionStateRevision:        pubStateRev,
-		SessionSourceGen:            pubSourceGen,
-		SessionLeafEntryID:          pubLeafID,
-		SessionRevisionResyncNeeded: resyncNeeded,
-		Commit:                      commitFn,
+		HudNormalHeight:               hudNormalHeight,
+		HudHasNotice:                  hudHasNotice,
+		NextActivityExpiryUnixMs:      nextExpiryMs,
+		SessionStateRevision:          pubStateRev,
+		SessionSourceGen:              pubSourceGen,
+		SessionLeafEntryID:            pubLeafID,
+		SessionRevisionResyncNeeded:   resyncNeeded,
+		SessionMigrationPrefixTargets: pubMigrationTargets,
+		SessionAccountingVersion:      pubAccountingVer,
+		Commit:                        commitFn,
 	}
 
 	targetEmitter := s.selectEmitter(hostID, req.Format)
@@ -2175,10 +2187,37 @@ func mergeCollectorResult(dst, src *hud.CanonicalState) {
 	if src.SourceGenUnanchored {
 		dst.SourceGenUnanchored = true
 	}
-	if (dst.Context.UsedUnknown || (dst.Context.Used == 0 && !dst.Context.HasPct)) && !src.Context.UsedUnknown && src.Context.Used > 0 {
+	if src.HasRolloutContext {
+		dst.RolloutContextUsed = src.RolloutContextUsed
+		dst.RolloutContextLimit = src.RolloutContextLimit
+		dst.RolloutContextEstimated = src.RolloutContextEstimated
+		dst.RolloutContextModel = src.RolloutContextModel
+		dst.RolloutContextCompactions = src.RolloutContextCompactions
+		dst.RolloutContextOffset = src.RolloutContextOffset
+		dst.RolloutPrefixFullSHA256 = src.RolloutPrefixFullSHA256
+		dst.HasRolloutContext = true
+	}
+	if src.HostContextHints != nil && src.HostContextHints.CodexWindowIsUsable {
+		if dst.HostContextHints == nil {
+			dst.HostContextHints = &hud.HostContextHints{}
+		}
+		dst.HostContextHints.CodexWindowIsUsable = true
+	}
+	if (dst.Context.UsedUnknown || dst.Context.Used == 0) && src.Context.Estimated && !src.Context.UsedUnknown && src.Context.Used > 0 {
+		dst.Context.Used = src.Context.Used
+		dst.Context.UsedUnknown = false
+		dst.Context.Estimated = true
+		dst.Context.HasHostUsed = src.Context.HasHostUsed
+		if src.Context.HasPct && src.Context.PctSource == "derived" {
+			dst.Context.UsedPct = src.Context.UsedPct
+			dst.Context.HasPct = true
+			dst.Context.PctSource = "derived"
+		}
+	} else if (dst.Context.UsedUnknown || (dst.Context.Used == 0 && !dst.Context.HasPct)) && !src.Context.UsedUnknown && src.Context.Used > 0 {
 		wasUnknown := dst.Context.UsedUnknown
 		dst.Context.Used = src.Context.Used
 		dst.Context.UsedUnknown = false
+		dst.Context.Estimated = src.Context.Estimated
 		if wasUnknown && src.Context.HasPct && src.Context.PctSource == "derived" {
 			dst.Context.UsedPct = src.Context.UsedPct
 			dst.Context.HasPct = true
@@ -2225,29 +2264,51 @@ func mergeCollectorResult(dst, src *hud.CanonicalState) {
 	if src.Tokens != nil {
 		if dst.Tokens == nil {
 			t := *src.Tokens
+			if src.Tokens.CacheRatio != nil {
+				cr := *src.Tokens.CacheRatio
+				t.CacheRatio = &cr
+			}
 			dst.Tokens = &t
 		} else {
-			if src.Tokens.Total > dst.Tokens.Total {
+			// Copy all Layer 1 accounting dimensions coherently as one atomic tuple so stale
+			// UncachedInput from a losing source NEVER lingers into aggregate CostResolver pricing.
+			srcCache := src.Tokens.CacheRead + src.Tokens.CacheWrite
+			dstCache := dst.Tokens.CacheRead + dst.Tokens.CacheWrite
+			srcWins := src.Tokens.Total > dst.Tokens.Total ||
+				(src.Tokens.Total == dst.Tokens.Total && srcCache > dstCache) ||
+				(src.Tokens.Total >= dst.Tokens.Total && src.Tokens.HasUncachedInput && !dst.Tokens.HasUncachedInput)
+			if srcWins {
 				dst.Tokens.Total = src.Tokens.Total
+				dst.Tokens.UncachedInput = src.Tokens.UncachedInput
+				dst.Tokens.HasUncachedInput = src.Tokens.HasUncachedInput
 				dst.Tokens.Input = src.Tokens.Input
 				dst.Tokens.Output = src.Tokens.Output
+				dst.Tokens.CacheRead = src.Tokens.CacheRead
+				dst.Tokens.CacheWrite = src.Tokens.CacheWrite
+				dst.Tokens.Reasoning = src.Tokens.Reasoning
+				dst.Tokens.CacheHot = false
+				dst.Tokens.CacheRatio = nil
+				if dst.Tokens.CacheRead > 0 && dst.Tokens.Input > 0 {
+					pct := float64(dst.Tokens.CacheRead) * 100.0 / float64(dst.Tokens.Input)
+					if pct > 100 {
+						pct = 100
+					}
+					pct = math.Round(pct*10) / 10
+					dst.Tokens.CacheHot = true
+					dst.Tokens.CacheRatio = &hud.MetricRatio{
+						Used:     dst.Tokens.CacheRead,
+						Limit:    dst.Tokens.Input,
+						HasLimit: false,
+						UsedPct:  pct,
+						HasPct:   true,
+					}
+				}
 			}
 			if src.Tokens.TurnDelta > 0 {
 				dst.Tokens.TurnDelta = src.Tokens.TurnDelta
 			}
 			if src.Tokens.SpeedTokSec > 0 {
 				dst.Tokens.SpeedTokSec = src.Tokens.SpeedTokSec
-			}
-			if src.Tokens.CacheRead > dst.Tokens.CacheRead {
-				dst.Tokens.CacheRead = src.Tokens.CacheRead
-				dst.Tokens.CacheWrite = src.Tokens.CacheWrite
-			}
-			if src.Tokens.CacheHot {
-				dst.Tokens.CacheHot = true
-			}
-			if src.Tokens.CacheRatio != nil {
-				cr := *src.Tokens.CacheRatio
-				dst.Tokens.CacheRatio = &cr
 			}
 		}
 	}

@@ -409,6 +409,123 @@ interface ContextSnapshot {
   usedPercentage: number | null;
 }
 
+type Tuple10 = [number, number, number, number, number, number, number, number, number, number];
+
+interface CompactPiMigrationPaid {
+  h: string;
+  m: boolean;
+  v?: Tuple10;
+}
+
+interface CompactPiMigrationEntry {
+  v2?: Tuple10;
+  v0?: Tuple10;
+  paid?: CompactPiMigrationPaid;
+}
+
+interface CompactPiMigration {
+  base_leaf_same_as_current?: boolean;
+  incomplete?: boolean;
+  budget_exceeded?: boolean;
+  entries?: Record<string, CompactPiMigrationEntry>;
+}
+
+const ZERO_TUPLE10: Tuple10 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+function piModelKeyHash24(sanitizedModelId: string): string {
+  return createHash("sha256").update(sanitizedModelId, "utf8").digest("hex").slice(0, 24);
+}
+
+function piVectorHash16(t: readonly number[]): string {
+  return createHash("sha256")
+    .update(`pi-v0-target\0${t.join(",")}`, "utf8")
+    .digest("hex")
+    .slice(0, 16);
+}
+
+function tuplesEqual10(a: readonly number[], b: readonly number[]): boolean {
+  if (a.length !== 10 || b.length !== 10) return false;
+  for (let i = 0; i < 10; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function isTuple10Zero(t: readonly number[]): boolean {
+  for (let i = 0; i < 10; i++) {
+    if (t[i] !== 0) return false;
+  }
+  return true;
+}
+
+function cloneTuple10(t: readonly number[]): Tuple10 {
+  return [
+    t[0] ?? 0, t[1] ?? 0, t[2] ?? 0, t[3] ?? 0, t[4] ?? 0,
+    t[5] ?? 0, t[6] ?? 0, t[7] ?? 0, t[8] ?? 0, t[9] ?? 0,
+  ];
+}
+
+function addToTuple10(
+  target: Tuple10,
+  isLong: boolean,
+  uIn: number,
+  uOut: number,
+  uCR: number,
+  uCW5m: number,
+  uCW1h: number,
+): void {
+  const off = isLong ? 5 : 0;
+  target[off] += uIn;
+  target[off + 1] += uOut;
+  target[off + 2] += uCR;
+  target[off + 3] += uCW5m;
+  target[off + 4] += uCW1h;
+}
+
+function truncateUtf8Bytes(raw: string, maxBytes: number): string {
+  if (Buffer.byteLength(raw, "utf8") <= maxBytes) return raw;
+  let out = "";
+  let bytes = 0;
+  for (const ch of raw) {
+    const cb = Buffer.byteLength(ch, "utf8");
+    if (bytes + cb > maxBytes) break;
+    out += ch;
+    bytes += cb;
+  }
+  return out;
+}
+
+function cloneCompactPiMigration(src: CompactPiMigration): CompactPiMigration {
+  const out: CompactPiMigration = {};
+  if (src.base_leaf_same_as_current) out.base_leaf_same_as_current = true;
+  if (src.incomplete) out.incomplete = true;
+  if (src.budget_exceeded) out.budget_exceeded = true;
+  if (src.entries) {
+    const entries: Record<string, CompactPiMigrationEntry> = Object.create(null);
+    for (const [kh, ent] of Object.entries(src.entries)) {
+      const cp: CompactPiMigrationEntry = {};
+      if (ent.v2) cp.v2 = cloneTuple10(ent.v2);
+      if (ent.v0) cp.v0 = cloneTuple10(ent.v0);
+      if (ent.paid) {
+        cp.paid = ent.paid.v ? { h: ent.paid.h, m: ent.paid.m, v: cloneTuple10(ent.paid.v) } : { h: ent.paid.h, m: ent.paid.m };
+      }
+      entries[kh] = cp;
+    }
+    out.entries = entries;
+  }
+  return out;
+}
+
+function extractReasoningTokens(usage: any): number {
+  for (const key of ["reasoning", "reasoningTokens", "reasoning_tokens", "reasoningOutputTokens", "reasoning_output_tokens"]) {
+    const v = usage?.[key];
+    if (typeof v === "number" && Number.isFinite(v) && v > 0) {
+      return Math.trunc(v);
+    }
+  }
+  return 0;
+}
+
 function stepBranchHash(prevHash: string, entryId: string): string {
   return createHash("sha256").update(`${prevHash}\0${entryId}`, "utf8").digest("hex").slice(0, 24);
 }
@@ -479,6 +596,7 @@ export class PiSessionState {
 
   inputTokens = 0;
   outputTokens = 0;
+  reasoningTokens = 0;
   cacheReadTokens = 0;
   cacheWriteTokens = 0;
   totalTokens = 0;
@@ -520,10 +638,14 @@ export class PiSessionState {
   private modelUsage = new Map<string, ModelTokenUsageEntry>();
   private modelUsageIncomplete = false;
 
-  // Daemon-acknowledged monotonic session revision & forward/reverse branch ancestry proof.
+  // Daemon-acknowledged monotonic session revision, accounting version & forward/reverse branch ancestry proof.
   private baseStateRevision = 0;
   private baseSourceGen = 0;
   private baseLeafEntryId = "";
+  private sessionAccountingVersion = 0;
+  private pendingMigrationPrefixTargets: Record<string, Tuple10> | null = null;
+  private pendingTargetsAnchorKey = "";
+  private piMigration: CompactPiMigration | null = null;
   private branchProof: PiBranchProof | null = null;
 
   private tools: ToolEntry[] = [];
@@ -541,6 +663,42 @@ export class PiSessionState {
     const raw = (this.model.displayName || this.model.id || "").trim();
     if (!raw) return "agent-hud";
     return sanitizeExternalModelIdentifier(raw, "model") || "agent-hud";
+  }
+
+  /** Returns the current branch leaf entry ID without serializing a full payload. */
+  getCurrentLeafEntryId(): string {
+    return this.branchProof?.leafEntryId ?? "";
+  }
+
+  /** Synchronizes daemon accounting version (>= 2 clears pi_migration) and on-demand Case C prefix targets. */
+  syncDaemonAccounting(
+    version: number,
+    targets?: Record<string, number[]> | null,
+    ctx?: any,
+  ): void {
+    const anchorKey = `${this.baseLeafEntryId}\0${this.baseStateRevision}`;
+    if (typeof version === "number" && version >= 2) {
+      this.sessionAccountingVersion = version;
+      this.pendingMigrationPrefixTargets = null;
+      this.pendingTargetsAnchorKey = "";
+      this.piMigration = null;
+      return;
+    }
+    if (targets && typeof targets === "object") {
+      const cleaned: Record<string, Tuple10> = {};
+      for (const [kh, tuple] of Object.entries(targets)) {
+        if (/^[0-9a-f]{24}$/i.test(kh) && Array.isArray(tuple) && tuple.length === 10) {
+          cleaned[kh.toLowerCase()] = cloneTuple10(tuple);
+        }
+      }
+      if (Object.keys(cleaned).length > 0) {
+        this.pendingMigrationPrefixTargets = cleaned;
+        this.pendingTargetsAnchorKey = anchorKey;
+        if (ctx) {
+          this.refreshUsageFromBranch(ctx);
+        }
+      }
+    }
   }
 
   /** Synchronizes the daemon-committed monotonic session revision & leaf anchor, rebasing cached branchProof. */
@@ -589,6 +747,11 @@ export class PiSessionState {
       }
     }
     if (changed) {
+      const newAnchorKey = `${this.baseLeafEntryId}\0${this.baseStateRevision}`;
+      if (this.pendingTargetsAnchorKey !== "" && this.pendingTargetsAnchorKey !== newAnchorKey) {
+        this.pendingMigrationPrefixTargets = null;
+        this.pendingTargetsAnchorKey = "";
+      }
       if (ctx) {
         this.refreshUsageFromBranch(ctx);
       } else if (this.branchProof) {
@@ -625,6 +788,8 @@ export class PiSessionState {
     this.speedTokSec = 0;
     this.modelUsage.clear();
     this.modelUsageIncomplete = false;
+    this.reasoningTokens = 0;
+    this.piMigration = null;
     this.branchProof = null;
     this.clearRateLimitCache();
 
@@ -640,6 +805,9 @@ export class PiSessionState {
       this.baseStateRevision = 0;
       this.baseSourceGen = 0;
       this.baseLeafEntryId = "";
+      this.sessionAccountingVersion = 0;
+      this.pendingMigrationPrefixTargets = null;
+      this.pendingTargetsAnchorKey = "";
     }
 
     this.hydrateFromContext(ctx, pi);
@@ -711,19 +879,23 @@ export class PiSessionState {
           maxTokens: typeof u.contextWindow === "number" ? u.contextWindow : 0,
           usedPercentage: typeof u.percent === "number" ? u.percent : null,
         };
+      } else {
+        this.context = null;
       }
     } catch {
-      /* ignore */
+      this.context = null;
     }
   }
 
   /**
    * Single authoritative rebuild of session token totals, per-message >200k dual-bucket model_usage,
+   * compact Pi v0->v2 migration evidence (including on-demand paid prefix matching),
    * and forward/reverse branch ancestry proof directly from Pi's active sessionManager.getBranch().
    */
   refreshUsageFromBranch(ctx: any): void {
     let input = 0;
     let output = 0;
+    let reasoning = 0;
     let cacheRead = 0;
     let cacheWrite = 0;
     let total = 0;
@@ -733,6 +905,34 @@ export class PiSessionState {
 
     const nextModelUsage = new Map<string, ModelTokenUsageEntry>();
     let branchProof: PiBranchProof | null = null;
+    let nextPiMigration: CompactPiMigration | null = null;
+
+    const trackMigration = this.sessionAccountingVersion < 2 && this.baseLeafEntryId !== "";
+    const curAnchorKey = `${this.baseLeafEntryId}\0${this.baseStateRevision}`;
+    const activeTargets =
+      trackMigration && this.pendingMigrationPrefixTargets && this.pendingTargetsAnchorKey === curAnchorKey
+        ? this.pendingMigrationPrefixTargets
+        : null;
+
+    const fullV2ByHash = new Map<string, Tuple10>();
+    const fullV0ByHash = new Map<string, Tuple10>();
+    const keyHashOwner = new Map<string, string>();
+    let keyHashCollision = false;
+
+    const paidMatchedAtOrBeforeBase = new Map<string, Tuple10>();
+    let baseV2Snap: Map<string, Tuple10> | null = null;
+    let baseV0Snap: Map<string, Tuple10> | null = null;
+    let basePaidSnap: Map<string, Tuple10> | null = null;
+
+    const checkPrefixTargetMatch = (kh: string) => {
+      if (!activeTargets || paidMatchedAtOrBeforeBase.has(kh)) return;
+      const want = activeTargets[kh];
+      if (!want) return;
+      const curV0 = fullV0ByHash.get(kh) ?? ZERO_TUPLE10;
+      if (tuplesEqual10(curV0, want)) {
+        paidMatchedAtOrBeforeBase.set(kh, cloneTuple10(fullV2ByHash.get(kh) ?? ZERO_TUPLE10));
+      }
+    };
 
     try {
       const sm = ctx?.sessionManager;
@@ -743,6 +943,12 @@ export class PiSessionState {
         let depth = 0;
         let baseLeafFoundAtDepth = -1;
         let baseLeafPrefixHash = "";
+
+        if (activeTargets) {
+          for (const kh of Object.keys(activeTargets)) {
+            checkPrefixTargetMatch(kh);
+          }
+        }
 
         for (let idx = 0; idx < branch.length; idx++) {
           const entry = branch[idx];
@@ -756,62 +962,114 @@ export class PiSessionState {
           pathHash = stepBranchHash(pathHash, entryId);
           entryIds.push(entryId);
 
+          if (entry.type === "compaction") {
+            compactions++;
+          } else {
+            const usage =
+              entry.type === "message" && entry.message?.role === "assistant"
+                ? entry.message.usage
+                : entry.type === "usage"
+                  ? entry.usage
+                  : undefined;
+            if (usage && typeof usage === "object") {
+              const uIn = typeof usage.input === "number" && usage.input > 0 ? usage.input : 0;
+              const uOut = typeof usage.output === "number" && usage.output > 0 ? usage.output : 0;
+              const uReas = extractReasoningTokens(usage);
+              const uCR = typeof usage.cacheRead === "number" && usage.cacheRead > 0 ? usage.cacheRead : 0;
+              const uCW = typeof usage.cacheWrite === "number" && usage.cacheWrite > 0 ? usage.cacheWrite : 0;
+
+              // v2 fixed cacheWrite1h split: prevent double-counting cacheWrite1h inside cacheWrite5m.
+              const hasExplicit5m = typeof usage.cacheWrite5m === "number";
+              const raw1h = typeof usage.cacheWrite1h === "number" && usage.cacheWrite1h > 0 ? usage.cacheWrite1h : 0;
+              const v2CW1h = hasExplicit5m ? raw1h : Math.min(uCW, raw1h);
+              const v2CW5m = hasExplicit5m ? Math.max(0, usage.cacheWrite5m) : Math.max(0, uCW - v2CW1h);
+              const v2CacheWrite = v2CW5m + v2CW1h;
+
+              // Parallel v0 legacy split for zero-repricing migration evidence.
+              const v0CW5m = hasExplicit5m && usage.cacheWrite5m > 0 ? usage.cacheWrite5m : uCW;
+              const v0CW1h = raw1h;
+
+              input += uIn;
+              output += uOut;
+              reasoning += uReas;
+              cacheRead += uCR;
+              cacheWrite += v2CacheWrite;
+              const dimSum = uIn + uOut + uCR + v2CacheWrite;
+              if (typeof usage.totalTokens === "number" && usage.totalTokens > 0) {
+                total += Math.max(usage.totalTokens, dimSum);
+              } else {
+                total += dimSum;
+              }
+              if (typeof usage.cost?.total === "number") {
+                cost += usage.cost.total;
+                hasCost = true;
+              }
+
+              // Classify EACH assistant message individually against >200,000 prompt threshold.
+              const msgModel =
+                (typeof entry.message?.model === "string" && entry.message.model.trim()) ||
+                (typeof entry.model === "string" && entry.model.trim()) ||
+                this.model.id;
+              if (msgModel) {
+                let bucket = nextModelUsage.get(msgModel);
+                if (!bucket) {
+                  bucket = { normal: emptyTokenVector(), longContext: emptyTokenVector() };
+                  nextModelUsage.set(msgModel, bucket);
+                }
+                const promptV2 = uIn + uCR + v2CW5m + v2CW1h;
+                const isLongV2 = promptV2 > LONG_CONTEXT_THRESHOLD;
+                const target = isLongV2 ? bucket.longContext : bucket.normal;
+                target.uncachedInput += uIn;
+                target.output += uOut;
+                target.cacheRead += uCR;
+                target.cacheWrite5m += v2CW5m;
+                if (v2CW1h > 0) {
+                  target.cacheWrite1h = (target.cacheWrite1h ?? 0) + v2CW1h;
+                }
+
+                if (trackMigration && baseLeafFoundAtDepth === -1) {
+                  const sanModel = sanitizeExternalModelIdentifier(msgModel, "model");
+                  if (sanModel) {
+                    const kh = piModelKeyHash24(sanModel);
+                    const prevOwner = keyHashOwner.get(kh);
+                    if (prevOwner && prevOwner !== sanModel) {
+                      keyHashCollision = true;
+                    } else {
+                      keyHashOwner.set(kh, sanModel);
+                    }
+                    let tV2 = fullV2ByHash.get(kh);
+                    if (!tV2) {
+                      tV2 = cloneTuple10(ZERO_TUPLE10);
+                      fullV2ByHash.set(kh, tV2);
+                    }
+                    addToTuple10(tV2, isLongV2, uIn, uOut, uCR, v2CW5m, v2CW1h);
+
+                    const promptV0 = uIn + uCR + v0CW5m + v0CW1h;
+                    const isLongV0 = promptV0 > LONG_CONTEXT_THRESHOLD;
+                    let tV0 = fullV0ByHash.get(kh);
+                    if (!tV0) {
+                      tV0 = cloneTuple10(ZERO_TUPLE10);
+                      fullV0ByHash.set(kh, tV0);
+                    }
+                    addToTuple10(tV0, isLongV0, uIn, uOut, uCR, v0CW5m, v0CW1h);
+
+                    checkPrefixTargetMatch(kh);
+                  }
+                }
+              }
+            }
+          }
+
           if (this.baseLeafEntryId !== "" && entryId === this.baseLeafEntryId) {
             baseLeafFoundAtDepth = depth;
             baseLeafPrefixHash = pathHash;
-          }
-
-          if (entry.type === "compaction") {
-            compactions++;
-            continue;
-          }
-
-          const usage =
-            entry.type === "message" && entry.message?.role === "assistant"
-              ? entry.message.usage
-              : entry.type === "usage"
-                ? entry.usage
-                : undefined;
-          if (!usage || typeof usage !== "object") continue;
-
-          const uIn = typeof usage.input === "number" && usage.input > 0 ? usage.input : 0;
-          const uOut = typeof usage.output === "number" && usage.output > 0 ? usage.output : 0;
-          const uCR = typeof usage.cacheRead === "number" && usage.cacheRead > 0 ? usage.cacheRead : 0;
-          const uCW = typeof usage.cacheWrite === "number" && usage.cacheWrite > 0 ? usage.cacheWrite : 0;
-          const uCW5m = typeof usage.cacheWrite5m === "number" && usage.cacheWrite5m > 0 ? usage.cacheWrite5m : uCW;
-          const uCW1h = typeof usage.cacheWrite1h === "number" && usage.cacheWrite1h > 0 ? usage.cacheWrite1h : 0;
-
-          input += uIn;
-          output += uOut;
-          cacheRead += uCR;
-          cacheWrite += uCW5m + uCW1h;
-          if (typeof usage.totalTokens === "number" && usage.totalTokens > 0) {
-            total += usage.totalTokens;
-          }
-          if (typeof usage.cost?.total === "number") {
-            cost += usage.cost.total;
-            hasCost = true;
-          }
-
-          // Classify EACH assistant message individually against >200,000 prompt threshold.
-          const msgModel =
-            (typeof entry.message?.model === "string" && entry.message.model.trim()) ||
-            (typeof entry.model === "string" && entry.model.trim()) ||
-            this.model.id;
-          if (msgModel) {
-            let bucket = nextModelUsage.get(msgModel);
-            if (!bucket) {
-              bucket = { normal: emptyTokenVector(), longContext: emptyTokenVector() };
-              nextModelUsage.set(msgModel, bucket);
-            }
-            const promptTokens = uIn + uCR + uCW5m + uCW1h;
-            const target = promptTokens > LONG_CONTEXT_THRESHOLD ? bucket.longContext : bucket.normal;
-            target.uncachedInput += uIn;
-            target.output += uOut;
-            target.cacheRead += uCR;
-            target.cacheWrite5m += uCW5m;
-            if (uCW1h > 0) {
-              target.cacheWrite1h = (target.cacheWrite1h ?? 0) + uCW1h;
+            if (trackMigration) {
+              baseV2Snap = new Map<string, Tuple10>();
+              for (const [k, v] of fullV2ByHash.entries()) baseV2Snap.set(k, cloneTuple10(v));
+              baseV0Snap = new Map<string, Tuple10>();
+              for (const [k, v] of fullV0ByHash.entries()) baseV0Snap.set(k, cloneTuple10(v));
+              basePaidSnap = new Map<string, Tuple10>();
+              for (const [k, v] of paidMatchedAtOrBeforeBase.entries()) basePaidSnap.set(k, cloneTuple10(v));
             }
           }
         }
@@ -821,6 +1079,48 @@ export class PiSessionState {
           entryIds.length > MAX_RECENT_ANCESTORS
             ? entryIds.slice(entryIds.length - MAX_RECENT_ANCESTORS)
             : entryIds;
+
+        // Build compact pi_migration object when baseLeafEntryId was found on the active branch.
+        if (trackMigration && baseLeafFoundAtDepth > 0 && baseV2Snap && baseV0Snap && basePaidSnap) {
+          if (keyHashCollision) {
+            nextPiMigration = { incomplete: true, budget_exceeded: true };
+          } else {
+            const baseSameAsCurrent = leafEntryId === this.baseLeafEntryId && baseLeafFoundAtDepth === depth;
+            const entries: Record<string, CompactPiMigrationEntry> = Object.create(null);
+            const allKeys = new Set<string>([
+              ...baseV2Snap.keys(),
+              ...baseV0Snap.keys(),
+              ...(activeTargets ? Object.keys(activeTargets) : []),
+            ]);
+            for (const kh of Array.from(allKeys).sort()) {
+              const v2 = baseV2Snap.get(kh) ?? ZERO_TUPLE10;
+              const v0 = baseV0Snap.get(kh) ?? ZERO_TUPLE10;
+              const ent: CompactPiMigrationEntry = {};
+              if (!baseSameAsCurrent && (!isTuple10Zero(v2) || !tuplesEqual10(v0, v2))) {
+                ent.v2 = cloneTuple10(v2);
+              }
+              if (!tuplesEqual10(v0, v2)) {
+                ent.v0 = cloneTuple10(v0);
+              }
+              if (activeTargets && Object.prototype.hasOwnProperty.call(activeTargets, kh)) {
+                const targetTuple = activeTargets[kh]!;
+                const h = piVectorHash16(targetTuple);
+                const matchedV2 = basePaidSnap.get(kh);
+                ent.paid = matchedV2 ? { h, m: true, v: cloneTuple10(matchedV2) } : { h, m: false };
+              }
+              if (Object.keys(ent).length > 0) {
+                entries[kh] = ent;
+              }
+            }
+            nextPiMigration = {};
+            if (baseSameAsCurrent) {
+              nextPiMigration.base_leaf_same_as_current = true;
+            }
+            if (Object.keys(entries).length > 0) {
+              nextPiMigration.entries = entries;
+            }
+          }
+        }
 
         // Reverse scan via official getBranch(baseLeafEntryId) when baseLeaf is NOT on current branch.
         let targetIsBaseAncestor = false;
@@ -888,14 +1188,16 @@ export class PiSessionState {
 
     this.inputTokens = input;
     this.outputTokens = output;
+    this.reasoningTokens = reasoning;
     this.cacheReadTokens = cacheRead;
     this.cacheWriteTokens = cacheWrite;
-    this.totalTokens = total > 0 ? total : input + output;
+    this.totalTokens = Math.max(total, input + output + cacheRead + cacheWrite);
     this.totalCostUsd = cost;
     this.hasCost = hasCost;
     this.compactions = compactions;
     this.modelUsage = nextModelUsage;
     this.modelUsageIncomplete = truncated;
+    this.piMigration = nextPiMigration;
     this.branchProof = branchProof;
   }
 
@@ -985,6 +1287,7 @@ export class PiSessionState {
     if (clearOnChange && changed) {
       this.clearRateLimitCache();
       this.speedTokSec = 0;
+      this.context = null;
     }
   }
 
@@ -1453,7 +1756,7 @@ export class PiSessionState {
     width: number,
     gitBranch?: string | null,
     layoutMeta?: { surface?: string; terminalHeight?: number; hasExtensionStatus?: boolean },
-  ): Record<string, unknown> {
+  ): Record<string, unknown> | null {
     const now = this.nowFn();
     const durationSec = Math.max(0, Math.floor((now - this.sessionStartMs) / 1000));
 
@@ -1465,6 +1768,7 @@ export class PiSessionState {
       host_version: this.hostVersion,
       duration_sec: durationSec,
       compactions: this.compactions,
+      usage_accounting_version: 2,
       status: {
         state: this.runState,
         pending_confirmations: this.pendingConfirmations,
@@ -1501,8 +1805,8 @@ export class PiSessionState {
       };
     }
 
-    if (this.totalTokens > 0 || this.hasCost || this.speedTokSec > 0) {
-      payload.usage = {
+    if (this.totalTokens > 0 || this.cacheWriteTokens > 0 || this.reasoningTokens > 0 || this.hasCost || this.speedTokSec > 0) {
+      const usageObj: Record<string, unknown> = {
         input_tokens: this.inputTokens,
         output_tokens: this.outputTokens,
         cache_read_tokens: this.cacheReadTokens,
@@ -1511,6 +1815,10 @@ export class PiSessionState {
         total_cost_usd: this.hasCost ? this.totalCostUsd : undefined,
         speed_tok_sec: this.speedTokSec,
       };
+      if (this.reasoningTokens > 0) {
+        usageObj.reasoning_tokens = this.reasoningTokens;
+      }
+      payload.usage = usageObj;
     }
 
     const speedPayload = this.buildSpeedPayload();
@@ -1522,6 +1830,12 @@ export class PiSessionState {
     let usageIncomplete = this.modelUsageIncomplete || serializedUsage.truncated;
     if (serializedUsage.usage) {
       payload.model_usage = serializedUsage.usage;
+    }
+    if (usageIncomplete) {
+      payload.model_usage_incomplete = true;
+    }
+    if (this.sessionAccountingVersion < 2 && this.piMigration) {
+      payload.pi_migration = cloneCompactPiMigration(this.piMigration);
     }
 
     if (this.branchProof) {
@@ -1618,21 +1932,68 @@ export class PiSessionState {
       }
     }
 
-    // Hard <64 KiB payload size guard (trim lowest-priority model_usage entries if ever exceeded).
-    if (payload.model_usage && Buffer.byteLength(JSON.stringify(payload), "utf8") > MAX_PAYLOAD_BYTES) {
-      for (let cap = 16; cap >= 1; cap = Math.floor(cap / 2)) {
-        const capped = this.serializeModelUsage(cap);
-        payload.model_usage = capped.usage;
-        if (capped.truncated) {
-          usageIncomplete = true;
+    // 4-stage unconditional <= 60 KiB (61,440 B < 64 KiB) full-envelope UTF-8 byte guard.
+    // All incomplete / budget_exceeded flags are written BEFORE the final byte check.
+    const fitsBudget = (): boolean => Buffer.byteLength(JSON.stringify(payload), "utf8") <= MAX_PAYLOAD_BYTES;
+
+    // Stage 1: Prefer degrading pi_migration.entries to {incomplete: true, budget_exceeded: true} to preserve model_usage.
+    if (!fitsBudget() && payload.pi_migration) {
+      payload.pi_migration = { incomplete: true, budget_exceeded: true };
+    }
+
+    // Stage 2: Trim model_usage progressively down to cap=0 (marking model_usage_incomplete BEFORE re-checking).
+    if (!fitsBudget() && payload.model_usage) {
+      payload.model_usage_incomplete = true;
+      for (const cap of [16, 8, 4, 2, 1, 0]) {
+        if (cap === 0) {
+          delete payload.model_usage;
+        } else {
+          const capped = this.serializeModelUsage(cap);
+          if (capped.usage) {
+            payload.model_usage = capped.usage;
+          } else {
+            delete payload.model_usage;
+          }
         }
-        if (Buffer.byteLength(JSON.stringify(payload), "utf8") <= MAX_PAYLOAD_BYTES) {
-          break;
+        if (fitsBudget()) break;
+      }
+    }
+
+    // Stage 3: Trim/omit display-only optional metadata without ever mutating billing identity or integrity fields
+    // (session_id, model.id, model.provider, branch_proof, usage_accounting_version, model_usage_incomplete, pi_migration).
+    if (!fitsBudget()) {
+      if (typeof payload.session_name === "string" && Buffer.byteLength(payload.session_name, "utf8") > 256) {
+        payload.session_name = truncateUtf8Bytes(payload.session_name, 256);
+      }
+      if (!fitsBudget()) delete payload.session_name;
+      if (!fitsBudget()) delete payload.git_branch;
+      if (!fitsBudget() && payload.model && typeof payload.model === "object") {
+        const mObj = payload.model as Record<string, unknown>;
+        delete mObj.display_name;
+        if (!fitsBudget()) {
+          delete mObj.thinking_level;
+          delete mObj.route_tag;
+        }
+      }
+      if (!fitsBudget()) {
+        for (const optKey of [
+          "rate_limit_headers",
+          "rate_limit_status",
+          "rate_limit_observed_at_ms",
+          "tools",
+          "mcp",
+          "activity",
+          "speed",
+        ]) {
+          delete payload[optKey];
+          if (fitsBudget()) break;
         }
       }
     }
-    if (usageIncomplete) {
-      payload.model_usage_incomplete = true;
+
+    // Stage 4: Final UTF-8 byte re-check after all flags are in place -> fail-closed null if still > 61,440 B.
+    if (!fitsBudget()) {
+      return null;
     }
 
     return payload;

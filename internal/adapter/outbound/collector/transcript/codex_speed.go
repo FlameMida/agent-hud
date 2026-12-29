@@ -22,9 +22,11 @@ type codexRolloutState struct {
 	SessionMismatch     bool                   `json:"sessionMismatch,omitempty"`
 	CurrentTurnID       string                 `json:"currentTurnId,omitempty"`
 	CurrentModel        string                 `json:"currentModel,omitempty"`
-	AuthoritativeTotal  hud.TokenPricingVector `json:"authoritativeTotal"`
-	AppliedTotal        hud.TokenPricingVector `json:"appliedTotal"`
-	SeenResponseIDs     []string               `json:"seenResponseIds,omitempty"`
+	AuthoritativeTotal     hud.TokenPricingVector `json:"authoritativeTotal"`
+	AppliedTotal           hud.TokenPricingVector `json:"appliedTotal"`
+	AuthoritativeReasoning int64                  `json:"authoritativeReasoning,omitempty"`
+	AppliedReasoning       int64                  `json:"appliedReasoning,omitempty"`
+	SeenResponseIDs        []string               `json:"seenResponseIds,omitempty"`
 
 	// Active turn timing & token accumulators for Union(gen) \ Union(tool).
 	TurnActive        bool             `json:"turnActive,omitempty"`
@@ -120,6 +122,7 @@ func (cs *CursorState) applyCodexLine(rec *rawTranscriptLine, tsMs int64, lineOr
 	case "compacted":
 		cs.Compactions++
 		cs.LatestContextUsed = 0
+		cs.LatestContextEstimated = false
 		return true
 
 	case "turn_context", "token_usage_record", "response_item", "event_msg":
@@ -137,6 +140,14 @@ func (cs *CursorState) applyCodexLine(rec *rawTranscriptLine, tsMs int64, lineOr
 		switch rec.Type {
 		case "turn_context":
 			if m := layout.SanitizeExternalModelIdentifier(rec.Payload.Model, "model"); m != "" {
+				if st.CurrentModel != "" && !strings.EqualFold(st.CurrentModel, m) {
+					cs.LatestContextUsed = 0
+					cs.LatestContextEstimated = false
+					cs.LatestContextLimit = 0
+					cs.LatestContextModel = m
+				} else if cs.LatestContextModel == "" {
+					cs.LatestContextModel = m
+				}
 				st.CurrentModel = m
 				cs.LatestModel = m
 			}
@@ -196,6 +207,12 @@ func (cs *CursorState) applyCodexTokenUsageRecord(st *codexRolloutState, p *code
 		_, promptForTier = codexUsageToVector(p.Usage)
 		if promptForTier > 0 {
 			cs.LatestContextUsed = promptForTier
+			cs.LatestContextEstimated = false
+			if model != "" {
+				cs.LatestContextModel = model
+			} else if st.CurrentModel != "" {
+				cs.LatestContextModel = st.CurrentModel
+			}
 		}
 	}
 
@@ -204,6 +221,15 @@ func (cs *CursorState) applyCodexTokenUsageRecord(st *codexRolloutState, p *code
 		delta := tVec.SubClamped(st.AppliedTotal)
 		st.AppliedTotal = maxTokenVector(st.AppliedTotal, tVec)
 		st.AuthoritativeTotal = maxTokenVector(st.AuthoritativeTotal, tVec)
+		if tReason := maxInt64(0, p.ThreadTokenUsage.ReasoningOutputTokens); tReason > 0 {
+			if tReason > st.AppliedReasoning {
+				cs.ReasoningTokens += tReason - st.AppliedReasoning
+				st.AppliedReasoning = tReason
+			}
+			if tReason > st.AuthoritativeReasoning {
+				st.AuthoritativeReasoning = tReason
+			}
+		}
 		if promptForTier == 0 {
 			promptForTier = tPrompt
 		}
@@ -216,6 +242,14 @@ func (cs *CursorState) applyCodexTokenUsageRecord(st *codexRolloutState, p *code
 		delta := newAuth.SubClamped(st.AppliedTotal)
 		st.AuthoritativeTotal = newAuth
 		st.AppliedTotal = maxTokenVector(st.AppliedTotal, newAuth)
+		if uReason := maxInt64(0, p.Usage.ReasoningOutputTokens); uReason > 0 {
+			newAuthR := st.AuthoritativeReasoning + uReason
+			if newAuthR > st.AppliedReasoning {
+				cs.ReasoningTokens += newAuthR - st.AppliedReasoning
+				st.AppliedReasoning = newAuthR
+			}
+			st.AuthoritativeReasoning = newAuthR
+		}
 		cs.applyCodexUsageDelta(st, model, delta, promptForTier)
 	}
 }
@@ -227,17 +261,32 @@ func (cs *CursorState) applyCodexTokenCount(st *codexRolloutState, p *codexPaylo
 	if p.Info.ModelContextWindow > 0 {
 		cs.LatestContextLimit = p.Info.ModelContextWindow
 	}
+	ctxModel := st.CurrentModel
+	if ctxModel == "" {
+		ctxModel = cs.LatestModel
+	}
 	var promptForTier int64
 	if p.Info.LastTokenUsage != nil {
 		_, promptForTier = codexUsageToVector(p.Info.LastTokenUsage)
 		if promptForTier > 0 {
 			cs.LatestContextUsed = promptForTier
+			cs.LatestContextEstimated = false
+			cs.LatestContextModel = ctxModel
+		} else if p.Info.LastTokenUsage.TotalTokens > 0 {
+			// Post-compaction Codex emits last_token_usage with total_tokens estimate and zero input_tokens.
+			cs.LatestContextUsed = p.Info.LastTokenUsage.TotalTokens
+			cs.LatestContextEstimated = true
+			cs.LatestContextModel = ctxModel
 		}
 	}
 	if p.Info.TotalTokenUsage != nil {
 		tVec, tPrompt := codexUsageToVector(p.Info.TotalTokenUsage)
 		delta := tVec.SubClamped(st.AppliedTotal)
 		st.AppliedTotal = maxTokenVector(st.AppliedTotal, tVec)
+		if tReason := maxInt64(0, p.Info.TotalTokenUsage.ReasoningOutputTokens); tReason > st.AppliedReasoning {
+			cs.ReasoningTokens += tReason - st.AppliedReasoning
+			st.AppliedReasoning = tReason
+		}
 		if promptForTier == 0 {
 			promptForTier = tPrompt
 		}
@@ -315,6 +364,7 @@ func (cs *CursorState) applyCodexRolloutEventV3(st *codexRolloutState, lineType 
 		case "context_compacted":
 			cs.Compactions++
 			cs.LatestContextUsed = 0
+			cs.LatestContextEstimated = false
 		case "item_completed":
 			if p.Item != nil {
 				itemType := strings.ToLower(strings.TrimSpace(p.Item.Type))

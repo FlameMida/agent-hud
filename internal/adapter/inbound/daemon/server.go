@@ -491,7 +491,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, triggerShutdown 
 				Version:      s.cfg.Version,
 				PID:          os.Getpid(),
 				InstanceID:   s.instanceID,
-				Capabilities: []string{"render", "ping", "shutdown"},
+				Capabilities: []string{"render", "ping", "shutdown", "pi_usage_v2"},
 			}
 			if wErr := writeJSON(helloResp); wErr != nil {
 				return
@@ -643,6 +643,8 @@ func (s *Server) executeRender(ctx context.Context, req Request) RenderResponse 
 		resp.SessionSourceGen = res.SessionSourceGen
 		resp.SessionLeafEntryID = res.SessionLeafEntryID
 		resp.SessionRevisionResyncNeeded = res.SessionRevisionResyncNeeded
+		resp.SessionMigrationPrefixTargets = res.SessionMigrationPrefixTargets
+		resp.SessionAccountingVersion = res.SessionAccountingVersion
 		err = rErr
 	} else {
 		out, err = s.cfg.Render.Render(renderCtx, renderReq)
@@ -660,11 +662,12 @@ func (s *Server) executeRender(ctx context.Context, req Request) RenderResponse 
 }
 
 var allowedDaemonEnvKeys = map[string]struct{}{
-	"NO_COLOR":    {},
-	"TERM":        {},
-	"HOME":        {},
-	"USERPROFILE": {},
-	"LINES":       {},
+	"NO_COLOR":            {},
+	"TERM":                {},
+	"HOME":                {},
+	"USERPROFILE":         {},
+	"LINES":               {},
+	"PI_CODING_AGENT_DIR": {},
 }
 
 func mergeAllowlistedEnv(base, overlay map[string]string) map[string]string {

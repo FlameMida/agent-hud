@@ -20,6 +20,7 @@ const (
 	cursorSchemaVersion          = 3
 	cursorCorrelationEncodingVer = 1
 	cursorSanitizationVer        = 1
+	cursorTelemetryFieldsVersion = 1
 	anonToolIDPrefix             = "__hud_anon:"
 	prefixHashSize               = 4096
 	maxInspectDetail             = 32
@@ -51,6 +52,7 @@ type CursorState struct {
 	SchemaVersion              int                            `json:"schemaVersion"`
 	CorrelationEncodingVersion int                            `json:"correlationEncodingVersion,omitempty"`
 	SanitizationVersion        int                            `json:"sanitizationVersion,omitempty"`
+	TelemetryFieldsVersion     int                            `json:"telemetryFieldsVersion,omitempty"`
 	SourceGen                  uint64                         `json:"sourceGen"`
 	SourceGenUnanchored        bool                           `json:"sourceGenUnanchored,omitempty"`
 	UnanchoredSawRebuild       bool                           `json:"unanchoredSawRebuild,omitempty"`
@@ -60,11 +62,15 @@ type CursorState struct {
 	FirstLineSHA256            string                         `json:"firstLineSha256"`
 	Prefix4KSHA256             string                         `json:"prefix4kSha256"`
 	TailWindowSHA256           string                         `json:"tailWindowSha256"`
+	AlignedPrefixOffset        int64                          `json:"alignedPrefixOffset,omitempty"`
+	AlignedPrefixHashState     []byte                         `json:"alignedPrefixHashState,omitempty"`
+	FullPrefixSHA256           string                         `json:"fullPrefixSha256,omitempty"`
 	LineOrdinal                int64                          `json:"lineOrdinal,omitempty"`
 	InputTokens                int64                          `json:"inputTokens"`
 	OutputTokens               int64                          `json:"outputTokens"`
 	CacheReadTokens            int64                          `json:"cacheReadTokens"`
 	CacheWriteTokens           int64                          `json:"cacheWriteTokens"`
+	ReasoningTokens            int64                          `json:"reasoningTokens,omitempty"`
 	TurnDelta                  int64                          `json:"turnDelta"`
 	LastSpeedTokSec            float64                        `json:"lastSpeedTokSec"`
 	FirstTimestamp             int64                          `json:"firstTimestamp"`
@@ -94,6 +100,8 @@ type CursorState struct {
 	LatestEffort               string                         `json:"latestEffort,omitempty"`
 	LatestContextUsed          int64                          `json:"latestContextUsed,omitempty"`
 	LatestContextLimit         int64                          `json:"latestContextLimit,omitempty"`
+	LatestContextEstimated     bool                           `json:"latestContextEstimated,omitempty"`
+	LatestContextModel         string                         `json:"latestContextModel,omitempty"`
 	SawBYOM                    bool                           `json:"sawByom,omitempty"`
 	ModelUsage                 map[string]hud.ModelTokenUsage `json:"modelUsage,omitempty"`
 	ClaudeCostState            *ClaudeCostState               `json:"claudeCostState,omitempty"`
@@ -109,12 +117,14 @@ func newEmptyCursor(inode uint64, head HeadAnchor, tailSHA string) CursorState {
 		SchemaVersion:              cursorSchemaVersion,
 		CorrelationEncodingVersion: cursorCorrelationEncodingVer,
 		SanitizationVersion:        cursorSanitizationVer,
+		TelemetryFieldsVersion:     cursorTelemetryFieldsVersion,
 		SourceGen:                  1,
 		Inode:                      inode,
 		PrefixSHA256:               head.Prefix4KSHA256,
 		FirstLineSHA256:            head.FirstLineSHA256,
 		Prefix4KSHA256:             head.Prefix4KSHA256,
 		TailWindowSHA256:           tailSHA,
+		FullPrefixSHA256:           emptySHA256Hex,
 		ActiveTools:                make(map[string]hud.ToolChip),
 		AnonQueues:                 make(map[string][]string),
 		AgentIDIndex:               make(map[string]int),
@@ -124,6 +134,9 @@ func newEmptyCursor(inode uint64, head HeadAnchor, tailSHA string) CursorState {
 
 func (cs CursorState) clone() CursorState {
 	out := cs
+	if cs.AlignedPrefixHashState != nil {
+		out.AlignedPrefixHashState = append([]byte(nil), cs.AlignedPrefixHashState...)
+	}
 	if cs.MCPUsedServers != nil {
 		out.MCPUsedServers = append([]string(nil), cs.MCPUsedServers...)
 	}
@@ -394,6 +407,7 @@ func (cs *CursorState) applyLineWithContext(line []byte, expectedSessionID strin
 	if strings.EqualFold(rec.Type, "compact") || strings.EqualFold(rec.Subtype, "compact_boundary") {
 		cs.Compactions++
 		cs.LatestContextUsed = 0
+		cs.LatestContextEstimated = false
 	}
 
 	// Claude api-request & cost-state lines.
@@ -410,6 +424,7 @@ func (cs *CursorState) applyLineWithContext(line []byte, expectedSessionID strin
 	if strings.EqualFold(rec.Type, "CHECKPOINT") {
 		cs.Compactions++
 		cs.LatestContextUsed = 0
+		cs.LatestContextEstimated = false
 		return
 	}
 	if strings.EqualFold(rec.Type, "PLANNER_RESPONSE") {
@@ -929,6 +944,10 @@ func sanitizeLoadedCursor(cs *CursorState) bool {
 		cs.LatestModel = nv
 		dirty = true
 	}
+	if nv := sanModel(cs.LatestContextModel, "model"); nv != cs.LatestContextModel {
+		cs.LatestContextModel = nv
+		dirty = true
+	}
 	if nv := sanModel(cs.LatestEffortModel, "model"); nv != cs.LatestEffortModel {
 		cs.LatestEffortModel = nv
 		dirty = true
@@ -1292,8 +1311,12 @@ func (cs *CursorState) applyToState(state *hud.CanonicalState, sub agySubagentSu
 	}
 	state.SourceGenUnanchored = cs.SourceGenUnanchored
 
-	totalIn := cs.InputTokens + sub.inTokens
-	totalOut := cs.OutputTokens + sub.outTokens
+	uncachedIn := maxInt64(0, cs.InputTokens+sub.inTokens)
+	totalOut := maxInt64(0, cs.OutputTokens+sub.outTokens)
+	cacheRead := maxInt64(0, cs.CacheReadTokens)
+	cacheWrite := maxInt64(0, cs.CacheWriteTokens)
+	reasoning := maxInt64(0, cs.ReasoningTokens)
+	totalIn := uncachedIn + cacheRead + cacheWrite
 	totalAll := totalIn + totalOut
 
 	// Compute unified SpeedInfo from recorded samples & in-flight state.
@@ -1327,14 +1350,37 @@ func (cs *CursorState) applyToState(state *hud.CanonicalState, sub agySubagentSu
 		}
 	}
 
-	if totalAll > 0 || cs.CacheReadTokens > 0 || cs.LastSpeedTokSec > 0 || (speedInfo != nil && speedInfo.CurrentTokSec > 0) {
+	if totalAll > 0 || cacheRead > 0 || cacheWrite > 0 || reasoning > 0 || cs.LastSpeedTokSec > 0 || (speedInfo != nil && speedInfo.CurrentTokSec > 0) {
 		if state.Tokens == nil {
 			state.Tokens = &hud.TokenStats{}
 		}
-		if totalAll >= state.Tokens.Total {
+		dstCache := state.Tokens.CacheRead + state.Tokens.CacheWrite
+		srcCache := cacheRead + cacheWrite
+		if totalAll > state.Tokens.Total ||
+			(totalAll == state.Tokens.Total && (srcCache >= dstCache || !state.Tokens.HasUncachedInput)) {
+			state.Tokens.UncachedInput = uncachedIn
+			state.Tokens.HasUncachedInput = true
 			state.Tokens.Input = totalIn
 			state.Tokens.Output = totalOut
+			state.Tokens.CacheRead = cacheRead
+			state.Tokens.CacheWrite = cacheWrite
+			state.Tokens.Reasoning = reasoning
 			state.Tokens.Total = totalAll
+			state.Tokens.CacheHot = false
+			state.Tokens.CacheRatio = nil
+			if cacheRead > 0 && totalIn > 0 {
+				pct := float64(cacheRead) * 100.0 / float64(totalIn)
+				if pct > 100 {
+					pct = 100
+				}
+				state.Tokens.CacheHot = true
+				state.Tokens.CacheRatio = &hud.MetricRatio{
+					Used:    cacheRead,
+					Limit:   totalIn,
+					UsedPct: pct,
+					HasPct:  true,
+				}
+			}
 		}
 		if cs.TurnDelta > 0 {
 			state.Tokens.TurnDelta = cs.TurnDelta
@@ -1344,20 +1390,26 @@ func (cs *CursorState) applyToState(state *hud.CanonicalState, sub agySubagentSu
 		} else if cs.LastSpeedTokSec > 0 {
 			state.Tokens.SpeedTokSec = cs.LastSpeedTokSec
 		}
-		if cs.CacheReadTokens > 0 {
-			state.Tokens.CacheRead = cs.CacheReadTokens
-			state.Tokens.CacheWrite = cs.CacheWriteTokens
-			denom := totalIn + cs.CacheReadTokens + cs.CacheWriteTokens
-			if denom > 0 {
-				pct := float64(cs.CacheReadTokens) * 100.0 / float64(denom)
-				state.Tokens.CacheHot = true
-				state.Tokens.CacheRatio = &hud.MetricRatio{
-					Used:    cs.CacheReadTokens,
-					Limit:   denom,
-					UsedPct: pct,
-					HasPct:  true,
-				}
-			}
+	}
+
+	// Populate Codex rollout context & full-prefix SHA-256 continuity anchor.
+	if cs.Codex != nil || strings.EqualFold(state.HostID, "codex") {
+		rolloutModel := cs.LatestContextModel
+		if rolloutModel == "" && cs.Codex != nil {
+			rolloutModel = cs.Codex.CurrentModel
+		}
+		if rolloutModel == "" {
+			rolloutModel = cs.LatestModel
+		}
+		state.RolloutContextUsed = cs.LatestContextUsed
+		state.RolloutContextLimit = cs.LatestContextLimit
+		state.RolloutContextEstimated = cs.LatestContextEstimated
+		state.RolloutContextModel = rolloutModel
+		state.RolloutContextCompactions = cs.Compactions
+		state.RolloutContextOffset = cs.Offset
+		state.RolloutPrefixFullSHA256 = cs.FullPrefixSHA256
+		if cs.LatestContextUsed > 0 || cs.LatestContextLimit > 0 || cs.Compactions > 0 || cs.Offset > 0 {
+			state.HasRolloutContext = true
 		}
 	}
 
@@ -1368,10 +1420,24 @@ func (cs *CursorState) applyToState(state *hud.CanonicalState, sub agySubagentSu
 	}
 
 	// Context window backfill when Used is unknown/missing or Limit is missing.
+	// Explicit host 0% blocks old transcript backfill (e.g. Claude current_usage=null & used_percentage=0).
+	isExplicitHostZero := (state.Context.HasHostUsedPct && state.Context.HostUsedPct == 0) ||
+		(state.Context.HasPct && state.Context.PctSource == "host" && state.Context.UsedPct == 0)
 	usedBackfilled := false
-	if (state.Context.UsedUnknown || (state.Context.Used == 0 && !state.Context.HasPct)) && cs.LatestContextUsed > 0 {
+	if strings.EqualFold(state.HostID, "codex") && cs.LatestContextEstimated && cs.LatestContextUsed > 0 &&
+		(state.Context.Used == 0 || state.Context.UsedUnknown) {
+		curModel := strings.TrimSpace(state.Model.ID)
+		if curModel == "" || cs.LatestContextModel == "" || strings.EqualFold(curModel, cs.LatestContextModel) {
+			state.Context.Used = cs.LatestContextUsed
+			state.Context.UsedUnknown = false
+			state.Context.Estimated = true
+			state.Context.HasHostUsed = true
+			usedBackfilled = true
+		}
+	} else if !isExplicitHostZero && (state.Context.UsedUnknown || (state.Context.Used == 0 && !state.Context.HasPct)) && cs.LatestContextUsed > 0 {
 		state.Context.Used = cs.LatestContextUsed
 		state.Context.UsedUnknown = false
+		state.Context.Estimated = cs.LatestContextEstimated
 		usedBackfilled = true
 	}
 	limitBackfilled := false
@@ -1379,6 +1445,12 @@ func (cs *CursorState) applyToState(state *hud.CanonicalState, sub agySubagentSu
 		state.Context.Limit = cs.LatestContextLimit
 		state.Context.HasLimit = true
 		state.Context.LimitSource = "host"
+		if strings.EqualFold(state.HostID, "codex") {
+			if state.HostContextHints == nil {
+				state.HostContextHints = &hud.HostContextHints{}
+			}
+			state.HostContextHints.CodexWindowIsUsable = true
+		}
 		limitBackfilled = true
 	}
 	if state.Context.Limit == 0 && state.Context.Used > 0 && !state.Context.UsedUnknown {

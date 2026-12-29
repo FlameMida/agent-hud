@@ -324,77 +324,138 @@ func (n *Normalizer) normalize(rawStdin []byte, env map[string]string, allowDisk
 		}
 	}
 
-	// Context window
+	// HostContextHints: read settings.json compaction settings independently of stdin effort
+	// (skipped under NormalizeDiskless), plus auto-compact env overrides and official API/version metadata.
+	hints := &hud.HostContextHints{
+		ClaudeIsOfficialAPI: state.BillingMode != "api" && !strings.Contains(strings.TrimSpace(p.Model.ID), "/"),
+		ClaudeVersion:       strings.TrimSpace(p.Version),
+	}
+	if settingsCache != nil {
+		if enabledPtr, win := settingsCache.LookupCompaction(env, p.Model.ID); enabledPtr != nil || win > 0 {
+			if enabledPtr != nil && !*enabledPtr {
+				hints.AutoCompactDisabled = true
+			}
+			hints.ClaudeSettingsWindow = win
+		}
+	}
+	if env != nil {
+		if isTruthyEnv(env["DISABLE_AUTO_COMPACT"]) || isTruthyEnv(env["DISABLE_COMPACT"]) {
+			hints.AutoCompactDisabled = true
+		}
+		if rawWin := strings.TrimSpace(env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"]); rawWin != "" {
+			hints.ClaudeOverrideRaw = rawWin
+			if tok, isAuto, ok := parseClaudeAutoCompactWindowString(rawWin); ok && !isAuto {
+				hints.ClaudeEnvWindow = tok
+			}
+		}
+		if rawPct := strings.TrimSpace(env["CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"]); rawPct != "" {
+			if hints.ClaudeOverrideRaw == "" {
+				hints.ClaudeOverrideRaw = rawPct
+			}
+			if pctVal, err := strconv.Atoi(rawPct); err == nil && pctVal >= 1 && pctVal <= 100 {
+				hints.ClaudePctOverride = pctVal
+			}
+		}
+	}
+	state.HostContextHints = hints
+
+	// Context window: treat all-zero current_usage identically to null; NEVER back-calc used from pct * limit.
 	cw := p.ContextWindow
 	var usedTokens int64
 	var hasUsed bool
-	if cw.CurrentUsage != nil {
-		usedTokens = cw.CurrentUsage.InputTokens +
-			cw.CurrentUsage.CacheCreationInputTokens +
-			cw.CurrentUsage.CacheReadInputTokens
+	allZeroCurrentUsage := cw.CurrentUsage != nil &&
+		cw.CurrentUsage.InputTokens <= 0 &&
+		cw.CurrentUsage.OutputTokens <= 0 &&
+		cw.CurrentUsage.CacheCreationInputTokens <= 0 &&
+		cw.CurrentUsage.CacheReadInputTokens <= 0
+	if cw.CurrentUsage != nil && !allZeroCurrentUsage {
+		usedTokens = max(int64(0), cw.CurrentUsage.InputTokens) +
+			max(int64(0), cw.CurrentUsage.CacheCreationInputTokens) +
+			max(int64(0), cw.CurrentUsage.CacheReadInputTokens)
 		hasUsed = true
 	}
-	var usedPct float64
-	var hasPct bool
+	var usedPct, hostUsedPct float64
+	var hasPct, hasHostUsedPct bool
 	pctSource := ""
 	if cw.UsedPercentage != nil {
 		usedPct = clampPct(*cw.UsedPercentage)
+		hostUsedPct = usedPct
 		hasPct = true
+		hasHostUsedPct = true
 		pctSource = "host"
 	} else if cw.RemainingPercentage != nil {
 		usedPct = clampPct(100 - *cw.RemainingPercentage)
+		hostUsedPct = usedPct
 		hasPct = true
+		hasHostUsedPct = true
 		pctSource = "host"
 	} else if cw.ContextWindowSize > 0 && hasUsed {
 		usedPct = clampPct(float64(usedTokens) * 100 / float64(cw.ContextWindowSize))
 		hasPct = true
 		pctSource = "derived"
 	}
-	if !hasUsed && hasPct && cw.ContextWindowSize > 0 {
-		usedTokens = int64(math.Round(usedPct / 100.0 * float64(cw.ContextWindowSize)))
-		hasUsed = true
-	}
-	usedUnknown := !hasUsed && !hasPct && cw.ContextWindowSize > 0
+	usedUnknown := !hasUsed && (hasPct || cw.ContextWindowSize > 0)
 	limitSource := ""
 	if cw.ContextWindowSize > 0 {
 		limitSource = "host"
 	}
 	state.Context = hud.MetricRatio{
-		Used:        usedTokens,
-		Limit:       cw.ContextWindowSize,
-		HasLimit:    cw.ContextWindowSize > 0,
-		UsedPct:     usedPct,
-		HasPct:      hasPct,
-		UsedUnknown: usedUnknown,
-		Unit:        "tokens",
-		LimitSource: limitSource,
-		PctSource:   pctSource,
+		Used:           usedTokens,
+		Limit:          cw.ContextWindowSize,
+		HasLimit:       cw.ContextWindowSize > 0,
+		UsedPct:        usedPct,
+		HasPct:         hasPct,
+		UsedUnknown:    usedUnknown,
+		Unit:           "tokens",
+		LimitSource:    limitSource,
+		PctSource:      pctSource,
+		HostUsedPct:    hostUsedPct,
+		HasHostUsedPct: hasHostUsedPct,
+		HasHostUsed:    hasUsed,
 	}
 
-	// Tokens & Cache
-	if cw.TotalInputTokens > 0 || cw.TotalOutputTokens > 0 || cw.CurrentUsage != nil {
-		ts := &hud.TokenStats{
-			Input:  cw.TotalInputTokens,
-			Output: cw.TotalOutputTokens,
-			Total:  cw.TotalInputTokens + cw.TotalOutputTokens,
+	// Tokens & Cache (coherent Layer 1 accounting, preserving write-only cache).
+	if cw.TotalInputTokens > 0 || cw.TotalOutputTokens > 0 || (cw.CurrentUsage != nil && !allZeroCurrentUsage) {
+		uncached := max(int64(0), cw.TotalInputTokens)
+		out := max(int64(0), cw.TotalOutputTokens)
+		var cr, cwTok int64
+		if cw.CurrentUsage != nil && !allZeroCurrentUsage {
+			cu := cw.CurrentUsage
+			if uncached == 0 && cu.InputTokens > 0 {
+				uncached = cu.InputTokens
+			}
+			if out == 0 && cu.OutputTokens > 0 {
+				out = cu.OutputTokens
+			}
+			cr = max(int64(0), cu.CacheReadInputTokens)
+			cwTok = max(int64(0), cu.CacheCreationInputTokens)
 		}
-		if cw.CurrentUsage != nil {
-			ts.CacheRead = cw.CurrentUsage.CacheReadInputTokens
-			ts.CacheWrite = cw.CurrentUsage.CacheCreationInputTokens
-			denom := cw.CurrentUsage.InputTokens + cw.CurrentUsage.CacheReadInputTokens + cw.CurrentUsage.CacheCreationInputTokens
-			if denom > 0 && cw.CurrentUsage.CacheReadInputTokens > 0 {
-				pct := clampPct(float64(cw.CurrentUsage.CacheReadInputTokens) * 100 / float64(denom))
+		inTotal := uncached + cr + cwTok
+		reportedTot := max(int64(0), cw.TotalInputTokens) + max(int64(0), cw.TotalOutputTokens)
+		total := max(reportedTot, inTotal+out)
+		if total > 0 || cr > 0 || cwTok > 0 {
+			ts := &hud.TokenStats{
+				UncachedInput:    uncached,
+				HasUncachedInput: true,
+				Input:            inTotal,
+				Output:           out,
+				CacheRead:        cr,
+				CacheWrite:       cwTok,
+				Total:            total,
+			}
+			if cr > 0 && inTotal > 0 {
+				pct := clampPct(float64(cr) * 100 / float64(inTotal))
 				ts.CacheHot = true
 				ts.CacheRatio = &hud.MetricRatio{
-					Used:     cw.CurrentUsage.CacheReadInputTokens,
-					Limit:    denom,
-					HasLimit: false, // cache hit rate renders as percentage
+					Used:     cr,
+					Limit:    inTotal,
+					HasLimit: false,
 					UsedPct:  pct,
 					HasPct:   true,
 				}
 			}
+			state.Tokens = ts
 		}
-		state.Tokens = ts
 	}
 
 	// Quotas (rate_limits)
@@ -532,6 +593,15 @@ func quotaOrder(k string) string {
 		return "1_" + k
 	default:
 		return "2_" + k
+	}
+}
+
+func isTruthyEnv(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
 	}
 }
 

@@ -60,10 +60,12 @@ type RenderResponse struct {
 	HudHasNotice                bool     `json:"hudHasNotice,omitempty"`
 	HudLineRoles                []string `json:"hudLineRoles,omitempty"`
 	NextActivityExpiryUnixMs    int64    `json:"nextActivityExpiryUnixMs,omitempty"`
-	SessionStateRevision        uint64   `json:"sessionStateRevision,omitempty"`
-	SessionSourceGen            uint64   `json:"sessionSourceGen,omitempty"`
-	SessionLeafEntryID          string   `json:"sessionLeafEntryId,omitempty"`
-	SessionRevisionResyncNeeded bool     `json:"sessionRevisionResyncNeeded,omitempty"`
+	SessionStateRevision          uint64               `json:"sessionStateRevision,omitempty"`
+	SessionSourceGen              uint64               `json:"sessionSourceGen,omitempty"`
+	SessionLeafEntryID            string               `json:"sessionLeafEntryId,omitempty"`
+	SessionRevisionResyncNeeded   bool                 `json:"sessionRevisionResyncNeeded,omitempty"`
+	SessionMigrationPrefixTargets map[string][10]int64 `json:"sessionMigrationPrefixTargets,omitempty"`
+	SessionAccountingVersion      int                  `json:"sessionAccountingVersion,omitempty"`
 }
 
 // OKResponse acknowledges a control request (such as graceful "shutdown") before acting on it.

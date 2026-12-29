@@ -6,6 +6,8 @@ import { posix as posixPath } from "node:path";
 
 const MAX_POSIX_SOCKET_PATH_BYTES = 96;
 const MAX_LINE_BYTES = 1024 * 1024; // 1 MiB
+const MAX_PAYLOAD_BYTES = 60 * 1024; // 61,440 B (< 64 KiB)
+const REQUIRED_DAEMON_CAPABILITY = "pi_usage_v2";
 // Tight initial polling catches the Go daemon's ~10-20ms bind latency on the first try,
 // then backs off smoothly if the host is under heavy load.
 const CONNECT_BACKOFF_MS = [4, 6, 8, 12, 16, 25, 40, 80, 150, 250, 400, 500];
@@ -161,7 +163,7 @@ export interface SessionRevisionInfo {
   sessionLeafEntryId: string;
 }
 
-const DISPLAY_ENV_ALLOWLIST = ["NO_COLOR", "TERM", "HOME", "USERPROFILE", "LINES"] as const;
+const DISPLAY_ENV_ALLOWLIST = ["NO_COLOR", "TERM", "HOME", "USERPROFILE", "LINES", "PI_CODING_AGENT_DIR"] as const;
 
 function buildDisplayEnvAllowlist(env: NodeJS.ProcessEnv): Record<string, string> {
   const out: Record<string, string> = {};
@@ -190,6 +192,8 @@ export interface RenderResult {
   sessionSourceGen?: number;
   sessionLeafEntryId?: string;
   sessionRevisionResyncNeeded?: boolean;
+  sessionMigrationPrefixTargets?: Record<string, number[]>;
+  sessionAccountingVersion?: number;
 }
 
 export interface DaemonClientStatus {
@@ -342,8 +346,22 @@ export class DaemonClient {
 
   async render(req: RenderRequestArgs): Promise<RenderResult | null> {
     if (this.closed || !this.binaryPath) return null;
+    // Pre-send fail-closed <= 61,440 B envelope guard (zero IPC transmit on oversized payload).
+    if (!req.payload || typeof req.payload !== "object") return null;
+    try {
+      if (Buffer.byteLength(JSON.stringify(req.payload), "utf8") > MAX_PAYLOAD_BYTES) {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+
     const sock = await this.ensureConnected(req.sessionId);
     if (!sock || this.closed) return null;
+    if (!this.daemonCapabilities.includes(REQUIRED_DAEMON_CAPABILITY)) {
+      this.teardownSocket();
+      return null;
+    }
 
     try {
       const body: Record<string, unknown> = {
@@ -369,6 +387,7 @@ export class DaemonClient {
         const gen = typeof resp.sessionSourceGen === "number" ? resp.sessionSourceGen : 0;
         const leaf = typeof resp.sessionLeafEntryId === "string" ? resp.sessionLeafEntryId : "";
         const resyncNeeded = resp.sessionRevisionResyncNeeded === true;
+        const acctVer = typeof resp.sessionAccountingVersion === "number" ? resp.sessionAccountingVersion : 0;
         // Revision cache is NEVER mutated here before extension generation/sessionId validation!
         const result: RenderResult = {
           ok: true,
@@ -381,7 +400,19 @@ export class DaemonClient {
           sessionSourceGen: gen,
           sessionLeafEntryId: leaf,
           sessionRevisionResyncNeeded: resyncNeeded,
+          sessionAccountingVersion: acctVer,
         };
+        if (resp.sessionMigrationPrefixTargets && typeof resp.sessionMigrationPrefixTargets === "object" && !Array.isArray(resp.sessionMigrationPrefixTargets)) {
+          const parsedTargets: Record<string, number[]> = {};
+          for (const [k, v] of Object.entries(resp.sessionMigrationPrefixTargets as Record<string, unknown>)) {
+            if (/^[0-9a-f]{24}$/i.test(k) && Array.isArray(v) && v.length === 10 && v.every((n) => typeof n === "number" && Number.isFinite(n) && n >= 0)) {
+              parsedTargets[k.toLowerCase()] = v.map((n) => Math.trunc(n));
+            }
+          }
+          if (Object.keys(parsedTargets).length > 0) {
+            result.sessionMigrationPrefixTargets = parsedTargets;
+          }
+        }
         if (typeof resp.hudNormalHeight === "number" && resp.hudNormalHeight >= 0) {
           result.hudNormalHeight = resp.hudNormalHeight;
         }
@@ -450,21 +481,37 @@ export class DaemonClient {
         return null;
       }
 
-      // Check strict semver arbitration against the actual selected binaryPath version.
+      // Check strict semver arbitration AND mandatory "pi_usage_v2" capability negotiation.
+      // Missing "pi_usage_v2" triggers upgrade even on "dev" or equal version; fail-closed if unavailable.
       const expectedVer = this.resolveExpectedBinaryVersion();
       const cmp = expectedVer ? compareSemver(hello.version, expectedVer) : null;
+      const missingRequiredCap = !hello.capabilities.includes(REQUIRED_DAEMON_CAPABILITY);
       const shouldUpgrade =
-        cmp === -1 &&
+        (cmp === -1 || missingRequiredCap) &&
         !this.upgradedOnce &&
         hello.capabilities.includes("shutdown");
 
       if (shouldUpgrade) {
         this.upgradedOnce = true;
-        const upgradedSock = await this.restartOutdatedDaemon(existing, sessionId);
-        if (upgradedSock && !this.closed && !upgradedSock.destroyed) {
+        const upgradedSock = await this.restartOutdatedDaemon(existing, sessionId, missingRequiredCap);
+        if (
+          upgradedSock &&
+          !this.closed &&
+          !upgradedSock.destroyed &&
+          this.daemonCapabilities.includes(REQUIRED_DAEMON_CAPABILITY)
+        ) {
           this.state = "ready";
           return upgradedSock;
         }
+        this.teardownSocket();
+        if (!this.closed) {
+          this.state = "idle";
+        }
+        return null;
+      }
+
+      if (missingRequiredCap) {
+        this.teardownSocket();
         if (!this.closed) {
           this.state = "idle";
         }
@@ -479,7 +526,7 @@ export class DaemonClient {
     return this.spawnAndConnect(sessionId, Date.now() + this.restartBudgetMs, false);
   }
 
-  private async restartOutdatedDaemon(oldSock: Socket, sessionId: string): Promise<Socket | null> {
+  private async restartOutdatedDaemon(oldSock: Socket, sessionId: string, requireUpgrade = false): Promise<Socket | null> {
     this.state = "restarting";
     const deadline = Date.now() + this.restartBudgetMs;
 
@@ -487,7 +534,14 @@ export class DaemonClient {
     try {
       const ack = await this.sendRequest(oldSock, { type: "shutdown" }, Math.min(500, this.restartBudgetMs));
       if (!ack || ack.type !== "ok") {
-        // Fallback safely: keep existing live daemon if ACK wasn't ok.
+        if (requireUpgrade) {
+          this.teardownSocket();
+          if (!this.closed) {
+            this.state = "idle";
+          }
+          return null;
+        }
+        // Fallback safely: keep existing live daemon if ACK wasn't ok and capabilities already satisfied.
         return oldSock;
       }
     } catch {
@@ -543,7 +597,7 @@ export class DaemonClient {
         }
         this.attachSocket(sock);
         const hello = await this.performHandshake(sock, sessionId);
-        if (!hello || this.closed || sock.destroyed) {
+        if (!hello || this.closed || sock.destroyed || !hello.capabilities.includes(REQUIRED_DAEMON_CAPABILITY)) {
           this.teardownSocket();
           if (!this.closed) this.state = "idle";
           return null;

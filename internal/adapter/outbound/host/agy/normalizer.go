@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 const defaultWidth = 120
@@ -174,6 +175,13 @@ type agyQuotaBucket struct {
 	Disabled          bool            `json:"disabled"`
 }
 
+// NormalizeDiskless parses Agy CLI stdin payload strictly in memory without disk IO.
+func (n *Normalizer) NormalizeDiskless(rawStdin []byte, env map[string]string) (hud.CanonicalState, error) {
+	return n.Normalize(rawStdin, env)
+}
+
+var _ port.DisklessNormalizer = (*Normalizer)(nil)
+
 // Normalize parses Agy CLI stdin payload into CanonicalState, inverting remaining_fraction into used percentage,
 // performing field-level context/context_window merge, hashing email internally, and running Stage 1 BillingMode adjudication.
 func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.CanonicalState, error) {
@@ -224,6 +232,14 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		ExtraDirCount:  len(p.Workspace.AddedDirs),
 		TranscriptPath: p.TranscriptPath,
 		SessionID:      sessionID,
+		ConversationID: strings.TrimSpace(p.ConversationID),
+	}
+	if env != nil {
+		if ov := env["AGY_CLI_AUTO_COMPACT_OVERRIDE"]; ov != "" {
+			state.HostContextHints = &hud.HostContextHints{
+				AgyOverrideRaw: ov,
+			}
+		}
 	}
 
 	// Status & Vim
@@ -281,8 +297,8 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 	var used, limit int64
 	var hasUsed bool
 	var limitFromContextWindow bool
-	var usedPct float64
-	var hasPct bool
+	var usedPct, hostUsedPct float64
+	var hasPct, hasHostUsedPct bool
 	pctSource := ""
 
 	if p.Context != nil {
@@ -295,7 +311,9 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		}
 		if p.Context.UsedPercentage != nil {
 			usedPct = clampPct(*p.Context.UsedPercentage)
+			hostUsedPct = usedPct
 			hasPct = true
+			hasHostUsedPct = true
 			pctSource = "host"
 		}
 	}
@@ -318,27 +336,26 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		}
 		if !hasPct && p.ContextWindow.UsedPercentage != nil {
 			usedPct = clampPct(*p.ContextWindow.UsedPercentage)
+			hostUsedPct = usedPct
 			hasPct = true
+			hasHostUsedPct = true
 			pctSource = "host"
 		}
 	}
 	if !hasPct && p.Context != nil && p.Context.RemainingPercentage != nil {
 		usedPct = clampPct(100.0 - *p.Context.RemainingPercentage)
+		hostUsedPct = usedPct
 		hasPct = true
+		hasHostUsedPct = true
 		pctSource = "host"
 	}
 	if !hasPct && p.ContextWindow != nil && p.ContextWindow.RemainingPercentage != nil {
 		usedPct = clampPct(100.0 - *p.ContextWindow.RemainingPercentage)
+		hostUsedPct = usedPct
 		hasPct = true
+		hasHostUsedPct = true
 		pctSource = "host"
 	}
-	// Agy's used_percentage / remaining_percentage tracks its internal auto-compaction ceiling
-	// (~480k-524k) rather than raw context_window_size (e.g. 1M).
-	// Whenever real prompt tokens (used) AND context_window_size (limit) are known, derive UsedPct
-	// from used/limit so percentage and (used/limit) fraction stay consistent.
-	// When used is known but limit is 0, keep host percentage only as an unlocked fallback (PctSource="")
-	// so downstream limit resolution (CostResolver / transcript / builtin fallback) recalculates it.
-	// When used is unknown, never fabricate Used from usedPct * limit; let transcript.Collector backfill.
 	if hasUsed && limit > 0 {
 		usedPct = math.Round(clampPct(float64(used)*100/float64(limit))*10) / 10
 		hasPct = true
@@ -349,10 +366,6 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 	usedUnknown := !hasUsed && (hasPct || limit > 0)
 	limitSource := ""
 	if limit > 0 {
-		// Agy CLI emits a hardcoded provisional context_window_size=512000 during cold startup /
-		// conversation resume before remote model metadata finishes hydrating. Mark it provisional
-		// so CostResolver / fallback can resolve the real model window (e.g. 1M) immediately while
-		// still keeping 512k as fallback for unrecognized or genuine 512k models.
 		if limitFromContextWindow && limit == agyProvisionalWindowSize {
 			limitSource = "provisional"
 		} else {
@@ -360,44 +373,64 @@ func (n *Normalizer) Normalize(rawStdin []byte, env map[string]string) (hud.Cano
 		}
 	}
 	state.Context = hud.MetricRatio{
-		Used:        used,
-		Limit:       limit,
-		HasLimit:    limit > 0,
-		UsedPct:     usedPct,
-		HasPct:      hasPct,
-		UsedUnknown: usedUnknown,
-		Unit:        "tokens",
-		LimitSource: limitSource,
-		PctSource:   pctSource,
+		Used:           used,
+		Limit:          limit,
+		HasLimit:       limit > 0,
+		UsedPct:        usedPct,
+		HasPct:         hasPct,
+		UsedUnknown:    usedUnknown,
+		Unit:           "tokens",
+		LimitSource:    limitSource,
+		PctSource:      pctSource,
+		HostUsedPct:    hostUsedPct,
+		HasHostUsedPct: hasHostUsedPct,
+		HasHostUsed:    hasUsed,
 	}
 
-	// Tokens & Cache from context_window
+	// Tokens & Cache from context_window (coherent Layer 1 accounting).
 	if p.ContextWindow != nil {
 		cw := p.ContextWindow
 		if cw.TotalInputTokens > 0 || cw.TotalOutputTokens > 0 || cw.CurrentUsage != nil {
-			ts := &hud.TokenStats{
-				Input:  cw.TotalInputTokens,
-				Output: cw.TotalOutputTokens,
-				Total:  cw.TotalInputTokens + cw.TotalOutputTokens,
-			}
+			uncached := max(int64(0), cw.TotalInputTokens)
+			out := max(int64(0), cw.TotalOutputTokens)
+			var cr, cwTok int64
 			if cw.CurrentUsage != nil {
 				cu := cw.CurrentUsage
-				ts.CacheRead = cu.CacheReadInputTokens
-				ts.CacheWrite = cu.CacheCreationInputTokens
-				denom := cu.InputTokens + cu.CacheReadInputTokens + cu.CacheCreationInputTokens
-				if denom > 0 && cu.CacheReadInputTokens > 0 {
-					pct := clampPct(float64(cu.CacheReadInputTokens) * 100 / float64(denom))
+				if uncached == 0 && cu.InputTokens > 0 {
+					uncached = cu.InputTokens
+				}
+				if out == 0 && cu.OutputTokens > 0 {
+					out = cu.OutputTokens
+				}
+				cr = max(int64(0), cu.CacheReadInputTokens)
+				cwTok = max(int64(0), cu.CacheCreationInputTokens)
+			}
+			inTotal := uncached + cr + cwTok
+			reportedTot := max(int64(0), cw.TotalInputTokens) + max(int64(0), cw.TotalOutputTokens)
+			total := max(reportedTot, inTotal+out)
+			if total > 0 || cr > 0 || cwTok > 0 {
+				ts := &hud.TokenStats{
+					UncachedInput:    uncached,
+					HasUncachedInput: true,
+					Input:            inTotal,
+					Output:           out,
+					CacheRead:        cr,
+					CacheWrite:       cwTok,
+					Total:            total,
+				}
+				if cr > 0 && inTotal > 0 {
+					pct := clampPct(float64(cr) * 100 / float64(inTotal))
 					ts.CacheHot = true
 					ts.CacheRatio = &hud.MetricRatio{
-						Used:     cu.CacheReadInputTokens,
-						Limit:    denom,
+						Used:     cr,
+						Limit:    inTotal,
 						HasLimit: false,
 						UsedPct:  pct,
 						HasPct:   true,
 					}
 				}
+				state.Tokens = ts
 			}
-			state.Tokens = ts
 		}
 	}
 

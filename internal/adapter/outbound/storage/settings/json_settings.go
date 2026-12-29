@@ -87,17 +87,11 @@ func (s *JSONSettingsStore) settingsPath(host string) (string, error) {
 		return filepath.Join(home, ".claude", "settings.json"), nil
 
 	case "agy":
-		if dir := s.envVal("ANTIGRAVITY_CLI_CONFIG_DIR"); dir != "" {
-			return filepath.Join(dir, "settings.json"), nil
+		dir := paths.AgyCLIConfigDir(s.env)
+		if dir == "" {
+			return "", fmt.Errorf("cannot resolve Agy CLI config dir for settings.json")
 		}
-		if dir := s.envVal("AGY_CONFIG_DIR"); dir != "" {
-			return filepath.Join(dir, "settings.json"), nil
-		}
-		home := paths.HomeDir(s.env)
-		if home == "" {
-			return "", fmt.Errorf("cannot resolve HOME/USERPROFILE for agy settings.json")
-		}
-		return filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"), nil
+		return filepath.Join(dir, "settings.json"), nil
 
 	default:
 		return "", fmt.Errorf("unsupported host %q (expected claude or agy)", host)

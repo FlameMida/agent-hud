@@ -52,11 +52,14 @@ type CostEvalCandidate struct {
 	ExpectedBaseline        port.CostStateBaseline
 	ConfigDomainKey         string
 	ConfigFileHash          string
-	NextCostState           *port.CostState
-	PendingOutboxToApply    []port.LedgerOutboxCommit
-	SessionStateRevision    uint64
-	SessionSourceGen        uint64
-	SessionLeafEntryID      string
+	NextCostState                 *port.CostState
+	PendingOutboxToApply          []port.LedgerOutboxCommit
+	SessionStateRevision          uint64
+	SessionSourceGen              uint64
+	SessionLeafEntryID            string
+	SessionMigrationPrefixTargets map[string][10]int64
+	SessionAccountingVersion      int
+	BaselineAccountingVersion     int
 
 	// Immutable recompute inputs used strictly for bounded non-Pi CAS conflict retries.
 	recomputeState *hud.CanonicalState
@@ -66,13 +69,14 @@ type CostEvalCandidate struct {
 // CostCommitResult summarizes the outcome of CommitCandidateWithResult including CAS conflict
 // and persistence confirmation for authoritative Pi revision publishing.
 type CostCommitResult struct {
-	TodayUSD             float64
-	WeekUSD              float64
-	CostStatePersisted   bool
-	CommitConflict       bool
-	SessionStateRevision uint64
-	SessionSourceGen     uint64
-	SessionLeafEntryID   string
+	TodayUSD                 float64
+	WeekUSD                  float64
+	CostStatePersisted       bool
+	CommitConflict           bool
+	SessionStateRevision     uint64
+	SessionSourceGen         uint64
+	SessionLeafEntryID       string
+	SessionAccountingVersion int
 }
 
 type ledgerReaderSetter interface {
@@ -343,9 +347,10 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 			ConfigDomainKey:       wm.ConfigDomainKey,
 			ConfigFileHash:        wm.LastAppliedConfigHash,
 			ConfigSeq:             wm.ConfigSeq,
-			AccumulatedNano:       wm.TotalNano,
-			LastTrustTier:         wm.TrustTier,
-			LastOutboxCommitID:    wm.LastAppliedCommitID,
+			AccumulatedNano:          wm.TotalNano,
+			LastTrustTier:            wm.TrustTier,
+			LastOutboxCommitID:       wm.LastAppliedCommitID,
+			PiUsageAccountingVersion: wm.PiUsageAccountingVersion,
 		}
 		if wm.RecoveryBaselineVersion >= 1 {
 			disk.LockedUsage = cloneModelUsageMap(wm.LockedUsage)
@@ -407,6 +412,9 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 	}
 
 	hasEffectiveDisk := hasDisk || recoveredFromLedger
+	if hasEffectiveDisk {
+		cand.BaselineAccountingVersion = disk.PiUsageAccountingVersion
+	}
 
 	sourceGen := uint64(1)
 	stateRev := uint64(0)
@@ -436,6 +444,7 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 				cand.SessionStateRevision = disk.StateRevision
 				cand.SessionSourceGen = maxUint64(1, disk.SourceGen)
 				cand.SessionLeafEntryID = disk.LastLeafEntryID
+				cand.SessionAccountingVersion = disk.PiUsageAccountingVersion
 				r.populateRejectedFallback(&cand, disk, state, nowUTC)
 				return cand
 			}
@@ -470,6 +479,7 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 						cand.SessionStateRevision = disk.StateRevision
 						cand.SessionSourceGen = maxUint64(1, disk.SourceGen)
 						cand.SessionLeafEntryID = disk.LastLeafEntryID
+						cand.SessionAccountingVersion = disk.PiUsageAccountingVersion
 						r.populateRejectedFallback(&cand, disk, state, nowUTC)
 						return cand
 					}
@@ -497,6 +507,7 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 					cand.SessionStateRevision = disk.StateRevision
 					cand.SessionSourceGen = maxUint64(1, disk.SourceGen)
 					cand.SessionLeafEntryID = disk.LastLeafEntryID
+					cand.SessionAccountingVersion = disk.PiUsageAccountingVersion
 					r.populateRejectedFallback(&cand, disk, state, nowUTC)
 					return cand
 
@@ -521,6 +532,7 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 					cand.SessionStateRevision = disk.StateRevision
 					cand.SessionSourceGen = maxUint64(1, disk.SourceGen)
 					cand.SessionLeafEntryID = disk.LastLeafEntryID
+					cand.SessionAccountingVersion = disk.PiUsageAccountingVersion
 					r.populateRejectedFallback(&cand, disk, state, nowUTC)
 					return cand
 				}
@@ -550,6 +562,50 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 	cand.SessionSourceGen = sourceGen
 	cand.SessionLeafEntryID = leafID
 
+	// 4b. Reject legacy v0 Pi client downgrade against an already-migrated v2 session (fail-closed freeze).
+	if hostID == "pi" && hasEffectiveDisk && disk.PiUsageAccountingVersion >= 2 && state.PiUsageAccountingVersion < 2 {
+		cand.RejectedByAncestry = true
+		cand.ShouldCommit = false
+		cand.NeedAuthoritativeResync = false
+		cand.SessionStateRevision = disk.StateRevision
+		cand.SessionSourceGen = maxUint64(1, disk.SourceGen)
+		cand.SessionLeafEntryID = disk.LastLeafEntryID
+		cand.SessionAccountingVersion = disk.PiUsageAccountingVersion
+		r.populateRejectedFallback(&cand, disk, state, nowUTC)
+		return cand
+	}
+
+	// 4c. Global dropped-attribution read-only freeze (ModelUsageIncomplete && len(ModelUsage)==0):
+	// NEVER fall back to active-model aggregate repricing, NEVER advance anchor/watermark/Outbox,
+	// and NEVER trigger a resync loop (covers migrated v2, migrating v0, and brand-new sessions).
+	if state.ModelUsageIncomplete && len(state.ModelUsage) == 0 {
+		cand.ShouldCommit = false
+		cand.NeedAuthoritativeResync = false
+		if hasEffectiveDisk {
+			cand.SessionStateRevision = disk.StateRevision
+			cand.SessionSourceGen = maxUint64(1, disk.SourceGen)
+			cand.SessionLeafEntryID = disk.LastLeafEntryID
+			cand.SessionAccountingVersion = disk.PiUsageAccountingVersion
+			r.populateRejectedFallback(&cand, disk, state, nowUTC)
+		} else {
+			cand.SessionStateRevision = 0
+			cand.SessionSourceGen = 0
+			cand.SessionLeafEntryID = ""
+			cand.SessionAccountingVersion = 0
+			if state.Cost != nil && state.Cost.HasSession &&
+				!math.IsNaN(state.Cost.SessionUSD) && !math.IsInf(state.Cost.SessionUSD, 0) && state.Cost.SessionUSD >= 0 {
+				cand.HasSession = true
+				cand.SessionUSD = state.Cost.SessionUSD
+				cand.SessionNano = int64(math.Round(state.Cost.SessionUSD * 1e9))
+				cand.Source = "host"
+				cand.TrustTier = 3
+				cand.Estimated = false
+			}
+			r.fillLedgerSummaryOnly(&cand, nowUTC)
+		}
+		return cand
+	}
+
 	// 5. Compute effective pricing policy digest (STRICTLY 5 price fields + channelMultipliers + cost.source)
 	//    and apply empty-channel inheritance + channel conflict pre-guard.
 	pricingPolicyHash := hashPricingPolicy(prof.Pricing, prof.Cost.Source)
@@ -575,6 +631,48 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 	// 6. Gather current 10-dimensional per-model usage (distinguishing authoritative vs aggregate).
 	curUsage, hasAuthoritativeModelUsage := extractCanonicalModelUsage(state)
 
+	// 6b. Pi v0 -> v2 exact paid-prefix migration (non-fork, authoritative disk, v0 -> v2).
+	needsPiV2Migration := !isFullRebuild && !policyChanged &&
+		hostID == "pi" && hasEffectiveDisk && !disk.LegacyFloorPending &&
+		disk.HasAuthoritativeModelUsage &&
+		disk.PiUsageAccountingVersion < 2 && state.PiUsageAccountingVersion >= 2
+
+	freezePiMigration := func(resync bool, targets map[string][10]int64) CostEvalCandidate {
+		cand.ShouldCommit = false
+		cand.NeedAuthoritativeResync = resync
+		cand.SessionMigrationPrefixTargets = clonePrefixTargetsMap(targets)
+		cand.SessionStateRevision = disk.StateRevision
+		cand.SessionSourceGen = maxUint64(1, disk.SourceGen)
+		cand.SessionLeafEntryID = disk.LastLeafEntryID
+		cand.SessionAccountingVersion = disk.PiUsageAccountingVersion
+		r.populateRejectedFallback(&cand, disk, state, nowUTC)
+		return cand
+	}
+
+	evalDisk := disk
+	var piMigratedLockedUsage map[string]hud.ModelTokenUsage
+	if needsPiV2Migration {
+		if state.PiMigration != nil && state.PiMigration.BudgetExceeded {
+			return freezePiMigration(false, nil)
+		}
+		if hasPiModelKeyHashCollision(curUsage, disk.LockedUsage) {
+			return freezePiMigration(false, nil)
+		}
+		if !hasAuthoritativeModelUsage || state.ModelUsageIncomplete || state.PiMigration == nil || state.PiMigration.Incomplete {
+			return freezePiMigration(true, nil)
+		}
+		recal, missingTargets, failClosed := computePiV2RecalibratedLockedUsage(disk.LockedUsage, curUsage, state.PiMigration)
+		if failClosed {
+			return freezePiMigration(false, nil)
+		}
+		if len(missingTargets) > 0 {
+			return freezePiMigration(true, missingTargets)
+		}
+		piMigratedLockedUsage = recal
+		evalDisk = disk
+		evalDisk.LockedUsage = recal
+	}
+
 	canIncrementalLock := hasEffectiveDisk &&
 		!disk.LegacyFloorPending &&
 		disk.HasAuthoritativeModelUsage &&
@@ -584,7 +682,7 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 
 	calcNano, calcTier, calcSource, calcEstimated, calcFound, hasUnknown, pricedUsage, rawLockedBasePlusDelta := evaluateEngineCost(
 		curUsage,
-		disk,
+		evalDisk,
 		canIncrementalLock,
 		layout.EnsureInternalModelSanitized(state.Model.Provider, "provider"),
 		boundChannel,
@@ -632,6 +730,11 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 		}
 	}
 
+	// Pi v0 -> v2 migration requires authoritative calculation (!useCalc || !calcFound freezes anchor until ready).
+	if needsPiV2Migration && (!useCalc || !calcFound) {
+		return freezePiMigration(true, nil)
+	}
+
 	var selectedNano int64
 	switch {
 	case useCalc:
@@ -669,6 +772,7 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 	var nextLockedBaseNano int64
 	nextLegacyFloor := false
 	nextRecoveryVer := 1
+	nextAccountingVer := disk.PiUsageAccountingVersion
 
 	switch {
 	case isFullRebuild || policyChanged:
@@ -678,6 +782,9 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 			nextHasAuth = true
 			nextHasLockedBase = true
 			nextLockedBaseNano = calcNano
+			if hostID == "pi" && state.PiUsageAccountingVersion > nextAccountingVer {
+				nextAccountingVer = state.PiUsageAccountingVersion
+			}
 		}
 
 	case hasEffectiveDisk && disk.LegacyFloorPending:
@@ -691,6 +798,9 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 			nextHasLockedBase = true
 			nextLockedBaseNano = calcNano
 			nextRecoveryVer = 1
+			if hostID == "pi" && state.PiUsageAccountingVersion > nextAccountingVer {
+				nextAccountingVer = state.PiUsageAccountingVersion
+			}
 		} else {
 			nextLegacyFloor = true
 			nextRecoveryVer = 0
@@ -715,7 +825,12 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 			if effectiveNano < disk.AccumulatedNano {
 				effectiveNano = disk.AccumulatedNano
 			}
-			nextLockedUsage = mergeModelUsageMax(disk.LockedUsage, pricedUsage)
+			baseLocked := disk.LockedUsage
+			if needsPiV2Migration {
+				baseLocked = piMigratedLockedUsage
+				nextAccountingVer = state.PiUsageAccountingVersion
+			}
+			nextLockedUsage = mergeModelUsageMax(baseLocked, pricedUsage)
 			nextHasAuth = true
 			nextHasLockedBase = true
 			nextLockedBaseNano = rawLockedBasePlusDelta
@@ -741,18 +856,25 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 				nextHasAuth = true
 				nextHasLockedBase = true
 				nextLockedBaseNano = calcNano
+				if hostID == "pi" && state.PiUsageAccountingVersion > nextAccountingVer {
+					nextAccountingVer = state.PiUsageAccountingVersion
+				}
 			} else if isCompleteAuthoritativeUsage && calcNano >= effectiveNano {
 				// Aggregate -> Authoritative graduation once complete authoritative usage reaches watermark.
 				nextLockedUsage = cloneModelUsageMap(pricedUsage)
 				nextHasAuth = true
 				nextHasLockedBase = true
 				nextLockedBaseNano = calcNano
+				if hostID == "pi" && state.PiUsageAccountingVersion > nextAccountingVer {
+					nextAccountingVer = state.PiUsageAccountingVersion
+				}
 			}
 		}
 	}
 
 	cand.SessionNano = effectiveNano
 	cand.SessionUSD = float64(effectiveNano) / 1e9
+	cand.SessionAccountingVersion = nextAccountingVer
 
 	// 8. Build next CostState and causal FIFO Outbox entries (in-memory only; zero disk writes here).
 	if sessionID != "" {
@@ -783,6 +905,7 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 			LastTrustTier:              cand.TrustTier,
 			LastOutboxCommitID:         disk.LastOutboxCommitID,
 			PendingLedgerCommits:       append([]port.LedgerOutboxEntry(nil), disk.PendingLedgerCommits...),
+			PiUsageAccountingVersion:   nextAccountingVer,
 			UpdatedAtUnix:              nowUTC.Unix(),
 		}
 
@@ -797,11 +920,13 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 		lockedUsageChanged := nextHasAuth && !modelUsageMapsEqual(nextLockedUsage, disk.LockedUsage)
 		lockedBaseChanged := nextHasLockedBase && (!disk.HasLockedBaselineNano || nextLockedBaseNano != disk.LockedBaselineNano)
 		channelBoundChanged := boundChannel != "" && !strings.EqualFold(boundChannel, disk.BoundChannelHost)
+		accountingVerChanged := nextAccountingVer > disk.PiUsageAccountingVersion || (hasWM && nextAccountingVer > wm.PiUsageAccountingVersion)
 		needsRecoveryCheckpoint := (hasWM && nextRecoveryVer > wm.RecoveryBaselineVersion) ||
 			(nextHasAuth && !disk.HasAuthoritativeModelUsage) ||
 			lockedUsageChanged ||
 			lockedBaseChanged ||
-			channelBoundChanged
+			channelBoundChanged ||
+			accountingVerChanged
 
 		needsNewCommit := !hasEffectiveDisk ||
 			recoveredFromLedger ||
@@ -817,7 +942,7 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 
 		if needsNewCommit {
 			prevID := nextState.LastOutboxCommitID
-			commitID := buildOutboxCommitID(hostID, sessionID, utcDay, sourceGen, stateRev, cand.SessionNano, configFileHash, pricingPolicyHash, prevID, nextRecoveryVer, nextLockedUsage, nextHasLockedBase, nextLockedBaseNano, boundChannel)
+			commitID := buildOutboxCommitID(hostID, sessionID, utcDay, sourceGen, stateRev, cand.SessionNano, configFileHash, pricingPolicyHash, prevID, nextRecoveryVer, nextLockedUsage, nextHasLockedBase, nextLockedBaseNano, boundChannel, nextAccountingVer)
 			forceFlush := isFullRebuild || policyChanged || pendingHasStaleDigest || legacyReanchored ||
 				(hasEffectiveDisk && cand.SessionNano < disk.AccumulatedNano)
 			entry := port.LedgerOutboxEntry{
@@ -843,6 +968,7 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 				LastLeafEntryID:            leafID,
 				LastBranchDepth:            branchDepth,
 				LastBranchPathHash:         branchPathHash,
+				PiUsageAccountingVersion:   nextAccountingVer,
 				CreatedAtUnix:              nowUTC.Unix(),
 				ForceFlush:                 forceFlush,
 			}
@@ -880,6 +1006,7 @@ func (r *CostResolver) EvaluateReadOnlyWithPolicy(
 					LastLeafEntryID:            e.LastLeafEntryID,
 					LastBranchDepth:            e.LastBranchDepth,
 					LastBranchPathHash:         e.LastBranchPathHash,
+					PiUsageAccountingVersion:   e.PiUsageAccountingVersion,
 					ForceFlush:                 e.ForceFlush,
 				})
 			}
@@ -917,11 +1044,12 @@ func (r *CostResolver) CommitCandidateWithResult(cand CostEvalCandidate, now tim
 	}
 	nowUTC := now.UTC()
 	out := CostCommitResult{
-		TodayUSD:             cand.TodayUSD,
-		WeekUSD:              cand.WeekUSD,
-		SessionStateRevision: cand.SessionStateRevision,
-		SessionSourceGen:     cand.SessionSourceGen,
-		SessionLeafEntryID:   cand.SessionLeafEntryID,
+		TodayUSD:                 cand.TodayUSD,
+		WeekUSD:                  cand.WeekUSD,
+		SessionStateRevision:     cand.SessionStateRevision,
+		SessionSourceGen:         cand.SessionSourceGen,
+		SessionLeafEntryID:       cand.SessionLeafEntryID,
+		SessionAccountingVersion: cand.SessionAccountingVersion,
 	}
 
 	if r == nil || cand.RejectedByAncestry || cand.NeedAuthoritativeResync || !cand.ShouldCommit {
@@ -937,10 +1065,12 @@ func (r *CostResolver) CommitCandidateWithResult(cand CostEvalCandidate, now tim
 			out.SessionStateRevision = c.ExpectedBaseline.StateRevision
 			out.SessionSourceGen = c.ExpectedBaseline.SourceGen
 			out.SessionLeafEntryID = c.ExpectedBaseline.LastLeafEntryID
+			out.SessionAccountingVersion = c.BaselineAccountingVersion
 		} else {
 			out.SessionStateRevision = 0
 			out.SessionSourceGen = 0
 			out.SessionLeafEntryID = ""
+			out.SessionAccountingVersion = 0
 		}
 	}
 
@@ -995,6 +1125,7 @@ func (r *CostResolver) CommitCandidateWithResult(cand CostEvalCandidate, now tim
 							out.SessionSourceGen = 0
 						}
 						out.SessionLeafEntryID = latest.LastLeafEntryID
+						out.SessionAccountingVersion = latest.PiUsageAccountingVersion
 						if r.ledger != nil {
 							t, w, _ := r.ledger.Summarize(nowUTC)
 							out.TodayUSD, out.WeekUSD = t, w
@@ -1027,6 +1158,7 @@ func (r *CostResolver) CommitCandidateWithResult(cand CostEvalCandidate, now tim
 				out.SessionStateRevision = cur.SessionStateRevision
 				out.SessionSourceGen = cur.SessionSourceGen
 				out.SessionLeafEntryID = cur.SessionLeafEntryID
+				out.SessionAccountingVersion = cur.SessionAccountingVersion
 			} else {
 				if sErr := r.costState.Save(*cur.NextCostState, nowUTC); sErr != nil {
 					r.recordPersistenceError("cost_state.save", sErr)
@@ -1296,6 +1428,9 @@ func extractCanonicalModelUsage(state *hud.CanonicalState) (usage map[string]hud
 			return out, true
 		}
 	}
+	if state.ModelUsageIncomplete && len(state.ModelUsage) == 0 {
+		return nil, false
+	}
 	if state.Tokens == nil {
 		return nil, false
 	}
@@ -1306,8 +1441,12 @@ func extractCanonicalModelUsage(state *hud.CanonicalState) (usage map[string]hud
 	if modelID == "" {
 		return nil, false
 	}
+	uncached := state.Tokens.Input
+	if state.Tokens.HasUncachedInput {
+		uncached = state.Tokens.UncachedInput
+	}
 	vec := hud.TokenPricingVector{
-		UncachedInput: maxInt64Cost(0, state.Tokens.Input),
+		UncachedInput: maxInt64Cost(0, uncached),
 		Output:        maxInt64Cost(0, state.Tokens.Output),
 		CacheRead:     maxInt64Cost(0, state.Tokens.CacheRead),
 		CacheWrite5m:  maxInt64Cost(0, state.Tokens.CacheWrite),
@@ -1454,11 +1593,12 @@ func buildOutboxCommitID(
 	hasLockedBase bool,
 	lockedBaseNano int64,
 	boundChannel string,
+	accountingVer int,
 ) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s|%s|%s|%d|%d|%d|%s|%s|%s|%d|%t|%d|%s",
+	fmt.Fprintf(&b, "%s|%s|%s|%d|%d|%d|%s|%s|%s|%d|%t|%d|%s|%d",
 		hostID, sessionID, utcDay, sourceGen, stateRev, totalNano, cfgHash, policyHash, prevID, recoveryVer,
-		hasLockedBase, lockedBaseNano, boundChannel)
+		hasLockedBase, lockedBaseNano, boundChannel, accountingVer)
 	if len(lockedUsage) > 0 {
 		keys := make([]string, 0, len(lockedUsage))
 		for k := range lockedUsage {
@@ -1539,4 +1679,174 @@ func maxInt64Cost(a, b int64) int64 {
 		return a
 	}
 	return b
+}
+
+func clonePrefixTargetsMap(in map[string][10]int64) map[string][10]int64 {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string][10]int64, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func piModelKeyHash(modelID string) string {
+	sum := sha256.Sum256([]byte(modelID))
+	return hex.EncodeToString(sum[:12])
+}
+
+func modelUsageTo10Tuple(u hud.ModelTokenUsage) [10]int64 {
+	return [10]int64{
+		u.Normal.UncachedInput,
+		u.Normal.Output,
+		u.Normal.CacheRead,
+		u.Normal.CacheWrite5m,
+		u.Normal.CacheWrite1h,
+		u.LongContext.UncachedInput,
+		u.LongContext.Output,
+		u.LongContext.CacheRead,
+		u.LongContext.CacheWrite5m,
+		u.LongContext.CacheWrite1h,
+	}
+}
+
+func piVectorHash(u hud.ModelTokenUsage) string {
+	t := modelUsageTo10Tuple(u)
+	s := fmt.Sprintf("pi-v0-target\x00%d,%d,%d,%d,%d,%d,%d,%d,%d,%d",
+		t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9])
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:8])
+}
+
+func tokenVecLEQ(a, b hud.TokenPricingVector) bool {
+	return a.UncachedInput >= 0 && a.UncachedInput <= b.UncachedInput &&
+		a.Output >= 0 && a.Output <= b.Output &&
+		a.CacheRead >= 0 && a.CacheRead <= b.CacheRead &&
+		a.CacheWrite5m >= 0 && a.CacheWrite5m <= b.CacheWrite5m &&
+		a.CacheWrite1h >= 0 && a.CacheWrite1h <= b.CacheWrite1h
+}
+
+func modelUsageLEQ(a, b hud.ModelTokenUsage) bool {
+	return tokenVecLEQ(a.Normal, b.Normal) && tokenVecLEQ(a.LongContext, b.LongContext)
+}
+
+func hasPiModelKeyHashCollision(curUsage, lockedUsage map[string]hud.ModelTokenUsage) bool {
+	seen := make(map[string]string, len(curUsage)+len(lockedUsage))
+	check := func(m map[string]hud.ModelTokenUsage) bool {
+		for k, v := range m {
+			if v.IsZero() {
+				continue
+			}
+			kh := piModelKeyHash(k)
+			if prev, exists := seen[kh]; exists && prev != k {
+				return true
+			}
+			seen[kh] = k
+		}
+		return false
+	}
+	return check(lockedUsage) || check(curUsage)
+}
+
+// validatePiPaidPrefixInvariants verifies all 5 mathematical invariants between a locked v0
+// model vector (old), the branch's v2 base vector (v2Base), and a claimed paid prefix (paidV2).
+func validatePiPaidPrefixInvariants(old, v2Base, paidV2 hud.ModelTokenUsage) bool {
+	if !modelUsageLEQ(paidV2, v2Base) {
+		return false
+	}
+	if paidV2.Normal.UncachedInput+paidV2.LongContext.UncachedInput != old.Normal.UncachedInput+old.LongContext.UncachedInput {
+		return false
+	}
+	if paidV2.Normal.Output+paidV2.LongContext.Output != old.Normal.Output+old.LongContext.Output {
+		return false
+	}
+	if paidV2.Normal.CacheRead+paidV2.LongContext.CacheRead != old.Normal.CacheRead+old.LongContext.CacheRead {
+		return false
+	}
+	old1h := old.Normal.CacheWrite1h + old.LongContext.CacheWrite1h
+	paid1h := paidV2.Normal.CacheWrite1h + paidV2.LongContext.CacheWrite1h
+	if paid1h > old1h {
+		return false
+	}
+	old5m := old.Normal.CacheWrite5m + old.LongContext.CacheWrite5m
+	paid5m := paidV2.Normal.CacheWrite5m + paidV2.LongContext.CacheWrite5m
+	diff5m := old5m - paid5m
+	if diff5m < 0 || diff5m > old1h {
+		return false
+	}
+	if !tokenVecLEQ(paidV2.LongContext, old.LongContext) {
+		return false
+	}
+	return true
+}
+
+func computePiV2RecalibratedLockedUsage(
+	lockedUsage map[string]hud.ModelTokenUsage,
+	curUsage map[string]hud.ModelTokenUsage,
+	mig *hud.PiMigrationEvidence,
+) (recal map[string]hud.ModelTokenUsage, missingTargets map[string][10]int64, failClosed bool) {
+	if len(lockedUsage) == 0 {
+		return nil, nil, false
+	}
+	keys := make([]string, 0, len(lockedUsage))
+	for m := range lockedUsage {
+		keys = append(keys, m)
+	}
+	sort.Strings(keys)
+
+	recal = make(map[string]hud.ModelTokenUsage, len(lockedUsage))
+	for _, m := range keys {
+		old := lockedUsage[m]
+		if old.IsZero() {
+			continue
+		}
+		kh := piModelKeyHash(m)
+		var ent hud.PiMigrationEntry
+		var hasEnt bool
+		if mig != nil && len(mig.EntriesByKeyHash) > 0 {
+			ent, hasEnt = mig.EntriesByKeyHash[kh]
+		}
+
+		var v2Base hud.ModelTokenUsage
+		if mig != nil && mig.BaseLeafSameAsCurrent {
+			v2Base = curUsage[m]
+		} else if hasEnt {
+			v2Base = ent.V2Base
+		}
+
+		legacyBase := v2Base
+		if hasEnt && ent.HasExplicitLegacyV0 {
+			legacyBase = ent.LegacyV0
+		}
+
+		switch {
+		case old == legacyBase:
+			if !v2Base.IsZero() {
+				recal[m] = v2Base
+			}
+		case legacyBase == v2Base && modelUsageLEQ(old, legacyBase):
+			recal[m] = old
+		default:
+			wantHash := piVectorHash(old)
+			if !hasEnt || ent.PaidPrefix == nil || ent.PaidPrefix.TargetLegacyV0Hash != wantHash {
+				if missingTargets == nil {
+					missingTargets = make(map[string][10]int64)
+				}
+				missingTargets[kh] = modelUsageTo10Tuple(old)
+				continue
+			}
+			if !ent.PaidPrefix.Matched {
+				return nil, nil, true
+			}
+			if !validatePiPaidPrefixInvariants(old, v2Base, ent.PaidPrefix.PaidV2) {
+				return nil, nil, true
+			}
+			if !ent.PaidPrefix.PaidV2.IsZero() {
+				recal[m] = ent.PaidPrefix.PaidV2
+			}
+		}
+	}
+	return recal, missingTargets, false
 }

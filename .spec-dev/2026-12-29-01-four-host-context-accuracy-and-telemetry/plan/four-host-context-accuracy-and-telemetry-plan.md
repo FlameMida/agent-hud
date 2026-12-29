@@ -293,7 +293,7 @@
 - 消费：T02 `hud.{MetricRatio, TokenStats, HostContextHints, WorkspaceInfo, PiMigrationEvidence, PiMigrationEntry, PiPaidPrefixResolution}`、T03 `port.RolloutContinuityCheck`, `port.RolloutContinuityVerifier`, `paths.AgyCLIConfigDir`
 - 产出：四宿主 `Normalizer`（全部实现 `DisklessNormalizer`）完整输出原始 `HostUsedPct` + `HostContextHints` + 相干 Layer 1 `TokenStats`（`HasUncachedInput`）；原子配套的 `mergeCollectorResult` 相干合并、`CostResolver` 聚合防双算、Pi v2 紧凑 `<= 60 KiB`（`<= 61,440 B`）全信封有界精确已付前缀迁移与 `ledger`/`ledger_v2` `PiUsageAccountingVersion` 恢复传播；`transcript.Collector` 实现单句柄 `port.RolloutContinuityVerifier.CollectWithContinuityCheck`、零残余 64B 块对齐全前缀 SHA-256、去重 `Reasoning`、完整 `CandidateTelemetryMigration`（含暂存并发冲突校验）及严格分离 v1/v2 vs 零代 v3 的 `CandidateFullRebuild`；Daemon 6 键白名单与 `"pi_usage_v2"` 能力协商；修复后的 Pi TS 扩展。
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
 
   1. Claude (`host/claude/` + `transcript/context_accuracy_test.go`)：stdin 含 `effort="high"` 时仍读 `settings.json` `autoCompactWindow`、`autoCompactEnabled: false`（含实测、纯 `%` `current_usage==null && used_percentage==50` 与双缺 `null` 三态）、以及 `autoCompactWindow=500000` + `modelSettings["claude-sonnet-5"].autoCompactWindow="auto"` 清除顶层设置；透传 `payload.version`（含缺失 `""`、`"2.1.333"`、`"2.1.334"`、`"2.1.354"`）；`CLAUDE_CODE_AUTO_COMPACT_WINDOW="80k"` 钳至 `100k`、`"0.6M"` 得 `600k`；`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` 边界 `0/1/100/101`；全 0 `current_usage` 判 `UsedUnknown=true`；`current_usage==null && used_percentage==50` 不反推 `used`；`current_usage==null && used_percentage==0` 阻断旧 150k transcript 回填；
   2. Pi + 相干合并/计费保护 + Daemon 能力协商 (`host/pi/` + `daemon/` + `internal/app/cost_resolver_test.go` + `internal/app/cost_and_quota_capabilities_test.go` + `adapters/pi/__tests__/phase2_telemetry_branch.test.ts`)：
@@ -304,25 +304,25 @@
   3. Codex (`host/codex/` + `transcript/{context_accuracy_test,phase2_transcript_test}.go`)：编译期断言 `port.DisklessNormalizer` 与阻塞 `config.toml` 读者验证 `NormalizeDiskless` 零 IO；`config.toml` `[profiles.work]` 解析；`testdata/codex_rollout_hybrid.jsonl` 全量/增量/逆序 + 重复 `token_count` + 仅 `last_token_usage` 断言累计 `Reasoning == 200`；**非 64B 对齐敏感尾游标测试**：`offset = 102437` 尾部含 `"sk-ant-secret987654321"` → 断言落盘游标 JSON 与 Base64 解码后的 `AlignedPrefixHashState` 零含该敏感串且 `[36..100)` 全 `0x00`，增量续算至 `102599` 与全量 SHA-256 逐字节一致；**旧游标迁移与断裂回归**：(a) **未变更旧 v1/v2 游标（`SchemaVersion=1/2, Offset>0, SourceGen=0, PersistedSourceGen=5`，双计费态）→ 开计费锚定 `SourceGen=5`（零重算），停计费后恢复亦校准至 `5`**；(b) 已锚定 v3 `SourceGen=3`（等偏移 & 前进偏移 → 保持 `SourceGen=3`）；(c) 连续 v3 `SourceGen=0`（等偏移 & 前进偏移，覆盖 `CostEnabled=true, PersistedSourceGen=5 → 5`、`CostEnabled=false → SourceGen=1, SourceGenUnanchored=true`、`UnanchoredSawRebuild=true → 6`）；(d) 连续性破坏的零代 v3 游标（`SchemaVersion=3, SourceGen=0, SourceGenUnanchored=false, Offset>0`）在 `!CostEnabled` 替换文件 → `SourceGen=1, SourceGenUnanchored=true, UnanchoredSawRebuild=true`，随后恢复计费 (`PersistedSourceGen=5`) 校准至 `6 > 5`；(e) 等偏移并发竞争（`CostEnabled=true` vs `CostEnabled=false`，含 `StagingCacheStore` 暂存提交返 `port.ErrStagedCommitConflict` 与直写重扫收敛）；保留 `mcp_named_e2e_test.go:617-639` 回归；单句柄 `CollectWithContinuityCheck` 测试：`100 KiB` 历史前缀中段 `50 KiB` 篡改拒收、路径替换钩子无 TOCTOU 混用、真追加通过；`turn_context` 切模型清旧上下文；压缩 `last_token_usage.total_tokens=42_000` 写 `RolloutContext*` 与 `RolloutPrefixFullSHA256`；仅缓存写（`CacheRead==0, CacheWrite>0`）保留；
   4. Agy (`host/agy/` + `storage/settings/` + `transcript/` + `agydb/`)：`session_id != conversation_id` 两者均保留；保留 `HostUsedPct` 与 `AgyOverrideRaw`；验证 `ANTIGRAVITY_CLI_CONFIG_DIR > AGY_CONFIG_DIR > GEMINI_CLI_HOME/.gemini/antigravity-cli > HomeDir` 在 `transcript`、`settings`、`agydb` 与组合根解析四处冲突变量输出同一精确规范根目录。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`go test -race -v ./internal/adapter/outbound/host/... ./internal/adapter/outbound/collector/transcript ./internal/adapter/inbound/daemon && go test -race -v ./internal/app -run 'TestT05MergeCollectorResult|TestCostResolverAggregateUncached|TestCostLedger' && node --test adapters/pi/__tests__/phase2_telemetry_branch.test.ts`
   预期：新增断言失败。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   按文件列表原子完成四宿主 Normalizer、Codex `DisklessNormalizer` & Rollout/游标迁移、`render_service.go` `mergeCollectorResult` 相干会计元组整组合并、`CostResolver` 聚合防双算 + Pi v2 紧凑 `<= 60 KiB`（`<= 61,440 B`）全信封有界精确已付前缀迁移、`cache/{cost_state,ledger,ledger_v2}.go` 账本恢复传播、Daemon 6 键白名单 + `"pi_usage_v2"` 能力协商、Pi TS 扩展与共享 `paths.AgyCLIConfigDir`（同步更新 `codex/normalizer_test.go:166`、`claude/normalizer_test.go:122`、`pi/normalizer_test.go:171`、`agy/v2_normalizer_test.go` 及 `phase2_telemetry_branch.test.ts:445,507`）。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`go test -race -v ./internal/adapter/outbound/host/... ./internal/adapter/outbound/collector/transcript ./internal/adapter/outbound/storage/settings ./internal/adapter/outbound/storage/cache ./internal/adapter/inbound/daemon ./internal/app && node --test adapters/pi/__tests__/*.test.ts && go vet ./... && go test ./internal -run TestASTArchitectureBoundaries`
   预期：全部通过（验证 T05 中间提交全仓库含 `internal/app` 零计费与上下文回归）。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T05): upgrade four-host normalizers, atomic billing safeguards, Pi v2 paid-prefix migration & daemon capability negotiation, and Codex v3 migration"`
 
-红转绿记录：
+红转绿记录：先行红绿——红：9 个新增 T05 Go/TS 测试文件均按目标符号或目标断言失败；绿：9 个 Go 目标包 480 项测试 + Pi TS 46 项测试 + `go vet ./...` + `TestASTArchitectureBoundaries` + `go.mod`/`go.sum` 零改动全部通过。
 
 ---
 

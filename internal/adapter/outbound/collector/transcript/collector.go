@@ -3,6 +3,8 @@ package transcript
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	json "encoding/json/v2"
 	"errors"
 	"io"
@@ -49,6 +51,14 @@ func WithMidScanHook(fn func(bytesRead int64)) Option {
 	}
 }
 
+// WithContinuityCheckAfterOpenHook installs a test hook invoked inside CollectWithContinuityCheck
+// immediately after opening the target file descriptor and before verifying/reading its contents.
+func WithContinuityCheckAfterOpenHook(fn func(path string)) Option {
+	return func(c *Collector) {
+		c.continuityAfterOpenHook = fn
+	}
+}
+
 type collectorSharedState struct {
 	subMu     sync.Mutex
 	subCache  map[string]agySubagentCacheEntry
@@ -83,13 +93,14 @@ func (s *collectorSharedState) lockPath(path string) func() {
 // Collector incrementally parses multi-host JSONL transcripts and persisted Codex rollouts
 // using SchemaVersion=3 bounded-scan anchors and monotonic SourceGen cursors.
 type Collector struct {
-	cache         port.CacheStore
-	commitBase    port.CacheStore
-	env           map[string]string
-	nowFn         func() time.Time
-	midScanHook   func(bytesRead int64)
-	lastBytesRead *atomic.Int64
-	shared        *collectorSharedState
+	cache                   port.CacheStore
+	commitBase              port.CacheStore
+	env                     map[string]string
+	nowFn                   func() time.Time
+	midScanHook             func(bytesRead int64)
+	continuityAfterOpenHook func(path string)
+	lastBytesRead           *atomic.Int64
+	shared                  *collectorSharedState
 }
 
 // NewCollector constructs a transcript Collector backed by CacheStore with optional configuration.
@@ -120,13 +131,14 @@ func (c *Collector) WithCache(store port.CacheStore) *Collector {
 		base = c.commitBase
 	}
 	return &Collector{
-		cache:         store,
-		commitBase:    base,
-		env:           c.env,
-		nowFn:         c.nowFn,
-		midScanHook:   c.midScanHook,
-		lastBytesRead: new(atomic.Int64),
-		shared:        c.shared,
+		cache:                   store,
+		commitBase:              base,
+		env:                     c.env,
+		nowFn:                   c.nowFn,
+		midScanHook:             c.midScanHook,
+		continuityAfterOpenHook: c.continuityAfterOpenHook,
+		lastBytesRead:           new(atomic.Int64),
+		shared:                  c.shared,
 	}
 }
 
@@ -296,6 +308,7 @@ func (c *Collector) scanOnce(ctx context.Context, path, sessionID string, costEn
 	var (
 		kind                 = CandidateFullRebuild
 		cur                  = newEmptyCursor(scanInode, HeadAnchor{FirstLineSHA256: emptySHA256Hex, Prefix4KSHA256: emptySHA256Hex}, emptySHA256Hex)
+		ph                   = newAlignedPrefixHasher()
 		startOffset          int64
 		baseSourceGen        uint64
 		baseOffset           int64
@@ -307,14 +320,31 @@ func (c *Collector) scanOnce(ctx context.Context, path, sessionID string, costEn
 	if disk, hit := loadCachedCursorRaw(c.baselineStore(), path); hit {
 		dirty := sanitizeLoadedCursor(&disk)
 		if isCursorContinuousWithFile(disk, f, scanEnd, scanInode) {
-			kind = CandidateIncremental
-			cur = disk.clone()
-			startOffset = disk.Offset
-			baseSourceGen = disk.SourceGen
-			baseOffset = disk.Offset
-			baseTailAnchor = disk.TailWindowSHA256
-			needsSanitizeRewrite = dirty
-			needsAnchorCalibrate = disk.SourceGenUnanchored && costEnabled
+			if disk.TelemetryFieldsVersion < cursorTelemetryFieldsVersion {
+				kind = CandidateTelemetryMigration
+				baseSourceGen = disk.SourceGen
+				baseOffset = disk.Offset
+				baseTailAnchor = disk.TailWindowSHA256
+				needsSanitizeRewrite = dirty
+				needsAnchorCalibrate = disk.SourceGenUnanchored && costEnabled
+			} else if restoredPH, rErr := restoreAlignedPrefixHasher(f, disk.AlignedPrefixOffset, disk.AlignedPrefixHashState, disk.Offset, disk.FullPrefixSHA256); rErr != nil {
+				kind = CandidateTelemetryMigration
+				baseSourceGen = disk.SourceGen
+				baseOffset = disk.Offset
+				baseTailAnchor = disk.TailWindowSHA256
+				needsSanitizeRewrite = dirty
+				needsAnchorCalibrate = disk.SourceGenUnanchored && costEnabled
+			} else {
+				kind = CandidateIncremental
+				cur = disk.clone()
+				ph = restoredPH
+				startOffset = disk.Offset
+				baseSourceGen = disk.SourceGen
+				baseOffset = disk.Offset
+				baseTailAnchor = disk.TailWindowSHA256
+				needsSanitizeRewrite = dirty
+				needsAnchorCalibrate = disk.SourceGenUnanchored && costEnabled
+			}
 		}
 	}
 
@@ -331,6 +361,7 @@ func (c *Collector) scanOnce(ctx context.Context, path, sessionID string, costEn
 			if len(line) > 0 {
 				scanned += int64(len(line))
 				if line[len(line)-1] == '\n' {
+					ph.Write(line)
 					cur.applyLineWithContext(line, sessionID)
 					cur.Offset += int64(len(line))
 				}
@@ -349,6 +380,11 @@ func (c *Collector) scanOnce(ctx context.Context, path, sessionID string, costEn
 		if scanned < expectedBytes {
 			return ScanCandidate{}, true, nil
 		}
+	}
+
+	alignedOff, alignedState, fullPrefixSHA, snapErr := ph.Snapshot()
+	if snapErr != nil {
+		return ScanCandidate{}, true, nil
 	}
 
 	// Re-open live path to verify scanEnd, scanEndTailAnchor, baseTailAnchor, and capture probe anchors.
@@ -378,7 +414,7 @@ func (c *Collector) scanOnce(ctx context.Context, path, sessionID string, costEn
 	if err != nil || liveScanEndTail != scanEndTail {
 		return ScanCandidate{}, true, nil
 	}
-	if kind == CandidateIncremental {
+	if kind == CandidateIncremental || kind == CandidateTelemetryMigration {
 		if !hasNewlineBefore(liveF, baseOffset) {
 			return ScanCandidate{}, true, nil
 		}
@@ -405,11 +441,15 @@ func (c *Collector) scanOnce(ctx context.Context, path, sessionID string, costEn
 	cur.SchemaVersion = cursorSchemaVersion
 	cur.CorrelationEncodingVersion = cursorCorrelationEncodingVer
 	cur.SanitizationVersion = cursorSanitizationVer
+	cur.TelemetryFieldsVersion = cursorTelemetryFieldsVersion
 	cur.Inode = scanInode
 	cur.FirstLineSHA256 = probeHead.FirstLineSHA256
 	cur.Prefix4KSHA256 = probeHead.Prefix4KSHA256
 	cur.PrefixSHA256 = probeHead.Prefix4KSHA256
 	cur.TailWindowSHA256 = probeTail
+	cur.AlignedPrefixOffset = alignedOff
+	cur.AlignedPrefixHashState = alignedState
+	cur.FullPrefixSHA256 = fullPrefixSHA
 
 	cand := ScanCandidate{
 		Kind:                 kind,
@@ -469,7 +509,7 @@ func (c *Collector) evaluateCandidateAgainstStore(store port.CacheStore, path st
 	liveInode := fileInode(liveFI)
 
 	if cand.NoChange {
-		if hasDisk && !diskDirty && isCursorContinuousWithFile(disk, liveF, liveSize, liveInode) && disk.Offset == cand.ProbeOffset {
+		if hasDisk && !diskDirty && disk.TelemetryFieldsVersion >= cursorTelemetryFieldsVersion && isCursorContinuousWithFile(disk, liveF, liveSize, liveInode) && disk.Offset == cand.ProbeOffset {
 			if cand.CostEnabled && disk.SourceGenUnanchored {
 				return disk, false, false, nil
 			}
@@ -499,6 +539,7 @@ func (c *Collector) evaluateCandidateAgainstStore(store port.CacheStore, path st
 			next.SchemaVersion = cursorSchemaVersion
 			next.CorrelationEncodingVersion = cursorCorrelationEncodingVer
 			next.SanitizationVersion = cursorSanitizationVer
+			next.TelemetryFieldsVersion = cursorTelemetryFieldsVersion
 			if needCal {
 				if disk.UnanchoredSawRebuild {
 					next.SourceGen = maxUint64(disk.SourceGen, cand.PersistedSourceGen) + 1
@@ -522,6 +563,7 @@ func (c *Collector) evaluateCandidateAgainstStore(store port.CacheStore, path st
 		next.SchemaVersion = cursorSchemaVersion
 		next.CorrelationEncodingVersion = cursorCorrelationEncodingVer
 		next.SanitizationVersion = cursorSanitizationVer
+		next.TelemetryFieldsVersion = cursorTelemetryFieldsVersion
 		if cand.CostEnabled && disk.SourceGenUnanchored {
 			if disk.UnanchoredSawRebuild {
 				next.SourceGen = maxUint64(disk.SourceGen, cand.PersistedSourceGen) + 1
@@ -537,6 +579,10 @@ func (c *Collector) evaluateCandidateAgainstStore(store port.CacheStore, path st
 		}
 		return next, true, true, nil
 
+	case CandidateTelemetryMigration:
+		next, needWrite, ok = verifyTelemetryMigration(disk, hasDisk, cand, liveF, liveSize, liveInode)
+		return next, needWrite, ok, nil
+
 	case CandidateFullRebuild:
 		if !verifyFullRebuild(disk, hasDisk, cand, liveF, liveSize, liveInode) {
 			return disk, false, false, nil
@@ -545,8 +591,10 @@ func (c *Collector) evaluateCandidateAgainstStore(store port.CacheStore, path st
 		next.SchemaVersion = cursorSchemaVersion
 		next.CorrelationEncodingVersion = cursorCorrelationEncodingVer
 		next.SanitizationVersion = cursorSanitizationVer
+		next.TelemetryFieldsVersion = cursorTelemetryFieldsVersion
 		switch {
 		case !hasDisk || (disk.SchemaVersion != cursorSchemaVersion && disk.SourceGen == 0):
+			// Branch 1: Missing or legacy non-v3 schema rebuild (preserves persisted SourceGen without recompute).
 			if cand.CostEnabled {
 				next.SourceGen = maxUint64(1, cand.PersistedSourceGen)
 				next.SourceGenUnanchored = false
@@ -555,6 +603,36 @@ func (c *Collector) evaluateCandidateAgainstStore(store port.CacheStore, path st
 				next.SourceGen = 1
 				next.SourceGenUnanchored = true
 				next.UnanchoredSawRebuild = false
+			}
+		case hasDisk && disk.SchemaVersion == cursorSchemaVersion && disk.SourceGen == 0:
+			// Branch 2: Broken-continuity zero-gen v3 cursor (independent of SourceGenUnanchored flag).
+			isZeroOffsetSameInode := disk.Offset == 0 && (disk.Inode == 0 || disk.Inode == liveInode)
+			if !isZeroOffsetSameInode {
+				// Real file replacement or truncation.
+				if cand.CostEnabled {
+					next.SourceGen = maxUint64(1, cand.PersistedSourceGen) + 1
+					next.SourceGenUnanchored = false
+					next.UnanchoredSawRebuild = false
+				} else {
+					next.SourceGen = 1
+					next.SourceGenUnanchored = true
+					next.UnanchoredSawRebuild = true
+				}
+			} else {
+				// Same-inode zero-offset initial completion.
+				if !cand.CostEnabled {
+					next.SourceGen = 1
+					next.SourceGenUnanchored = true
+					next.UnanchoredSawRebuild = disk.UnanchoredSawRebuild
+				} else {
+					if disk.UnanchoredSawRebuild {
+						next.SourceGen = maxUint64(1, cand.PersistedSourceGen) + 1
+					} else {
+						next.SourceGen = maxUint64(1, cand.PersistedSourceGen)
+					}
+					next.SourceGenUnanchored = false
+					next.UnanchoredSawRebuild = false
+				}
 			}
 		case disk.SourceGenUnanchored:
 			// Distinguish zero-offset same-inode initial completion from real file replacement/truncation.
@@ -907,7 +985,172 @@ func (c *Collector) VerifyAgyCompleteNonBYOM(ctx context.Context, state *hud.Can
 	return true, false
 }
 
+// CollectWithContinuityCheck implements port.RolloutContinuityVerifier strictly read-only on a
+// SINGLE open file descriptor: it verifies exact full-prefix [0, check.ExpectedOffset) SHA-256
+// continuity AND reads the live rollout measurement from the exact same open *os.File, eliminating
+// mid-file >4 KiB tamper blind spots and check-to-read path-swap TOCTOU races.
+func (c *Collector) CollectWithContinuityCheck(
+	ctx context.Context,
+	state *hud.CanonicalState,
+	check port.RolloutContinuityCheck,
+) (port.CollectStatus, bool, error) {
+	if state == nil {
+		return port.CollectStatusEmptyOrUnsupported, false, nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return port.CollectStatusCanceled, false, nil
+		}
+		return port.CollectStatusFailedOrTimeout, false, ctx.Err()
+	}
+	expectedSHA := strings.ToLower(strings.TrimSpace(check.ExpectedFullPrefixSHA))
+	if check.ExpectedOffset <= 0 || len(expectedSHA) != 64 {
+		return port.CollectStatusOK, false, nil
+	}
+	path := c.resolvePath(state)
+	if path == "" {
+		return port.CollectStatusEmptyOrUnsupported, false, nil
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrInvalid) {
+			return port.CollectStatusEmptyOrUnsupported, false, nil
+		}
+		return port.CollectStatusFailedOrTimeout, false, err
+	}
+	defer func() { _ = f.Close() }()
+
+	if c.continuityAfterOpenHook != nil {
+		c.continuityAfterOpenHook(path)
+	}
+
+	fi, err := f.Stat()
+	if err != nil || fi.IsDir() {
+		return port.CollectStatusEmptyOrUnsupported, false, nil
+	}
+	scanEnd := fi.Size()
+	if scanEnd < check.ExpectedOffset {
+		return port.CollectStatusOK, false, nil
+	}
+	scanInode := fileInode(fi)
+	scanHead, err := computeHeadAnchors(f, scanEnd)
+	if err != nil {
+		return port.CollectStatusDegraded, false, nil
+	}
+	scanEndTail, err := computeTailWindowAnchor(f, scanEnd)
+	if err != nil {
+		return port.CollectStatusDegraded, false, nil
+	}
+
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return port.CollectStatusDegraded, false, err
+	}
+
+	cur := newEmptyCursor(scanInode, HeadAnchor{FirstLineSHA256: emptySHA256Hex, Prefix4KSHA256: emptySHA256Hex}, emptySHA256Hex)
+	ph := newAlignedPrefixHasher()
+	expectedPrefixHash := sha256.New()
+	var (
+		totalRead      int64
+		prefixRemaining = check.ExpectedOffset
+	)
+
+	lr := io.LimitReader(f, scanEnd)
+	reader := bufio.NewReaderSize(lr, 64*1024)
+	for ctx == nil || ctx.Err() == nil {
+		line, readErr := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			n := int64(len(line))
+			totalRead += n
+			if prefixRemaining > 0 {
+				take := n
+				if take > prefixRemaining {
+					take = prefixRemaining
+				}
+				_, _ = expectedPrefixHash.Write(line[:take])
+				prefixRemaining -= take
+			}
+			if line[len(line)-1] == '\n' {
+				ph.Write(line)
+				cur.applyLineWithContext(line, state.Workspace.SessionID)
+				cur.Offset += n
+			}
+		}
+		if readErr != nil {
+			break
+		}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return port.CollectStatusCanceled, false, nil
+		}
+		return port.CollectStatusFailedOrTimeout, false, ctx.Err()
+	}
+	if totalRead < scanEnd || prefixRemaining != 0 {
+		return port.CollectStatusDegraded, false, nil
+	}
+	if hex.EncodeToString(expectedPrefixHash.Sum(nil)) != expectedSHA {
+		return port.CollectStatusOK, false, nil
+	}
+
+	// Re-verify the exact same open FD did not shrink or mutate in-place during streaming.
+	fiAfter, err := f.Stat()
+	if err != nil || fiAfter.Size() < scanEnd {
+		return port.CollectStatusDegraded, false, nil
+	}
+	afterHead, err := computeHeadAnchors(f, scanEnd)
+	if err != nil || afterHead != scanHead {
+		return port.CollectStatusDegraded, false, nil
+	}
+	afterTail, err := computeTailWindowAnchor(f, scanEnd)
+	if err != nil || afterTail != scanEndTail {
+		return port.CollectStatusDegraded, false, nil
+	}
+
+	alignedOff, alignedState, fullSHA, err := ph.Snapshot()
+	if err != nil {
+		return port.CollectStatusDegraded, false, nil
+	}
+	probeHead, err := computeHeadAnchors(f, cur.Offset)
+	if err != nil {
+		return port.CollectStatusDegraded, false, nil
+	}
+	probeTail, err := computeTailWindowAnchor(f, cur.Offset)
+	if err != nil {
+		return port.CollectStatusDegraded, false, nil
+	}
+	lastComplete, err := findLastCompleteLineOffset(f, fiAfter.Size())
+	if err != nil {
+		return port.CollectStatusDegraded, false, nil
+	}
+
+	cur.FirstLineSHA256 = probeHead.FirstLineSHA256
+	cur.Prefix4KSHA256 = probeHead.Prefix4KSHA256
+	cur.PrefixSHA256 = probeHead.Prefix4KSHA256
+	cur.TailWindowSHA256 = probeTail
+	cur.AlignedPrefixOffset = alignedOff
+	cur.AlignedPrefixHashState = alignedState
+	cur.FullPrefixSHA256 = fullSHA
+
+	// Preserve cached SourceGen read-only if a continuous cached cursor exists.
+	if cached, ok := c.LoadCachedCursor(path); ok && cached.SourceGen > 0 && isCursorContinuousWithFile(cached, f, fiAfter.Size(), scanInode) {
+		cur.SourceGen = cached.SourceGen
+	}
+
+	now := time.Now()
+	if c.nowFn != nil {
+		now = c.nowFn()
+	}
+	if state.Workspace.TranscriptPath == "" {
+		state.Workspace.TranscriptPath = path
+	}
+	cur.applyToState(state, agySubagentSummary{}, now)
+	state.TranscriptComplete = lastComplete == cur.Offset
+	return port.CollectStatusOK, true, nil
+}
+
 var (
-	_ port.StatusCollector      = (*Collector)(nil)
-	_ port.CacheScopedCollector = (*Collector)(nil)
+	_ port.StatusCollector           = (*Collector)(nil)
+	_ port.CacheScopedCollector      = (*Collector)(nil)
+	_ port.RolloutContinuityVerifier = (*Collector)(nil)
 )

@@ -442,7 +442,7 @@ test("DaemonClient prewarm on already-connected socket does not throw sendHello 
         if (line) {
           const req = JSON.parse(line);
           if (req.type === "hello") {
-            socket.write(JSON.stringify({ id: req.id, type: "hello_ok", protocol: 1, version: "2.1.0", pid: 1, capabilities: ["render"] }) + "\n");
+            socket.write(JSON.stringify({ id: req.id, type: "hello_ok", protocol: 1, version: "2.1.0", pid: 1, capabilities: ["render", "pi_usage_v2"] }) + "\n");
           } else if (req.type === "render") {
             socket.write(JSON.stringify({ id: req.id, type: "render_result", ok: true, lines: ["OK"], width: req.width, elapsedMs: 1 }) + "\n");
           }
@@ -504,7 +504,7 @@ test("real DaemonClient does not pollute revision cache before extension generat
         if (line) {
           const req = JSON.parse(line);
           if (req.type === "hello") {
-            socket.write(JSON.stringify({ id: req.id, type: "hello_ok", protocol: 1, version: "2.1.0", pid: 1, capabilities: ["render"] }) + "\n");
+            socket.write(JSON.stringify({ id: req.id, type: "hello_ok", protocol: 1, version: "2.1.0", pid: 1, capabilities: ["render", "pi_usage_v2"] }) + "\n");
           } else if (req.type === "render") {
             pendingRenderSockets.push({ req, socket });
             onRenderArrived?.();
