@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -17,7 +18,7 @@ import (
 )
 
 var (
-	managedCacheBuckets = []string{"git", "transcript", "workspace", "sysmem", "custom"}
+	managedCacheBuckets = []string{"git", "transcript", "workspace", "sysmem", "custom", "agydb"}
 	reCacheEntryHexJSON = regexp.MustCompile(`^[0-9a-f]{64}\.json$`)
 )
 
@@ -49,10 +50,34 @@ func effectiveFileCacheLockWait() time.Duration {
 // FileCache implements port.CacheStore and port.LockedCacheStore with 0700 directories, 0600 atomic files,
 // isolated bucket storage (never touching top-level ledger/snapshot files), entry-level locking, and 24h-throttled pruning.
 type FileCache struct {
-	rootDir                      string
-	locks                        [32]sync.Mutex
-	hookMu                       sync.RWMutex
-	testBeforePruneEntryLockHook func(bucket, entryName string)
+	rootDir                       string
+	locks                         [32]sync.Mutex
+	hookMu                        sync.RWMutex
+	testBeforePruneEntryLockHook  func(bucket, entryName string)
+	testAfterReadBoundedStatHook  func(path string)
+	testAfterReadBoundedFullHook  func(path string)
+}
+
+// SetTestAfterReadBoundedStatHook installs a test hook invoked in ReadBounded right after Stat()
+// and before io.ReadFull() to deterministically test mid-read file shrink.
+func (c *FileCache) SetTestAfterReadBoundedStatHook(fn func(path string)) {
+	if c == nil {
+		return
+	}
+	c.hookMu.Lock()
+	c.testAfterReadBoundedStatHook = fn
+	c.hookMu.Unlock()
+}
+
+// SetTestAfterReadBoundedFullHook installs a test hook invoked in ReadBounded right after io.ReadFull()
+// and before the 1-byte overflow sentinel read to deterministically test mid-read file growth.
+func (c *FileCache) SetTestAfterReadBoundedFullHook(fn func(path string)) {
+	if c == nil {
+		return
+	}
+	c.hookMu.Lock()
+	c.testAfterReadBoundedFullHook = fn
+	c.hookMu.Unlock()
 }
 
 // SetTestBeforePruneEntryLockHook installs an optional test hook invoked in pruneOlderThanLocked
@@ -96,6 +121,76 @@ func (c *FileCache) Read(bucket, key string) ([]byte, time.Time, bool) {
 		return nil, time.Time{}, false
 	}
 	return data, info.ModTime(), true
+}
+
+// ReadBounded reads a cached entry with pre-allocation size enforcement (zero io.ReadAll growth),
+// single exact allocation, and a 1-byte stack overflow sentinel reporting exact BytesRead and AllocBytes.
+func (c *FileCache) ReadBounded(bucket, key string, maxBytes int64) port.BoundedReadResult {
+	if c == nil || c.rootDir == "" || maxBytes <= 0 {
+		return port.BoundedReadResult{}
+	}
+	path := c.entryPath(bucket, key)
+	f, err := os.Open(path)
+	if err != nil {
+		return port.BoundedReadResult{}
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil || info.IsDir() || !info.Mode().IsRegular() {
+		return port.BoundedReadResult{}
+	}
+	sz := info.Size()
+	if sz < 0 {
+		return port.BoundedReadResult{}
+	}
+	if sz > maxBytes {
+		return port.BoundedReadResult{Oversized: true}
+	}
+
+	c.hookMu.RLock()
+	afterStat := c.testAfterReadBoundedStatHook
+	afterFull := c.testAfterReadBoundedFullHook
+	c.hookMu.RUnlock()
+	if afterStat != nil {
+		afterStat(path)
+	}
+
+	buf := make([]byte, sz)
+	allocBytes := int64(cap(buf))
+	n, rErr := io.ReadFull(f, buf)
+	bytesRead := int64(n)
+	if rErr != nil {
+		return port.BoundedReadResult{
+			BytesRead:  bytesRead,
+			AllocBytes: allocBytes,
+			Found:      false,
+		}
+	}
+
+	if afterFull != nil {
+		afterFull(path)
+	}
+
+	var sentinel [1]byte
+	sn, _ := f.Read(sentinel[:])
+	bytesRead += int64(sn)
+	if sn > 0 {
+		return port.BoundedReadResult{
+			BytesRead:  bytesRead,
+			AllocBytes: allocBytes,
+			Found:      false,
+			Oversized:  true,
+		}
+	}
+
+	return port.BoundedReadResult{
+		Data:       buf,
+		ModTime:    info.ModTime(),
+		BytesRead:  bytesRead,
+		AllocBytes: allocBytes,
+		Found:      true,
+	}
 }
 
 // WriteAtomic writes data atomically with 0600 permissions inside a 0700 bucket directory.
@@ -145,6 +240,13 @@ func (h *lockedEntryCacheStore) Read(bucket, key string) ([]byte, time.Time, boo
 		return nil, time.Time{}, false
 	}
 	return h.parent.Read(bucket, key)
+}
+
+func (h *lockedEntryCacheStore) ReadBounded(bucket, key string, maxBytes int64) port.BoundedReadResult {
+	if h == nil || h.parent == nil {
+		return port.BoundedReadResult{}
+	}
+	return h.parent.ReadBounded(bucket, key, maxBytes)
 }
 
 func (h *lockedEntryCacheStore) WriteAtomic(bucket, key string, data []byte) error {
@@ -259,7 +361,7 @@ func (c *FileCache) pruneOlderThanLocked(maxAge time.Duration) error {
 					if hook := c.getBeforePruneEntryLockHook(); hook != nil {
 						hook(bucket, name)
 					}
-					if bucket == "transcript" {
+					if bucket == "transcript" || bucket == "agydb" {
 						fullPath := filepath.Join(bucketDir, name)
 						mu := stripeMutex(&c.locks, fullPath)
 						mu.Lock()
@@ -338,6 +440,8 @@ func writeAtomic0600(path string, data []byte) error {
 }
 
 var (
-	_ port.CacheStore       = (*FileCache)(nil)
-	_ port.LockedCacheStore = (*FileCache)(nil)
+	_ port.CacheStore        = (*FileCache)(nil)
+	_ port.LockedCacheStore  = (*FileCache)(nil)
+	_ port.BoundedCacheStore = (*FileCache)(nil)
+	_ port.BoundedCacheStore = (*lockedEntryCacheStore)(nil)
 )

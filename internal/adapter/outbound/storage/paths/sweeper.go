@@ -21,7 +21,7 @@ const (
 	pendingUnknownLeaseSec = 60
 )
 
-var managedCacheBuckets = []string{"git", "transcript", "workspace", "sysmem", "custom"}
+var managedCacheBuckets = []string{"git", "transcript", "workspace", "sysmem", "custom", "agydb"}
 
 var reSweepWireStateLock = regexp.MustCompile(`^(claude|agy|pi|codex)(\.json)?\.lock$`)
 

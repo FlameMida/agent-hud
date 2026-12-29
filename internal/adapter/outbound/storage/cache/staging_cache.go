@@ -56,6 +56,38 @@ func (s *StagingCacheStore) Read(bucket, key string) ([]byte, time.Time, bool) {
 	return s.base.Read(bucket, key)
 }
 
+// ReadBounded checks staged entries first with pre-copy maxBytes enforcement, then delegates
+// to an underlying port.BoundedCacheStore (failing closed if base is not bounded).
+func (s *StagingCacheStore) ReadBounded(bucket, key string, maxBytes int64) port.BoundedReadResult {
+	if s == nil || maxBytes <= 0 {
+		return port.BoundedReadResult{}
+	}
+	k := stagingKey{bucket: bucket, key: key}
+	s.mu.RLock()
+	if ent, ok := s.staged[k]; ok {
+		if int64(len(ent.data)) > maxBytes {
+			s.mu.RUnlock()
+			return port.BoundedReadResult{Oversized: true}
+		}
+		cp := make([]byte, len(ent.data))
+		copy(cp, ent.data)
+		mt := ent.modTime
+		s.mu.RUnlock()
+		return port.BoundedReadResult{
+			Data:       cp,
+			ModTime:    mt,
+			BytesRead:  int64(len(cp)),
+			AllocBytes: int64(cap(cp)),
+			Found:      true,
+		}
+	}
+	s.mu.RUnlock()
+	if bs, ok := s.base.(port.BoundedCacheStore); ok {
+		return bs.ReadBounded(bucket, key, maxBytes)
+	}
+	return port.BoundedReadResult{}
+}
+
 // WriteAtomic buffers a defensive copy of data in memory with zero disk side effects.
 func (s *StagingCacheStore) WriteAtomic(bucket, key string, data []byte) error {
 	if s == nil {
@@ -174,6 +206,17 @@ func (r *ReadOnlyCacheStore) Read(bucket, key string) ([]byte, time.Time, bool) 
 	return r.base.Read(bucket, key)
 }
 
+// ReadBounded delegates directly to an underlying port.BoundedCacheStore (failing closed otherwise).
+func (r *ReadOnlyCacheStore) ReadBounded(bucket, key string, maxBytes int64) port.BoundedReadResult {
+	if r == nil || r.base == nil || maxBytes <= 0 {
+		return port.BoundedReadResult{}
+	}
+	if bs, ok := r.base.(port.BoundedCacheStore); ok {
+		return bs.ReadBounded(bucket, key, maxBytes)
+	}
+	return port.BoundedReadResult{}
+}
+
 // WriteAtomic is a strict no-op returning nil with zero disk writes or .last-prune mutations.
 func (r *ReadOnlyCacheStore) WriteAtomic(string, string, []byte) error {
 	return nil
@@ -192,5 +235,7 @@ func (r *ReadOnlyCacheStore) IsReadOnly() bool {
 var (
 	_ port.StagingCacheStore            = (*StagingCacheStore)(nil)
 	_ port.ConditionalStagingCacheStore = (*StagingCacheStore)(nil)
+	_ port.BoundedCacheStore            = (*StagingCacheStore)(nil)
 	_ port.ReadOnlyCacheStore           = (*ReadOnlyCacheStore)(nil)
+	_ port.BoundedCacheStore            = (*ReadOnlyCacheStore)(nil)
 )

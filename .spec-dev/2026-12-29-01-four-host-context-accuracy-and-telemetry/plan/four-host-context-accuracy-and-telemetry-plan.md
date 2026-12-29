@@ -241,7 +241,7 @@
   - `FileCache`/`lockedEntryCacheStore`/`StagingCacheStore`/`ReadOnlyCacheStore` 实现 `port.BoundedCacheStore`
   - `file_cache.go` 与 `paths/sweeper.go` 的 `"agydb"` 受管白名单与锁控剪枝
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
 
   1. `internal/adapter/outbound/collector/agydb/collector_test.go`：
      - `TestAgyDBCollectorIndependentFixturesOrchestratorBreakdownAndRowVsDBFailure`：加载 `testdata/` 独立二进制夹具写入真实 `sqlite3` DB，断言 `PlannerLimit==512_000, ExecutorLimit==480_000, CtxUsed==200_000, ProviderInputTokens==225_000, CumulativeReasoning==500, TokenBreakdown.Tools==18_000, TokenBreakdown.MCP==12_000, HasMeasuredThroughput==true, HasMeasuredTTFT==true, MeasuredTTFTMs==800, Speed.CurrentTokSec==300`；分别验证：(i) 追加单条损坏/超 `16 MiB`（使主库总大小 `> 16 MiB`）或空 `ChatModel` 的更大 `idx` 尾行经 `EqualForScanConsistency` 成功完成扫描并回退至更早可用行（`Available==true`）；(ii) 非空 `gen_metadata` 表全部行均损坏升级为库级失败（`Available==false, DBReadFailed==true`）；(iii) 损坏 `<= 16 MiB` `CHECKPOINT` 载荷回退字节长度估算且不中止全库，超 `16 MiB` `CHECKPOINT` 载荷跳过；(iv) 结构损坏或耗尽 `OperationBudget` 触发库级降级；
@@ -250,25 +250,25 @@
      - `FuzzProtoDecoder`：确保非法字段号/截断 fixed32/64/重复消息合并/负 `Duration`/超 `OperationBudget` 零 panic。
   2. `internal/adapter/outbound/storage/cache/file_cache_prune_lock_test.go`：`TestFileCachePruneAgyDBHoldsEntryLock` 与 `TestBoundedCacheStoreRejectsOversizedAndNearlyExhaustedBudgetBeforeAllocation`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`go test -race -v ./internal/adapter/outbound/collector/agydb -run TestAgyDBCollector && go test -race -v ./internal/adapter/outbound/storage/cache -run 'TestFileCachePruneAgyDB|TestBoundedCacheStore'`
   预期：编译/断言失败。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   完成 `file_cache.go`、`staging_cache.go`（`StagingCacheStore` 与 `ReadOnlyCacheStore` 双包装器 `ReadBounded`）、`sweeper.go` 更新、`testdata/` 独立夹具、`proto_decoder.go` 与 `collector.go`（含全部 6 个接口编译期断言，包含 `port.ScopedBudgetCollector`）。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`go test -race -v ./internal/adapter/outbound/collector/agydb ./internal/adapter/outbound/storage/cache ./internal/adapter/outbound/storage/paths && go vet ./... && go test ./internal -run TestASTArchitectureBoundaries`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T04): add Agy protobuf decoder, independent fixtures, staged-lock agydb collector, and managed bucket"`
 
-红转绿记录：
+红转绿记录：先行红绿——红：`agydb` 采集器与 `cache.ReadBounded` 编译失败；绿：3 包 220 项测试 + `go vet ./...` + `TestASTArchitectureBoundaries` 全绿。
 
 ---
 
