@@ -337,7 +337,17 @@ func (s *JSONSettingsStore) InspectHostDependencies(host string) (port.HostDepen
 	if wsErr != nil {
 		appendErr(fmt.Sprintf("read wire-state: %v", wsErr))
 	} else {
-		_, snap.SkillStatus, _ = s.classifySkillReadOnly(h, rec, hasRec)
+		wsForSkill := rec
+		hasWSForSkill := hasRec && snap.ResolvedSettingsTarget != "" && wireStateMatchesTarget(rec, hasRec, snap.ResolvedSettingsTarget)
+		if hasWSForSkill && h == "agy" && snap.ResolvedHooksTarget != "" && strings.TrimSpace(rec.HooksPath) != "" {
+			if verifyWireStateTargetAttribution("agy", rec, snap.ResolvedSettingsTarget, snap.ResolvedHooksTarget) != nil {
+				hasWSForSkill = false
+			}
+		}
+		if !hasWSForSkill {
+			wsForSkill = WireStateRecord{}
+		}
+		_, snap.SkillStatus, _ = s.classifySkillReadOnly(h, wsForSkill, hasWSForSkill)
 		if snap.SkillPath != "" && (snap.SkillStatus == "installed_managed" || snap.SkillStatus == "outdated_managed") {
 			snap.ActiveArtifacts = append(snap.ActiveArtifacts, snap.SkillPath)
 		}
@@ -364,16 +374,16 @@ func (s *JSONSettingsStore) InspectHostDependencies(host string) (port.HostDepen
 
 	switch h {
 	case "claude", "agy":
-		if _, bErr := os.Stat(s.backupPath(h)); bErr == nil {
+		if _, bErr := os.Lstat(s.backupPath(h)); bErr == nil {
 			snap.BackupAvailable = true
 		}
 		if h == "agy" {
-			if _, bErr := os.Stat(s.agyHooksBackupPath()); bErr == nil {
+			if _, bErr := os.Lstat(s.agyHooksBackupPath()); bErr == nil {
 				snap.BackupAvailable = true
 			}
 		}
 		if snap.ResolvedSettingsTarget != "" {
-			raw, rErr := os.ReadFile(snap.ResolvedSettingsTarget)
+			raw, rErr := readConfigFileBounded(snap.ResolvedSettingsTarget, true)
 			if rErr == nil && len(strings.TrimSpace(string(raw))) > 0 {
 				doc, pErr := parseSettingsObject(raw)
 				if pErr != nil {
@@ -405,7 +415,7 @@ func (s *JSONSettingsStore) InspectHostDependencies(host string) (port.HostDepen
 			}
 		}
 		if h == "agy" && snap.ResolvedHooksTarget != "" {
-			raw, rErr := os.ReadFile(snap.ResolvedHooksTarget)
+			raw, rErr := readConfigFileBounded(snap.ResolvedHooksTarget, true)
 			if rErr == nil && len(strings.TrimSpace(string(raw))) > 0 {
 				doc, pErr := parseSettingsObject(raw)
 				if pErr != nil {
@@ -426,11 +436,11 @@ func (s *JSONSettingsStore) InspectHostDependencies(host string) (port.HostDepen
 		}
 
 	case "codex":
-		if _, bErr := os.Stat(s.codexBackupPath()); bErr == nil {
+		if _, bErr := os.Lstat(s.codexBackupPath()); bErr == nil {
 			snap.BackupAvailable = true
 		}
 		if snap.ResolvedSettingsTarget != "" {
-			raw, rErr := os.ReadFile(snap.ResolvedSettingsTarget)
+			raw, rErr := readConfigFileBounded(snap.ResolvedSettingsTarget, true)
 			if rErr == nil && len(strings.TrimSpace(string(raw))) > 0 {
 				parsed, pErr := analyzeCodexTOML(string(raw))
 				if pErr != nil {
@@ -462,20 +472,25 @@ func (s *JSONSettingsStore) InspectHostDependencies(host string) (port.HostDepen
 		}
 
 	case "pi":
+		piRecordedSource := ""
 		piRec, hasPiRec, prErr := s.readPiWireRecordFull()
 		if prErr != nil {
+			snap.BackupAvailable = true
 			appendErr(fmt.Sprintf("read pi wire record: %v", prErr))
 		} else if hasPiRec {
 			snap.BackupAvailable = true
-			snap.PiRestoreAction = piRec.Action
-			if piRec.Action == "replaced_source" {
-				for _, orig := range piRec.OriginalEntries {
-					snap.PendingRestoreDigests = append(snap.PendingRestoreDigests, piEntryDigest(orig.Raw))
+			if snap.ResolvedSettingsTarget != "" && verifyBackupTargetAttribution(s.piWireRecordPath(), piRec.SettingsPath, snap.ResolvedSettingsTarget) == nil {
+				piRecordedSource = piRec.Source
+				snap.PiRestoreAction = piRec.Action
+				if piRec.Action == "replaced_source" {
+					for _, orig := range piRec.OriginalEntries {
+						snap.PendingRestoreDigests = append(snap.PendingRestoreDigests, piEntryDigest(orig.Raw))
+					}
 				}
 			}
 		}
 		if snap.ResolvedSettingsTarget != "" {
-			raw, rErr := os.ReadFile(snap.ResolvedSettingsTarget)
+			raw, rErr := readConfigFileBounded(snap.ResolvedSettingsTarget, true)
 			if rErr == nil && len(strings.TrimSpace(string(raw))) > 0 {
 				doc, pErr := parseSettingsObject(raw)
 				if pErr != nil {
@@ -494,7 +509,11 @@ func (s *JSONSettingsStore) InspectHostDependencies(host string) (port.HostDepen
 						}
 						for _, entry := range pkgs {
 							snap.ObservedPackageDigests = append(snap.ObservedPackageDigests, piEntryDigest(entry))
-							matched, _, src := matchAgentHUDPiEntry(entry, settingsDir, home, piRec.Source, managedDir)
+							matched, _, src, mErr := matchAgentHUDPiEntry(entry, settingsDir, home, piRecordedSource, managedDir)
+							if mErr != nil {
+								appendErr(fmt.Sprintf("inspect pi package %q: %v", src, mErr))
+								continue
+							}
 							if !matched {
 								continue
 							}
@@ -751,6 +770,7 @@ func (s *JSONSettingsStore) UnwireForUninstall(host string, opts port.HostUninst
 }
 
 // FinalizeHostUninstall removes deferred host backup artifacts (e.g. pi-wire.json) once the uninstall journal completes.
+// Runs under caller-held L1a DataExclusiveLease without acquiring host asset locks, verifying target attribution first.
 func (s *JSONSettingsStore) FinalizeHostUninstall(host string, lease port.DataExclusiveLease) error {
 	if err := s.validateDataLease(lease); err != nil {
 		return err
@@ -763,18 +783,27 @@ func (s *JSONSettingsStore) FinalizeHostUninstall(host string, lease port.DataEx
 	if strings.TrimSpace(p) == "" {
 		return nil
 	}
-	fi, lErr := os.Lstat(p)
-	if lErr != nil {
-		if errors.Is(lErr, os.ErrNotExist) {
+	raw, rErr := readBackupFileBounded(p)
+	if rErr != nil {
+		if errors.Is(rErr, os.ErrNotExist) {
 			return nil
 		}
-		return lErr
+		return rErr
 	}
-	if fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing to remove symlink backup %q", p)
+	var piRec piWireRecord
+	if uErr := json.Unmarshal(raw, &piRec); uErr != nil {
+		return fmt.Errorf("corrupt backup %s (%w); preserving untouched — resolve manually", p, uErr)
 	}
-	if !fi.Mode().IsRegular() {
-		return fmt.Errorf("refusing to remove non-regular backup %q", p)
+	sp, spErr := s.piSettingsPath()
+	if spErr != nil {
+		return fmt.Errorf("resolve pi settings path for backup attribution: %w", spErr)
+	}
+	realTarget, rtErr := paths.ResolveCanonicalTarget(sp)
+	if rtErr != nil {
+		return fmt.Errorf("resolve canonical pi settings target for backup attribution: %w", rtErr)
+	}
+	if attrErr := verifyBackupTargetAttribution(p, piRec.SettingsPath, realTarget); attrErr != nil {
+		return attrErr
 	}
 	canonParent, err := paths.ResolveCanonicalTarget(filepath.Dir(p))
 	if err != nil {

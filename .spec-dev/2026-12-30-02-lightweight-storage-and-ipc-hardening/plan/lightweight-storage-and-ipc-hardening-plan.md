@@ -258,7 +258,7 @@
 - 消费：`paths.ReadBoundedRegularFile`、`paths.ReadBoundedRegularFileInRoot`、`paths.BoundedReadOptions`、`paths.MaxConfigFileBytes`、`paths.MaxStateFileBytes`
 - 产出：`paths.CleanManifestResult`、`paths.CleanManifestOwnedDirDetailed`、`mergeWireStateUnlocked`、`removeWireStateUnlocked`、`scanPiPackagePrevCandidates`、`verifyManagedPiPackageSelfConsistent`、`cleanupPrevPiPackageDir() error`、`isAgentHUDPackageDir(dir string) (bool, error)`、带目标归属校验的 4 类备份与 `FinalizeHostUninstall`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `paths/uninstall_cleaner_test.go`：`TestCleanManifestOwnedDirDetailedSeparatesUnlistedModifiedAndReadErrors`（分别构造未列用户文件、摘要失配受管文件、超 `1 MiB` manifest、超 `4 MiB` 或不可读清单资产，验证错误返回且绝不误删失败项）。
   - `settings/pi_settings_test.go`、`codex_settings_test.go`、`skill_and_uninstall_test.go`：
     - `TestConcurrentCrossTargetFirstWireRollbackAndLockOrderSafety`（Pi 内嵌包与 Codex 异目标并发首次接线+回滚，普通 `wire` 与 `unwire` 交错并发验证缺失判定在宿主锁内完成、不遗漏新备份亦不绕过叶锁，以及 Claude/Agy/Codex 并发 `EnsureManagedSkillForUpdate`/`syncManagedSkill` 与普通 `unwire` 无锁序环，加“无备份无 `wire-state` 但宿主存在自有 `statusLine`/Claude hooks 时仍成功移除且不建空 `wire-state/` 目录”断言）。
@@ -267,21 +267,21 @@
     - `TestEnsureEmbeddedPiPackage7StateRecoveryAndUpdateAntiDowngrade`（多 `.prev*` 拒选；唯一合法旧版本 `.prev-1700000000` 在两入口均恢复再升级；唯一高于目标版本候选分别验证：① `EnsureManagedPiPackageForUpdate` 锁内恢复后返 `PostApplyAction{Status: "skipped", Message: "newer_version_preserved"}` 不降级，② `EnsureEmbeddedPiPackage` 恢复后对齐当前内嵌包返回 `updated=true` 且最终 manifest 与逐文件摘要匹配当前内嵌包；同版本内容不同自洽候选恢复后升级 `updated=true` 而与当前内嵌完全一致的同版本 `.prev` 保 `updated=false`；缺失 manifest 拒绝；活动目录存在时优先保现有完整/修复路径；激活+回滚双错同时返回；`cleanupPrevPiPackageDir` 遇读错返错不误删）。
   - `cli/uninstall_cli_test.go`：拆分既有第 323–345 行 Codex 测试为 `TestUninstallCodexBackupAttributionMatchedAndLegacyRejected`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/outbound/storage/paths ./internal/adapter/outbound/storage/settings ./internal/adapter/inbound/cli -run "TestCleanManifestOwnedDirDetailed|TestConcurrentCrossTarget|TestCrossTargetUnwireHooksSkill|TestEnsureEmbeddedPiPackage7State|TestUninstallCodexBackupAttribution"`
   预期：编译或断言失败。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 按 Spec 关键决策第 4 节与权威接口表完成 `paths/manifest_leaf.go` 与 `settings/` 全部改动。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：同步骤 2 测试命令 + `CGO_ENABLED=1 go test -race -count=1 ./internal/adapter/outbound/storage/settings` + `CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/inbound/cli -run "TestUninstall|TestUninstallCodexBackupAttribution"` + `CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test -count=1 ./internal -run TestASTArchitectureBoundaries`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T05): enforce full acyclic host lock order, bounded manifest cleaner, backup attribution, and pi 7-state recovery"`
 
-红转绿记录：[执行时填写]
+红转绿记录：先行红绿。红态：`paths`/`settings` 缺失 T05 新符号编译失败，`cli` `TestUninstallCodexBackupAttributionMatchedAndLegacyRejected/legacy_unattributed_backup_rejected_fail_closed` 断言失败（`legacy unattributed codex backup MUST fail closed, got exit 0`）；最小实现后目标测试 25/25（`-race` 与 `CGO_ENABLED=0`）、`settings` 全包 86/86（`-race`）、`cli` `TestUninstall*` 11/11（`-race`）、`go vet ./...`、`TestASTArchitectureBoundaries` 全部通过。
 
 ---
 
@@ -331,6 +331,7 @@
 - **偏差**：
   - T02 小偏差（已获批契约对齐）：① `pricing/catalog_store_test.go:32` 原测试断言 L2 EX 锁下 `CatalogStore.Save` 静默返回 `nil`，按 Spec 与 T02 已获批契约更新为断言返回 `port.ErrUninstallInProgress`；② `internal/app/render_service.go:1931` 增补热路径过滤 `port.ErrUninstallInProgress`，确保 `QuotaSnapshotStore.SaveArbitrated` 对显式同步返 `ErrUninstallInProgress` 的同时保留热路径 0ms 降级不污染 daemon 持久化错误计数。
   - T03 小偏差（已获批契约对齐）：① `paths/socket_test.go:22` 原短 `XDG_RUNTIME_DIR` 断言按方案 B 契约更新为 `/run/user/1000/agent-hud/d-<hash[:12]>.sock`；② `daemon/server_test.go:37` `newTestDaemonEnv` 将测试 `cacheDir` 置入 `sockDir` 内使 `d.sock` 满足缓存目录隔离语义；③ `daemon/shutdown_test.go:494` `startFakeAckListener` 注入匹配 `CacheDirHash` 保留 `waitForDaemonExit` 测试覆盖意图；④ `adapters/pi/__tests__/{t05_pi_v2_migration_and_capability,phase2_telemetry_branch}.test.ts` 按 T03 计划为既有 mock daemon 夹具注入匹配 `cacheDirHash`。
+  - T05 小偏差（计划内契约对齐与测试文件落点）：① 按 T05 计划为 `cli/uninstall_cli_test.go:323` 原 Codex 双字段消费夹具补充 `settingsPath: canonCodexCfg` 并新增 `TestUninstallCodexBackupAttributionMatchedAndLegacyRejected` 拆分覆盖绑定成功与无归属旧备份拒删；② `paths` 与 `settings` 新增测试独立建文件（`paths/manifest_leaf_test.go`、`settings/t05_hardening_test.go`、`settings/pi_extract_t05_test.go`），测试函数名与全部覆盖点完全一致。
 - **任务外发现**：无
 - **Requirement 对账**：[全部任务完成后填写]
 - **交付方式**：[收尾询问门后填写]

@@ -231,39 +231,96 @@ func IsSafeManifestRelPath(rel string) bool {
 	return clean == rel
 }
 
+// CleanManifestResult classifies every path processed by CleanManifestOwnedDirDetailed.
+type CleanManifestResult struct {
+	Removed           []string
+	PreservedUnlisted []string
+	PreservedModified []string
+	FailedPaths       []string
+}
+
+func manifestAssetMaxBytes(rel string) int64 {
+	if path.Base(rel) == "SKILL.md" {
+		return MaxStateFileBytes
+	}
+	return MaxConfigFileBytes
+}
+
 // CleanManifestOwnedDir deletes only regular files inside dir that are listed in .manifest.json
 // with matching SHA-256 digests (plus .manifest.json once every listed entry is verified/removed),
 // then removes empty subdirectories bottom-up and removes dir itself only if completely empty.
-// Unlisted, symlinked, or modified files are preserved untouched and never removed.
+// Unlisted, symlinked, modified, or unreadable/oversized files are preserved untouched and never removed.
 func CleanManifestOwnedDir(dir string) (removed, preserved []string, err error) {
+	res, err := CleanManifestOwnedDirDetailed(dir)
+	seen := make(map[string]struct{}, len(res.PreservedUnlisted)+len(res.PreservedModified)+len(res.FailedPaths))
+	for _, list := range [][]string{res.PreservedUnlisted, res.PreservedModified, res.FailedPaths} {
+		for _, p := range list {
+			if _, ok := seen[p]; !ok {
+				seen[p] = struct{}{}
+				preserved = append(preserved, p)
+			}
+		}
+	}
+	sort.Strings(preserved)
+	return res.Removed, preserved, err
+}
+
+// CleanManifestOwnedDirDetailed cleans manifest-verified files inside dir using an identity-pinned
+// os.Root and strict bounded reads, separating unlisted user files, confirmed digest-mismatched
+// managed files, and read/size/symlink/remove failures without ever deleting failed paths.
+func CleanManifestOwnedDirDetailed(dir string) (CleanManifestResult, error) {
+	var res CleanManifestResult
 	if strings.TrimSpace(dir) == "" {
-		return nil, nil, nil
+		return res, nil
 	}
 	fi, statErr := os.Lstat(dir)
 	if statErr != nil {
 		if errors.Is(statErr, os.ErrNotExist) {
-			return nil, nil, nil
+			return res, nil
 		}
-		return nil, nil, statErr
+		return res, statErr
 	}
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-		return nil, []string{dir}, fmt.Errorf("refusing to clean non-directory or symlink %q", dir)
+		res.FailedPaths = []string{dir}
+		return res, fmt.Errorf("refusing to clean non-directory or symlink %q", dir)
 	}
 
 	root, openErr := OpenPinnedRoot(dir)
 	if openErr != nil {
-		return nil, nil, openErr
+		res.FailedPaths = []string{dir}
+		return res, openErr
 	}
 
-	manifestInfo, mStatErr := root.Lstat(piPackageManifestFile)
+	var firstErr error
+	recordErr := func(e error) {
+		if e != nil {
+			firstErr = errors.Join(firstErr, e)
+		}
+	}
+
+	manifestFullPath := filepath.Join(dir, piPackageManifestFile)
 	manifestValid := false
 	var manifest packageManifest
-	if mStatErr == nil && manifestInfo.Mode()&os.ModeSymlink == 0 && manifestInfo.Mode().IsRegular() {
-		if raw, rErr := root.ReadFile(piPackageManifestFile); rErr == nil {
-			if json.Unmarshal(raw, &manifest) == nil && manifest.Files != nil {
-				manifestValid = true
+
+	rawManifest, mReadErr := ReadBoundedRegularFileInRoot(root, piPackageManifestFile, BoundedReadOptions{
+		MaxBytes:       MaxStateFileBytes,
+		StrictSnapshot: true,
+		RejectSymlink:  true,
+	})
+	if mReadErr == nil {
+		if uErr := json.Unmarshal(rawManifest, &manifest); uErr != nil || manifest.Files == nil {
+			res.FailedPaths = append(res.FailedPaths, manifestFullPath)
+			if uErr != nil {
+				recordErr(fmt.Errorf("parse %s: %w", piPackageManifestFile, uErr))
+			} else {
+				recordErr(fmt.Errorf("parse %s: missing files map", piPackageManifestFile))
 			}
+		} else {
+			manifestValid = true
 		}
+	} else if !errors.Is(mReadErr, os.ErrNotExist) {
+		res.FailedPaths = append(res.FailedPaths, manifestFullPath)
+		recordErr(fmt.Errorf("read %s: %w", piPackageManifestFile, mReadErr))
 	}
 
 	if manifestValid {
@@ -278,65 +335,69 @@ func CleanManifestOwnedDir(dir string) (removed, preserved []string, err error) 
 			wantSHA := strings.ToLower(strings.TrimSpace(manifest.Files[rel]))
 			if !IsSafeManifestRelPath(rel) || len(wantSHA) != 64 {
 				allManifestHandled = false
+				recordErr(fmt.Errorf("invalid manifest entry %q", rel))
 				continue
 			}
 			fullPath := filepath.Join(dir, filepath.FromSlash(rel))
-			efi, eErr := root.Lstat(rel)
-			if eErr != nil {
-				if errors.Is(eErr, os.ErrNotExist) {
+			data, rErr := ReadBoundedRegularFileInRoot(root, rel, BoundedReadOptions{
+				MaxBytes:       manifestAssetMaxBytes(rel),
+				StrictSnapshot: true,
+				RejectSymlink:  true,
+			})
+			if rErr != nil {
+				if errors.Is(rErr, os.ErrNotExist) {
 					continue
 				}
 				allManifestHandled = false
-				preserved = append(preserved, fullPath)
-				continue
-			}
-			if efi.Mode()&os.ModeSymlink != 0 || !efi.Mode().IsRegular() {
-				allManifestHandled = false
-				preserved = append(preserved, fullPath)
-				continue
-			}
-			data, rErr := root.ReadFile(rel)
-			if rErr != nil {
-				allManifestHandled = false
-				preserved = append(preserved, fullPath)
+				res.FailedPaths = append(res.FailedPaths, fullPath)
+				recordErr(fmt.Errorf("verify %s: %w", rel, rErr))
 				continue
 			}
 			sum := sha256.Sum256(data)
 			if hex.EncodeToString(sum[:]) != wantSHA {
 				allManifestHandled = false
-				preserved = append(preserved, fullPath)
+				res.PreservedModified = append(res.PreservedModified, fullPath)
 				continue
 			}
 			if rmErr := root.Remove(rel); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 				allManifestHandled = false
-				preserved = append(preserved, fullPath)
-				if err == nil {
-					err = rmErr
-				}
+				res.FailedPaths = append(res.FailedPaths, fullPath)
+				recordErr(rmErr)
 				continue
 			}
-			removed = append(removed, fullPath)
+			res.Removed = append(res.Removed, fullPath)
 		}
 
 		if allManifestHandled {
 			if rmErr := root.Remove(piPackageManifestFile); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-				if err == nil {
-					err = rmErr
-				}
+				res.FailedPaths = append(res.FailedPaths, manifestFullPath)
+				recordErr(rmErr)
 			} else {
-				removed = append(removed, filepath.Join(dir, piPackageManifestFile))
+				res.Removed = append(res.Removed, manifestFullPath)
 			}
 		}
 	}
 
-	// Collect remaining subdirectories and unlisted/preserved entries via pinned root FS.
+	// Collect remaining subdirectories and unlisted entries via pinned root FS.
 	var dirs []string
-	seenPreserved := make(map[string]struct{}, len(preserved))
-	for _, p := range preserved {
-		seenPreserved[p] = struct{}{}
+	classified := make(map[string]struct{}, len(res.PreservedModified)+len(res.FailedPaths))
+	for _, p := range res.PreservedModified {
+		classified[p] = struct{}{}
+	}
+	for _, p := range res.FailedPaths {
+		classified[p] = struct{}{}
 	}
 	_ = fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil || p == "." {
+		if walkErr != nil {
+			full := filepath.Join(dir, filepath.FromSlash(p))
+			if _, ok := classified[full]; !ok {
+				classified[full] = struct{}{}
+				res.FailedPaths = append(res.FailedPaths, full)
+			}
+			recordErr(walkErr)
+			return nil
+		}
+		if p == "." {
 			return nil
 		}
 		if d.IsDir() {
@@ -344,9 +405,9 @@ func CleanManifestOwnedDir(dir string) (removed, preserved []string, err error) 
 			return nil
 		}
 		full := filepath.Join(dir, filepath.FromSlash(p))
-		if _, ok := seenPreserved[full]; !ok {
-			seenPreserved[full] = struct{}{}
-			preserved = append(preserved, full)
+		if _, ok := classified[full]; !ok {
+			classified[full] = struct{}{}
+			res.PreservedUnlisted = append(res.PreservedUnlisted, full)
 		}
 		return nil
 	})
@@ -370,16 +431,17 @@ func CleanManifestOwnedDir(dir string) (removed, preserved []string, err error) 
 	isEmpty := rdErr == nil && len(remEntries) == 0
 	_ = root.Close()
 
-	// Remove the directory itself only when confirmed empty (os.Remove never deletes non-empty dirs).
-	if isEmpty {
-		if rmErr := os.Remove(dir); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) && err == nil {
-			// Ignore race where another file was concurrently added (os.Remove keeps non-empty dir).
+	// Remove the directory itself only when confirmed empty and no read/verify failures occurred.
+	if isEmpty && len(res.FailedPaths) == 0 {
+		if rmErr := os.Remove(dir); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 			if cur, cErr := os.ReadDir(dir); cErr == nil && len(cur) == 0 {
-				err = rmErr
+				recordErr(rmErr)
 			}
 		}
 	}
-	sort.Strings(removed)
-	sort.Strings(preserved)
-	return removed, preserved, err
+	sort.Strings(res.Removed)
+	sort.Strings(res.PreservedUnlisted)
+	sort.Strings(res.PreservedModified)
+	sort.Strings(res.FailedPaths)
+	return res, firstErr
 }

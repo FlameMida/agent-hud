@@ -321,8 +321,10 @@ command = %q
 args = ["mcp"]
 `, stableBin), 0o600)
 	codexBkPath := filepath.Join(paths.DataDir(env), "backups", "codex-statusline.json")
+	canonCodexCfg, _ := paths.ResolveCanonicalTarget(codexCfg)
 	codexBk, _ := json.Marshal(map[string]any{
 		"host":                "codex",
+		"settingsPath":        canonCodexCfg,
 		"backedUpAt":          "2026-12-15T00:00:00Z",
 		"hadPrevious":         true,
 		"previousProviderRaw": `"default"`,
@@ -1748,4 +1750,82 @@ func TestLegacyRuntimeSocketJournalDriftEmitsManualResumeHint(t *testing.T) {
 	if !strings.Contains(out, "resume_target_drift") || !strings.Contains(out, "AGENT_HUD_SOCKET=") {
 		t.Fatalf("expected resume_target_drift with AGENT_HUD_SOCKET manual resume hint, got %s", out)
 	}
+}
+
+func TestUninstallCodexBackupAttributionMatchedAndLegacyRejected(t *testing.T) {
+	// 1. Matched settingsPath attribution succeeds and consumes/preserves dual fields cleanly.
+	t.Run("matched_settings_path_succeeds", func(t *testing.T) {
+		env, _ := uninstallTestEnv(t)
+		stableBin := uInstallManagedBinary(t, env, "bin-v2")
+		codexCfg := filepath.Join(env["CODEX_HOME"], "config.toml")
+		uWriteFile(t, codexCfg, fmt.Sprintf(`[features]
+tui_extensions_statusline = true
+
+[tui]
+status_line_provider = "foreign-provider"
+
+[mcp_servers.agent-hud]
+command = %q
+args = ["mcp"]
+`, stableBin), 0o600)
+		canonCodexCfg, _ := paths.ResolveCanonicalTarget(codexCfg)
+		codexBkPath := filepath.Join(paths.DataDir(env), "backups", "codex-statusline.json")
+		codexBk, _ := json.Marshal(map[string]any{
+			"host":                "codex",
+			"settingsPath":        canonCodexCfg,
+			"backedUpAt":          "2026-12-15T00:00:00Z",
+			"hadPrevious":         true,
+			"previousProviderRaw": `"default"`,
+			"providerPending":     true,
+			"mcpPending":          true,
+			"featurePrevious":     "false",
+		})
+		uWriteFile(t, codexBkPath, string(codexBk), 0o600)
+
+		runner := newUninstallTestRunner(env)
+		code, stdout, stderr := uRunCLI(runner, env, "uninstall", "--apply", "--hosts", "codex", "--json")
+		if code != 0 {
+			t.Fatalf("matched codex uninstall exit=%d want 0 (stdout=%s stderr=%s)", code, stdout, stderr)
+		}
+		gotCfg, _ := os.ReadFile(codexCfg)
+		if strings.Contains(string(gotCfg), "[mcp_servers.agent-hud]") {
+			t.Fatalf("owned MCP should have been removed: %s", string(gotCfg))
+		}
+		if gotBk, err := os.ReadFile(codexBkPath); err != nil || !strings.Contains(string(gotBk), "previousProviderRaw") {
+			t.Fatalf("unconsumed provider backup must remain: err=%v body=%s", err, string(gotBk))
+		}
+	})
+
+	// 2. Legacy unattributed codex backup (missing settingsPath) MUST fail closed and preserve backup & config.toml untouched!
+	t.Run("legacy_unattributed_backup_rejected_fail_closed", func(t *testing.T) {
+		env, _ := uninstallTestEnv(t)
+		stableBin := uInstallManagedBinary(t, env, "bin-v2")
+		codexCfg := filepath.Join(env["CODEX_HOME"], "config.toml")
+		origCfg := fmt.Sprintf(`[features]
+tui_extensions_statusline = true
+
+[tui]
+status_line_provider = "foreign-provider"
+
+[mcp_servers.agent-hud]
+command = %q
+args = ["mcp"]
+`, stableBin)
+		uWriteFile(t, codexCfg, origCfg, 0o600)
+		codexBkPath := filepath.Join(paths.DataDir(env), "backups", "codex-statusline.json")
+		origBk := `{"host":"codex","backedUpAt":"2026-12-15T00:00:00Z","hadPrevious":true,"previousProviderRaw":"\"default\"","providerPending":true,"mcpPending":true,"featurePrevious":"false"}`
+		uWriteFile(t, codexBkPath, origBk, 0o600)
+
+		runner := newUninstallTestRunner(env)
+		code, stdout, stderr := uRunCLI(runner, env, "uninstall", "--apply", "--hosts", "codex", "--json")
+		if code == 0 {
+			t.Fatalf("legacy unattributed codex backup MUST fail closed, got exit 0 (stdout=%s stderr=%s)", stdout, stderr)
+		}
+		if gotBk, err := os.ReadFile(codexBkPath); err != nil || string(gotBk) != origBk {
+			t.Fatalf("legacy backup must be preserved verbatim: err=%v got=%s", err, string(gotBk))
+		}
+		if gotCfg, _ := os.ReadFile(codexCfg); string(gotCfg) != origCfg {
+			t.Fatalf("codex config.toml must not be mutated when backup attribution fails: %s", string(gotCfg))
+		}
+	})
 }

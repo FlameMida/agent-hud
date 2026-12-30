@@ -78,9 +78,67 @@ func (s *JSONSettingsStore) skillPathComponents(host string) (chain []string, sk
 	}
 }
 
+func (s *JSONSettingsStore) resolveHostCanonicalTargets(host string) (sp, realSettings, hp, realHooks string, err error) {
+	h := strings.ToLower(strings.TrimSpace(host))
+	switch h {
+	case "claude":
+		sp, err = s.settingsPath("claude")
+		if err != nil {
+			return "", "", "", "", err
+		}
+		realSettings, err = paths.ResolveCanonicalTarget(sp)
+		return sp, realSettings, sp, realSettings, err
+	case "agy":
+		sp, err = s.settingsPath("agy")
+		if err != nil {
+			return "", "", "", "", err
+		}
+		realSettings, err = paths.ResolveCanonicalTarget(sp)
+		if err != nil {
+			return "", "", "", "", err
+		}
+		hp, err = s.AgyHooksPath()
+		if err != nil {
+			return "", "", "", "", err
+		}
+		realHooks, err = paths.ResolveCanonicalTarget(hp)
+		return sp, realSettings, hp, realHooks, err
+	case "codex":
+		sp, err = s.codexConfigPath()
+		if err != nil {
+			return "", "", "", "", err
+		}
+		realSettings, err = paths.ResolveCanonicalTarget(sp)
+		return sp, realSettings, "", "", err
+	default:
+		return "", "", "", "", fmt.Errorf("unsupported host %q", host)
+	}
+}
+
+func (s *JSONSettingsStore) hasForeignSkillPresentReadOnly(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "pi" {
+		return false
+	}
+	chain, _, _, skillFile, supported, err := s.skillPathComponents(h)
+	if err != nil || !supported {
+		return false
+	}
+	if unsafe, _ := skillChainHasUnsafeEntry(chain, skillFile); unsafe {
+		return true
+	}
+	if _, sErr := os.Lstat(skillFile); sErr == nil {
+		return true
+	}
+	return false
+}
+
 func (s *JSONSettingsStore) embeddedSkillBytes() ([]byte, string, error) {
 	if s.piPackageFS != nil {
 		if data, err := fs.ReadFile(s.piPackageFS, embeddedSkillRelPath); err == nil {
+			if szErr := checkMaxWriteBytes(embeddedSkillRelPath, data, paths.MaxStateFileBytes); szErr != nil {
+				return nil, "", szErr
+			}
 			return data, sha256HexBytes(data), nil
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return nil, "", err
@@ -89,6 +147,9 @@ func (s *JSONSettingsStore) embeddedSkillBytes() ([]byte, string, error) {
 	data, err := agenthud.PiPackageFS.ReadFile(embeddedSkillRelPath)
 	if err != nil {
 		return nil, "", fmt.Errorf("read embedded %s: %w", embeddedSkillRelPath, err)
+	}
+	if szErr := checkMaxWriteBytes(embeddedSkillRelPath, data, paths.MaxStateFileBytes); szErr != nil {
+		return nil, "", szErr
 	}
 	return data, sha256HexBytes(data), nil
 }
@@ -131,7 +192,16 @@ func (s *JSONSettingsStore) classifySkillReadOnly(host string, rec WireStateReco
 	if !supported {
 		return "", "", ""
 	}
-	if hasRec && rec.SkillOptOut {
+	wsMatched := false
+	if hasRec {
+		_, realSettings, _, realHooks, tErr := s.resolveHostCanonicalTargets(h)
+		if tErr == nil && wireStateMatchesTarget(rec, hasRec, realSettings) {
+			if h != "agy" || strings.TrimSpace(rec.HooksPath) == "" || verifyWireStateTargetAttribution("agy", rec, realSettings, realHooks) == nil {
+				wsMatched = true
+			}
+		}
+	}
+	if wsMatched && rec.SkillOptOut {
 		return skillFile, "skipped_opt_out", ""
 	}
 	unsafe, uErr := skillChainHasUnsafeEntry(chain, skillFile)
@@ -147,7 +217,7 @@ func (s *JSONSettingsStore) classifySkillReadOnly(host string, rec WireStateReco
 		}
 		return skillFile, "error", statErr.Error()
 	}
-	raw, rErr := os.ReadFile(skillFile)
+	raw, rErr := readSkillFileBounded(skillFile)
 	if rErr != nil {
 		return skillFile, "error", rErr.Error()
 	}
@@ -156,7 +226,7 @@ func (s *JSONSettingsStore) classifySkillReadOnly(host string, rec WireStateReco
 		return skillFile, "error", cErr.Error()
 	}
 	liveSHA := sha256HexBytes(raw)
-	if !hasRec || !rec.SkillManaged || !sameCanonicalPath(rec.SkillPath, resolved) || rec.SkillSHA256 != liveSHA {
+	if !wsMatched || !rec.SkillManaged || !sameCanonicalPath(rec.SkillPath, resolved) || rec.SkillSHA256 != liveSHA {
 		return skillFile, "foreign_preserved", ""
 	}
 	_, embSHA, eErr := s.embeddedSkillBytes()
@@ -185,8 +255,36 @@ func (s *JSONSettingsStore) syncManagedSkillLocked(host string, skipSkill, respe
 		return port.SkillSyncResult{Host: h}
 	}
 
+	sp, realSettings, hp, realHooks, targetErr := s.resolveHostCanonicalTargets(h)
+	if targetErr != nil {
+		return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: targetErr.Error()}
+	}
+
 	recordSkillStatus := func(mutate func(*WireStateRecord)) error {
-		return s.mergeWireState(h, mutate)
+		unlockWS, lErr := s.acquireWireStateLock(h)
+		if lErr != nil {
+			return lErr
+		}
+		defer unlockWS()
+		rec, hasRec, rErr := s.readWireStateReadOnly(h)
+		if rErr != nil {
+			return rErr
+		}
+		if hasRec {
+			if attrErr := verifyWireStateTargetAttribution(h, rec, realSettings, realHooks); attrErr != nil {
+				return attrErr
+			}
+		}
+		rec.Host = h
+		if strings.TrimSpace(rec.SettingsPath) == "" {
+			rec.SettingsPath = sp
+		}
+		if h == "agy" && strings.TrimSpace(rec.HooksPath) == "" {
+			rec.HooksPath = hp
+		}
+		mutate(&rec)
+		rec.Host = h
+		return s.writeWireStateUnlocked(rec)
 	}
 
 	if skipSkill {
@@ -201,8 +299,17 @@ func (s *JSONSettingsStore) syncManagedSkillLocked(host string, skipSkill, respe
 	}
 
 	if respectOptOut {
-		if rec, hasRec, rErr := s.readWireStateReadOnly(h); rErr == nil && hasRec && rec.SkillOptOut {
-			return port.SkillSyncResult{Host: h, Path: skillFile, Status: "skipped_opt_out"}
+		rec, hasRec, rErr := s.readWireStateReadOnly(h)
+		if rErr != nil {
+			return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: rErr.Error()}
+		}
+		if hasRec {
+			if attrErr := verifyWireStateTargetAttribution(h, rec, realSettings, realHooks); attrErr != nil {
+				return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: attrErr.Error()}
+			}
+			if rec.SkillOptOut {
+				return port.SkillSyncResult{Host: h, Path: skillFile, Status: "skipped_opt_out"}
+			}
 		}
 	}
 
@@ -293,7 +400,18 @@ func (s *JSONSettingsStore) syncManagedSkillLocked(host string, skipSkill, respe
 	if rErr != nil {
 		return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: rErr.Error()}
 	}
+	if hasRec {
+		if attrErr := verifyWireStateTargetAttribution(h, rec, realSettings, realHooks); attrErr != nil {
+			return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: attrErr.Error()}
+		}
+	}
 	rec.Host = h
+	if strings.TrimSpace(rec.SettingsPath) == "" {
+		rec.SettingsPath = sp
+	}
+	if h == "agy" && strings.TrimSpace(rec.HooksPath) == "" {
+		rec.HooksPath = hp
+	}
 	if respectOptOut && hasRec && rec.SkillOptOut {
 		return port.SkillSyncResult{Host: h, Path: skillFile, Status: "skipped_opt_out"}
 	}
@@ -313,7 +431,7 @@ func (s *JSONSettingsStore) syncManagedSkillLocked(host string, skipSkill, respe
 
 	_, statErr := os.Lstat(skillFile)
 	if statErr == nil {
-		raw, rfErr := os.ReadFile(skillFile)
+		raw, rfErr := readSkillFileBounded(skillFile)
 		if rfErr != nil {
 			return s.persistSkillError(&rec, h, skillFile, rfErr)
 		}
@@ -446,8 +564,9 @@ func (s *JSONSettingsStore) persistSkillForeign(rec *WireStateRecord, host, skil
 }
 
 // removeManagedSkillLocked removes SKILL.md only when it is a verified, non-symlink regular file
-// registered in wire-state with matching canonical path and SHA-256 digest.
-func (s *JSONSettingsStore) removeManagedSkillLocked(host string) (removed bool, removedPath string, preservedForeign bool, err error) {
+// registered in target-attributed wire-state with matching canonical path and SHA-256 digest.
+// Lock order: caller holds settings.lock -> [hooks.lock]; this method acquires skill.lock -> wire-state.lock.
+func (s *JSONSettingsStore) removeManagedSkillLocked(host string, pinned bool) (removed bool, removedPath string, preservedForeign bool, err error) {
 	h := strings.ToLower(strings.TrimSpace(host))
 	if h == "pi" {
 		return false, "", false, nil
@@ -456,11 +575,20 @@ func (s *JSONSettingsStore) removeManagedSkillLocked(host string) (removed bool,
 	if pErr != nil || !supported {
 		return false, "", false, pErr
 	}
+	_, realSettings, _, realHooks, tErr := s.resolveHostCanonicalTargets(h)
+	if tErr != nil {
+		return false, "", false, tErr
+	}
 	rec, hasRec, rErr := s.readWireStateReadOnly(h)
 	if rErr != nil {
 		return false, "", false, rErr
 	}
-	if !hasRec || !rec.SkillManaged {
+	if hasRec {
+		if attrErr := verifyWireStateTargetAttribution(h, rec, realSettings, realHooks); attrErr != nil {
+			return false, "", false, attrErr
+		}
+	}
+	if !hasRec || !rec.SkillManaged || !wireStateMatchesTarget(rec, hasRec, realSettings) {
 		unsafe, _ := skillChainHasUnsafeEntry(chain, skillFile)
 		if unsafe {
 			return false, "", true, nil
@@ -494,6 +622,34 @@ func (s *JSONSettingsStore) removeManagedSkillLocked(host string) (removed bool,
 	}
 	defer unlockSkill()
 
+	if !pinned {
+		unlockWS, wsLockErr := s.acquireWireStateLock(h)
+		if wsLockErr != nil {
+			return false, "", false, wsLockErr
+		}
+		defer unlockWS()
+	}
+
+	rec, hasRec, rErr = s.readWireStateReadOnly(h)
+	if rErr != nil {
+		return false, "", false, rErr
+	}
+	if hasRec {
+		if attrErr := verifyWireStateTargetAttribution(h, rec, realSettings, realHooks); attrErr != nil {
+			return false, "", false, attrErr
+		}
+	}
+	if !hasRec || !rec.SkillManaged || !wireStateMatchesTarget(rec, hasRec, realSettings) {
+		unsafe, _ := skillChainHasUnsafeEntry(chain, skillFile)
+		if unsafe {
+			return false, "", true, nil
+		}
+		if _, sErr := os.Lstat(skillFile); sErr == nil {
+			return false, "", true, nil
+		}
+		return false, "", false, nil
+	}
+
 	unsafe, uErr = skillChainHasUnsafeEntry(chain, skillFile)
 	if uErr != nil {
 		return false, "", false, uErr
@@ -501,7 +657,7 @@ func (s *JSONSettingsStore) removeManagedSkillLocked(host string) (removed bool,
 	if unsafe {
 		return false, "", true, nil
 	}
-	raw, rfErr := os.ReadFile(skillFile)
+	raw, rfErr := readSkillFileBounded(skillFile)
 	if rfErr != nil {
 		if errors.Is(rfErr, os.ErrNotExist) {
 			return false, "", false, nil
@@ -581,7 +737,7 @@ func (s *JSONSettingsStore) EnsureManagedSkillOnly(host string) (port.SkillSyncR
 		defer unlockHooks()
 	}
 
-	raw, rErr := os.ReadFile(realSettings)
+	raw, rErr := readConfigFileBounded(realSettings, true)
 	if rErr != nil {
 		return port.SkillSyncResult{}, rErr
 	}
@@ -736,6 +892,20 @@ func (s *JSONSettingsStore) EnsureManagedSkillForUpdate(host string, expected po
 	if err != nil {
 		return classifyStandaloneOnMissingHost()
 	}
+	realSettingsCheck, rsErr := paths.ResolveCanonicalTarget(sp)
+	realHooksCheck := ""
+	if h == "agy" {
+		if hp, hErr := s.AgyHooksPath(); hErr == nil {
+			realHooksCheck, _ = paths.ResolveCanonicalTarget(hp)
+		}
+	}
+	if hasRec && rsErr == nil {
+		if attrErr := verifyWireStateTargetAttribution(h, rec, realSettingsCheck, realHooksCheck); attrErr != nil {
+			act.Status = "failed"
+			act.Message = attrErr.Error()
+			return act, attrErr
+		}
+	}
 	if _, statErr := os.Lstat(sp); errors.Is(statErr, os.ErrNotExist) {
 		return classifyStandaloneOnMissingHost()
 	}
@@ -788,18 +958,33 @@ func (s *JSONSettingsStore) EnsureManagedSkillForUpdate(host string, expected po
 
 	if h == "agy" {
 		hp, hErr := s.AgyHooksPath()
-		if hErr == nil {
-			if _, stErr := os.Lstat(hp); stErr == nil {
-				if realHooks, rErr := paths.ResolveCanonicalTarget(hp); rErr == nil {
-					if unlockHooks, lErr := paths.AcquireFileLock(realHooks+".lock", lockStaleAge, 200*time.Millisecond); lErr == nil {
-						defer unlockHooks()
-					}
-				}
+		if hErr != nil {
+			act.Status = "failed"
+			act.Message = hErr.Error()
+			return act, hErr
+		}
+		if _, stErr := os.Lstat(hp); stErr == nil {
+			realHooks, rErr := paths.ResolveCanonicalTarget(hp)
+			if rErr != nil {
+				act.Status = "failed"
+				act.Message = rErr.Error()
+				return act, rErr
 			}
+			unlockHooks, lErr := paths.AcquireFileLock(realHooks+".lock", lockStaleAge, 200*time.Millisecond)
+			if lErr != nil {
+				act.Status = "failed"
+				act.Message = lErr.Error()
+				return act, lErr
+			}
+			defer unlockHooks()
+		} else if !errors.Is(stErr, os.ErrNotExist) {
+			act.Status = "failed"
+			act.Message = stErr.Error()
+			return act, stErr
 		}
 	}
 
-	raw, rErr := os.ReadFile(realSettings)
+	raw, rErr := readConfigFileBounded(realSettings, true)
 	if rErr != nil {
 		if errors.Is(rErr, os.ErrNotExist) {
 			act.Status = "skipped"

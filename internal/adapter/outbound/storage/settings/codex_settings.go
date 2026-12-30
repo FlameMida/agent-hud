@@ -28,6 +28,7 @@ const (
 
 type codexProviderBackup struct {
 	Host                string `json:"host"`
+	SettingsPath        string `json:"settingsPath,omitempty"`
 	BackedUpAt          string `json:"backedUpAt"`
 	HadPrevious         bool   `json:"hadPrevious"`
 	Server              string `json:"server,omitempty"`
@@ -208,7 +209,7 @@ func (s *JSONSettingsStore) inspectCodex() (port.HostWireStatus, error) {
 		st.BackupExists = true
 	}
 
-	raw, err := os.ReadFile(sp)
+	raw, err := readConfigFileBounded(sp, true)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			st.StatusMessage = "not wired"
@@ -330,111 +331,164 @@ func (s *JSONSettingsStore) wireCodex(binaryPath string, opts port.WireOptions) 
 	}
 	defer unlock()
 
-	var existing string
-	var origBytes []byte
-	hadOrigFile := false
-	if raw, rErr := os.ReadFile(realTarget); rErr == nil {
-		origBytes = raw
-		hadOrigFile = true
-		existing = string(raw)
-	} else if !errors.Is(rErr, os.ErrNotExist) {
-		return port.WireResult{}, rErr
-	}
-
-	parsed, err := analyzeCodexTOML(existing)
-	if err != nil {
-		return port.WireResult{}, fmt.Errorf("parse %s: %w", sp, err)
-	}
-
-	if opts.RequireConflictDigestMatch {
-		if codexConflictDigest(existing) != opts.ExpectedConflictDigest {
-			return port.WireResult{}, port.ErrForeignStatusLine
-		}
-	}
-
-	mcpConflict := parsed.mcpOwnership.IsBlockingConflict()
-	provConflict := parsed.providerOwnership.IsBlockingConflict()
-	if (provConflict || mcpConflict) && !opts.Replace {
-		return port.WireResult{}, port.ErrForeignStatusLine
-	}
-
-	// Capture verbatim raw provider (including explicit "default", inline parent tables, and unknown values)
-	// and raw foreign [mcp_servers.agent-hud] table before editing.
-	prevProviderRaw := ""
-	if parsed.hasProvider && !parsed.providerOurs {
-		prevProviderRaw = extractCodexProviderRaw(existing)
-	}
-	replacedMCPRaw := ""
-	if mcpConflict {
-		replacedMCPRaw = extractCodexMCPTableRaw(existing)
-	}
-
-	// Compute edited TOML and verify via BurntSushi/toml in memory BEFORE mutating any backup or disk file.
-	updated := applyCodexWireEdits(existing, bin, mcpConflict)
-	verified, vErr := analyzeCodexTOML(updated)
-	if vErr != nil {
-		return port.WireResult{}, fmt.Errorf("internal error: edited codex config.toml failed validation: %w", vErr)
-	}
-	if !verified.featureEnabled || !verified.providerOurs || !verified.hasMCPServer || !verified.mcpEnabled || verified.mcpHasURL || verified.mcpCommand != bin || !slices.Equal(verified.mcpArgs, []string{"mcp"}) {
-		return port.WireResult{}, fmt.Errorf("internal error: edited codex config.toml did not satisfy expected state (%+v)", verified)
-	}
-
-	replaced := provConflict || mcpConflict
 	backupPath := s.codexBackupPath()
-	var prevBackupBytes []byte
-	hadPrevBackup := false
-	var existingBackup codexProviderBackup
-	if oldB, rErr := os.ReadFile(backupPath); rErr == nil {
-		prevBackupBytes = oldB
-		hadPrevBackup = true
-		_ = json.Unmarshal(oldB, &existingBackup)
-	}
+	var replaced bool
 
-	nextBackup := existingBackup
-	nextBackup.Host = "codex"
-	nextBackup.BackedUpAt = time.Now().UTC().Format(time.RFC3339)
-	if !hadPrevBackup || nextBackup.FeaturePrevious == "" {
-		nextBackup.FeaturePrevious = parsed.featureState
-	}
-	if parsed.hasProvider && !parsed.providerOurs && !nextBackup.ProviderPending {
-		nextBackup.HadPrevious = true
-		nextBackup.ProviderPending = true
-		nextBackup.PreviousProviderRaw = prevProviderRaw
-		nextBackup.Server = parsed.providerServer
-		nextBackup.Tool = parsed.providerTool
-		nextBackup.Literal = parsed.providerLiteral
-	}
-	if mcpConflict && replacedMCPRaw != "" && !nextBackup.MCPPending {
-		nextBackup.ReplacedMCPTableRaw = replacedMCPRaw
-		nextBackup.MCPPending = true
-	}
-
-	if err := s.writeCodexBackup(backupPath, nextBackup); err != nil {
-		return port.WireResult{}, fmt.Errorf("backup codex status_line_provider: %w", err)
-	}
-
-	if err := s.writeAtomic(realTarget, []byte(updated), perm); err != nil {
-		if hadPrevBackup {
-			_ = writeAtomicWithPerm(backupPath, prevBackupBytes, 0o600)
-		} else {
-			_ = os.Remove(backupPath)
+	// Acquire wire-state/codex.json.lock as the innermost leaf lock for backup attribution,
+	// pre-write cap checks, backup/config/wire-state commit, and rollback; release BEFORE
+	// syncManagedSkillLocked so global acyclic lock order (settings -> skill -> wire-state) holds.
+	if err := func() error {
+		unlockWS, wsLockErr := s.acquireWireStateLock("codex")
+		if wsLockErr != nil {
+			return fmt.Errorf("lock wire-state for codex: %w", wsLockErr)
 		}
+		defer unlockWS()
+
+		var existing string
+		var origBytes []byte
+		hadOrigFile := false
+		if raw, rErr := readConfigFileBounded(realTarget, true); rErr == nil {
+			origBytes = raw
+			hadOrigFile = true
+			existing = string(raw)
+		} else if !errors.Is(rErr, os.ErrNotExist) {
+			return rErr
+		}
+
+		parsed, pErr := analyzeCodexTOML(existing)
+		if pErr != nil {
+			return fmt.Errorf("parse %s: %w", sp, pErr)
+		}
+
+		if opts.RequireConflictDigestMatch {
+			if codexConflictDigest(existing) != opts.ExpectedConflictDigest {
+				return port.ErrForeignStatusLine
+			}
+		}
+
+		mcpConflict := parsed.mcpOwnership.IsBlockingConflict()
+		provConflict := parsed.providerOwnership.IsBlockingConflict()
+		if (provConflict || mcpConflict) && !opts.Replace {
+			return port.ErrForeignStatusLine
+		}
+
+		wsPrev, hasWSPrev, wsErr := s.readWireStateReadOnly("codex")
+		if wsErr != nil {
+			return fmt.Errorf("read wire-state for codex: %w", wsErr)
+		}
+		if hasWSPrev {
+			if attrErr := verifyWireStateTargetAttribution("codex", wsPrev, realTarget, ""); attrErr != nil {
+				return attrErr
+			}
+		}
+
+		var prevBackupBytes []byte
+		hadPrevBackup := false
+		var existingBackup codexProviderBackup
+		if oldB, rErr := readBackupFileBounded(backupPath); rErr == nil {
+			if uErr := json.Unmarshal(oldB, &existingBackup); uErr != nil {
+				return fmt.Errorf("corrupt backup %s (%w); preserving untouched — resolve manually", backupPath, uErr)
+			}
+			if attrErr := verifyBackupTargetAttribution(backupPath, existingBackup.SettingsPath, realTarget); attrErr != nil {
+				return attrErr
+			}
+			prevBackupBytes = oldB
+			hadPrevBackup = true
+		} else if !errors.Is(rErr, os.ErrNotExist) {
+			return rErr
+		}
+
+		// Capture verbatim raw provider (including explicit "default", inline parent tables, and unknown values)
+		// and raw foreign [mcp_servers.agent-hud] table before editing.
+		prevProviderRaw := ""
+		if parsed.hasProvider && !parsed.providerOurs {
+			prevProviderRaw = extractCodexProviderRaw(existing)
+		}
+		replacedMCPRaw := ""
+		if mcpConflict {
+			replacedMCPRaw = extractCodexMCPTableRaw(existing)
+		}
+
+		// Compute edited TOML and verify via BurntSushi/toml in memory BEFORE mutating any backup or disk file.
+		updated := applyCodexWireEdits(existing, bin, mcpConflict)
+		verified, vErr := analyzeCodexTOML(updated)
+		if vErr != nil {
+			return fmt.Errorf("internal error: edited codex config.toml failed validation: %w", vErr)
+		}
+		if !verified.featureEnabled || !verified.providerOurs || !verified.hasMCPServer || !verified.mcpEnabled || verified.mcpHasURL || verified.mcpCommand != bin || !slices.Equal(verified.mcpArgs, []string{"mcp"}) {
+			return fmt.Errorf("internal error: edited codex config.toml did not satisfy expected state (%+v)", verified)
+		}
+
+		replaced = provConflict || mcpConflict
+		nextBackup := existingBackup
+		nextBackup.Host = "codex"
+		nextBackup.SettingsPath = realTarget
+		nextBackup.BackedUpAt = time.Now().UTC().Format(time.RFC3339)
+		if !hadPrevBackup || nextBackup.FeaturePrevious == "" {
+			nextBackup.FeaturePrevious = parsed.featureState
+		}
+		if parsed.hasProvider && !parsed.providerOurs && !nextBackup.ProviderPending {
+			nextBackup.HadPrevious = true
+			nextBackup.ProviderPending = true
+			nextBackup.PreviousProviderRaw = prevProviderRaw
+			nextBackup.Server = parsed.providerServer
+			nextBackup.Tool = parsed.providerTool
+			nextBackup.Literal = parsed.providerLiteral
+		}
+		if mcpConflict && replacedMCPRaw != "" && !nextBackup.MCPPending {
+			nextBackup.ReplacedMCPTableRaw = replacedMCPRaw
+			nextBackup.MCPPending = true
+		}
+
+		// Pre-write size validation for all serialized outputs before first mutation.
+		backupBytes, bkEncErr := encodeCodexBackup(nextBackup)
+		if bkEncErr != nil {
+			return fmt.Errorf("backup codex status_line_provider: %w", bkEncErr)
+		}
+		updatedBytes := []byte(updated)
+		if szErr := checkMaxWriteBytes(sp, updatedBytes, paths.MaxConfigFileBytes); szErr != nil {
+			return szErr
+		}
+		candWS := wsPrev
+		candWS.Host = "codex"
+		candWS.BinaryPath = bin
+		candWS.SettingsPath = sp
+		candWS.StatusLineCmd = bin + " mcp"
+		candWS.ContentSHA256 = sha256HexBytes(updatedBytes)
+		if _, wsEncErr := encodeWireState(candWS); wsEncErr != nil {
+			return fmt.Errorf("write wire-state for codex: %w", wsEncErr)
+		}
+
+		if wErr := s.writeAtomic(backupPath, backupBytes, 0o600); wErr != nil {
+			return fmt.Errorf("backup codex status_line_provider: %w", wErr)
+		}
+
+		if wErr := s.writeAtomic(realTarget, updatedBytes, perm); wErr != nil {
+			if hadPrevBackup {
+				_ = writeAtomicWithPerm(backupPath, prevBackupBytes, 0o600)
+			} else {
+				_ = os.Remove(backupPath)
+			}
+			return wErr
+		}
+
+		if wsErr := s.mergeWireStateUnlocked("codex", func(rec *WireStateRecord) {
+			rec.BinaryPath = bin
+			rec.SettingsPath = sp
+			rec.StatusLineCmd = bin + " mcp"
+			rec.ContentSHA256 = sha256HexBytes(updatedBytes)
+		}); wsErr != nil {
+			rollbackFileBytes(realTarget, hadOrigFile, origBytes, perm)
+			if hadPrevBackup {
+				_ = writeAtomicWithPerm(backupPath, prevBackupBytes, 0o600)
+			} else {
+				_ = os.Remove(backupPath)
+			}
+			return fmt.Errorf("write wire-state for codex: %w", wsErr)
+		}
+		return nil
+	}(); err != nil {
 		return port.WireResult{}, err
-	}
-
-	if wsErr := s.mergeWireState("codex", func(rec *WireStateRecord) {
-		rec.BinaryPath = bin
-		rec.SettingsPath = sp
-		rec.StatusLineCmd = bin + " mcp"
-		rec.ContentSHA256 = sha256HexBytes([]byte(updated))
-	}); wsErr != nil {
-		rollbackFileBytes(realTarget, hadOrigFile, origBytes, perm)
-		if hadPrevBackup {
-			_ = writeAtomicWithPerm(backupPath, prevBackupBytes, 0o600)
-		} else {
-			_ = os.Remove(backupPath)
-		}
-		return port.WireResult{}, fmt.Errorf("write wire-state for codex: %w", wsErr)
 	}
 
 	skillRes := s.syncManagedSkillLocked("codex", opts.SkipSkill, false)
@@ -512,189 +566,249 @@ func (s *JSONSettingsStore) execUnwireCodex(allowPartialForeign bool, uRes *port
 	}
 	defer unlock()
 
-	didWork := false
-	raw, err := os.ReadFile(realTarget)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			skillRemoved, skillPath, skillForeign, skillErr := s.removeManagedSkillLocked("codex")
-			if skillErr != nil {
-				return port.UnwireResult{}, skillErr
-			}
-			if skillRemoved {
-				didWork = true
-				if uRes != nil {
-					uRes.RemovedArtifacts = appendUnique(uRes.RemovedArtifacts, skillPath)
-					uRes.AffectedPaths = appendUnique(uRes.AffectedPaths, skillPath)
-				}
-			}
-			if skillForeign && uRes != nil {
-				uRes.PreservedForeignSlots = appendUnique(uRes.PreservedForeignSlots, "skill")
-			}
-			_, hadWS, _ := s.readWireStateReadOnly("codex")
-			if wsErr := s.removeWireState("codex"); wsErr != nil {
-				return port.UnwireResult{}, wsErr
-			}
-			if hadWS {
-				didWork = true
-			}
-			if uRes != nil {
-				switch {
-				case len(uRes.PreservedForeignSlots) > 0:
-					uRes.Status = "partial_foreign_preserved"
-				case didWork:
-					uRes.Status = "done"
-				default:
-					uRes.Status = "skipped"
-				}
-			}
-			return port.UnwireResult{Host: "codex", SettingsPath: sp}, nil
-		}
-		return port.UnwireResult{}, err
-	}
-	if err == nil && !locked {
-		return port.UnwireResult{}, fmt.Errorf("lock %s: target appeared concurrently; retry", realTarget)
-	}
-	existing := string(raw)
-
-	parsed, err := analyzeCodexTOML(existing)
-	if err != nil {
-		return port.UnwireResult{}, fmt.Errorf("parse %s: %w", sp, err)
-	}
-
-	provConflict := parsed.providerOwnership.IsBlockingConflict()
-	if provConflict && !allowPartialForeign {
-		return port.UnwireResult{}, port.ErrForeignStatusLine
-	}
-
-	removeProvider := !provConflict
-	if provConflict && uRes != nil {
-		uRes.PreservedForeignSlots = appendUnique(uRes.PreservedForeignSlots, "status_line_provider")
-	}
-	removeMCP := parsed.mcpOwnership == OwnershipOwned
-	if parsed.mcpOwnership.IsBlockingConflict() && uRes != nil {
-		uRes.PreservedForeignSlots = appendUnique(uRes.PreservedForeignSlots, "mcp_servers.agent-hud")
-	}
-
-	var b codexProviderBackup
-	hasBackupFile := false
+	// After acquiring settings.lock, check whether shared backup or wire-state exists.
+	// If neither exists, skip wire-state.lock (no empty wire-state/ dir created) and do NOT
+	// consume later-appearing shared records while still stripping any owned config entries.
 	bp := s.codexBackupPath()
-	if bRaw, bErr := os.ReadFile(bp); bErr == nil {
-		if json.Unmarshal(bRaw, &b) == nil {
-			hasBackupFile = true
-		}
-	} else if !errors.Is(bErr, os.ErrNotExist) {
-		return port.UnwireResult{}, bErr
+	hasBkOnDisk, bkStatErr := fileExistsNoFollow(bp)
+	if bkStatErr != nil {
+		return port.UnwireResult{}, bkStatErr
 	}
+	hasWSOnDisk, wsStatErr := fileExistsNoFollow(s.wireStatePath("codex"))
+	if wsStatErr != nil {
+		return port.UnwireResult{}, wsStatErr
+	}
+	consumeShared := hasBkOnDisk || hasWSOnDisk
 
-	provPending := hasBackupFile && (b.ProviderPending || b.HadPrevious)
-	mcpPending := hasBackupFile && (b.MCPPending || strings.TrimSpace(b.ReplacedMCPTableRaw) != "")
-
-	var restoreVal string
-	var restoredCmd string
+	didWork := false
 	restoredBackup := false
-	var featureRestore string
-	if removeProvider && hasBackupFile {
-		featureRestore = b.FeaturePrevious
-		if provPending {
-			switch {
-			case strings.TrimSpace(b.PreviousProviderRaw) != "":
-				restoreVal = b.PreviousProviderRaw
-				if b.Server != "" || b.Tool != "" {
-					restoredCmd = b.Server + "/" + b.Tool
-				} else if b.Literal != "" {
-					restoredCmd = b.Literal
+	restoredCmd := ""
+	var hadWS bool
+
+	// Perform backup/wire-state attribution verification, config restore/edit, and backup update
+	// inside wire-state/codex.json.lock (when consumeShared && !pinned), releasing the leaf lock
+	// BEFORE calling removeManagedSkillLocked (skill.lock -> wire-state.lock).
+	if err := func() error {
+		if consumeShared && !pinned {
+			unlockWS, wsLockErr := s.acquireWireStateLock("codex")
+			if wsLockErr != nil {
+				return fmt.Errorf("lock wire-state for codex: %w", wsLockErr)
+			}
+			defer unlockWS()
+		}
+
+		var b codexProviderBackup
+		hasBackupFile := false
+		if consumeShared {
+			wsRec, hasWSRec, wsErr := s.readWireStateReadOnly("codex")
+			if wsErr != nil {
+				return wsErr
+			}
+			if hasWSRec {
+				if attrErr := verifyWireStateTargetAttribution("codex", wsRec, realTarget, ""); attrErr != nil {
+					return attrErr
 				}
-				restoredBackup = true
-			case b.Server != "" || b.Tool != "":
-				restoreVal = fmt.Sprintf("{ server = %s, tool = %s }", tomlQuote(b.Server), tomlQuote(b.Tool))
-				restoredCmd = b.Server + "/" + b.Tool
-				restoredBackup = true
-			case b.Literal != "":
-				restoreVal = tomlQuote(b.Literal)
-				restoredCmd = b.Literal
+				hadWS = true
+			}
+			if bRaw, bErr := readBackupFileBounded(bp); bErr == nil {
+				if uErr := json.Unmarshal(bRaw, &b); uErr != nil {
+					return fmt.Errorf("corrupt backup %s (%w); preserving untouched — resolve manually", bp, uErr)
+				}
+				if attrErr := verifyBackupTargetAttribution(bp, b.SettingsPath, realTarget); attrErr != nil {
+					return attrErr
+				}
+				hasBackupFile = true
+			} else if !errors.Is(bErr, os.ErrNotExist) {
+				return bErr
+			}
+		}
+
+		raw, rErr := readConfigFileBounded(realTarget, true)
+		if rErr != nil {
+			if errors.Is(rErr, os.ErrNotExist) {
+				return nil
+			}
+			return rErr
+		}
+		if !locked {
+			return fmt.Errorf("lock %s: target appeared concurrently; retry", realTarget)
+		}
+		existing := string(raw)
+
+		parsed, pErr := analyzeCodexTOML(existing)
+		if pErr != nil {
+			return fmt.Errorf("parse %s: %w", sp, pErr)
+		}
+
+		provConflict := parsed.providerOwnership.IsBlockingConflict()
+		if provConflict && !allowPartialForeign {
+			return port.ErrForeignStatusLine
+		}
+
+		removeProvider := !provConflict
+		if provConflict && uRes != nil {
+			uRes.PreservedForeignSlots = appendUnique(uRes.PreservedForeignSlots, "status_line_provider")
+		}
+		removeMCP := parsed.mcpOwnership == OwnershipOwned
+		if parsed.mcpOwnership.IsBlockingConflict() && uRes != nil {
+			uRes.PreservedForeignSlots = appendUnique(uRes.PreservedForeignSlots, "mcp_servers.agent-hud")
+		}
+
+		provPending := hasBackupFile && (b.ProviderPending || b.HadPrevious)
+		mcpPending := hasBackupFile && (b.MCPPending || strings.TrimSpace(b.ReplacedMCPTableRaw) != "")
+
+		var restoreVal string
+		var featureRestore string
+		if removeProvider && hasBackupFile {
+			featureRestore = b.FeaturePrevious
+			if provPending {
+				switch {
+				case strings.TrimSpace(b.PreviousProviderRaw) != "":
+					restoreVal = b.PreviousProviderRaw
+					if b.Server != "" || b.Tool != "" {
+						restoredCmd = b.Server + "/" + b.Tool
+					} else if b.Literal != "" {
+						restoredCmd = b.Literal
+					}
+					restoredBackup = true
+				case b.Server != "" || b.Tool != "":
+					restoreVal = fmt.Sprintf("{ server = %s, tool = %s }", tomlQuote(b.Server), tomlQuote(b.Tool))
+					restoredCmd = b.Server + "/" + b.Tool
+					restoredBackup = true
+				case b.Literal != "":
+					restoreVal = tomlQuote(b.Literal)
+					restoredCmd = b.Literal
+					restoredBackup = true
+				}
+			}
+		}
+
+		var restoreMCPRaw string
+		if removeMCP && mcpPending {
+			restoreMCPRaw = b.ReplacedMCPTableRaw
+			if strings.TrimSpace(restoreMCPRaw) != "" {
 				restoredBackup = true
 			}
 		}
-	}
 
-	var restoreMCPRaw string
-	if removeMCP && mcpPending {
-		restoreMCPRaw = b.ReplacedMCPTableRaw
-		if strings.TrimSpace(restoreMCPRaw) != "" {
-			restoredBackup = true
-		}
-	}
+		// Only remove an absent-or-owned provider (never clear explicit user "default" unless restoring backup).
+		effectiveRemoveProvider := parsed.providerOurs || (removeProvider && restoreVal != "")
+		updated := applyCodexUnwireEdits(existing, effectiveRemoveProvider, restoreVal, removeMCP, featureRestore, restoreMCPRaw)
 
-	// Only remove an absent-or-owned provider (never clear explicit user "default" unless restoring backup).
-	effectiveRemoveProvider := parsed.providerOurs || (removeProvider && restoreVal != "")
-	updated := applyCodexUnwireEdits(existing, effectiveRemoveProvider, restoreVal, removeMCP, featureRestore, restoreMCPRaw)
+		if vErr := verifyCodexUnwireSemantics(updated, effectiveRemoveProvider, restoreVal, removeMCP, restoreMCPRaw); vErr != nil {
+			return vErr
+		}
 
-	if err := verifyCodexUnwireSemantics(updated, effectiveRemoveProvider, restoreVal, removeMCP, restoreMCPRaw); err != nil {
-		return port.UnwireResult{}, err
-	}
-
-	if updated != existing {
-		if err := writeFn(realTarget, []byte(updated), perm); err != nil {
-			return port.UnwireResult{}, err
-		}
-		didWork = true
-		if uRes != nil {
-			uRes.AffectedPaths = appendUnique(uRes.AffectedPaths, sp)
-		}
-	}
-
-	// Independent consumption of provider vs MCP backup fields.
-	if hasBackupFile {
-		if removeProvider {
-			b.HadPrevious = false
-			b.ProviderPending = false
-			b.PreviousProviderRaw = ""
-			b.Server = ""
-			b.Tool = ""
-			b.Literal = ""
-			b.FeaturePrevious = ""
-		}
-		if removeMCP {
-			b.MCPPending = false
-			b.ReplacedMCPTableRaw = ""
-		}
-		stillPending := b.ProviderPending || b.HadPrevious || b.MCPPending || strings.TrimSpace(b.ReplacedMCPTableRaw) != "" || b.FeaturePrevious != ""
-		if stillPending {
-			if err := s.writeCodexBackup(bp, b); err != nil {
-				return port.UnwireResult{}, err
+		updatedBytes := []byte(updated)
+		if updated != existing {
+			if szErr := checkMaxWriteBytes(sp, updatedBytes, paths.MaxConfigFileBytes); szErr != nil {
+				return szErr
 			}
-			if uRes != nil {
-				uRes.RemainingBackups = appendUnique(uRes.RemainingBackups, bp)
+		}
+
+		// Prepare next backup (and validate write cap) before mutating config.toml.
+		var nextBackupBytes []byte
+		stillPending := false
+		if hasBackupFile {
+			if removeProvider {
+				b.HadPrevious = false
+				b.ProviderPending = false
+				b.PreviousProviderRaw = ""
+				b.Server = ""
+				b.Tool = ""
+				b.Literal = ""
+				b.FeaturePrevious = ""
 			}
-		} else {
-			if err := removePathMaybePinned(bp, pinned); err != nil {
-				return port.UnwireResult{}, err
+			if removeMCP {
+				b.MCPPending = false
+				b.ReplacedMCPTableRaw = ""
+			}
+			stillPending = b.ProviderPending || b.HadPrevious || b.MCPPending || strings.TrimSpace(b.ReplacedMCPTableRaw) != "" || b.FeaturePrevious != ""
+			if stillPending {
+				var bkEncErr error
+				nextBackupBytes, bkEncErr = encodeCodexBackup(b)
+				if bkEncErr != nil {
+					return bkEncErr
+				}
+			}
+		}
+
+		if updated != existing {
+			if wErr := writeFn(realTarget, updatedBytes, perm); wErr != nil {
+				return wErr
 			}
 			didWork = true
+			if uRes != nil {
+				uRes.AffectedPaths = appendUnique(uRes.AffectedPaths, sp)
+			}
 		}
+
+		// Independent consumption of provider vs MCP backup fields.
+		if hasBackupFile {
+			if stillPending {
+				if wErr := s.writeAtomic(bp, nextBackupBytes, 0o600); wErr != nil {
+					return wErr
+				}
+				if uRes != nil {
+					uRes.RemainingBackups = appendUnique(uRes.RemainingBackups, bp)
+				}
+			} else {
+				if rmErr := removePathMaybePinned(bp, pinned); rmErr != nil {
+					return rmErr
+				}
+				didWork = true
+			}
+		}
+		return nil
+	}(); err != nil {
+		return port.UnwireResult{}, err
 	}
 
-	skillRemoved, skillPath, skillForeign, skillErr := s.removeManagedSkillLocked("codex")
-	if skillErr != nil {
-		return port.UnwireResult{}, skillErr
-	}
-	if skillRemoved {
-		didWork = true
-		if uRes != nil {
-			uRes.RemovedArtifacts = appendUnique(uRes.RemovedArtifacts, skillPath)
-			uRes.AffectedPaths = appendUnique(uRes.AffectedPaths, skillPath)
+	if consumeShared {
+		skillRemoved, skillPath, skillForeign, skillErr := s.removeManagedSkillLocked("codex", pinned)
+		if skillErr != nil {
+			return port.UnwireResult{}, skillErr
 		}
-	}
-	if skillForeign && uRes != nil {
+		if skillRemoved {
+			didWork = true
+			if uRes != nil {
+				uRes.RemovedArtifacts = appendUnique(uRes.RemovedArtifacts, skillPath)
+				uRes.AffectedPaths = appendUnique(uRes.AffectedPaths, skillPath)
+			}
+		}
+		if skillForeign && uRes != nil {
+			uRes.PreservedForeignSlots = appendUnique(uRes.PreservedForeignSlots, "skill")
+		}
+
+		if hadWS {
+			if err := func() error {
+				if !pinned {
+					unlockWS, wsLockErr := s.acquireWireStateLock("codex")
+					if wsLockErr != nil {
+						return wsLockErr
+					}
+					defer unlockWS()
+				}
+				wsRec, hasWSRec, wsErr := s.readWireStateReadOnly("codex")
+				if wsErr != nil {
+					return wsErr
+				}
+				if hasWSRec {
+					if attrErr := verifyWireStateTargetAttribution("codex", wsRec, realTarget, ""); attrErr != nil {
+						return attrErr
+					}
+					if rmErr := s.removeWireStateUnlocked("codex"); rmErr != nil {
+						return rmErr
+					}
+					didWork = true
+				}
+				return nil
+			}(); err != nil {
+				return port.UnwireResult{}, err
+			}
+		}
+	} else if uRes != nil && s.hasForeignSkillPresentReadOnly("codex") {
 		uRes.PreservedForeignSlots = appendUnique(uRes.PreservedForeignSlots, "skill")
-	}
-
-	_, hadWS, _ := s.readWireStateReadOnly("codex")
-	if wsErr := s.removeWireState("codex"); wsErr != nil {
-		return port.UnwireResult{}, wsErr
-	}
-	if hadWS {
-		didWork = true
 	}
 
 	if uRes != nil {
@@ -769,12 +883,23 @@ func verifyCodexUnwireSemantics(updated string, removedProvider bool, restorePro
 	return nil
 }
 
-func (s *JSONSettingsStore) writeCodexBackup(path string, b codexProviderBackup) error {
+func encodeCodexBackup(b codexProviderBackup) ([]byte, error) {
 	encoded, err := json.MarshalIndent(b, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	encoded = append(encoded, '\n')
+	if err := checkMaxWriteBytes("codex-statusline.json", encoded, paths.MaxConfigFileBytes); err != nil {
+		return nil, err
+	}
+	return encoded, nil
+}
+
+func (s *JSONSettingsStore) writeCodexBackup(path string, b codexProviderBackup) error {
+	encoded, err := encodeCodexBackup(b)
 	if err != nil {
 		return err
 	}
-	encoded = append(encoded, '\n')
 	return s.writeAtomic(path, encoded, 0o600)
 }
 

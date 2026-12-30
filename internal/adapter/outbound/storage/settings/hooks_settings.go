@@ -56,6 +56,7 @@ type hookMatcherGroup struct {
 
 type agyHooksBackup struct {
 	Host        string          `json:"host"`
+	TargetPath  string          `json:"targetPath,omitempty"`
 	BackedUpAt  string          `json:"backedUpAt"`
 	HadPrevious bool            `json:"hadPrevious"`
 	Previous    json.RawMessage `json:"previous,omitempty"`
@@ -358,7 +359,7 @@ func classifyAgyHooksEntry(raw json.RawMessage) (OwnershipState, bool) {
 }
 
 func (s *JSONSettingsStore) inspectAgyHooks(hooksPath string) (OwnershipState, bool, error) {
-	raw, err := os.ReadFile(hooksPath)
+	raw, err := readConfigFileBounded(hooksPath, true)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return OwnershipNone, false, nil
@@ -411,7 +412,7 @@ func (s *JSONSettingsStore) EnsureHooksOnly(host, binaryPath string) error {
 	}
 	defer unlockSettings()
 
-	raw, err := os.ReadFile(realSettings)
+	raw, err := readConfigFileBounded(realSettings, true)
 	if err != nil {
 		return err
 	}
@@ -425,6 +426,34 @@ func (s *JSONSettingsStore) EnsureHooksOnly(host, binaryPath string) error {
 	}
 
 	if h == "claude" {
+		unlockWS, wsLockErr := s.acquireWireStateLock("claude")
+		if wsLockErr != nil {
+			return fmt.Errorf("lock wire-state for claude: %w", wsLockErr)
+		}
+		defer unlockWS()
+
+		wsPrev, hasWSPrev, wsErr := s.readWireStateReadOnly("claude")
+		if wsErr != nil {
+			return fmt.Errorf("read wire-state for claude: %w", wsErr)
+		}
+		if hasWSPrev {
+			if attrErr := verifyWireStateTargetAttribution("claude", wsPrev, realSettings, ""); attrErr != nil {
+				return attrErr
+			}
+		}
+		bkPath := s.backupPath("claude")
+		if bRaw, bErr := readBackupFileBounded(bkPath); bErr == nil {
+			var b statusLineBackup
+			if uErr := json.Unmarshal(bRaw, &b); uErr != nil {
+				return fmt.Errorf("corrupt backup %s (%w); preserving untouched — resolve manually", bkPath, uErr)
+			}
+			if attrErr := verifyBackupTargetAttribution(bkPath, b.SettingsPath, realSettings); attrErr != nil {
+				return attrErr
+			}
+		} else if !errors.Is(bErr, os.ErrNotExist) {
+			return bErr
+		}
+
 		if err := upsertClaudeHooks(doc, binaryPath); err != nil {
 			return err
 		}
@@ -433,17 +462,35 @@ func (s *JSONSettingsStore) EnsureHooksOnly(host, binaryPath string) error {
 			return err
 		}
 		outBytes = append(outBytes, '\n')
+		if err := checkMaxWriteBytes(sp, outBytes, paths.MaxConfigFileBytes); err != nil {
+			return err
+		}
+		candWS := wsPrev
+		candWS.Host = "claude"
+		candWS.BinaryPath = binaryPath
+		candWS.SettingsPath = sp
+		candWS.StatusLineCmd = slCmd
+		candWS.HooksPath = sp
+		candWS.HooksInstalled = true
+		candWS.ContentSHA256 = sha256HexBytes(outBytes)
+		if _, err := encodeWireState(candWS); err != nil {
+			return err
+		}
 		if err := s.writeAtomic(realSettings, outBytes, perm); err != nil {
 			return err
 		}
-		return s.mergeWireState("claude", func(rec *WireStateRecord) {
+		if wsErr := s.mergeWireStateUnlocked("claude", func(rec *WireStateRecord) {
 			rec.BinaryPath = binaryPath
 			rec.SettingsPath = sp
 			rec.StatusLineCmd = slCmd
 			rec.HooksPath = sp
 			rec.HooksInstalled = true
 			rec.ContentSHA256 = sha256HexBytes(outBytes)
-		})
+		}); wsErr != nil {
+			rollbackFileBytes(realSettings, true, raw, perm)
+			return wsErr
+		}
+		return nil
 	}
 
 	// Agy: write top-level "agent-hud" key in ~/.gemini/config/hooks.json only if none or owned.
@@ -461,14 +508,62 @@ func (s *JSONSettingsStore) EnsureHooksOnly(host, binaryPath string) error {
 	}
 	defer unlockHooks()
 
-	hooksDoc := make(map[string]json.RawMessage)
-	if hRaw, rErr := os.ReadFile(realHooks); rErr == nil && len(strings.TrimSpace(string(hRaw))) > 0 {
-		parsed, pErr := parseSettingsObject(hRaw)
-		if pErr != nil {
-			return fmt.Errorf("parse %s: %w", hooksPath, pErr)
+	unlockWS, wsLockErr := s.acquireWireStateLock("agy")
+	if wsLockErr != nil {
+		return fmt.Errorf("lock wire-state for agy: %w", wsLockErr)
+	}
+	defer unlockWS()
+
+	wsPrev, hasWSPrev, wsErr := s.readWireStateReadOnly("agy")
+	if wsErr != nil {
+		return fmt.Errorf("read wire-state for agy: %w", wsErr)
+	}
+	if hasWSPrev {
+		if attrErr := verifyWireStateTargetAttribution("agy", wsPrev, realSettings, realHooks); attrErr != nil {
+			return attrErr
 		}
-		hooksDoc = parsed
-	} else if rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
+	}
+	if bkPath := s.backupPath("agy"); bkPath != "" {
+		if bRaw, bErr := readBackupFileBounded(bkPath); bErr == nil {
+			var b statusLineBackup
+			if uErr := json.Unmarshal(bRaw, &b); uErr != nil {
+				return fmt.Errorf("corrupt backup %s (%w); preserving untouched — resolve manually", bkPath, uErr)
+			}
+			if attrErr := verifyBackupTargetAttribution(bkPath, b.SettingsPath, realSettings); attrErr != nil {
+				return attrErr
+			}
+		} else if !errors.Is(bErr, os.ErrNotExist) {
+			return bErr
+		}
+	}
+	if hbPath := s.agyHooksBackupPath(); hbPath != "" {
+		if hbRaw, hbErr := readBackupFileBounded(hbPath); hbErr == nil {
+			var hb agyHooksBackup
+			if uErr := json.Unmarshal(hbRaw, &hb); uErr != nil {
+				return fmt.Errorf("corrupt backup %s (%w); preserving untouched — resolve manually", hbPath, uErr)
+			}
+			if attrErr := verifyBackupTargetAttribution(hbPath, hb.TargetPath, realHooks); attrErr != nil {
+				return attrErr
+			}
+		} else if !errors.Is(hbErr, os.ErrNotExist) {
+			return hbErr
+		}
+	}
+
+	hooksDoc := make(map[string]json.RawMessage)
+	var origHooksBytes []byte
+	hadOrigHooks := false
+	if hRaw, rErr := readConfigFileBounded(realHooks, true); rErr == nil {
+		origHooksBytes = hRaw
+		hadOrigHooks = true
+		if len(strings.TrimSpace(string(hRaw))) > 0 {
+			parsed, pErr := parseSettingsObject(hRaw)
+			if pErr != nil {
+				return fmt.Errorf("parse %s: %w", hooksPath, pErr)
+			}
+			hooksDoc = parsed
+		}
+	} else if !errors.Is(rErr, os.ErrNotExist) {
 		return rErr
 	}
 	hooksOwn, _ := classifyAgyHooksEntry(hooksDoc["agent-hud"])
@@ -486,25 +581,54 @@ func (s *JSONSettingsStore) EnsureHooksOnly(host, binaryPath string) error {
 		return err
 	}
 	hooksOut = append(hooksOut, '\n')
+	if err := checkMaxWriteBytes(hooksPath, hooksOut, paths.MaxConfigFileBytes); err != nil {
+		return err
+	}
+	candWS := wsPrev
+	candWS.Host = "agy"
+	candWS.BinaryPath = binaryPath
+	candWS.SettingsPath = sp
+	candWS.StatusLineCmd = slCmd
+	candWS.HooksPath = hooksPath
+	candWS.HooksInstalled = true
+	candWS.ContentSHA256 = sha256HexBytes(raw, hooksOut)
+	if _, err := encodeWireState(candWS); err != nil {
+		return err
+	}
 	if err := s.writeAtomic(realHooks, hooksOut, hooksPerm); err != nil {
 		return err
 	}
-	return s.mergeWireState("agy", func(rec *WireStateRecord) {
+	if wsErr := s.mergeWireStateUnlocked("agy", func(rec *WireStateRecord) {
 		rec.BinaryPath = binaryPath
 		rec.SettingsPath = sp
 		rec.StatusLineCmd = slCmd
 		rec.HooksPath = hooksPath
 		rec.HooksInstalled = true
 		rec.ContentSHA256 = sha256HexBytes(raw, hooksOut)
-	})
+	}); wsErr != nil {
+		rollbackFileBytes(realHooks, hadOrigHooks, origHooksBytes, hooksPerm)
+		return wsErr
+	}
+	return nil
+}
+
+func encodeAgyHooksBackup(b agyHooksBackup) ([]byte, error) {
+	encoded, err := json.MarshalIndent(b, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	encoded = append(encoded, '\n')
+	if err := checkMaxWriteBytes("agy-hooks.json", encoded, paths.MaxConfigFileBytes); err != nil {
+		return nil, err
+	}
+	return encoded, nil
 }
 
 func (s *JSONSettingsStore) writeAgyHooksBackup(path string, b agyHooksBackup) error {
-	encoded, err := json.MarshalIndent(b, "", "  ")
+	encoded, err := encodeAgyHooksBackup(b)
 	if err != nil {
 		return err
 	}
-	encoded = append(encoded, '\n')
 	return s.writeAtomic(path, encoded, 0o600)
 }
 
