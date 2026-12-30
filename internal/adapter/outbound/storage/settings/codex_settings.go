@@ -895,14 +895,6 @@ func encodeCodexBackup(b codexProviderBackup) ([]byte, error) {
 	return encoded, nil
 }
 
-func (s *JSONSettingsStore) writeCodexBackup(path string, b codexProviderBackup) error {
-	encoded, err := encodeCodexBackup(b)
-	if err != nil {
-		return err
-	}
-	return s.writeAtomic(path, encoded, 0o600)
-}
-
 // ── Lexical-aware surgical TOML editor (100% comment/formatting/multiline-string/BOM preserving) ──
 
 type tomlSection struct {

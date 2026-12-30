@@ -217,14 +217,15 @@ func TestCrossTargetUnwireHooksSkillAndFinalizeRejectMismatchAndPreserveBackup(t
 		root := t.TempDir()
 		dataHome := filepath.Join(root, "data")
 		binDir := filepath.Join(dataHome, "agent-hud", "bin")
-		binPath := filepath.Join(binDir, "agent-hud")
+		binName := filepath.Base(paths.StableBinaryPath(map[string]string{"HOME": root, "XDG_DATA_HOME": dataHome}))
+		binPath := filepath.Join(binDir, binName)
 		_ = os.MkdirAll(binDir, 0o700)
 		_ = os.WriteFile(binPath, []byte("bin-v2"), 0o755)
 		binSum := sha256.Sum256([]byte("bin-v2"))
 		binSHAStr := hex.EncodeToString(binSum[:])
 		binMeta, _ := json.Marshal(paths.ManagedBinaryMetadata{
 			SchemaVersion:   1,
-			BinaryName:      "agent-hud",
+			BinaryName:      binName,
 			SHA256:          binSHAStr,
 			InstalledAtUnix: 1700000000,
 			PublishGenID:    "1111222233334444",
@@ -334,12 +335,12 @@ func TestCrossTargetUnwireHooksSkillAndFinalizeRejectMismatchAndPreserveBackup(t
 			}
 		}
 
-		// (d) EnsureManagedSkillForUpdate in B MUST NOT silently consume A's wire-state or mutate B.
+		// (d) EnsureManagedSkillForUpdate in B MUST fail closed when wire-state belongs to dir A!
 		exp := port.ExpectedBinaryIdentity{Version: "2.2.0", SHA256: binSHAStr}
 		for _, h := range []string{"claude", "agy", "codex"} {
 			act, err := storeB.EnsureManagedSkillForUpdate(h, exp)
-			if err == nil && act.Status == "fixed" {
-				t.Fatalf("EnsureManagedSkillForUpdate(%s) in dir B must not mutate B using dir A wire-state: %+v", h, act)
+			if err == nil || act.Status != "failed" {
+				t.Fatalf("EnsureManagedSkillForUpdate(%s) in dir B MUST fail closed on dir A wire-state mismatch: act=%+v err=%v", h, act, err)
 			}
 		}
 

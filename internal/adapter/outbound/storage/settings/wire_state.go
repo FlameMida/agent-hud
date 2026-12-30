@@ -87,7 +87,7 @@ func verifyBackupTargetAttribution(backupPath, recordedTarget, currentCanonTarge
 	}
 	recCanon, err := paths.ResolveCanonicalTarget(recordedTarget)
 	if err != nil {
-		return fmt.Errorf("backup %s target path %q cannot be resolved (%v); preserving backup untouched — resolve manually", backupPath, recordedTarget, err)
+		return fmt.Errorf("backup %s target path %q cannot be resolved (%w); preserving backup untouched — resolve manually", backupPath, recordedTarget, err)
 	}
 	if !sameCanonicalPath(recCanon, currentCanonTarget) {
 		return fmt.Errorf("backup %s belongs to a different target (%s != %s); preserving backup untouched — switch back to the original directory or remove %s manually", backupPath, recCanon, currentCanonTarget, backupPath)
@@ -99,7 +99,7 @@ func verifyWireStateTargetAttribution(host string, rec WireStateRecord, currentC
 	if strings.TrimSpace(rec.SettingsPath) != "" {
 		recCanon, err := paths.ResolveCanonicalTarget(rec.SettingsPath)
 		if err != nil {
-			return fmt.Errorf("wire-state for %s has unresolvable settingsPath %q (%v); preserving untouched — resolve manually", host, rec.SettingsPath, err)
+			return fmt.Errorf("wire-state for %s has unresolvable settingsPath %q (%w); preserving untouched — resolve manually", host, rec.SettingsPath, err)
 		}
 		if !sameCanonicalPath(recCanon, currentCanonSettings) {
 			return fmt.Errorf("wire-state for %s belongs to a different target (%s != %s); preserving untouched — switch back to the original directory or resolve manually", host, recCanon, currentCanonSettings)
@@ -108,7 +108,7 @@ func verifyWireStateTargetAttribution(host string, rec WireStateRecord, currentC
 	if host == "agy" && currentCanonHooks != "" && strings.TrimSpace(rec.HooksPath) != "" {
 		recHooksCanon, err := paths.ResolveCanonicalTarget(rec.HooksPath)
 		if err != nil {
-			return fmt.Errorf("wire-state for agy has unresolvable hooksPath %q (%v); preserving untouched — resolve manually", rec.HooksPath, err)
+			return fmt.Errorf("wire-state for agy has unresolvable hooksPath %q (%w); preserving untouched — resolve manually", rec.HooksPath, err)
 		}
 		if !sameCanonicalPath(recHooksCanon, currentCanonHooks) {
 			return fmt.Errorf("wire-state for agy belongs to a different hooks target (%s != %s); preserving untouched — switch back to the original directory or resolve manually", recHooksCanon, currentCanonHooks)
@@ -241,47 +241,6 @@ func (s *JSONSettingsStore) removeWireStateUnlocked(host string) error {
 		return err
 	}
 	return paths.RemoveRegularFilePinned(canonParent, filepath.Base(p))
-}
-
-// mergeWireState locks <DataDir>/wire-state/<host>.json.lock, reads any existing record,
-// applies fn to preserve unrelated fields (such as skill ownership/opt-out), and writes atomically.
-func (s *JSONSettingsStore) mergeWireState(host string, fn func(*WireStateRecord)) error {
-	h := strings.ToLower(strings.TrimSpace(host))
-	unlock, err := s.acquireWireStateLock(h)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	return s.mergeWireStateUnlocked(h, fn)
-}
-
-// removeWireState deletes <DataDir>/wire-state/<host>.json under its lock if present,
-// returning any non-ENOENT error. It creates no lock or directory when the file does not exist.
-func (s *JSONSettingsStore) removeWireState(host string) error {
-	h := strings.ToLower(strings.TrimSpace(host))
-	p := s.wireStatePath(h)
-	if p == "" {
-		return nil
-	}
-	fi, err := os.Lstat(p)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	if fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing to remove symlink wire-state %q", p)
-	}
-	if !fi.Mode().IsRegular() {
-		return fmt.Errorf("refusing to remove non-regular wire-state %q", p)
-	}
-	unlock, err := s.acquireWireStateLock(h)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	return s.removeWireStateUnlocked(h)
 }
 
 // computeWireStateDrift evaluates the 5-rule semantic drift matrix against live disk inspection.

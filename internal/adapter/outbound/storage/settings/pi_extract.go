@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	agenthud "github.com/FlameMida/agent-hud"
@@ -28,8 +29,35 @@ const (
 	piExtractLockWait = 2 * time.Second
 )
 
-// piSwapRenameHook allows deterministic fault injection for State 7 (activate + rollback rename failure) tests.
-var piSwapRenameHook = os.Rename
+var (
+	errPiPackageNotInstalled = errors.New("pi-package not installed")
+
+	// piSwapRenameMu guards piSwapRenameHook for race-safe fault injection in tests.
+	piSwapRenameMu   sync.RWMutex
+	piSwapRenameHook = os.Rename
+)
+
+func getPiSwapRenameHook() func(oldpath, newpath string) error {
+	piSwapRenameMu.RLock()
+	fn := piSwapRenameHook
+	piSwapRenameMu.RUnlock()
+	if fn == nil {
+		return os.Rename
+	}
+	return fn
+}
+
+func setPiSwapRenameHook(fn func(oldpath, newpath string) error) (restore func()) {
+	piSwapRenameMu.Lock()
+	prev := piSwapRenameHook
+	piSwapRenameHook = fn
+	piSwapRenameMu.Unlock()
+	return func() {
+		piSwapRenameMu.Lock()
+		piSwapRenameHook = prev
+		piSwapRenameMu.Unlock()
+	}
+}
 
 type piPackageManifest struct {
 	BinaryVersion string            `json:"binaryVersion"`
@@ -183,6 +211,10 @@ func ensureEmbeddedPiPackageLocked(dataDir string, fsys fs.FS, version string, p
 		if scanErr != nil {
 			return "", false, false, fmt.Errorf("scan pi-package previous candidates: %w", scanErr)
 		}
+		if len(cands) == 0 && preserveNewer {
+			// Update-only path (EnsureManagedPiPackageForUpdate): never fresh-install when absent inside pi-package.lock.
+			return "", false, false, errPiPackageNotInstalled
+		}
 		if len(cands) >= 2 {
 			// State 6: ambiguous multi-candidate recovery -> preserve all and require manual intervention.
 			return "", false, false, fmt.Errorf("ambiguous pi-package recovery: %s is missing and multiple backup candidates exist (%s); inspect and restore or remove stale candidates manually", pkgDir, strings.Join(cands, ", "))
@@ -192,7 +224,7 @@ func ensureEmbeddedPiPackageLocked(dataDir string, fsys fs.FS, version string, p
 			if _, vErr := verifyManagedPiPackageSelfConsistent(cands[0]); vErr != nil {
 				return "", false, false, fmt.Errorf("cannot recover pi-package from %s (%w); preserving candidate untouched — inspect or remove it manually", cands[0], vErr)
 			}
-			if rErr := piSwapRenameHook(cands[0], pkgDir); rErr != nil {
+			if rErr := getPiSwapRenameHook()(cands[0], pkgDir); rErr != nil {
 				return "", false, false, fmt.Errorf("recover pi-package from %s: %w", cands[0], rErr)
 			}
 		}
@@ -305,9 +337,10 @@ func ensureEmbeddedPiPackageLocked(dataDir string, fsys fs.FS, version string, p
 		return "", false, false, fmt.Errorf("stat %s: %w", prevDir, prevErr)
 	}
 
+	renameFn := getPiSwapRenameHook()
 	hadExisting := false
 	if _, statErr := os.Lstat(pkgDir); statErr == nil {
-		if err := piSwapRenameHook(pkgDir, swapPrevDir); err != nil {
+		if err := renameFn(pkgDir, swapPrevDir); err != nil {
 			return "", false, false, fmt.Errorf("backup existing pi-package before swap: %w", err)
 		}
 		hadExisting = true
@@ -315,9 +348,9 @@ func ensureEmbeddedPiPackageLocked(dataDir string, fsys fs.FS, version string, p
 		return "", false, false, fmt.Errorf("stat %s: %w", pkgDir, statErr)
 	}
 
-	if actErr := piSwapRenameHook(stageDir, pkgDir); actErr != nil {
+	if actErr := renameFn(stageDir, pkgDir); actErr != nil {
 		if hadExisting {
-			if rbErr := piSwapRenameHook(swapPrevDir, pkgDir); rbErr != nil {
+			if rbErr := renameFn(swapPrevDir, pkgDir); rbErr != nil {
 				// State 7: preserve stageDir and swapPrevDir, join BOTH activate and rollback errors!
 				stageCleanup = false
 				return "", false, false, errors.Join(
@@ -632,28 +665,6 @@ func (s *JSONSettingsStore) EnsureManagedPiPackageForUpdate(expected port.Expect
 		return act, errors.New(msg)
 	}
 
-	pkgDir := filepath.Join(dd, piPackageDirName)
-	_, pkgStatErr := os.Lstat(pkgDir)
-	if pkgStatErr != nil && !errors.Is(pkgStatErr, os.ErrNotExist) {
-		act.Status = "failed"
-		act.Message = pkgStatErr.Error()
-		return act, pkgStatErr
-	}
-	if errors.Is(pkgStatErr, os.ErrNotExist) {
-		cands, scanErr := scanPiPackagePrevCandidates(dd)
-		if scanErr != nil {
-			act.Status = "failed"
-			act.Message = scanErr.Error()
-			return act, scanErr
-		}
-		if len(cands) == 0 {
-			act.Status = "skipped"
-			act.Message = "not_installed"
-			return act, nil
-		}
-	}
-	act.Target = pkgDir
-
 	fsys := s.piPackageFS
 	if fsys == nil {
 		fsys = agenthud.PiPackageFS
@@ -662,12 +673,19 @@ func (s *JSONSettingsStore) EnsureManagedPiPackageForUpdate(expected port.Expect
 	if strings.TrimSpace(ver) == "" {
 		ver = s.binaryVersion
 	}
-	_, updated, preservedNewer, err := ensureEmbeddedPiPackageLocked(dd, fsys, ver, true)
+	pkgDir, updated, preservedNewer, err := ensureEmbeddedPiPackageLocked(dd, fsys, ver, true)
 	if err != nil {
+		if errors.Is(err, errPiPackageNotInstalled) {
+			act.Status = "skipped"
+			act.Message = "not_installed"
+			return act, nil
+		}
+		act.Target = filepath.Join(dd, piPackageDirName)
 		act.Status = "failed"
 		act.Message = err.Error()
 		return act, err
 	}
+	act.Target = pkgDir
 	if preservedNewer {
 		act.Status = "skipped"
 		act.Message = "newer_version_preserved"

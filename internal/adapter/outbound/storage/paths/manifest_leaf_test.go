@@ -75,6 +75,10 @@ func TestCleanManifestOwnedDirDetailedSeparatesUnlistedModifiedAndReadErrors(t *
 		if !slices.Contains(res.PreservedUnlisted, userPath) {
 			t.Fatalf("expected user-note.txt in PreservedUnlisted, got %+v", res)
 		}
+		manifestPath := filepath.Join(dir, ".manifest.json")
+		if slices.Contains(res.PreservedUnlisted, manifestPath) {
+			t.Fatalf("retained .manifest.json must not be misclassified as PreservedUnlisted: %+v", res)
+		}
 		if !slices.Contains(res.FailedPaths, hugePath) || !slices.Contains(res.FailedPaths, skillPath) {
 			t.Fatalf("expected huge.ts (>4MiB) and SKILL.md (>1MiB) in FailedPaths, got %+v", res)
 		}

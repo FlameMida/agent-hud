@@ -1118,14 +1118,6 @@ func encodeStatusLineBackup(b statusLineBackup) ([]byte, error) {
 	return encoded, nil
 }
 
-func (s *JSONSettingsStore) writeBackup(path string, b statusLineBackup) error {
-	encoded, err := encodeStatusLineBackup(b)
-	if err != nil {
-		return err
-	}
-	return s.writeAtomic(path, encoded, 0o600)
-}
-
 func writeAtomicWithPerm(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {

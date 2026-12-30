@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -105,19 +106,24 @@ func TestReadBoundedRegularFileMatrixAndRoot(t *testing.T) {
 	// 5. Symlink: RejectSymlink=true returns ErrSymlinkRejected; false allows valid symlink to regular file.
 	symPath := filepath.Join(dir, "link.txt")
 	if err := os.Symlink(exactPath, symPath); err != nil {
-		t.Fatalf("symlink: %v", err)
-	}
-	if got, err := ReadBoundedRegularFile(symPath, BoundedReadOptions{
-		MaxBytes:      1024,
-		RejectSymlink: true,
-	}); !errors.Is(err, ErrSymlinkRejected) || got != nil {
-		t.Fatalf("symlink RejectSymlink=true: got=(%v, %v), want (nil, ErrSymlinkRejected)", got, err)
-	}
-	if got, err := ReadBoundedRegularFile(symPath, BoundedReadOptions{
-		MaxBytes:      1024,
-		RejectSymlink: false,
-	}); err != nil || !bytes.Equal(got, exactData) {
-		t.Fatalf("symlink RejectSymlink=false: got=(%q, %v), want (%q, nil)", got, err, exactData)
+		if runtime.GOOS == "windows" {
+			t.Logf("skipping symlink assertions on unprivileged Windows: %v", err)
+		} else {
+			t.Fatalf("symlink: %v", err)
+		}
+	} else {
+		if got, err := ReadBoundedRegularFile(symPath, BoundedReadOptions{
+			MaxBytes:      1024,
+			RejectSymlink: true,
+		}); !errors.Is(err, ErrSymlinkRejected) || got != nil {
+			t.Fatalf("symlink RejectSymlink=true: got=(%v, %v), want (nil, ErrSymlinkRejected)", got, err)
+		}
+		if got, err := ReadBoundedRegularFile(symPath, BoundedReadOptions{
+			MaxBytes:      1024,
+			RejectSymlink: false,
+		}); err != nil || !bytes.Equal(got, exactData) {
+			t.Fatalf("symlink RejectSymlink=false: got=(%q, %v), want (%q, nil)", got, err, exactData)
+		}
 	}
 
 	// 6. Missing file returns os.ErrNotExist.
@@ -139,8 +145,14 @@ func TestReadBoundedRegularFileMatrixAndRoot(t *testing.T) {
 	defer func() { _ = root.Close() }()
 
 	relLink := filepath.Join(dir, "rel-link.txt")
+	relLinkOK := true
 	if err := os.Symlink("exact.txt", relLink); err != nil {
-		t.Fatalf("rel symlink: %v", err)
+		if runtime.GOOS == "windows" {
+			relLinkOK = false
+			t.Logf("skipping root symlink assertions on unprivileged Windows: %v", err)
+		} else {
+			t.Fatalf("rel symlink: %v", err)
+		}
 	}
 
 	if got, err := ReadBoundedRegularFileInRoot(root, "empty.txt", BoundedReadOptions{MaxBytes: 0, StrictSnapshot: true, RejectSymlink: true}); err != nil || len(got) != 0 {
@@ -155,11 +167,13 @@ func TestReadBoundedRegularFileMatrixAndRoot(t *testing.T) {
 	if got, err := ReadBoundedRegularFileInRoot(root, "subdir", BoundedReadOptions{MaxBytes: 1024, StrictSnapshot: true, RejectSymlink: true}); !errors.Is(err, ErrNotRegularFile) || got != nil {
 		t.Fatalf("root subdir: got=(%v, %v), want ErrNotRegularFile", got, err)
 	}
-	if got, err := ReadBoundedRegularFileInRoot(root, "rel-link.txt", BoundedReadOptions{MaxBytes: 1024, StrictSnapshot: true, RejectSymlink: true}); !errors.Is(err, ErrSymlinkRejected) || got != nil {
-		t.Fatalf("root symlink reject: got=(%v, %v), want ErrSymlinkRejected", got, err)
-	}
-	if got, err := ReadBoundedRegularFileInRoot(root, "rel-link.txt", BoundedReadOptions{MaxBytes: 1024, StrictSnapshot: true, RejectSymlink: false}); err != nil || !bytes.Equal(got, exactData) {
-		t.Fatalf("root symlink allow: got=(%q, %v)", got, err)
+	if relLinkOK {
+		if got, err := ReadBoundedRegularFileInRoot(root, "rel-link.txt", BoundedReadOptions{MaxBytes: 1024, StrictSnapshot: true, RejectSymlink: true}); !errors.Is(err, ErrSymlinkRejected) || got != nil {
+			t.Fatalf("root symlink reject: got=(%v, %v), want ErrSymlinkRejected", got, err)
+		}
+		if got, err := ReadBoundedRegularFileInRoot(root, "rel-link.txt", BoundedReadOptions{MaxBytes: 1024, StrictSnapshot: true, RejectSymlink: false}); err != nil || !bytes.Equal(got, exactData) {
+			t.Fatalf("root symlink allow: got=(%q, %v)", got, err)
+		}
 	}
 	if _, err := ReadBoundedRegularFileInRoot(root, "missing.txt", BoundedReadOptions{MaxBytes: 1024, StrictSnapshot: true, RejectSymlink: true}); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("root missing: err=%v, want os.ErrNotExist", err)

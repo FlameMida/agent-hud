@@ -77,14 +77,6 @@ func (s *JSONSettingsStore) encodePiWireRecord(rec piWireRecord) ([]byte, error)
 	return encoded, nil
 }
 
-func (s *JSONSettingsStore) writePiWireRecordFull(rec piWireRecord) error {
-	encoded, err := s.encodePiWireRecord(rec)
-	if err != nil {
-		return err
-	}
-	return s.writeAtomic(s.piWireRecordPath(), encoded, 0o600)
-}
-
 func piEntryDigest(raw json.RawMessage) string {
 	var v any
 	if err := json.Unmarshal(raw, &v); err != nil {

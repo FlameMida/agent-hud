@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	agenthud "github.com/FlameMida/agent-hud"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
@@ -31,10 +32,13 @@ func TestEnsureEmbeddedPiPackage7StateRecoveryAndUpdateAntiDowngrade(t *testing.
 		binBody := []byte("stable-binary-" + ver)
 		binSum := sha256.Sum256(binBody)
 		binSHA := hex.EncodeToString(binSum[:])
-		_ = os.WriteFile(filepath.Join(binDir, "agent-hud"), binBody, 0o755)
+		binName := filepath.Base(paths.StableBinaryPath(map[string]string{
+			"AGENT_HUD_DATA_DIR": dataDir,
+		}))
+		_ = os.WriteFile(filepath.Join(binDir, binName), binBody, 0o755)
 		metaBytes, _ := json.Marshal(paths.ManagedBinaryMetadata{
 			SchemaVersion:   1,
-			BinaryName:      "agent-hud",
+			BinaryName:      binName,
 			SHA256:          binSHA,
 			InstalledAtUnix: 1700000000,
 			PublishGenID:    "aabbccdd11223344",
@@ -201,8 +205,7 @@ func TestEnsureEmbeddedPiPackage7StateRecoveryAndUpdateAntiDowngrade(t *testing.
 		}
 		actSentinel := errors.New("injected activate rename failure")
 		rbSentinel := errors.New("injected rollback rename failure")
-		prevHook := piSwapRenameHook
-		piSwapRenameHook = func(oldpath, newpath string) error {
+		restore := setPiSwapRenameHook(func(oldpath, newpath string) error {
 			if newpath == pkgDir && strings.Contains(filepath.Base(oldpath), ".stage-") {
 				return actSentinel
 			}
@@ -210,8 +213,8 @@ func TestEnsureEmbeddedPiPackage7StateRecoveryAndUpdateAntiDowngrade(t *testing.
 				return rbSentinel
 			}
 			return os.Rename(oldpath, newpath)
-		}
-		defer func() { piSwapRenameHook = prevHook }()
+		})
+		defer restore()
 
 		_, _, err = EnsureEmbeddedPiPackage(dd, fsV2, "2.0.0")
 		if !errors.Is(err, actSentinel) || !errors.Is(err, rbSentinel) {
@@ -261,6 +264,58 @@ func TestEnsureEmbeddedPiPackage7StateRecoveryAndUpdateAntiDowngrade(t *testing.
 		_ = os.WriteFile(filepath.Join(pkgDir, "adapters", "pi", "index.ts"), []byte("tampered"), 0o600)
 		if _, err := verifyManagedPiPackageSelfConsistent(pkgDir); err == nil {
 			t.Fatalf("expected error on tampered digest")
+		}
+	})
+
+	// Review-fix repro: EnsureManagedPiPackageForUpdate MUST check not_installed INSIDE pi-package.lock
+	// so a concurrent swap window never falsely returns skipped/not_installed.
+	t.Run("not_installed_check_serialized_under_pi_package_lock", func(t *testing.T) {
+		dd := filepath.Join(t.TempDir(), "agent-hud")
+		fsV1 := makeFS("export const v = 1;")
+		fsV2 := makeFS("export const v = 2;")
+		pkgDir, _, err := EnsureEmbeddedPiPackage(dd, fsV1, "1.0.0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		store, exp := setupUpdateStore(t, dd, fsV2, "2.0.0")
+
+		unlock, lErr := paths.AcquireFileLock(filepath.Join(dd, piPackageDirName+".lock"), piExtractLockAge, piExtractLockWait)
+		if lErr != nil {
+			t.Fatalf("AcquireFileLock: %v", lErr)
+		}
+		hidden := filepath.Join(dd, "swap-hidden-tmp")
+		if err := os.Rename(pkgDir, hidden); err != nil {
+			unlock()
+			t.Fatal(err)
+		}
+
+		type updateOutcome struct {
+			act port.PostApplyAction
+			err error
+		}
+		done := make(chan updateOutcome, 1)
+		go func() {
+			act, err := store.EnsureManagedPiPackageForUpdate(exp)
+			done <- updateOutcome{act: act, err: err}
+		}()
+
+		select {
+		case res := <-done:
+			_ = os.Rename(hidden, pkgDir)
+			unlock()
+			t.Fatalf("EnsureManagedPiPackageForUpdate bypassed pi-package.lock and returned early: %+v err=%v", res.act, res.err)
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		if err := os.Rename(hidden, pkgDir); err != nil {
+			unlock()
+			t.Fatal(err)
+		}
+		unlock()
+
+		res := <-done
+		if res.err != nil || res.act.Status != "fixed" {
+			t.Fatalf("expected EnsureManagedPiPackageForUpdate to wait on pi-package.lock and update, got %+v err=%v", res.act, res.err)
 		}
 	})
 }

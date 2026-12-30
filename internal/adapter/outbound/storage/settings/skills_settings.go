@@ -307,7 +307,7 @@ func (s *JSONSettingsStore) syncManagedSkillLocked(host string, skipSkill, respe
 			if attrErr := verifyWireStateTargetAttribution(h, rec, realSettings, realHooks); attrErr != nil {
 				return port.SkillSyncResult{Host: h, Path: skillFile, Status: "error", Error: attrErr.Error()}
 			}
-			if rec.SkillOptOut {
+			if wireStateMatchesTarget(rec, hasRec, realSettings) && rec.SkillOptOut {
 				return port.SkillSyncResult{Host: h, Path: skillFile, Status: "skipped_opt_out"}
 			}
 		}
@@ -412,7 +412,7 @@ func (s *JSONSettingsStore) syncManagedSkillLocked(host string, skipSkill, respe
 	if h == "agy" && strings.TrimSpace(rec.HooksPath) == "" {
 		rec.HooksPath = hp
 	}
-	if respectOptOut && hasRec && rec.SkillOptOut {
+	if respectOptOut && hasRec && wireStateMatchesTarget(rec, hasRec, realSettings) && rec.SkillOptOut {
 		return port.SkillSyncResult{Host: h, Path: skillFile, Status: "skipped_opt_out"}
 	}
 

@@ -550,6 +550,7 @@ export class DaemonClient {
   private readonly expectedCacheDirHash: string;
   private readonly idleTimeout: string;
   private readonly env: NodeJS.ProcessEnv;
+  private readonly rawEnv: NodeJS.ProcessEnv | undefined;
   private readonly spawnCooldownMs: number;
   private readonly requestTimeoutMs: number;
   private readonly restartBudgetMs: number;
@@ -575,6 +576,7 @@ export class DaemonClient {
 
   constructor(opts: DaemonClientOptions = {}) {
     const rawEnv = opts.env;
+    this.rawEnv = rawEnv;
     this.env = rawEnv ?? process.env;
     this.binaryPath = opts.binaryPath ?? null;
     this.expectedVersion = opts.expectedVersion?.trim() || undefined;
@@ -983,7 +985,7 @@ export class DaemonClient {
           // endpoint isolation to CacheDir is proven, and daemon supports pi_usage_v2 (auto-upgrade still blocked).
           const allowLegacyCompat =
             !this.hasExplicitSocket &&
-            isCacheIsolatedSocketPath(process.platform, this.socketPath, this.env) &&
+            isCacheIsolatedSocketPath(process.platform, this.socketPath, this.rawEnv) &&
             capabilities.includes(REQUIRED_DAEMON_CAPABILITY);
           if (!allowLegacyCompat) {
             return null;

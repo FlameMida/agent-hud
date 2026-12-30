@@ -252,12 +252,20 @@ func manifestAssetMaxBytes(rel string) int64 {
 // Unlisted, symlinked, modified, or unreadable/oversized files are preserved untouched and never removed.
 func CleanManifestOwnedDir(dir string) (removed, preserved []string, err error) {
 	res, err := CleanManifestOwnedDirDetailed(dir)
-	seen := make(map[string]struct{}, len(res.PreservedUnlisted)+len(res.PreservedModified)+len(res.FailedPaths))
+	seen := make(map[string]struct{}, len(res.PreservedUnlisted)+len(res.PreservedModified)+len(res.FailedPaths)+1)
 	for _, list := range [][]string{res.PreservedUnlisted, res.PreservedModified, res.FailedPaths} {
 		for _, p := range list {
 			if _, ok := seen[p]; !ok {
 				seen[p] = struct{}{}
 				preserved = append(preserved, p)
+			}
+		}
+	}
+	if strings.TrimSpace(dir) != "" {
+		manifestFullPath := filepath.Join(dir, piPackageManifestFile)
+		if _, ok := seen[manifestFullPath]; !ok {
+			if _, statErr := os.Lstat(manifestFullPath); statErr == nil {
+				preserved = append(preserved, manifestFullPath)
 			}
 		}
 	}
@@ -380,12 +388,17 @@ func CleanManifestOwnedDirDetailed(dir string) (CleanManifestResult, error) {
 
 	// Collect remaining subdirectories and unlisted entries via pinned root FS.
 	var dirs []string
-	classified := make(map[string]struct{}, len(res.PreservedModified)+len(res.FailedPaths))
+	classified := make(map[string]struct{}, len(res.PreservedModified)+len(res.FailedPaths)+1)
 	for _, p := range res.PreservedModified {
 		classified[p] = struct{}{}
 	}
 	for _, p := range res.FailedPaths {
 		classified[p] = struct{}{}
+	}
+	if manifestValid {
+		// When .manifest.json is retained solely because another managed entry was modified or failed,
+		// do not misclassify the package's own manifest as an unlisted user file.
+		classified[manifestFullPath] = struct{}{}
 	}
 	_ = fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {

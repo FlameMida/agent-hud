@@ -624,14 +624,6 @@ func encodeAgyHooksBackup(b agyHooksBackup) ([]byte, error) {
 	return encoded, nil
 }
 
-func (s *JSONSettingsStore) writeAgyHooksBackup(path string, b agyHooksBackup) error {
-	encoded, err := encodeAgyHooksBackup(b)
-	if err != nil {
-		return err
-	}
-	return s.writeAtomic(path, encoded, 0o600)
-}
-
 func rollbackFileBytes(targetPath string, hadOriginal bool, origBytes []byte, perm os.FileMode) {
 	_ = rollbackFileBytesErr(targetPath, hadOriginal, origBytes, perm)
 }
