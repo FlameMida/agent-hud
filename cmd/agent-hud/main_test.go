@@ -77,3 +77,36 @@ func TestMainRoutesThroughPackageLevelRun(t *testing.T) {
 		t.Fatalf("main.go: no function calls %s.Run(...)", cliPkg)
 	}
 }
+
+func TestShouldProbeOSLocaleGatesHotPathVersionAndAutoEnv(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		env  map[string]string
+		want bool
+	}{
+		{"hot_path_render", []string{"render", "-host", "claude"}, nil, false},
+		{"hot_path_hook", []string{"hook", "--host", "claude", "--event", "Stop"}, nil, false},
+		{"hot_path_daemon", []string{"daemon"}, nil, false},
+		{"hot_path_mcp", []string{"mcp"}, nil, false},
+		{"version_short", []string{"-v"}, nil, false},
+		{"version_long", []string{"--version"}, nil, false},
+		{"version_subcmd", []string{"version"}, nil, false},
+		{"version_with_help_probes_when_empty_env", []string{"version", "--help"}, nil, true},
+		{"lang_builtin_zh_skips_probe", []string{"--help"}, map[string]string{"LANG": "zh_CN.UTF-8"}, false},
+		{"language_builtin_ja_after_posix_and_unknown_skips_probe", []string{"doctor"}, map[string]string{"LC_ALL": "C.UTF-8", "LANG": "zz_ZZ.UTF-8", "LANGUAGE": "ja_JP"}, false},
+		{"agent_hud_locale_auto_empty_others_probes", []string{"--help"}, map[string]string{"AGENT_HUD_LOCALE": "auto"}, true},
+		{"posix_and_unknown_only_probes", []string{"doctor"}, map[string]string{"LC_ALL": "C.UTF-8", "LANG": "zz_ZZ.UTF-8"}, true},
+		{"custom_external_tag_only_conservatively_probes", []string{"--help"}, map[string]string{"LANG": "pt_BR.UTF-8"}, true},
+		{"help_empty_env_probes", []string{"--help"}, map[string]string{}, true},
+		{"no_args_empty_env_probes", []string{}, map[string]string{}, true},
+		{"system_locale_already_set_skips_probe", []string{"--help"}, map[string]string{"AGENT_HUD_SYSTEM_LOCALE": "zh-CN"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldProbeOSLocale(tc.args, tc.env); got != tc.want {
+				t.Errorf("shouldProbeOSLocale(%v, %v) = %v, want %v", tc.args, tc.env, got, tc.want)
+			}
+		})
+	}
+}

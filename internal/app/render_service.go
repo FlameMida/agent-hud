@@ -615,8 +615,8 @@ func (s *RenderService) RenderFallback(req port.RenderRequest) ([]byte, error) {
 
 	effProfile := config.ResolveForHost(profile, hostID)
 	if fbTr != nil {
-		if req.Env != nil && strings.TrimSpace(req.Env["AGENT_HUD_LOCALE"]) != "" {
-			effProfile.Locale = fbTr.ResolveLocale(req.Env["AGENT_HUD_LOCALE"], req.Env)
+		if exp := explicitEnvLocale(req.Env, fbTr); exp != "" {
+			effProfile.Locale = fbTr.ResolveLocale(exp, req.Env)
 		} else {
 			effProfile.Locale = fbTr.ResolveLocale(effProfile.Locale, req.Env)
 		}
@@ -769,8 +769,8 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 	// 3. Single-entry host resolution, locale resolution, Pi slot padding policy, and real host width.
 	effProfile := config.ResolveForHost(profile, hostID)
 	if s.tr != nil {
-		if req.Env != nil && strings.TrimSpace(req.Env["AGENT_HUD_LOCALE"]) != "" {
-			effProfile.Locale = s.tr.ResolveLocale(req.Env["AGENT_HUD_LOCALE"], req.Env)
+		if exp := explicitEnvLocale(req.Env, s.tr); exp != "" {
+			effProfile.Locale = s.tr.ResolveLocale(exp, req.Env)
 		} else {
 			effProfile.Locale = s.tr.ResolveLocale(effProfile.Locale, req.Env)
 		}
@@ -1169,8 +1169,8 @@ func (s *RenderService) renderCore(ctx context.Context, req port.RenderRequest, 
 					}
 					effProfile = config.ResolveForHost(profile, hostID)
 					if s.tr != nil {
-						if req.Env != nil && strings.TrimSpace(req.Env["AGENT_HUD_LOCALE"]) != "" {
-							effProfile.Locale = s.tr.ResolveLocale(req.Env["AGENT_HUD_LOCALE"], req.Env)
+						if exp := explicitEnvLocale(req.Env, s.tr); exp != "" {
+							effProfile.Locale = s.tr.ResolveLocale(exp, req.Env)
 						} else {
 							effProfile.Locale = s.tr.ResolveLocale(effProfile.Locale, req.Env)
 						}

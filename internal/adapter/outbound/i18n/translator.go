@@ -180,8 +180,38 @@ func (v memoryOnlyTranslatorView) HUD(locale, hudLocale, key string, data map[st
 	return v.Text(eff, key, data)
 }
 
+func (v memoryOnlyTranslatorView) HasLocaleCatalog(tag string) bool {
+	if v.parent == nil || isUnsetOrPOSIXLocale(tag) {
+		return false
+	}
+	norm := canonicalizeTag(tag)
+	if norm == "" {
+		return false
+	}
+	snap := v.parent.snap.Load()
+	checkKey := func(k string) bool {
+		if _, ok := v.parent.embeddedFiles[k]; ok {
+			return true
+		}
+		if snap != nil && snap.loaded[k] && snap.catalogs[k] != nil {
+			return true
+		}
+		return false
+	}
+	if checkKey(norm) {
+		return true
+	}
+	if base, _, ok := strings.Cut(norm, "-"); ok && base != "" {
+		if base == "zh" {
+			return checkKey("zh-CN")
+		}
+		return checkKey(base)
+	}
+	return false
+}
+
 func (v memoryOnlyTranslatorView) ResolveLocale(configured string, env map[string]string) string {
-	return v.parent.ResolveLocale(configured, env)
+	return resolveLocaleWithChecker(configured, env, v.HasLocaleCatalog)
 }
 
 func (v memoryOnlyTranslatorView) lookup(locale, key string) string {
@@ -279,21 +309,89 @@ func (t *EmbedTranslator) HUD(locale, hudLocale, key string, data map[string]any
 	return t.Text(eff, key, data)
 }
 
+// HasLocaleCatalog reports whether tag (or its base language) has a known embedded or indexed
+// custom catalog strictly in memory without performing any disk I/O.
+func (t *EmbedTranslator) HasLocaleCatalog(tag string) bool {
+	if t == nil || isUnsetOrPOSIXLocale(tag) {
+		return false
+	}
+	norm := canonicalizeTag(tag)
+	if norm == "" {
+		return false
+	}
+	checkKey := func(k string) bool {
+		if _, ok := t.embeddedFiles[k]; ok {
+			return true
+		}
+		if _, ok := t.customFiles[k]; ok {
+			return true
+		}
+		return false
+	}
+	if checkKey(norm) {
+		return true
+	}
+	if base, _, ok := strings.Cut(norm, "-"); ok && base != "" {
+		if base == "zh" {
+			return checkKey("zh-CN")
+		}
+		return checkKey(base)
+	}
+	return false
+}
+
 // ResolveLocale normalizes configured or environment locale tags (e.g., zh_CN.UTF-8 -> zh-CN).
 func (t *EmbedTranslator) ResolveLocale(configured string, env map[string]string) string {
+	return resolveLocaleWithChecker(configured, env, t.HasLocaleCatalog)
+}
+
+func isUnsetOrPOSIXLocale(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.EqualFold(s, "auto") {
+		return true
+	}
+	if idx := strings.IndexAny(s, ".@"); idx >= 0 {
+		s = s[:idx]
+	}
+	low := strings.ToLower(strings.TrimSpace(s))
+	return low == "" || low == "c" || low == "posix"
+}
+
+func resolveLocaleWithChecker(configured string, env map[string]string, hasCatalog func(string) bool) string {
 	cfg := strings.TrimSpace(configured)
 	if cfg != "" && !strings.EqualFold(cfg, "auto") {
 		if norm := canonicalizeTag(cfg); norm != "" {
 			return norm
 		}
 	}
+	tryCandidate := func(raw string) (string, bool) {
+		if isUnsetOrPOSIXLocale(raw) {
+			return "", false
+		}
+		norm := canonicalizeTag(raw)
+		if norm == "" {
+			return "", false
+		}
+		if hasCatalog != nil && !hasCatalog(raw) {
+			return "", false
+		}
+		return norm, true
+	}
 	if env != nil {
 		for _, k := range []string{"AGENT_HUD_LOCALE", "LC_ALL", "LC_MESSAGES", "LANG"} {
-			if raw := strings.TrimSpace(env[k]); raw != "" {
-				if norm := canonicalizeTag(raw); norm != "" {
+			if norm, ok := tryCandidate(env[k]); ok {
+				return norm
+			}
+		}
+		if langList := strings.TrimSpace(env["LANGUAGE"]); langList != "" {
+			for _, part := range strings.Split(langList, ":") {
+				if norm, ok := tryCandidate(part); ok {
 					return norm
 				}
 			}
+		}
+		if norm, ok := tryCandidate(env["AGENT_HUD_SYSTEM_LOCALE"]); ok {
+			return norm
 		}
 	}
 	return "en"
@@ -351,12 +449,18 @@ func canonicalizeTag(raw string) string {
 	}
 	s = strings.ReplaceAll(s, "_", "-")
 	low := strings.ToLower(s)
+	if strings.HasPrefix(low, "zh-hant") {
+		return "zh-TW"
+	}
+	if strings.HasPrefix(low, "zh-hans") {
+		return "zh-CN"
+	}
 	switch low {
 	case "c", "posix":
 		return "en"
-	case "zh", "zh-cn", "zh-sg", "zh-hans", "zh-hans-cn":
+	case "zh", "zh-cn", "zh-sg":
 		return "zh-CN"
-	case "zh-tw", "zh-hk", "zh-mo", "zh-hant", "zh-hant-tw":
+	case "zh-tw", "zh-hk", "zh-mo":
 		return "zh-TW"
 	case "ja", "ja-jp":
 		return "ja"

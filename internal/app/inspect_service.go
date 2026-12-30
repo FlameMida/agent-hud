@@ -396,49 +396,117 @@ func (s *InspectService) readOnlyCollectorsFiltered(allowDirOps, transcriptRedac
 	return out
 }
 
+type localeCatalogChecker interface {
+	HasLocaleCatalog(tag string) bool
+}
+
+func isUnsetOrPOSIXLocale(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.EqualFold(s, "auto") {
+		return true
+	}
+	if idx := strings.IndexAny(s, ".@"); idx >= 0 {
+		s = s[:idx]
+	}
+	low := strings.ToLower(strings.TrimSpace(s))
+	return low == "" || low == "c" || low == "posix"
+}
+
+func canonicalBuiltinLocale(raw string) (string, bool) {
+	if isUnsetOrPOSIXLocale(raw) {
+		return "", false
+	}
+	s := strings.TrimSpace(raw)
+	if idx := strings.IndexAny(s, ".@"); idx >= 0 {
+		s = s[:idx]
+	}
+	low := strings.ToLower(strings.ReplaceAll(s, "_", "-"))
+	switch {
+	case strings.HasPrefix(low, "zh-hant") || low == "zh-tw" || low == "zh-hk" || low == "zh-mo":
+		return "zh-TW", true
+	case strings.HasPrefix(low, "zh-hans") || low == "zh" || low == "zh-cn" || low == "zh-sg":
+		return "zh-CN", true
+	case low == "ja" || strings.HasPrefix(low, "ja-"):
+		return "ja", true
+	case low == "ko" || strings.HasPrefix(low, "ko-"):
+		return "ko", true
+	case low == "en" || strings.HasPrefix(low, "en-"):
+		return "en", true
+	default:
+		return "", false
+	}
+}
+
+// explicitEnvLocale returns an explicit AGENT_HUD_LOCALE override only when it is non-empty,
+// not "auto", not a C/POSIX placeholder, and maps to an available locale catalog.
+func explicitEnvLocale(env map[string]string, tr port.Translator) string {
+	if env == nil {
+		return ""
+	}
+	raw := strings.TrimSpace(env["AGENT_HUD_LOCALE"])
+	if isUnsetOrPOSIXLocale(raw) {
+		return ""
+	}
+	if tr != nil {
+		if checker, ok := tr.(localeCatalogChecker); ok {
+			if !checker.HasLocaleCatalog(raw) {
+				return ""
+			}
+			return raw
+		}
+	}
+	if _, ok := canonicalBuiltinLocale(raw); !ok {
+		return ""
+	}
+	return raw
+}
+
 func (s *InspectService) resolveLocaleTag(configured string, env map[string]string) string {
 	if s.tr != nil {
-		if env != nil && strings.TrimSpace(env["AGENT_HUD_LOCALE"]) != "" {
-			return s.tr.ResolveLocale(env["AGENT_HUD_LOCALE"], env)
+		if exp := explicitEnvLocale(env, s.tr); exp != "" {
+			return s.tr.ResolveLocale(exp, env)
 		}
 		return s.tr.ResolveLocale(configured, env)
 	}
 	// Pure fallback when InspectService was constructed without a Translator.
-	cand := strings.TrimSpace(configured)
-	if env != nil && strings.TrimSpace(env["AGENT_HUD_LOCALE"]) != "" {
-		cand = strings.TrimSpace(env["AGENT_HUD_LOCALE"])
+	if exp := explicitEnvLocale(env, nil); exp != "" {
+		if norm, ok := canonicalBuiltinLocale(exp); ok {
+			return norm
+		}
 	}
-	if cand == "" || strings.EqualFold(cand, "auto") {
-		if env != nil {
-			for _, k := range []string{"AGENT_HUD_LOCALE", "LC_ALL", "LC_MESSAGES", "LANG"} {
-				if v := strings.TrimSpace(env[k]); v != "" {
-					cand = v
-					break
+	cfg := strings.TrimSpace(configured)
+	if cfg != "" && !strings.EqualFold(cfg, "auto") {
+		if norm, ok := canonicalBuiltinLocale(cfg); ok {
+			return norm
+		}
+		if idx := strings.IndexAny(cfg, ".@"); idx >= 0 {
+			cfg = cfg[:idx]
+		}
+		cfg = strings.ReplaceAll(cfg, "_", "-")
+		low := strings.ToLower(cfg)
+		if low == "c" || low == "posix" {
+			return "en"
+		}
+		return cfg
+	}
+	if env != nil {
+		for _, k := range []string{"AGENT_HUD_LOCALE", "LC_ALL", "LC_MESSAGES", "LANG"} {
+			if norm, ok := canonicalBuiltinLocale(env[k]); ok {
+				return norm
+			}
+		}
+		if langList := strings.TrimSpace(env["LANGUAGE"]); langList != "" {
+			for _, part := range strings.Split(langList, ":") {
+				if norm, ok := canonicalBuiltinLocale(part); ok {
+					return norm
 				}
 			}
 		}
+		if norm, ok := canonicalBuiltinLocale(env["AGENT_HUD_SYSTEM_LOCALE"]); ok {
+			return norm
+		}
 	}
-	if cand == "" || strings.EqualFold(cand, "auto") {
-		return "en"
-	}
-	if idx := strings.IndexAny(cand, ".@"); idx >= 0 {
-		cand = cand[:idx]
-	}
-	cand = strings.ReplaceAll(cand, "_", "-")
-	switch strings.ToLower(cand) {
-	case "c", "posix", "en", "en-us", "en-gb":
-		return "en"
-	case "zh", "zh-cn", "zh-sg", "zh-hans":
-		return "zh-CN"
-	case "zh-tw", "zh-hk", "zh-mo", "zh-hant":
-		return "zh-TW"
-	case "ja", "ja-jp":
-		return "ja"
-	case "ko", "ko-kr":
-		return "ko"
-	default:
-		return cand
-	}
+	return "en"
 }
 
 func (s *InspectService) evaluateInspectTelemetry(

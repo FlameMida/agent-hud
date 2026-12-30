@@ -484,3 +484,115 @@ func TestFiveLocaleParityForPhase3TUIKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveLocaleAutoEnvLanguageListTraditionalChineseAndSystemFallback(t *testing.T) {
+	customDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(customDir, "pt-BR.json"), []byte(`{"hud.ctx":"contexto"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tr, err := i18n.NewEmbedTranslator(customDir)
+	if err != nil {
+		t.Fatalf("NewEmbedTranslator: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		cfg  string
+		env  map[string]string
+		want string
+	}{
+		{"auto_env_falls_to_lang_ja", "auto", map[string]string{"AGENT_HUD_LOCALE": "auto", "LANG": "ja_JP.UTF-8"}, "ja"},
+		{"auto_env_falls_to_system_locale_zh_cn", "auto", map[string]string{"AGENT_HUD_LOCALE": "AUTO", "AGENT_HUD_SYSTEM_LOCALE": "zh-CN"}, "zh-CN"},
+		{"posix_and_unknown_penetrate_to_language_ja", "auto", map[string]string{"LC_ALL": "C.UTF-8", "LANG": "zz_ZZ.UTF-8", "LANGUAGE": "ja_JP"}, "ja"},
+		{"language_list_zh_tw_first", "auto", map[string]string{"LANGUAGE": "zh_TW:zh_CN:en"}, "zh-TW"},
+		{"language_list_skips_empty_auto_posix", "auto", map[string]string{"LANGUAGE": ":auto:C:C.UTF-8:POSIX.UTF-8:ja_JP.UTF-8:en"}, "ja"},
+		{"language_list_skips_unknown_to_ko", "auto", map[string]string{"LANGUAGE": "zz_ZZ:ko_KR.UTF-8"}, "ko"},
+		{"language_list_hits_custom_pt_br", "auto", map[string]string{"LANGUAGE": "pt_BR:zh_CN"}, "pt-BR"},
+		{"lang_custom_pt_br_beats_system_locale", "auto", map[string]string{"LANG": "pt_BR.UTF-8", "AGENT_HUD_SYSTEM_LOCALE": "zh-CN"}, "pt-BR"},
+		{"system_locale_zh_hant_hk", "auto", map[string]string{"AGENT_HUD_SYSTEM_LOCALE": "zh-Hant-HK"}, "zh-TW"},
+		{"system_locale_zh_hans_sg", "auto", map[string]string{"AGENT_HUD_SYSTEM_LOCALE": "zh-Hans-SG"}, "zh-CN"},
+		{"lang_ja_beats_system_locale_zh_cn", "auto", map[string]string{"LANG": "ja_JP.UTF-8", "AGENT_HUD_SYSTEM_LOCALE": "zh-CN"}, "ja"},
+		{"empty_env_defaults_en", "auto", map[string]string{}, "en"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tr.ResolveLocale(tc.cfg, tc.env); got != tc.want {
+				t.Errorf("ResolveLocale(%q, %v) = %q, want %q", tc.cfg, tc.env, got, tc.want)
+			}
+		})
+	}
+
+	// Diskless MemoryOnlyView().ResolveLocale must perform ZERO disk reads!
+	t.Run("memory_only_view_zero_disk_reads", func(t *testing.T) {
+		trNoDisk, err := i18n.NewEmbedTranslatorWithReadFile(customDir, func(p string) ([]byte, error) {
+			t.Fatalf("MemoryOnlyView triggered unexpected disk read: %s", p)
+			return nil, os.ErrPermission
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		mem := trNoDisk.MemoryOnlyView()
+		got := mem.ResolveLocale("auto", map[string]string{
+			"LC_ALL":   "C.UTF-8",
+			"LANG":     "zz_ZZ.UTF-8",
+			"LANGUAGE": "ja_JP",
+		})
+		if got != "ja" {
+			t.Fatalf("MemoryOnlyView().ResolveLocale = %q, want ja", got)
+		}
+	})
+}
+
+func TestFiveLanguageCLICatalogKeyParityAndNonEmpty(t *testing.T) {
+	langs := []string{"en", "zh-CN", "zh-TW", "ja", "ko"}
+	requiredCLIKeys := []string{
+		"cli.help.tagline", "cli.help.usage",
+		"cli.help.group.core", "cli.help.group.lifecycle", "cli.help.group.other",
+		"cli.help.available_commands", "cli.help.flags", "cli.help.global_flags", "cli.help.more_info",
+		"cli.help.cmd.setup", "cli.help.cmd.config", "cli.help.cmd.inspect", "cli.help.cmd.preview",
+		"cli.help.cmd.doctor", "cli.help.cmd.update", "cli.help.cmd.init", "cli.help.cmd.wire",
+		"cli.help.cmd.unwire", "cli.help.cmd.path", "cli.help.cmd.sync", "cli.help.cmd.uninstall",
+		"cli.help.cmd.version", "cli.help.cmd.completion", "cli.help.cmd.help",
+		"cli.flag.help", "cli.flag.verbose", "cli.flag.popup", "cli.flag.version", "cli.flag.json",
+		"cli.err.invalid_args", "cli.err.run_help_hint", "cli.err.unknown_command",
+		"cli.out.update.updated_arrow", "cli.out.update.up_to_date", "cli.out.update.available",
+		"cli.out.update.folded_all", "cli.out.update.failed_prefix",
+		"cli.out.doctor.title", "cli.out.doctor.fix_title", "cli.out.doctor.sec.env", "cli.out.doctor.sec.hosts",
+		"cli.out.path.ready", "cli.out.init.detect_title", "cli.out.wire.wired", "cli.out.wire.unwired",
+		"cli.out.sync.title", "cli.out.uninstall.plan_title", "cli.out.config.scope_global",
+	}
+
+	catalogs := make(map[string]map[string]string, len(langs))
+	for _, lang := range langs {
+		raw, err := os.ReadFile(filepath.Join("locales", lang+".json"))
+		if err != nil {
+			t.Fatalf("read locales/%s.json: %v", lang, err)
+		}
+		var m map[string]string
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("parse locales/%s.json: %v", lang, err)
+		}
+		catalogs[lang] = m
+		for _, reqKey := range requiredCLIKeys {
+			if strings.TrimSpace(m[reqKey]) == "" {
+				t.Errorf("locale %s missing or empty CLI key %q", lang, reqKey)
+			}
+		}
+	}
+
+	for _, lang := range langs[1:] {
+		if len(catalogs[lang]) != len(catalogs["en"]) {
+			t.Errorf("locale %s key count = %d, want %d (en)", lang, len(catalogs[lang]), len(catalogs["en"]))
+		}
+		for k := range catalogs["en"] {
+			if _, ok := catalogs[lang][k]; !ok {
+				t.Errorf("locale %s missing key %q present in en.json", lang, k)
+			}
+		}
+		for k := range catalogs[lang] {
+			if _, ok := catalogs["en"][k]; !ok {
+				t.Errorf("locale %s has extra key %q missing in en.json", lang, k)
+			}
+		}
+	}
+}

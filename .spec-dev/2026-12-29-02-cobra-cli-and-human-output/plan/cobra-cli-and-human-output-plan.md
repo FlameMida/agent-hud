@@ -166,7 +166,7 @@
 - 消费：无
 - 产出：权威接口表中 `internal/adapter/outbound/i18n`、`internal/app`（`explicitEnvLocale`）与 `cmd/agent-hud` 全部条目
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
 
   先放 `cmd/agent-hud` 最小可编译桩（`main.go` 中 `shouldProbeOSLocale` 初始恒返 `false`、`locale_{darwin,windows,other}.go` 中 `detectOSLocale` 与 Darwin `parseAppleLanguages` 初始恒返 `""`，零业务实现），再编写以下行为红测：
   1. `internal/adapter/outbound/i18n/translator_test.go` 新增 `TestResolveLocaleAutoEnvLanguageListTraditionalChineseAndSystemFallback`：
@@ -187,7 +187,7 @@
   4. `cmd/agent-hud/main_test.go` 新增 `TestShouldProbeOSLocaleGatesHotPathVersionAndAutoEnv`：验证 `shouldProbeOSLocale` 对 `render`/`hook`/`daemon`/`mcp`、精确 1 参 `-v`/`--version`/`version`、以及已存在任意内置非 POSIX 标签（含 `LC_ALL="C.UTF-8", LANG="zz_ZZ.UTF-8", LANGUAGE="ja_JP"`）返回 `false`；`AGENT_HUD_LOCALE="auto"`、仅有 `LC_ALL="C.UTF-8", LANG="zz_ZZ.UTF-8"`、仅外部自定义标签（`LANG="pt_BR.UTF-8"`）、或 `["--help"]` / `[]` 且 env 为空时返回 `true`。
   5. `cmd/agent-hud/locale_darwin_test.go` 新增 `TestParseAppleLanguagesAndTimeoutFallback`：测试多行 plist 数组 `(\n    "zh-Hans-CN",\n    "en-US"\n)`、带引号/无引号、空串、畸形输出与超时回退 `""`。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   分别运行三包测试确认行为断言失败（零编译错误）：
   1. `CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/outbound/i18n -run "TestResolveLocaleAutoEnvLanguageListTraditionalChineseAndSystemFallback|TestFiveLanguageCLICatalogKeyParityAndNonEmpty"`
@@ -195,23 +195,26 @@
   3. `CGO_ENABLED=1 go test -race -count=1 -v ./cmd/agent-hud -run "TestShouldProbeOSLocaleGatesHotPathVersionAndAutoEnv|TestParseAppleLanguagesAndTimeoutFallback"`
   预期：三包均顺利编译并在目标行为断言失败。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. `internal/adapter/outbound/i18n/translator.go`：`canonicalizeTag` 新增 `zh-hant*` → `"zh-TW"` 与 `zh-hans*` → `"zh-CN"`；新增纯内存零磁盘 I/O 方法 `HasLocaleCatalog(tag string) bool`（`EmbedTranslator` 仅查构造期内存键表 `embeddedFiles`/`customFiles`，`memoryOnlyTranslatorView` 仅查 `embeddedFiles` 与已加载内存快照，均跳过空、`"auto"` 与 `C`/`POSIX` 占位）；按统一候选策略遍历 `LC_ALL` → `LC_MESSAGES` → `LANG` → `LANGUAGE`（冒号列表）→ `AGENT_HUD_SYSTEM_LOCALE`，跳过空串、`"auto"`、`C`/`POSIX` 变体及无可用词典的未知标签，最后回退 `"en"`（保持 `ResolveLocale(configured, env)` 对显式 `configured` 优先顺序不变）。
   2. `internal/app/inspect_service.go` 与 `internal/app/render_service.go`：共用 `explicitEnvLocale(env, tr)` 跳过空串、`"auto"`、`C`/`POSIX` 占位及无可用词典标签（通过可选 `HasLocaleCatalog(string) bool` 或无 Translator 时的内置 5 语支持集判定，覆盖有 Translator Inspect、无 Translator Inspect、正常 Render、`RenderFallback` 与配置重载路径），并同步更新 `InspectService.resolveLocaleTag` 的无 Translator 回退循环采用同一候选策略（跳过 `"auto"`/`C`/`POSIX`/无词典标签，支持 `LANGUAGE` 与 `AGENT_HUD_SYSTEM_LOCALE`）。
   3. 新建 `cmd/agent-hud/locale_windows.go`（`kernel32.GetUserDefaultLocaleName`，校验返回长度 `n > 1` 解码 `buf[:n-1]`）、`cmd/agent-hud/locale_darwin.go`（可注入 runner + 固定 `/usr/bin/defaults` + 150ms 超时 + `parseAppleLanguages`）、`cmd/agent-hud/locale_other.go`（`//go:build !darwin && !windows` 返回 `""`），在 `main.go` 经 `shouldProbeOSLocale` 门控后按需注入 `env["AGENT_HUD_SYSTEM_LOCALE"]`。
   4. 5 份 `locales/*.json` 补齐全部 `cli.*` 键。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/outbound/i18n ./cmd/agent-hud && CGO_ENABLED=1 go test -race -count=1 -v ./internal/app -run TestAgentHUDLocaleAutoDoesNotOverrideConfiguredLocaleAcrossServices && GOOS=windows CGO_ENABLED=0 go test -c -o /dev/null ./cmd/agent-hud && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test -count=1 ./internal -run TestASTArchitectureBoundaries`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "feat(T02): align auto locale detection across services, add OS locale fallback and 5-locale CLI catalogs"`
 
 红转绿记录：
+- 路径：先行红绿。
+- 有效红：`i18n`（12 失败：`AGENT_HUD_LOCALE=auto` 原样返回 `"auto"`、`LANGUAGE`/`AGENT_HUD_SYSTEM_LOCALE`/`zh-Hant-HK` 未支持、缺少全量 `cli.*` 键）、`app`（7 失败：`RenderService`/`RenderFallback`/重载/`InspectService` 被 `AGENT_HUD_LOCALE=auto|C.UTF-8|zz_ZZ.UTF-8` 覆盖）、`cmd/agent-hud`（8 失败：`shouldProbeOSLocale` 与 `parseAppleLanguages`/`detectOSLocale` 桩返假/空）。
+- 转绿：`i18n`、`cmd/agent-hud`、`app` 目标竞态测试（53 用例）、`GOOS=windows CGO_ENABLED=0` 交叉编译、`go vet ./...` 与 `TestASTArchitectureBoundaries` 全通过。
 
 ---
 
