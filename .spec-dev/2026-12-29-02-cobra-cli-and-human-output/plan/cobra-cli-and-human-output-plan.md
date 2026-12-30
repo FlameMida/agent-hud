@@ -386,7 +386,7 @@
 - 消费：T04 的 `cliPresenter`、`daemon.Probe`、`repairManagedSymlink`、`cli.out.doctor.*` 与既有 `doctor.*` 词条
 - 产出：权威接口表中 `PathConfigReport`/`BinaryStatus.MetadataWarning`、`SweepReport`/`OrphanSweepReport.IncompleteDomains`、`enrichInspectStatus`、`DoctorService.Diagnose`、`RepairService`、`RenderDoctor` 与 `RenderRepair`
 
-- [ ] **步骤 1：准备最小可编译字段骨架并写失败测试**
+- [x] **步骤 1：准备最小可编译字段骨架并写失败测试**
 
   先仅添加 T05 新增字段声明（`port.PathConfigReport.MetadataWarning`、`port.BinaryStatus.MetadataWarning`、`port.HostWireStatus.WireStateError`、`paths.SweepReport.IncompleteDomains`、`app.OrphanSweepReport.IncompleteDomains` 并同步更新 `root.go` 与 `internal/app/repair_service_test.go` 的字段转发，不改其余业务行为逻辑）使全部新测试可直接编译并验证真实行为红态：
   1. `internal/adapter/outbound/storage/paths/sweeper_test.go` 新增 `TestSweepOrphansReportsIncompleteDomainsOnLockContentionAndUnreadableDir`：验证正常不存在目录 `IncompleteDomains == 0`，而持有排他 `lifecycle-cache.flock`（锁争用）或 `runtime.GOOS != "windows" && os.Geteuid() != 0` 守卫的 `chmod 0000` 不可读缓存目录时 `IncompleteDomains > 0`。
@@ -408,7 +408,7 @@
          - `skipped` 含 `protected claude configuration (foreign); ...`、`skipped managed SKILL.md for agy (foreign_preserved)`、`path.symlink` `skipped_foreign`、`daemon.recycle` `running daemon 2.5.0 is newer...` 及未知跳过消息 → 均绝不被折叠；
        - 场景 C：0 项 `failed` 但 `OK=false`（`PostReport.OK=false`）→ 退出 `1` 且明确渲染修复未完全通过并展示 `PostReport` 残余问题。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   分别运行四包测试确认真实行为红态（零编译错误）：
   1. `CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/outbound/storage/paths -run "TestSweepOrphansReportsIncompleteDomainsOnLockContentionAndUnreadableDir|TestInspectPathAndBinaryPreserveCorruptMetadataWarning"`
@@ -417,29 +417,32 @@
   4. `CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/inbound/cli -run "TestDoctorHumanOutput|TestDoctorFixHumanOutput"`
   预期：四包均在目标行为断言失败。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. `internal/adapter/outbound/storage/paths/{path_common,binary,sweeper}.go` 与 `internal/app/lifecycle_redact.go`：`InspectPath`/`InspectBinary` 填充 `MetadataWarning` 并脱敏；`SweepOrphans` 仅对锁争用/不可读/非法非缺失目录/删除失败递增 `IncompleteDomains`。
   2. `internal/adapter/outbound/storage/settings/uninstall_host.go`：`enrichInspectStatus` 保留 `readWireStateReadOnly` 错误至 `WireStatePresent=true, WireStateDrift=true, WireStateError=err.Error()` 与 `StatusMessage`。
   3. `internal/app/doctor_service.go` 与 `internal/app/repair_service.go`：`DoctorService.Diagnose` 保留 `Probe` 错误为脱敏非阻塞 `DaemonCheck.Warning`；`repairOrphans` 对 `IncompleteDomains > 0` 返回 `"orphan sweep incomplete (...)"`；`repairPathSymlink` 保留 `"<reason>: <detail>"` 前缀；`repairHost` 在未绑定宿主分支为 `SkillStatus == "foreign_preserved"` / `"error"` 追加显式动作并在已绑定与未绑定双分支仅以 `st.WireStateError != ""` 追加 `host.<h>.wire_state: failed`（不受第三方字面量碰撞影响，不影响普通语义漂移）；`repairHostSkill` 在 `if !st.Wired` 早退之前优先处理 `SkillStatus == "error"` 与 `"foreign_preserved"`（保留 `!st.Wired` 守卫阻断未绑定宿主的 Skill 写入安装）。
   4. 实现 `internal/adapter/inbound/cli/presenter_doctor.go`（`Status == "skipped"` 前置条件 + 正向良性宿主/修复折叠白名单 + 独立渲染 `Binary.MetadataWarning` + 真实 `daemon.recycle` 消息分类 + `RenderRepair` 无论 `rep.OK` 真假均巡检 `PostReport` 非良性态）并在 `doctor` 命令中接入 `RenderDoctor` / `RenderRepair`，严格保持原有退出码判定与 `--json` 分支不变。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/outbound/storage/paths -run "TestSweepOrphans|TestInspectPathAndBinary" && CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/outbound/storage/settings -run TestEnrichInspectStatus && CGO_ENABLED=1 go test -race -count=1 -v ./internal/app -run "TestRepair|TestDoctor" && CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/inbound/cli -run "TestDoctor|TestCLI.*Doctor" && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test -count=1 ./internal -run TestASTArchitectureBoundaries`
   预期：全部通过。
 
-- [ ] **步骤 5：还原自查**
+- [x] **步骤 5：还原自查**
 
   编译 `CGO_ENABLED=0 go build -o /tmp/agent-hud-check ./cmd/agent-hud`，运行并对照 `final-cli-v1.html` 页签 3 核验：
   - `LANG=zh_CN.UTF-8 /tmp/agent-hud-check doctor`、`--verbose`、`LANG=en_US.UTF-8 /tmp/agent-hud-check doctor`、`NO_COLOR=1 /tmp/agent-hud-check doctor`
   验证完毕删除 `/tmp/agent-hud-check`。
 
-- [ ] **步骤 6：提交**
+- [x] **步骤 6：提交**
 
   `git commit -m "feat(T05): render doctor and doctor --fix through unified CLI presenter"`
 
 红转绿记录：
+- 路径：先行红绿（四包目标测试先红后绿）。
+- 有效红：`paths`（锁争用/不可读目录 `IncompleteDomains=0`、`InspectPath`/`InspectBinary` 丢失 `MetadataWarning`）、`settings`（损坏/不可读 `wire-state` 未设 `WireStatePresent`/`WireStateDrift`/`WireStateError`）、`app`（`orphans.sweep` 锁争用仍输出可折叠无错文案、PATH 失败缺前缀、未绑定独立 Skill 与部分启用 Codex `SkillStatus="error"` 及损坏 `wire-state` 漏报）、`cli`（仍输出旧版 logfmt 与 `[skipped]`/`[fixed]`）。
+- 转绿：全部 4 包 82 项目标测试、`go vet ./...` 与 `TestASTArchitectureBoundaries` 在 `-race` 下全绿。
 
 ---
 
@@ -507,3 +510,4 @@
 - **界面还原自查**：
   - T03（定稿 `final-cli-v1.html` 页签 1）：实跑 `zh-CN`/`en`/`ja` 根 `--help`、`update --help`、`config --help`、`NO_COLOR=1 --help`（0 条 ANSI 序列）、`update --bogus`（stderr exit 2）与 `update --bogus --json`（stdout 单行 JSON、stderr 空、exit 2）；自查中修正两处版式细节（共享 `Flags`/`Global Flags` 参数列宽使 `--verbose` 对齐 `-h, --help`，以及中文全角冒号后去除多余空格），已删除 `/tmp/agent-hud-check`。剩余差异：无阻塞差异（用法行占位沿用 Cobra 标准 `[flags]`/`[command]`）。
   - T04（定稿 `final-cli-v1.html` 页签 2）：实跑 `zh-CN`/`en` `update --check --offline`、`--verbose` 与 `NO_COLOR=1`（0 条 ANSI 序列），输出 `– 已跳过更新  当前处于离线模式` / `– Update skipped  offline mode enabled`，与定稿简洁风格一致，已删除 `/tmp/agent-hud-check`。剩余差异：无。
+  - T05（定稿 `final-cli-v1.html` 页签 3）：实跑 `zh-CN`/`en` `doctor`、`--verbose` 与 `NO_COLOR=1`（0 条 ANSI 序列），核验“运行环境 / 宿主接入”两段分组、东亚宽度列对齐、状态图标与关注计数摘要均与定稿一致，已删除 `/tmp/agent-hud-check`。剩余差异：无。

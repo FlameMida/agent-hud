@@ -1118,7 +1118,10 @@ func (m *PathManager) InspectPath(env map[string]string) port.PathConfigReport {
 	}
 
 	binDir := filepath.Join(dd, "bin")
-	meta, hasMeta, _ := readManagedPathMetadata(binDir)
+	meta, hasMeta, metaErr := readManagedPathMetadata(binDir)
+	if metaErr != nil {
+		rep.MetadataWarning = fmt.Sprintf("corrupt_metadata: %v", metaErr)
+	}
 	stableExists := isExecutableRegularFile(stablePath, goos)
 
 	if goos == "windows" {

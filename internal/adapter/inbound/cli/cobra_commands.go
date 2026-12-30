@@ -353,7 +353,7 @@ func newDoctorCmd(r *Runner, cfg *cobraRunConfig) *cobra.Command {
 		Args:    cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			cwd := resolvePFlagCWD(c.Flags(), cwdFlag, cfg.Env)
-			cfg.ExitCode = r.execDoctor(c.Context(), host, cwd, asJSON, fix, cfg.Stdout, cfg.Stderr, cfg.Env)
+			cfg.ExitCode = r.execDoctor(c.Context(), host, cwd, asJSON, fix, cfg.Verbose, cfg.Locale, cfg.Tr, cfg.Stdout, cfg.Stderr, cfg.Env)
 			return nil
 		},
 	}

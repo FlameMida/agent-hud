@@ -204,6 +204,7 @@ func RedactPathConfigReport(r port.PathConfigReport) port.PathConfigReport {
 	out.PathGuidance = redactPathStr(r.PathGuidance)
 	out.PreservedPaths = redactStringSlicePath(r.PreservedPaths)
 	out.ManualFollowups = redactStringSliceText(r.ManualFollowups)
+	out.MetadataWarning = layout.RedactText(r.MetadataWarning)
 	return out
 }
 
@@ -216,6 +217,7 @@ func RedactBinaryStatus(s port.BinaryStatus) port.BinaryStatus {
 	s.ManagedSymlinkPath = redactPathStr(s.ManagedSymlinkPath)
 	s.PathConfigTargets = redactStringSlicePath(s.PathConfigTargets)
 	s.PublishLockWarning = layout.RedactText(s.PublishLockWarning)
+	s.MetadataWarning = layout.RedactText(s.MetadataWarning)
 	s.Shell = layout.RedactText(s.Shell)
 	s.PathGuidance = redactPathStr(s.PathGuidance)
 	return s

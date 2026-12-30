@@ -514,3 +514,50 @@ func TestSweepOrphans_TwoTierLockOrderTxGuardAndLivePIDProtection(t *testing.T) 
 		}
 	})
 }
+
+func TestSweepOrphansReportsIncompleteDomainsOnLockContentionAndUnreadableDir(t *testing.T) {
+	now := time.Now()
+
+	// 1. Normally absent directories MUST yield IncompleteDomains == 0.
+	base := t.TempDir()
+	repAbsent := SweepOrphans(SweepDirs{
+		CacheDir:  filepath.Join(base, "no-cache"),
+		DataDir:   filepath.Join(base, "no-data"),
+		ConfigDir: filepath.Join(base, "no-config"),
+	}, now)
+	if repAbsent.IncompleteDomains != 0 {
+		t.Fatalf("absent dirs expected IncompleteDomains=0, got %+v", repAbsent)
+	}
+
+	// 2. Active exclusive lifecycle-cache.flock contention -> IncompleteDomains > 0.
+	cacheDir := filepath.Join(base, "cache-locked")
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	unlockL2, acq, err := TryAcquireFileLock(LifecycleCacheLockPath(cacheDir))
+	if err != nil || !acq {
+		t.Fatalf("hold L2 EX lock: acq=%v err=%v", acq, err)
+	}
+	repLocked := SweepOrphans(SweepDirs{CacheDir: cacheDir}, now)
+	unlockL2()
+	if repLocked.IncompleteDomains <= 0 {
+		t.Fatalf("locked cache domain expected IncompleteDomains > 0, got %+v", repLocked)
+	}
+
+	// 3. Unreadable 0000 cache directory (POSIX non-root) -> IncompleteDomains > 0.
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		unreadable := filepath.Join(base, "cache-unreadable")
+		if err := os.MkdirAll(unreadable, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(unreadable, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(unreadable, 0o700) })
+
+		repUnr := SweepOrphans(SweepDirs{CacheDir: unreadable}, now)
+		if repUnr.IncompleteDomains <= 0 {
+			t.Fatalf("unreadable 0000 cache dir expected IncompleteDomains > 0, got %+v", repUnr)
+		}
+	}
+}

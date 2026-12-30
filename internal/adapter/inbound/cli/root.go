@@ -425,6 +425,7 @@ func NewDefaultRunnerWithOptions(env map[string]string, opts ...RunnerOption) *R
 				RemovedTemp:        sw.RemovedTemp,
 				RemovedLocks:       sw.RemovedLocks,
 				Skipped:            sw.Skipped,
+				IncompleteDomains:  sw.IncompleteDomains,
 				BinaryBlockReason:  sw.BinaryBlockReason,
 				BinaryBlockMessage: sw.BinaryBlockMessage,
 			}
@@ -1107,7 +1108,14 @@ func (r *Runner) resolveConfiguredLocale(cwd string, env map[string]string) stri
 	return "en"
 }
 
-func (r *Runner) execDoctor(ctx context.Context, host, cwd string, asJSON, fix bool, stdout, stderr io.Writer, env map[string]string) int {
+func (r *Runner) execDoctor(ctx context.Context, host, cwd string, asJSON, fix, verbose bool, locale string, tr port.Translator, stdout, stderr io.Writer, env map[string]string) int {
+	if tr == nil {
+		tr = r.deps.Translator
+	}
+	if locale == "" {
+		locale = r.resolveConfiguredLocale(cwd, env)
+	}
+
 	if fix {
 		if r.deps.Repair == nil {
 			if asJSON {
@@ -1131,8 +1139,9 @@ func (r *Runner) execDoctor(ctx context.Context, host, cwd string, asJSON, fix b
 			if stdout != nil {
 				_, _ = fmt.Fprintln(stdout, string(enc))
 			}
-		} else if stdout != nil {
-			r.printRepairReport(rep, cwd, stdout, env)
+		} else {
+			pres := newCLIPresenter(stdout, stderr, env, tr, locale, verbose)
+			pres.RenderRepair(rep)
 		}
 		for _, a := range rep.Actions {
 			if a.Status == "failed" {
@@ -1169,130 +1178,15 @@ func (r *Runner) execDoctor(ctx context.Context, host, cwd string, asJSON, fix b
 		if stdout != nil {
 			_, _ = fmt.Fprintln(stdout, string(enc))
 		}
-	} else if stdout != nil {
-		loc := r.resolveConfiguredLocale(cwd, env)
-		title := "agent-hud doctor"
-		summary := "All checks passed."
-		if !report.OK {
-			summary = "Issues found; review diagnostics below."
-		}
-		if r.deps.Translator != nil {
-			title = r.deps.Translator.Text(loc, "doctor.title", nil)
-			if report.OK {
-				summary = r.deps.Translator.Text(loc, "doctor.ok", nil)
-			} else {
-				summary = r.deps.Translator.Text(loc, "doctor.issues_found", nil)
-			}
-		}
-		_, _ = fmt.Fprintf(stdout, "%s (%s)\n", title, report.BinaryVersion)
-		if report.Binary != nil {
-			_, _ = fmt.Fprintf(stdout, "  binary: stable=%s exists=%v in_path=%v shadowed=%v",
-				report.Binary.StablePath, report.Binary.StableExists, report.Binary.InPath, report.Binary.PathShadowed)
-			if report.Binary.ManagedSymlinkStatus != "" {
-				_, _ = fmt.Fprintf(stdout, " symlink=%s", report.Binary.ManagedSymlinkStatus)
-			}
-			if report.Binary.PathConfigStatus != "" {
-				_, _ = fmt.Fprintf(stdout, " path_config=%s", report.Binary.PathConfigStatus)
-			}
-			_, _ = fmt.Fprintln(stdout)
-			if report.Binary.PublishLockWarning != "" {
-				_, _ = fmt.Fprintf(stdout, "  ! publish_lock_warning: %s\n", report.Binary.PublishLockWarning)
-			}
-			if report.Binary.PathGuidance != "" {
-				_, _ = fmt.Fprintf(stdout, "  ! path_guidance: %s\n", report.Binary.PathGuidance)
-			}
-		}
-		if report.Update != nil {
-			u := report.Update
-			_, _ = fmt.Fprintf(stdout, "  update: mode=%s offline=%v current=%s", u.Mode, u.Offline, u.CurrentVersion)
-			if u.LatestVersion != "" {
-				_, _ = fmt.Fprintf(stdout, " latest=%s available=%v", u.LatestVersion, u.UpdateAvailable)
-			}
-			if u.LastAction != "" {
-				_, _ = fmt.Fprintf(stdout, " last_action=%s", u.LastAction)
-			}
-			_, _ = fmt.Fprintln(stdout)
-			if u.UpdateAvailable && u.LatestVersion != "" {
-				msg := fmt.Sprintf("Update available: v%s (current %s). Run `agent-hud update` to upgrade.",
-					strings.TrimPrefix(u.LatestVersion, "v"), u.CurrentVersion)
-				if r.deps.Translator != nil {
-					if localized := r.deps.Translator.Text(loc, "doctor.update_available", map[string]any{
-						"Latest":  strings.TrimPrefix(u.LatestVersion, "v"),
-						"Current": u.CurrentVersion,
-					}); localized != "" && localized != "doctor.update_available" {
-						msg = localized
-					}
-				}
-				_, _ = fmt.Fprintf(stdout, "  ! %s\n", msg)
-			}
-		}
-		_, _ = fmt.Fprintf(stdout, "  config_valid: %v\n", report.ConfigValid)
-		if report.ConfigError != "" {
-			_, _ = fmt.Fprintf(stdout, "  config_error: %s\n", report.ConfigError)
-		}
-		_, _ = fmt.Fprintf(stdout, "  smoke_render: %v\n", report.SmokeRenderOK)
-		for _, h := range report.Hosts {
-			_, _ = fmt.Fprintf(stdout, "  host[%s]: wired=%v %s\n", h.Host, h.Wired, h.StatusMessage)
-		}
-		if report.Daemon != nil {
-			d := report.Daemon
-			if d.Running {
-				_, _ = fmt.Fprintf(stdout, "  daemon: running=true pid=%d version=%s conns=%d socket=%s\n", d.PID, d.Version, d.ActiveConnections, d.SocketPath)
-			} else {
-				_, _ = fmt.Fprintf(stdout, "  daemon: running=false stale=%v socket=%s\n", d.StaleSocket, d.SocketPath)
-			}
-			if d.Warning != "" {
-				_, _ = fmt.Fprintf(stdout, "  ! daemon warning: %s\n", d.Warning)
-			}
-		}
-		for _, w := range report.SecurityWarnings {
-			msg := fmt.Sprintf("security warning: blocked %s (%s)", w.BlockedKey, w.Reason)
-			if r.deps.Translator != nil {
-				msg = r.deps.Translator.Text(loc, "doctor.security_blocked", map[string]any{"Key": w.BlockedKey})
-			}
-			_, _ = fmt.Fprintf(stdout, "  ! %s\n", msg)
-		}
-		_, _ = fmt.Fprintln(stdout, summary)
+	} else {
+		pres := newCLIPresenter(stdout, stderr, env, tr, locale, verbose)
+		pres.RenderDoctor(report)
 	}
 
 	if !report.OK {
 		return 1
 	}
 	return 0
-}
-
-func (r *Runner) printRepairReport(rep port.RepairReport, cwd string, stdout io.Writer, env map[string]string) {
-	loc := r.resolveConfiguredLocale(cwd, env)
-	title := "agent-hud doctor"
-	if r.deps.Translator != nil {
-		title = r.deps.Translator.Text(loc, "doctor.title", nil)
-	}
-	_, _ = fmt.Fprintf(stdout, "%s --fix (%s)\n", title, rep.PostReport.BinaryVersion)
-
-	fixedCount, skippedCount, failedCount := 0, 0, 0
-	for _, a := range rep.Actions {
-		switch a.Status {
-		case "fixed":
-			fixedCount++
-		case "skipped":
-			skippedCount++
-		case "failed":
-			failedCount++
-		}
-		_, _ = fmt.Fprintf(stdout, "  [%s] %s: %s\n", a.Status, a.ID, a.Message)
-	}
-
-	summary := fmt.Sprintf("Repair complete: %d fixed, %d skipped, %d failed.", fixedCount, skippedCount, failedCount)
-	if r.deps.Translator != nil {
-		if localized := r.deps.Translator.Text(loc, "doctor.fix_summary", map[string]any{
-			"Fixed":   fixedCount,
-			"Skipped": skippedCount,
-			"Failed":  failedCount,
-		}); localized != "" && localized != "doctor.fix_summary" {
-			summary = localized
-		}
-	}
-	_, _ = fmt.Fprintln(stdout, summary)
 }
 
 func (r *Runner) execWire(ctx context.Context, host, pkgDir string, replace, noSkill bool, stdout, stderr io.Writer, env map[string]string) int {

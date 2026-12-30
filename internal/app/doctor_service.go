@@ -169,12 +169,14 @@ func (s *DoctorService) Diagnose(ctx context.Context, hostFilter string, cwd str
 
 	// 3. Read-only companion daemon health probe (never spawns a daemon; warnings are non-blocking).
 	if s.daemonProber != nil {
-		check, _ := s.daemonProber.Probe(ctx)
+		check, probeErr := s.daemonProber.Probe(ctx)
 		if check.Running && check.Version != "" && s.version != "" && check.Version != s.version {
 			check.VersionMismatch = true
 			check.Warning = fmt.Sprintf("running daemon version %s differs from binary %s", check.Version, s.version)
 		} else if check.StaleSocket && check.Warning == "" {
 			check.Warning = "stale daemon socket detected; it will self-heal on next daemon start"
+		} else if probeErr != nil && strings.TrimSpace(check.Warning) == "" {
+			check.Warning = fmt.Sprintf("daemon probe failed: %v", probeErr)
 		}
 		report.Daemon = &check
 	}

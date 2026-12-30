@@ -271,6 +271,7 @@ type HostWireStatus struct {
 	SkillError       string `json:"skillError,omitempty"`
 	WireStatePresent bool   `json:"wireStatePresent"`
 	WireStateDrift   bool   `json:"wireStateDrift"`
+	WireStateError   string `json:"-"`
 	Command          string `json:"command,omitempty"`
 	BackupExists     bool   `json:"backupExists"`
 	StatusMessage    string `json:"statusMessage,omitempty"`

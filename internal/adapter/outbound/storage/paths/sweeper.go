@@ -40,6 +40,7 @@ type SweepReport struct {
 	RemovedTemp        int    `json:"removedTemp"`
 	RemovedLocks       int    `json:"removedLocks"`
 	Skipped            int    `json:"skipped"`
+	IncompleteDomains  int    `json:"-"`
 	BinaryBlockReason  string `json:"binaryBlockReason,omitempty"`  // ""|"publish_lock_unverifiable"|"unrecoverable_publish_tx"
 	BinaryBlockMessage string `json:"binaryBlockMessage,omitempty"` // human-readable guidance for operator/doctor
 }
@@ -107,13 +108,32 @@ func SweepOrphans(dirs SweepDirs, now time.Time) SweepReport {
 		if strings.TrimSpace(raw) == "" {
 			return
 		}
-		if !isSafeManagedRoot(raw) {
+		clean := filepath.Clean(raw)
+		if !filepath.IsAbs(clean) {
 			rep.Skipped++
+			rep.IncompleteDomains++
 			return
 		}
-		canon, err := filepath.EvalSymlinks(filepath.Clean(raw))
+		fi, lErr := os.Lstat(clean)
+		if lErr != nil {
+			if errors.Is(lErr, os.ErrNotExist) {
+				// Normally absent directory is not an incomplete sweep.
+				rep.Skipped++
+				return
+			}
+			rep.Skipped++
+			rep.IncompleteDomains++
+			return
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			rep.Skipped++
+			rep.IncompleteDomains++
+			return
+		}
+		canon, err := filepath.EvalSymlinks(clean)
 		if err != nil {
 			rep.Skipped++
+			rep.IncompleteDomains++
 			return
 		}
 		*dst = canon
@@ -157,6 +177,7 @@ func SweepOrphans(dirs SweepDirs, now time.Time) SweepReport {
 		unlock, ok := tryAcquireSweepDomainLocks(entry.mask, dataCanon, cacheCanon, configCanon)
 		if !ok {
 			rep.Skipped++
+			rep.IncompleteDomains++
 			continue
 		}
 
@@ -193,25 +214,36 @@ func SweepOrphans(dirs SweepDirs, now time.Time) SweepReport {
 			sweepUpdateStageDir(entry.canonDir, now, &rep)
 
 			bucketsDir := filepath.Join(entry.canonDir, "buckets")
-			if isRealDir(bucketsDir) {
-				sweepSingleDir(bucketsDir, cacheSubRule, now, protectedReceipts, &rep)
-				if entries, err := os.ReadDir(bucketsDir); err == nil {
-					managedSet := make(map[string]struct{}, len(managedCacheBuckets))
-					for _, b := range managedCacheBuckets {
-						managedSet[b] = struct{}{}
-					}
-					for _, ent := range entries {
-						if _, ok := managedSet[ent.Name()]; !ok {
-							continue
+			if fiB, bErr := os.Lstat(bucketsDir); bErr == nil {
+				if fiB.Mode()&os.ModeSymlink != 0 || !fiB.IsDir() {
+					rep.Skipped++
+					rep.IncompleteDomains++
+				} else {
+					sweepSingleDir(bucketsDir, cacheSubRule, now, protectedReceipts, &rep)
+					entries, rdErr := os.ReadDir(bucketsDir)
+					if rdErr != nil {
+						rep.IncompleteDomains++
+					} else {
+						managedSet := make(map[string]struct{}, len(managedCacheBuckets))
+						for _, b := range managedCacheBuckets {
+							managedSet[b] = struct{}{}
 						}
-						sub := filepath.Join(bucketsDir, ent.Name())
-						if isRealDir(sub) {
-							sweepSingleDir(sub, cacheSubRule, now, protectedReceipts, &rep)
-						} else if isSymlink(sub) {
-							rep.Skipped++
+						for _, ent := range entries {
+							if _, ok := managedSet[ent.Name()]; !ok {
+								continue
+							}
+							sub := filepath.Join(bucketsDir, ent.Name())
+							if isRealDir(sub) {
+								sweepSingleDir(sub, cacheSubRule, now, protectedReceipts, &rep)
+							} else if isSymlink(sub) {
+								rep.Skipped++
+								rep.IncompleteDomains++
+							}
 						}
 					}
 				}
+			} else if !errors.Is(bErr, os.ErrNotExist) {
+				rep.IncompleteDomains++
 			}
 		}
 
@@ -275,13 +307,23 @@ func tryAcquireSweepDomainLocks(mask sweepDomainMask, dataDir, cacheDir, configD
 
 func sweepUpdateStageDir(cacheCanon string, now time.Time, rep *SweepReport) {
 	stageDir := filepath.Join(cacheCanon, "update-stage")
-	if !isRealDir(stageDir) {
+	fiStage, sErr := os.Lstat(stageDir)
+	if sErr != nil {
+		if !errors.Is(sErr, os.ErrNotExist) {
+			rep.IncompleteDomains++
+		}
+		return
+	}
+	if fiStage.Mode()&os.ModeSymlink != 0 || !fiStage.IsDir() {
+		rep.Skipped++
+		rep.IncompleteDomains++
 		return
 	}
 	updFlock := filepath.Join(cacheCanon, "sync-state", "update.flock")
 	uUpd, acq, err := TryAcquireFileLock(updFlock)
 	if err != nil || !acq {
 		rep.Skipped++
+		rep.IncompleteDomains++
 		return
 	}
 	defer uUpd()
@@ -291,12 +333,14 @@ func sweepUpdateStageDir(cacheCanon string, now time.Time, rep *SweepReport) {
 	root, err := OpenPinnedRoot(stageDir)
 	if err != nil {
 		rep.Skipped++
+		rep.IncompleteDomains++
 		return
 	}
 	defer func() { _ = root.Close() }()
 
 	entries, err := ReadPinnedDirEntries(root)
 	if err != nil {
+		rep.IncompleteDomains++
 		return
 	}
 	for _, ent := range entries {
@@ -325,13 +369,17 @@ func sweepUpdateStageDir(cacheCanon string, now time.Time, rep *SweepReport) {
 		case LockAlive:
 			continue
 		case LockDead:
-			if root.Remove(name) == nil {
+			if rmErr := root.Remove(name); rmErr == nil {
 				rep.RemovedTemp++
+			} else if !errors.Is(rmErr, os.ErrNotExist) {
+				rep.IncompleteDomains++
 			}
 		case LockUnknown:
 			if now.Unix()-ts > updateStageUnknownMaxS && now.Sub(fi.ModTime()) > time.Duration(updateStageUnknownMaxS)*time.Second {
-				if root.Remove(name) == nil {
+				if rmErr := root.Remove(name); rmErr == nil {
 					rep.RemovedTemp++
+				} else if !errors.Is(rmErr, os.ErrNotExist) {
+					rep.IncompleteDomains++
 				}
 			}
 		}
@@ -407,6 +455,7 @@ func sweepBinaryDir(dataCanon string, now time.Time, rep *SweepReport) {
 			rep.BinaryBlockMessage = fmt.Sprintf("unrecoverable publish state in %s: %v", binDir, err)
 		}
 		rep.Skipped++
+		rep.IncompleteDomains++
 		return
 	}
 	defer unlockPub()
@@ -420,6 +469,7 @@ func sweepBinaryDir(dataCanon string, now time.Time, rep *SweepReport) {
 			rep.BinaryBlockMessage = fmt.Sprintf("unrecoverable publish transaction in %s: %v", binDir, recErr)
 		}
 		rep.Skipped++
+		rep.IncompleteDomains++
 		return
 	}
 	if hadOpenTx {
@@ -431,6 +481,7 @@ func sweepBinaryDir(dataCanon string, now time.Time, rep *SweepReport) {
 	root, err := OpenPinnedRoot(binDir)
 	if err != nil {
 		rep.Skipped++
+		rep.IncompleteDomains++
 		return
 	}
 	defer func() { _ = root.Close() }()
@@ -454,6 +505,7 @@ func sweepBinaryDir(dataCanon string, now time.Time, rep *SweepReport) {
 
 	entries, err := ReadPinnedDirEntries(root)
 	if err != nil {
+		rep.IncompleteDomains++
 		return
 	}
 	for _, ent := range entries {
@@ -640,18 +692,29 @@ func cleanStubDirLeaves(stubDir string) (removed []string, preserved []string, d
 }
 
 func sweepSingleDir(dir string, rule sweepRule, now time.Time, protectedReceipts map[string]struct{}, rep *SweepReport) {
-	if !isRealDir(dir) {
+	fiDir, dErr := os.Lstat(dir)
+	if dErr != nil {
+		if !errors.Is(dErr, os.ErrNotExist) {
+			rep.IncompleteDomains++
+		}
+		return
+	}
+	if fiDir.Mode()&os.ModeSymlink != 0 || !fiDir.IsDir() {
+		rep.Skipped++
+		rep.IncompleteDomains++
 		return
 	}
 	root, err := OpenPinnedRoot(dir)
 	if err != nil {
 		rep.Skipped++
+		rep.IncompleteDomains++
 		return
 	}
 	defer func() { _ = root.Close() }()
 
 	entries, err := ReadPinnedDirEntries(root)
 	if err != nil {
+		rep.IncompleteDomains++
 		return
 	}
 	for _, ent := range entries {
@@ -675,10 +738,13 @@ func sweepSingleDir(dir string, rule sweepRule, now time.Time, protectedReceipts
 		fullPath := filepath.Join(dir, name)
 		if fi.IsDir() {
 			if rule.allowStubDirs && strings.HasPrefix(name, ".stub-") && now.Sub(fi.ModTime()) > orphanTempMaxAge {
-				removed, _, dirRemoved, _ := cleanStubDirLeaves(fullPath)
+				removed, _, dirRemoved, stErr := cleanStubDirLeaves(fullPath)
 				rep.RemovedTemp += len(removed)
 				if dirRemoved && len(removed) == 0 {
 					rep.RemovedTemp++
+				}
+				if stErr != nil {
+					rep.IncompleteDomains++
 				}
 			}
 			continue
@@ -689,8 +755,10 @@ func sweepSingleDir(dir string, rule sweepRule, now time.Time, protectedReceipts
 
 		if rule.matchesTemp(name) {
 			if now.Sub(fi.ModTime()) > orphanTempMaxAge {
-				if root.Remove(name) == nil {
+				if rmErr := root.Remove(name); rmErr == nil {
 					rep.RemovedTemp++
+				} else if !errors.Is(rmErr, os.ErrNotExist) {
+					rep.IncompleteDomains++
 				}
 			}
 			continue
@@ -702,11 +770,15 @@ func sweepSingleDir(dir string, rule sweepRule, now time.Time, protectedReceipts
 			case LockDead:
 				if removed, rmErr := removeLockIfUnchanged(fullPath, token, lockFI); rmErr == nil && removed {
 					rep.RemovedLocks++
+				} else if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+					rep.IncompleteDomains++
 				}
 			case LockUnknown:
 				if age > unknownLockMaxAge {
 					if removed, rmErr := removeLockIfUnchanged(fullPath, token, lockFI); rmErr == nil && removed {
 						rep.RemovedLocks++
+					} else if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+						rep.IncompleteDomains++
 					}
 				}
 			case LockAlive:

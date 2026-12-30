@@ -410,6 +410,7 @@ type PathConfigReport struct {
 	PathGuidance      string   `json:"pathGuidance,omitempty"`
 	PreservedPaths    []string `json:"preservedPaths"`
 	ManualFollowups   []string `json:"manualFollowups"`
+	MetadataWarning   string   `json:"-"`
 }
 
 // PathUseCase exposes cross-platform managed PATH status, installation, and reversible removal.
@@ -438,6 +439,7 @@ type BinaryStatus struct {
 	PathConfigStatus     string   `json:"pathConfigStatus,omitempty"`
 	PathConfigTargets    []string `json:"pathConfigTargets"`
 	PublishLockWarning   string   `json:"publishLockWarning,omitempty"`
+	MetadataWarning      string   `json:"-"`
 	Shell                string   `json:"shell"`
 	PathGuidance         string   `json:"pathGuidance,omitempty"`
 }

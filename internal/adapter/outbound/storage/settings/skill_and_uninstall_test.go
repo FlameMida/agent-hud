@@ -1082,3 +1082,54 @@ func TestEnsureManagedSkillAndPiPackageForUpdateSurfaceForeignSkillAndCorruptWir
 		}
 	})
 }
+
+func TestEnrichInspectStatusPreservesCorruptAndUnreadableWireState(t *testing.T) {
+	checkHost := func(t *testing.T, host string, unreadable bool) {
+		t.Helper()
+		env, _ := isolatedSettingsEnv(t)
+		wsDir := filepath.Join(paths.DataDir(env), "wire-state")
+		if err := os.MkdirAll(wsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		wsFile := filepath.Join(wsDir, host+".json")
+		if unreadable {
+			if err := os.WriteFile(wsFile, []byte(`{"host":"`+host+`"}`), 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(wsFile, 0o600) })
+		} else {
+			if err := os.WriteFile(wsFile, []byte("{corrupt wire-state json"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		store := settings.NewJSONSettingsStore(
+			settings.WithEnv(env),
+			settings.WithEmbeddedPiPackage(agenthud.PiPackageFS, "2.2.0"),
+		)
+		st, err := store.Inspect(host)
+		if err != nil {
+			t.Fatalf("Inspect(%s) unexpected error: %v", host, err)
+		}
+		if !st.WireStatePresent || !st.WireStateDrift || st.WireStateError == "" || !strings.Contains(st.StatusMessage, "corrupt_wire_state:") {
+			t.Fatalf("Inspect(%s, unreadable=%v) = %+v, want WireStatePresent=true WireStateDrift=true WireStateError!=\"\" and StatusMessage with corrupt_wire_state:", host, unreadable, st)
+		}
+		rawJSON, _ := json.Marshal(st)
+		var stMap map[string]any
+		if err := json.Unmarshal(rawJSON, &stMap); err != nil {
+			t.Fatal(err)
+		}
+		for k := range stMap {
+			if strings.EqualFold(k, "wireStateError") {
+				t.Fatalf("HostWireStatus.WireStateError leaked into public JSON: %s", string(rawJSON))
+			}
+		}
+	}
+
+	t.Run("agy_corrupt_json", func(t *testing.T) { checkHost(t, "agy", false) })
+	t.Run("pi_corrupt_json", func(t *testing.T) { checkHost(t, "pi", false) })
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		t.Run("agy_unreadable_0000", func(t *testing.T) { checkHost(t, "agy", true) })
+		t.Run("pi_unreadable_0000", func(t *testing.T) { checkHost(t, "pi", true) })
+	}
+}

@@ -456,6 +456,7 @@ func (m *BinaryManager) InspectBinary(version string, env map[string]string) por
 		PathConfigStatus:     pathConfigStatus,
 		PathConfigTargets:    pathTargets,
 		PublishLockWarning:   publishLockWarning,
+		MetadataWarning:      pathRep.MetadataWarning,
 		Shell:                shell,
 		PathGuidance:         guidance,
 	}

@@ -14,6 +14,7 @@ type OrphanSweepReport struct {
 	RemovedTemp        int
 	RemovedLocks       int
 	Skipped            int
+	IncompleteDomains  int
 	BinaryBlockReason  string
 	BinaryBlockMessage string
 }
@@ -197,11 +198,23 @@ func (s *RepairService) repairOrphans(now time.Time) port.RepairAction {
 		}
 	}
 	if rep.RemovedTemp > 0 || rep.RemovedLocks > 0 {
+		msg := fmt.Sprintf("removed %d orphan temp file(s) and %d stale lock(s)", rep.RemovedTemp, rep.RemovedLocks)
+		if rep.IncompleteDomains > 0 {
+			msg = fmt.Sprintf("%s; orphan sweep incomplete (%d domain(s) skipped)", msg, rep.IncompleteDomains)
+		}
 		return port.RepairAction{
 			ID:      "orphans.sweep",
 			Target:  "runtime",
 			Status:  "fixed",
-			Message: fmt.Sprintf("removed %d orphan temp file(s) and %d stale lock(s)", rep.RemovedTemp, rep.RemovedLocks),
+			Message: msg,
+		}
+	}
+	if rep.IncompleteDomains > 0 {
+		return port.RepairAction{
+			ID:      "orphans.sweep",
+			Target:  "runtime",
+			Status:  "skipped",
+			Message: fmt.Sprintf("orphan sweep incomplete (%d domain(s) skipped due to lock contention or inaccessible directory)", rep.IncompleteDomains),
 		}
 	}
 	return port.RepairAction{
@@ -215,12 +228,23 @@ func (s *RepairService) repairOrphans(now time.Time) port.RepairAction {
 func (s *RepairService) repairPathSymlink(ctx context.Context) port.RepairAction {
 	rep, err := s.pathCfg.RepairManagedSymlinkIfOwned(ctx, s.pathEnv)
 	if err != nil || rep.Action == "failed" {
-		msg := strings.TrimSpace(rep.Error)
-		if msg == "" && err != nil {
-			msg = err.Error()
+		detail := strings.TrimSpace(rep.Error)
+		if detail == "" && err != nil {
+			detail = err.Error()
 		}
-		if msg == "" {
-			msg = rep.Reason
+		reason := strings.TrimSpace(rep.Reason)
+		var msg string
+		switch {
+		case reason != "" && detail != "":
+			if strings.HasPrefix(detail, reason+":") {
+				msg = detail
+			} else {
+				msg = reason + ": " + detail
+			}
+		case detail != "":
+			msg = detail
+		default:
+			msg = reason
 		}
 		return port.RepairAction{
 			ID:      "path.symlink",
@@ -328,28 +352,64 @@ func (s *RepairService) repairHost(host string, cwd string) []port.RepairAction 
 		}}
 	}
 
+	appendWireStateAndStandaloneSkill := func(out []port.RepairAction, includeStandaloneSkill bool) []port.RepairAction {
+		if strings.TrimSpace(st.WireStateError) != "" {
+			out = append(out, port.RepairAction{
+				ID:      "host." + host + ".wire_state",
+				Target:  host,
+				Status:  "failed",
+				Message: "corrupt_wire_state: " + st.WireStateError,
+			})
+		}
+		if includeStandaloneSkill && host != "pi" {
+			switch st.SkillStatus {
+			case "foreign_preserved":
+				out = append(out, port.RepairAction{
+					ID:      "host." + host + ".skill",
+					Target:  host,
+					Status:  "skipped",
+					Message: fmt.Sprintf("skipped managed SKILL.md for %s (foreign_preserved)", host),
+				})
+			case "error":
+				msg := strings.TrimSpace(st.SkillError)
+				if msg == "" {
+					msg = fmt.Sprintf("failed to inspect managed SKILL.md for %s", host)
+				}
+				out = append(out, port.RepairAction{
+					ID:      "host." + host + ".skill",
+					Target:  host,
+					Status:  "failed",
+					Message: msg,
+				})
+			}
+		}
+		return out
+	}
+
 	// Strictly protect foreign and unknown non-empty third-party configurations (doctor --fix never implies --replace).
 	if st.ForeignOwner || st.Ownership == "foreign" || st.Ownership == "unknown" {
 		owner := st.Ownership
 		if owner == "" {
 			owner = "foreign"
 		}
-		return []port.RepairAction{{
+		out := []port.RepairAction{{
 			ID:      "host." + host,
 			Target:  host,
 			Status:  "skipped",
 			Message: fmt.Sprintf("protected %s configuration (%s); doctor --fix never replaces third-party owners", host, owner),
 		}}
+		return appendWireStateAndStandaloneSkill(out, true)
 	}
 
-	// Never auto-wire unselected/unwired hosts.
+	// Never auto-wire unselected/unwired hosts, but preserve standalone foreign/error Skill & corrupt wire-state visibility.
 	if st.Ownership != "owned" {
-		return []port.RepairAction{{
+		out := []port.RepairAction{{
 			ID:      "host." + host,
 			Target:  host,
 			Status:  "skipped",
 			Message: fmt.Sprintf("%s is not wired; doctor --fix does not auto-wire unselected hosts", host),
 		}}
+		return appendWireStateAndStandaloneSkill(out, true)
 	}
 
 	switch host {
@@ -360,34 +420,37 @@ func (s *RepairService) repairHost(host string, cwd string) []port.RepairAction 
 			strings.Contains(lowerMsg, "corrupted") ||
 			strings.Contains(lowerMsg, "missing")
 		if !needsRepair {
-			return []port.RepairAction{{
+			out := []port.RepairAction{{
 				ID:      "host.pi",
 				Target:  "pi",
 				Status:  "skipped",
 				Message: "pi extension wiring and embedded package are healthy",
 			}}
+			return appendWireStateAndStandaloneSkill(out, false)
 		}
 		res, wErr := s.settingsStore.WireWithOptions("pi", s.binaryPath, port.WireOptions{
 			Replace: false,
 			CWD:     cwd,
 		})
 		if wErr != nil {
-			return []port.RepairAction{{
+			out := []port.RepairAction{{
 				ID:      "host.pi",
 				Target:  "pi",
 				Status:  "failed",
 				Message: wErr.Error(),
 			}}
+			return appendWireStateAndStandaloneSkill(out, false)
 		}
-		return []port.RepairAction{{
+		out := []port.RepairAction{{
 			ID:      "host.pi",
 			Target:  "pi",
 			Status:  "fixed",
 			Message: fmt.Sprintf("migrated and verified pi extension package (%s)", res.Command),
 		}}
+		return appendWireStateAndStandaloneSkill(out, false)
 
 	case "claude", "agy":
-		out := make([]port.RepairAction, 0, 2)
+		out := make([]port.RepairAction, 0, 3)
 		if st.Wired && !st.HooksWired {
 			ensurer, ok := s.settingsStore.(hooksOnlyEnsurer)
 			if !ok {
@@ -426,7 +489,7 @@ func (s *RepairService) repairHost(host string, cwd string) []port.RepairAction 
 		if skillAct, ok := s.repairHostSkill(host, st); ok {
 			out = append(out, skillAct)
 		}
-		return out
+		return appendWireStateAndStandaloneSkill(out, false)
 
 	default:
 		msg := fmt.Sprintf("%s wiring is healthy", host)
@@ -444,11 +507,33 @@ func (s *RepairService) repairHost(host string, cwd string) []port.RepairAction 
 				out = append(out, skillAct)
 			}
 		}
-		return out
+		return appendWireStateAndStandaloneSkill(out, false)
 	}
 }
 
 func (s *RepairService) repairHostSkill(host string, st port.HostWireStatus) (port.RepairAction, bool) {
+	// Surface read-only Skill diagnostics BEFORE the !st.Wired write-guard so partially-enabled
+	// owned hosts (e.g. Codex with MCP enabled but status_line disabled) never swallow Skill errors.
+	switch st.SkillStatus {
+	case "error":
+		msg := strings.TrimSpace(st.SkillError)
+		if msg == "" {
+			msg = fmt.Sprintf("failed to inspect managed SKILL.md for %s", host)
+		}
+		return port.RepairAction{
+			ID:      "host." + host + ".skill",
+			Target:  host,
+			Status:  "failed",
+			Message: msg,
+		}, true
+	case "foreign_preserved":
+		return port.RepairAction{
+			ID:      "host." + host + ".skill",
+			Target:  host,
+			Status:  "skipped",
+			Message: fmt.Sprintf("skipped managed SKILL.md for %s (foreign_preserved)", host),
+		}, true
+	}
 	if !st.Wired {
 		return port.RepairAction{}, false
 	}
@@ -486,7 +571,7 @@ func (s *RepairService) repairHostSkill(host string, st port.HostWireStatus) (po
 			Status:  "skipped",
 			Message: fmt.Sprintf("managed SKILL.md for %s (%s)", host, res.Status),
 		}, true
-	case "foreign_preserved", "skipped_opt_out":
+	case "skipped_opt_out":
 		return port.RepairAction{
 			ID:      "host." + host + ".skill",
 			Target:  host,

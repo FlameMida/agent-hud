@@ -141,9 +141,12 @@ func newTestDoctorAndRepairHarness(t *testing.T, version string, sockPath string
 				ConfigDir: cfgDir,
 			}, now)
 			return app.OrphanSweepReport{
-				RemovedTemp:  rep.RemovedTemp,
-				RemovedLocks: rep.RemovedLocks,
-				Skipped:      rep.Skipped,
+				RemovedTemp:        rep.RemovedTemp,
+				RemovedLocks:       rep.RemovedLocks,
+				Skipped:            rep.Skipped,
+				IncompleteDomains:  rep.IncompleteDomains,
+				BinaryBlockReason:  rep.BinaryBlockReason,
+				BinaryBlockMessage: rep.BinaryBlockMessage,
 			}
 		},
 	)
@@ -753,4 +756,140 @@ func TestDoctorAllFiveSemanticDriftRulesAndIndependentSkillRepair(t *testing.T) 
 			t.Fatalf("second Repair(agy) action %s = %q, want skipped (%+v)", a.ID, a.Status, rep2.Actions)
 		}
 	}
+}
+
+func TestRepairServiceSurfacesIncompleteSweepCorruptWireStateAndStandaloneSkill(t *testing.T) {
+	ctx := context.Background()
+
+	// (a) IncompleteDomains > 0 (both real lock contention and direct OrphanSweepReport) MUST NOT emit benign skip message.
+	t.Run("incomplete_sweep_domains_never_reports_benign_empty", func(t *testing.T) {
+		env, _, cacheDir, _, wsDir, _, repairSvc := newTestDoctorAndRepairHarness(t, "2.2.0", "")
+		_ = env
+		_ = os.MkdirAll(cacheDir, 0o700)
+		unlockL2, acq, err := paths.TryAcquireFileLock(paths.LifecycleCacheLockPath(cacheDir))
+		if err != nil || !acq {
+			t.Fatalf("hold L2 EX: %v", err)
+		}
+		repLocked, err := repairSvc.Repair(ctx, "all", wsDir)
+		unlockL2()
+		if err != nil {
+			t.Fatalf("Repair locked: %v", err)
+		}
+		if a, ok := findRepairAction(repLocked.Actions, "orphans.sweep"); !ok || a.Message == "no stale temp files or dead locks found" {
+			t.Fatalf("locked sweep must not emit foldable clean message, got %+v", a)
+		}
+
+		// Direct synthetic IncompleteDomains=1 check
+		directSvc := app.NewRepairService("2.2.0", "", nil, nil, nil, nil, func(time.Time) app.OrphanSweepReport {
+			return app.OrphanSweepReport{IncompleteDomains: 1}
+		})
+		repDirect, err := directSvc.Repair(ctx, "all", wsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a, ok := findRepairAction(repDirect.Actions, "orphans.sweep"); !ok || !strings.Contains(a.Message, "orphan sweep incomplete") {
+			t.Fatalf("synthetic IncompleteDomains=1 expected 'orphan sweep incomplete', got %+v", a)
+		}
+	})
+
+	// (b) Corrupt PATH metadata via RepairService -> path.symlink: failed with "corrupt_metadata: ..." prefix.
+	if runtime.GOOS != "windows" {
+		t.Run("corrupt_path_metadata_preserves_structured_prefix", func(t *testing.T) {
+			env, _, _, dataDir, wsDir, _, repairSvc := newTestDoctorAndRepairHarness(t, "2.2.0", "")
+			binDir := filepath.Join(dataDir, "bin")
+			_ = os.MkdirAll(binDir, 0o755)
+			_ = os.WriteFile(filepath.Join(binDir, "agent-hud"), []byte("#!/bin/sh\necho ok\n"), 0o755)
+			_ = os.WriteFile(filepath.Join(binDir, ".agent-hud-path-managed.json"), []byte("{corrupt"), 0o600)
+
+			pm := paths.NewPathManager()
+			repairSvc.SetPathConfigurator(pm, env)
+			rep, err := repairSvc.Repair(ctx, "all", wsDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, ok := findRepairAction(rep.Actions, "path.symlink")
+			if !ok || a.Status != "failed" || !strings.HasPrefix(a.Message, "corrupt_metadata:") {
+				t.Fatalf("expected path.symlink failed with corrupt_metadata: prefix, got %+v", a)
+			}
+		})
+	}
+
+	// (c) Standalone foreign Agy SKILL.md, unreadable Skill, and corrupt wire-state/agy.json produce explicit actions.
+	t.Run("standalone_foreign_skill_and_corrupt_wire_state", func(t *testing.T) {
+		env, _, _, dataDir, wsDir, _, repairSvc := newTestDoctorAndRepairHarness(t, "2.2.0", "")
+		agySkillDir := filepath.Join(env["HOME"], ".gemini", "config", "skills", "agent-hud")
+		_ = os.MkdirAll(agySkillDir, 0o700)
+		_ = os.WriteFile(filepath.Join(agySkillDir, "SKILL.md"), []byte("# user custom skill\n"), 0o600)
+
+		wsDirData := filepath.Join(dataDir, "wire-state")
+		_ = os.MkdirAll(wsDirData, 0o700)
+		_ = os.WriteFile(filepath.Join(wsDirData, "agy.json"), []byte("{corrupt-agy-ws"), 0o600)
+
+		rep, err := repairSvc.Repair(ctx, "agy", wsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a, ok := findRepairAction(rep.Actions, "host.agy.skill"); !ok || a.Status != "skipped" || !strings.Contains(a.Message, "foreign_preserved") {
+			t.Fatalf("expected explicit host.agy.skill skipped/foreign_preserved, got %+v", rep.Actions)
+		}
+		if a, ok := findRepairAction(rep.Actions, "host.agy.wire_state"); !ok || a.Status != "failed" {
+			t.Fatalf("expected explicit host.agy.wire_state failed, got %+v", rep.Actions)
+		}
+	})
+
+	// (d) Partially-enabled owned Codex (Ownership=="owned" && !Wired && SkillStatus=="error") -> host.codex.skill: failed, OK=false.
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		t.Run("partial_owned_codex_skill_error_surfaces_failure", func(t *testing.T) {
+			env, _, _, _, wsDir, _, repairSvc := newTestDoctorAndRepairHarness(t, "2.2.0", "")
+			codexHome := env["CODEX_HOME"]
+			_ = os.MkdirAll(codexHome, 0o700)
+			// Owned MCP server configured, but tui.status_line_provider NOT configured -> Ownership="owned", Wired=false.
+			partialTOML := "[mcp_servers.agent-hud]\ncommand = \"/usr/local/bin/agent-hud\"\nargs = [\"mcp\"]\nenabled = true\n"
+			_ = os.WriteFile(filepath.Join(codexHome, "config.toml"), []byte(partialTOML), 0o600)
+
+			// Make codex SKILL.md unreadable so classifySkillReadOnly returns SkillStatus="error".
+			skillDir := filepath.Join(codexHome, "skills", "agent-hud")
+			_ = os.MkdirAll(skillDir, 0o700)
+			skillFile := filepath.Join(skillDir, "SKILL.md")
+			_ = os.WriteFile(skillFile, []byte("# skill\n"), 0o000)
+			t.Cleanup(func() { _ = os.Chmod(skillFile, 0o600) })
+
+			rep, err := repairSvc.Repair(ctx, "codex", wsDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a, ok := findRepairAction(rep.Actions, "host.codex.skill")
+			if !ok || a.Status != "failed" || rep.OK {
+				t.Fatalf("partial owned codex expected host.codex.skill=failed & rep.OK=false, got act=%+v rep.OK=%v actions=%+v", a, rep.OK, rep.Actions)
+			}
+		})
+	}
+
+	// (e) Adversarial third-party provider literal containing "corrupt_wire_state:" with valid readable wire-state MUST NOT trigger wire_state failure.
+	t.Run("adversarial_foreign_provider_literal_does_not_false_positive_wire_state", func(t *testing.T) {
+		env, _, _, _, wsDir, _, repairSvc := newTestDoctorAndRepairHarness(t, "2.2.0", "")
+		store := settings.NewJSONSettingsStore(
+			settings.WithEnv(env),
+			settings.WithEmbeddedPiPackage(agenthud.PiPackageFS, "2.2.0"),
+		)
+		// First wire codex cleanly so valid readable wire-state/codex.json exists.
+		if _, err := store.WireWithOptions("codex", "/usr/local/bin/agent-hud", port.WireOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		// Overwrite config.toml with adversarial foreign status_line_provider literal containing "corrupt_wire_state:".
+		advTOML := "[tui]\nstatus_line_provider = \"corrupt_wire_state: third-party-hud\"\n"
+		if err := os.WriteFile(filepath.Join(env["CODEX_HOME"], "config.toml"), []byte(advTOML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rep, err := repairSvc.Repair(ctx, "codex", wsDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a, ok := findRepairAction(rep.Actions, "host.codex.wire_state"); ok {
+			t.Fatalf("adversarial foreign literal falsely triggered host.codex.wire_state: %+v", a)
+		}
+		if a, ok := findRepairAction(rep.Actions, "host.codex"); !ok || a.Status != "skipped" || !strings.Contains(a.Message, "protected codex configuration") {
+			t.Fatalf("expected protected codex configuration action, got %+v", rep.Actions)
+		}
+	})
 }

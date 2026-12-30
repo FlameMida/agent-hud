@@ -193,6 +193,16 @@ func (s *JSONSettingsStore) enrichInspectStatus(st *port.HostWireStatus, piHasRe
 	}
 	rec, hasRec, err := s.readWireStateReadOnly(st.Host)
 	if err != nil {
+		st.WireStatePresent = true
+		st.WireStateDrift = true
+		st.WireStateError = err.Error()
+		diag := "corrupt_wire_state: " + err.Error()
+		msg := strings.TrimSpace(st.StatusMessage)
+		if msg == "" || msg == "not wired" || msg == "not detected" {
+			st.StatusMessage = diag
+		} else if !strings.Contains(msg, "corrupt_wire_state:") {
+			st.StatusMessage = msg + "; " + diag
+		}
 		st.SkillPath, st.SkillStatus, st.SkillError = s.classifySkillReadOnly(st.Host, WireStateRecord{}, false)
 		return
 	}

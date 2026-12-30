@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -220,4 +221,57 @@ func TestRepairManagedSymlinkDistinguishesCorruptMetaInvalidAndInaccessibleBinDi
 			t.Fatalf("mismatched SHA = (%+v, %v), want skipped/superseded", repSup, errSup)
 		}
 	})
+}
+
+func TestInspectPathAndBinaryPreserveCorruptMetadataWarning(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink inspection test")
+	}
+	env, binDir, stableBin, _ := makeManagedBinEnv(t)
+	localBin := filepath.Join(env["HOME"], ".local", "bin")
+	if err := os.MkdirAll(localBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(stableBin, filepath.Join(localBin, "agent-hud")); err != nil {
+		t.Fatal(err)
+	}
+	// Corrupt .agent-hud-path-managed.json while effective PATH & symlink remain valid.
+	if err := os.WriteFile(filepath.Join(binDir, ".agent-hud-path-managed.json"), []byte("{corrupt-meta"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pm := paths.NewPathManager()
+	pRep := pm.InspectPath(env)
+	if !pRep.OK || pRep.Action != "already_in_path" {
+		t.Fatalf("InspectPath expected effective PATH preserved, got %+v", pRep)
+	}
+	if !strings.Contains(pRep.MetadataWarning, "corrupt_metadata") {
+		t.Fatalf("InspectPath expected MetadataWarning containing corrupt_metadata, got %+v", pRep)
+	}
+	rawP, _ := json.Marshal(pRep)
+	var pMap map[string]any
+	if err := json.Unmarshal(rawP, &pMap); err != nil {
+		t.Fatal(err)
+	}
+	for k := range pMap {
+		if strings.EqualFold(k, "metadataWarning") {
+			t.Fatalf("PathConfigReport.MetadataWarning leaked into public JSON: %s", string(rawP))
+		}
+	}
+
+	bm := paths.NewBinaryManager(paths.WithBinaryPathConfigurator(pm))
+	bSt := bm.InspectBinary("2.2.0", env)
+	if !bSt.PathEffective || !strings.Contains(bSt.MetadataWarning, "corrupt_metadata") {
+		t.Fatalf("InspectBinary expected PathEffective=true and MetadataWarning containing corrupt_metadata, got %+v", bSt)
+	}
+	rawB, _ := json.Marshal(bSt)
+	var bMap map[string]any
+	if err := json.Unmarshal(rawB, &bMap); err != nil {
+		t.Fatal(err)
+	}
+	for k := range bMap {
+		if strings.EqualFold(k, "metadataWarning") {
+			t.Fatalf("BinaryStatus.MetadataWarning leaked into public JSON: %s", string(rawB))
+		}
+	}
 }
