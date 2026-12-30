@@ -106,6 +106,7 @@ func TestPlan4ReviewUninstallSubsetBackupResumeSkillAndDaemon(t *testing.T) {
 			Request:       port.UninstallJournalRequest{Hosts: []string{"claude"}, ResolvedTargets: targets},
 			Steps: []port.UninstallJournalStep{
 				{ID: "host.claude", Phase: "phase_a", Target: "claude", Status: "done"},
+				{ID: "daemon.shutdown", Phase: "phase_a", Target: "daemon", Status: "pending"},
 			},
 		}
 		_ = cleaner.SaveJournal(j)

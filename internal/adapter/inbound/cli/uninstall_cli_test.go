@@ -1829,3 +1829,38 @@ args = ["mcp"]
 		}
 	})
 }
+
+func TestUninstallPreservedPathsReconciledCLI(t *testing.T) {
+	env, _ := uninstallTestEnv(t)
+	stableBin := uInstallManagedBinary(t, env, "bin-v2")
+	store := settings.NewJSONSettingsStore(
+		settings.WithEnv(env),
+		settings.WithEmbeddedPiPackage(agenthud.PiPackageFS, "1.0.0"),
+	)
+	if _, err := store.WireWithOptions("pi", stableBin, port.WireOptions{}); err != nil {
+		t.Fatalf("wire pi: %v", err)
+	}
+	piBk := filepath.Join(paths.DataDir(env), "backups", "pi-wire.json")
+	if _, err := os.Stat(piBk); err != nil {
+		t.Fatalf("expected pi-wire.json before uninstall: %v", err)
+	}
+
+	runner := newUninstallTestRunner(env)
+	code, stdout, stderr := uRunCLI(runner, env, "uninstall", "--apply", "--hosts", "pi", "--purge", "all", "--confirm-purge", "--json")
+	if code != 0 {
+		t.Fatalf("uninstall pi --purge all exit=%d want 0 (stdout=%s stderr=%s)", code, stdout, stderr)
+	}
+	var rep port.UninstallReport
+	if err := json.Unmarshal([]byte(stdout), &rep); err != nil {
+		t.Fatalf("parse report: %v (stdout=%s)", err, stdout)
+	}
+	for _, st := range rep.Steps {
+		if st.ID == "purge.data_residuals" {
+			for _, p := range st.PreservedPaths {
+				if strings.HasSuffix(filepath.ToSlash(p), "backups/pi-wire.json") {
+					t.Fatalf("deleted pi-wire.json leaked into purge.data_residuals.PreservedPaths: %+v", st.PreservedPaths)
+				}
+			}
+		}
+	}
+}

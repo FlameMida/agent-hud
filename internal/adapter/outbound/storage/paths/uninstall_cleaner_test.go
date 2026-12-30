@@ -706,3 +706,78 @@ func TestUninstallPurgeCache_ActiveUpdateL2AndOrphanedUpdateFlock(t *testing.T) 
 		t.Fatalf("update.flock removed!")
 	}
 }
+
+func TestSaveJournalOversizedPreservesPreviousValidJournal(t *testing.T) {
+	tmp := t.TempDir()
+	env := map[string]string{
+		"HOME":            tmp,
+		"XDG_CONFIG_HOME": filepath.Join(tmp, "cfg"),
+		"XDG_CACHE_HOME":  filepath.Join(tmp, "cache"),
+		"XDG_DATA_HOME":   filepath.Join(tmp, "data"),
+	}
+	cleaner := paths.NewUninstallCleaner(env)
+	targets := cleaner.ResolveBaseTargets()
+
+	req := port.UninstallJournalRequest{
+		Hosts:           []string{"claude"},
+		PurgeCache:      true,
+		ResolvedTargets: targets,
+	}
+	validJ := port.UninstallJournal{
+		SchemaVersion: 1,
+		RunID:         "valid-run-id-001",
+		StartedAtUnix: 1700000000,
+		UpdatedAtUnix: 1700000001,
+		Request:       req,
+		Steps:         port.BuildInitialUninstallJournalSteps(req, true),
+	}
+	if err := cleaner.SaveJournal(validJ); err != nil {
+		t.Fatalf("SaveJournal(valid): %v", err)
+	}
+	jPath := filepath.Join(paths.DataDir(env), "uninstall-journal.json")
+	origBytes, err := os.ReadFile(jPath)
+	if err != nil {
+		t.Fatalf("ReadFile(valid journal): %v", err)
+	}
+
+	// Build an oversized journal (> 1 MiB) and attempt SaveJournal.
+	oversizedJ := validJ
+	oversizedJ.RunID = "oversized-run-id-002"
+	oversizedJ.Steps = append([]port.UninstallJournalStep(nil), validJ.Steps...)
+	oversizedJ.Steps[0].Message = strings.Repeat("x", int(paths.MaxStateFileBytes)+2048)
+
+	saveErr := cleaner.SaveJournal(oversizedJ)
+	if !errors.Is(saveErr, paths.ErrFileTooLarge) {
+		t.Fatalf("SaveJournal(oversized) err = %v, want ErrFileTooLarge", saveErr)
+	}
+
+	// Previous valid journal bytes on disk MUST remain completely untouched and loadable.
+	afterBytes, err := os.ReadFile(jPath)
+	if err != nil {
+		t.Fatalf("ReadFile(after oversized save): %v", err)
+	}
+	if string(afterBytes) != string(origBytes) {
+		t.Fatalf("oversized SaveJournal mutated previous valid journal on disk")
+	}
+	loaded, ok, err := cleaner.LoadJournal()
+	if err != nil || !ok || loaded.RunID != "valid-run-id-001" {
+		t.Fatalf("LoadJournal after oversized SaveJournal = (%+v, %v, %v), want valid-run-id-001", loaded, ok, err)
+	}
+
+	// Direct on-disk oversized (> 1 MiB) journal MUST be rejected by LoadJournal with ErrFileTooLarge.
+	oversizedDisk := append([]byte(`{"schemaVersion":1,"runId":"big","steps":[]}`), []byte(strings.Repeat(" ", int(paths.MaxStateFileBytes)+1024))...)
+	if err := os.WriteFile(jPath, oversizedDisk, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, lErr := cleaner.LoadJournal(); !errors.Is(lErr, paths.ErrFileTooLarge) {
+		t.Fatalf("LoadJournal(oversized on disk) err = %v, want ErrFileTooLarge", lErr)
+	}
+
+	// Direct on-disk semantically invalid journal (empty steps) MUST be rejected by LoadJournal.
+	if err := os.WriteFile(jPath, []byte(`{"schemaVersion":1,"runId":"empty-steps","request":{"hosts":["claude"]},"steps":[]}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, lErr := cleaner.LoadJournal(); lErr == nil {
+		t.Fatalf("LoadJournal(empty steps) must fail semantic validation")
+	}
+}

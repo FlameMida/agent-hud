@@ -292,28 +292,25 @@ func (c *UninstallCleaner) LoadJournal() (port.UninstallJournal, bool, error) {
 	}
 	defer func() { _ = root.Close() }()
 
-	jfi, err := root.Lstat(uninstallJournalFile)
+	raw, err := ReadBoundedRegularFileInRoot(root, uninstallJournalFile, BoundedReadOptions{
+		MaxBytes:       MaxStateFileBytes,
+		StrictSnapshot: true,
+		RejectSymlink:  true,
+	})
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return port.UninstallJournal{}, false, nil
 		}
 		return port.UninstallJournal{}, false, err
 	}
-	if jfi.Mode()&os.ModeSymlink != 0 || !jfi.Mode().IsRegular() {
-		return port.UninstallJournal{}, false, fmt.Errorf("uninstall journal is not a regular file")
-	}
-	raw, err := root.ReadFile(uninstallJournalFile)
-	if err != nil {
-		return port.UninstallJournal{}, false, err
-	}
 	var j port.UninstallJournal
 	if err := json.Unmarshal(raw, &j); err != nil {
 		return port.UninstallJournal{}, false, fmt.Errorf("parse uninstall journal: %w", err)
 	}
-	if j.SchemaVersion != 1 || strings.TrimSpace(j.RunID) == "" {
-		return port.UninstallJournal{}, false, fmt.Errorf("invalid uninstall journal schema or runId")
-	}
 	normalizeJournalSlices(&j)
+	if err := port.ValidateUninstallJournal(j, false); err != nil {
+		return port.UninstallJournal{}, false, fmt.Errorf("invalid uninstall journal: %w", err)
+	}
 	return j, true, nil
 }
 
@@ -371,6 +368,9 @@ func (c *UninstallCleaner) SaveJournal(j port.UninstallJournal) error {
 		return err
 	}
 	data = append(data, '\n')
+	if int64(len(data)) > MaxStateFileBytes {
+		return fmt.Errorf("uninstall journal exceeds %d byte limit (%d bytes): %w", MaxStateFileBytes, len(data), ErrFileTooLarge)
+	}
 	return WriteFilePinned(canonData, uninstallJournalFile, data, 0o600)
 }
 

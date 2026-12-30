@@ -300,27 +300,27 @@
 - 消费：`paths.ReadBoundedRegularFileInRoot`、`paths.BoundedReadOptions`、`paths.MaxStateFileBytes`、目标受验 `FinalizeHostUninstall`（T05）
 - 产出：`port.BuildInitialUninstallJournalSteps`、`port.ValidateUninstallJournal`、`UninstallService.reconcilePreservedPaths`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `port/uninstall_journal_validate_test.go`、`paths/uninstall_cleaner_test.go` & `app/phase3_app_test.go`：
     - `TestUninstallJournalValidationPositiveThreeResumeAndNegativeMatrix`（正向覆盖：连续恢复 `in_progress`+`BinaryDeleteAttempted=true`→`failed`→域锁争用 `blocked_by_prior_failure`→成功、以及 `in_progress`+`BinaryRemoved=true`→`resume skipped`→`finalize_failed`→`resume success`、单/部分/全宿主、各 purge 组合、有无 daemonCtrl、历史 V1 缺可选字段、已完成 daemon 留三元组；磁盘恢复负向覆盖：磁盘已有超 `1 MiB` 日志、空步骤、重排 Phase B、重复步骤、`daemon.shutdown` 缺失/改名、非 binary 步骤带 binary 检查点、`BinaryRemoved && !BinaryDeleteAttempted`、半残锁存三元组，并验证 `Plan` 与 `Apply(Resume: true)` 一致拒绝且 `Plan` 返 `plan.OK=false, err==nil`；独立写侧测试 `TestSaveJournalOversizedPreservesPreviousValidJournal`：断言 `SaveJournal` 超 `1 MiB` 返 `ErrFileTooLarge`、磁盘旧有效日志字节不变且仍可被 `LoadJournal`/`Plan`/`Apply(Resume: true)` 正常加载恢复）。
   - `app/phase3_app_test.go` & `cli/uninstall_cli_test.go`：
     - `TestUninstallPreservedPathsReconciledAcrossSuccessNoPurgeFailureAndResume`（验证：① Finalize 全删成功后 `PreservedPaths` 剔除已删路径；② 无 purge 与部分 `--purge-config`（不含 `purge.data_residuals`/`purge.cache`）卸载删 Pi 备份或收据失败时按步骤存在性归属 `host.pi`/`daemon.shutdown`、`OK=false`/`finalize_failed` 且保留日志；③ `--purge all` 二次 `data_residuals` 成功合入 `AffectedPaths` 与顶层 `ManualFollowups`，失败则保留路径与日志；④ 他宿主保留备份跳过二次清理保原备份；⑤ 删日志失败后 `--resume` 从可信来源重建并校正已追踪暂保路径）。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`CGO_ENABLED=1 go test -race -count=1 -v ./internal/port ./internal/adapter/outbound/storage/paths ./internal/app ./internal/adapter/inbound/cli -run "TestUninstallJournalValidationPositiveThreeResume|TestSaveJournalOversizedPreservesPreviousValidJournal|TestUninstallPreservedPathsReconciled"`
   预期：编译或断言失败。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 按 Spec 关键决策第 5 节实现 `internal/port/uninstall_journal_validate.go`，更新 `paths/uninstall_cleaner.go` 与 `app/uninstall_service.go`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：同步骤 2 测试命令 + `CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test -count=1 ./internal -run TestASTArchitectureBoundaries`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T06): share journal validation with blocked checkpoints, bound SaveJournal, and reconcile PreservedPaths"`
 
-红转绿记录：[执行时填写]
+红转绿记录：先行红绿。红态：`port`/`paths`/`app` 缺失 `port.BuildInitialUninstallJournalSteps`/`port.ValidateUninstallJournal` 与 `reconcilePreservedPaths` 编译失败，`cli` `TestUninstallPreservedPathsReconciledCLI` 断言失败（`deleted pi-wire.json leaked into purge.data_residuals.PreservedPaths`）；最小实现后目标测试 51/51（`-race` 与 `CGO_ENABLED=0`）、`cli` `TestUninstall|TestPlan4Review` 18/18（`-race`）、`go vet ./...`、`TestASTArchitectureBoundaries` 全部通过。
 
 ---
 
@@ -332,6 +332,7 @@
   - T02 小偏差（已获批契约对齐）：① `pricing/catalog_store_test.go:32` 原测试断言 L2 EX 锁下 `CatalogStore.Save` 静默返回 `nil`，按 Spec 与 T02 已获批契约更新为断言返回 `port.ErrUninstallInProgress`；② `internal/app/render_service.go:1931` 增补热路径过滤 `port.ErrUninstallInProgress`，确保 `QuotaSnapshotStore.SaveArbitrated` 对显式同步返 `ErrUninstallInProgress` 的同时保留热路径 0ms 降级不污染 daemon 持久化错误计数。
   - T03 小偏差（已获批契约对齐）：① `paths/socket_test.go:22` 原短 `XDG_RUNTIME_DIR` 断言按方案 B 契约更新为 `/run/user/1000/agent-hud/d-<hash[:12]>.sock`；② `daemon/server_test.go:37` `newTestDaemonEnv` 将测试 `cacheDir` 置入 `sockDir` 内使 `d.sock` 满足缓存目录隔离语义；③ `daemon/shutdown_test.go:494` `startFakeAckListener` 注入匹配 `CacheDirHash` 保留 `waitForDaemonExit` 测试覆盖意图；④ `adapters/pi/__tests__/{t05_pi_v2_migration_and_capability,phase2_telemetry_branch}.test.ts` 按 T03 计划为既有 mock daemon 夹具注入匹配 `cacheDirHash`。
   - T05 小偏差（计划内契约对齐与测试文件落点）：① 按 T05 计划为 `cli/uninstall_cli_test.go:323` 原 Codex 双字段消费夹具补充 `settingsPath: canonCodexCfg` 并新增 `TestUninstallCodexBackupAttributionMatchedAndLegacyRejected` 拆分覆盖绑定成功与无归属旧备份拒删；② `paths` 与 `settings` 新增测试独立建文件（`paths/manifest_leaf_test.go`、`settings/t05_hardening_test.go`、`settings/pi_extract_t05_test.go`），测试函数名与全部覆盖点完全一致。
+  - T06 小偏差（已获批契约对齐与测试文件落点）：① `cli/plan4_review_fixes_test.go:108` 原 `resume_reunwires_installed_managed_skill` 夹具在 `cli.NewDefaultRunner`（`daemonCtrl != nil`）下手工构造了缺失 `daemon.shutdown` 步骤的日志，按 T06 契约补齐 `{ID: "daemon.shutdown", Phase: "phase_a", Target: "daemon", Status: "pending"}` 保留原 skill 重卸载断言；② `app` 新增 T06 测试独立建文件 `internal/app/uninstall_t06_test.go`（`package app` 同步覆盖 `UninstallService` 公共入口与 `reconcilePreservedPaths`）。
 - **任务外发现**：无
 - **Requirement 对账**：[全部任务完成后填写]
 - **交付方式**：[收尾询问门后填写]

@@ -72,12 +72,18 @@ func (s *UninstallService) Plan(_ context.Context, req port.UninstallRequest) (p
 	}
 
 	journal, hasJournal, jErr := s.cleaner.LoadJournal()
+	journalValid := false
 	if jErr != nil {
 		plan.BlockingReasons = append(plan.BlockingReasons, fmt.Sprintf("corrupt uninstall journal: %v", jErr))
 	} else if hasJournal {
 		plan.HasUnfinishedJournal = true
 		jCopy := journal
 		plan.JournalSummary = &jCopy
+		if vErr := port.ValidateUninstallJournal(journal, s.daemonCtrl != nil); vErr != nil {
+			plan.BlockingReasons = append(plan.BlockingReasons, fmt.Sprintf("invalid uninstall journal: %v", vErr))
+		} else {
+			journalValid = true
+		}
 	}
 
 	eff := port.UninstallJournalRequest{
@@ -88,10 +94,10 @@ func (s *UninstallService) Plan(_ context.Context, req port.UninstallRequest) (p
 		PurgeBinary:    req.PurgeBinary,
 		PurgeAll:       req.PurgeAll,
 	}
-	if hasJournal && req.Resume {
+	if journalValid && req.Resume {
 		eff = journal.Request
 	}
-	plan.RequiresConfirmPurge = hasAnyPurge(eff) || (hasJournal && hasAnyPurge(journal.Request))
+	plan.RequiresConfirmPurge = hasAnyPurge(eff) || (journalValid && hasAnyPurge(journal.Request))
 
 	depsByHost, depList := s.inspectAllHosts()
 	plan.Dependencies = depList
@@ -284,7 +290,7 @@ func (s *UninstallService) Apply(ctx context.Context, req port.UninstallRequest)
 			StartedAtUnix: ts,
 			UpdatedAtUnix: ts,
 			Request:       eff,
-			Steps:         buildInitialJournalSteps(eff, s.daemonCtrl != nil),
+			Steps:         port.BuildInitialUninstallJournalSteps(eff, s.daemonCtrl != nil),
 		}
 		if sErr := s.cleaner.SaveJournal(journal); sErr != nil {
 			return failReport("journal_write_failed", fmt.Sprintf("save uninstall journal: %v", sErr), 1, runID, false, journalPath, nil, nil)
@@ -642,28 +648,96 @@ func (s *UninstallService) Apply(ctx context.Context, req port.UninstallRequest)
 		}
 	}
 
-	// Finalize: remove deferred host backups (e.g. pi-wire.json), remove isolated receipts, then remove journal.
+	// Finalize: remove deferred host backups (e.g. pi-wire.json), run secondary data_residuals cleanup,
+	// remove isolated receipts, reconcile PreservedPaths across BOTH success and failure reports, and
+	// remove the uninstall journal ONLY after all Finalize actions succeed.
+	trackedByStep := buildTrustedTrackedPreservedPaths(journal.Steps, eff, frozenTargets, receiptsToRemove, postDeps)
+	deletedPaths := map[string]bool{}
+	var finalizeErrs []string
+
+	piBackupPath := ""
+	if slices.Contains(eff.Hosts, "pi") && frozenTargets.DataDir != "" {
+		piBackupPath = filepath.Join(frozenTargets.DataDir, "backups", "pi-wire.json")
+	}
+
+	hostFinalizeFailed := false
 	for _, h := range eff.Hosts {
 		if fErr := s.hostStore.FinalizeHostUninstall(h, lease); fErr != nil {
-			return failReport("finalize_failed", fmt.Sprintf("finalize %s: %v", h, fErr), 1, journal.RunID, req.Resume, journalPath, journalStepsToResults(journal.Steps), manualFollowups)
+			hostFinalizeFailed = true
+			finalizeErrs = append(finalizeErrs, fmt.Sprintf("finalize %s: %v", h, fErr))
+		} else if h == "pi" && piBackupPath != "" {
+			deletedPaths[piBackupPath] = true
 		}
 	}
-	if eff.PurgeAll && !preservedHostBackups {
-		// Remove now-empty backups directory after deferred pi-wire.json is removed.
-		_ = s.cleaner.PurgeTarget("data_residuals", port.PurgeOptions{
+
+	var secondResiduals *port.PurgeStepResult
+	if eff.PurgeAll && !preservedHostBackups && !hostFinalizeFailed {
+		// Remove now-empty backups directory and any remaining residuals after deferred pi-wire.json is removed.
+		sr := s.cleaner.PurgeTarget("data_residuals", port.PurgeOptions{
 			DataLease:         lease,
 			FrozenTargets:     &frozenTargets,
 			PreserveBackups:   false,
 			PreserveWireState: true,
 		})
-	}
-	if s.daemonCtrl != nil {
-		for _, rid := range receiptsToRemove {
-			_ = s.daemonCtrl.RemoveShutdownReceipt(rid)
+		secondResiduals = &sr
+		if sr.Status == "manual_required" {
+			manualActionRequired = true
 		}
 	}
+
+	if s.daemonCtrl != nil {
+		for _, rid := range receiptsToRemove {
+			if rmErr := s.daemonCtrl.RemoveShutdownReceipt(rid); rmErr != nil {
+				finalizeErrs = append(finalizeErrs, fmt.Sprintf("remove shutdown receipt %s: %v", rid, rmErr))
+			} else if frozenTargets.CacheDir != "" {
+				rp := filepath.Join(frozenTargets.CacheDir, "daemon-shutdown-receipt-"+rid+".json")
+				deletedPaths[rp] = true
+			}
+		}
+	}
+
+	reconciledSteps, extraFollowups, reconcileErrs := reconcilePreservedPaths(
+		journal.Steps,
+		trackedByStep,
+		secondResiduals,
+		deletedPaths,
+	)
+	journal.Steps = reconciledSteps
+	for _, mf := range extraFollowups {
+		manualFollowups = appendUniqueStr(manualFollowups, mf)
+	}
+	finalizeErrs = append(finalizeErrs, reconcileErrs...)
+
+	if len(finalizeErrs) > 0 {
+		// Preserve uninstall journal on disk so the user can retry with --resume.
+		_ = saveJournal()
+		inv := s.cleaner.InspectPurgeTargets(req.CWD)
+		manualFollowups = s.collectManualFollowups(req.Env, inv, postDeps, manualFollowups)
+		return failReport(
+			"finalize_failed",
+			strings.Join(finalizeErrs, "; "),
+			1,
+			journal.RunID,
+			req.Resume,
+			journalPath,
+			journalStepsToResults(journal.Steps),
+			manualFollowups,
+		)
+	}
+
 	if rErr := s.cleaner.RemoveJournal(); rErr != nil {
-		return failReport("journal_remove_failed", fmt.Sprintf("remove uninstall journal: %v", rErr), 1, journal.RunID, req.Resume, journalPath, journalStepsToResults(journal.Steps), manualFollowups)
+		inv := s.cleaner.InspectPurgeTargets(req.CWD)
+		manualFollowups = s.collectManualFollowups(req.Env, inv, postDeps, manualFollowups)
+		return failReport(
+			"journal_remove_failed",
+			fmt.Sprintf("remove uninstall journal: %v", rErr),
+			1,
+			journal.RunID,
+			req.Resume,
+			journalPath,
+			journalStepsToResults(journal.Steps),
+			manualFollowups,
+		)
 	}
 
 	inv := s.cleaner.InspectPurgeTargets(req.CWD)
@@ -697,12 +771,15 @@ func (s *UninstallService) runPreCheck(
 ) (uninstallPreCheck, string, int, error) {
 	var out uninstallPreCheck
 
-	// (2) Read-only LoadJournal & determine effective request.
+	// (2) Read-only LoadJournal & semantic consistency check & determine effective request.
 	journal, hasJournal, jErr := s.cleaner.LoadJournal()
 	if jErr != nil {
 		return out, "journal_error", 1, fmt.Errorf("load uninstall journal: %w", jErr)
 	}
 	if hasJournal {
+		if vErr := port.ValidateUninstallJournal(journal, s.daemonCtrl != nil); vErr != nil {
+			return out, "journal_error", 1, fmt.Errorf("invalid uninstall journal: %w — inspect or remove uninstall-journal.json manually", vErr)
+		}
 		out.journal = journal
 		out.runID = journal.RunID
 	}
@@ -972,42 +1049,220 @@ func plannedPurgeTargets(eff port.UninstallJournalRequest) []string {
 	return out
 }
 
-func buildInitialJournalSteps(eff port.UninstallJournalRequest, includeDaemon bool) []port.UninstallJournalStep {
-	steps := make([]port.UninstallJournalStep, 0, len(eff.Hosts)+6)
-	for _, h := range eff.Hosts {
-		steps = append(steps, port.UninstallJournalStep{
-			ID:                      "host." + h,
-			Phase:                   "phase_a",
-			Target:                  h,
-			Status:                  "pending",
-			AffectedPaths:           []string{},
-			PreservedPaths:          []string{},
-			ExpectedRestoredSources: []string{},
-		})
+func hasJournalStep(steps []port.UninstallJournalStep, id string) bool {
+	for _, st := range steps {
+		if st.ID == id {
+			return true
+		}
 	}
-	if includeDaemon {
-		steps = append(steps, port.UninstallJournalStep{
-			ID:                      "daemon.shutdown",
-			Phase:                   "phase_a",
-			Target:                  "daemon",
-			Status:                  "pending",
-			AffectedPaths:           []string{},
-			PreservedPaths:          []string{},
-			ExpectedRestoredSources: []string{},
-		})
+	return false
+}
+
+func fixedHostBackupFiles(dataDir, host string) []string {
+	if strings.TrimSpace(dataDir) == "" {
+		return nil
 	}
-	for _, pt := range plannedPurgeTargets(eff) {
-		steps = append(steps, port.UninstallJournalStep{
-			ID:                      "purge." + pt,
-			Phase:                   "phase_b",
-			Target:                  pt,
-			Status:                  "pending",
-			AffectedPaths:           []string{},
-			PreservedPaths:          []string{},
-			ExpectedRestoredSources: []string{},
-		})
+	bkDir := filepath.Join(dataDir, "backups")
+	switch host {
+	case "claude":
+		return []string{filepath.Join(bkDir, "claude-statusline.json")}
+	case "agy":
+		return []string{
+			filepath.Join(bkDir, "agy-statusline.json"),
+			filepath.Join(bkDir, "agy-hooks.json"),
+		}
+	case "codex":
+		return []string{filepath.Join(bkDir, "codex-statusline.json")}
+	case "pi":
+		return []string{filepath.Join(bkDir, "pi-wire.json")}
+	default:
+		return nil
 	}
-	return steps
+}
+
+func buildTrustedTrackedPreservedPaths(
+	steps []port.UninstallJournalStep,
+	eff port.UninstallJournalRequest,
+	frozenTargets port.UninstallJournalTargets,
+	receiptsToRemove []string,
+	postDeps map[string]port.HostDependencySnapshot,
+) map[string][]string {
+	tracked := map[string][]string{}
+	hasDataResiduals := hasJournalStep(steps, "purge.data_residuals")
+	hasCache := hasJournalStep(steps, "purge.cache")
+
+	// Deferred Pi backup: attribute to purge.data_residuals if present, otherwise host.pi.
+	if slices.Contains(eff.Hosts, "pi") && strings.TrimSpace(frozenTargets.DataDir) != "" {
+		piBk := filepath.Join(frozenTargets.DataDir, "backups", "pi-wire.json")
+		targetStep := "host.pi"
+		if hasDataResiduals {
+			targetStep = "purge.data_residuals"
+		}
+		if hasJournalStep(steps, targetStep) {
+			tracked[targetStep] = appendUniqueStr(tracked[targetStep], piBk)
+		}
+	}
+
+	// Shutdown receipts: attribute to purge.cache if present, otherwise daemon.shutdown.
+	if strings.TrimSpace(frozenTargets.CacheDir) != "" {
+		targetStep := "daemon.shutdown"
+		if hasCache {
+			targetStep = "purge.cache"
+		}
+		if hasJournalStep(steps, targetStep) {
+			for _, rid := range receiptsToRemove {
+				if strings.TrimSpace(rid) == "" {
+					continue
+				}
+				rp := filepath.Join(frozenTargets.CacheDir, "daemon-shutdown-receipt-"+rid+".json")
+				tracked[targetStep] = appendUniqueStr(tracked[targetStep], rp)
+			}
+		}
+	}
+
+	// Retained backups from other hosts (or unselected Pi): attribute to purge.data_residuals if present,
+	// else to the host's own step when present.
+	if strings.TrimSpace(frozenTargets.DataDir) != "" {
+		for _, h := range canonicalUninstallHosts {
+			dep, ok := postDeps[h]
+			if !ok || !dep.BackupAvailable {
+				continue
+			}
+			if h == "pi" && slices.Contains(eff.Hosts, "pi") {
+				continue
+			}
+			targetStep := "host." + h
+			if hasDataResiduals {
+				targetStep = "purge.data_residuals"
+			}
+			if !hasJournalStep(steps, targetStep) {
+				continue
+			}
+			for _, bk := range fixedHostBackupFiles(frozenTargets.DataDir, h) {
+				tracked[targetStep] = appendUniqueStr(tracked[targetStep], bk)
+			}
+		}
+	}
+
+	return tracked
+}
+
+// reconcilePreservedPaths reconciles step PreservedPaths, secondary data_residuals removals/followups,
+// and disk existence across both successful and failed Finalize reports.
+// Paths are removed from PreservedPaths ONLY when explicitly confirmed in deletedPaths (or
+// secondResiduals.RemovedPaths) or when os.Lstat returns os.ErrNotExist.
+func reconcilePreservedPaths(
+	steps []port.UninstallJournalStep,
+	trackedByStep map[string][]string,
+	secondResiduals *port.PurgeStepResult,
+	deletedPaths map[string]bool,
+) (reconciled []port.UninstallJournalStep, extraFollowups []string, extraErrs []string) {
+	reconciled = make([]port.UninstallJournalStep, len(steps))
+	idxByID := make(map[string]int, len(steps))
+	for i, st := range steps {
+		cp := st
+		cp.AffectedPaths = append([]string{}, st.AffectedPaths...)
+		if cp.AffectedPaths == nil {
+			cp.AffectedPaths = []string{}
+		}
+		cp.PreservedPaths = append([]string{}, st.PreservedPaths...)
+		if cp.PreservedPaths == nil {
+			cp.PreservedPaths = []string{}
+		}
+		cp.ExpectedRestoredSources = append([]string{}, st.ExpectedRestoredSources...)
+		if cp.ExpectedRestoredSources == nil {
+			cp.ExpectedRestoredSources = []string{}
+		}
+		reconciled[i] = cp
+		idxByID[cp.ID] = i
+	}
+
+	resolveStepIdx := func(id string) (int, bool) {
+		if idx, ok := idxByID[id]; ok {
+			return idx, true
+		}
+		switch id {
+		case "purge.data_residuals":
+			idx, ok := idxByID["host.pi"]
+			return idx, ok
+		case "purge.cache":
+			idx, ok := idxByID["daemon.shutdown"]
+			return idx, ok
+		default:
+			return -1, false
+		}
+	}
+
+	deleted := make(map[string]bool, len(deletedPaths)*2)
+	for p, ok := range deletedPaths {
+		if !ok || strings.TrimSpace(p) == "" {
+			continue
+		}
+		deleted[p] = true
+		deleted[filepath.Clean(p)] = true
+	}
+
+	if secondResiduals != nil {
+		for _, rp := range secondResiduals.RemovedPaths {
+			if strings.TrimSpace(rp) == "" {
+				continue
+			}
+			deleted[rp] = true
+			deleted[filepath.Clean(rp)] = true
+			if idx, ok := idxByID["purge.data_residuals"]; ok {
+				reconciled[idx].AffectedPaths = appendUniqueStr(reconciled[idx].AffectedPaths, rp)
+			}
+		}
+		for _, mf := range secondResiduals.ManualFollowups {
+			extraFollowups = appendUniqueStr(extraFollowups, mf)
+		}
+		if idx, ok := idxByID["purge.data_residuals"]; ok {
+			for _, pp := range secondResiduals.PreservedPaths {
+				reconciled[idx].PreservedPaths = appendUniqueStr(reconciled[idx].PreservedPaths, pp)
+			}
+		}
+		if secondResiduals.Status == "failed" {
+			msg := strings.TrimSpace(secondResiduals.Message)
+			if msg == "" {
+				msg = "secondary data_residuals purge failed"
+			}
+			extraErrs = append(extraErrs, "finalize data_residuals: "+msg)
+		}
+	}
+
+	for stepID, pathsList := range trackedByStep {
+		idx, ok := resolveStepIdx(stepID)
+		if !ok {
+			continue
+		}
+		for _, p := range pathsList {
+			reconciled[idx].PreservedPaths = appendUniqueStr(reconciled[idx].PreservedPaths, p)
+		}
+	}
+
+	for i := range reconciled {
+		kept := make([]string, 0, len(reconciled[i].PreservedPaths))
+		for _, p := range reconciled[i].PreservedPaths {
+			if strings.TrimSpace(p) == "" {
+				continue
+			}
+			if deleted[p] || deleted[filepath.Clean(p)] {
+				continue
+			}
+			if _, statErr := os.Lstat(p); statErr != nil {
+				if errors.Is(statErr, os.ErrNotExist) {
+					continue
+				}
+				kept = append(kept, p)
+				extraErrs = append(extraErrs, fmt.Sprintf("stat preserved path %s: %v", p, statErr))
+				continue
+			}
+			kept = append(kept, p)
+		}
+		reconciled[i].PreservedPaths = kept
+	}
+
+	return reconciled, extraFollowups, extraErrs
 }
 
 func journalStepsToResults(steps []port.UninstallJournalStep) []port.UninstallStepResult {
