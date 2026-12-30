@@ -428,7 +428,14 @@ func decodeStoredSessionSnapshot(raw []byte) (storedSessionSnapshot, bool) {
 		rs.State.ContextDiagnostics.Evidence.TranscriptUsed = rs.EvidenceTranscriptUsed
 		if strings.TrimSpace(rs.EvidenceTranscriptModelFamily) != "" {
 			san := layout.EnsureInternalModelSanitized(rs.EvidenceTranscriptModelFamily, "model")
-			rs.State.ContextDiagnostics.Evidence.TranscriptModelFamily = hud.CanonicalAgyModelFamily(san)
+			fam := hud.CanonicalAgyModelFamily(san)
+			if fam == "" {
+				// Fail closed if tampered/redacted evidenceTranscriptModelFamily cannot yield a safe model family.
+				rs.State.ContextDiagnostics.Evidence.TranscriptModelFamily = ""
+				rs.State.ContextDiagnostics.Evidence.TranscriptUsed = 0
+			} else {
+				rs.State.ContextDiagnostics.Evidence.TranscriptModelFamily = fam
+			}
 		}
 	}
 	return storedSessionSnapshot{

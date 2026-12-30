@@ -101,6 +101,7 @@ func TestShouldProbeOSLocaleGatesHotPathVersionAndAutoEnv(t *testing.T) {
 		{"help_empty_env_probes", []string{"--help"}, map[string]string{}, true},
 		{"no_args_empty_env_probes", []string{}, map[string]string{}, true},
 		{"system_locale_already_set_skips_probe", []string{"--help"}, map[string]string{"AGENT_HUD_SYSTEM_LOCALE": "zh-CN"}, false},
+		{"system_locale_custom_already_set_skips_probe", []string{"--help"}, map[string]string{"AGENT_HUD_SYSTEM_LOCALE": "pt-BR"}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

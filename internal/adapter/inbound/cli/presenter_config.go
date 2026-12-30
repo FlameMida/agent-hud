@@ -127,13 +127,21 @@ func (p *cliPresenter) RenderConfigApply(res port.ConfigPatchResult) {
 
 	if p.verbose {
 		if len(res.ChangedKeys) > 0 {
+			safeChanged := make([]string, 0, len(res.ChangedKeys))
+			for _, k := range res.ChangedKeys {
+				safeChanged = append(safeChanged, redactSafeText(k))
+			}
 			b.WriteString("  ")
-			b.WriteString(p.outS(p.stMuted, "+ "+strings.Join(res.ChangedKeys, p.formatListSep())))
+			b.WriteString(p.outS(p.stMuted, "+ "+strings.Join(safeChanged, p.formatListSep())))
 			b.WriteString("\n")
 		}
 		if len(res.RemovedKeys) > 0 {
+			safeRemoved := make([]string, 0, len(res.RemovedKeys))
+			for _, k := range res.RemovedKeys {
+				safeRemoved = append(safeRemoved, redactSafeText(k))
+			}
 			b.WriteString("  ")
-			b.WriteString(p.outS(p.stMuted, "- "+strings.Join(res.RemovedKeys, p.formatListSep())))
+			b.WriteString(p.outS(p.stMuted, "- "+strings.Join(safeRemoved, p.formatListSep())))
 			b.WriteString("\n")
 		}
 	}

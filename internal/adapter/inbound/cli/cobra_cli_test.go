@@ -1107,3 +1107,24 @@ func TestCobraHelpFlagCompletenessAllCommandsFiveLocales(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewFixConfigGetAcceptsProjectFlag(t *testing.T) {
+	ctx := context.Background()
+	tr, _ := i18n.NewEmbedTranslator("")
+	env := map[string]string{"AGENT_HUD_LOCALE": "en"}
+	cfgStub := &stubConfigAll{getVal: "compact"}
+	r := NewRunner(Deps{Config: cfgStub, Translator: tr})
+
+	for _, args := range [][]string{
+		{"config", "get", "--project", "preset"},
+		{"config", "get", "preset", "--project"},
+		{"config", "get", "-project", "preset"},
+		{"config", "get", "preset", "-project"},
+	} {
+		var out, errBuf bytes.Buffer
+		code := r.Run(ctx, args, nil, &out, &errBuf, env)
+		if code != 0 || strings.TrimSpace(out.String()) != "compact" || errBuf.Len() != 0 {
+			t.Fatalf("args=%v: exit=%d out=%q err=%q, want exit=0 out=\"compact\"", args, code, out.String(), errBuf.String())
+		}
+	}
+}

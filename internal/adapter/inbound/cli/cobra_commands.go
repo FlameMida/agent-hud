@@ -197,11 +197,13 @@ func newConfigPreviewCmd(r *Runner, cfg *cobraRunConfig) *cobra.Command {
 }
 
 func newConfigGetCmd(r *Runner, cfg *cobraRunConfig) *cobra.Command {
+	var project bool
 	cmd := &cobra.Command{
 		Use:   "get [path]",
 		Short: trText(cfg, "cli.help.cmd.config.get"),
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
+			_ = project
 			dotPath := ""
 			if len(args) == 1 {
 				dotPath = args[0]
@@ -211,6 +213,7 @@ func newConfigGetCmd(r *Runner, cfg *cobraRunConfig) *cobra.Command {
 		},
 	}
 	cmd.Flags().SortFlags = false
+	cmd.Flags().BoolVar(&project, "project", false, trText(cfg, "cli.flag.project"))
 	return cmd
 }
 

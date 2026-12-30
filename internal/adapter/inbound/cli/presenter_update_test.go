@@ -268,3 +268,34 @@ func TestPresenterPerStreamColorAndNoColorDegradation(t *testing.T) {
 		t.Fatalf("TTY stderr should emit ANSI styling independently of non-TTY stdout (code=%d): %q", codeF2, errTTY5.String())
 	}
 }
+
+func TestReviewFixUpdateZhCNActionDetailsLocalized(t *testing.T) {
+	ctx := context.Background()
+	tr, _ := i18n.NewEmbedTranslator("")
+	stub := &stubUpdateUseCase{
+		rep: port.UpdateReport{
+			OK:              true,
+			Action:          "updated",
+			PreviousVersion: "2.1.0",
+			CurrentVersion:  "2.2.0",
+			PostApplyActions: []port.PostApplyAction{
+				{ID: "daemon.recycle", Status: "fixed", Message: "shutdown"},
+				{ID: "path.symlink", Status: "fixed", Message: "repaired"},
+				{ID: "host.claude.skill", Status: "skipped", Message: "skipped_opt_out"},
+				{ID: "host.agy.skill", Status: "skipped", Message: "missing"},
+			},
+		},
+		code: 0,
+	}
+	r := NewRunner(Deps{Update: stub, Translator: tr})
+	var out, errBuf bytes.Buffer
+	if code := r.Run(ctx, []string{"update", "--verbose"}, nil, &out, &errBuf, map[string]string{"AGENT_HUD_LOCALE": "zh-CN"}); code != 0 {
+		t.Fatalf("code=%d err=%q", code, errBuf.String())
+	}
+	s := out.String()
+	for _, rawEng := range []string{"(shutdown)", "(repaired)", "(skipped_opt_out)", "(missing)"} {
+		if strings.Contains(s, rawEng) {
+			t.Errorf("zh-CN update --verbose leaked unlocalized token %q:\n%s", rawEng, s)
+		}
+	}
+}

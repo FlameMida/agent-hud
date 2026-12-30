@@ -348,6 +348,8 @@ func (p *cliPresenter) describeDoctorHost(h port.HostCheck) (mark string, desc s
 		} else {
 			extras = append(extras, p.t("cli.out.doctor.host_drift", nil))
 		}
+	} else if h.WireStatePresent && !h.Detected && !h.Wired {
+		extras = append(extras, "wire-state")
 	}
 	if h.SkillStatus == "foreign_preserved" {
 		extras = append(extras, "skill: "+p.updateReasonText("foreign_preserved"))
@@ -357,6 +359,8 @@ func (p *cliPresenter) describeDoctorHost(h port.HostCheck) (mark string, desc s
 			skMsg = "error"
 		}
 		extras = append(extras, "skill: "+skMsg)
+	} else if !h.Detected && !h.Wired && (h.SkillStatus == "installed_managed" || h.SkillStatus == "outdated_managed") {
+		extras = append(extras, "skill: "+p.updateReasonText(h.SkillStatus))
 	}
 
 	switch {
@@ -451,7 +455,13 @@ func (p *cliPresenter) formatRepairActionMessage(a port.RepairAction) string {
 	}
 	if a.ID == "path.symlink" && a.Status == "failed" {
 		// Preserve structured "<reason>: <detail>" prefix verbatim alongside localized explanation.
-		return redactSafeText(raw)
+		safeRaw := redactSafeText(raw)
+		if code, _, ok := strings.Cut(raw, ":"); ok {
+			if loc, found := p.tryT("cli.out.update.reason."+strings.TrimSpace(code), nil); found {
+				return loc + " (" + safeRaw + ")"
+			}
+		}
+		return safeRaw
 	}
 	if raw == "" {
 		return p.t("cli.out.status."+a.Status, nil)
@@ -459,11 +469,11 @@ func (p *cliPresenter) formatRepairActionMessage(a port.RepairAction) string {
 	return redactSafeText(raw)
 }
 
-func (p *cliPresenter) collectPostReportNotices(post port.DoctorReport, alreadyShown string) []string {
+func (p *cliPresenter) collectPostReportNotices(post port.DoctorReport, repOK bool, shownKeys map[string]bool) []string {
 	var notices []string
-	addIfNew := func(n string) {
+	addIfNew := func(key, n string) {
 		n = strings.TrimSpace(n)
-		if n == "" || strings.Contains(alreadyShown, n) {
+		if n == "" || (key != "" && shownKeys[key]) {
 			return
 		}
 		for _, ex := range notices {
@@ -474,42 +484,46 @@ func (p *cliPresenter) collectPostReportNotices(post port.DoctorReport, alreadyS
 		notices = append(notices, n)
 	}
 
-	if !post.ConfigValid {
-		msg := p.t("cli.out.doctor.config_invalid", nil)
-		if strings.TrimSpace(post.ConfigError) != "" {
-			msg += ": " + redactSafeText(post.ConfigError)
+	hasPostDiag := post.BinaryVersion != "" || post.ConfigValid || strings.TrimSpace(post.ConfigError) != "" || post.SmokeRenderOK || !repOK
+	if hasPostDiag {
+		if !post.ConfigValid {
+			msg := p.t("cli.out.doctor.config_invalid", nil)
+			if strings.TrimSpace(post.ConfigError) != "" {
+				msg += ": " + redactSafeText(post.ConfigError)
+			}
+			addIfNew("config:invalid", msg)
 		}
-		addIfNew(msg)
-	}
-	if !post.SmokeRenderOK && post.BinaryVersion != "" {
-		addIfNew(p.t("cli.out.doctor.smoke_failed", nil))
+		if !post.SmokeRenderOK {
+			addIfNew("smoke:failed", p.t("cli.out.doctor.smoke_failed", nil))
+		}
 	}
 	if post.Binary != nil {
 		if strings.TrimSpace(post.Binary.MetadataWarning) != "" {
-			addIfNew(p.t("cli.out.doctor.path_meta_warn", nil) + ": " + redactSafeText(post.Binary.MetadataWarning))
+			addIfNew("path:metadata", p.t("cli.out.doctor.path_meta_warn", nil)+": "+redactSafeText(post.Binary.MetadataWarning))
 		}
 		if strings.TrimSpace(post.Binary.PublishLockWarning) != "" {
-			addIfNew(redactSafeText(post.Binary.PublishLockWarning))
+			addIfNew("path:publish_lock", redactSafeText(post.Binary.PublishLockWarning))
 		}
 	}
 	if post.Daemon != nil {
 		if strings.TrimSpace(post.Daemon.Warning) != "" {
-			addIfNew(p.t("cli.out.doctor.daemon_warn", map[string]any{"Warning": redactSafeText(post.Daemon.Warning)}))
+			addIfNew("daemon:warn", p.t("cli.out.doctor.daemon_warn", map[string]any{"Warning": redactSafeText(post.Daemon.Warning)}))
 		} else if post.Daemon.StaleSocket {
-			addIfNew(p.t("cli.out.doctor.daemon_stale", nil))
+			addIfNew("daemon:stale", p.t("cli.out.doctor.daemon_stale", nil))
 		}
 	}
 	for _, sw := range post.SecurityWarnings {
-		addIfNew(p.t("doctor.security_blocked", map[string]any{"Key": redactSafeText(sw.BlockedKey)}))
+		addIfNew("security:"+sw.BlockedKey, p.t("doctor.security_blocked", map[string]any{"Key": redactSafeText(sw.BlockedKey)}))
 	}
 	for _, h := range post.Hosts {
+		hl := strings.ToLower(strings.TrimSpace(h.Host))
 		if h.SkillStatus == "foreign_preserved" {
-			addIfNew(fmt.Sprintf("%s: skill %s", p.hostLabel(h.Host), p.updateReasonText("foreign_preserved")))
+			addIfNew("host:"+hl+":skill", fmt.Sprintf("%s: skill %s", p.hostLabel(h.Host), p.updateReasonText("foreign_preserved")))
 		} else if h.SkillStatus == "error" || strings.TrimSpace(h.SkillError) != "" {
-			addIfNew(fmt.Sprintf("%s: skill error (%s)", p.hostLabel(h.Host), redactSafeText(h.SkillError)))
+			addIfNew("host:"+hl+":skill", fmt.Sprintf("%s: skill error (%s)", p.hostLabel(h.Host), redactSafeText(h.SkillError)))
 		}
 		if h.WireStateDrift && strings.Contains(h.StatusMessage, "corrupt_wire_state:") {
-			addIfNew(fmt.Sprintf("%s: %s", p.hostLabel(h.Host), redactSafeText(h.StatusMessage)))
+			addIfNew("host:"+hl+":wire_state", fmt.Sprintf("%s: %s", p.hostLabel(h.Host), redactSafeText(h.StatusMessage)))
 		}
 	}
 	return notices
@@ -558,7 +572,7 @@ func (p *cliPresenter) RenderRepair(rep port.RepairReport) {
 	}
 	colW += 3
 
-	var shownText strings.Builder
+	shownKeys := make(map[string]bool, len(shown))
 	for i, a := range shown {
 		var mark string
 		switch a.Status {
@@ -574,8 +588,20 @@ func (p *cliPresenter) RenderRepair(rep port.RepairReport) {
 			}
 		}
 		msg := p.formatRepairActionMessage(a)
-		shownText.WriteString(msg)
-		shownText.WriteString("\n")
+		if a.ID == "path.symlink" && a.Status == "failed" && strings.Contains(a.Message, "corrupt_metadata") {
+			shownKeys["path:metadata"] = true
+		} else if strings.HasPrefix(a.ID, "host.") {
+			rest := strings.TrimPrefix(a.ID, "host.")
+			if h, suffix, ok := strings.Cut(rest, "."); ok {
+				hl := strings.ToLower(strings.TrimSpace(h))
+				switch suffix {
+				case "skill":
+					shownKeys["host:"+hl+":skill"] = true
+				case "wire_state":
+					shownKeys["host:"+hl+":wire_state"] = true
+				}
+			}
+		}
 
 		b.WriteString("  ")
 		b.WriteString(mark)
@@ -594,7 +620,7 @@ func (p *cliPresenter) RenderRepair(rep port.RepairReport) {
 	}
 
 	// Unconditionally audit PostReport for non-benign residual issues whether rep.OK is true or false.
-	postNotices := p.collectPostReportNotices(rep.PostReport, shownText.String())
+	postNotices := p.collectPostReportNotices(rep.PostReport, rep.OK, shownKeys)
 	if len(postNotices) > 0 {
 		b.WriteString("\n")
 		b.WriteString(p.outS(p.stAccent, p.t("cli.out.doctor.fix_post_notices", nil)))

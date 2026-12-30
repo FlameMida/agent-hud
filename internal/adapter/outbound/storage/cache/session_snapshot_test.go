@@ -509,3 +509,53 @@ func TestSessionSnapshotExplicitPrivacyPolicy5sTransitionNotDedupedAndIncomplete
 	t.Run("sync", func(t *testing.T) { runForStore(t, false) })
 	t.Run("async", func(t *testing.T) { runForStore(t, true) })
 }
+
+func TestReviewFixTamperedSnapshotEvidenceTranscriptModelFailsClosed(t *testing.T) {
+	cacheDir := t.TempDir()
+	store := cache.NewSessionSnapshotStore(cacheDir)
+	now := time.Now().UTC()
+
+	// Save a valid Agy snapshot first so we get the exact file path.
+	snap := port.SessionSnapshot{
+		HostID:    "agy",
+		SessionID: "sess-tamper",
+		State: hud.CanonicalState{
+			HostID: "agy",
+			ContextDiagnostics: &hud.ContextDiagnostics{
+				Evidence: &hud.ContextSourceEvidence{
+					ProvenanceVersion:     2,
+					TranscriptUsed:        250283,
+					TranscriptModelFamily: "gemini-4-neon",
+				},
+			},
+		},
+	}
+	if err := store.SaveIfChanged(snap, now); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(filepath.Join(cacheDir, "sessions"))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("read sessions dir: entries=%d err=%v", len(entries), err)
+	}
+	snapFile := filepath.Join(cacheDir, "sessions", entries[0].Name())
+	raw, err := os.ReadFile(snapFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Tamper evidenceTranscriptModelFamily to a redacted sentinel and to a raw secret -> both MUST fail closed!
+	for _, tampered := range []string{"redacted-model-0123456789ab/gemini-4-neon", "sk-secret123456"} {
+		mutated := strings.Replace(string(raw), `"gemini-4-neon"`, `"`+tampered+`"`, 1)
+		if err := os.WriteFile(snapFile, []byte(mutated), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, ok := store.LoadLatest("agy", "sess-tamper")
+		if !ok || got.State.ContextDiagnostics == nil || got.State.ContextDiagnostics.Evidence == nil {
+			t.Fatalf("tampered %q: expected snapshot loaded", tampered)
+		}
+		ev := got.State.ContextDiagnostics.Evidence
+		if ev.TranscriptUsed != 0 {
+			t.Fatalf("tampered %q: expected fail-closed TranscriptUsed=0, got TranscriptUsed=%d Family=%q", tampered, ev.TranscriptUsed, ev.TranscriptModelFamily)
+		}
+	}
+}

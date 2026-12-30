@@ -72,7 +72,10 @@ func shouldProbeOSLocale(args []string, env map[string]string) bool {
 		}
 	}
 	if env != nil {
-		for _, k := range []string{"AGENT_HUD_LOCALE", "LC_ALL", "LC_MESSAGES", "LANG", "AGENT_HUD_SYSTEM_LOCALE"} {
+		if strings.TrimSpace(env["AGENT_HUD_SYSTEM_LOCALE"]) != "" {
+			return false
+		}
+		for _, k := range []string{"AGENT_HUD_LOCALE", "LC_ALL", "LC_MESSAGES", "LANG"} {
 			if isBuiltinLocaleTag(env[k]) {
 				return false
 			}

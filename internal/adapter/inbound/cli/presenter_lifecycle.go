@@ -364,7 +364,7 @@ func (p *cliPresenter) RenderInitApply(rep port.InitApplyReport, svcErr error) {
 			eb.WriteString("\n")
 		}
 		for _, h := range rep.Hosts {
-			if h.SkillStatus == "error" {
+			if h.SkillStatus == "error" || strings.TrimSpace(h.SkillError) != "" {
 				eb.WriteString(p.errS(p.stWarn, "! "+p.t("cli.out.init.skill_warn", map[string]any{
 					"Host":  p.hostLabel(h.Host),
 					"Error": redactSafeText(h.SkillError),
@@ -463,6 +463,12 @@ func (p *cliPresenter) RenderInitApply(rep port.InitApplyReport, svcErr error) {
 				desc += " (" + redactSafeText(h.Message) + ")"
 			}
 		}
+		if h.SkillStatus == "foreign_preserved" {
+			if h.Status != "failed" {
+				mark = p.warnMark()
+			}
+			desc += " " + p.outS(p.stMuted, "(skill: "+p.updateReasonText("foreign_preserved")+")")
+		}
 		b.WriteString("  ")
 		b.WriteString(mark)
 		b.WriteString(" ")
@@ -490,7 +496,7 @@ func (p *cliPresenter) RenderInitApply(rep port.InitApplyReport, svcErr error) {
 	p.writeOut(b.String())
 
 	for _, h := range rep.Hosts {
-		if h.SkillStatus == "error" {
+		if h.SkillStatus == "error" || strings.TrimSpace(h.SkillError) != "" {
 			p.writeErr(p.errS(p.stWarn, "! "+p.t("cli.out.init.skill_warn", map[string]any{
 				"Host":  p.hostLabel(h.Host),
 				"Error": redactSafeText(h.SkillError),

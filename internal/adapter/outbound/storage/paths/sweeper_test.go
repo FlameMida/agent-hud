@@ -561,3 +561,36 @@ func TestSweepOrphansReportsIncompleteDomainsOnLockContentionAndUnreadableDir(t 
 		}
 	}
 }
+
+func TestReviewFixSweepOrphansIncompleteDomainsOnNonDirBinAndBucket(t *testing.T) {
+	now := time.Now()
+
+	// 1. Regular file occupying <DataDir>/bin must count as IncompleteDomains > 0.
+	base1 := t.TempDir()
+	dataDir := filepath.Join(base1, "data")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "bin"), []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repBinFile := SweepOrphans(SweepDirs{DataDir: dataDir}, now)
+	if repBinFile.IncompleteDomains <= 0 {
+		t.Fatalf("regular file at <DataDir>/bin expected IncompleteDomains > 0, got %+v", repBinFile)
+	}
+
+	// 2. Regular file occupying managed bucket <CacheDir>/buckets/transcript must count as IncompleteDomains > 0.
+	base2 := t.TempDir()
+	cacheDir := filepath.Join(base2, "cache")
+	bucketsDir := filepath.Join(cacheDir, "buckets")
+	if err := os.MkdirAll(bucketsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bucketsDir, "transcript"), []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repBucketFile := SweepOrphans(SweepDirs{CacheDir: cacheDir}, now)
+	if repBucketFile.IncompleteDomains <= 0 {
+		t.Fatalf("regular file at buckets/transcript expected IncompleteDomains > 0, got %+v", repBucketFile)
+	}
+}

@@ -455,3 +455,87 @@ func TestDoctorFixHumanOutputRealRepairServiceMessagesForeignPreservedCorruptMet
 		}
 	})
 }
+
+func TestReviewFixRepairPostReportDedupAndZeroValueAndZhCNPathMsg(t *testing.T) {
+	ctx := context.Background()
+	tr, _ := i18n.NewEmbedTranslator("")
+
+	// 1. When Actions already report corrupt_metadata, host.agy.skill foreign_preserved, and host.agy.wire_state,
+	//    PostReport notices must deduplicate them instead of printing a duplicate Remaining diagnostics section.
+	repDup := port.RepairReport{
+		OK: false,
+		Actions: []port.RepairAction{
+			{ID: "path.symlink", Status: "failed", Message: "corrupt_metadata: unexpected EOF"},
+			{ID: "host.agy.skill", Status: "skipped", Message: "skipped managed SKILL.md for agy (foreign_preserved)"},
+			{ID: "host.agy.wire_state", Status: "failed", Message: "corrupt_wire_state: invalid char"},
+		},
+		PostReport: port.DoctorReport{
+			OK:            true,
+			BinaryVersion: "2.2.0",
+			ConfigValid:   true,
+			SmokeRenderOK: true,
+			Binary:        &port.BinaryStatus{MetadataWarning: "corrupt_metadata: unexpected EOF"},
+			Hosts: []port.HostCheck{
+				{Host: "agy", SkillStatus: "foreign_preserved", WireStatePresent: true, WireStateDrift: true, StatusMessage: "corrupt_wire_state: invalid char"},
+			},
+		},
+	}
+	rDup := NewRunner(Deps{Repair: &stubRepairUseCase{rep: repDup}, Translator: tr})
+	var out, errBuf bytes.Buffer
+	_ = rDup.Run(ctx, []string{"doctor", "--fix"}, nil, &out, &errBuf, map[string]string{"AGENT_HUD_LOCALE": "zh-CN"})
+	s := out.String()
+	if strings.Contains(s, "残余关注项") {
+		t.Fatalf("duplicate PostReport notices should be deduplicated when Actions already displayed them:\n%s", s)
+	}
+	// zh-CN path.symlink failure must include localized explanation AND preserve structured corrupt_metadata: prefix.
+	if !strings.Contains(s, "corrupt_metadata:") || !strings.Contains(s, "受管 PATH 元数据损坏或不可读") {
+		t.Fatalf("zh-CN path.symlink failure must include localized text and structured prefix:\n%s", s)
+	}
+
+	// 2. Zero-value PostReport with rep.OK == true must NOT falsely report invalid configuration.
+	repZero := port.RepairReport{
+		OK: true,
+		Actions: []port.RepairAction{
+			{ID: "config.recover", Status: "skipped", Message: "configuration is valid"},
+		},
+	}
+	rZero := NewRunner(Deps{Repair: &stubRepairUseCase{rep: repZero}, Translator: tr})
+	out.Reset()
+	_ = rZero.Run(ctx, []string{"doctor", "--fix"}, nil, &out, &errBuf, map[string]string{"AGENT_HUD_LOCALE": "en"})
+	if strings.Contains(out.String(), "invalid configuration") {
+		t.Fatalf("zero-value PostReport with OK=true must not report invalid configuration:\n%s", out.String())
+	}
+
+	// 3. rep.OK == false, ConfigValid == true, SmokeRenderOK == false, BinaryVersion == "" must still report smoke_failed.
+	repSmoke := port.RepairReport{
+		OK: false,
+		PostReport: port.DoctorReport{
+			OK:            false,
+			ConfigValid:   true,
+			SmokeRenderOK: false,
+		},
+	}
+	rSmoke := NewRunner(Deps{Repair: &stubRepairUseCase{rep: repSmoke}, Translator: tr})
+	out.Reset()
+	_ = rSmoke.Run(ctx, []string{"doctor", "--fix"}, nil, &out, &errBuf, map[string]string{"AGENT_HUD_LOCALE": "en"})
+	if !strings.Contains(out.String(), "smoke render failed") {
+		t.Fatalf("smoke render failure must be reported even when BinaryVersion is empty:\n%s", out.String())
+	}
+
+	// 4. Undetected host unfolded because SkillStatus == "installed_managed" should show why it wasn't folded.
+	docInstalled := port.DoctorReport{
+		OK:            true,
+		BinaryVersion: "2.2.0",
+		ConfigValid:   true,
+		SmokeRenderOK: true,
+		Hosts: []port.HostCheck{
+			{Host: "agy", Detected: false, Ownership: "none", SkillStatus: "installed_managed", StatusMessage: "not detected"},
+		},
+	}
+	rDoc := NewRunner(Deps{Doctor: &stubDoctorUseCase{rep: docInstalled}, Translator: tr})
+	out.Reset()
+	_ = rDoc.Run(ctx, []string{"doctor"}, nil, &out, &errBuf, map[string]string{"AGENT_HUD_LOCALE": "en"})
+	if !strings.Contains(out.String(), "skill:") {
+		t.Fatalf("unfolded host with installed_managed skill should display skill status reason:\n%s", out.String())
+	}
+}

@@ -1125,3 +1125,62 @@ func TestLifecycleAndConfigHumanOutputsMatchPresenterContract(t *testing.T) {
 		}
 	})
 }
+
+func TestReviewFixInitApplyForeignPreservedLocalizationAndConfigKeyRedaction(t *testing.T) {
+	ctx := context.Background()
+	tr, _ := i18n.NewEmbedTranslator("")
+
+	// 1. zh-CN init --apply must localize Binary.Action ("installed") and ConfigAction ("created"/"unchanged"),
+	//    display foreign_preserved on both wired and skipped_not_detected hosts, and surface SkillError != "" even when SkillStatus != "error".
+	iStub := &stubInitUseCase{
+		applyRep: port.InitApplyReport{
+			OK:           true,
+			ConfigAction: "unchanged",
+			Binary:       port.BinaryInstallResult{Action: "installed"},
+			Hosts: []port.InitHostResult{
+				{Host: "claude", Status: "wired", SkillStatus: "foreign_preserved"},
+				{Host: "agy", Status: "skipped_not_detected", SkillStatus: "foreign_preserved"},
+				{Host: "codex", Status: "wired", SkillStatus: "warning", SkillError: "non-fatal skill token=sk-secret777777"},
+			},
+		},
+		applyCode: 0,
+	}
+	rInit := NewRunner(Deps{Init: iStub, Translator: tr})
+	var out, errBuf bytes.Buffer
+	if code := rInit.Run(ctx, []string{"init", "--apply"}, nil, &out, &errBuf, map[string]string{"AGENT_HUD_LOCALE": "zh-CN"}); code != 0 {
+		t.Fatalf("init --apply code=%d", code)
+	}
+	s := out.String()
+	for _, rawEng := range []string{"installed", "unchanged"} {
+		if strings.Contains(s, rawEng) {
+			t.Errorf("zh-CN init --apply leaked unlocalized token %q:\n%s", rawEng, s)
+		}
+	}
+	if strings.Count(s, "已保留第三方文件") < 2 {
+		t.Fatalf("init --apply must show foreign_preserved on both wired and skipped_not_detected rows:\n%s", s)
+	}
+	if errBuf.Len() == 0 || strings.Contains(errBuf.String(), "sk-secret777777") {
+		t.Fatalf("init --apply must emit redacted stderr warning when SkillError != \"\": %q", errBuf.String())
+	}
+
+	// 2. config apply --verbose must redact sensitive secrets inside ChangedKeys/RemovedKeys.
+	cStub := &stubConfigAll{
+		applyRes: port.ConfigPatchResult{
+			OK:          true,
+			Changed:     true,
+			Scope:       "global",
+			Path:        "/tmp/config.jsonc",
+			ChangedKeys: []string{"pricing.overrides.sk-secret888888.input"},
+			RemovedKeys: []string{"customSegments.user@example.com"},
+		},
+	}
+	rCfg := NewRunner(Deps{Config: cStub, Translator: tr})
+	out.Reset()
+	errBuf.Reset()
+	if code := rCfg.Run(ctx, []string{"--verbose", "config", "apply", "--set", "preset=compact"}, nil, &out, &errBuf, map[string]string{"AGENT_HUD_LOCALE": "en"}); code != 0 {
+		t.Fatalf("config apply --verbose code=%d", code)
+	}
+	if strings.Contains(out.String(), "sk-secret888888") || strings.Contains(out.String(), "user@example.com") {
+		t.Fatalf("config apply --verbose leaked secret in key names:\n%s", out.String())
+	}
+}

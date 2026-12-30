@@ -151,7 +151,18 @@ func SweepOrphans(dirs SweepDirs, now time.Time) SweepReport {
 	addDomain(dirs.CacheDir, sweepDomainCache, &cacheCanon)
 	addDomain(dirs.ConfigDir, sweepDomainConfig, &configCanon)
 
-	dataBinExists := dataCanon != "" && isRealDir(filepath.Join(dataCanon, "bin"))
+	var dataBinExists, dataBinInvalid bool
+	if dataCanon != "" {
+		if fi, bErr := os.Lstat(filepath.Join(dataCanon, "bin")); bErr == nil {
+			if fi.Mode()&os.ModeSymlink == 0 && fi.IsDir() {
+				dataBinExists = true
+			} else {
+				dataBinInvalid = true
+			}
+		} else if !errors.Is(bErr, os.ErrNotExist) {
+			dataBinInvalid = true
+		}
+	}
 
 	// Expand each root's required lock mask to also include any domain whose root is an ancestor
 	// or descendant, so nested XDG layouts cannot bypass an active exclusive lock.
@@ -233,12 +244,7 @@ func SweepOrphans(dirs SweepDirs, now time.Time) SweepReport {
 								continue
 							}
 							sub := filepath.Join(bucketsDir, ent.Name())
-							if isRealDir(sub) {
-								sweepSingleDir(sub, cacheSubRule, now, protectedReceipts, &rep)
-							} else if isSymlink(sub) {
-								rep.Skipped++
-								rep.IncompleteDomains++
-							}
+							sweepSingleDir(sub, cacheSubRule, now, protectedReceipts, &rep)
 						}
 					}
 				}
@@ -257,6 +263,9 @@ func SweepOrphans(dirs SweepDirs, now time.Time) SweepReport {
 			}, now, protectedReceipts, &rep)
 			if dataBinExists {
 				sweepBinaryDir(entry.canonDir, now, &rep)
+			} else if dataBinInvalid {
+				rep.Skipped++
+				rep.IncompleteDomains++
 			}
 		}
 
@@ -526,8 +535,10 @@ func sweepBinaryDir(dataCanon string, now time.Time, rep *SweepReport) {
 		if ts, pid, ok := parseOldOrUpdTimestampPID(OldBinaryNameRegex, name); ok {
 			liv := pidProbeFn(pid)
 			if liv == LockDead || (liv == LockUnknown && now.Unix()-ts >= 60) {
-				if root.Remove(name) == nil {
+				if rmErr := root.Remove(name); rmErr == nil {
 					rep.RemovedTemp++
+				} else if !errors.Is(rmErr, os.ErrNotExist) {
+					rep.IncompleteDomains++
 				}
 			}
 			continue
@@ -535,16 +546,20 @@ func sweepBinaryDir(dataCanon string, now time.Time, rep *SweepReport) {
 		if ts, pid, ok := parseOldOrUpdTimestampPID(UpdateTempNameRegex, name); ok {
 			liv := pidProbeFn(pid)
 			if liv == LockDead || (liv == LockUnknown && now.Unix()-ts >= 60) {
-				if root.Remove(name) == nil {
+				if rmErr := root.Remove(name); rmErr == nil {
 					rep.RemovedTemp++
+				} else if !errors.Is(rmErr, os.ErrNotExist) {
+					rep.IncompleteDomains++
 				}
 			}
 			continue
 		}
 		if pid, ok := parseLockTempPID(name); ok {
 			if pidProbeFn(pid) == LockDead {
-				if root.Remove(name) == nil {
+				if rmErr := root.Remove(name); rmErr == nil {
 					rep.RemovedTemp++
+				} else if !errors.Is(rmErr, os.ErrNotExist) {
+					rep.IncompleteDomains++
 				}
 			}
 		}
