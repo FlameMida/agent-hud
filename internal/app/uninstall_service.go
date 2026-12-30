@@ -98,6 +98,9 @@ func (s *UninstallService) Plan(_ context.Context, req port.UninstallRequest) (p
 
 	inv := s.cleaner.InspectPurgeTargets(req.CWD)
 	baseTargets := s.cleaner.ResolveBaseTargets()
+	if strings.TrimSpace(baseTargets.SocketPathError) != "" {
+		plan.BlockingReasons = append(plan.BlockingReasons, fmt.Sprintf("invalid_socket_path: %s", baseTargets.SocketPathError))
+	}
 
 	if !hasJournal || req.Resume {
 		plan.BlockingReasons = append(plan.BlockingReasons, checkUnselectedDependencies(eff, depsByHost)...)
@@ -749,10 +752,13 @@ func (s *UninstallService) runPreCheck(
 		return out, "purge_confirmation_required", 2, errors.New("purge options require explicit --confirm-purge")
 	}
 
-	// (4) Assemble canonical resolvedTargets & verify resume_target_drift.
+	// (4) Assemble canonical resolvedTargets & verify socket validity and resume_target_drift.
 	depsByHost, _ := s.inspectAllHosts()
 	out.deps = depsByHost
 	targets := s.cleaner.ResolveBaseTargets()
+	if strings.TrimSpace(targets.SocketPathError) != "" {
+		return out, "invalid_socket_path", 2, errors.New(targets.SocketPathError)
+	}
 	for _, h := range out.eff.Hosts {
 		dep := depsByHost[h]
 		targets.HostSettings[h] = dep.SettingsPath
@@ -1149,6 +1155,9 @@ func diffUninstallTargets(hosts []string, want, got port.UninstallJournalTargets
 		return d
 	}
 	if d := check("socketPath", want.SocketPath, got.SocketPath); d != "" {
+		if isLegacyRuntimeSocketDrift(want.SocketPath, got.SocketPath) {
+			return fmt.Sprintf("%s; this journal was created with the legacy runtime socket path — resume with AGENT_HUD_SOCKET=%s or stop the old daemon manually", d, want.SocketPath)
+		}
 		return d
 	}
 	if d := check("piPackageDir", want.PiPackageDir, got.PiPackageDir); d != "" {
@@ -1210,6 +1219,15 @@ func verifyFrozenPathParents(fp *port.FrozenPathManifest) string {
 		}
 	}
 	return ""
+}
+
+func isLegacyRuntimeSocketDrift(wantSock, gotSock string) bool {
+	wantSlash := filepath.ToSlash(wantSock)
+	gotSlash := filepath.ToSlash(gotSock)
+	if !strings.HasSuffix(wantSlash, "/agent-hud/daemon.sock") {
+		return false
+	}
+	return strings.Contains(gotSlash, "/agent-hud/d-") || strings.Contains(gotSlash, "/ahud-")
 }
 
 func sameTargetPath(a, b string) bool {

@@ -39,6 +39,7 @@ const (
 // ServerConfig configures the local companion IPC daemon.
 type ServerConfig struct {
 	SocketPath          string
+	SocketIsolated      *bool
 	CacheDir            string
 	DataDir             string
 	IdleTimeout         time.Duration
@@ -59,9 +60,10 @@ type ServerConfig struct {
 
 // Server serves concurrent NDJSON render/hello/ping requests over a local IPC socket or Windows Named Pipe.
 type Server struct {
-	cfg        ServerConfig
-	started    time.Time
-	instanceID string
+	cfg          ServerConfig
+	started      time.Time
+	instanceID   string
+	cacheDirHash string
 
 	stateMu           sync.Mutex
 	activeConns       int64
@@ -95,12 +97,42 @@ func (s *Server) Run(ctx context.Context) error {
 	if s.cfg.IdleTimeout <= 0 {
 		return fmt.Errorf("idle timeout must be > 0 (got %v)", s.cfg.IdleTimeout)
 	}
+	cwd, _ := os.Getwd()
 	sockPath := s.cfg.SocketPath
-	if strings.TrimSpace(sockPath) == "" {
-		sockPath = paths.RuntimeSocketPath(s.cfg.Env)
+	var isolated bool
+	if sockPath != "" {
+		validSock, vErr := paths.ValidateSocketPath(sockPath)
+		if vErr != nil {
+			return vErr
+		}
+		sockPath = validSock
+		if s.cfg.SocketIsolated != nil {
+			isolated = *s.cfg.SocketIsolated
+		} else {
+			isolated = paths.IsSocketPathInsideCacheDir(runtime.GOOS, sockPath, s.cfg.CacheDir, cwd)
+			if !isolated && s.cfg.Env != nil {
+				isolated = paths.IsCacheIsolatedSocketPath(runtime.GOOS, sockPath, s.cfg.Env, cwd)
+			}
+		}
+	} else {
+		target, rErr := paths.ResolveRuntimeSocketTarget(s.cfg.Env)
+		if rErr != nil {
+			return rErr
+		}
+		sockPath = target.Path
+		isolated = target.Isolated
+		if s.cfg.SocketIsolated != nil {
+			isolated = *s.cfg.SocketIsolated
+		}
 	}
 	if strings.TrimSpace(sockPath) == "" {
 		return errors.New("cannot resolve daemon socket path")
+	}
+
+	if s.cfg.CacheDir != "" {
+		s.cacheDirHash = paths.CacheDirHashFromDir(runtime.GOOS, s.cfg.CacheDir, cwd)
+	} else {
+		s.cacheDirHash = paths.CacheDirHashForOS(runtime.GOOS, s.cfg.Env, cwd)
 	}
 
 	dataDir := s.cfg.DataDir
@@ -139,10 +171,14 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 
 	// Inside startup lock: probe existing endpoint to converge concurrent startups or clean stale sockets.
-	probeRes, _ := Probe(ctx, sockPath, defaultProbeTimeout)
+	probeRes, _ := ProbeWithExpectedCacheDir(ctx, sockPath, s.cacheDirHash, defaultProbeTimeout)
 	if probeRes.Running {
+		if s.cacheDirHash != "" && strings.EqualFold(probeRes.CacheDirHash, s.cacheDirHash) {
+			unlock()
+			return nil
+		}
 		unlock()
-		return nil
+		return fmt.Errorf("daemon endpoint %s is already served by a daemon with incompatible cacheDirHash (got %q, want %q); stop it manually or use a distinct socket", sockPath, probeRes.CacheDirHash, s.cacheDirHash)
 	}
 	liveLockPath := filepath.Join(lockDir, "daemon-live.lock")
 	unlockLive, liveErr := paths.AcquireFileLock(liveLockPath, 24*time.Hour, defaultStartupLockWait)
@@ -152,6 +188,11 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 
 	if probeRes.StaleSocket {
+		if !isolated {
+			unlockLive()
+			unlock()
+			return fmt.Errorf("refusing to remove stale socket %s automatically: endpoint isolation to cacheDir is not proven; remove it manually", sockPath)
+		}
 		if rmErr := removeStaleSocketPath(sockPath); rmErr != nil {
 			unlockLive()
 			unlock()
@@ -162,10 +203,14 @@ func (s *Server) Run(ctx context.Context) error {
 	ln, cleanupSock, err := listenLocal(sockPath)
 	if err != nil {
 		unlockLive()
-		// One last race check in case another instance finished binding just before our listen.
-		if retryRes, _ := Probe(ctx, sockPath, defaultProbeTimeout); retryRes.Running {
+		// One last read-only race check in case another instance for the SAME cacheDir finished binding just before our listen.
+		if retryRes, _ := ProbeWithExpectedCacheDir(ctx, sockPath, s.cacheDirHash, defaultProbeTimeout); retryRes.Running {
+			if s.cacheDirHash != "" && strings.EqualFold(retryRes.CacheDirHash, s.cacheDirHash) {
+				unlock()
+				return nil
+			}
 			unlock()
-			return nil
+			return fmt.Errorf("daemon endpoint %s is already served by a daemon with incompatible cacheDirHash (got %q, want %q); stop it manually or use a distinct socket", sockPath, retryRes.CacheDirHash, s.cacheDirHash)
 		}
 		unlock()
 		return fmt.Errorf("listen %s: %w", sockPath, err)
@@ -366,6 +411,9 @@ func writeShutdownReceiptAtomic(target string, receipt port.DaemonShutdownReceip
 		return err
 	}
 	encoded = append(encoded, '\n')
+	if int64(len(encoded)) > paths.MaxStateFileBytes {
+		return fmt.Errorf("shutdown receipt exceeds %d bytes: %w", paths.MaxStateFileBytes, paths.ErrFileTooLarge)
+	}
 	dir := filepath.Dir(target)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -491,6 +539,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, triggerShutdown 
 				Version:      s.cfg.Version,
 				PID:          os.Getpid(),
 				InstanceID:   s.instanceID,
+				CacheDirHash: s.cacheDirHash,
 				Capabilities: []string{"render", "ping", "shutdown", "pi_usage_v2"},
 			}
 			if wErr := writeJSON(helloResp); wErr != nil {
@@ -530,6 +579,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn, triggerShutdown 
 				Type:              "pong",
 				Version:           s.cfg.Version,
 				PID:               os.Getpid(),
+				CacheDirHash:      s.cacheDirHash,
 				ActiveConnections: s.activeGauge.Load(),
 				UptimeSec:         uptime,
 			}); wErr != nil {
@@ -758,5 +808,21 @@ func Probe(ctx context.Context, socketPath string, timeout time.Duration) (port.
 	res.Version = pong.Version
 	res.PID = pong.PID
 	res.ActiveConnections = int(pong.ActiveConnections)
+	res.CacheDirHash = strings.TrimSpace(pong.CacheDirHash)
+	return res, nil
+}
+
+// ProbeWithExpectedCacheDir performs a read-only probe and records a non-blocking warning
+// when a running daemon omits or mismatches expectedCacheDirHash.
+func ProbeWithExpectedCacheDir(ctx context.Context, socketPath, expectedCacheDirHash string, timeout time.Duration) (port.DaemonCheck, error) {
+	res, err := Probe(ctx, socketPath, timeout)
+	if err != nil || !res.Running || expectedCacheDirHash == "" {
+		return res, err
+	}
+	if res.CacheDirHash == "" {
+		res.Warning = "running daemon did not report cacheDirHash (legacy version); stop it manually if switching cache directories"
+	} else if !strings.EqualFold(res.CacheDirHash, expectedCacheDirHash) {
+		res.Warning = "running daemon belongs to a different cache directory (cacheDirHash mismatch)"
+	}
 	return res, nil
 }

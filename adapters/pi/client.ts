@@ -17,6 +17,160 @@ const DEFAULT_SPAWN_COOLDOWN_MS = 3000;
 
 export type ClientState = "idle" | "connecting" | "handshaking" | "ready" | "restarting" | "closed";
 
+function hasControlChars(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function isASCIIAlpha(code: number): boolean {
+  return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+}
+
+function asciiLower(s: string): string {
+  return s.replace(/[A-Z]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 32));
+}
+
+function isValidUNCSegment(seg: string): boolean {
+  if (!seg || seg === "." || seg === "..") return false;
+  return !/[:*?"<>|]/.test(seg);
+}
+
+function isWindowsAbsPath(raw: string): boolean {
+  if (raw.length >= 3 && isASCIIAlpha(raw.charCodeAt(0)) && raw[1] === ":" && (raw[2] === "\\" || raw[2] === "/")) {
+    return true;
+  }
+  if (raw.startsWith("\\\\") || raw.startsWith("//")) {
+    const rest = raw.slice(2);
+    if (!rest || rest[0] === "\\" || rest[0] === "/") return false;
+    const parts = rest.replaceAll("/", "\\").split("\\");
+    if (parts.length < 2) return false;
+    return isValidUNCSegment(parts[0]!) && isValidUNCSegment(parts[1]!);
+  }
+  return false;
+}
+
+function isAbsForOS(platform: NodeJS.Platform, p: string): boolean {
+  if (!p || hasControlChars(p)) return false;
+  if (platform === "win32") return isWindowsAbsPath(p);
+  return p.startsWith("/");
+}
+
+function cleanWinSegments(raw: string[]): string[] {
+  const out: string[] = [];
+  for (const seg of raw) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (out.length > 0) out.pop();
+      continue;
+    }
+    out.push(seg);
+  }
+  return out;
+}
+
+function normalizeWinAbs(p: string): string {
+  if (p.length >= 3 && isASCIIAlpha(p.charCodeAt(0)) && p[1] === ":" && p[2] === "\\") {
+    const prefix = `${asciiLower(p.slice(0, 2))}\\`;
+    const segs = cleanWinSegments(p.slice(3).split("\\"));
+    if (segs.length === 0) return prefix;
+    return `${prefix}${asciiLower(segs.join("\\"))}`;
+  }
+  if (p.startsWith("\\\\")) {
+    const rest = p.slice(2);
+    if (!rest || rest[0] === "\\") return "";
+    const parts = rest.split("\\");
+    if (parts.length < 2 || !isValidUNCSegment(parts[0]!) || !isValidUNCSegment(parts[1]!)) return "";
+    const prefix = `\\\\${asciiLower(parts[0]!)}\\${asciiLower(parts[1]!)}`;
+    const segs = cleanWinSegments(parts.slice(2));
+    if (segs.length === 0) return prefix;
+    return `${prefix}\\${asciiLower(segs.join("\\"))}`;
+  }
+  return "";
+}
+
+function normalizeWinPathForHash(raw: string, cwd: string): string {
+  const p = raw.replaceAll("/", "\\");
+  if (p.length >= 2 && isASCIIAlpha(p.charCodeAt(0)) && p[1] === ":" && (p.length === 2 || p[2] !== "\\")) {
+    return "";
+  }
+  if (p.startsWith("\\") && !p.startsWith("\\\\")) {
+    return "";
+  }
+  if (isWindowsAbsPath(p)) {
+    return normalizeWinAbs(p);
+  }
+  if (!cwd || hasControlChars(cwd)) return "";
+  const cwdWin = cwd.replaceAll("/", "\\");
+  if (!isWindowsAbsPath(cwdWin)) return "";
+  const normCwd = normalizeWinAbs(cwdWin);
+  if (!normCwd) return "";
+  return normCwd.endsWith("\\") ? normalizeWinAbs(`${normCwd}${p}`) : normalizeWinAbs(`${normCwd}\\${p}`);
+}
+
+function cleanPOSIXPath(full: string): string {
+  let cleaned = posixPath.normalize(full);
+  if (cleaned.length > 1) {
+    cleaned = cleaned.replace(/\/+$/, "");
+  }
+  return cleaned;
+}
+
+function joinWinRaw(base: string, ...subs: string[]): string {
+  let out = base.replaceAll("/", "\\");
+  for (const sub of subs) {
+    if (!sub) continue;
+    out = out.endsWith("\\") ? `${out}${sub}` : `${out}\\${sub}`;
+  }
+  return out;
+}
+
+function safeProcessCwd(): string {
+  try {
+    return process.cwd();
+  } catch {
+    return "";
+  }
+}
+
+function actualHomeDir(env: NodeJS.ProcessEnv | undefined): string {
+  const src = env ?? process.env;
+  if (src.HOME) return src.HOME;
+  if (src.USERPROFILE) return src.USERPROFILE;
+  if (env === undefined) {
+    try {
+      return homedir() || "";
+    } catch {
+      return "";
+    }
+  }
+  return "";
+}
+
+function actualCacheDirForOS(platform: NodeJS.Platform, env: NodeJS.ProcessEnv | undefined): string {
+  const src = env ?? process.env;
+  if (src.XDG_CACHE_HOME) {
+    return platform === "win32"
+      ? joinWinRaw(src.XDG_CACHE_HOME, "agent-hud")
+      : cleanPOSIXPath(`${src.XDG_CACHE_HOME}/agent-hud`);
+  }
+  if (platform === "win32") {
+    if (src.LOCALAPPDATA) {
+      return joinWinRaw(src.LOCALAPPDATA, "agent-hud", "cache");
+    }
+    const home = actualHomeDir(env);
+    if (home) return joinWinRaw(home, ".cache", "agent-hud");
+    return "";
+  }
+  const home = actualHomeDir(env);
+  if (home) {
+    return cleanPOSIXPath(`${home}/.cache/agent-hud`);
+  }
+  return "";
+}
+
 function trimTrailingPOSIXSlash(p: string): string {
   const cleaned = posixPath.normalize(p.trim());
   if (cleaned === "/") return "";
@@ -34,21 +188,22 @@ function joinCleanWin(...parts: string[]): string {
   return cleaned.join("\\");
 }
 
-function cacheDirForOS(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): string {
-  const xdg = env.XDG_CACHE_HOME?.trim();
+function cacheDirForOS(platform: NodeJS.Platform, env: NodeJS.ProcessEnv | undefined): string {
+  const src = env ?? process.env;
+  const xdg = src.XDG_CACHE_HOME?.trim();
   if (xdg) {
     return platform === "win32"
       ? joinCleanWin(xdg, "agent-hud")
       : `${trimTrailingPOSIXSlash(xdg)}/agent-hud`;
   }
   if (platform === "win32") {
-    const local = env.LOCALAPPDATA?.trim();
+    const local = src.LOCALAPPDATA?.trim();
     if (local) return joinCleanWin(local, "agent-hud", "cache");
-    const home = env.HOME?.trim() || env.USERPROFILE?.trim() || "";
+    const home = actualHomeDir(env).trim();
     if (home) return joinCleanWin(home, ".cache", "agent-hud");
     return "agent-hud\\cache";
   }
-  const home = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
+  const home = actualHomeDir(env).trim();
   if (home) {
     return `${trimTrailingPOSIXSlash(home)}/.cache/agent-hud`;
   }
@@ -56,30 +211,192 @@ function cacheDirForOS(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): strin
 }
 
 /**
- * Deterministic cross-platform IPC endpoint path mirroring Go paths.RuntimeSocketPathForOS byte-for-byte.
+ * Validates a socket path, rejecting ASCII control characters before trimming and rejecting empty paths.
+ */
+export function validateSocketPath(raw: string): string {
+  if (hasControlChars(raw)) {
+    throw new Error("invalid socket path: contains ASCII control characters");
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error("invalid socket path: empty");
+  }
+  return trimmed;
+}
+
+/**
+ * Normalizes a cacheDir path for cross-language CacheDirHash matching Go paths.NormalizeCacheDirForHash byte-for-byte.
+ */
+export function normalizeCacheDirForHash(
+  platform: NodeJS.Platform,
+  cacheDir: string,
+  cwd: string = safeProcessCwd(),
+): string {
+  if (!cacheDir || hasControlChars(cacheDir)) return "";
+  if (platform === "win32") {
+    return normalizeWinPathForHash(cacheDir, cwd);
+  }
+  let full = cacheDir;
+  if (!full.startsWith("/")) {
+    if (!cwd || hasControlChars(cwd) || !cwd.startsWith("/")) return "";
+    full = `${cwd}/${full}`;
+  }
+  return cleanPOSIXPath(full);
+}
+
+/**
+ * Computes the 64-char lowercase hex SHA-256 handshake identity hash mirroring Go paths.CacheDirHashForOS.
+ */
+export function resolveCacheDirHash(
+  env?: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+  cwd: string = safeProcessCwd(),
+): string {
+  const actual = actualCacheDirForOS(platform, env);
+  const norm = normalizeCacheDirForHash(platform, actual, cwd);
+  if (!norm) return "";
+  return createHash("sha256").update(norm, "utf8").digest("hex");
+}
+
+function resolveDefaultSocketTarget(
+  env: NodeJS.ProcessEnv | undefined,
+  platform: NodeJS.Platform,
+  uid: number,
+  cwd: string,
+): { path: string; isolated: boolean } {
+  const src = env ?? process.env;
+  const endpointCacheDir = cacheDirForOS(platform, env);
+  const hash = createHash("sha256").update(endpointCacheDir, "utf8").digest("hex");
+
+  const actualCache = actualCacheDirForOS(platform, env);
+  const normActual = normalizeCacheDirForHash(platform, actualCache, cwd);
+  const normEndpoint = normalizeCacheDirForHash(platform, endpointCacheDir, cwd);
+  const isolated =
+    isAbsForOS(platform, actualCache) &&
+    isAbsForOS(platform, endpointCacheDir) &&
+    normActual !== "" &&
+    normActual === normEndpoint;
+
+  if (platform === "win32") {
+    return { path: `\\\\.\\pipe\\agent-hud-${hash.slice(0, 12)}`, isolated };
+  }
+
+  const rawRT = src.XDG_RUNTIME_DIR;
+  if (rawRT && hasControlChars(rawRT)) {
+    throw new Error("invalid socket path: XDG_RUNTIME_DIR contains ASCII control characters");
+  }
+  const rt = rawRT?.trim();
+  const candidate = rt
+    ? `${trimTrailingPOSIXSlash(rt)}/agent-hud/d-${hash.slice(0, 12)}.sock`
+    : `${trimTrailingPOSIXSlash(endpointCacheDir)}/daemon.sock`;
+
+  if (Buffer.byteLength(candidate, "utf8") < MAX_POSIX_SOCKET_PATH_BYTES) {
+    if (hasControlChars(candidate)) {
+      throw new Error("invalid socket path: resolved socket path contains ASCII control characters");
+    }
+    return { path: candidate, isolated };
+  }
+  return { path: `/tmp/ahud-${uid}/d-${hash.slice(0, 8)}.sock`, isolated };
+}
+
+function isSocketPathInsideCacheDir(
+  platform: NodeJS.Platform,
+  sockPath: string,
+  cacheDir: string,
+  cwd: string,
+): boolean {
+  if (!sockPath || !cacheDir || hasControlChars(sockPath) || hasControlChars(cacheDir)) return false;
+  if (platform === "win32") {
+    if (asciiLower(sockPath.replaceAll("/", "\\")).startsWith("\\\\.\\pipe\\")) return false;
+  }
+  if (!isAbsForOS(platform, sockPath) || !isAbsForOS(platform, cacheDir)) return false;
+  const normCache = normalizeCacheDirForHash(platform, cacheDir, cwd);
+  const normSock = normalizeCacheDirForHash(platform, sockPath, cwd);
+  if (!normCache || !normSock) return false;
+
+  if (platform === "win32") {
+    const lastSlash = normSock.lastIndexOf("\\");
+    if (lastSlash < 2) return false;
+    if (normSock.startsWith("\\\\")) {
+      const restSlashes = normSock.slice(2).split("\\").length - 1;
+      if (restSlashes < 2) return false;
+      const parent = normSock.slice(0, lastSlash);
+      return parent === normCache || parent.startsWith(`${normCache}\\`);
+    }
+    let parent = normSock.slice(0, lastSlash);
+    if (parent.length === 2 && parent[1] === ":") parent += "\\";
+    if (normCache.endsWith("\\")) {
+      return parent === normCache || parent.startsWith(normCache);
+    }
+    return parent === normCache || parent.startsWith(`${normCache}\\`);
+  }
+  if (normCache === "/") return false;
+  const parent = posixPath.dirname(normSock);
+  return parent === normCache || parent.startsWith(`${normCache}/`);
+}
+
+function sameSocketPath(platform: NodeJS.Platform, a: string, b: string, cwd: string): boolean {
+  if (platform === "win32") {
+    const sa = asciiLower(a.trim().replaceAll("/", "\\"));
+    const sb = asciiLower(b.trim().replaceAll("/", "\\"));
+    if (sa.startsWith("\\\\.\\pipe\\") || sb.startsWith("\\\\.\\pipe\\")) return sa === sb;
+    const na = normalizeCacheDirForHash(platform, a, cwd);
+    const nb = normalizeCacheDirForHash(platform, b, cwd);
+    if (na && nb) return na === nb;
+    return sa === sb;
+  }
+  if (a.startsWith("/") && b.startsWith("/")) {
+    return cleanPOSIXPath(a) === cleanPOSIXPath(b);
+  }
+  return a === b;
+}
+
+/**
+ * Reports whether sockPath is proven isolated to the actual CacheDir resolved from env,
+ * mirroring Go paths.IsCacheIsolatedSocketPath.
+ */
+export function isCacheIsolatedSocketPath(
+  platform: NodeJS.Platform,
+  sockPath: string,
+  env?: NodeJS.ProcessEnv,
+  cwd: string = safeProcessCwd(),
+): boolean {
+  let validSock: string;
+  try {
+    validSock = validateSocketPath(sockPath);
+  } catch {
+    return false;
+  }
+  const uid = platform === "win32" ? 0 : (typeof process.getuid === "function" ? process.getuid() : 0);
+  try {
+    const defTarget = resolveDefaultSocketTarget(env, platform, uid, cwd);
+    if (sameSocketPath(platform, validSock, defTarget.path, cwd)) {
+      return defTarget.isolated;
+    }
+  } catch {
+    // Fall through to cache-dir containment check.
+  }
+  return isSocketPathInsideCacheDir(platform, validSock, actualCacheDirForOS(platform, env), cwd);
+}
+
+/**
+ * Deterministic cross-platform IPC endpoint path mirroring Go paths.ResolveRuntimeSocketTargetForOS byte-for-byte.
  */
 export function resolveSocketPath(
-  env: NodeJS.ProcessEnv = process.env,
+  env?: NodeJS.ProcessEnv,
   platform: NodeJS.Platform = process.platform,
   uid: number = typeof process.getuid === "function" ? process.getuid() : 0,
 ): string {
-  const override = env.AGENT_HUD_SOCKET?.trim();
-  if (override) return override;
-
-  const cacheDir = cacheDirForOS(platform, env);
-  const hash = createHash("sha256").update(cacheDir, "utf8").digest("hex");
-
-  if (platform === "win32") {
-    return `\\\\.\\pipe\\agent-hud-${hash.slice(0, 12)}`;
+  const src = env ?? process.env;
+  const rawOverride = src.AGENT_HUD_SOCKET;
+  if (rawOverride !== undefined && rawOverride !== "") {
+    if (hasControlChars(rawOverride)) {
+      throw new Error("invalid socket path: AGENT_HUD_SOCKET contains ASCII control characters");
+    }
+    const trimmed = rawOverride.trim();
+    if (trimmed) return trimmed;
   }
-
-  const rt = env.XDG_RUNTIME_DIR?.trim();
-  const baseDir = rt ? `${trimTrailingPOSIXSlash(rt)}/agent-hud` : cacheDir;
-  const candidate = `${trimTrailingPOSIXSlash(baseDir)}/daemon.sock`;
-  if (Buffer.byteLength(candidate, "utf8") < MAX_POSIX_SOCKET_PATH_BYTES) {
-    return candidate;
-  }
-  return `/tmp/ahud-${uid}/d-${hash.slice(0, 8)}.sock`;
+  return resolveDefaultSocketTarget(env, platform, uid, safeProcessCwd()).path;
 }
 
 interface Semver {
@@ -215,6 +532,8 @@ interface HelloInfo {
   version: string;
   pid: number;
   capabilities: string[];
+  cacheDirHash: string;
+  cacheDirHashMatched: boolean;
 }
 
 /**
@@ -226,7 +545,9 @@ interface HelloInfo {
 export class DaemonClient {
   private readonly binaryPath: string | null;
   private readonly explicitSocket: string | undefined;
+  private readonly hasExplicitSocket: boolean;
   private readonly socketPath: string;
+  private readonly expectedCacheDirHash: string;
   private readonly idleTimeout: string;
   private readonly env: NodeJS.ProcessEnv;
   private readonly spawnCooldownMs: number;
@@ -248,18 +569,30 @@ export class DaemonClient {
   private daemonVersion = "";
   private daemonPid = 0;
   private daemonCapabilities: string[] = [];
+  private daemonCacheDirHashMatched = false;
   private sessionRevisions = new Map<string, SessionRevisionInfo>();
   private closed = false;
 
   constructor(opts: DaemonClientOptions = {}) {
-    this.env = opts.env ?? process.env;
+    const rawEnv = opts.env;
+    this.env = rawEnv ?? process.env;
     this.binaryPath = opts.binaryPath ?? null;
     this.expectedVersion = opts.expectedVersion?.trim() || undefined;
     if (this.expectedVersion) {
       this.versionProbed = true;
     }
-    this.explicitSocket = opts.socketPath?.trim() || undefined;
-    this.socketPath = this.explicitSocket ?? resolveSocketPath(this.env);
+    if (opts.socketPath !== undefined && opts.socketPath !== "") {
+      if (hasControlChars(opts.socketPath)) {
+        throw new Error("invalid socket path: contains ASCII control characters");
+      }
+      const trimmed = opts.socketPath.trim();
+      if (trimmed) {
+        this.explicitSocket = validateSocketPath(opts.socketPath);
+      }
+    }
+    this.socketPath = this.explicitSocket ?? resolveSocketPath(rawEnv);
+    this.hasExplicitSocket = Boolean(this.explicitSocket || this.env.AGENT_HUD_SOCKET?.trim());
+    this.expectedCacheDirHash = resolveCacheDirHash(rawEnv);
     this.idleTimeout = opts.idleTimeout ?? this.env.AGENT_HUD_DAEMON_IDLE_TIMEOUT ?? "15s";
     this.spawnCooldownMs = opts.spawnCooldownMs ?? DEFAULT_SPAWN_COOLDOWN_MS;
     this.requestTimeoutMs = opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
@@ -482,11 +815,12 @@ export class DaemonClient {
       }
 
       // Check strict semver arbitration AND mandatory "pi_usage_v2" capability negotiation.
-      // Missing "pi_usage_v2" triggers upgrade even on "dev" or equal version; fail-closed if unavailable.
+      // Auto-upgrade shutdown is ONLY permitted when cacheDirHash strictly matched.
       const expectedVer = this.resolveExpectedBinaryVersion();
       const cmp = expectedVer ? compareSemver(hello.version, expectedVer) : null;
       const missingRequiredCap = !hello.capabilities.includes(REQUIRED_DAEMON_CAPABILITY);
       const shouldUpgrade =
+        hello.cacheDirHashMatched &&
         (cmp === -1 || missingRequiredCap) &&
         !this.upgradedOnce &&
         hello.capabilities.includes("shutdown");
@@ -527,6 +861,9 @@ export class DaemonClient {
   }
 
   private async restartOutdatedDaemon(oldSock: Socket, sessionId: string, requireUpgrade = false): Promise<Socket | null> {
+    if (!this.daemonCacheDirHashMatched) {
+      return requireUpgrade ? null : oldSock;
+    }
     this.state = "restarting";
     const deadline = Date.now() + this.restartBudgetMs;
 
@@ -632,10 +969,32 @@ export class DaemonClient {
         const capabilities = Array.isArray(resp.capabilities)
           ? resp.capabilities.filter((c: unknown): c is string => typeof c === "string")
           : [];
+        const gotHash = typeof resp.cacheDirHash === "string" ? resp.cacheDirHash.trim() : "";
+        const wantHash = this.expectedCacheDirHash;
+
+        let matched = false;
+        if (gotHash !== "") {
+          if (!wantHash || gotHash.toLowerCase() !== wantHash.toLowerCase()) {
+            return null;
+          }
+          matched = true;
+        } else {
+          // Missing cacheDirHash: ONLY permit legacy render compatibility when endpoint is NOT explicit,
+          // endpoint isolation to CacheDir is proven, and daemon supports pi_usage_v2 (auto-upgrade still blocked).
+          const allowLegacyCompat =
+            !this.hasExplicitSocket &&
+            isCacheIsolatedSocketPath(process.platform, this.socketPath, this.env) &&
+            capabilities.includes(REQUIRED_DAEMON_CAPABILITY);
+          if (!allowLegacyCompat) {
+            return null;
+          }
+        }
+
         this.daemonVersion = version;
         this.daemonPid = pid;
         this.daemonCapabilities = capabilities;
-        return { version, pid, capabilities };
+        this.daemonCacheDirHashMatched = matched;
+        return { version, pid, capabilities, cacheDirHash: gotHash, cacheDirHashMatched: matched };
       }
       return null;
     } catch {

@@ -168,7 +168,7 @@
 - 消费：`paths.ReadBoundedRegularFile`、`paths.BoundedReadOptions`、`paths.MaxStateFileBytes`
 - 产出：`paths.ResolvedSocketTarget`、`paths.ValidateSocketPath`、`paths.ResolveRuntimeSocketTarget*`、`paths.CacheDirHashFromDir`/`CacheDirHashForOS`、`daemon.NewControllerWithTarget`、`daemon.ProbeWithExpectedCacheDir`、`HelloResponse`/`PongResponse.CacheDirHash`、`writeShutdownReceiptAtomic` `1 MiB` 守卫、TS 镜像导出函数
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `paths/socket_test.go` & `adapters/pi/__tests__/daemon_ipc_e2e.test.ts`：
     - `TestShortXDGRuntimeDirPerCacheDirAnd95_96_97UTF8BoundaryMatchesTS`（含 95/96/97 UTF-8 字节与多字节字符，及含尾随空格 `XDG_CACHE_HOME` 与相对 `XDG_CACHE_HOME` 直接断言 `Isolated=false`）。
     - `TestCacheDirHashCrossLanguageVectors`（相对路径、尾随空格、路径清理、Windows `/`、大小写、UNC、盘符相对返空、空值/HOME 回退、控制字符返空，Go/TS 同一组期望哈希）。
@@ -184,22 +184,22 @@
   - `adapters/pi/__tests__/daemon_ipc_e2e.test.ts`、`t05_pi_v2_migration_and_capability.test.ts` & `phase2_telemetry_branch.test.ts`：
     - 更新既有模拟旧 daemon 夹具注入匹配 `cacheDirHash` 保原覆盖意图，同时新增 `opts.socketPath` / `AGENT_HUD_SOCKET` 优先级与 spawn `--socket` 字符串转发、`hasExplicitSocket=true` 阻止缺失哈希旧版连接、Pi 自动升级拒 `missing`/`mismatched`、以及首次与 spawn 后连接均经 `performHandshake` 校验的用例。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行 Go：`CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/outbound/storage/paths ./internal/adapter/inbound/daemon ./internal/adapter/inbound/cli ./internal/app -run "TestShortXDGRuntimeDir|TestCacheDirHashCrossLanguage|TestSocketControlChar|TestInvalidSocketEnvBlocks|TestLegacyRuntimeSocketJournal|TestFreshUninstallRejects|TestLatchedResumeAllows|TestShutdownIfOutdatedRejects|TestSharedEndpointStaleSocket"`
   运行 TS：`node --test adapters/pi/__tests__/daemon_ipc_e2e.test.ts adapters/pi/__tests__/t05_pi_v2_migration_and_capability.test.ts adapters/pi/__tests__/phase2_telemetry_branch.test.ts`
   预期：Go 与 TS 均出现目标断言失败。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 按 Spec 关键决策第 2 节与权威接口表完成 Go 与 TS 侧实现并更新受影响夹具。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：同步骤 2 Go 与 TS 命令 + `node --test adapters/pi/__tests__/*.test.ts` + `CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test -count=1 ./internal -run TestASTArchitectureBoundaries`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T03): isolate runtime socket, block invalid socket before side effects, and enforce cross-language CacheDirHash"`
 
-红转绿记录：[执行时填写]
+红转绿记录：先行红绿。红态：`cli` 目标测试全部命中行为断言失败（`daemon` 退 1 非 2、`doctor --fix` `ok=true`、`doctor` 只读无警告、`uninstall --plan` `OK=true`、旧日志漂移退 0 非 2），`paths`/`daemon`/Pi TS 缺失新导出符号与字段编译/导入失败；最小实现后 Go 4 包 76/76（`-race`）与 42/42（`CGO_ENABLED=0`）、Pi TS 全部 48/48、`go vet ./...`、`TestASTArchitectureBoundaries` 全部通过。
 
 ---
 
@@ -330,6 +330,7 @@
 - **特性分支**：`plan/2026-12-30-02-lightweight-storage-and-ipc-hardening`（起点 `07fe540`）
 - **偏差**：
   - T02 小偏差（已获批契约对齐）：① `pricing/catalog_store_test.go:32` 原测试断言 L2 EX 锁下 `CatalogStore.Save` 静默返回 `nil`，按 Spec 与 T02 已获批契约更新为断言返回 `port.ErrUninstallInProgress`；② `internal/app/render_service.go:1931` 增补热路径过滤 `port.ErrUninstallInProgress`，确保 `QuotaSnapshotStore.SaveArbitrated` 对显式同步返 `ErrUninstallInProgress` 的同时保留热路径 0ms 降级不污染 daemon 持久化错误计数。
+  - T03 小偏差（已获批契约对齐）：① `paths/socket_test.go:22` 原短 `XDG_RUNTIME_DIR` 断言按方案 B 契约更新为 `/run/user/1000/agent-hud/d-<hash[:12]>.sock`；② `daemon/server_test.go:37` `newTestDaemonEnv` 将测试 `cacheDir` 置入 `sockDir` 内使 `d.sock` 满足缓存目录隔离语义；③ `daemon/shutdown_test.go:494` `startFakeAckListener` 注入匹配 `CacheDirHash` 保留 `waitForDaemonExit` 测试覆盖意图；④ `adapters/pi/__tests__/{t05_pi_v2_migration_and_capability,phase2_telemetry_branch}.test.ts` 按 T03 计划为既有 mock daemon 夹具注入匹配 `cacheDirHash`。
 - **任务外发现**：无
 - **Requirement 对账**：[全部任务完成后填写]
 - **交付方式**：[收尾询问门后填写]

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -382,10 +383,12 @@ func NewDefaultRunnerWithOptions(env map[string]string, opts ...RunnerOption) *R
 	previewSvc.SetNamedEmitter("uitree", p.uiEmitter)
 	configSvc := app.NewConfigService(p.cfgStore)
 	configSvc.SetPreviewUseCase(previewSvc)
-	sockPath := paths.RuntimeSocketPath(env)
+	sockTarget, sockErr := paths.ResolveRuntimeSocketTarget(env)
 	cacheDir := paths.CacheDir(env)
 	dataDir := paths.DataDir(env)
 	cfgDir := paths.ConfigDir(env)
+	cwd, _ := os.Getwd()
+	expectedCacheHash := paths.CacheDirHashFromDir(runtime.GOOS, cacheDir, cwd)
 
 	pathMgr := cfg.pathConfigurator
 	if pathMgr == nil {
@@ -405,9 +408,12 @@ func NewDefaultRunnerWithOptions(env map[string]string, opts ...RunnerOption) *R
 	doctorSvc.SetBinaryInspector(binMgr, env)
 	doctorSvc.SetUpdateStateStore(updStateStore)
 	doctorSvc.SetDaemonProber(daemonProberFunc(func(ctx context.Context) (port.DaemonCheck, error) {
-		return daemon.Probe(ctx, sockPath, 150*time.Millisecond)
+		if sockErr != nil {
+			return port.DaemonCheck{Warning: sockErr.Error()}, sockErr
+		}
+		return daemon.ProbeWithExpectedCacheDir(ctx, sockTarget.Path, expectedCacheHash, 150*time.Millisecond)
 	}))
-	daemonCtrl := daemon.NewController(sockPath, cacheDir)
+	daemonCtrl := daemon.NewControllerWithTarget(sockTarget, cacheDir, sockErr)
 	repairSvc := app.NewRepairService(
 		Version,
 		binPath,
@@ -594,6 +600,9 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		case "hook":
 			return runHook(ctx, args[1:], stdin, stdout, env)
 		case "daemon":
+			if _, _, ok := parseDaemonArgs(args[1:], stderr, env); !ok {
+				return 2
+			}
 			return newFastRenderRunner(env, "", true).Run(ctx, args, stdin, stdout, stderr, env)
 		case "mcp":
 			return newFastRenderRunner(env, "codex", true).Run(ctx, args, stdin, stdout, stderr, env)
@@ -1117,6 +1126,14 @@ func (r *Runner) execDoctor(ctx context.Context, host, cwd string, asJSON, fix, 
 	}
 
 	if fix {
+		if _, sockErr := paths.ResolveRuntimeSocketTarget(env); sockErr != nil {
+			if asJSON {
+				writeJSONError(stdout, "invalid_socket_path", sockErr.Error())
+			} else if stderr != nil {
+				_, _ = fmt.Fprintln(stderr, layout.RedactText(sockErr.Error()))
+			}
+			return 2
+		}
 		if r.deps.Repair == nil {
 			if asJSON {
 				writeJSONError(stdout, "unavailable", "repair service unavailable")
@@ -1293,36 +1310,71 @@ func (r *Runner) execUnwire(ctx context.Context, host string, verbose bool, loca
 	return 0
 }
 
-func (r *Runner) runDaemon(ctx context.Context, args []string, stderr io.Writer, env map[string]string) int {
+func parseDaemonArgs(args []string, stderr io.Writer, env map[string]string) (paths.ResolvedSocketTarget, time.Duration, bool) {
 	defaultIdle := "15s"
 	if env != nil && strings.TrimSpace(env["AGENT_HUD_DAEMON_IDLE_TIMEOUT"]) != "" {
 		defaultIdle = strings.TrimSpace(env["AGENT_HUD_DAEMON_IDLE_TIMEOUT"])
 	}
 
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	if stderr != nil {
+		fs.SetOutput(stderr)
+	} else {
+		fs.SetOutput(io.Discard)
+	}
 	sockPath := fs.String("socket", "", "IPC socket or Windows named pipe path")
 	idleRaw := fs.String("idle-timeout", defaultIdle, "idle shutdown duration after last client disconnects (must be > 0)")
 	if err := fs.Parse(args); err != nil {
-		r.closeLongLivedDeps()
-		return 2
+		return paths.ResolvedSocketTarget{}, 0, false
 	}
 	if fs.NArg() > 0 {
-		r.closeLongLivedDeps()
-		_, _ = fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
-		return 2
+		if stderr != nil {
+			_, _ = fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+		}
+		return paths.ResolvedSocketTarget{}, 0, false
 	}
 
 	idleDur, err := time.ParseDuration(strings.TrimSpace(*idleRaw))
 	if err != nil || idleDur <= 0 {
-		r.closeLongLivedDeps()
-		_, _ = fmt.Fprintf(stderr, "invalid --idle-timeout %q (must be a positive duration like 15s)\n", *idleRaw)
-		return 2
+		if stderr != nil {
+			_, _ = fmt.Fprintf(stderr, "invalid --idle-timeout %q (must be a positive duration like 15s)\n", *idleRaw)
+		}
+		return paths.ResolvedSocketTarget{}, 0, false
 	}
 
-	resolvedSock := strings.TrimSpace(*sockPath)
-	if resolvedSock == "" {
-		resolvedSock = paths.RuntimeSocketPath(env)
+	var target paths.ResolvedSocketTarget
+	if *sockPath != "" {
+		validSock, vErr := paths.ValidateSocketPath(*sockPath)
+		if vErr != nil {
+			if stderr != nil {
+				_, _ = fmt.Fprintln(stderr, layout.RedactText(vErr.Error()))
+			}
+			return paths.ResolvedSocketTarget{}, 0, false
+		}
+		cwd, _ := os.Getwd()
+		target = paths.ResolvedSocketTarget{
+			Path:     validSock,
+			Explicit: true,
+			Isolated: paths.IsCacheIsolatedSocketPath(runtime.GOOS, validSock, env, cwd),
+		}
+	} else {
+		t, rErr := paths.ResolveRuntimeSocketTarget(env)
+		if rErr != nil {
+			if stderr != nil {
+				_, _ = fmt.Fprintln(stderr, layout.RedactText(rErr.Error()))
+			}
+			return paths.ResolvedSocketTarget{}, 0, false
+		}
+		target = t
+	}
+	return target, idleDur, true
+}
+
+func (r *Runner) runDaemon(ctx context.Context, args []string, stderr io.Writer, env map[string]string) int {
+	target, idleDur, ok := parseDaemonArgs(args, stderr, env)
+	if !ok {
+		r.closeLongLivedDeps()
+		return 2
 	}
 
 	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
@@ -1340,8 +1392,10 @@ func (r *Runner) runDaemon(ctx context.Context, args []string, stderr io.Writer,
 		queueFlushers = append(queueFlushers, r.deps.Flushers...)
 	}
 
+	isolated := target.Isolated
 	srv := daemon.NewServer(daemon.ServerConfig{
-		SocketPath:        resolvedSock,
+		SocketPath:        target.Path,
+		SocketIsolated:    &isolated,
 		CacheDir:          paths.CacheDir(env),
 		DataDir:           paths.DataDir(env),
 		IdleTimeout:       idleDur,
@@ -1356,7 +1410,9 @@ func (r *Runner) runDaemon(ctx context.Context, args []string, stderr io.Writer,
 		Env:               env,
 	})
 	if err := srv.Run(sigCtx); err != nil {
-		_, _ = fmt.Fprintln(stderr, err.Error())
+		if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+		}
 		return 1
 	}
 	return 0

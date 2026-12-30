@@ -4,7 +4,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { test } from "node:test";
-import { DaemonClient } from "../client.ts";
+import { DaemonClient, resolveCacheDirHash } from "../client.ts";
 import { createAgentHudExtension } from "../extension.ts";
 import { PiSessionState } from "../state.ts";
 
@@ -212,6 +212,7 @@ test("DaemonClient pi_usage_v2 capability negotiation restarts outdated daemon (
     const sockPath = join(dir, "d.sock");
     let renderCount = 0;
     const sockets = new Set<any>();
+    const expectedHash = resolveCacheDirHash(process.env);
     const server = createServer((socket) => {
       sockets.add(socket);
       socket.unref();
@@ -226,7 +227,7 @@ test("DaemonClient pi_usage_v2 capability negotiation restarts outdated daemon (
           if (line) {
             const req = JSON.parse(line);
             if (req.type === "hello") {
-              socket.write(JSON.stringify({ id: req.id, type: "hello_ok", protocol: 1, version: "dev", pid: 1, capabilities: ["render"] }) + "\n");
+              socket.write(JSON.stringify({ id: req.id, type: "hello_ok", protocol: 1, version: "dev", pid: 1, cacheDirHash: expectedHash, capabilities: ["render"] }) + "\n");
             } else if (req.type === "render") {
               renderCount++;
               socket.write(JSON.stringify({ id: req.id, type: "render_result", ok: true, lines: ["BAD"], width: 100, elapsedMs: 1 }) + "\n");
@@ -261,6 +262,9 @@ test("DaemonClient pi_usage_v2 capability negotiation restarts outdated daemon (
     let newRenderCount = 0;
     let capturedEnv: Record<string, string> | undefined;
 
+    const upgradeEnv = { ...process.env, PI_CODING_AGENT_DIR: "/my/pi/agent" };
+    const upgradeHash = resolveCacheDirHash(upgradeEnv);
+
     // Fake replacement daemon executable (node script) that listens on --socket and advertises pi_usage_v2.
     const fakeBin = join(dir, "fake-agent-hud");
     const fakeScript = `#!/usr/bin/env node
@@ -277,7 +281,7 @@ const srv = createServer((c) => {
       const ln = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
       if (ln) {
         const req = JSON.parse(ln);
-        if (req.type === "hello") c.write(JSON.stringify({ id: req.id, type: "hello_ok", protocol: 1, version: "dev", pid: process.pid, capabilities: ["render", "shutdown", "pi_usage_v2"] }) + "\\n");
+        if (req.type === "hello") c.write(JSON.stringify({ id: req.id, type: "hello_ok", protocol: 1, version: "dev", pid: process.pid, cacheDirHash: ${JSON.stringify(upgradeHash)}, capabilities: ["render", "shutdown", "pi_usage_v2"] }) + "\\n");
         else if (req.type === "render") c.write(JSON.stringify({ id: req.id, type: "render_result", ok: true, lines: ["UPGRADED:" + (req.env?.PI_CODING_AGENT_DIR || "")], width: req.width, elapsedMs: 1, sessionAccountingVersion: 2 }) + "\\n");
         else if (req.type === "shutdown") { c.write(JSON.stringify({ id: req.id, type: "ok" }) + "\\n"); srv.close(() => process.exit(0)); }
       }
@@ -306,7 +310,7 @@ setTimeout(() => process.exit(0), 5000).unref();
           if (line) {
             const req = JSON.parse(line);
             if (req.type === "hello") {
-              socket.write(JSON.stringify({ id: req.id, type: "hello_ok", protocol: 1, version: "dev", pid: 99999, capabilities: ["render", "shutdown"] }) + "\n");
+              socket.write(JSON.stringify({ id: req.id, type: "hello_ok", protocol: 1, version: "dev", pid: 99999, cacheDirHash: upgradeHash, capabilities: ["render", "shutdown"] }) + "\n");
             } else if (req.type === "shutdown") {
               shutdownSeen = true;
               socket.write(JSON.stringify({ id: req.id, type: "ok" }) + "\n");
@@ -327,7 +331,7 @@ setTimeout(() => process.exit(0), 5000).unref();
       binaryPath: fakeBin,
       expectedVersion: "dev",
       socketPath: sockPath,
-      env: { ...process.env, PI_CODING_AGENT_DIR: "/my/pi/agent" },
+      env: upgradeEnv,
     });
     try {
       const res = await client.render({ sessionId: "s-up", width: 100, cwd: "/repo", payload: { usage_accounting_version: 2 } });

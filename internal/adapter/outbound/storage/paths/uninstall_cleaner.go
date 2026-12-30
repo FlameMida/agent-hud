@@ -178,10 +178,17 @@ func (c *UninstallCleaner) ResolveBaseTargets() port.UninstallJournalTargets {
 	if strings.TrimSpace(rawCache) != "" {
 		updStage = resolve(filepath.Join(rawCache, "update-stage"))
 	}
-	sockPath := RuntimeSocketPath(c.env)
-	if sockPath != "" && !strings.HasPrefix(sockPath, `\\.\pipe\`) {
-		if canonSock, err := ResolveCanonicalTarget(sockPath); err == nil {
-			sockPath = canonSock
+	sockTarget, sockErr := ResolveRuntimeSocketTarget(c.env)
+	sockPath := ""
+	sockPathErr := ""
+	if sockErr != nil {
+		sockPathErr = sockErr.Error()
+	} else {
+		sockPath = sockTarget.Path
+		if sockPath != "" && !strings.HasPrefix(sockPath, `\\.\pipe\`) {
+			if canonSock, err := ResolveCanonicalTarget(sockPath); err == nil {
+				sockPath = canonSock
+			}
 		}
 	}
 
@@ -191,6 +198,7 @@ func (c *UninstallCleaner) ResolveBaseTargets() port.UninstallJournalTargets {
 		DataDir:                     resolve(rawData),
 		StableBinaryPath:            binPath,
 		SocketPath:                  sockPath,
+		SocketPathError:             sockPathErr,
 		PiPackageDir:                piPkg,
 		UpdateStageDir:              updStage,
 		HostSettings:                map[string]string{},

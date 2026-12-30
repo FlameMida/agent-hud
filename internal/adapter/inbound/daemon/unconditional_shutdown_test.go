@@ -504,3 +504,347 @@ func TestUnconditionalShutdownStaleSocketLegacyV1DialErrorAndNonDaemonFailClosed
 		}
 	}
 }
+
+func TestFreshUninstallRejectsMissingOrMismatchedCacheDirHashBeforeOnBeforeIPC(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket test runs on POSIX")
+	}
+	ctx := context.Background()
+	d := uncondShortTempDir(t)
+	cacheA := filepath.Join(d, "ca")
+	cacheB := filepath.Join(d, "cb")
+	_ = os.MkdirAll(cacheA, 0o700)
+	_ = os.MkdirAll(cacheB, 0o700)
+	cwd, _ := os.Getwd()
+	hashA := paths.CacheDirHashFromDir(runtime.GOOS, cacheA, cwd)
+
+	for _, tc := range []struct {
+		name     string
+		hash     string
+		wantCode string
+	}{
+		{"missing_hash", "", "cache_dir_hash_missing"},
+		{"mismatched_hash", hashA, "cache_dir_hash_mismatch"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sock := filepath.Join(d, tc.name+".sock")
+			ln, err := net.Listen("unix", sock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = ln.Close() }()
+
+			shutdownCalled := false
+			go func() {
+				for {
+					c, aErr := ln.Accept()
+					if aErr != nil {
+						return
+					}
+					go func(conn net.Conn) {
+						defer func() { _ = conn.Close() }()
+						r := bufio.NewReader(conn)
+						for {
+							line, rErr := r.ReadBytes('\n')
+							if rErr != nil {
+								return
+							}
+							var req daemon.Request
+							if json.Unmarshal(line, &req) != nil {
+								return
+							}
+							if req.Type == "hello" {
+								resp, _ := json.Marshal(daemon.HelloResponse{
+									ID:           req.ID,
+									Type:         "hello_ok",
+									Protocol:     1,
+									Version:      "2.0.0",
+									PID:          os.Getpid(),
+									InstanceID:   "inst-a",
+									CacheDirHash: tc.hash,
+									Capabilities: []string{"render", "ping", "shutdown", "pi_usage_v2"},
+								})
+								_, _ = conn.Write(append(resp, '\n'))
+							} else if req.Type == "shutdown" {
+								shutdownCalled = true
+								_, _ = conn.Write([]byte(`{"type":"ok"}` + "\n"))
+							}
+						}
+					}(c)
+				}
+			}()
+
+			ctrl := daemon.NewControllerWithTarget(paths.ResolvedSocketTarget{
+				Path:     sock,
+				Explicit: true,
+				Isolated: false,
+			}, cacheB, nil)
+
+			onBeforeCalled := false
+			res, err := ctrl.Shutdown(ctx, "aaaaaaaaaaaaaaaa", func(port.DaemonTargetInfo) error {
+				onBeforeCalled = true
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("Shutdown returned err=%v", err)
+			}
+			if res.Action != "failed" || res.Reason != tc.wantCode {
+				t.Fatalf("%s: got %+v, want failed/%s", tc.name, res, tc.wantCode)
+			}
+			if onBeforeCalled {
+				t.Fatalf("%s: onBeforeIPC MUST NOT be invoked when cacheDirHash is rejected", tc.name)
+			}
+			if shutdownCalled {
+				t.Fatalf("%s: shutdown IPC MUST NOT be sent when cacheDirHash is rejected", tc.name)
+			}
+		})
+	}
+}
+
+func TestLatchedResumeAllowsMatchedRetryAndRejectsMissingOrMismatched(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket test runs on POSIX")
+	}
+	ctx := context.Background()
+
+	// Case 1: Matched live instance -> retry persists new retryReqID and resolves via verified receipt.
+	t.Run("matched_retry_succeeds", func(t *testing.T) {
+		sock, cacheDir, _, _, waitCh := spawnHelperDaemon(t, "normal", "2.0.0")
+		// Probe hello to get exact live PID and InstanceID.
+		conn, err := daemon.Dial(ctx, sock, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hReq, _ := json.Marshal(daemon.Request{ID: "h", Type: "hello", Protocol: 1})
+		_, _ = conn.Write(append(hReq, '\n'))
+		hLine, err := bufio.NewReader(conn).ReadBytes('\n')
+		_ = conn.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var hello daemon.HelloResponse
+		if err := json.Unmarshal(hLine, &hello); err != nil {
+			t.Fatal(err)
+		}
+		cwd, _ := os.Getwd()
+		wantHash := paths.CacheDirHashFromDir(runtime.GOOS, cacheDir, cwd)
+		if hello.CacheDirHash != wantHash {
+			t.Fatalf("helper daemon hello.CacheDirHash = %q, want %q", hello.CacheDirHash, wantHash)
+		}
+
+		ctrl := daemon.NewControllerWithTarget(paths.ResolvedSocketTarget{
+			Path:     sock,
+			Explicit: false,
+			Isolated: true,
+		}, cacheDir, nil)
+		retryReqID := "bbbbbbbbbbbbbbbb"
+		var seenTarget port.DaemonTargetInfo
+		res, err := ctrl.Shutdown(ctx, retryReqID, func(info port.DaemonTargetInfo) error {
+			seenTarget = info
+			if info.InstanceID != hello.InstanceID || info.PID != hello.PID {
+				return fmt.Errorf("instance mismatch")
+			}
+			return nil
+		})
+		if err != nil || res.Action != "shutdown" {
+			t.Fatalf("matched retry failed: (%+v, %v)", res, err)
+		}
+		if seenTarget.CacheDirHash != wantHash {
+			t.Fatalf("DaemonTargetInfo.CacheDirHash = %q, want %q", seenTarget.CacheDirHash, wantHash)
+		}
+		<-waitCh
+	})
+
+	// Case 2: Latched retry against same PID/InstanceID but missing or mismatched CacheDirHash -> rejected before onBeforeIPC.
+	t.Run("missing_or_mismatched_rejected", func(t *testing.T) {
+		d := uncondShortTempDir(t)
+		cacheDir := filepath.Join(d, "c")
+		otherCache := filepath.Join(d, "other")
+		_ = os.MkdirAll(cacheDir, 0o700)
+		cwd, _ := os.Getwd()
+		otherHash := paths.CacheDirHashFromDir(runtime.GOOS, otherCache, cwd)
+
+		for _, tc := range []struct {
+			name string
+			hash string
+		}{
+			{"missing", ""},
+			{"mismatched", otherHash},
+		} {
+			sock := filepath.Join(d, "latched-"+tc.name+".sock")
+			ln, err := net.Listen("unix", sock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = ln.Close() }()
+			go func() {
+				c, aErr := ln.Accept()
+				if aErr != nil {
+					return
+				}
+				defer func() { _ = c.Close() }()
+				line, _ := bufio.NewReader(c).ReadBytes('\n')
+				var req daemon.Request
+				_ = json.Unmarshal(line, &req)
+				resp, _ := json.Marshal(daemon.HelloResponse{
+					ID:           req.ID,
+					Type:         "hello_ok",
+					Protocol:     1,
+					Version:      "2.0.0",
+					PID:          os.Getpid(),
+					InstanceID:   "latched-inst",
+					CacheDirHash: tc.hash,
+					Capabilities: []string{"render", "ping", "shutdown"},
+				})
+				_, _ = c.Write(append(resp, '\n'))
+			}()
+
+			ctrl := daemon.NewControllerWithTarget(paths.ResolvedSocketTarget{Path: sock, Explicit: true, Isolated: false}, cacheDir, nil)
+			called := false
+			res, _ := ctrl.Shutdown(ctx, "cccccccccccccccc", func(port.DaemonTargetInfo) error {
+				called = true
+				return nil
+			})
+			if res.Action != "failed" || called {
+				t.Fatalf("%s: expected failed without onBeforeIPC, got res=%+v called=%v", tc.name, res, called)
+			}
+		}
+	})
+}
+
+func TestSharedEndpointStaleSocketNotAutoRemovedAcrossStartupShutdownAndWaitExit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket test runs on POSIX")
+	}
+	ctx := context.Background()
+	d := uncondShortTempDir(t)
+	cacheDir := filepath.Join(d, "c")
+	sharedDir := filepath.Join(d, "s")
+	_ = os.MkdirAll(cacheDir, 0o700)
+	_ = os.MkdirAll(sharedDir, 0o700)
+
+	makeStale := func(p string) {
+		ln, err := net.Listen("unix", p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ln.(*net.UnixListener).SetUnlinkOnClose(false)
+		_ = ln.Close()
+	}
+
+	// 1. Non-isolated stale socket: Server.Run, Controller.Shutdown, ShutdownIfOutdated ALL refuse auto-unlink.
+	sharedStale := filepath.Join(sharedDir, "shared.sock")
+	makeStale(sharedStale)
+
+	isolatedFalse := false
+	srv := daemon.NewServer(daemon.ServerConfig{
+		SocketPath:     sharedStale,
+		SocketIsolated: &isolatedFalse,
+		CacheDir:       cacheDir,
+		IdleTimeout:    time.Second,
+		Version:        "2.0.0",
+	})
+	if err := srv.Run(ctx); err == nil {
+		t.Fatalf("Server.Run must refuse to auto-remove non-isolated stale socket")
+	}
+	if _, err := os.Lstat(sharedStale); err != nil {
+		t.Fatalf("Server.Run deleted non-isolated stale socket: %v", err)
+	}
+
+	ctrl := daemon.NewControllerWithTarget(paths.ResolvedSocketTarget{
+		Path:     sharedStale,
+		Explicit: true,
+		Isolated: false,
+	}, cacheDir, nil)
+	if r, _ := ctrl.Shutdown(ctx, "dddddddddddddddd", nil); r.Action != "failed" || r.Reason != "stale_socket_not_isolated" {
+		t.Fatalf("Controller.Shutdown on non-isolated stale = %+v, want failed/stale_socket_not_isolated", r)
+	}
+	if _, err := os.Lstat(sharedStale); err != nil {
+		t.Fatalf("Controller.Shutdown deleted non-isolated stale socket: %v", err)
+	}
+
+	if r, _ := ctrl.ShutdownIfOutdated(ctx, "3.0.0"); r.Action != "failed" || r.Reason != "stale_socket_not_isolated" {
+		t.Fatalf("Controller.ShutdownIfOutdated on non-isolated stale = %+v, want failed/stale_socket_not_isolated", r)
+	}
+	if _, err := os.Lstat(sharedStale); err != nil {
+		t.Fatalf("Controller.ShutdownIfOutdated deleted non-isolated stale socket: %v", err)
+	}
+
+	// 2. waitForDaemonExit with !isolated: fake daemon ACKs shutdown and closes listener WITHOUT unlinking socket ->
+	//    waitForDaemonExit MUST return false and MUST NOT unlink shared socket!
+	waitSock := filepath.Join(sharedDir, "wait-stale.sock")
+	ln, err := net.Listen("unix", waitSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(waitSock) })
+	cwd, _ := os.Getwd()
+	myHash := paths.CacheDirHashFromDir(runtime.GOOS, cacheDir, cwd)
+	go func() {
+		c, aErr := ln.Accept()
+		if aErr != nil {
+			return
+		}
+		r := bufio.NewReader(c)
+		for {
+			line, rErr := r.ReadBytes('\n')
+			if rErr != nil {
+				break
+			}
+			var req daemon.Request
+			if json.Unmarshal(line, &req) != nil {
+				break
+			}
+			if req.Type == "hello" {
+				resp, _ := json.Marshal(daemon.HelloResponse{
+					ID: req.ID, Type: "hello_ok", Protocol: 1, Version: "1.0.0",
+					PID: os.Getpid(), CacheDirHash: myHash, Capabilities: []string{"render", "ping", "shutdown"},
+				})
+				_, _ = c.Write(append(resp, '\n'))
+			} else if req.Type == "shutdown" {
+				ln.(*net.UnixListener).SetUnlinkOnClose(false)
+				_, _ = c.Write([]byte(`{"id":"sd-stop","type":"ok"}` + "\n"))
+				_ = c.Close()
+				_ = ln.Close()
+				return
+			}
+		}
+		_ = c.Close()
+	}()
+
+	waitCtrl := daemon.NewControllerWithTarget(paths.ResolvedSocketTarget{
+		Path:     waitSock,
+		Explicit: true,
+		Isolated: false,
+	}, cacheDir, nil)
+	wCtx, wCancel := context.WithTimeout(ctx, 400*time.Millisecond)
+	defer wCancel()
+	wRes, _ := waitCtrl.ShutdownIfOutdated(wCtx, "2.0.0")
+	if wRes.Action != "failed" {
+		t.Fatalf("waitForDaemonExit with !isolated stale socket = %+v, want failed", wRes)
+	}
+	if _, err := os.Lstat(waitSock); err != nil {
+		t.Fatalf("waitForDaemonExit auto-removed non-isolated stale socket: %v", err)
+	}
+
+	// 3. Stale socket INSIDE cacheDir is still isolated and cleaned cleanly.
+	inCacheStale := filepath.Join(cacheDir, "stale.sock")
+	makeStale(inCacheStale)
+	inCtrl := daemon.NewController(inCacheStale, cacheDir)
+	if r, _ := inCtrl.ShutdownIfOutdated(ctx, "2.0.0"); r.Action != "removed_stale_socket" {
+		t.Fatalf("cache-internal stale.sock = %+v, want removed_stale_socket", r)
+	}
+	if _, err := os.Lstat(inCacheStale); !os.IsNotExist(err) {
+		t.Fatalf("expected cache-internal stale.sock removed, err=%v", err)
+	}
+
+	// 4. InspectLastShutdownReceipt enforces 1 MiB bounded strict read and rejects symlinks.
+	oversizedReqID := "eeeeeeeeeeeeeeee"
+	oversizedPath := filepath.Join(cacheDir, "daemon-shutdown-receipt-"+oversizedReqID+".json")
+	if err := os.WriteFile(oversizedPath, []byte(strings.Repeat(" ", int(paths.MaxStateFileBytes)+1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := inCtrl.InspectLastShutdownReceipt(oversizedReqID, ""); ok || !errors.Is(err, paths.ErrFileTooLarge) {
+		t.Fatalf("oversized receipt inspect = (ok=%v, err=%v), want false + ErrFileTooLarge", ok, err)
+	}
+}

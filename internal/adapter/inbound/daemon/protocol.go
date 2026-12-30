@@ -41,6 +41,7 @@ type HelloResponse struct {
 	Version              string   `json:"version"`
 	PID                  int      `json:"pid"`
 	InstanceID           string   `json:"instanceId,omitempty"`
+	CacheDirHash         string   `json:"cacheDirHash,omitempty"`
 	Capabilities         []string `json:"capabilities"`
 	SessionStateRevision uint64   `json:"sessionStateRevision,omitempty"`
 	SessionSourceGen     uint64   `json:"sessionSourceGen,omitempty"`
@@ -80,6 +81,7 @@ type PongResponse struct {
 	Type              string `json:"type"`
 	Version           string `json:"version"`
 	PID               int    `json:"pid"`
+	CacheDirHash      string `json:"cacheDirHash,omitempty"`
 	ActiveConnections int64  `json:"activeConnections"`
 	UptimeSec         int64  `json:"uptimeSec"`
 }

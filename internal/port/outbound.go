@@ -835,6 +835,7 @@ type DaemonTargetInfo struct {
 	InstanceID     string `json:"instanceId,omitempty"`
 	Version        string `json:"version,omitempty"`
 	HasShutdownCap bool   `json:"hasShutdownCap"`
+	CacheDirHash   string `json:"-"`
 }
 
 // DaemonShutdownReceipt is the atomic per-request flush receipt written by daemon.Server before releasing locks.

@@ -170,6 +170,7 @@ type DaemonCheck struct {
 	StaleSocket       bool   `json:"staleSocket"`
 	VersionMismatch   bool   `json:"versionMismatch"`
 	Warning           string `json:"warning,omitempty"`
+	CacheDirHash      string `json:"-"`
 }
 
 // DoctorReport summarizes environment, configuration, security, daemon, and smoke-render diagnostics.
@@ -749,6 +750,7 @@ type UninstallJournalTargets struct {
 	DataDir                     string              `json:"dataDir"`
 	StableBinaryPath            string              `json:"stableBinaryPath"`
 	SocketPath                  string              `json:"socketPath"`
+	SocketPathError             string              `json:"-"`
 	PiPackageDir                string              `json:"piPackageDir"`
 	HostSettings                map[string]string   `json:"hostSettings"`
 	ResolvedHostSettingsTargets map[string]string   `json:"resolvedHostSettingsTargets"`
@@ -871,19 +873,19 @@ type UpdateRequest struct {
 
 // UpdateReport is the redacted structured contract emitted by agent-hud update --json.
 type UpdateReport struct {
-	OK               bool              `json:"ok"`
-	Offline          bool              `json:"offline"`
-	Mode             string            `json:"mode"`
-	Action           string            `json:"action"` // "updated"|"up_to_date"|"update_available"|"post_applied"|"skipped"|"failed"
-	Reason           string            `json:"reason,omitempty"`
-	ErrorCode        string            `json:"errorCode,omitempty"`
-	Error            string            `json:"error,omitempty"`
-	CurrentVersion   string            `json:"currentVersion"`
-	PreviousVersion  string            `json:"previousVersion,omitempty"`
-	LatestVersion    string            `json:"latestVersion,omitempty"`
-	UpdateAvailable  bool              `json:"updateAvailable"`
-	BinaryPath       string            `json:"binaryPath,omitempty"`
-	DownloadSource   string            `json:"downloadSource,omitempty"` // "official"|"mirror"
+	OK                 bool              `json:"ok"`
+	Offline            bool              `json:"offline"`
+	Mode               string            `json:"mode"`
+	Action             string            `json:"action"` // "updated"|"up_to_date"|"update_available"|"post_applied"|"skipped"|"failed"
+	Reason             string            `json:"reason,omitempty"`
+	ErrorCode          string            `json:"errorCode,omitempty"`
+	Error              string            `json:"error,omitempty"`
+	CurrentVersion     string            `json:"currentVersion"`
+	PreviousVersion    string            `json:"previousVersion,omitempty"`
+	LatestVersion      string            `json:"latestVersion,omitempty"`
+	UpdateAvailable    bool              `json:"updateAvailable"`
+	BinaryPath         string            `json:"binaryPath,omitempty"`
+	DownloadSource     string            `json:"downloadSource,omitempty"` // "official"|"mirror"
 	NextAllowedUnix    int64             `json:"nextAllowedUnix"`
 	PostApplyActions   []PostApplyAction `json:"postApplyActions"`
 	PostCommitWarnings []string          `json:"-"`

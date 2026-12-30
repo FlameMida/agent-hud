@@ -492,13 +492,15 @@ func TestShutdownIfOutdatedPopulatesReasonsAndFailsOnDialOrLiveLockErrors(t *tes
 	}
 
 	// 5. waitForDaemonExit verification via fake IPC listener that ACKs shutdown and closes.
-	startFakeAckListener := func(t *testing.T, sock string, replaceWithFile bool) {
+	startFakeAckListener := func(t *testing.T, sock, cacheDir string, replaceWithFile bool) {
 		t.Helper()
 		ln, err := net.Listen("unix", sock)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = ln.Close() })
+		cwd, _ := os.Getwd()
+		hash := paths.CacheDirHashFromDir(runtime.GOOS, cacheDir, cwd)
 		go func() {
 			c, aErr := ln.Accept()
 			if aErr != nil {
@@ -522,6 +524,7 @@ func TestShutdownIfOutdatedPopulatesReasonsAndFailsOnDialOrLiveLockErrors(t *tes
 						Protocol:     1,
 						Version:      "1.0.0",
 						PID:          os.Getpid(),
+						CacheDirHash: hash,
 						Capabilities: []string{"render", "ping", "shutdown"},
 					})
 					_, _ = c.Write(append(resp, '\n'))
@@ -549,7 +552,7 @@ func TestShutdownIfOutdatedPopulatesReasonsAndFailsOnDialOrLiveLockErrors(t *tes
 		cdir := filepath.Join(d, "cache")
 		_ = os.MkdirAll(cdir, 0o700)
 		_ = os.WriteFile(filepath.Join(cdir, "daemon-start.lock"), []byte("corrupt-start-lock"), 0o600)
-		startFakeAckListener(t, sock, false)
+		startFakeAckListener(t, sock, cdir, false)
 		res, _ := daemon.ShutdownIfOutdated(context.Background(), sock, cdir, "2.0.0")
 		if res.Action != "failed" {
 			t.Fatalf("corrupt daemon-start.lock (LockUnknown) must not confirm exit, got %+v", res)
@@ -563,7 +566,7 @@ func TestShutdownIfOutdatedPopulatesReasonsAndFailsOnDialOrLiveLockErrors(t *tes
 		cdir := filepath.Join(d, "cache")
 		_ = os.MkdirAll(cdir, 0o700)
 		_ = os.WriteFile(filepath.Join(cdir, "daemon-live.lock"), []byte("corrupt-live-lock"), 0o600)
-		startFakeAckListener(t, sock, false)
+		startFakeAckListener(t, sock, cdir, false)
 		res, _ := daemon.ShutdownIfOutdated(context.Background(), sock, cdir, "2.0.0")
 		if res.Action != "failed" {
 			t.Fatalf("corrupt daemon-live.lock (LockUnknown) must not confirm exit, got %+v", res)
@@ -581,7 +584,7 @@ func TestShutdownIfOutdatedPopulatesReasonsAndFailsOnDialOrLiveLockErrors(t *tes
 			t.Fatal(err)
 		}
 		defer u()
-		startFakeAckListener(t, sock, false)
+		startFakeAckListener(t, sock, cdir, false)
 		res, _ := daemon.ShutdownIfOutdated(context.Background(), sock, cdir, "2.0.0")
 		if res.Action != "failed" {
 			t.Fatalf("active daemon-live.lock must not confirm exit, got %+v", res)
@@ -594,7 +597,7 @@ func TestShutdownIfOutdatedPopulatesReasonsAndFailsOnDialOrLiveLockErrors(t *tes
 		sock := testShutdownEndpoint(d, "w-probe-err")
 		cdir := filepath.Join(d, "cache")
 		_ = os.MkdirAll(cdir, 0o700)
-		startFakeAckListener(t, sock, true)
+		startFakeAckListener(t, sock, cdir, true)
 		res, _ := daemon.ShutdownIfOutdated(context.Background(), sock, cdir, "2.0.0")
 		if res.Action != "failed" {
 			t.Fatalf("Probe failure (non-socket file) must not confirm exit, got %+v", res)
@@ -610,10 +613,96 @@ func TestShutdownIfOutdatedPopulatesReasonsAndFailsOnDialOrLiveLockErrors(t *tes
 		deadLock := []byte("pid=99999999-1000\n")
 		_ = os.WriteFile(filepath.Join(cdir, "daemon-start.lock"), deadLock, 0o600)
 		_ = os.WriteFile(filepath.Join(cdir, "daemon-live.lock"), deadLock, 0o600)
-		startFakeAckListener(t, sock, false)
+		startFakeAckListener(t, sock, cdir, false)
 		res, _ := daemon.ShutdownIfOutdated(context.Background(), sock, cdir, "2.0.0")
 		if res.Action != "shutdown" {
 			t.Fatalf("dead dual locks + missing socket expected Action=shutdown, got %+v", res)
 		}
 	})
+}
+
+func TestShutdownIfOutdatedRejectsMissingOrMismatchedCacheDirHashInIPCAndPIDFallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket test runs on POSIX")
+	}
+	tmp := shortTempDir(t)
+	cacheDir := filepath.Join(tmp, "cache-b")
+	_ = os.MkdirAll(cacheDir, 0o700)
+	otherCache := filepath.Join(tmp, "cache-a")
+	cwd, _ := os.Getwd()
+	otherHash := paths.CacheDirHashFromDir(runtime.GOOS, otherCache, cwd)
+
+	cases := []struct {
+		name     string
+		hash     string
+		caps     []string
+		wantCode string
+	}{
+		{name: "ipc_missing_hash", hash: "", caps: []string{"render", "ping", "shutdown"}, wantCode: "cache_dir_hash_missing"},
+		{name: "ipc_mismatched_hash", hash: otherHash, caps: []string{"render", "ping", "shutdown"}, wantCode: "cache_dir_hash_mismatch"},
+		{name: "pid_fallback_missing_hash", hash: "", caps: []string{"render", "ping"}, wantCode: "cache_dir_hash_missing"},
+		{name: "pid_fallback_mismatched_hash", hash: otherHash, caps: []string{"render", "ping"}, wantCode: "cache_dir_hash_mismatch"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sock := testShutdownEndpoint(tmp, tc.name)
+			ln, err := net.Listen("unix", sock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = ln.Close() }()
+
+			var shutdownSent atomic.Bool
+			go func() {
+				for {
+					c, aErr := ln.Accept()
+					if aErr != nil {
+						return
+					}
+					go func(conn net.Conn) {
+						defer func() { _ = conn.Close() }()
+						r := bufio.NewReader(conn)
+						for {
+							line, rErr := r.ReadBytes('\n')
+							if rErr != nil {
+								return
+							}
+							var req daemon.Request
+							if json.Unmarshal(line, &req) != nil {
+								return
+							}
+							switch req.Type {
+							case "hello":
+								resp, _ := json.Marshal(daemon.HelloResponse{
+									ID:           req.ID,
+									Type:         "hello_ok",
+									Protocol:     1,
+									Version:      "1.0.0",
+									PID:          os.Getpid(),
+									CacheDirHash: tc.hash,
+									Capabilities: tc.caps,
+								})
+								_, _ = conn.Write(append(resp, '\n'))
+							case "shutdown":
+								shutdownSent.Store(true)
+								_, _ = conn.Write([]byte(`{"id":"sd-stop","type":"ok"}` + "\n"))
+							}
+						}
+					}(c)
+				}
+			}()
+
+			res, err := daemon.ShutdownIfOutdated(context.Background(), sock, cacheDir, "2.0.0")
+			if err != nil {
+				t.Fatalf("ShutdownIfOutdated returned err=%v", err)
+			}
+			if res.Action != "failed" || res.Reason != tc.wantCode {
+				t.Fatalf("%s: got (%+v), want failed/%s", tc.name, res, tc.wantCode)
+			}
+			if shutdownSent.Load() {
+				t.Fatalf("%s: shutdown IPC MUST NOT be sent when cacheDirHash is %q", tc.name, tc.hash)
+			}
+		})
+	}
 }

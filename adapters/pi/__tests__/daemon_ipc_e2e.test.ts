@@ -1,12 +1,21 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { DaemonClient, resolveSocketPath } from "../client.ts";
+import {
+  DaemonClient,
+  isCacheIsolatedSocketPath,
+  normalizeCacheDirForHash,
+  resolveCacheDirHash,
+  resolveSocketPath,
+  validateSocketPath,
+} from "../client.ts";
 import { createAgentHudExtension } from "../extension.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -603,4 +612,263 @@ test("T06: capCachedLinesForSync 严格对齐 Go 4/5 行真值表且优雅兼容
     ["R1-id", "R2-ctx", "R3-act"],
     "legacy daemon omitting hudLineRoles must fall back safely",
   );
+});
+
+test("T03: Scheme B short XDG_RUNTIME_DIR, 95/96/97 UTF-8 boundary, cross-language CacheDirHash vectors, and control-char rejection", () => {
+  const sha = (s: string) => (s ? createHash("sha256").update(s, "utf8").digest("hex") : "");
+
+  // 1. Distinct XDG_CACHE_HOME under same XDG_RUNTIME_DIR produces distinct d-<hash[:12]>.sock.
+  const sA = resolveSocketPath({ XDG_RUNTIME_DIR: "/run/user/1000", XDG_CACHE_HOME: "/tmp/cache-a" }, "linux", 1000);
+  const sB = resolveSocketPath({ XDG_RUNTIME_DIR: "/run/user/1000", XDG_CACHE_HOME: "/tmp/cache-b" }, "linux", 1000);
+  assert.notEqual(sA, sB);
+  assert.equal(sA, `/run/user/1000/agent-hud/d-${sha("/tmp/cache-a/agent-hud").slice(0, 12)}.sock`);
+  assert.equal(isCacheIsolatedSocketPath("linux", sA, { XDG_RUNTIME_DIR: "/run/user/1000", XDG_CACHE_HOME: "/tmp/cache-a" }, "/work"), true);
+
+  // 2. Exact 95 / 96 / 97 UTF-8 byte boundary (ASCII & multibyte "中").
+  const cacheEnv = "/tmp/boundary-cache";
+  const epHex = sha(`${cacheEnv}/agent-hud`);
+  const wantFallback = `/tmp/ahud-1000/d-${epHex.slice(0, 8)}.sock`;
+  const rt95 = "/" + "a".repeat(64);
+  const rt96 = "/" + "a".repeat(65);
+  const rt97 = "/" + "a".repeat(66);
+  const rtUTF895 = "/" + "中".repeat(21) + "x";
+  const rtUTF896 = "/" + "中".repeat(21) + "xx";
+  const rtUTF897 = "/" + "中".repeat(21) + "xxx";
+
+  assert.equal(resolveSocketPath({ XDG_RUNTIME_DIR: rt95, XDG_CACHE_HOME: cacheEnv }, "linux", 1000), `${rt95}/agent-hud/d-${epHex.slice(0, 12)}.sock`);
+  assert.equal(resolveSocketPath({ XDG_RUNTIME_DIR: rtUTF895, XDG_CACHE_HOME: cacheEnv }, "linux", 1000), `${rtUTF895}/agent-hud/d-${epHex.slice(0, 12)}.sock`);
+  assert.equal(resolveSocketPath({ XDG_RUNTIME_DIR: rt96, XDG_CACHE_HOME: cacheEnv }, "linux", 1000), wantFallback);
+  assert.equal(resolveSocketPath({ XDG_RUNTIME_DIR: rt97, XDG_CACHE_HOME: cacheEnv }, "linux", 1000), wantFallback);
+  assert.equal(resolveSocketPath({ XDG_RUNTIME_DIR: rtUTF896, XDG_CACHE_HOME: cacheEnv }, "linux", 1000), wantFallback);
+  assert.equal(resolveSocketPath({ XDG_RUNTIME_DIR: rtUTF897, XDG_CACHE_HOME: cacheEnv }, "linux", 1000), wantFallback);
+
+  // 3. Trailing-space & relative XDG_CACHE_HOME yield isCacheIsolatedSocketPath === false.
+  for (const env of [
+    { XDG_RUNTIME_DIR: "/run/user/1000", XDG_CACHE_HOME: "/tmp/cache " },
+    { XDG_CACHE_HOME: "/tmp/cache " },
+    { XDG_RUNTIME_DIR: "/run/user/1000", XDG_CACHE_HOME: "rel/cache" },
+    { XDG_CACHE_HOME: "rel/cache" },
+    {},
+  ]) {
+    const p = resolveSocketPath(env, "linux", 1000);
+    assert.equal(isCacheIsolatedSocketPath("linux", p, env, "/work"), false, `expected non-isolated for ${JSON.stringify(env)}`);
+  }
+
+  // 4. Shared cross-language CacheDirHash vectors (identical to Go TestCacheDirHashCrossLanguageVectors).
+  const vectors: Array<[string, NodeJS.Platform, string, string, string]> = [
+    ["posix_clean", "linux", "/tmp/a/./b//c/", "/work", "/tmp/a/b/c"],
+    ["posix_trailing_space", "linux", "/tmp/cache /agent-hud", "/work", "/tmp/cache /agent-hud"],
+    ["posix_case_preserved", "darwin", "/Users/Alice/Cache/Agent-HUD", "/work", "/Users/Alice/Cache/Agent-HUD"],
+    ["posix_relative_with_cwd", "linux", "rel/cache/agent-hud", "/work/dir", "/work/dir/rel/cache/agent-hud"],
+    ["posix_relative_no_cwd", "linux", "rel/cache/agent-hud", "", ""],
+    ["posix_utf8", "linux", "/tmp/缓存/agent-hud/", "/work", "/tmp/缓存/agent-hud"],
+    ["posix_control_char", "linux", "/tmp/bad\ncache", "/work", ""],
+    ["win_drive_slash_case", "win32", "C:/Users/Alice/AppData/Local/agent-hud/cache/", "C:\\Work", "c:\\users\\alice\\appdata\\local\\agent-hud\\cache"],
+    ["win_drive_root", "win32", "D:/", "C:\\Work", "d:\\"],
+    ["win_drive_root_dotdot", "win32", "D:\\a\\..", "C:\\Work", "d:\\"],
+    ["win_unc_clean", "win32", "//Server/Share/Sub/../Cache/", "C:\\Work", "\\\\server\\share\\cache"],
+    ["win_unc_root", "win32", "\\\\Server\\Share\\", "C:\\Work", "\\\\server\\share"],
+    ["win_drive_relative_foo", "win32", "C:foo", "C:\\Work", ""],
+    ["win_drive_relative_bare", "win32", "C:", "C:\\Work", ""],
+    ["win_rooted_no_drive", "win32", "\\foo\\bar", "C:\\Work", ""],
+    ["win_relative_with_cwd", "win32", "rel/cache", "C:\\Work\\Proj", "c:\\work\\proj\\rel\\cache"],
+    ["win_relative_no_cwd", "win32", "rel/cache", "", ""],
+    ["win_control_char", "win32", "C:\\bad\x00cache", "C:\\Work", ""],
+    ["empty_dir", "linux", "", "/work", ""],
+  ];
+  for (const [name, plat, dir, cwd, wantNorm] of vectors) {
+    assert.equal(normalizeCacheDirForHash(plat, dir, cwd), wantNorm, `vector ${name}`);
+  }
+  assert.equal(resolveCacheDirHash({}, "linux", "/work"), "");
+  assert.equal(resolveCacheDirHash({ HOME: "/home/alice" }, "linux", "/work"), sha("/home/alice/.cache/agent-hud"));
+  assert.equal(resolveCacheDirHash({ LOCALAPPDATA: "C:\\Users\\Alice\\AppData\\Local" }, "win32", "C:\\Work"), sha("c:\\users\\alice\\appdata\\local\\agent-hud\\cache"));
+  assert.notEqual(
+    resolveCacheDirHash({ XDG_CACHE_HOME: "/tmp/cache" }, "linux", "/work"),
+    resolveCacheDirHash({ XDG_CACHE_HOME: "/tmp/cache " }, "linux", "/work"),
+  );
+
+  // 5. Control characters rejected across validateSocketPath, resolveSocketPath, and DaemonClient constructor.
+  for (const bad of ["/tmp/a\nb.sock", "/tmp/a\rb.sock", "/tmp/a\tb.sock", "/tmp/a\x00b.sock", "/tmp/a\x7fb.sock", "\t"]) {
+    assert.throws(() => validateSocketPath(bad));
+    assert.throws(() => resolveSocketPath({ AGENT_HUD_SOCKET: bad }, "linux", 1000));
+    assert.throws(() => new DaemonClient({ binaryPath: "/bin/echo", socketPath: bad }));
+    assert.throws(() => new DaemonClient({ binaryPath: "/bin/echo", env: { AGENT_HUD_SOCKET: bad } }));
+  }
+});
+
+test("T03: DaemonClient CacheDirHash handshake matrix (explicitSocket precedence, legacy isolated compat without auto-upgrade, and post-spawn mismatch rejection)", async () => {
+  if (process.platform === "win32") {
+    return;
+  }
+  const baseDir = mkdtempSync("/tmp/ahud-t03-");
+  try {
+    const startMockDaemon = async (
+      sockPath: string,
+      helloOpts: { version?: string; cacheDirHash?: string; capabilities?: string[] },
+    ) => {
+      let shutdownCount = 0;
+      let renderCount = 0;
+      const sockets = new Set<any>();
+      const srv = createServer((socket) => {
+        sockets.add(socket);
+        socket.unref();
+        let buf = "";
+        socket.setEncoding("utf8");
+        socket.on("data", (ch: string) => {
+          buf += ch;
+          let nl = buf.indexOf("\n");
+          while (nl !== -1) {
+            const ln = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (ln) {
+              const req = JSON.parse(ln);
+              if (req.type === "hello") {
+                const resp: Record<string, unknown> = {
+                  id: req.id,
+                  type: "hello_ok",
+                  protocol: 1,
+                  version: helloOpts.version ?? "1.0.0",
+                  pid: process.pid,
+                  capabilities: helloOpts.capabilities ?? ["render", "shutdown", "pi_usage_v2"],
+                };
+                if (helloOpts.cacheDirHash !== undefined) {
+                  resp.cacheDirHash = helloOpts.cacheDirHash;
+                }
+                socket.write(JSON.stringify(resp) + "\n");
+              } else if (req.type === "shutdown") {
+                shutdownCount++;
+                socket.write(JSON.stringify({ id: req.id, type: "ok" }) + "\n");
+              } else if (req.type === "render") {
+                renderCount++;
+                socket.write(JSON.stringify({ id: req.id, type: "render_result", ok: true, lines: ["OK"], width: req.width, elapsedMs: 1 }) + "\n");
+              }
+            }
+            nl = buf.indexOf("\n");
+          }
+        });
+      });
+      srv.unref();
+      await new Promise<void>((res, rej) => { srv.once("error", rej); srv.listen(sockPath, res); });
+      return {
+        getCounts: () => ({ shutdownCount, renderCount }),
+        close: () => {
+          for (const s of sockets) s.destroy();
+          srv.close();
+        },
+      };
+    };
+
+    // (1) opts.socketPath takes precedence over AGENT_HUD_SOCKET AND forwards --socket string on spawn;
+    //     hasExplicitSocket=true (both via opts.socketPath and via AGENT_HUD_SOCKET) rejects missing-hash legacy daemon!
+    {
+      const envSocket = join(baseDir, "env.sock");
+      const optSocket = join(baseDir, "opt.sock");
+      const env = { ...process.env, XDG_CACHE_HOME: join(baseDir, "c1"), AGENT_HUD_SOCKET: envSocket };
+      const goodHash = resolveCacheDirHash(env);
+
+      // Put valid daemon on optSocket and missing-hash daemon on envSocket -> opts.socketPath wins!
+      const optSrv = await startMockDaemon(optSocket, { version: "2.0.0", cacheDirHash: goodHash });
+      const envSrv = await startMockDaemon(envSocket, { version: "2.0.0" });
+      const cOpt = new DaemonClient({ binaryPath: "/bin/echo", expectedVersion: "2.0.0", socketPath: optSocket, env });
+      const cEnv = new DaemonClient({ binaryPath: "/bin/echo", expectedVersion: "2.0.0", env });
+      try {
+        assert.equal(cOpt.getStatus().socketPath, optSocket, "opts.socketPath must take precedence over AGENT_HUD_SOCKET");
+        const rOpt = await cOpt.render({ sessionId: "s1", width: 80, cwd: baseDir, payload: {} });
+        assert.ok(rOpt?.ok, "matched opts.socketPath daemon must render");
+
+        // AGENT_HUD_SOCKET pointing to missing-hash legacy daemon -> hasExplicitSocket=true MUST reject!
+        const rEnv = await cEnv.render({ sessionId: "s2", width: 80, cwd: baseDir, payload: {} });
+        assert.equal(rEnv, null, "AGENT_HUD_SOCKET (hasExplicitSocket=true) MUST reject missing cacheDirHash");
+        assert.equal(envSrv.getCounts().renderCount, 0);
+        assert.equal(envSrv.getCounts().shutdownCount, 0);
+      } finally {
+        cOpt.disconnect();
+        cEnv.disconnect();
+        optSrv.close();
+        envSrv.close();
+      }
+    }
+
+    // (2) Isolated default endpoint + missing cacheDirHash + pi_usage_v2 + older version:
+    //     MUST allow legacy render compatibility WITHOUT triggering auto-upgrade shutdown!
+    {
+      const rtDir = join(baseDir, "rt2");
+      const cacheHome = join(baseDir, "c2");
+      mkdirSync(join(rtDir, "agent-hud"), { recursive: true });
+      const env: NodeJS.ProcessEnv = { ...process.env, XDG_RUNTIME_DIR: rtDir, XDG_CACHE_HOME: cacheHome };
+      delete env.AGENT_HUD_SOCKET;
+      const defaultSock = resolveSocketPath(env);
+      const legSrv = await startMockDaemon(defaultSock, {
+        version: "1.0.0",
+        capabilities: ["render", "shutdown", "pi_usage_v2"],
+      });
+      const client = new DaemonClient({ binaryPath: "/bin/echo", expectedVersion: "2.0.0", env });
+      try {
+        const res = await client.render({ sessionId: "s-leg", width: 80, cwd: baseDir, payload: {} });
+        assert.ok(res?.ok, "isolated default endpoint missing hash with pi_usage_v2 must allow legacy render");
+        assert.equal(legSrv.getCounts().shutdownCount, 0, "missing cacheDirHash MUST NOT trigger restartOutdatedDaemon shutdown");
+      } finally {
+        client.disconnect();
+        legSrv.close();
+      }
+    }
+
+    // (3) Mismatched cacheDirHash rejected on BOTH initial connect AND post-spawn connect (verifying --socket forwarding too)!
+    {
+      const optSock = join(baseDir, "spawn-mismatch.sock");
+      const fakeBin = join(baseDir, "fake-mismatch-daemon");
+      const wrongHash = "f".repeat(64);
+      const argsLog = join(baseDir, "spawn-args.json");
+      writeFileSync(
+        fakeBin,
+        `#!/usr/bin/env node
+const { createServer } = require("node:net");
+const { writeFileSync } = require("node:fs");
+const args = process.argv.slice(2);
+writeFileSync(${JSON.stringify(argsLog)}, JSON.stringify(args));
+const sIdx = args.indexOf("--socket");
+const sock = args[sIdx + 1];
+const srv = createServer((c) => {
+  let buf = ""; c.setEncoding("utf8");
+  c.on("data", (ch) => {
+    buf += ch; let nl = buf.indexOf("\\n");
+    while (nl !== -1) {
+      const ln = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
+      if (ln) {
+        const req = JSON.parse(ln);
+        if (req.type === "hello") c.write(JSON.stringify({ id: req.id, type: "hello_ok", protocol: 1, version: "2.0.0", pid: process.pid, cacheDirHash: ${JSON.stringify(wrongHash)}, capabilities: ["render", "shutdown", "pi_usage_v2"] }) + "\\n");
+        else if (req.type === "render") c.write(JSON.stringify({ id: req.id, type: "render_result", ok: true, lines: ["SHOULD_NOT_HAPPEN"], width: 80, elapsedMs: 1 }) + "\\n");
+      }
+      nl = buf.indexOf("\\n");
+    }
+  });
+});
+srv.listen(sock);
+setTimeout(() => process.exit(0), 2500).unref();
+`,
+        "utf8",
+      );
+      chmodSync(fakeBin, 0o755);
+
+      const env = { ...process.env, XDG_CACHE_HOME: join(baseDir, "c3") };
+      const client = new DaemonClient({
+        binaryPath: fakeBin,
+        expectedVersion: "2.0.0",
+        socketPath: optSock,
+        restartBudgetMs: 900,
+        env,
+      });
+      try {
+        const r = await client.render({ sessionId: "s-sp", width: 80, cwd: baseDir, payload: {} });
+        assert.equal(r, null, "post-spawn daemon returning mismatched cacheDirHash MUST be rejected in performHandshake");
+        assert.equal(existsSync(argsLog), true, "spawnDetachedDaemon must have launched fake binary");
+        const spawnedArgs = JSON.parse(readFileSync(argsLog, "utf8"));
+        assert.ok(spawnedArgs.includes("--socket") && spawnedArgs.includes(optSock), `spawned args must forward --socket ${optSock}: ${JSON.stringify(spawnedArgs)}`);
+      } finally {
+        client.disconnect();
+      }
+    }
+  } finally {
+    rmSync(baseDir, { recursive: true, force: true });
+  }
 });

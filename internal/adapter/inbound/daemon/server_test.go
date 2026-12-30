@@ -34,20 +34,25 @@ var daemonAnsiRe = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]|\x1b\]8;;[^\x07]*\x
 
 func newTestDaemonEnv(t *testing.T) (sockPath, cacheDir, cfgDir string, renderSvc *app.RenderService, ledger *cache.CostLedger) {
 	t.Helper()
+	tmp := t.TempDir()
 	if runtime.GOOS == "windows" {
 		sockPath = fmt.Sprintf(`\\.\pipe\ahd-%d-%d`, os.Getpid(), time.Now().UnixNano())
+		cacheDir = filepath.Join(tmp, "cache")
 	} else {
-		// Keep temp socket path short for macOS sun_path (<104B).
+		// Keep temp socket path short for macOS sun_path (<104B) and inside cacheDir so
+		// stale-socket recovery exercises proven cache-isolated ownership.
 		sockDir, err := os.MkdirTemp("/tmp", "ahd-*")
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-		sockPath = filepath.Join(sockDir, "d.sock")
+		cacheDir = filepath.Join(sockDir, "c")
+		if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		sockPath = filepath.Join(cacheDir, "d.sock")
 	}
 
-	tmp := t.TempDir()
-	cacheDir = filepath.Join(tmp, "cache")
 	cfgDir = filepath.Join(tmp, "cfg")
 	fileCache := cache.NewFileCache(cacheDir)
 	ledger = cache.NewCostLedger(cacheDir)

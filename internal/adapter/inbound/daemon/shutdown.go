@@ -52,19 +52,59 @@ type peerCredentials struct {
 type Controller struct {
 	socketPath string
 	cacheDir   string
+	isolated   bool
+	socketErr  error
 }
 
 // NewController constructs a port.DaemonController bound to socketPath and cacheDir.
 func NewController(socketPath, cacheDir string) *Controller {
+	var sockErr error
+	validSock := socketPath
+	if socketPath != "" {
+		if v, err := paths.ValidateSocketPath(socketPath); err != nil {
+			sockErr = err
+		} else {
+			validSock = v
+		}
+	}
+	cwd, _ := os.Getwd()
+	isolated := sockErr == nil && paths.IsSocketPathInsideCacheDir(runtime.GOOS, validSock, cacheDir, cwd)
 	return &Controller{
-		socketPath: socketPath,
+		socketPath: validSock,
 		cacheDir:   cacheDir,
+		isolated:   isolated,
+		socketErr:  sockErr,
+	}
+}
+
+// NewControllerWithTarget constructs a port.DaemonController using a resolved socket target and any pre-validation error.
+func NewControllerWithTarget(target paths.ResolvedSocketTarget, cacheDir string, socketErr error) *Controller {
+	return &Controller{
+		socketPath: target.Path,
+		cacheDir:   cacheDir,
+		isolated:   target.Isolated,
+		socketErr:  socketErr,
 	}
 }
 
 // ShutdownIfOutdated safely shuts down an outdated companion daemon or cleans a stale socket.
 func (c *Controller) ShutdownIfOutdated(ctx context.Context, expectedVersion string) (port.DaemonShutdownResult, error) {
-	return ShutdownIfOutdated(ctx, c.socketPath, c.cacheDir, expectedVersion)
+	if c.socketErr != nil {
+		return port.DaemonShutdownResult{
+			Action:  "failed",
+			Reason:  "invalid_socket_path",
+			Message: c.socketErr.Error(),
+		}, nil
+	}
+	return shutdownIfOutdated(ctx, c.socketPath, c.cacheDir, expectedVersion, c.isolated)
+}
+
+func expectedCacheDirHash(cacheDir string) string {
+	if cacheDir == "" {
+		return ""
+	}
+	cwd, _ := os.Getwd()
+	return paths.CacheDirHashFromDir(runtime.GOOS, cacheDir, cwd)
 }
 
 var (
@@ -83,6 +123,13 @@ func (c *Controller) effectiveLockDir() string {
 // Lock order: L2 lifecycle-cache.flock (LOCK_SH) -> daemon-upgrade.lock (never daemon-start.lock),
 // both released before returning so Phase B can acquire L2 LOCK_EX without self-conflict.
 func (c *Controller) Shutdown(ctx context.Context, requestID string, onBeforeIPC func(port.DaemonTargetInfo) error) (port.DaemonShutdownResult, error) {
+	if c.socketErr != nil {
+		return port.DaemonShutdownResult{
+			Action:  "failed",
+			Reason:  "invalid_socket_path",
+			Message: c.socketErr.Error(),
+		}, nil
+	}
 	sock := c.socketPath
 	if strings.TrimSpace(sock) == "" {
 		return port.DaemonShutdownResult{Action: "not_running", Message: "empty daemon socket path"}, nil
@@ -148,6 +195,14 @@ func (c *Controller) Shutdown(ctx context.Context, requestID string, onBeforeIPC
 					Action:  "failed",
 					Reason:  "daemon_live_lock_active",
 					Message: "stale socket detected while daemon-live.lock is still alive",
+				}, nil
+			}
+			if !c.isolated {
+				return port.DaemonShutdownResult{
+					Action:  "failed",
+					Reason:  "stale_socket_not_isolated",
+					Method:  "stale_socket",
+					Message: fmt.Sprintf("refusing to remove stale socket %s automatically: endpoint isolation to cacheDir is not proven; remove it manually", sock),
 				}, nil
 			}
 			if rmErr := removeStaleSocketPath(sock); rmErr != nil {
@@ -222,6 +277,19 @@ func (c *Controller) Shutdown(ctx context.Context, requestID string, onBeforeIPC
 		}, nil
 	}
 
+	wantHash := expectedCacheDirHash(c.cacheDir)
+	gotHash := strings.TrimSpace(hello.CacheDirHash)
+	if gotHash != "" && (wantHash == "" || !strings.EqualFold(gotHash, wantHash)) {
+		return port.DaemonShutdownResult{
+			Action:        "failed",
+			RunningBefore: true,
+			DaemonVersion: hello.Version,
+			PID:           hello.PID,
+			Reason:        "cache_dir_hash_mismatch",
+			Message:       "running daemon belongs to a different cache directory (cacheDirHash mismatch); stop it manually before uninstalling",
+		}, nil
+	}
+
 	hasShutdownCap := slices.Contains(hello.Capabilities, "shutdown")
 	if !hasShutdownCap || strings.TrimSpace(hello.InstanceID) == "" {
 		return port.DaemonShutdownResult{
@@ -231,6 +299,16 @@ func (c *Controller) Shutdown(ctx context.Context, requestID string, onBeforeIPC
 			PID:           hello.PID,
 			Reason:        "legacy_v1_no_flush_receipt",
 			Message:       "daemon lacks flush-verified shutdown capability or instanceId; stop it manually",
+		}, nil
+	}
+	if gotHash == "" || wantHash == "" {
+		return port.DaemonShutdownResult{
+			Action:        "failed",
+			RunningBefore: true,
+			DaemonVersion: hello.Version,
+			PID:           hello.PID,
+			Reason:        "cache_dir_hash_missing",
+			Message:       "running daemon did not report cacheDirHash (legacy version); stop it manually before uninstalling",
 		}, nil
 	}
 
@@ -275,6 +353,7 @@ func (c *Controller) Shutdown(ctx context.Context, requestID string, onBeforeIPC
 			InstanceID:     hello.InstanceID,
 			Version:        hello.Version,
 			HasShutdownCap: true,
+			CacheDirHash:   gotHash,
 		}
 		if cbErr := onBeforeIPC(target); cbErr != nil {
 			return port.DaemonShutdownResult{
@@ -440,9 +519,13 @@ func (c *Controller) Shutdown(ctx context.Context, requestID string, onBeforeIPC
 func (c *Controller) InspectLastShutdownReceipt(requestID, expectedInstanceID string) (port.DaemonShutdownReceipt, bool, error) {
 	reqID := strings.ToLower(strings.TrimSpace(requestID))
 	p := receiptPathForRequest(c.effectiveLockDir(), reqID)
-	raw, err := os.ReadFile(p)
+	raw, err := paths.ReadBoundedRegularFile(p, paths.BoundedReadOptions{
+		MaxBytes:       paths.MaxStateFileBytes,
+		StrictSnapshot: true,
+		RejectSymlink:  true,
+	})
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return port.DaemonShutdownReceipt{}, false, nil
 		}
 		return port.DaemonShutdownReceipt{}, false, err
@@ -503,6 +586,23 @@ func isLockInactive(lockPath string) bool {
 // daemon or an incomparable "dev" build), prefers capability-negotiated IPC "shutdown", and enforces
 // all four OS-peer-verified checks before legacy v1 PID termination.
 func ShutdownIfOutdated(ctx context.Context, socketPath, cacheDir, expectedVersion string) (port.DaemonShutdownResult, error) {
+	if socketPath != "" {
+		validSock, err := paths.ValidateSocketPath(socketPath)
+		if err != nil {
+			return port.DaemonShutdownResult{
+				Action:  "failed",
+				Reason:  "invalid_socket_path",
+				Message: err.Error(),
+			}, nil
+		}
+		socketPath = validSock
+	}
+	cwd, _ := os.Getwd()
+	isolated := paths.IsSocketPathInsideCacheDir(runtime.GOOS, socketPath, cacheDir, cwd)
+	return shutdownIfOutdated(ctx, socketPath, cacheDir, expectedVersion, isolated)
+}
+
+func shutdownIfOutdated(ctx context.Context, socketPath, cacheDir, expectedVersion string, isolated bool) (port.DaemonShutdownResult, error) {
 	sock := strings.TrimSpace(socketPath)
 	if sock == "" {
 		return port.DaemonShutdownResult{
@@ -557,6 +657,14 @@ func ShutdownIfOutdated(ctx context.Context, socketPath, cacheDir, expectedVersi
 					Action:  "failed",
 					Reason:  "daemon_live_lock_active",
 					Message: "stale socket detected while daemon-live.lock is still active",
+				}, nil
+			}
+			if !isolated {
+				return port.DaemonShutdownResult{
+					Action:  "failed",
+					Reason:  "stale_socket_not_isolated",
+					Method:  "stale_socket",
+					Message: fmt.Sprintf("refusing to remove stale socket %s automatically: endpoint isolation to cacheDir is not proven; remove it manually", sock),
 				}, nil
 			}
 			if rmErr := removeStaleSocketPath(sock); rmErr != nil {
@@ -627,6 +735,30 @@ func ShutdownIfOutdated(ctx context.Context, socketPath, cacheDir, expectedVersi
 			Action:        "failed",
 			RunningBefore: true,
 			Message:       "invalid hello_ok response from daemon",
+		}, nil
+	}
+
+	// 2b. Verify CacheDirHash ownership before version arbitration, IPC shutdown, or legacy PID fallback.
+	wantHash := expectedCacheDirHash(cacheDir)
+	gotHash := strings.TrimSpace(hello.CacheDirHash)
+	if gotHash == "" {
+		return port.DaemonShutdownResult{
+			Action:        "failed",
+			RunningBefore: true,
+			DaemonVersion: hello.Version,
+			PID:           hello.PID,
+			Reason:        "cache_dir_hash_missing",
+			Message:       "running daemon did not report cacheDirHash (legacy version); stop it manually before upgrading",
+		}, nil
+	}
+	if wantHash == "" || !strings.EqualFold(gotHash, wantHash) {
+		return port.DaemonShutdownResult{
+			Action:        "failed",
+			RunningBefore: true,
+			DaemonVersion: hello.Version,
+			PID:           hello.PID,
+			Reason:        "cache_dir_hash_mismatch",
+			Message:       "running daemon belongs to a different cache directory (cacheDirHash mismatch); stop it manually",
 		}, nil
 	}
 
@@ -705,7 +837,7 @@ func ShutdownIfOutdated(ctx context.Context, socketPath, cacheDir, expectedVersi
 
 	if hasShutdownCap && rawType.Type == "ok" {
 		_ = conn.Close()
-		if !waitForDaemonExit(ctx, sock, lockDir) {
+		if !waitForDaemonExit(ctx, sock, lockDir, isolated) {
 			return port.DaemonShutdownResult{
 				Action:        "failed",
 				RunningBefore: true,
@@ -783,7 +915,7 @@ func ShutdownIfOutdated(ctx context.Context, socketPath, cacheDir, expectedVersi
 		}, nil
 	}
 
-	if !waitForDaemonExit(ctx, sock, lockDir) {
+	if !waitForDaemonExit(ctx, sock, lockDir, isolated) {
 		return port.DaemonShutdownResult{
 			Action:        "failed",
 			RunningBefore: true,
@@ -803,7 +935,7 @@ func ShutdownIfOutdated(ctx context.Context, socketPath, cacheDir, expectedVersi
 	}, nil
 }
 
-func waitForDaemonExit(ctx context.Context, sock, lockDir string) bool {
+func waitForDaemonExit(ctx context.Context, sock, lockDir string, isolated bool) bool {
 	deadline := time.Now().Add(shutdownExitWait)
 	startLockPath := filepath.Join(lockDir, "daemon-start.lock")
 	liveLockPath := filepath.Join(lockDir, "daemon-live.lock")
@@ -813,7 +945,9 @@ func waitForDaemonExit(ctx context.Context, sock, lockDir string) bool {
 		}
 		chk, pErr := Probe(ctx, sock, 80*time.Millisecond)
 		if chk.StaleSocket {
-			_ = removeStaleSocketPath(sock)
+			if isolated {
+				_ = removeStaleSocketPath(sock)
+			}
 			time.Sleep(25 * time.Millisecond)
 			continue
 		}

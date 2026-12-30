@@ -1501,3 +1501,251 @@ func TestCLIUninstallResume_PreCheckRejectsFrozenPathParentSymlinkBeforeBinaryDe
 		t.Fatalf("stable binary was deleted before pre-check caught FrozenPath parent symlink drift! err=%v", err)
 	}
 }
+
+func TestInvalidSocketEnvBlocksDaemonDoctorFixAndUninstallBeforeAnySideEffect(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX socket & orphan side-effect matrix")
+	}
+
+	setupWorkspace := func(t *testing.T, sockEnv string) (env map[string]string, orphanPath, claudeSettings, journalPath string) {
+		t.Helper()
+		env, _ = uninstallTestEnv(t)
+		env["AGENT_HUD_SOCKET"] = sockEnv
+
+		cacheDir := paths.CacheDir(env)
+		dataDir := paths.DataDir(env)
+		if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// Seed a cleanable orphan temp file (>3m old, matching both SweepOrphans and PurgeCache .tmp-<digits> whitelist).
+		orphanPath = filepath.Join(cacheDir, ".tmp-12345")
+		uWriteFile(t, orphanPath, "orphan", 0o600)
+		oldMod := time.Now().Add(-5 * time.Minute)
+		_ = os.Chtimes(orphanPath, oldMod, oldMod)
+
+		// Seed a wired Claude settings file that doctor --fix / uninstall would modify if allowed to run.
+		claudeSettings = filepath.Join(env["CLAUDE_CONFIG_DIR"], "settings.json")
+		uWriteFile(t, claudeSettings, `{"statusLine":{"type":"command","command":"/usr/local/bin/agent-hud render --host claude"}}`, 0o600)
+
+		journalPath = filepath.Join(dataDir, "uninstall-journal.json")
+		return env, orphanPath, claudeSettings, journalPath
+	}
+
+	badSock := "/tmp/bad\nsocket.sock"
+
+	// 1. `agent-hud daemon` (via cli.Run fast path) rejects invalid AGENT_HUD_SOCKET BEFORE SweepOrphans!
+	t.Run("daemon_env_zero_side_effects", func(t *testing.T) {
+		env, orphanPath, _, _ := setupWorkspace(t, badSock)
+		var out, errBuf bytes.Buffer
+		code := cli.Run(context.Background(), []string{"daemon", "--idle-timeout", "1s"}, nil, &out, &errBuf, env)
+		if code != 2 {
+			t.Fatalf("daemon with invalid AGENT_HUD_SOCKET exit=%d, want 2 (stderr=%q)", code, errBuf.String())
+		}
+		if _, err := os.Lstat(orphanPath); err != nil {
+			t.Fatalf("daemon ran SweepOrphans despite invalid AGENT_HUD_SOCKET! err=%v", err)
+		}
+	})
+
+	// 2. `agent-hud daemon --socket` with control char rejects BEFORE SweepOrphans!
+	t.Run("daemon_flag_zero_side_effects", func(t *testing.T) {
+		env, orphanPath, _, _ := setupWorkspace(t, "")
+		delete(env, "AGENT_HUD_SOCKET")
+		var out, errBuf bytes.Buffer
+		code := cli.Run(context.Background(), []string{"daemon", "--socket", "/tmp/bad\tsock.sock", "--idle-timeout", "1s"}, nil, &out, &errBuf, env)
+		if code != 2 {
+			t.Fatalf("daemon --socket with control char exit=%d, want 2 (stderr=%q)", code, errBuf.String())
+		}
+		if _, err := os.Lstat(orphanPath); err != nil {
+			t.Fatalf("daemon --socket ran SweepOrphans despite control char! err=%v", err)
+		}
+	})
+
+	// 3. `agent-hud doctor --fix` rejects invalid AGENT_HUD_SOCKET BEFORE RepairService.Repair (zero orphan/host edits)!
+	t.Run("doctor_fix_zero_side_effects", func(t *testing.T) {
+		env, orphanPath, claudeSettings, _ := setupWorkspace(t, badSock)
+		beforeClaude, _ := os.ReadFile(claudeSettings)
+		var out, errBuf bytes.Buffer
+		code := cli.Run(context.Background(), []string{"doctor", "--fix", "--json"}, nil, &out, &errBuf, env)
+		if code == 0 {
+			t.Fatalf("doctor --fix with invalid AGENT_HUD_SOCKET must exit non-0 (out=%s err=%s)", out.String(), errBuf.String())
+		}
+		if _, err := os.Lstat(orphanPath); err != nil {
+			t.Fatalf("doctor --fix swept orphan file despite invalid AGENT_HUD_SOCKET! err=%v", err)
+		}
+		afterClaude, _ := os.ReadFile(claudeSettings)
+		if string(afterClaude) != string(beforeClaude) {
+			t.Fatalf("doctor --fix modified claude settings despite invalid AGENT_HUD_SOCKET")
+		}
+	})
+
+	// 4. Read-only `agent-hud doctor --json` preserves exit 0 with non-blocking daemon warning.
+	t.Run("doctor_readonly_warns_and_exits_0", func(t *testing.T) {
+		env, orphanPath, _, _ := setupWorkspace(t, badSock)
+		var out, errBuf bytes.Buffer
+		code := cli.Run(context.Background(), []string{"doctor", "--json"}, nil, &out, &errBuf, env)
+		if code != 0 {
+			t.Fatalf("read-only doctor with invalid AGENT_HUD_SOCKET exit=%d, want 0 (out=%s err=%s)", code, out.String(), errBuf.String())
+		}
+		var rep port.DoctorReport
+		if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
+			t.Fatalf("unmarshal doctor report: %v (raw=%s)", err, out.String())
+		}
+		if rep.Daemon == nil || strings.TrimSpace(rep.Daemon.Warning) == "" {
+			t.Fatalf("expected non-blocking Daemon.Warning in read-only doctor, got %+v", rep.Daemon)
+		}
+		if _, err := os.Lstat(orphanPath); err != nil {
+			t.Fatalf("read-only doctor touched orphan file: %v", err)
+		}
+	})
+
+	// 5. `agent-hud uninstall --plan --json` reports blocking reason; `--apply --purge all --confirm-purge --json`
+	//    exits 2 with exact errorCode="invalid_socket_path", zero journal, zero host modification, zero cleanup.
+	t.Run("uninstall_blocked_and_valid_control_group_succeeds", func(t *testing.T) {
+		env, orphanPath, claudeSettings, journalPath := setupWorkspace(t, badSock)
+		beforeClaude, _ := os.ReadFile(claudeSettings)
+		runner := newUninstallTestRunner(env)
+
+		pCode, pOut, pErr := uRunCLI(runner, env, "uninstall", "--plan", "--json")
+		if pCode != 0 {
+			t.Fatalf("uninstall --plan exit=%d, want 0 (err=%s)", pCode, pErr)
+		}
+		var plan port.UninstallPlan
+		if err := json.Unmarshal([]byte(pOut), &plan); err != nil {
+			t.Fatalf("unmarshal plan: %v (raw=%s)", err, pOut)
+		}
+		if plan.OK || !strings.Contains(strings.Join(plan.BlockingReasons, " "), "invalid_socket_path") {
+			t.Fatalf("expected plan blocked with invalid_socket_path, got OK=%v reasons=%v", plan.OK, plan.BlockingReasons)
+		}
+
+		aCode, aOut, aErr := uRunCLI(runner, env, "uninstall", "--apply", "--purge", "all", "--confirm-purge", "--json")
+		if aCode != 2 {
+			t.Fatalf("uninstall --apply with invalid AGENT_HUD_SOCKET exit=%d, want 2 (out=%s err=%s)", aCode, aOut, aErr)
+		}
+		var errDoc map[string]any
+		if err := json.Unmarshal([]byte(aOut), &errDoc); err != nil {
+			t.Fatalf("unmarshal uninstall error JSON: %v (raw=%s)", err, aOut)
+		}
+		if errDoc["errorCode"] != "invalid_socket_path" {
+			t.Fatalf("uninstall errorCode = %v, want invalid_socket_path (raw=%s)", errDoc["errorCode"], aOut)
+		}
+		if _, err := os.Lstat(journalPath); !os.IsNotExist(err) {
+			t.Fatalf("uninstall created journal despite invalid_socket_path: err=%v", err)
+		}
+		if _, err := os.Lstat(orphanPath); err != nil {
+			t.Fatalf("uninstall modified cache despite invalid_socket_path: err=%v", err)
+		}
+		afterClaude, _ := os.ReadFile(claudeSettings)
+		if string(afterClaude) != string(beforeClaude) {
+			t.Fatalf("uninstall modified claude settings despite invalid_socket_path")
+		}
+
+		// Valid-socket control group with --purge all enters normal uninstall and succeeds.
+		validSock := filepath.Join(paths.CacheDir(env), "daemon.sock")
+		envValid, orphanValid, claudeValid, _ := setupWorkspace(t, validSock)
+		validRunner := newUninstallTestRunner(envValid)
+		vCode, vOut, vErr := uRunCLI(validRunner, envValid, "uninstall", "--apply", "--purge", "all", "--confirm-purge", "--json")
+		if vCode != 0 {
+			t.Fatalf("valid-socket control group uninstall exit=%d, want 0 (out=%s err=%s)", vCode, vOut, vErr)
+		}
+		if _, err := os.Lstat(orphanValid); !os.IsNotExist(err) {
+			t.Fatalf("valid-socket control group should have purged cache orphan, err=%v", err)
+		}
+		afterValidClaude, _ := os.ReadFile(claudeValid)
+		if strings.Contains(string(afterValidClaude), "agent-hud") {
+			t.Fatalf("valid-socket control group should have unwired claude: %s", string(afterValidClaude))
+		}
+	})
+
+	// 6. Hot-path `render` and `hook` still exit 0 even with invalid AGENT_HUD_SOCKET.
+	t.Run("render_and_hook_exit_0", func(t *testing.T) {
+		env, _, _, _ := setupWorkspace(t, badSock)
+		var out, errBuf bytes.Buffer
+		rCode := cli.Run(context.Background(), []string{"render", "--host", "claude"}, strings.NewReader(`{"model":{"display_name":"Sonnet"}}`), &out, &errBuf, env)
+		if rCode != 0 {
+			t.Fatalf("render exit=%d, want 0", rCode)
+		}
+		hCode := cli.Run(context.Background(), []string{"hook", "--host", "claude", "--event", "Stop"}, strings.NewReader(`{"session_id":"s1"}`), &out, &errBuf, env)
+		if hCode != 0 {
+			t.Fatalf("hook exit=%d, want 0", hCode)
+		}
+	})
+}
+
+func TestLegacyRuntimeSocketJournalDriftEmitsManualResumeHint(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX runtime socket drift test")
+	}
+	env, root := uninstallTestEnv(t)
+	delete(env, "AGENT_HUD_SOCKET")
+	rtDir := filepath.Join(root, "rt")
+	if err := os.MkdirAll(rtDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env["XDG_RUNTIME_DIR"] = rtDir
+
+	dataDir := paths.DataDir(env)
+	cacheDir := paths.CacheDir(env)
+	cfgDir := paths.ConfigDir(env)
+	canonData, _ := paths.ResolveCanonicalTarget(dataDir)
+	canonCache, _ := paths.ResolveCanonicalTarget(cacheDir)
+	canonCfg, _ := paths.ResolveCanonicalTarget(cfgDir)
+	canonBin, _ := paths.ResolveCanonicalTarget(paths.StableBinaryPath(env))
+	canonPi, _ := paths.ResolveCanonicalTarget(filepath.Join(dataDir, "pi-package"))
+	legacySock, _ := paths.ResolveCanonicalTarget(filepath.Join(rtDir, "agent-hud", "daemon.sock"))
+
+	hsStore := settings.NewJSONSettingsStore(settings.WithEnv(env))
+	hostSettings := map[string]string{}
+	resolvedSettings := map[string]string{}
+	hostHooks := map[string]string{}
+	resolvedHooks := map[string]string{}
+	hostSkills := map[string]string{}
+	for _, h := range []string{"claude", "agy", "pi", "codex"} {
+		dep, _ := hsStore.InspectHostDependencies(h)
+		hostSettings[h] = dep.SettingsPath
+		resolvedSettings[h] = dep.ResolvedSettingsTarget
+		hostHooks[h] = dep.HooksPath
+		resolvedHooks[h] = dep.ResolvedHooksTarget
+		hostSkills[h] = dep.SkillPath
+	}
+
+	j := port.UninstallJournal{
+		SchemaVersion: 1,
+		RunID:         "abcdef0123456789abcdef0123456789",
+		StartedAtUnix: 1700000000,
+		UpdatedAtUnix: 1700000000,
+		Request: port.UninstallJournalRequest{
+			Hosts: []string{"claude", "agy", "pi", "codex"},
+			ResolvedTargets: port.UninstallJournalTargets{
+				ConfigDir:                   canonCfg,
+				CacheDir:                    canonCache,
+				DataDir:                     canonData,
+				StableBinaryPath:            canonBin,
+				SocketPath:                  legacySock,
+				PiPackageDir:                canonPi,
+				HostSettings:                hostSettings,
+				ResolvedHostSettingsTargets: resolvedSettings,
+				HostHooks:                   hostHooks,
+				ResolvedHostHooksTargets:    resolvedHooks,
+				HostSkills:                  hostSkills,
+			},
+		},
+		Steps: []port.UninstallJournalStep{
+			{ID: "host.claude", Phase: "phase_a", Target: "claude", Status: "done", AffectedPaths: []string{}, ExpectedRestoredSources: []string{}},
+			{ID: "host.agy", Phase: "phase_a", Target: "agy", Status: "done", AffectedPaths: []string{}, ExpectedRestoredSources: []string{}},
+			{ID: "host.pi", Phase: "phase_a", Target: "pi", Status: "done", AffectedPaths: []string{}, ExpectedRestoredSources: []string{}},
+			{ID: "host.codex", Phase: "phase_a", Target: "codex", Status: "done", AffectedPaths: []string{}, ExpectedRestoredSources: []string{}},
+			{ID: "daemon.shutdown", Phase: "phase_a", Target: "daemon", Status: "pending", AffectedPaths: []string{}, ExpectedRestoredSources: []string{}},
+		},
+	}
+	raw, _ := json.MarshalIndent(j, "", "  ")
+	uWriteFile(t, filepath.Join(dataDir, "uninstall-journal.json"), string(raw), 0o600)
+
+	runner := newUninstallTestRunner(env)
+	code, out, errStr := uRunCLI(runner, env, "uninstall", "--apply", "--resume", "--json")
+	if code != 2 {
+		t.Fatalf("resume with legacy runtime socket drift exit=%d, want 2 (out=%s err=%s)", code, out, errStr)
+	}
+	if !strings.Contains(out, "resume_target_drift") || !strings.Contains(out, "AGENT_HUD_SOCKET=") {
+		t.Fatalf("expected resume_target_drift with AGENT_HUD_SOCKET manual resume hint, got %s", out)
+	}
+}
