@@ -9,6 +9,7 @@
   1. 浏览器等宽字体与真实终端（iTerm2/Kitty/Windows Terminal）在 CJK 字距与列对齐上存在微小渲染差异；实现按 `rivo/uniseg` 东亚宽做列对齐。
   2. 原型中 `NO_COLOR` 模式以浅灰单色视觉模拟真实终端默认前景色；真实实现在目标流非 TTY 或 `NO_COLOR != ""` / `TERM=dumb` 时不输出任何 `\x1b[` ANSI 转义序列。
   3. 原型语言切换演示 `zh-CN` / `en` / `ja`（其中日语页签为精简示例）；真实实现覆盖全部 5 语（含 `zh-TW` / `ko`），所有公开命令、分组、内置 `help`/`-h` 与公开 flag 说明均全量本地化，并由递归 5 语单测守卫。
+  4. **卸载预览破坏性清理范围精简演示（R59-m03）**：定稿页 `final-cli-v1.html`（lines 764–769、1014–1019）中的 `uninstall --plan --purge all` 示例仅静态展示了精简三项（缓存目录、配置目录、受管二进制）作为版式示意；真实生产 `UninstallService.Plan`（`internal/app/uninstall_service.go:141–176, 949–966`）还会按需调度 `pi_package`（受管 Pi 扩展包）与 `data_residuals`（归属数据残余），**保持 `final-cli-v1.html` 冻结字节不变，要求 T06 `RenderUninstallPlan` 动态逐项展示真实 `plan.Steps` 中全部适用破坏性清理目标，绝不硬编码遗漏 `pi_package` 或 `data_residuals`**。
 
 ## 2. 组件映射表
 
@@ -47,4 +48,4 @@
   - `uninstall`：仅当 `st.Status == "skipped"` 且 `len(st.PreservedPaths) == 0` 且 `st.Message` 属于明确良性集合（`""`/`"not_installed"`/`"not_running"`/`"not_wired"`）时才折叠；始终展示 `BlockingReasons`、`RequiresConfirmPurge`、`ManualActionRequired`、`ManualFollowups`、`PreservedPaths` 及 `failed`/`partial_foreign_preserved`/`blocked_by_prior_failure`/`manual_required` 等非平凡状态，并为全新未锁存的四类缓存/守护进程拒收统一展示 5 语本地化恢复指引（`daemon_cache_unverifiable` 停旧版守护进程、`daemon_cache_mismatch` 停另一缓存域守护进程、`daemon_cache_drifted` 与锁前 `cache_dir_drifted` 恢复原缓存目录/修正目录漂移并在必要时停受影响守护进程，均按有效日志请求给出 `--resume` 或含不可逆说明的 `--resume --confirm-purge`；既有已锁存 `daemon_flush_unverified` 绝不输出通用停进程再恢复指引，R28-m01 / R29-M02 / R29-m01 / R29-m02 / R38-m02）。
   - `sync`：区分 `--target all` vs `--target pricing|quota`，对缺失目标报错或离线跳过准确呈现。
   - `config`：`apply` 明确区分 `DryRun == true`（演练未落盘）、`Changed == false`（无变更）与已写入；`undo`/`reset` 给出简洁本地化确认；`themes` 输出真实主题色值；`get`/`schema`/`preview` 保持既有机器或专用格式输出。
-- **模拟边界**：定稿页中的版本号、路径、PID、宿主状态均为静态演示数据；真实实现消费各 Application Service 返回的结构化 Report，并在最终输出前经 `layout.RedactText` / `layout.RedactPathSensitive` 脱敏。
+- **模拟边界**：定稿页中的版本号、路径、PID、宿主状态及精简版 `--plan --purge all` 清理清单（仅示意 cache/config/binary）均为静态演示数据；真实实现消费各 Application Service 返回的结构化 Report（`RenderUninstallPlan` 完整动态渲染 `plan.Steps` 中全部破坏性清理目标含 `pi_package` 与 `data_residuals`），并在最终输出前经 `layout.RedactText` / `layout.RedactPathSensitive` 脱敏。
