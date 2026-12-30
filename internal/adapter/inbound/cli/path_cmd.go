@@ -10,7 +10,7 @@ import (
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
-func (r *Runner) execPath(ctx context.Context, sub string, noModifyPath, asJSON bool, stdout, stderr io.Writer, env map[string]string) int {
+func (r *Runner) execPath(ctx context.Context, sub string, noModifyPath, asJSON, verbose bool, locale string, tr port.Translator, stdout, stderr io.Writer, env map[string]string) int {
 	emitErr := func(code, msg string, exitCode int) int {
 		if asJSON {
 			writeJSONError(stdout, code, msg)
@@ -52,21 +52,13 @@ func (r *Runner) execPath(ctx context.Context, sub string, noModifyPath, asJSON 
 		return exitCode
 	}
 
-	if stdout != nil {
-		_, _ = fmt.Fprintf(stdout, "path %s: action=%s ok=%v", rep.Operation, rep.Action, rep.OK)
-		if rep.Reason != "" {
-			_, _ = fmt.Fprintf(stdout, " reason=%s", rep.Reason)
-		}
-		_, _ = fmt.Fprintln(stdout)
-		if rep.PathGuidance != "" {
-			_, _ = fmt.Fprintf(stdout, "  guidance: %s\n", rep.PathGuidance)
-		}
-		for _, f := range rep.ManualFollowups {
-			_, _ = fmt.Fprintf(stdout, "  note: %s\n", f)
-		}
+	if tr == nil {
+		tr = r.deps.Translator
 	}
-	if err != nil && stderr != nil && rep.Error != "" {
-		_, _ = fmt.Fprintln(stderr, rep.Error)
+	if locale == "" {
+		locale = resolveCLILocale(env, r.deps.ConfigStore, tr)
 	}
+	pres := newCLIPresenter(stdout, stderr, env, tr, locale, verbose)
+	pres.RenderPath(rep, err)
 	return exitCode
 }

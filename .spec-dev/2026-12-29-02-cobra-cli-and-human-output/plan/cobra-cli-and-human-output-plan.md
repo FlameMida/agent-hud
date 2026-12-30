@@ -461,7 +461,7 @@
 - 消费：T04 的 `cliPresenter`、T05 的 `PathConfigReport`/`BinaryStatus.MetadataWarning`、`enrichInspectStatus`、`RenderDoctor`/`RenderRepair`、T02 的 `cli.out.*`、既有 `port.ConfigPatchResult` / `port.ThemeCatalogReport` 等真实端口类型
 - 产出：权威接口表中剩余 13 个 `Render*` 方法
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
 
   在 `internal/adapter/inbound/cli/presenter_lifecycle_test.go` 编写 `TestLifecycleAndConfigHumanOutputsMatchPresenterContract`：
   - `path status`/`install`/`uninstall`（含 `PathGuidance`、`ManualFollowups`、失败 `stderr` 脱敏，以及与 `doctor`/`doctor --fix`/`update` 共用同一真实损坏 `.agent-hud-path-managed.json` 夹具的按平台区分验证：POSIX 上 `path status` 非阻塞 `MetadataWarning` 退 `0`、`doctor` 非阻塞 `MetadataWarning` 退 `0`、`doctor --fix` `path.symlink` 失败退 `1`、`update` 提交后附属失败告警退 `0` 且 `--json` 零新增键；Windows 上只读 `path status` 与 `doctor` 透传非阻塞 `MetadataWarning` 退 `0`，修复入口保留 `skipped (not_applicable)`）；
@@ -472,32 +472,35 @@
   - `config inspect`、`config apply --dry-run`（明确标“未写入磁盘”）、`config apply` `Changed=false`（标无变更）、`config apply` `Changed=true`、`config themes`（展示真实 `ThemeCatalogReport` 模型色，不含 `capsule=true` logfmt）、`config undo`/`reset`；
   - 断言全部命令默认输出零残留 `action=`/`ok=true`/`exists=true`/`in_path=`/`capsule=true` logfmt、5 语均零原始 i18n key、非 TTY/`NO_COLOR=1` 零 `\x1b[`，且 `config get`/`config schema` 保持原始输出。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/inbound/cli -run TestLifecycleAndConfigHumanOutputsMatchPresenterContract`
   预期：断言失败，实际仍输出旧版 `path status: action=...`、`binary: stable=...`、`uninstall plan: ok=...`、`capsule=true` 等 logfmt 文本。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   实现 `internal/adapter/inbound/cli/presenter_lifecycle.go`（含 `RenderUninstallPlan` 动态渲染 `plan.Steps` 全部破坏性清理目标覆盖 `cache`/`pi_package`/`config`/`data_residuals`/`binary`，及 `RenderUnwire` 按 `res.Host` 分三类选用 Claude/Agy、Pi、Codex 还原文案且全宿主抑制敏感 `RestoredCommand`）与 `internal/adapter/inbound/cli/presenter_config.go`，并在 `path_cmd.go`、`init_cmd.go`、`sync.go`、`uninstall_cmd.go`、`config_lifecycle_cmd.go`、`cobra_commands.go` 接入（使用真实端口类型 `port.ConfigPatchResult` 与 `port.ThemeCatalogReport`），保持全部既有退出码与 `--json` 分支零改动。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/inbound/cli && CGO_ENABLED=0 go test -count=1 ./internal/adapter/inbound/cli && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test -count=1 ./internal -run TestASTArchitectureBoundaries`
   预期：整个 `internal/adapter/inbound/cli` 测试包及快检在竞态与静态两种模式下全部通过。
 
-- [ ] **步骤 5：还原自查**
+- [x] **步骤 5：还原自查**
 
   编译 `CGO_ENABLED=0 go build -o /tmp/agent-hud-check ./cmd/agent-hud`，运行并对照 `final-cli-v1.html` 页签 4 核验：
   - `LANG=zh_CN.UTF-8 /tmp/agent-hud-check path status`、`init --detect`、`config inspect`、`config themes`、`uninstall --plan`
   - `LANG=en_US.UTF-8 /tmp/agent-hud-check path status`、`NO_COLOR=1 /tmp/agent-hud-check init --detect`
   验证完毕删除 `/tmp/agent-hud-check`。（全部任务完成后，由 `executing-plans` 在收尾阶段询问用户后执行头部「全量」回归命令。）
 
-- [ ] **步骤 6：提交**
+- [x] **步骤 6：提交**
 
   `git commit -m "feat(T06): migrate lifecycle and config commands to unified CLI presenter"`
 
 红转绿记录：
+- 路径：先行红绿（`TestLifecycleAndConfigHumanOutputsMatchPresenterContract` 11 项子测先红后绿）。
+- 有效红：全部 11 项子测均命中旧版 `path status: action=...`、`binary: stable=...`、`wired ... -> ...`、`pricing: ... (models=...)`、`uninstall plan: ok=...`、`scope: global`、`capsule=true` 等 logfmt 断言失败。
+- 转绿：整个 `internal/adapter/inbound/cli` 包（241 项测试）在 `-race` 与 `CGO_ENABLED=0` 双模式下全绿，`go vet ./...` 与 `TestASTArchitectureBoundaries` 全绿。
 
 ---
 
@@ -511,3 +514,4 @@
   - T03（定稿 `final-cli-v1.html` 页签 1）：实跑 `zh-CN`/`en`/`ja` 根 `--help`、`update --help`、`config --help`、`NO_COLOR=1 --help`（0 条 ANSI 序列）、`update --bogus`（stderr exit 2）与 `update --bogus --json`（stdout 单行 JSON、stderr 空、exit 2）；自查中修正两处版式细节（共享 `Flags`/`Global Flags` 参数列宽使 `--verbose` 对齐 `-h, --help`，以及中文全角冒号后去除多余空格），已删除 `/tmp/agent-hud-check`。剩余差异：无阻塞差异（用法行占位沿用 Cobra 标准 `[flags]`/`[command]`）。
   - T04（定稿 `final-cli-v1.html` 页签 2）：实跑 `zh-CN`/`en` `update --check --offline`、`--verbose` 与 `NO_COLOR=1`（0 条 ANSI 序列），输出 `– 已跳过更新  当前处于离线模式` / `– Update skipped  offline mode enabled`，与定稿简洁风格一致，已删除 `/tmp/agent-hud-check`。剩余差异：无。
   - T05（定稿 `final-cli-v1.html` 页签 3）：实跑 `zh-CN`/`en` `doctor`、`--verbose` 与 `NO_COLOR=1`（0 条 ANSI 序列），核验“运行环境 / 宿主接入”两段分组、东亚宽度列对齐、状态图标与关注计数摘要均与定稿一致，已删除 `/tmp/agent-hud-check`。剩余差异：无。
+  - T06（定稿 `final-cli-v1.html` 页签 4）：实跑 `zh-CN` `path status`、`init --detect`、`config inspect`、`config themes`、`uninstall --plan`（及 `--purge all` 动态展示全部 5 类 Phase B 清理目标）、`en` `path status` 与 `NO_COLOR=1 init --detect`（0 条 ANSI 序列）；自查中修正两处呈现细节（`path status` 未就绪时不展示 `symlink → stable` 假连接箭头，`init --detect` 仅在稳定二进制真实有效入 PATH 且无遮蔽时标注“程序已安装并在 PATH 中”），已删除 `/tmp/agent-hud-check`。剩余差异：无（`uninstall --plan --purge all` 按 `final-cli-v1-mapping.md` 已知偏差 #4 动态呈现全部 5 类清理目标）。

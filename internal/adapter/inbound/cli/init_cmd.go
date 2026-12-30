@@ -38,6 +38,9 @@ type initCmdParams struct {
 	CWDFlag             string
 	CWD                 string
 	AsJSON              bool
+	Verbose             bool
+	CLILocale           string
+	Tr                  port.Translator
 }
 
 func (r *Runner) execInit(ctx context.Context, p initCmdParams, stdout, stderr io.Writer, env map[string]string) int {
@@ -73,19 +76,16 @@ func (r *Runner) execInit(ctx context.Context, p initCmdParams, stdout, stderr i
 			}
 			return 0
 		}
-		if stdout != nil {
-			_, _ = fmt.Fprintf(stdout, "binary: stable=%s exists=%v in_path=%v shadowed=%v\n",
-				rep.Binary.StablePath, rep.Binary.StableExists, rep.Binary.InPath, rep.Binary.PathShadowed)
-			if rep.Binary.PathGuidance != "" {
-				_, _ = fmt.Fprintf(stdout, "path guidance (%s): %s\n", rep.Binary.Shell, rep.Binary.PathGuidance)
-			}
-			_, _ = fmt.Fprintf(stdout, "config: %s exists=%v valid=%v\n",
-				rep.Config.GlobalPath, rep.Config.GlobalExists, rep.Config.GlobalValid)
-			for _, h := range rep.Hosts {
-				_, _ = fmt.Fprintf(stdout, "  %-6s detected=%v wired=%v foreign=%v recommended=%v\n",
-					h.Host, h.Detected, h.Wired, h.ForeignOwner, h.RecommendedSelect)
-			}
+		tr := p.Tr
+		if tr == nil {
+			tr = r.deps.Translator
 		}
+		loc := p.CLILocale
+		if loc == "" {
+			loc = resolveCLILocale(env, r.deps.ConfigStore, tr)
+		}
+		pres := newCLIPresenter(stdout, stderr, env, tr, loc, p.Verbose)
+		pres.RenderInitDetect(rep)
 		return 0
 	}
 
@@ -150,28 +150,16 @@ func (r *Runner) execInit(ctx context.Context, p initCmdParams, stdout, stderr i
 		return exitCode
 	}
 
-	if err != nil {
-		if stderr != nil {
-			_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
-		}
-		return exitCode
+	tr := p.Tr
+	if tr == nil {
+		tr = r.deps.Translator
 	}
-	if stdout != nil {
-		_, _ = fmt.Fprintf(stdout, "init ok (binary=%s config=%s)\n", rep.Binary.Action, rep.ConfigAction)
-		for _, h := range rep.Hosts {
-			_, _ = fmt.Fprintf(stdout, "  %-6s %s\n", h.Host, h.Status)
-		}
-		if rep.Binary.PathGuidance != "" {
-			_, _ = fmt.Fprintf(stdout, "path guidance (%s): %s\n", rep.Binary.Shell, rep.Binary.PathGuidance)
-		}
+	loc := p.CLILocale
+	if loc == "" {
+		loc = resolveCLILocale(env, r.deps.ConfigStore, tr)
 	}
-	if stderr != nil {
-		for _, h := range rep.Hosts {
-			if h.SkillStatus == "error" {
-				_, _ = fmt.Fprintf(stderr, "warning: managed skill sync failed for %s: %s\n", h.Host, layout.RedactText(h.SkillError))
-			}
-		}
-	}
+	pres := newCLIPresenter(stdout, stderr, env, tr, loc, p.Verbose)
+	pres.RenderInitApply(rep, err)
 	return exitCode
 }
 

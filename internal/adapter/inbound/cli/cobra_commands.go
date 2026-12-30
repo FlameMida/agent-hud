@@ -78,7 +78,7 @@ func newConfigInspectCmd(r *Runner, cfg *cobraRunConfig) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			cwd := resolvePFlagCWD(c.Flags(), cwdFlag, cfg.Env)
-			cfg.ExitCode = r.execConfigInspect(project, cwd, asJSON, cfg.Stdout, cfg.Stderr)
+			cfg.ExitCode = r.execConfigInspect(project, cwd, asJSON, cfg.Verbose, cfg.Locale, cfg.Tr, cfg.Stdout, cfg.Stderr, cfg.Env)
 			return nil
 		},
 	}
@@ -111,6 +111,10 @@ func newConfigApplyCmd(r *Runner, cfg *cobraRunConfig) *cobra.Command {
 				CheckSHA:     c.Flags().Changed("expected-sha256"),
 				DryRun:       dryRun,
 				AsJSON:       asJSON,
+				Verbose:      cfg.Verbose,
+				Locale:       cfg.Locale,
+				Tr:           cfg.Tr,
+				Env:          cfg.Env,
 			}, cfg.Stdin, cfg.Stdout, cfg.Stderr)
 			return nil
 		},
@@ -135,7 +139,7 @@ func newConfigThemesCmd(r *Runner, cfg *cobraRunConfig) *cobra.Command {
 		Short: trText(cfg, "cli.help.cmd.config.themes"),
 		Args:  cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			cfg.ExitCode = r.execConfigThemes(asJSON, cfg.Stdout, cfg.Stderr)
+			cfg.ExitCode = r.execConfigThemes(asJSON, cfg.Verbose, cfg.Locale, cfg.Tr, cfg.Stdout, cfg.Stderr, cfg.Env)
 			return nil
 		},
 	}
@@ -251,7 +255,7 @@ func newConfigUndoCmd(r *Runner, cfg *cobraRunConfig) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			cwd := resolvePFlagCWD(c.Flags(), cwdFlag, cfg.Env)
-			cfg.ExitCode = r.execConfigUndoReset("undo", project, cwd, asJSON, cfg.Stdout, cfg.Stderr)
+			cfg.ExitCode = r.execConfigUndoReset("undo", project, cwd, asJSON, cfg.Verbose, cfg.Locale, cfg.Tr, cfg.Stdout, cfg.Stderr, cfg.Env)
 			return nil
 		},
 	}
@@ -271,7 +275,7 @@ func newConfigResetCmd(r *Runner, cfg *cobraRunConfig) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
 			cwd := resolvePFlagCWD(c.Flags(), cwdFlag, cfg.Env)
-			cfg.ExitCode = r.execConfigUndoReset("reset", project, cwd, asJSON, cfg.Stdout, cfg.Stderr)
+			cfg.ExitCode = r.execConfigUndoReset("reset", project, cwd, asJSON, cfg.Verbose, cfg.Locale, cfg.Tr, cfg.Stdout, cfg.Stderr, cfg.Env)
 			return nil
 		},
 	}
@@ -435,6 +439,9 @@ func newInitCmd(r *Runner, cfg *cobraRunConfig) *cobra.Command {
 			p.ExplicitConfigFlags = fs.Changed("preset") || fs.Changed("theme") || fs.Changed("path-style") ||
 				fs.Changed("locale") || fs.Changed("hud-locale") || fs.Changed("icons") ||
 				fs.Changed("value-format") || fs.Changed("bar-style") || fs.Changed("currency")
+			p.Verbose = cfg.Verbose
+			p.CLILocale = cfg.Locale
+			p.Tr = cfg.Tr
 			cfg.ExitCode = r.execInit(c.Context(), p, cfg.Stdout, cfg.Stderr, cfg.Env)
 			return nil
 		},
@@ -473,7 +480,7 @@ func newWireCmd(r *Runner, cfg *cobraRunConfig) *cobra.Command {
 		Short:   trText(cfg, "cli.help.cmd.wire"),
 		Args:    cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
-			cfg.ExitCode = r.execWire(c.Context(), host, pkgDir, replace, noSkill, cfg.Stdout, cfg.Stderr, cfg.Env)
+			cfg.ExitCode = r.execWire(c.Context(), host, pkgDir, replace, noSkill, cfg.Verbose, cfg.Locale, cfg.Tr, cfg.Stdout, cfg.Stderr, cfg.Env)
 			return nil
 		},
 	}
@@ -493,7 +500,7 @@ func newUnwireCmd(r *Runner, cfg *cobraRunConfig) *cobra.Command {
 		Short:   trText(cfg, "cli.help.cmd.unwire"),
 		Args:    cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
-			cfg.ExitCode = r.execUnwire(c.Context(), host, cfg.Stdout, cfg.Stderr)
+			cfg.ExitCode = r.execUnwire(c.Context(), host, cfg.Verbose, cfg.Locale, cfg.Tr, cfg.Stdout, cfg.Stderr, cfg.Env)
 			return nil
 		},
 	}
@@ -516,7 +523,7 @@ func newPathCmd(r *Runner, cfg *cobraRunConfig) *cobra.Command {
 		Short: trText(cfg, "cli.help.cmd.path.status"),
 		Args:  cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
-			cfg.ExitCode = r.execPath(c.Context(), "status", false, statusJSON, cfg.Stdout, cfg.Stderr, cfg.Env)
+			cfg.ExitCode = r.execPath(c.Context(), "status", false, statusJSON, cfg.Verbose, cfg.Locale, cfg.Tr, cfg.Stdout, cfg.Stderr, cfg.Env)
 			return nil
 		},
 	}
@@ -529,7 +536,7 @@ func newPathCmd(r *Runner, cfg *cobraRunConfig) *cobra.Command {
 		Short: trText(cfg, "cli.help.cmd.path.install"),
 		Args:  cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
-			cfg.ExitCode = r.execPath(c.Context(), "install", installNoModify, installJSON, cfg.Stdout, cfg.Stderr, cfg.Env)
+			cfg.ExitCode = r.execPath(c.Context(), "install", installNoModify, installJSON, cfg.Verbose, cfg.Locale, cfg.Tr, cfg.Stdout, cfg.Stderr, cfg.Env)
 			return nil
 		},
 	}
@@ -543,7 +550,7 @@ func newPathCmd(r *Runner, cfg *cobraRunConfig) *cobra.Command {
 		Short: trText(cfg, "cli.help.cmd.path.uninstall"),
 		Args:  cobra.NoArgs,
 		RunE: func(c *cobra.Command, _ []string) error {
-			cfg.ExitCode = r.execPath(c.Context(), "uninstall", false, uninstallJSON, cfg.Stdout, cfg.Stderr, cfg.Env)
+			cfg.ExitCode = r.execPath(c.Context(), "uninstall", false, uninstallJSON, cfg.Verbose, cfg.Locale, cfg.Tr, cfg.Stdout, cfg.Stderr, cfg.Env)
 			return nil
 		},
 	}
@@ -574,6 +581,9 @@ func newSyncCmd(r *Runner, cfg *cobraRunConfig) *cobra.Command {
 				Background: background,
 				AsJSON:     asJSON,
 				Offline:    offline,
+				Verbose:    cfg.Verbose,
+				Locale:     cfg.Locale,
+				Tr:         cfg.Tr,
 			}, cfg.Stdout, cfg.Stderr, cfg.Env)
 			return nil
 		},
@@ -606,6 +616,9 @@ func newUninstallCmd(r *Runner, cfg *cobraRunConfig) *cobra.Command {
 			p.PurgeChanged = fs.Changed("purge")
 			p.PurgeExplicit = fs.Changed("purge-cache") || fs.Changed("purge-config") ||
 				fs.Changed("purge-pi-package") || fs.Changed("purge-binary") || fs.Changed("purge")
+			p.Verbose = cfg.Verbose
+			p.CLILocale = cfg.Locale
+			p.Tr = cfg.Tr
 			cfg.ExitCode = r.execUninstall(c.Context(), p, cfg.Stdout, cfg.Stderr, cfg.Env)
 			return nil
 		},

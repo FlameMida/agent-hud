@@ -1189,7 +1189,7 @@ func (r *Runner) execDoctor(ctx context.Context, host, cwd string, asJSON, fix, 
 	return 0
 }
 
-func (r *Runner) execWire(ctx context.Context, host, pkgDir string, replace, noSkill bool, stdout, stderr io.Writer, env map[string]string) int {
+func (r *Runner) execWire(ctx context.Context, host, pkgDir string, replace, noSkill, verbose bool, locale string, tr port.Translator, stdout, stderr io.Writer, env map[string]string) int {
 	if r.deps.Wire == nil {
 		if stderr != nil {
 			_, _ = fmt.Fprintln(stderr, "wire service unavailable")
@@ -1233,21 +1233,23 @@ func (r *Runner) execWire(ctx context.Context, host, pkgDir string, replace, noS
 			return 1
 		}
 		if stderr != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
+			_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
 		}
 		return 2
 	}
 
-	if stdout != nil {
-		_, _ = fmt.Fprintf(stdout, "wired %s (%s) -> %s\n", res.Host, res.SettingsPath, res.Command)
+	if tr == nil {
+		tr = r.deps.Translator
 	}
-	if res.SkillStatus == "error" && stderr != nil {
-		_, _ = fmt.Fprintf(stderr, "warning: managed skill sync failed for %s: %s\n", res.Host, layout.RedactText(res.SkillError))
+	if locale == "" {
+		locale = resolveCLILocale(env, r.deps.ConfigStore, tr)
 	}
+	pres := newCLIPresenter(stdout, stderr, env, tr, locale, verbose)
+	pres.RenderWire(res)
 	return 0
 }
 
-func (r *Runner) execUnwire(ctx context.Context, host string, stdout, stderr io.Writer) int {
+func (r *Runner) execUnwire(ctx context.Context, host string, verbose bool, locale string, tr port.Translator, stdout, stderr io.Writer, env map[string]string) int {
 	if r.deps.Wire == nil {
 		if stderr != nil {
 			_, _ = fmt.Fprintln(stderr, "wire service unavailable")
@@ -1276,17 +1278,18 @@ func (r *Runner) execUnwire(ctx context.Context, host string, stdout, stderr io.
 			return 1
 		}
 		if stderr != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
+			_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
 		}
 		return 2
 	}
-	if stdout != nil {
-		if res.RestoredBackup {
-			_, _ = fmt.Fprintf(stdout, "unwired %s and restored previous statusLine: %s\n", res.Host, res.RestoredCommand)
-		} else {
-			_, _ = fmt.Fprintf(stdout, "unwired %s (%s)\n", res.Host, res.SettingsPath)
-		}
+	if tr == nil {
+		tr = r.deps.Translator
 	}
+	if locale == "" {
+		locale = resolveCLILocale(env, r.deps.ConfigStore, tr)
+	}
+	pres := newCLIPresenter(stdout, stderr, env, tr, locale, verbose)
+	pres.RenderUnwire(res)
 	return 0
 }
 

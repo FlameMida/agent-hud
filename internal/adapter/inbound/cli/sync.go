@@ -31,6 +31,9 @@ type syncCmdParams struct {
 	Background bool
 	AsJSON     bool
 	Offline    bool
+	Verbose    bool
+	Locale     string
+	Tr         port.Translator
 }
 
 func (r *Runner) execSync(ctx context.Context, p syncCmdParams, stdout, stderr io.Writer, env map[string]string) int {
@@ -79,13 +82,15 @@ func (r *Runner) execSync(ctx context.Context, p syncCmdParams, stdout, stderr i
 		return code
 	}
 
-	if stdout != nil {
-		if rep.Offline {
-			_, _ = fmt.Fprintf(stdout, "sync skipped (offline: %s)\n", rep.Pricing.Reason)
-		} else {
-			_, _ = fmt.Fprintf(stdout, "pricing: %s (models=%d)\nquota(agy): %s (buckets=%d)\n",
-				rep.Pricing.Status, rep.Pricing.Models, rep.Quota.Status, rep.Quota.Buckets)
-		}
+	tr := p.Tr
+	if tr == nil {
+		tr = r.deps.Translator
 	}
+	loc := p.Locale
+	if loc == "" {
+		loc = resolveCLILocale(env, r.deps.ConfigStore, tr)
+	}
+	pres := newCLIPresenter(stdout, stderr, env, tr, loc, p.Verbose)
+	pres.RenderSync(rep, p.Target)
 	return code
 }

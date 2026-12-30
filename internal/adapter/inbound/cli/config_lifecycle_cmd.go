@@ -29,7 +29,7 @@ func (r *Runner) configLifecycle() (port.ConfigLifecycleUseCase, bool) {
 	return lc, ok
 }
 
-func (r *Runner) execConfigInspect(project bool, cwd string, asJSON bool, stdout, stderr io.Writer) int {
+func (r *Runner) execConfigInspect(project bool, cwd string, asJSON, verbose bool, locale string, tr port.Translator, stdout, stderr io.Writer, env map[string]string) int {
 	if r.deps.Config == nil {
 		if asJSON {
 			writeJSONError(stdout, "unavailable", "config service unavailable")
@@ -75,10 +75,14 @@ func (r *Runner) execConfigInspect(project bool, cwd string, asJSON bool, stdout
 		}
 		return 0
 	}
-	if stdout != nil {
-		_, _ = fmt.Fprintf(stdout, "scope: %s\npath: %s\nexists: %v\nvalid: %v\nhas_undo: %v\nsha256: %s\n",
-			rep.Scope, rep.Path, rep.Exists, rep.Valid, rep.HasUndo, rep.RawSHA256)
+	if tr == nil {
+		tr = r.deps.Translator
 	}
+	if locale == "" {
+		locale = resolveCLILocale(env, r.deps.ConfigStore, tr)
+	}
+	pres := newCLIPresenter(stdout, stderr, env, tr, locale, verbose)
+	pres.RenderConfigInspect(rep)
 	return 0
 }
 
@@ -94,6 +98,10 @@ type configApplyParams struct {
 	CheckSHA     bool
 	DryRun       bool
 	AsJSON       bool
+	Verbose      bool
+	Locale       string
+	Tr           port.Translator
+	Env          map[string]string
 }
 
 func (r *Runner) execConfigApply(p configApplyParams, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -270,9 +278,16 @@ func (r *Runner) execConfigApply(p configApplyParams, stdin io.Reader, stdout, s
 		}
 		return 0
 	}
-	if stdout != nil {
-		_, _ = fmt.Fprintf(stdout, "applied %s config (%s): changed=%v sha256=%s\n", res.Scope, res.Path, res.Changed, res.NewSHA256)
+	tr := p.Tr
+	if tr == nil {
+		tr = r.deps.Translator
 	}
+	loc := p.Locale
+	if loc == "" {
+		loc = resolveCLILocale(p.Env, r.deps.ConfigStore, tr)
+	}
+	pres := newCLIPresenter(stdout, stderr, p.Env, tr, loc, p.Verbose)
+	pres.RenderConfigApply(res)
 	return 0
 }
 
@@ -304,7 +319,7 @@ func classifyConfigError(err error) (exitCode int, errCode string) {
 	}
 }
 
-func (r *Runner) execConfigThemes(asJSON bool, stdout, stderr io.Writer) int {
+func (r *Runner) execConfigThemes(asJSON, verbose bool, locale string, tr port.Translator, stdout, stderr io.Writer, env map[string]string) int {
 	if r.deps.Config == nil {
 		if asJSON {
 			writeJSONError(stdout, "unavailable", "config service unavailable")
@@ -331,11 +346,14 @@ func (r *Runner) execConfigThemes(asJSON bool, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
-	if stdout != nil {
-		for _, t := range rep.Themes {
-			_, _ = fmt.Fprintf(stdout, "%s\tcapsule=%v\tmodel=%s\n", t.Name, t.Capsule, t.Colors.Model)
-		}
+	if tr == nil {
+		tr = r.deps.Translator
 	}
+	if locale == "" {
+		locale = resolveCLILocale(env, r.deps.ConfigStore, tr)
+	}
+	pres := newCLIPresenter(stdout, stderr, env, tr, locale, verbose)
+	pres.RenderConfigThemes(rep)
 	return 0
 }
 
@@ -430,7 +448,7 @@ func (r *Runner) execConfigPreview(ctx context.Context, p configPreviewParams, s
 	return 0
 }
 
-func (r *Runner) execConfigUndoReset(action string, project bool, cwd string, asJSON bool, stdout, stderr io.Writer) int {
+func (r *Runner) execConfigUndoReset(action string, project bool, cwd string, asJSON, verbose bool, locale string, tr port.Translator, stdout, stderr io.Writer, env map[string]string) int {
 	if r.deps.Config == nil {
 		if asJSON {
 			writeJSONError(stdout, "unavailable", "config service unavailable")
@@ -456,6 +474,22 @@ func (r *Runner) execConfigUndoReset(action string, project bool, cwd string, as
 	}
 
 	if !asJSON {
+		if tr == nil {
+			tr = r.deps.Translator
+		}
+		if locale == "" {
+			locale = resolveCLILocale(env, r.deps.ConfigStore, tr)
+		}
+		cfgPath := ""
+		if ed, loadErr := r.deps.Config.LoadEditable(cwd, project); loadErr == nil {
+			cfgPath = ed.Path
+		}
+		pres := newCLIPresenter(stdout, stderr, env, tr, locale, verbose)
+		if action == "undo" {
+			pres.RenderConfigUndo(project, cfgPath)
+		} else {
+			pres.RenderConfigReset(project, cfgPath)
+		}
 		return 0
 	}
 

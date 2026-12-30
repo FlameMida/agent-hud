@@ -29,6 +29,9 @@ type uninstallCmdParams struct {
 	CWDFlag       string
 	CWD           string
 	AsJSON        bool
+	Verbose       bool
+	CLILocale     string
+	Tr            port.Translator
 }
 
 func (r *Runner) execUninstall(ctx context.Context, p uninstallCmdParams, stdout, stderr io.Writer, env map[string]string) int {
@@ -94,19 +97,16 @@ func (r *Runner) execUninstall(ctx context.Context, p uninstallCmdParams, stdout
 			}
 			return 0
 		}
-		if stdout != nil {
-			_, _ = fmt.Fprintf(stdout, "uninstall plan: ok=%v unfinished_journal=%v confirm_purge=%v steps=%d\n",
-				plan.OK, plan.HasUnfinishedJournal, plan.RequiresConfirmPurge, len(plan.Steps))
-			for _, st := range plan.Steps {
-				_, _ = fmt.Fprintf(stdout, "  [%s] %s (%s)\n", st.Phase, st.ID, st.Action)
-			}
-			for _, b := range plan.BlockingReasons {
-				_, _ = fmt.Fprintf(stdout, "  blocked: %s\n", b)
-			}
-			for _, note := range plan.ManualFollowups {
-				_, _ = fmt.Fprintf(stdout, "  note: %s\n", note)
-			}
+		tr := p.Tr
+		if tr == nil {
+			tr = r.deps.Translator
 		}
+		loc := p.CLILocale
+		if loc == "" {
+			loc = resolveCLILocale(env, r.deps.ConfigStore, tr)
+		}
+		pres := newCLIPresenter(stdout, stderr, env, tr, loc, p.Verbose)
+		pres.RenderUninstallPlan(plan)
 		return 0
 	}
 
@@ -131,18 +131,15 @@ func (r *Runner) execUninstall(ctx context.Context, p uninstallCmdParams, stdout
 		return exitCode
 	}
 
-	if err != nil && stderr != nil {
-		_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
+	tr := p.Tr
+	if tr == nil {
+		tr = r.deps.Translator
 	}
-	if stdout != nil && err == nil {
-		_, _ = fmt.Fprintf(stdout, "uninstall ok (runId=%s resumed=%v manualActionRequired=%v)\n",
-			rep.RunID, rep.Resumed, rep.ManualActionRequired)
-		for _, st := range rep.Steps {
-			_, _ = fmt.Fprintf(stdout, "  [%s] %s: %s\n", st.Phase, st.ID, st.Status)
-		}
-		for _, note := range rep.ManualFollowups {
-			_, _ = fmt.Fprintf(stdout, "  note: %s\n", note)
-		}
+	loc := p.CLILocale
+	if loc == "" {
+		loc = resolveCLILocale(env, r.deps.ConfigStore, tr)
 	}
+	pres := newCLIPresenter(stdout, stderr, env, tr, loc, p.Verbose)
+	pres.RenderUninstallApply(rep, err)
 	return exitCode
 }
