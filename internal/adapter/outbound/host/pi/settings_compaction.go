@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
 )
 
@@ -97,7 +98,9 @@ func (c *SettingsCompactionCache) Lookup(env map[string]string, provider, modelI
 
 func readPiSettingsEntry(path string) piSettingsCacheEntry {
 	var out piSettingsCacheEntry
-	raw, err := os.ReadFile(path)
+	raw, err := paths.ReadBoundedRegularFile(path, paths.BoundedReadOptions{
+		MaxBytes: paths.MaxConfigFileBytes,
+	})
 	if err != nil {
 		return out
 	}

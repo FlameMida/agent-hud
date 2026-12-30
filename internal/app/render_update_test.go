@@ -84,6 +84,11 @@ func (s *stubHotUpdateStateStore) LoadState() (port.UpdateState, bool) {
 	defer s.mu.Unlock()
 	return s.state, s.exists
 }
+func (s *stubHotUpdateStateStore) LoadStateChecked() (port.UpdateState, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state, s.exists, nil
+}
 func (s *stubHotUpdateStateStore) SaveState(st port.UpdateState) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

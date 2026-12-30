@@ -3,9 +3,11 @@ package pi_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/pi"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
@@ -240,4 +242,18 @@ func TestPiT05CompactionSettings1120SemanticsNullContextTokensAndMigrationDecode
 			t.Fatalf("PiMigration PaidPrefix mismatch: %+v", ent.PaidPrefix)
 		}
 	})
+}
+
+func TestBoundedHostPiCompactionConfig(t *testing.T) {
+	piDir := t.TempDir()
+	prefix := `{"compaction":{"enabled":false,"reserveTokens":12345}}`
+	oversized := prefix + strings.Repeat(" ", int(paths.MaxConfigFileBytes)-len(prefix)+1)
+	if err := os.WriteFile(filepath.Join(piDir, "settings.json"), []byte(oversized), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := pi.NewSettingsCompactionCache()
+	hints := c.Lookup(map[string]string{"PI_CODING_AGENT_DIR": piDir}, "anthropic", "claude-sonnet-4-5")
+	if hints.AutoCompactDisabled || hints.PiHasExplicitReserve {
+		t.Fatalf("oversized >4MiB Pi settings.json was not ignored: %+v", hints)
+	}
 }

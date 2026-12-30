@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
 	"github.com/FlameMida/agent-hud/internal/domain/layout"
 	"github.com/FlameMida/agent-hud/internal/port"
@@ -167,7 +168,9 @@ func scanWorkspace(cwd string) cachedWorkspaceInfo {
 	}
 
 	// Inspect .mcp.json if present for sorted, redacted MCP server names (excluding self agent-hud).
-	if raw, err := os.ReadFile(filepath.Join(cwd, ".mcp.json")); err == nil {
+	if raw, err := paths.ReadBoundedRegularFile(filepath.Join(cwd, ".mcp.json"), paths.BoundedReadOptions{
+		MaxBytes: paths.MaxConfigFileBytes,
+	}); err == nil {
 		var doc struct {
 			MCPServers map[string]any `json:"mcpServers"`
 		}
@@ -187,7 +190,9 @@ func scanWorkspace(cwd string) cachedWorkspaceInfo {
 	}
 
 	// Inspect .claude/settings.json for project hooks.
-	if raw, err := os.ReadFile(filepath.Join(cwd, ".claude", "settings.json")); err == nil {
+	if raw, err := paths.ReadBoundedRegularFile(filepath.Join(cwd, ".claude", "settings.json"), paths.BoundedReadOptions{
+		MaxBytes: paths.MaxConfigFileBytes,
+	}); err == nil {
 		var doc struct {
 			Hooks map[string]any `json:"hooks"`
 		}

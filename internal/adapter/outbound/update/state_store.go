@@ -3,8 +3,11 @@ package update
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
@@ -153,30 +156,48 @@ func (s *StateStore) AcquireLockWithWait(ctx context.Context, maxWait time.Durat
 	}
 }
 
-// LoadState reads <cacheDir>/sync-state/update.json without creating files or acquiring locks.
-func (s *StateStore) LoadState() (port.UpdateState, bool) {
-	if s == nil || s.cacheDir == "" {
-		return port.UpdateState{}, false
+func (s *StateStore) loadState(strict bool) (port.UpdateState, bool, error) {
+	if s == nil || strings.TrimSpace(s.cacheDir) == "" {
+		return port.UpdateState{}, false, errors.New("update state store cacheDir is empty")
 	}
-	fi, err := os.Lstat(s.statePath())
-	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-		return port.UpdateState{}, false
-	}
-	raw, err := os.ReadFile(s.statePath())
+	p := s.statePath()
+	raw, err := paths.ReadBoundedRegularFile(p, paths.BoundedReadOptions{
+		MaxBytes:       paths.MaxStateFileBytes,
+		StrictSnapshot: strict,
+		RejectSymlink:  true,
+	})
 	if err != nil {
-		return port.UpdateState{}, false
+		if errors.Is(err, os.ErrNotExist) {
+			return port.UpdateState{}, false, nil
+		}
+		return port.UpdateState{}, false, err
 	}
 	var st port.UpdateState
 	if err := json.Unmarshal(raw, &st); err != nil {
+		return port.UpdateState{}, false, fmt.Errorf("parse update state %s: %w", p, err)
+	}
+	return st, true, nil
+}
+
+// LoadState reads <cacheDir>/sync-state/update.json without creating files or acquiring locks.
+func (s *StateStore) LoadState() (port.UpdateState, bool) {
+	st, ok, err := s.loadState(false)
+	if err != nil || !ok {
 		return port.UpdateState{}, false
 	}
 	return st, true
 }
 
-// SaveState atomically writes <cacheDir>/sync-state/update.json with 0600 permissions.
+// LoadStateChecked strictly reads <cacheDir>/sync-state/update.json, distinguishing absence (false, nil)
+// from I/O, symlink, size-limit, or JSON corruption errors.
+func (s *StateStore) LoadStateChecked() (port.UpdateState, bool, error) {
+	return s.loadState(true)
+}
+
+// SaveState atomically writes <cacheDir>/sync-state/update.json with 0600 permissions and a 1 MiB ceiling.
 func (s *StateStore) SaveState(state port.UpdateState) error {
-	if s == nil || s.cacheDir == "" {
-		return nil
+	if s == nil || strings.TrimSpace(s.cacheDir) == "" {
+		return errors.New("update state store cacheDir is empty")
 	}
 	if state.SchemaVersion == 0 {
 		state.SchemaVersion = 1
@@ -186,6 +207,9 @@ func (s *StateStore) SaveState(state port.UpdateState) error {
 		return err
 	}
 	encoded = append(encoded, '\n')
+	if int64(len(encoded)) > paths.MaxStateFileBytes {
+		return fmt.Errorf("%w: %s (%d > %d)", paths.ErrFileTooLarge, s.statePath(), len(encoded), paths.MaxStateFileBytes)
+	}
 	dir := s.syncDir()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err

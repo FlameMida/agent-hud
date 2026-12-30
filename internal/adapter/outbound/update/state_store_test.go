@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -97,5 +99,58 @@ func TestUpdateStateStore_FlockSingleflightAndPendingAttemptLiveness(t *testing.
 	sDead := update.NewStateStore(cacheDir, update.WithPIDProbeFn(func(int) paths.LockLiveness { return paths.LockDead }))
 	if sDead.IsPendingAttemptActive(&port.PendingUpdateAttempt{PID: 12345, CreatedAtUnix: now - 1}, now) {
 		t.Fatalf("LockDead should always be inactive")
+	}
+}
+
+func TestUpdateStateAllWritePathsStateStoreBoundsAndErrors(t *testing.T) {
+	// Empty cacheDir must fail explicitly on SaveState and LoadStateChecked.
+	empty := update.NewStateStore("")
+	if err := empty.SaveState(port.UpdateState{SchemaVersion: 1}); err == nil {
+		t.Fatalf("SaveState on empty cacheDir returned nil")
+	}
+	if _, _, err := empty.LoadStateChecked(); err == nil {
+		t.Fatalf("LoadStateChecked on empty cacheDir returned nil")
+	}
+
+	cacheDir := t.TempDir()
+	store := update.NewStateStore(cacheDir)
+
+	if _, found, err := store.LoadStateChecked(); err != nil || found {
+		t.Fatalf("LoadStateChecked missing = (found=%v, err=%v), want (false, nil)", found, err)
+	}
+
+	// Write > 1 MiB rejected with ErrFileTooLarge.
+	huge := port.UpdateState{
+		SchemaVersion: 1,
+		LastError:     strings.Repeat("e", int(paths.MaxStateFileBytes)),
+	}
+	if err := store.SaveState(huge); !errors.Is(err, paths.ErrFileTooLarge) {
+		t.Fatalf("SaveState >1MiB err=%v, want paths.ErrFileTooLarge", err)
+	}
+
+	// Corrupt and oversized on-disk update.json -> LoadStateChecked returns error, LoadState degrades to false.
+	updPath := filepath.Join(cacheDir, "sync-state", "update.json")
+	if err := os.MkdirAll(filepath.Dir(updPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(updPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.LoadStateChecked(); err == nil {
+		t.Fatalf("LoadStateChecked corrupt returned nil")
+	}
+	if _, ok := store.LoadState(); ok {
+		t.Fatalf("LoadState corrupt should return false")
+	}
+
+	over := `{"schemaVersion":1}` + strings.Repeat(" ", int(paths.MaxStateFileBytes))
+	if err := os.WriteFile(updPath, []byte(over), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.LoadStateChecked(); !errors.Is(err, paths.ErrFileTooLarge) {
+		t.Fatalf("LoadStateChecked oversized err=%v, want ErrFileTooLarge", err)
+	}
+	if _, ok := store.LoadState(); ok {
+		t.Fatalf("LoadState oversized should return false")
 	}
 }

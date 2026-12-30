@@ -292,7 +292,9 @@ func parseClaudeAutoCompactWindowRaw(raw json.RawMessage) parsedAutoCompactWindo
 
 func readClaudeSettingsEffort(path string) settingsEffortEntry {
 	var out settingsEffortEntry
-	raw, err := os.ReadFile(path)
+	raw, err := paths.ReadBoundedRegularFile(path, paths.BoundedReadOptions{
+		MaxBytes: paths.MaxConfigFileBytes,
+	})
 	if err != nil {
 		return out
 	}

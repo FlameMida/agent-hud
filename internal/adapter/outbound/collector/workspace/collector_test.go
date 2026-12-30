@@ -12,6 +12,7 @@ import (
 
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/collector/workspace"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/cache"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
 	"github.com/FlameMida/agent-hud/internal/app"
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
 )
@@ -198,5 +199,35 @@ func TestWorkspaceCollectorExtractsRedactedMCPNames(t *testing.T) {
 	})
 	if !foundCacheFile {
 		t.Fatalf("expected persisted workspace cache file in %s", cacheDir)
+	}
+}
+
+func TestBoundedWorkspaceConfig(t *testing.T) {
+	wsDir := t.TempDir()
+	mcpPrefix := `{"mcpServers":{"context7":{"command":"npx"}}}`
+	mcpOversized := mcpPrefix + strings.Repeat(" ", int(paths.MaxConfigFileBytes)-len(mcpPrefix)+1)
+	if err := os.WriteFile(filepath.Join(wsDir, ".mcp.json"), []byte(mcpOversized), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	claudeDir := filepath.Join(wsDir, ".claude")
+	if err := os.MkdirAll(claudeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hooksPrefix := `{"hooks":{"PreToolUse":[{}]}}`
+	hooksOversized := hooksPrefix + strings.Repeat(" ", int(paths.MaxConfigFileBytes)-len(hooksPrefix)+1)
+	if err := os.WriteFile(filepath.Join(claudeDir, "settings.json"), []byte(hooksOversized), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	col := workspace.NewCollector(nil)
+	st := hud.CanonicalState{Workspace: hud.WorkspaceInfo{CWD: wsDir}}
+	if err := col.Collect(context.Background(), &st); err != nil {
+		t.Fatalf("Collect: %v", err)
+	}
+	if st.MCP != nil && st.MCP.ServerCount > 0 {
+		t.Fatalf("oversized >4MiB .mcp.json was not ignored: %+v", st.MCP)
+	}
+	if st.Env != nil && st.Env.HookCount > 0 {
+		t.Fatalf("oversized >4MiB .claude/settings.json was not ignored: %+v", st.Env)
 	}
 }

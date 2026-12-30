@@ -220,10 +220,18 @@ func (s *SyncService) syncPricing(ctx context.Context, req port.SyncRequest, pol
 	effProf := prof.WithHostOverride(req.HostID)
 	refreshHours := effProf.PricingRefreshHoursValue()
 
-	// Check backoff / freshness inside lock.
+	// Check backoff / freshness inside lock with error-aware state read.
 	var prevState port.SyncState
 	if s.stateStore != nil {
-		prevState, _ = s.stateStore.LoadState("pricing")
+		var loadErr error
+		prevState, _, loadErr = s.stateStore.LoadStateChecked("pricing")
+		if loadErr != nil {
+			return port.SyncPricingReport{
+				Status: "failed",
+				Reason: "state_read_failed",
+				Error:  loadErr.Error(),
+			}, false
+		}
 	}
 	if !req.Force {
 		if prevState.NextAllowedUnix > 0 && nowUnix < prevState.NextAllowedUnix {
@@ -274,6 +282,13 @@ func (s *SyncService) syncPricing(ctx context.Context, req port.SyncRequest, pol
 	}
 
 	if err := s.catalogStore.Save(cat); err != nil {
+		if errors.Is(err, port.ErrUninstallInProgress) {
+			return port.SyncPricingReport{
+				Status: "failed",
+				Reason: "uninstall_in_progress",
+				Error:  "uninstall_in_progress",
+			}, false
+		}
 		failures := prevState.FailureCount + 1
 		backoff := syncBackoffSec(failures)
 		if s.stateStore != nil {
@@ -295,7 +310,7 @@ func (s *SyncService) syncPricing(ctx context.Context, req port.SyncRequest, pol
 	}
 
 	if s.stateStore != nil {
-		_ = s.stateStore.SaveState("pricing", port.SyncState{
+		if saveErr := s.stateStore.SaveState("pricing", port.SyncState{
 			Target:          "pricing",
 			LastSuccessUnix: nowUnix,
 			LastAttemptUnix: nowUnix,
@@ -304,7 +319,13 @@ func (s *SyncService) syncPricing(ctx context.Context, req port.SyncRequest, pol
 			LastStatus:      "updated",
 			LastModels:      len(cat.Models),
 			LastSource:      cat.Source,
-		})
+		}); saveErr != nil {
+			return port.SyncPricingReport{
+				Status: "failed",
+				Reason: "state_save_failed",
+				Error:  saveErr.Error(),
+			}, false
+		}
 	}
 	return port.SyncPricingReport{
 		Status:        "updated",
@@ -360,14 +381,33 @@ func (s *SyncService) syncAgyQuota(ctx context.Context, req port.SyncRequest, sc
 
 	// Pre-auth cooldown/backoff check inside lock BEFORE invoking `agy login --status`!
 	// Known scope checks quota-<scope>.json; unknown scope checks quota-agy-last.json.
+	// Validate ALL known write keys up front via LoadStateChecked so corrupt/oversized sibling keys abort before fetch/write.
 	stateKey := "quota-agy-last"
 	if scope != "" && scope != "agy" {
 		stateKey = "quota-" + scope
 	}
+	preKeys := uniqueSyncKeys("quota-agy-last", stateKey)
+	checkedKeys := make(map[string]struct{}, len(preKeys))
 	var prevState port.SyncState
 	var hasPrev bool
 	if s.stateStore != nil {
-		prevState, hasPrev = s.stateStore.LoadState(stateKey)
+		for _, k := range preKeys {
+			st, found, loadErr := s.stateStore.LoadStateChecked(k)
+			if loadErr != nil {
+				return port.SyncQuotaReport{
+					Status:     "failed",
+					Host:       "agy",
+					ScopeLabel: redactScopeLabel(scope),
+					Reason:     "state_read_failed",
+					Error:      loadErr.Error(),
+				}, false
+			}
+			checkedKeys[k] = struct{}{}
+			if k == stateKey {
+				prevState = st
+				hasPrev = found
+			}
+		}
 	}
 	if !req.Force && hasPrev && prevState.NextAllowedUnix > 0 && nowUnix < prevState.NextAllowedUnix {
 		status := "cached"
@@ -408,12 +448,31 @@ func (s *SyncService) syncAgyQuota(ctx context.Context, req port.SyncRequest, sc
 			LastObservedUnix: prevState.LastObservedUnix,
 		}
 		if s.stateStore != nil {
-			_ = s.stateStore.SaveState("quota-agy-last", failState)
+			failKeys := []string{"quota-agy-last"}
 			if scope != "" && scope != "agy" {
-				_ = s.stateStore.SaveState("quota-"+scope, failState)
+				failKeys = append(failKeys, "quota-"+scope)
 			}
-			if res.ScopeKey != "" && res.ScopeKey != scope {
-				_ = s.stateStore.SaveState("quota-"+res.ScopeKey, failState)
+			if res.ScopeKey != "" && res.ScopeKey != "agy" {
+				failKeys = append(failKeys, "quota-"+res.ScopeKey)
+			}
+			failKeys = uniqueSyncKeys(failKeys...)
+			allValid := true
+			for _, k := range failKeys {
+				if _, already := checkedKeys[k]; already {
+					continue
+				}
+				if _, _, loadErr := s.stateStore.LoadStateChecked(k); loadErr != nil {
+					allValid = false
+					break
+				}
+				checkedKeys[k] = struct{}{}
+			}
+			if allValid {
+				for _, k := range failKeys {
+					if saveErr := s.stateStore.SaveState(k, failState); saveErr != nil {
+						break
+					}
+				}
 			}
 		}
 		return port.SyncQuotaReport{
@@ -433,12 +492,36 @@ func (s *SyncService) syncAgyQuota(ctx context.Context, req port.SyncRequest, sc
 		resolvedScope = "agy"
 	}
 
+	okWriteKeys := []string{"quota-agy-last"}
+	if resolvedScope != "" && resolvedScope != "agy" {
+		okWriteKeys = append(okWriteKeys, "quota-"+resolvedScope)
+	}
+	okWriteKeys = uniqueSyncKeys(okWriteKeys...)
+	if s.stateStore != nil {
+		for _, k := range okWriteKeys {
+			if _, already := checkedKeys[k]; already {
+				continue
+			}
+			if _, _, loadErr := s.stateStore.LoadStateChecked(k); loadErr != nil {
+				return port.SyncQuotaReport{
+					Status:     "failed",
+					Host:       "agy",
+					ScopeLabel: redactScopeLabel(resolvedScope),
+					Reason:     "state_read_failed",
+					Error:      loadErr.Error(),
+				}, false
+			}
+			checkedKeys[k] = struct{}{}
+		}
+	}
+
 	// Persist authoritative buckets into v2 arbitrated QuotaSnapshotStore.
 	if s.quotaStore != nil && len(res.Buckets) > 0 {
 		obsUnix := res.ObservedAtUnix
 		if obsUnix <= 0 {
 			obsUnix = nowUnix
 		}
+		var qErr error
 		if arb, ok := s.quotaStore.(port.ArbitratedQuotaSnapshotStore); ok {
 			obs := make([]hud.QuotaObservation, 0, len(res.Buckets))
 			for _, b := range res.Buckets {
@@ -461,13 +544,32 @@ func (s *SyncService) syncAgyQuota(ctx context.Context, req port.SyncRequest, sc
 					Unit:           b.Ratio.Unit,
 				})
 			}
-			_, _ = arb.SaveArbitrated(resolvedScope, obs, now)
+			_, qErr = arb.SaveArbitrated(resolvedScope, obs, now)
 		} else {
-			_ = s.quotaStore.Save(resolvedScope, res.Buckets, now)
+			qErr = s.quotaStore.Save(resolvedScope, res.Buckets, now)
+		}
+		if qErr != nil {
+			if errors.Is(qErr, port.ErrUninstallInProgress) {
+				return port.SyncQuotaReport{
+					Status:     "failed",
+					Host:       "agy",
+					ScopeLabel: redactScopeLabel(resolvedScope),
+					Reason:     "uninstall_in_progress",
+					Error:      "uninstall_in_progress",
+				}, false
+			}
+			return port.SyncQuotaReport{
+				Status:     "failed",
+				Host:       "agy",
+				ScopeLabel: redactScopeLabel(resolvedScope),
+				Reason:     "quota_save_failed",
+				Error:      qErr.Error(),
+			}, false
 		}
 	}
 
 	// Update BOTH quota-agy-last.json and quota-<resolvedScope>.json inside the lock!
+	// On partial failure of a later key, stop writing subsequent keys and return failed (no cross-file rollback).
 	okState := port.SyncState{
 		Target:           "quota",
 		ScopeKey:         redactScopeLabel(resolvedScope),
@@ -480,9 +582,16 @@ func (s *SyncService) syncAgyQuota(ctx context.Context, req port.SyncRequest, sc
 		LastObservedUnix: res.ObservedAtUnix,
 	}
 	if s.stateStore != nil {
-		_ = s.stateStore.SaveState("quota-agy-last", okState)
-		if resolvedScope != "" && resolvedScope != "agy" {
-			_ = s.stateStore.SaveState("quota-"+resolvedScope, okState)
+		for _, k := range okWriteKeys {
+			if saveErr := s.stateStore.SaveState(k, okState); saveErr != nil {
+				return port.SyncQuotaReport{
+					Status:     "failed",
+					Host:       "agy",
+					ScopeLabel: redactScopeLabel(resolvedScope),
+					Reason:     "state_save_failed",
+					Error:      saveErr.Error(),
+				}, false
+			}
 		}
 	}
 
@@ -493,6 +602,23 @@ func (s *SyncService) syncAgyQuota(ctx context.Context, req port.SyncRequest, sc
 		Buckets:        len(res.Buckets),
 		ObservedAtUnix: res.ObservedAtUnix,
 	}, false
+}
+
+func uniqueSyncKeys(keys ...string) []string {
+	out := make([]string, 0, len(keys))
+	seen := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		k = strings.TrimSpace(k)
+		if k == "" {
+			continue
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, k)
+	}
+	return out
 }
 
 func redactScopeLabel(scope string) string {

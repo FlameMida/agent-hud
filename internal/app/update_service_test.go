@@ -78,7 +78,9 @@ func (f *fakeReleaseFetcher) DownloadArchive(ctx context.Context, req port.Archi
 		return f.downloadFn(ctx, req)
 	}
 	if req.OnMirrorAttempt != nil {
-		req.OnMirrorAttempt()
+		if err := req.OnMirrorAttempt(); err != nil {
+			return "", "", err
+		}
 	}
 	_ = os.MkdirAll(filepath.Dir(req.DstPath), 0o700)
 	_ = os.WriteFile(req.DstPath, []byte("arc"), 0o600)
@@ -165,8 +167,11 @@ func (f *fakeBinaryInstallerForUpdate) CommitStagedBinary(ctx context.Context, r
 	}
 	defer u()
 	ok, err := req.VerifyAttempt()
-	if err != nil || !ok {
-		return port.BinaryCommitResult{Action: "skipped", Reason: "attempt_superseded"}, err
+	if err != nil {
+		return port.BinaryCommitResult{Action: "failed", Reason: "verify_attempt_failed"}, err
+	}
+	if !ok {
+		return port.BinaryCommitResult{Action: "skipped", Reason: "attempt_superseded"}, nil
 	}
 	_ = os.Remove(req.StagedArchivePath)
 	_ = os.Remove(req.StagedPath)
@@ -329,7 +334,9 @@ func TestUpdateService_DecisionTableLeaseRenewalAndLockedSupersededPostApply(t *
 			}
 			// Renew lease before trying mirror 2
 			if req.OnMirrorAttempt != nil {
-				req.OnMirrorAttempt()
+				if err := req.OnMirrorAttempt(); err != nil {
+					return "", "", err
+				}
 			}
 			// Simulate another 100s elapsed (total 170s > initial 150s, but < renewed +150s!)
 			*now += 100
@@ -971,6 +978,240 @@ func TestUpdatePostApplyPreservesDaemonFailuresPathReasonAndPostCommitWarnings(t
 		rawJSON, _ := json.Marshal(rep)
 		if strings.Contains(strings.ToLower(string(rawJSON)), "postcommitwarnings") {
 			t.Fatalf("PostCommitWarnings leaked into public JSON: %s", string(rawJSON))
+		}
+	})
+}
+
+type failingNthSaveUpdateStateStore struct {
+	inner     *update.StateStore
+	failOnNth int
+	failErr   error
+	saveCount atomic.Int32
+}
+
+func (f *failingNthSaveUpdateStateStore) TryLock() (func(), bool, error) { return f.inner.TryLock() }
+func (f *failingNthSaveUpdateStateStore) AcquireLockWithWait(ctx context.Context, maxWait time.Duration) (func(), bool, error) {
+	return f.inner.AcquireLockWithWait(ctx, maxWait)
+}
+func (f *failingNthSaveUpdateStateStore) LoadState() (port.UpdateState, bool) {
+	return f.inner.LoadState()
+}
+func (f *failingNthSaveUpdateStateStore) LoadStateChecked() (port.UpdateState, bool, error) {
+	return f.inner.LoadStateChecked()
+}
+func (f *failingNthSaveUpdateStateStore) SaveState(st port.UpdateState) error {
+	if int(f.saveCount.Add(1)) == f.failOnNth {
+		return f.failErr
+	}
+	return f.inner.SaveState(st)
+}
+func (f *failingNthSaveUpdateStateStore) IsPendingAttemptActive(att *port.PendingUpdateAttempt, nowUnix int64) bool {
+	return f.inner.IsPendingAttemptActive(att, nowUnix)
+}
+func (f *failingNthSaveUpdateStateStore) StageDir() string { return f.inner.StageDir() }
+
+func TestUpdateStateAllWritePathsCorruptStage2VerifyAndMirrorLeaseFailure(t *testing.T) {
+	ctx := context.Background()
+	binSHA := shaHexOf("new-bin-2.0.3")
+	now := time.Unix(1700050000, 0)
+
+	t.Run("stage1_initial_corrupt_aborts_without_overwriting", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		updPath := filepath.Join(cacheDir, "sync-state", "update.json")
+		if err := os.MkdirAll(filepath.Dir(updPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		corrupt := []byte("{corrupt-initial-update")
+		if err := os.WriteFile(updPath, corrupt, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fetcher := &fakeReleaseFetcher{latestTag: "v2.0.3", checksums: defaultTestChecksums("2.0.3", binSHA)}
+		svc := app.NewUpdateService("2.0.2", &fakeUpdateConfigStore{}, fetcher, &fakeArchiveVerifier{}, &fakeBinaryInstallerForUpdate{eligOK: true}, update.NewStateStore(cacheDir), &fakePostApplyRunner{}, nil, nil, nil, func() time.Time { return now })
+		rep, code, err := svc.Update(ctx, port.UpdateRequest{})
+		if err == nil || code != 1 || rep.Action != "failed" || fetcher.resolveCalls.Load() != 0 {
+			t.Fatalf("corrupt initial update.json = (%+v, %d, %v) calls=%d", rep, code, err, fetcher.resolveCalls.Load())
+		}
+		if got, _ := os.ReadFile(updPath); string(got) != string(corrupt) {
+			t.Fatalf("corrupt update.json overwritten: %q", string(got))
+		}
+	})
+
+	t.Run("first_pending_attempt_save_failure_aborts_stage1", func(t *testing.T) {
+		injected := errors.New("initial pendingAttempt save failed")
+		stWrap := &failingNthSaveUpdateStateStore{
+			inner:     update.NewStateStore(t.TempDir()),
+			failOnNth: 1,
+			failErr:   injected,
+		}
+		fetcher := &fakeReleaseFetcher{latestTag: "v2.0.3", checksums: defaultTestChecksums("2.0.3", binSHA)}
+		svc := app.NewUpdateService("2.0.2", &fakeUpdateConfigStore{}, fetcher, &fakeArchiveVerifier{}, &fakeBinaryInstallerForUpdate{eligOK: true}, stWrap, &fakePostApplyRunner{}, nil, nil, nil, func() time.Time { return now })
+		rep, code, err := svc.Update(ctx, port.UpdateRequest{})
+		if !errors.Is(err, injected) || code != 1 || rep.Action != "failed" || fetcher.resolveCalls.Load() != 0 {
+			t.Fatalf("first PendingAttempt save failure = (%+v, %d, %v) calls=%d", rep, code, err, fetcher.resolveCalls.Load())
+		}
+	})
+
+	t.Run("mirror2_lease_renewal_failure_aborts_stage1_preserving_original_error", func(t *testing.T) {
+		// Save #1 = initial PendingAttempt, Save #2 = pre-download renewLease, Save #3 = mirror1 OnMirrorAttempt, Save #4 = mirror2 OnMirrorAttempt (FAIL!).
+		injected := errors.New("mirror 2 lease renew disk full")
+		stWrap := &failingNthSaveUpdateStateStore{
+			inner:     update.NewStateStore(t.TempDir()),
+			failOnNth: 4,
+			failErr:   injected,
+		}
+		var commitCalled atomic.Bool
+		fetcher := &fakeReleaseFetcher{
+			latestTag: "v2.0.3",
+			checksums: defaultTestChecksums("2.0.3", binSHA),
+			downloadFn: func(_ context.Context, req port.ArchiveDownloadRequest) (string, string, error) {
+				if err := req.OnMirrorAttempt(); err != nil {
+					return "", "", err
+				}
+				if err := req.OnMirrorAttempt(); err != nil {
+					return "", "", err
+				}
+				return "mirror", req.ExpectedSHA256, nil
+			},
+		}
+		binInst := &fakeBinaryInstallerForUpdate{
+			eligOK: true,
+			commitFn: func(context.Context, port.BinaryCommitRequest) (port.BinaryCommitResult, error) {
+				commitCalled.Store(true)
+				return port.BinaryCommitResult{Action: "updated"}, nil
+			},
+		}
+		svc := app.NewUpdateService("2.0.2", &fakeUpdateConfigStore{}, fetcher, &fakeArchiveVerifier{}, binInst, stWrap, &fakePostApplyRunner{}, nil, nil, nil, func() time.Time { return now })
+		rep, code, err := svc.Update(ctx, port.UpdateRequest{})
+		if !errors.Is(err, injected) || code != 1 || rep.Action != "failed" || commitCalled.Load() {
+			t.Fatalf("mirror2 lease failure = (%+v, %d, %v) commitCalled=%v", rep, code, err, commitCalled.Load())
+		}
+	})
+
+	t.Run("pre_commit_lease_renewal_failure_aborts_before_stage2", func(t *testing.T) {
+		// Save #1 = initial, #2 = pre-download, #3 = mirror1, #4 = pre-commit renewLease (FAIL!).
+		injected := errors.New("pre-commit lease renew failed")
+		stWrap := &failingNthSaveUpdateStateStore{
+			inner:     update.NewStateStore(t.TempDir()),
+			failOnNth: 4,
+			failErr:   injected,
+		}
+		var commitCalled atomic.Bool
+		fetcher := &fakeReleaseFetcher{latestTag: "v2.0.3", checksums: defaultTestChecksums("2.0.3", binSHA)}
+		binInst := &fakeBinaryInstallerForUpdate{
+			eligOK: true,
+			commitFn: func(context.Context, port.BinaryCommitRequest) (port.BinaryCommitResult, error) {
+				commitCalled.Store(true)
+				return port.BinaryCommitResult{Action: "updated"}, nil
+			},
+		}
+		svc := app.NewUpdateService("2.0.2", &fakeUpdateConfigStore{}, fetcher, &fakeArchiveVerifier{}, binInst, stWrap, &fakePostApplyRunner{}, nil, nil, nil, func() time.Time { return now })
+		rep, code, err := svc.Update(ctx, port.UpdateRequest{})
+		if !errors.Is(err, injected) || code != 1 || rep.Action != "failed" || commitCalled.Load() {
+			t.Fatalf("pre-commit lease failure = (%+v, %d, %v) commitCalled=%v", rep, code, err, commitCalled.Load())
+		}
+	})
+
+	t.Run("stage2_VerifyAttempt_corrupt_returns_verify_attempt_failed_and_cleanup_preserves_corrupt_state", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		stStore := update.NewStateStore(cacheDir)
+		updPath := filepath.Join(cacheDir, "sync-state", "update.json")
+		corrupt := []byte("{corrupt-before-stage2-verify")
+		fetcher := &fakeReleaseFetcher{latestTag: "v2.0.3", checksums: defaultTestChecksums("2.0.3", binSHA)}
+		binInst := &fakeBinaryInstallerForUpdate{
+			eligOK: true,
+			commitFn: func(_ context.Context, req port.BinaryCommitRequest) (port.BinaryCommitResult, error) {
+				// Corrupt update.json right before Stage 2 VerifyAttempt runs.
+				if err := os.WriteFile(updPath, corrupt, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				u, acq, err := req.AcquireUpdateLock()
+				if err != nil || !acq {
+					return port.BinaryCommitResult{Action: "failed"}, err
+				}
+				defer u()
+				ok, vErr := req.VerifyAttempt()
+				if vErr != nil {
+					return port.BinaryCommitResult{Action: "failed", Reason: "verify_attempt_failed"}, vErr
+				}
+				if !ok {
+					return port.BinaryCommitResult{Action: "skipped", Reason: "attempt_superseded"}, nil
+				}
+				return port.BinaryCommitResult{Action: "updated"}, nil
+			},
+		}
+		svc := app.NewUpdateService("2.0.2", &fakeUpdateConfigStore{}, fetcher, &fakeArchiveVerifier{}, binInst, stStore, &fakePostApplyRunner{}, nil, nil, nil, func() time.Time { return now })
+		rep, code, err := svc.Update(ctx, port.UpdateRequest{})
+		if err == nil || code != 1 || rep.Action != "failed" || rep.Reason != "verify_attempt_failed" {
+			t.Fatalf("Stage 2 VerifyAttempt corrupt = (%+v, %d, %v), want failed/verify_attempt_failed exit 1", rep, code, err)
+		}
+		if got, _ := os.ReadFile(updPath); string(got) != string(corrupt) {
+			t.Fatalf("cleanupEarlyStage2Failure overwrote corrupt update.json: %q", string(got))
+		}
+	})
+
+	t.Run("post_commit_OnCommitted_and_persistPostApplyWarnings_preserve_committed_binary_and_corrupt_state", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		stStore := update.NewStateStore(cacheDir)
+		updPath := filepath.Join(cacheDir, "sync-state", "update.json")
+		corrupt := []byte("{corrupt-after-commit")
+		fetcher := &fakeReleaseFetcher{latestTag: "v2.0.3", checksums: defaultTestChecksums("2.0.3", binSHA)}
+		binInst := &fakeBinaryInstallerForUpdate{
+			eligOK: true,
+			commitFn: func(_ context.Context, req port.BinaryCommitRequest) (port.BinaryCommitResult, error) {
+				u, _, _ := req.AcquireUpdateLock()
+				defer u()
+				// Binary committed; then update.json becomes corrupt before OnCommitted & persistPostApplyWarnings.
+				if err := os.WriteFile(updPath, corrupt, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				var saveErr error
+				if req.OnCommitted != nil {
+					saveErr = req.OnCommitted()
+				}
+				return port.BinaryCommitResult{
+					Action:          "updated",
+					PreviousVersion: "2.0.2",
+					StablePath:      "/tmp/agent-hud",
+					CommittedSHA256: req.ExpectedSHA256,
+					StateSaveErr:    saveErr,
+				}, nil
+			},
+		}
+		paRunner := &fakePostApplyRunner{
+			actions: []port.PostApplyAction{{ID: "daemon.recycle", Status: "failed", Message: "busy"}},
+		}
+		svc := app.NewUpdateService("2.0.2", &fakeUpdateConfigStore{}, fetcher, &fakeArchiveVerifier{}, binInst, stStore, paRunner, nil, nil, nil, func() time.Time { return now })
+		rep, code, err := svc.Update(ctx, port.UpdateRequest{})
+		if err != nil || code != 0 || !rep.OK || rep.Action != "updated" {
+			t.Fatalf("post-commit corrupt state should preserve committed binary result: (%+v, %d, %v)", rep, code, err)
+		}
+		if len(rep.PostCommitWarnings) == 0 {
+			t.Fatalf("expected PostCommitWarnings to record OnCommitted / persistPostApplyWarnings error")
+		}
+		if got, _ := os.ReadFile(updPath); string(got) != string(corrupt) {
+			t.Fatalf("OnCommitted or persistPostApplyWarnings overwrote corrupt update.json: %q", string(got))
+		}
+	})
+
+	t.Run("foreground_check_on_corrupt_update_json_does_not_overwrite_with_zero_value", func(t *testing.T) {
+		cacheDir := t.TempDir()
+		stStore := update.NewStateStore(cacheDir)
+		updPath := filepath.Join(cacheDir, "sync-state", "update.json")
+		if err := os.MkdirAll(filepath.Dir(updPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		corrupt := []byte("{corrupt-fg-check")
+		if err := os.WriteFile(updPath, corrupt, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fetcher := &fakeReleaseFetcher{latestTag: "v2.0.3"}
+		svc := app.NewUpdateService("2.0.2", &fakeUpdateConfigStore{}, fetcher, &fakeArchiveVerifier{}, &fakeBinaryInstallerForUpdate{eligOK: true}, stStore, &fakePostApplyRunner{}, nil, nil, nil, func() time.Time { return now })
+		rep, code, err := svc.Update(ctx, port.UpdateRequest{Check: true})
+		if err == nil || code != 1 || rep.OK || rep.Action != "failed" {
+			t.Fatalf("fg --check on corrupt update.json = (%+v, %d, %v), want failed exit 1", rep, code, err)
+		}
+		if got, _ := os.ReadFile(updPath); string(got) != string(corrupt) {
+			t.Fatalf("runForegroundCheck overwrote corrupt update.json with zero value: %q", string(got))
 		}
 	})
 }

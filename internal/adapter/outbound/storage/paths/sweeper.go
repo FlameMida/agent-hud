@@ -104,52 +104,53 @@ func SweepOrphans(dirs SweepDirs, now time.Time) SweepReport {
 		ordered     []*sweepRootEntry
 	)
 
-	addDomain := func(raw string, dom sweepDomainMask, dst *string) {
+	addDomain := func(raw string, dom sweepDomainMask, dst *string) bool {
 		if strings.TrimSpace(raw) == "" {
-			return
+			return false
 		}
 		clean := filepath.Clean(raw)
 		if !filepath.IsAbs(clean) {
 			rep.Skipped++
 			rep.IncompleteDomains++
-			return
+			return true
 		}
 		fi, lErr := os.Lstat(clean)
 		if lErr != nil {
 			if errors.Is(lErr, os.ErrNotExist) {
 				// Normally absent directory is not an incomplete sweep.
 				rep.Skipped++
-				return
+				return false
 			}
 			rep.Skipped++
 			rep.IncompleteDomains++
-			return
+			return true
 		}
 		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
 			rep.Skipped++
 			rep.IncompleteDomains++
-			return
+			return true
 		}
 		canon, err := filepath.EvalSymlinks(clean)
 		if err != nil {
 			rep.Skipped++
 			rep.IncompleteDomains++
-			return
+			return true
 		}
 		*dst = canon
 		key := canonicalPathKey(canon)
 		if existing, ok := byKey[key]; ok {
 			existing.mask |= dom
-			return
+			return false
 		}
 		entry := &sweepRootEntry{key: key, canonDir: canon, mask: dom}
 		byKey[key] = entry
 		ordered = append(ordered, entry)
+		return false
 	}
 
-	addDomain(dirs.DataDir, sweepDomainData, &dataCanon)
-	addDomain(dirs.CacheDir, sweepDomainCache, &cacheCanon)
-	addDomain(dirs.ConfigDir, sweepDomainConfig, &configCanon)
+	dataDomainIncomplete := addDomain(dirs.DataDir, sweepDomainData, &dataCanon)
+	_ = addDomain(dirs.CacheDir, sweepDomainCache, &cacheCanon)
+	_ = addDomain(dirs.ConfigDir, sweepDomainConfig, &configCanon)
 
 	var dataBinExists, dataBinInvalid bool
 	if dataCanon != "" {
@@ -185,19 +186,28 @@ func SweepOrphans(dirs SweepDirs, now time.Time) SweepReport {
 	var protectedReceipts map[string]struct{}
 
 	for _, entry := range ordered {
-		unlock, ok := tryAcquireSweepDomainLocks(entry.mask, dataCanon, cacheCanon, configCanon)
-		if !ok {
-			rep.Skipped++
-			rep.IncompleteDomains++
-			continue
-		}
-
 		isDataRoot := dataCanon != "" && canonicalPathKey(entry.canonDir) == canonicalPathKey(dataCanon)
 		isCacheRoot := cacheCanon != "" && canonicalPathKey(entry.canonDir) == canonicalPathKey(cacheCanon)
 		isConfigRoot := configCanon != "" && canonicalPathKey(entry.canonDir) == canonicalPathKey(configCanon)
 
+		unlock, ok := tryAcquireSweepDomainLocks(entry.mask, dataCanon, cacheCanon, configCanon)
+		if !ok {
+			rep.Skipped++
+			rep.IncompleteDomains++
+			if isDataRoot {
+				dataDomainIncomplete = true
+			}
+			continue
+		}
+
 		if isDataRoot {
-			protectedReceipts = loadActiveJournalReceipts(dataCanon)
+			var jErr error
+			protectedReceipts, jErr = loadActiveJournalReceipts(dataCanon)
+			if jErr != nil {
+				dataDomainIncomplete = true
+				rep.Skipped++
+				rep.IncompleteDomains++
+			}
 		}
 
 		var rootRule sweepRule
@@ -222,7 +232,11 @@ func SweepOrphans(dirs SweepDirs, now time.Time) SweepReport {
 				allowCacheLocks: true,
 				allowStubDirs:   true,
 			}, now, protectedReceipts, &rep)
-			sweepUpdateStageDir(entry.canonDir, now, &rep)
+			if dataDomainIncomplete {
+				rep.Skipped++
+			} else {
+				sweepUpdateStageDir(entry.canonDir, now, &rep)
+			}
 
 			bucketsDir := filepath.Join(entry.canonDir, "buckets")
 			if fiB, bErr := os.Lstat(bucketsDir); bErr == nil {
@@ -337,7 +351,12 @@ func sweepUpdateStageDir(cacheCanon string, now time.Time, rep *SweepReport) {
 	}
 	defer uUpd()
 
-	protectedBases := loadActivePendingAttemptStageFiles(cacheCanon, now.Unix())
+	protectedBases, protErr := loadActivePendingAttemptStageFiles(cacheCanon, now.Unix())
+	if protErr != nil {
+		rep.Skipped++
+		rep.IncompleteDomains++
+		return
+	}
 
 	root, err := OpenPinnedRoot(stageDir)
 	if err != nil {
@@ -395,23 +414,33 @@ func sweepUpdateStageDir(cacheCanon string, now time.Time, rep *SweepReport) {
 	}
 }
 
-func loadActivePendingAttemptStageFiles(cacheCanon string, nowUnix int64) map[string]struct{} {
+func loadActivePendingAttemptStageFiles(cacheCanon string, nowUnix int64) (map[string]struct{}, error) {
 	syncDir := filepath.Join(cacheCanon, "sync-state")
-	if !isRealDir(syncDir) {
-		return nil
+	fiSync, lErr := os.Lstat(syncDir)
+	if lErr != nil {
+		if errors.Is(lErr, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, lErr
+	}
+	if fiSync.Mode()&os.ModeSymlink != 0 || !fiSync.IsDir() {
+		return nil, fmt.Errorf("%w: %s", ErrNotRegularFile, syncDir)
 	}
 	root, err := OpenPinnedRoot(syncDir)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer func() { _ = root.Close() }()
-	fi, err := root.Lstat("update.json")
-	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-		return nil
-	}
-	raw, err := root.ReadFile("update.json")
+	raw, err := ReadBoundedRegularFileInRoot(root, "update.json", BoundedReadOptions{
+		MaxBytes:       MaxStateFileBytes,
+		StrictSnapshot: true,
+		RejectSymlink:  true,
+	})
 	if err != nil {
-		return nil
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
 	}
 	var doc struct {
 		PendingAttempt *struct {
@@ -421,8 +450,11 @@ func loadActivePendingAttemptStageFiles(cacheCanon string, nowUnix int64) map[st
 			CreatedAtUnix     int64  `json:"createdAtUnix"`
 		} `json:"pendingAttempt"`
 	}
-	if json.Unmarshal(raw, &doc) != nil || doc.PendingAttempt == nil {
-		return nil
+	if uErr := json.Unmarshal(raw, &doc); uErr != nil {
+		return nil, fmt.Errorf("parse update.json: %w", uErr)
+	}
+	if doc.PendingAttempt == nil {
+		return nil, nil
 	}
 	att := doc.PendingAttempt
 	active := false
@@ -436,7 +468,7 @@ func loadActivePendingAttemptStageFiles(cacheCanon string, nowUnix int64) map[st
 		active = false
 	}
 	if !active {
-		return nil
+		return nil, nil
 	}
 	out := make(map[string]struct{}, 2)
 	if att.StagedArchivePath != "" {
@@ -445,7 +477,7 @@ func loadActivePendingAttemptStageFiles(cacheCanon string, nowUnix int64) map[st
 	if att.StagedBinPath != "" {
 		out[filepath.Base(att.StagedBinPath)] = struct{}{}
 	}
-	return out
+	return out, nil
 }
 
 func sweepBinaryDir(dataCanon string, now time.Time, rep *SweepReport) {
@@ -566,31 +598,34 @@ func sweepBinaryDir(dataCanon string, now time.Time, rep *SweepReport) {
 	}
 }
 
-func loadActiveJournalReceipts(dataCanon string) map[string]struct{} {
+func loadActiveJournalReceipts(dataCanon string) (map[string]struct{}, error) {
 	if dataCanon == "" {
-		return nil
+		return nil, nil
 	}
 	root, err := OpenPinnedRoot(dataCanon)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer func() { _ = root.Close() }()
 
-	fi, err := root.Lstat(uninstallJournalFile)
-	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-		return nil
-	}
-	raw, err := root.ReadFile(uninstallJournalFile)
+	raw, err := ReadBoundedRegularFileInRoot(root, uninstallJournalFile, BoundedReadOptions{
+		MaxBytes:       MaxStateFileBytes,
+		StrictSnapshot: true,
+		RejectSymlink:  true,
+	})
 	if err != nil {
-		return nil
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
 	}
 	var parsed struct {
 		Steps []struct {
 			ShutdownRequestID string `json:"shutdownRequestId"`
 		} `json:"steps"`
 	}
-	if json.Unmarshal(raw, &parsed) != nil {
-		return nil
+	if uErr := json.Unmarshal(raw, &parsed); uErr != nil {
+		return nil, fmt.Errorf("parse %s: %w", uninstallJournalFile, uErr)
 	}
 	var out map[string]struct{}
 	for _, st := range parsed.Steps {
@@ -603,7 +638,7 @@ func loadActiveJournalReceipts(dataCanon string) map[string]struct{} {
 		}
 		out["daemon-shutdown-receipt-"+id+".json"] = struct{}{}
 	}
-	return out
+	return out, nil
 }
 
 func isSafeManagedRoot(dir string) bool {

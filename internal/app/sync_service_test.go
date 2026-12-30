@@ -1,10 +1,12 @@
 package app_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -230,7 +232,10 @@ func (s stubSyncStateStore) TryLock(string) (func(), bool, error) {
 	return func() {}, s.acquired, s.tryLockErr
 }
 func (s stubSyncStateStore) LoadState(string) (port.SyncState, bool) { return port.SyncState{}, false }
-func (s stubSyncStateStore) SaveState(string, port.SyncState) error  { return nil }
+func (s stubSyncStateStore) LoadStateChecked(string) (port.SyncState, bool, error) {
+	return port.SyncState{}, false, nil
+}
+func (s stubSyncStateStore) SaveState(string, port.SyncState) error { return nil }
 
 func TestSyncServiceMapsErrUninstallInProgressIndependentlyFromAlreadyRunning(t *testing.T) {
 	tmp := t.TempDir()
@@ -256,4 +261,188 @@ func TestSyncServiceMapsErrUninstallInProgressIndependentlyFromAlreadyRunning(t 
 	if codeBusy != 0 || repBusy.Pricing.Reason != "already_running" || repBusy.Quota.Reason != "already_running" {
 		t.Fatalf("expected already_running skipped exit=0, got code=%d rep=%+v", codeBusy, repBusy)
 	}
+}
+
+type failingKeySyncStateStore struct {
+	inner     *syncadapter.StateStore
+	failKey   string
+	failErr   error
+	saveOrder []string
+}
+
+func (f *failingKeySyncStateStore) TryLock(lockName string) (func(), bool, error) {
+	return f.inner.TryLock(lockName)
+}
+func (f *failingKeySyncStateStore) LoadState(stateKey string) (port.SyncState, bool) {
+	return f.inner.LoadState(stateKey)
+}
+func (f *failingKeySyncStateStore) LoadStateChecked(stateKey string) (port.SyncState, bool, error) {
+	return f.inner.LoadStateChecked(stateKey)
+}
+func (f *failingKeySyncStateStore) SaveState(stateKey string, state port.SyncState) error {
+	f.saveOrder = append(f.saveOrder, stateKey)
+	if stateKey == f.failKey {
+		return f.failErr
+	}
+	return f.inner.SaveState(stateKey, state)
+}
+
+func TestSyncQuotaChecksAllWriteKeysSecondKeyFailureAndSaveArbitratedFailure(t *testing.T) {
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+	t.Run("corrupt_or_oversized_sibling_write_key_aborts_before_fetch_and_preserves_all_files", func(t *testing.T) {
+		for _, badKind := range []string{"corrupt", "oversized"} {
+			t.Run(badKind, func(t *testing.T) {
+				root := t.TempDir()
+				cfgStore := jsonc.NewStore(filepath.Join(root, "cfg"))
+				cacheDir := filepath.Join(root, "cache")
+				catStore := pricingadapter.NewCatalogStore(cacheDir)
+				stateStore := syncadapter.NewStateStore(cacheDir)
+				quotaStore := cache.NewQuotaSnapshotStore(cacheDir, 5*time.Minute)
+
+				// Primary read key quota-agy-111122223333.json is valid & expired; sibling key quota-agy-last.json is corrupt/oversized!
+				if err := stateStore.SaveState("quota-agy-111122223333", port.SyncState{
+					Target:          "quota",
+					LastSuccessUnix: now.Unix() - 500,
+					NextAllowedUnix: now.Unix() - 10,
+					LastStatus:      "updated",
+				}); err != nil {
+					t.Fatal(err)
+				}
+				scopePath := filepath.Join(cacheDir, "sync-state", "quota-agy-111122223333.json")
+				lastPath := filepath.Join(cacheDir, "sync-state", "quota-agy-last.json")
+				origScopeBytes, _ := os.ReadFile(scopePath)
+				var badBytes []byte
+				if badKind == "corrupt" {
+					badBytes = []byte("{corrupt-last-key")
+				} else {
+					badBytes = []byte(`{"schemaVersion":1}` + strings.Repeat(" ", int(paths.MaxStateFileBytes)))
+				}
+				if err := os.WriteFile(lastPath, badBytes, 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				fetcher := &mockAgyFetcher{installed: true}
+				svc := app.NewSyncService(cfgStore, catStore, nil, stateStore, quotaStore, fetcher, func() time.Time { return now })
+				rep, code, _ := svc.Sync(context.Background(), port.SyncRequest{Target: "quota", Scope: "agy-111122223333", Force: true})
+				if code != 1 || rep.OK || rep.Quota.Status != "failed" {
+					t.Fatalf("expected failed exit 1, got code=%d rep=%+v", code, rep)
+				}
+				if fetcher.authCalls.Load() != 0 || fetcher.usageCalls.Load() != 0 {
+					t.Fatalf("expected zero fetch calls when sibling key invalid")
+				}
+				if got, _ := os.ReadFile(scopePath); !bytes.Equal(got, origScopeBytes) {
+					t.Fatalf("valid scope state file mutated")
+				}
+				if got, _ := os.ReadFile(lastPath); !bytes.Equal(got, badBytes) {
+					t.Fatalf("corrupt/oversized last state file overwritten")
+				}
+			})
+		}
+	})
+
+	t.Run("fetch_failure_with_corrupt_new_res_ScopeKey_refuses_to_overwrite_any_key", func(t *testing.T) {
+		root := t.TempDir()
+		cfgStore := jsonc.NewStore(filepath.Join(root, "cfg"))
+		cacheDir := filepath.Join(root, "cache")
+		catStore := pricingadapter.NewCatalogStore(cacheDir)
+		stateStore := syncadapter.NewStateStore(cacheDir)
+		quotaStore := cache.NewQuotaSnapshotStore(cacheDir, 5*time.Minute)
+
+		if err := stateStore.SaveState("quota-agy-last", port.SyncState{Target: "quota", LastStatus: "updated", LastBuckets: 2}); err != nil {
+			t.Fatal(err)
+		}
+		lastPath := filepath.Join(cacheDir, "sync-state", "quota-agy-last.json")
+		origLast, _ := os.ReadFile(lastPath)
+		newScopePath := filepath.Join(cacheDir, "sync-state", "quota-agy-999988887777.json")
+		badNewScope := []byte("{corrupt-new-res-scope")
+		if err := os.WriteFile(newScopePath, badNewScope, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		fetcher := &mockAgyFetcher{
+			installed: true,
+			onFetch: func(context.Context, string, time.Time) (port.QuotaFetchResult, error) {
+				return port.QuotaFetchResult{ScopeKey: "agy-999988887777", Reason: "scope_mismatch"}, errors.New("scope mismatch")
+			},
+		}
+		svc := app.NewSyncService(cfgStore, catStore, nil, stateStore, quotaStore, fetcher, func() time.Time { return now })
+		rep, code, _ := svc.Sync(context.Background(), port.SyncRequest{Target: "quota", Force: true})
+		if code != 1 || rep.OK || rep.Quota.Status != "failed" {
+			t.Fatalf("expected failed exit 1, got code=%d rep=%+v", code, rep)
+		}
+		if got, _ := os.ReadFile(lastPath); !bytes.Equal(got, origLast) {
+			t.Fatalf("quota-agy-last.json mutated despite corrupt new res.ScopeKey")
+		}
+		if got, _ := os.ReadFile(newScopePath); !bytes.Equal(got, badNewScope) {
+			t.Fatalf("corrupt quota-agy-999988887777.json overwritten")
+		}
+	})
+
+	t.Run("SaveArbitrated_error_on_corrupt_V2_returns_failed_not_updated", func(t *testing.T) {
+		root := t.TempDir()
+		cfgStore := jsonc.NewStore(filepath.Join(root, "cfg"))
+		cacheDir := filepath.Join(root, "cache")
+		catStore := pricingadapter.NewCatalogStore(cacheDir)
+		stateStore := syncadapter.NewStateStore(cacheDir)
+		quotaStore := cache.NewQuotaSnapshotStore(cacheDir, 5*time.Minute)
+
+		if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		corruptV2Path := filepath.Join(cacheDir, "quota-snapshot-v2-agy-aabbccddeeff.json")
+		corruptV2 := []byte("{corrupt-v2")
+		if err := os.WriteFile(corruptV2Path, corruptV2, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		fetcher := &mockAgyFetcher{installed: true}
+		svc := app.NewSyncService(cfgStore, catStore, nil, stateStore, quotaStore, fetcher, func() time.Time { return now })
+		rep, code, _ := svc.Sync(context.Background(), port.SyncRequest{Target: "quota", Force: true})
+		if code != 1 || rep.OK || rep.Quota.Status != "failed" {
+			t.Fatalf("expected failed exit 1 on SaveArbitrated error, got code=%d rep=%+v", code, rep)
+		}
+		if got, _ := os.ReadFile(corruptV2Path); !bytes.Equal(got, corruptV2) {
+			t.Fatalf("corrupt V2 quota snapshot was overwritten")
+		}
+	})
+
+	t.Run("second_key_write_failure_returns_failed_stops_later_keys_preserves_first_committed_and_second_original", func(t *testing.T) {
+		root := t.TempDir()
+		cfgStore := jsonc.NewStore(filepath.Join(root, "cfg"))
+		cacheDir := filepath.Join(root, "cache")
+		catStore := pricingadapter.NewCatalogStore(cacheDir)
+		realState := syncadapter.NewStateStore(cacheDir)
+		quotaStore := cache.NewQuotaSnapshotStore(cacheDir, 5*time.Minute)
+
+		// Pre-populate valid second key so we can prove it retains prior valid bytes.
+		origSecond := port.SyncState{Target: "quota", LastStatus: "updated", LastBuckets: 7, LastSuccessUnix: now.Unix() - 300}
+		if err := realState.SaveState("quota-agy-aabbccddeeff", origSecond); err != nil {
+			t.Fatal(err)
+		}
+		secondPath := filepath.Join(cacheDir, "sync-state", "quota-agy-aabbccddeeff.json")
+		origSecondBytes, _ := os.ReadFile(secondPath)
+
+		wrapped := &failingKeySyncStateStore{
+			inner:   realState,
+			failKey: "quota-agy-aabbccddeeff",
+			failErr: errors.New("simulated disk full on second key"),
+		}
+		fetcher := &mockAgyFetcher{installed: true}
+		svc := app.NewSyncService(cfgStore, catStore, nil, wrapped, quotaStore, fetcher, func() time.Time { return now })
+		rep, code, _ := svc.Sync(context.Background(), port.SyncRequest{Target: "quota", Force: true})
+		if code != 1 || rep.OK || rep.Quota.Status != "failed" {
+			t.Fatalf("expected failed exit 1 on second key failure, got code=%d rep=%+v", code, rep)
+		}
+		// First key quota-agy-last committed atomically with new content (no cross-file rollback).
+		firstAfter, okFirst, errFirst := realState.LoadStateChecked("quota-agy-last")
+		if errFirst != nil || !okFirst || firstAfter.LastSuccessUnix != now.Unix() {
+			t.Fatalf("expected first key committed with new timestamp %d, got (%+v, ok=%v, err=%v)", now.Unix(), firstAfter, okFirst, errFirst)
+		}
+		// Second key kept its original valid bytes.
+		gotSecondBytes, _ := os.ReadFile(secondPath)
+		if !bytes.Equal(gotSecondBytes, origSecondBytes) {
+			t.Fatalf("second key content changed despite write failure")
+		}
+	})
 }

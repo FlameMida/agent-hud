@@ -3,9 +3,11 @@ package claude_test
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/host/claude"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
 )
 
 func TestClaudeNormalizeNumericUnixResetsAtAndOfficialEffortLevel(t *testing.T) {
@@ -121,5 +123,19 @@ func TestClaudeEffortFiveTierChainAndDisabledStop(t *testing.T) {
 		"CLAUDE_CONFIG_DIR": badDir,
 	}, "claude-opus-4-6-high", cache); got != "high" {
 		t.Errorf("corrupt settings.json with suffix fallback = %q, want high", got)
+	}
+}
+
+func TestBoundedHostClaudeEffortConfig(t *testing.T) {
+	cfgDir := t.TempDir()
+	prefix := `{"effortLevel":"xhigh"}`
+	oversized := prefix + strings.Repeat(" ", int(paths.MaxConfigFileBytes)-len(prefix)+1)
+	if err := os.WriteFile(filepath.Join(cfgDir, "settings.json"), []byte(oversized), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cache := claude.NewSettingsEffortCache()
+	modEff, topEff := cache.Lookup(map[string]string{"CLAUDE_CONFIG_DIR": cfgDir}, "claude-opus-4-6")
+	if modEff != "" || topEff != "" {
+		t.Fatalf("oversized >4MiB Claude settings.json was not ignored: got (%q, %q)", modEff, topEff)
 	}
 }

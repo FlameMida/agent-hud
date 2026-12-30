@@ -3,6 +3,7 @@ package cache
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"os"
@@ -103,7 +104,10 @@ func (s *QuotaSnapshotStore) Save(scopeKey string, quotas []hud.QuotaBucket, now
 // When observedAt is non-zero, entries are recorded as Explicit (or Authoritative if flagged);
 // when observedAt is zero, entries are recorded as Passive.
 func (s *QuotaSnapshotStore) SaveObserved(scopeKey string, quotas []hud.QuotaBucket, observedAt, now time.Time) error {
-	if s == nil || s.cacheDir == "" || scopeKey == "" || len(quotas) == 0 {
+	if s == nil || strings.TrimSpace(s.cacheDir) == "" {
+		return errors.New("quota snapshot store cacheDir is empty")
+	}
+	if strings.TrimSpace(scopeKey) == "" || len(quotas) == 0 {
 		return nil
 	}
 	if now.IsZero() {
@@ -157,15 +161,18 @@ func (s *QuotaSnapshotStore) SaveObserved(scopeKey string, quotas []hud.QuotaBuc
 // SaveArbitrated executes a lock-guarded read-union-filter-write on quota-snapshot-v2-<scope>.json
 // and returns the projected sorted quota buckets at now.
 func (s *QuotaSnapshotStore) SaveArbitrated(scopeKey string, obs []hud.QuotaObservation, now time.Time) ([]hud.QuotaBucket, error) {
-	if s == nil || s.cacheDir == "" || scopeKey == "" {
-		return nil, nil
+	if s == nil || strings.TrimSpace(s.cacheDir) == "" {
+		return nil, errors.New("quota snapshot store cacheDir is empty")
+	}
+	if strings.TrimSpace(scopeKey) == "" {
+		return nil, errors.New("quota snapshot scopeKey is empty")
 	}
 	unlockL2, acquired, l2Err := tryAcquireCacheSharedLock(s.cacheDir)
 	if l2Err != nil {
 		return nil, l2Err
 	}
 	if !acquired {
-		return nil, nil
+		return nil, port.ErrUninstallInProgress
 	}
 	defer unlockL2()
 
@@ -185,7 +192,10 @@ func (s *QuotaSnapshotStore) SaveArbitrated(scopeKey string, obs []hud.QuotaObse
 	}
 	defer unlock()
 
-	snap, existedOnDisk, futureSchema := s.loadV2OrSeedV1(scopeKey)
+	snap, existedOnDisk, futureSchema, loadErr := s.loadV2OrSeedV1Checked(scopeKey)
+	if loadErr != nil {
+		return nil, loadErr
+	}
 	if futureSchema {
 		return nil, fmt.Errorf("quota snapshot %s has unsupported future schemaVersion %d", filePath, snap.SchemaVersion)
 	}
@@ -303,6 +313,9 @@ func (s *QuotaSnapshotStore) SaveArbitrated(scopeKey string, obs []hud.QuotaObse
 		encoded, err := json.Marshal(snap)
 		if err != nil {
 			return nil, err
+		}
+		if int64(len(encoded)) > paths.MaxStateFileBytes {
+			return nil, fmt.Errorf("%w: %s (%d > %d)", paths.ErrFileTooLarge, filePath, len(encoded), paths.MaxStateFileBytes)
 		}
 		if err := writeAtomic0600(filePath, encoded); err != nil {
 			return nil, err
@@ -432,7 +445,11 @@ func (s *QuotaSnapshotStore) ListAll(now time.Time) []port.ScopedQuotaSnapshot {
 			if scopeKey == "" {
 				continue
 			}
-			raw, rErr := os.ReadFile(filepath.Join(s.cacheDir, name))
+			raw, rErr := paths.ReadBoundedRegularFile(filepath.Join(s.cacheDir, name), paths.BoundedReadOptions{
+				MaxBytes:       paths.MaxStateFileBytes,
+				StrictSnapshot: false,
+				RejectSymlink:  true,
+			})
 			if rErr != nil {
 				continue
 			}
@@ -448,7 +465,11 @@ func (s *QuotaSnapshotStore) ListAll(now time.Time) []port.ScopedQuotaSnapshot {
 			if scopeKey == "" {
 				continue
 			}
-			raw, rErr := os.ReadFile(filepath.Join(s.cacheDir, name))
+			raw, rErr := paths.ReadBoundedRegularFile(filepath.Join(s.cacheDir, name), paths.BoundedReadOptions{
+				MaxBytes:       paths.MaxStateFileBytes,
+				StrictSnapshot: false,
+				RejectSymlink:  true,
+			})
 			if rErr != nil {
 				continue
 			}
@@ -509,8 +530,54 @@ func (s *QuotaSnapshotStore) ListAll(now time.Time) []port.ScopedQuotaSnapshot {
 	return out
 }
 
+func (s *QuotaSnapshotStore) loadV2OrSeedV1Checked(scopeKey string) (snap quotaSnapshotV2, existedV2 bool, futureSchema bool, err error) {
+	v2Path := s.v2File(scopeKey)
+	raw, rErr := paths.ReadBoundedRegularFile(v2Path, paths.BoundedReadOptions{
+		MaxBytes:       paths.MaxStateFileBytes,
+		StrictSnapshot: true,
+		RejectSymlink:  true,
+	})
+	if rErr == nil {
+		var parsed quotaSnapshotV2
+		if uErr := json.Unmarshal(raw, &parsed); uErr != nil {
+			return quotaSnapshotV2{}, true, false, fmt.Errorf("parse quota snapshot %s: %w", v2Path, uErr)
+		}
+		if parsed.SchemaVersion > quotaSchemaVersionV2 {
+			return parsed, true, true, nil
+		}
+		if parsed.Buckets == nil {
+			parsed.Buckets = make(map[string]hud.QuotaBucketState)
+		}
+		return parsed, true, false, nil
+	}
+	if !errors.Is(rErr, os.ErrNotExist) {
+		return quotaSnapshotV2{}, false, false, fmt.Errorf("read quota snapshot %s: %w", v2Path, rErr)
+	}
+
+	// One-time read-only migration seed from legacy v1 file only when v2 is genuinely absent.
+	if v1Raw, v1Err := paths.ReadBoundedRegularFile(s.v1File(scopeKey), paths.BoundedReadOptions{
+		MaxBytes:       paths.MaxStateFileBytes,
+		StrictSnapshot: false,
+		RejectSymlink:  true,
+	}); v1Err == nil {
+		var legacy legacyHostQuotaSnapshot
+		if json.Unmarshal(v1Raw, &legacy) == nil && len(legacy.Quotas) > 0 {
+			return convertLegacyV1ToV2(legacy), false, false, nil
+		}
+	}
+
+	return quotaSnapshotV2{
+		SchemaVersion: quotaSchemaVersionV2,
+		Buckets:       make(map[string]hud.QuotaBucketState),
+	}, false, false, nil
+}
+
 func (s *QuotaSnapshotStore) loadV2OrSeedV1(scopeKey string) (snap quotaSnapshotV2, existedV2 bool, futureSchema bool) {
-	if raw, err := os.ReadFile(s.v2File(scopeKey)); err == nil {
+	if raw, err := paths.ReadBoundedRegularFile(s.v2File(scopeKey), paths.BoundedReadOptions{
+		MaxBytes:       paths.MaxStateFileBytes,
+		StrictSnapshot: false,
+		RejectSymlink:  true,
+	}); err == nil {
 		var parsed quotaSnapshotV2
 		if json.Unmarshal(raw, &parsed) == nil {
 			if parsed.SchemaVersion > quotaSchemaVersionV2 {
@@ -524,7 +591,11 @@ func (s *QuotaSnapshotStore) loadV2OrSeedV1(scopeKey string) (snap quotaSnapshot
 	}
 
 	// One-time read-only migration seed from legacy v1 file.
-	if raw, err := os.ReadFile(s.v1File(scopeKey)); err == nil {
+	if raw, err := paths.ReadBoundedRegularFile(s.v1File(scopeKey), paths.BoundedReadOptions{
+		MaxBytes:       paths.MaxStateFileBytes,
+		StrictSnapshot: false,
+		RejectSymlink:  true,
+	}); err == nil {
 		var legacy legacyHostQuotaSnapshot
 		if json.Unmarshal(raw, &legacy) == nil && len(legacy.Quotas) > 0 {
 			return convertLegacyV1ToV2(legacy), false, false

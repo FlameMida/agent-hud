@@ -377,7 +377,10 @@ func (f *HTTPFetcher) DownloadArchive(ctx context.Context, req port.ArchiveDownl
 			return "", "", ctx.Err()
 		}
 		if req.OnMirrorAttempt != nil {
-			req.OnMirrorAttempt()
+			if err := req.OnMirrorAttempt(); err != nil {
+				_ = os.Remove(req.DstPath)
+				return "", "", err
+			}
 		}
 		actualSHA, err := f.downloadOneVerified(ctx, cand.url, req.DstPath, expected)
 		if err == nil {

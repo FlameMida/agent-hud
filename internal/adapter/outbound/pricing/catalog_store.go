@@ -2,9 +2,11 @@ package pricing
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -41,12 +43,12 @@ func (s *CatalogStore) catalogPath() string {
 
 // Load reads the cached compact pricing catalog, using an in-memory modTime+size cache for hot paths.
 func (s *CatalogStore) Load() (domainpricing.Catalog, bool) {
-	if s == nil || s.cacheDir == "" {
+	if s == nil || strings.TrimSpace(s.cacheDir) == "" {
 		return domainpricing.Catalog{}, false
 	}
 	p := s.catalogPath()
-	fi, err := os.Stat(p)
-	if err != nil {
+	fi, err := os.Lstat(p)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() || fi.Size() > paths.MaxConfigFileBytes {
 		return domainpricing.Catalog{}, false
 	}
 
@@ -58,7 +60,11 @@ func (s *CatalogStore) Load() (domainpricing.Catalog, bool) {
 	}
 	s.mu.RUnlock()
 
-	raw, err := os.ReadFile(p)
+	raw, err := paths.ReadBoundedRegularFile(p, paths.BoundedReadOptions{
+		MaxBytes:       paths.MaxConfigFileBytes,
+		StrictSnapshot: false,
+		RejectSymlink:  true,
+	})
 	if err != nil {
 		return domainpricing.Catalog{}, false
 	}
@@ -79,8 +85,8 @@ func (s *CatalogStore) Load() (domainpricing.Catalog, bool) {
 
 // Save atomically persists a validated pricing catalog (>= 10 valid models) with 0600 permissions.
 func (s *CatalogStore) Save(cat domainpricing.Catalog) error {
-	if s == nil || s.cacheDir == "" {
-		return nil
+	if s == nil || strings.TrimSpace(s.cacheDir) == "" {
+		return errors.New("pricing catalog store cacheDir is empty")
 	}
 	if len(cat.Models) < pricingCatalogMinModels {
 		return fmt.Errorf("pricing catalog rejected: only %d models (min %d)", len(cat.Models), pricingCatalogMinModels)
@@ -95,12 +101,20 @@ func (s *CatalogStore) Save(cat domainpricing.Catalog) error {
 	}
 
 	p := s.catalogPath()
+	encoded, err := json.Marshal(cat)
+	if err != nil {
+		return err
+	}
+	if int64(len(encoded)) > paths.MaxConfigFileBytes {
+		return fmt.Errorf("%w: %s (%d > %d)", paths.ErrFileTooLarge, p, len(encoded), paths.MaxConfigFileBytes)
+	}
+
 	unlockL2, acquired, l2Err := paths.TryAcquireSharedLock(paths.LifecycleCacheLockPath(s.cacheDir))
 	if l2Err != nil {
 		return l2Err
 	}
 	if !acquired {
-		return nil
+		return port.ErrUninstallInProgress
 	}
 	defer unlockL2()
 
@@ -110,16 +124,12 @@ func (s *CatalogStore) Save(cat domainpricing.Catalog) error {
 	}
 	defer unlock()
 
-	encoded, err := json.Marshal(cat)
-	if err != nil {
-		return err
-	}
 	if err := writeAtomicFile0600(p, encoded); err != nil {
 		return err
 	}
 
 	s.mu.Lock()
-	if fi, sErr := os.Stat(p); sErr == nil {
+	if fi, sErr := os.Lstat(p); sErr == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsRegular() {
 		s.memMod = fi.ModTime().UnixNano()
 		s.memSize = fi.Size()
 		s.memCat = cloneCatalog(cat)

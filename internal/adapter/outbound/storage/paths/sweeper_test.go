@@ -594,3 +594,110 @@ func TestReviewFixSweepOrphansIncompleteDomainsOnNonDirBinAndBucket(t *testing.T
 		t.Fatalf("regular file at buckets/transcript expected IncompleteDomains > 0, got %+v", repBucketFile)
 	}
 }
+
+func TestSweeperSkipsProtectedUpdateStageAndIncrementsIncompleteDomainsOnCorruptOrOversizedState(t *testing.T) {
+	now := time.Now()
+	stale1h := now.Add(-1 * time.Hour)
+	deadPID := spawnAndWaitDeadPID(t)
+
+	setupStage := func(t *testing.T) (cacheDir, dataDir, deadStage string) {
+		t.Helper()
+		root := t.TempDir()
+		cacheDir = filepath.Join(root, "cache")
+		dataDir = filepath.Join(root, "data")
+		stageDir := filepath.Join(cacheDir, "update-stage")
+		syncDir := filepath.Join(cacheDir, "sync-state")
+		for _, d := range []string{stageDir, syncDir, dataDir} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		deadStage = filepath.Join(stageDir, fmt.Sprintf(".stage-%d-%d-11223344.bin", deadPID, stale1h.Unix()))
+		if err := os.WriteFile(deadStage, []byte("staged"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(deadStage, stale1h, stale1h); err != nil {
+			t.Fatal(err)
+		}
+		return cacheDir, dataDir, deadStage
+	}
+
+	makeOversizedJSON := func(prefix string) []byte {
+		b := make([]byte, int(MaxStateFileBytes)+1)
+		copy(b, prefix)
+		for i := len(prefix); i < len(b); i++ {
+			b[i] = ' '
+		}
+		return b
+	}
+
+	for _, kind := range []string{"corrupt", "oversized"} {
+		t.Run("update_json_"+kind, func(t *testing.T) {
+			cacheDir, dataDir, deadStage := setupStage(t)
+			updPath := filepath.Join(cacheDir, "sync-state", "update.json")
+			if kind == "corrupt" {
+				if err := os.WriteFile(updPath, []byte("{corrupt"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.WriteFile(updPath, makeOversizedJSON(`{"schemaVersion":1}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if _, err := loadActivePendingAttemptStageFiles(cacheDir, now.Unix()); err == nil {
+				t.Fatalf("loadActivePendingAttemptStageFiles(%s) returned nil error", kind)
+			}
+
+			rep := SweepOrphans(SweepDirs{CacheDir: cacheDir, DataDir: dataDir}, now)
+			if rep.IncompleteDomains <= 0 {
+				t.Fatalf("update.json %s expected IncompleteDomains > 0, got %+v", kind, rep)
+			}
+			if _, err := os.Lstat(deadStage); err != nil {
+				t.Fatalf("update.json %s deleted update-stage file %s: %v", kind, deadStage, err)
+			}
+		})
+
+		t.Run("uninstall_journal_"+kind, func(t *testing.T) {
+			cacheDir, dataDir, deadStage := setupStage(t)
+			jPath := filepath.Join(dataDir, uninstallJournalFile)
+			if kind == "corrupt" {
+				if err := os.WriteFile(jPath, []byte("{corrupt"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.WriteFile(jPath, makeOversizedJSON(`{"schemaVersion":1,"steps":[]}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if _, err := loadActiveJournalReceipts(dataDir); err == nil {
+				t.Fatalf("loadActiveJournalReceipts(%s) returned nil error", kind)
+			}
+
+			rep := SweepOrphans(SweepDirs{CacheDir: cacheDir, DataDir: dataDir}, now)
+			if rep.IncompleteDomains <= 0 {
+				t.Fatalf("uninstall-journal.json %s expected IncompleteDomains > 0, got %+v", kind, rep)
+			}
+			if _, err := os.Lstat(deadStage); err != nil {
+				t.Fatalf("uninstall-journal.json %s deleted update-stage file %s: %v", kind, deadStage, err)
+			}
+		})
+	}
+
+	t.Run("data_domain_lock_held_skips_update_stage_and_increments_incomplete", func(t *testing.T) {
+		cacheDir, dataDir, deadStage := setupStage(t)
+		uL1a, acq, err := TryAcquireFileLock(filepath.Join(dataDir, "lifecycle-data.flock"))
+		if err != nil || !acq {
+			t.Fatalf("hold L1a EX: %v", err)
+		}
+		rep := SweepOrphans(SweepDirs{CacheDir: cacheDir, DataDir: dataDir}, now)
+		uL1a()
+		if rep.IncompleteDomains <= 0 {
+			t.Fatalf("L1a held expected IncompleteDomains > 0, got %+v", rep)
+		}
+		if _, err := os.Lstat(deadStage); err != nil {
+			t.Fatalf("L1a held deleted update-stage file %s: %v", deadStage, err)
+		}
+	})
+}

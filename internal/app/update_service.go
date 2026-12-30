@@ -331,7 +331,14 @@ func (s *UpdateService) Update(ctx context.Context, req port.UpdateRequest) (por
 	defer releaseStage1()
 
 	nowUnix := s.nowFn().Unix()
-	state, _ := s.stateStore.LoadState()
+	state, _, loadStateErr := s.stateStore.LoadStateChecked()
+	if loadStateErr != nil {
+		rep := baseReport()
+		rep.Action = "failed"
+		rep.Reason = "state_read_failed"
+		rep.Error = loadStateErr.Error()
+		return RedactUpdateReport(rep), 1, loadStateErr
+	}
 	state.SchemaVersion = 1
 	state.CurrentVersion = s.version
 
@@ -368,7 +375,13 @@ func (s *UpdateService) Update(ctx context.Context, req port.UpdateRequest) (por
 			state.LastAction = "skipped"
 			state.LastReason = "disabled"
 			state.LastError = ""
-			_ = s.stateStore.SaveState(state)
+			if saveErr := s.stateStore.SaveState(state); saveErr != nil {
+				rep := baseReport()
+				rep.Action = "failed"
+				rep.Reason = "state_save_failed"
+				rep.Error = saveErr.Error()
+				return RedactUpdateReport(rep), 1, saveErr
+			}
 			rep := baseReport()
 			rep.OK = true
 			rep.Action = "skipped"
@@ -397,7 +410,13 @@ func (s *UpdateService) Update(ctx context.Context, req port.UpdateRequest) (por
 		state.LastReason = reason
 		state.LastError = ""
 		state.PendingAttempt = nil
-		_ = s.stateStore.SaveState(state)
+		if saveErr := s.stateStore.SaveState(state); saveErr != nil {
+			rep := baseReport()
+			rep.Action = "failed"
+			rep.Reason = "state_save_failed"
+			rep.Error = saveErr.Error()
+			return RedactUpdateReport(rep), 1, saveErr
+		}
 		rep := baseReport()
 		rep.OK = true
 		rep.Action = "skipped"
@@ -453,7 +472,13 @@ func (s *UpdateService) Update(ctx context.Context, req port.UpdateRequest) (por
 		PID:           os.Getpid(),
 		CreatedAtUnix: nowUnix,
 	}
-	_ = s.stateStore.SaveState(state)
+	if saveErr := s.stateStore.SaveState(state); saveErr != nil {
+		rep := baseReport()
+		rep.Action = "failed"
+		rep.Reason = "state_save_failed"
+		rep.Error = saveErr.Error()
+		return RedactUpdateReport(rep), 1, saveErr
+	}
 
 	failStage1 := func(reason string, cause error, stagedPaths ...string) (port.UpdateReport, int, error) {
 		for _, p := range stagedPaths {
@@ -468,13 +493,16 @@ func (s *UpdateService) Update(ctx context.Context, req port.UpdateRequest) (por
 		state.LastReason = reason
 		state.LastError = cause.Error()
 		state.PendingAttempt = nil
-		_ = s.stateStore.SaveState(state)
+		retErr := cause
+		if saveErr := s.stateStore.SaveState(state); saveErr != nil {
+			retErr = errors.Join(cause, fmt.Errorf("save update state: %w", saveErr))
+		}
 		rep := baseReport()
 		rep.Action = "failed"
 		rep.Reason = reason
-		rep.Error = cause.Error()
+		rep.Error = retErr.Error()
 		rep.NextAllowedUnix = state.NextAllowedUnix
-		return RedactUpdateReport(rep), 1, cause
+		return RedactUpdateReport(rep), 1, retErr
 	}
 
 	tag, err := s.fetcher.ResolveLatestTag(stage1Ctx)
@@ -497,7 +525,13 @@ func (s *UpdateService) Update(ctx context.Context, req port.UpdateRequest) (por
 		state.LastReason = ""
 		state.LastError = ""
 		state.PendingAttempt = nil
-		_ = s.stateStore.SaveState(state)
+		if saveErr := s.stateStore.SaveState(state); saveErr != nil {
+			rep := baseReport()
+			rep.Action = "failed"
+			rep.Reason = "state_save_failed"
+			rep.Error = saveErr.Error()
+			return RedactUpdateReport(rep), 1, saveErr
+		}
 		rep := baseReport()
 		rep.OK = true
 		rep.Action = "up_to_date"
@@ -518,7 +552,13 @@ func (s *UpdateService) Update(ctx context.Context, req port.UpdateRequest) (por
 		state.LastReason = ""
 		state.LastError = ""
 		state.PendingAttempt = nil
-		_ = s.stateStore.SaveState(state)
+		if saveErr := s.stateStore.SaveState(state); saveErr != nil {
+			rep := baseReport()
+			rep.Action = "failed"
+			rep.Reason = "state_save_failed"
+			rep.Error = saveErr.Error()
+			return RedactUpdateReport(rep), 1, saveErr
+		}
 		rep := baseReport()
 		rep.OK = true
 		rep.Action = "update_available"
@@ -546,35 +586,48 @@ func (s *UpdateService) Update(ctx context.Context, req port.UpdateRequest) (por
 		return failStage1("internal_error", err)
 	}
 	stagedArchivePath := filepath.Join(s.stateStore.StageDir(), fmt.Sprintf(".stage-%d-%d-%s.arc", os.Getpid(), nowUnix, r8))
-	renewLease := func() {
+	renewLease := func() error {
 		tNow := s.nowFn().Unix()
 		state.NextAllowedUnix = tNow + inFlightLeaseSec
 		if state.PendingAttempt != nil {
 			state.PendingAttempt.CreatedAtUnix = tNow
 		}
-		_ = s.stateStore.SaveState(state)
+		return s.stateStore.SaveState(state)
 	}
 
 	state.PendingAttempt.TargetVersion = latestVer
 	state.PendingAttempt.StagedArchivePath = stagedArchivePath
 	state.PendingAttempt.ExpectedBinSHA256 = expectedBinSHA
-	renewLease()
+	if err := renewLease(); err != nil {
+		return failStage1("state_save_failed", err)
+	}
 
 	mirrors, mirrorFirst := resolveMirrorsFromEnv(req.Env)
+	var mirrorLeaseErr error
 	dlSource, _, err := s.fetcher.DownloadArchive(stage1Ctx, port.ArchiveDownloadRequest{
-		Tag:             tag,
-		Version:         latestVer,
-		GOOS:            goos,
-		GOARCH:          goarch,
-		AssetName:       arcAsset,
-		ExpectedSHA256:  expectedArcSHA,
-		Mirrors:         mirrors,
-		MirrorFirst:     mirrorFirst,
-		DstPath:         stagedArchivePath,
-		OnMirrorAttempt: renewLease,
+		Tag:            tag,
+		Version:        latestVer,
+		GOOS:           goos,
+		GOARCH:         goarch,
+		AssetName:      arcAsset,
+		ExpectedSHA256: expectedArcSHA,
+		Mirrors:        mirrors,
+		MirrorFirst:    mirrorFirst,
+		DstPath:        stagedArchivePath,
+		OnMirrorAttempt: func() error {
+			if lErr := renewLease(); lErr != nil {
+				mirrorLeaseErr = lErr
+				return lErr
+			}
+			return nil
+		},
 	})
 	if err != nil {
-		return failStage1("download_failed", err, stagedArchivePath)
+		reason := "download_failed"
+		if mirrorLeaseErr != nil {
+			reason = "state_save_failed"
+		}
+		return failStage1(reason, err, stagedArchivePath)
 	}
 
 	stagedBinPath, err := s.verifier.ExtractAndVerify(stage1Ctx, port.ArchiveVerifyRequest{
@@ -589,7 +642,9 @@ func (s *UpdateService) Update(ctx context.Context, req port.UpdateRequest) (por
 	}
 
 	state.PendingAttempt.StagedBinPath = stagedBinPath
-	renewLease()
+	if err := renewLease(); err != nil {
+		return failStage1("state_save_failed", err, stagedArchivePath, stagedBinPath)
+	}
 
 	// CRITICAL: Release Stage 1 locks BEFORE Stage 2 acquires all 5 locks strictly in two-tier ascending order!
 	releaseStage1()
@@ -607,7 +662,10 @@ func (s *UpdateService) Update(ctx context.Context, req port.UpdateRequest) (por
 			return s.stateStore.AcquireLockWithWait(ctx, stage2LockWait)
 		},
 		VerifyAttempt: func() (bool, error) {
-			cur, ok := s.stateStore.LoadState()
+			cur, ok, loadErr := s.stateStore.LoadStateChecked()
+			if loadErr != nil {
+				return false, loadErr
+			}
 			if !ok || cur.PendingAttempt == nil {
 				return false, nil
 			}
@@ -620,7 +678,10 @@ func (s *UpdateService) Update(ctx context.Context, req port.UpdateRequest) (por
 		OnCommitted: func() error {
 			cNow := s.nowFn().Unix()
 			committedNextAllowed = cNow + intervalSec
-			cur, _ := s.stateStore.LoadState()
+			cur, _, loadErr := s.stateStore.LoadStateChecked()
+			if loadErr != nil {
+				return fmt.Errorf("read update state after commit: %w", loadErr)
+			}
 			cur.SchemaVersion = 1
 			cur.LastCheckUnix = cNow
 			cur.LastAttemptUnix = cNow
@@ -710,7 +771,9 @@ func (s *UpdateService) Update(ctx context.Context, req port.UpdateRequest) (por
 		}
 	}
 	if len(postWarnings) > 0 && s.stateStore != nil {
-		s.persistPostApplyWarnings(postWarnings)
+		if wErr := s.persistPostApplyWarnings(postWarnings); wErr != nil {
+			postCommitWarnings = append(postCommitWarnings, "post_apply_warnings_save: "+wErr.Error())
+		}
 	}
 
 	rep := baseReport()
@@ -727,20 +790,26 @@ func (s *UpdateService) Update(ctx context.Context, req port.UpdateRequest) (por
 	return RedactUpdateReport(rep), 0, nil
 }
 
-func (s *UpdateService) persistPostApplyWarnings(warnings []string) {
+func (s *UpdateService) persistPostApplyWarnings(warnings []string) error {
 	warnCtx, cancel := context.WithTimeout(context.Background(), earlyCleanupTimeout)
 	defer cancel()
 	unlock, acq, err := s.stateStore.AcquireLockWithWait(warnCtx, earlyCleanupTimeout)
-	if err != nil || !acq || unlock == nil {
-		return
+	if err != nil {
+		return err
+	}
+	if !acq || unlock == nil {
+		return errors.New("update lock busy while persisting post-apply warnings")
 	}
 	defer unlock()
-	cur, ok := s.stateStore.LoadState()
+	cur, ok, loadErr := s.stateStore.LoadStateChecked()
+	if loadErr != nil {
+		return loadErr
+	}
 	if !ok {
 		cur = port.UpdateState{SchemaVersion: 1, CurrentVersion: s.version}
 	}
 	cur.PostApplyWarnings = redactStringSliceText(warnings)
-	_ = s.stateStore.SaveState(cur)
+	return s.stateStore.SaveState(cur)
 }
 
 func (s *UpdateService) cleanupEarlyStage2Failure(
@@ -769,9 +838,9 @@ func (s *UpdateService) cleanupEarlyStage2Failure(
 	}
 	defer unlock()
 
-	cur, ok := s.stateStore.LoadState()
-	if !ok || cur.PendingAttempt == nil || cur.PendingAttempt.AttemptID != attemptID {
-		// Another newer attempt superseded our pendingAttempt -> do NOT touch its state or staged files!
+	cur, ok, loadErr := s.stateStore.LoadStateChecked()
+	if loadErr != nil || !ok || cur.PendingAttempt == nil || cur.PendingAttempt.AttemptID != attemptID {
+		// Corrupt state or newer attempt superseded our pendingAttempt -> do NOT overwrite state or touch staged files!
 		return
 	}
 
@@ -873,9 +942,23 @@ func (s *UpdateService) runForegroundCheck(ctx context.Context, rep port.UpdateR
 			rep.Error = lockErr.Error()
 			return RedactUpdateReport(rep), 1, lockErr
 		}
-		if lockErr == nil && acq && unlock != nil {
+		if lockErr != nil {
+			rep.OK = false
+			rep.Action = "failed"
+			rep.Reason = "lock_error"
+			rep.Error = lockErr.Error()
+			return RedactUpdateReport(rep), 1, lockErr
+		}
+		if acq && unlock != nil {
 			defer unlock()
-			cur, _ := s.stateStore.LoadState()
+			cur, _, loadErr := s.stateStore.LoadStateChecked()
+			if loadErr != nil {
+				rep.OK = false
+				rep.Action = "failed"
+				rep.Reason = "state_read_failed"
+				rep.Error = loadErr.Error()
+				return RedactUpdateReport(rep), 1, loadErr
+			}
 			cur.SchemaVersion = 1
 			cur.CurrentVersion = s.version
 			cur.LatestVersion = latestVer
@@ -887,7 +970,13 @@ func (s *UpdateService) runForegroundCheck(ctx context.Context, rep port.UpdateR
 			cur.LastAction = action
 			cur.LastReason = reason
 			cur.LastError = ""
-			_ = s.stateStore.SaveState(cur)
+			if saveErr := s.stateStore.SaveState(cur); saveErr != nil {
+				rep.OK = false
+				rep.Action = "failed"
+				rep.Reason = "state_save_failed"
+				rep.Error = saveErr.Error()
+				return RedactUpdateReport(rep), 1, saveErr
+			}
 		}
 	}
 	return RedactUpdateReport(rep), 0, nil

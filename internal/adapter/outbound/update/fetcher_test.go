@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -209,7 +210,7 @@ func TestHTTPFetcher_StrictAllowlistChecksumsConflictMirrorFallbackAndLeaseHook(
 			},
 			MirrorFirst:     true,
 			DstPath:         dst,
-			OnMirrorAttempt: func() { leaseHooks.Add(1) },
+			OnMirrorAttempt: func() error { leaseHooks.Add(1); return nil },
 		})
 		if err != nil {
 			t.Fatalf("DownloadArchive mirror fallback failed: %v", err)
@@ -240,6 +241,64 @@ func TestHTTPFetcher_StrictAllowlistChecksumsConflictMirrorFallbackAndLeaseHook(
 			t.Fatalf("official-only download failed: src=%q sha=%q hits=%d err=%v", src2, gotSHA2, officialHits.Load(), err)
 		}
 	})
+}
+
+func TestUpdateStateAllWritePathsMirrorLeaseFailureAbortsDownload(t *testing.T) {
+	ctx := context.Background()
+	goodPayload := []byte("real-release-archive-bytes")
+	goodSHA := sha256HexBytes(goodPayload)
+	var m1Hits, m2Hits, officialHits atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/m1/"):
+			m1Hits.Add(1)
+			w.WriteHeader(http.StatusBadGateway)
+		case strings.HasPrefix(r.URL.Path, "/m2/"):
+			m2Hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(goodPayload)
+		default:
+			officialHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(goodPayload)
+		}
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	f := update.NewHTTPFetcher(
+		update.WithBaseURL(srv.URL),
+		update.WithAllowedHosts(u.Hostname()),
+		update.WithAllowHTTPForTest(true),
+	)
+
+	injectedLeaseErr := errors.New("lease renew save failed on mirror 2")
+	var attempts atomic.Int32
+	dst := filepath.Join(t.TempDir(), "stage.arc")
+	_, _, err := f.DownloadArchive(ctx, port.ArchiveDownloadRequest{
+		Tag:            "v2.0.3",
+		Version:        "2.0.3",
+		GOOS:           "darwin",
+		GOARCH:         "arm64",
+		AssetName:      "agent-hud-v2.0.3-darwin-arm64.tar.gz",
+		ExpectedSHA256: goodSHA,
+		Mirrors:        []string{srv.URL + "/m1", srv.URL + "/m2"},
+		MirrorFirst:    true,
+		DstPath:        dst,
+		OnMirrorAttempt: func() error {
+			if attempts.Add(1) == 2 {
+				return injectedLeaseErr
+			}
+			return nil
+		},
+	})
+	if !errors.Is(err, injectedLeaseErr) {
+		t.Fatalf("DownloadArchive err=%v, want injectedLeaseErr", err)
+	}
+	if m1Hits.Load() != 1 || m2Hits.Load() != 0 || officialHits.Load() != 0 {
+		t.Fatalf("expected abort before m2/official: m1=%d m2=%d official=%d", m1Hits.Load(), m2Hits.Load(), officialHits.Load())
+	}
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

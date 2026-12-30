@@ -2,6 +2,8 @@ package sync
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,26 +63,54 @@ func (s *StateStore) statePath(stateKey string) string {
 	return filepath.Join(s.dir(), paths.SanitizeKeyToken(stateKey)+".json")
 }
 
-// LoadState reads a persisted SyncState file without modifying disk.
-func (s *StateStore) LoadState(stateKey string) (port.SyncState, bool) {
-	if s == nil || s.cacheDir == "" || strings.TrimSpace(stateKey) == "" {
-		return port.SyncState{}, false
+func (s *StateStore) loadState(stateKey string, strict bool) (port.SyncState, bool, error) {
+	if s == nil || strings.TrimSpace(s.cacheDir) == "" {
+		return port.SyncState{}, false, errors.New("sync state store cacheDir is empty")
 	}
-	raw, err := os.ReadFile(s.statePath(stateKey))
+	if strings.TrimSpace(stateKey) == "" {
+		return port.SyncState{}, false, errors.New("sync state key is empty")
+	}
+	p := s.statePath(stateKey)
+	raw, err := paths.ReadBoundedRegularFile(p, paths.BoundedReadOptions{
+		MaxBytes:       paths.MaxStateFileBytes,
+		StrictSnapshot: strict,
+		RejectSymlink:  true,
+	})
 	if err != nil {
-		return port.SyncState{}, false
+		if errors.Is(err, os.ErrNotExist) {
+			return port.SyncState{}, false, nil
+		}
+		return port.SyncState{}, false, err
 	}
 	var st port.SyncState
 	if err := json.Unmarshal(raw, &st); err != nil {
+		return port.SyncState{}, false, fmt.Errorf("parse sync state %s: %w", p, err)
+	}
+	return st, true, nil
+}
+
+// LoadState reads a persisted SyncState file without modifying disk (read-only degraded path).
+func (s *StateStore) LoadState(stateKey string) (port.SyncState, bool) {
+	st, ok, err := s.loadState(stateKey, false)
+	if err != nil || !ok {
 		return port.SyncState{}, false
 	}
 	return st, true
 }
 
-// SaveState atomically writes a SyncState file with 0600 permissions.
+// LoadStateChecked strictly reads a persisted SyncState file, distinguishing absence (false, nil)
+// from I/O, symlink, size-limit, or JSON corruption errors.
+func (s *StateStore) LoadStateChecked(stateKey string) (port.SyncState, bool, error) {
+	return s.loadState(stateKey, true)
+}
+
+// SaveState atomically writes a SyncState file with 0600 permissions and a 1 MiB ceiling.
 func (s *StateStore) SaveState(stateKey string, state port.SyncState) error {
-	if s == nil || s.cacheDir == "" || strings.TrimSpace(stateKey) == "" {
-		return nil
+	if s == nil || strings.TrimSpace(s.cacheDir) == "" {
+		return errors.New("sync state store cacheDir is empty")
+	}
+	if strings.TrimSpace(stateKey) == "" {
+		return errors.New("sync state key is empty")
 	}
 	if state.SchemaVersion == 0 {
 		state.SchemaVersion = 1
@@ -89,7 +119,11 @@ func (s *StateStore) SaveState(stateKey string, state port.SyncState) error {
 	if err != nil {
 		return err
 	}
-	return writeSyncAtomic0600(s.statePath(stateKey), encoded)
+	p := s.statePath(stateKey)
+	if int64(len(encoded)) > paths.MaxStateFileBytes {
+		return fmt.Errorf("%w: %s (%d > %d)", paths.ErrFileTooLarge, p, len(encoded), paths.MaxStateFileBytes)
+	}
+	return writeSyncAtomic0600(p, encoded)
 }
 
 func writeSyncAtomic0600(path string, data []byte) error {

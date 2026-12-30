@@ -2,14 +2,18 @@ package cache_test
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/cache"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
 	"github.com/FlameMida/agent-hud/internal/domain/hud"
+	"github.com/FlameMida/agent-hud/internal/port"
 )
 
 func permuteIndices(n int) [][]int {
@@ -387,6 +391,109 @@ func TestQuotaV2BridgeExpirySixStepTTLAnd65OverflowAndLegacyV1(t *testing.T) {
 		wantPct := float64(10 + (workers-1)*5)
 		if !ok || len(got) != 1 || got[0].Ratio.UsedPct != wantPct {
 			t.Fatalf("expected deterministic winning %.1f%%, got ok=%v buckets=%+v", wantPct, ok, got)
+		}
+	})
+}
+
+func TestQuotaSnapshotCorruptOrOversizedV2DoesNotFallbackToV1OnSave(t *testing.T) {
+	now := time.Unix(1700000500, 0).UTC()
+	v1Raw, _ := json.Marshal(map[string]any{
+		"observedAtUnix": 1700000400,
+		"savedAtUnix":    1700000410,
+		"quotas": []hud.QuotaBucket{{
+			ID:          "5h",
+			Label:       "5h",
+			Ratio:       hud.MetricRatio{UsedPct: 45, HasPct: true},
+			ResetAtUnix: 1700003600,
+		}},
+	})
+	incoming := []hud.QuotaObservation{{
+		BucketID:       "5h",
+		Label:          "5h",
+		SourceKind:     hud.QuotaSourceAuthoritative,
+		ObservedAtUnix: now.Unix(),
+		SavedAtUnix:    now.Unix(),
+		ResetSource:    "absolute",
+		ResetAtUnix:    now.Unix() + 3600,
+		UsedPct:        60,
+		HasPct:         true,
+	}}
+
+	for _, kind := range []string{"corrupt", "oversized"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "quota-snapshot-provider-anthropic.json"), v1Raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			v2Path := filepath.Join(dir, "quota-snapshot-v2-provider-anthropic.json")
+			var badV2 []byte
+			if kind == "corrupt" {
+				badV2 = []byte("{corrupt-v2-json")
+			} else {
+				prefix := `{"schemaVersion":2,"savedAtUnix":1700000410,"buckets":{}}`
+				badV2 = append([]byte(prefix), make([]byte, int(paths.MaxStateFileBytes)-len(prefix)+1)...)
+				for i := len(prefix); i < len(badV2); i++ {
+					badV2[i] = ' '
+				}
+			}
+			if err := os.WriteFile(v2Path, badV2, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			store := cache.NewQuotaSnapshotStore(dir, 5*time.Minute)
+			// SaveArbitrated MUST fail and preserve badV2 byte-for-byte without seeding from V1!
+			if _, err := store.SaveArbitrated("provider-anthropic", incoming, now); err == nil {
+				t.Fatalf("SaveArbitrated on %s V2 succeeded, want error", kind)
+			} else if kind == "oversized" && !errors.Is(err, paths.ErrFileTooLarge) {
+				t.Fatalf("SaveArbitrated on oversized V2 err=%v, want paths.ErrFileTooLarge", err)
+			}
+			gotV2, err := os.ReadFile(v2Path)
+			if err != nil || string(gotV2) != string(badV2) {
+				t.Fatalf("SaveArbitrated overwrote %s V2 file", kind)
+			}
+
+			// Read-only LoadFresh continues to degrade cleanly to V1.
+			gotFresh, ok := store.LoadFresh("provider-anthropic", now)
+			if !ok || len(gotFresh) != 1 || gotFresh[0].Ratio.UsedPct != 45 {
+				t.Fatalf("read-only LoadFresh expected V1 degradation (45%%), got ok=%v buckets=%+v", ok, gotFresh)
+			}
+		})
+	}
+
+	t.Run("write_side_exceeding_1MiB_and_empty_dir_and_l2_ex_rejected", func(t *testing.T) {
+		if _, err := cache.NewQuotaSnapshotStore("", 5*time.Minute).SaveArbitrated("provider-anthropic", incoming, now); err == nil {
+			t.Fatalf("SaveArbitrated on empty cacheDir returned nil")
+		}
+
+		dir := t.TempDir()
+		store := cache.NewQuotaSnapshotStore(dir, 5*time.Minute)
+		hugeObs := []hud.QuotaObservation{{
+			BucketID:       "5h",
+			Label:          "5h",
+			SourceKind:     hud.QuotaSourceAuthoritative,
+			ObservedAtUnix: now.Unix(),
+			SavedAtUnix:    now.Unix(),
+			ResetSource:    "absolute",
+			ResetAtUnix:    now.Unix() + 3600,
+			UsedPct:        60,
+			HasPct:         true,
+			LeftText:       strings.Repeat("L", int(paths.MaxStateFileBytes)),
+		}}
+		if _, err := store.SaveArbitrated("provider-anthropic", hugeObs, now); !errors.Is(err, paths.ErrFileTooLarge) {
+			t.Fatalf("SaveArbitrated >1MiB err=%v, want paths.ErrFileTooLarge", err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "quota-snapshot-v2-provider-anthropic.json")); !os.IsNotExist(err) {
+			t.Fatalf("oversized quota file should not exist on disk: err=%v", err)
+		}
+
+		// L2 EX held -> returns port.ErrUninstallInProgress.
+		uL2, acq, err := paths.TryAcquireFileLock(paths.LifecycleCacheLockPath(dir))
+		if err != nil || !acq {
+			t.Fatalf("hold L2 EX: %v", err)
+		}
+		defer uL2()
+		if _, err := store.SaveArbitrated("provider-anthropic", incoming, now); !errors.Is(err, port.ErrUninstallInProgress) {
+			t.Fatalf("SaveArbitrated under L2 EX err=%v, want port.ErrUninstallInProgress", err)
 		}
 	})
 }

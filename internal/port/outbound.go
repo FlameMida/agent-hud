@@ -525,6 +525,7 @@ type SyncState struct {
 type SyncStateStore interface {
 	TryLock(lockName string) (unlock func(), acquired bool, err error)
 	LoadState(stateKey string) (SyncState, bool)
+	LoadStateChecked(stateKey string) (SyncState, bool, error)
 	SaveState(stateKey string, state SyncState) error
 }
 
@@ -956,7 +957,7 @@ type ArchiveDownloadRequest struct {
 	Mirrors         []string
 	MirrorFirst     bool
 	DstPath         string
-	OnMirrorAttempt func()
+	OnMirrorAttempt func() error
 }
 
 // ReleaseFetcher resolves official stable tags, fetches official checksums.txt, and downloads verified release archives.
@@ -999,6 +1000,7 @@ type UpdateStateStore interface {
 	TryLock() (unlock func(), acquired bool, err error)
 	AcquireLockWithWait(ctx context.Context, maxWait time.Duration) (unlock func(), acquired bool, err error)
 	LoadState() (UpdateState, bool)
+	LoadStateChecked() (UpdateState, bool, error)
 	SaveState(state UpdateState) error
 	IsPendingAttemptActive(att *PendingUpdateAttempt, nowUnix int64) bool
 	StageDir() string

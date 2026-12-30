@@ -120,7 +120,7 @@
 - 消费：`paths.ReadBoundedRegularFile`、`paths.ReadBoundedRegularFileInRoot`、`paths.BoundedReadOptions`、`paths.MaxConfigFileBytes`、`paths.MaxStateFileBytes`
 - 产出：`port.SyncStateStore.LoadStateChecked`、`port.UpdateStateStore.LoadStateChecked`、`port.ArchiveDownloadRequest.OnMirrorAttempt func() error`、`cache.QuotaSnapshotStore.loadV2OrSeedV1Checked`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `app/sync_service_test.go` & `sync/state_store_test.go`：
     - `TestSyncQuotaChecksAllWriteKeysSecondKeyFailureAndSaveArbitratedFailure`（覆盖：① 写前校验：当前读取键有效但其他待写入键 `quota-agy-last.json` 损坏/超 `1 MiB` 时全部原文件保持不变；② fetch 失败新 `res.ScopeKey` 损坏拒写；③ `SaveArbitrated` 因 V2 损坏返错时 `SyncService` 返 `failed` 不虚报 `updated`；④ 写中部分失败：第一键 `quota-agy-last.json` 原子落盘后注入第二键 `quota-<resolvedScope>.json` 写失败，断言返回 `failed`、停止写后续键，第一键保留已落盘新内容、第二键保留原有有效内容；⑤ 写侧超 `1 MiB` 被拒且成功写盘可回读）。
   - `app/update_service_test.go` & `update/state_store_test.go` & `update/fetcher_test.go`：
@@ -130,21 +130,21 @@
   - `paths/sweeper_test.go`：`TestSweeperSkipsProtectedUpdateStageAndIncrementsIncompleteDomainsOnCorruptOrOversizedState`（`update.json` 超 `1 MiB`/损坏时保留 `update-stage/` 可清理暂存文件并递增 `IncompleteDomains`；`uninstall-journal.json` 超 `1 MiB`/损坏时 `loadActiveJournalReceipts` 返错并递增 `IncompleteDomains`）。
   - `host/pi`、`host/claude`、`collector/workspace` 测试：`TestBoundedHostPiCompactionConfig`、`TestBoundedHostClaudeEffortConfig`、`TestBoundedWorkspaceConfig`（构造 `4 MiB + 1` 配置文件验证安全跳过不 OOM）。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/outbound/pricing ./internal/adapter/outbound/sync ./internal/adapter/outbound/update ./internal/adapter/outbound/storage/cache ./internal/adapter/outbound/storage/paths ./internal/adapter/outbound/host/pi ./internal/adapter/outbound/host/claude ./internal/adapter/outbound/collector/workspace ./internal/app -run "TestSyncQuotaChecksAllWriteKeys|TestUpdateStateAllWritePaths|TestQuotaSnapshotCorruptOrOversized|TestPricingCatalog4MiBSymmetric|TestSweeperSkipsProtected|TestBoundedHostPiCompactionConfig|TestBoundedHostClaudeEffortConfig|TestBoundedWorkspaceConfig"`
   预期：编译或断言失败。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 按 Spec 关键决策第 1 节完成 `port`、`pricing`、`sync`、`update`、`cache/quota_snapshot`、`paths/sweeper`、`app/{sync,update}_service` 及 3 处只读采集器修改。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：同步骤 2 测试命令 + `CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test -count=1 ./internal -run TestASTArchitectureBoundaries`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T02): enforce symmetric caps, multi-key sync checks, update all-path guards, and sweeper protection"`
 
-红转绿记录：[执行时填写]
+红转绿记录：先行红绿。红态：`pricing`/`cache`/`host/pi`/`host/claude`/`workspace` 均命中目标断言失败（其中 2,000 模型 13 字段真实定价样本实测 874,087 字节、距 4 MiB 余量 4.80×），`sync`/`update`/`paths`/`app` 因新签名 `LoadStateChecked`/`OnMirrorAttempt func() error`/双返回 `loadActive*` 编译失败；最小实现后 9 包 33/33 目标测试（`-race`）、`go vet ./...`、`TestASTArchitectureBoundaries` 全部通过。
 
 ---
 
@@ -328,7 +328,8 @@
 
 - **隔离工作区**：`/Users/maverick/workspace/agent-hud/.worktrees/plan/2026-12-30-02-lightweight-storage-and-ipc-hardening`
 - **特性分支**：`plan/2026-12-30-02-lightweight-storage-and-ipc-hardening`（起点 `07fe540`）
-- **偏差**：无
+- **偏差**：
+  - T02 小偏差（已获批契约对齐）：① `pricing/catalog_store_test.go:32` 原测试断言 L2 EX 锁下 `CatalogStore.Save` 静默返回 `nil`，按 Spec 与 T02 已获批契约更新为断言返回 `port.ErrUninstallInProgress`；② `internal/app/render_service.go:1931` 增补热路径过滤 `port.ErrUninstallInProgress`，确保 `QuotaSnapshotStore.SaveArbitrated` 对显式同步返 `ErrUninstallInProgress` 的同时保留热路径 0ms 降级不污染 daemon 持久化错误计数。
 - **任务外发现**：无
 - **Requirement 对账**：[全部任务完成后填写]
 - **交付方式**：[收尾询问门后填写]

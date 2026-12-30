@@ -1928,7 +1928,7 @@ func (s *RenderService) applyQuotaAccessMatrix(
 							return
 						}
 					}
-					if _, qErr := arbStore.SaveArbitrated(scopeKey, obsCopy, nowUTC); qErr != nil {
+					if _, qErr := arbStore.SaveArbitrated(scopeKey, obsCopy, nowUTC); qErr != nil && !errors.Is(qErr, port.ErrUninstallInProgress) {
 						s.recordPersistenceError("quota_snapshot.save_arbitrated", qErr)
 					}
 				}
