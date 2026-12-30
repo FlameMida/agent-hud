@@ -102,8 +102,8 @@
 |---|---|
 | `wireJSON` / `wireCodex` | `L1a (SH)` → `checkHostCanonicalCollisions` → `settings.lock` → `[agyHooks.lock]` → **`wire-state/<host>.json.lock`**（读验旧备份 → 写前容量校验 → 写备份 → 写配置 → `mergeWireStateUnlocked` → 失败回滚）→ 释放 `wire-state.lock` → `syncManagedSkillLocked`（`skill.lock` → `wire-state.lock`） |
 | `wirePi` | `L1a (SH)` → `checkHostCanonicalCollisions` → `settings.lock` → 若需内嵌包，**在叶锁外**复用既有内部 `ensureEmbeddedPiPackageLocked`（`pi_extract.go:61`，不重取 `L1a`，仅取/放 `pi-package.lock`）→ **`wire-state/pi.json.lock`**（重读验备份与 `settings.json` → 写前容量校验 → 写备份 → 写配置 → `mergeWireStateUnlocked` → 失败回滚）→ 释放 `wire-state/pi.json.lock` |
-| 普通 `unwireJSON` / `unwireCodex` | 先只读 `Lstat` 备份与 `wire-state`：两者皆不存在时**仅跳过 `wire-state.lock`（不建空 `wire-state/` 目录），仍须按 `L1a (SH)` → `settings.lock` → `[agyHooks.lock]` 检查并移除宿主实际存在的自有 `statusLine`/Claude hooks**（仅当备份、`wire-state` 与自有宿主条目全部不存在时才做无操作返回）；存在备份或 `wire-state` 时走 `L1a (SH)` → `settings.lock` → `[agyHooks.lock]` → **`wire-state/<host>.json.lock`**（锁内复验归属 → 恢复/写配置 → 删已消费备份）→ 释放 `wire-state.lock` → `removeManagedSkillLocked`（`skill.lock` → `wire-state.lock`）→ 若 `wire-state` 仍存在再取 `wire-state.lock` 核归属并 `removeWireStateUnlocked` |
-| 普通 `unwirePi` | `L1a (SH)` → `settings.lock` →（备份或 `wire-state` 存在时）`wire-state/pi.json.lock`（锁内复验归属 → 恢复/写 `settings.json` → 删备份与 `wire-state`；两者皆不存在时跳过 `wire-state.lock` 仍检查 `settings.json` 自有条目） |
+| 普通 `unwireJSON` / `unwireCodex` | 先按 `L1a (SH)` → `settings.lock` → `[agyHooks.lock]` 取得宿主锁，再在宿主锁内检查备份与 `wire-state` 存在性：① **两者皆不存在**：跳过 `wire-state.lock`（不建空 `wire-state/` 目录）且绝不消费后续出现的共享记录，仅检查并移除宿主实际存在的自有 `statusLine`/Claude hooks（若宿主亦无自有条目则无操作返回）；② **任一存在**：获取 **`wire-state/<host>.json.lock`**（锁内复验归属 → 恢复/写配置 → 删已消费备份）→ 释放 `wire-state.lock` → `removeManagedSkillLocked`（`skill.lock` → `wire-state.lock`）→ 若 `wire-state` 仍存在再取 `wire-state.lock` 核归属并 `removeWireStateUnlocked` |
+| 普通 `unwirePi` | 先按 `L1a (SH)` → `settings.lock` 取得宿主锁，再在宿主锁内检查备份与 `wire-state`：两者皆不存在时跳过 `wire-state.lock` 仅处理 `settings.json` 自有条目；任一存在时获取 `wire-state/pi.json.lock`（锁内复验归属 → 恢复/写 `settings.json` → 删备份与 `wire-state`） |
 | `EnsureHooksOnly`（`hooks_settings.go:381`） | `L1a (SH)` → `settings/hooks.lock` → **`wire-state/<host>.json.lock`**（先核验 `wire-state` 目标归属 → 写前容量校验 → 写宿主 hooks → `mergeWireStateUnlocked`） |
 | `EnsureManagedSkillOnly` / `EnsureManagedSkillForUpdate` | 普通 `EnsureManagedSkillOnly`：`L1a (SH)` → `settings.lock` → `[hooks.lock]` → `skill.lock` → `wire-state.lock`；`EnsureManagedSkillForUpdate`：`L1a (SH)` → `L1b (SH)` → `publishLock` → `settings.lock` → `[hooks.lock]` → `skill.lock` → `wire-state.lock`（Agy hooks 锁失败直接返错不继续；先核目标归属再消费 `SkillManaged`/`SkillOptOut`） |
 | `EnsureManagedPiPackageForUpdate` | `L1a (SH)` → `L1b (SH)` → `publishLock` → 在单一 `pi-package.lock` 临界区内完成候选恢复、重读活动版本、防降级仲裁与按需交换 |
@@ -155,10 +155,10 @@
 - **WHEN** 调用 `jsonc.Store.LoadEffective`、`SaveDraft` 或 `ApplyPatch`
 - **THEN** 无合法 undo 时返回 `ErrFileTooLarge` 且不解析前缀、不覆写原文件；有合法 undo 时返 `ErrConfigRecoveredFromUndo` 且错误链经 `errors.Is` 可检出 `ErrFileTooLarge`
 
-#### Scenario: 同步多写入键、更新全写入路径与配额状态超限或损坏时拒绝覆盖且不虚报成功
-- **GIVEN** 分别覆盖：① 读键有效但第二写入键 `quota-agy-last.json`（或 fetch 失败新 `res.ScopeKey` 键）损坏/超 `1 MiB`；② `SaveArbitrated` 因 V2 损坏返错；③ 多键写盘第二键写失败；④ `update.json` 超 `1 MiB`/损坏或 `OnMirrorAttempt` 续租写失败，以及 `persistPostApplyWarnings`/`runForegroundCheck` 遇损坏 `update.json`
+#### Scenario: 同步多写入键、更新全写入路径与配额状态超限或损坏时写前拒覆、写中部分失败返 failed 且不虚报成功
+- **GIVEN** 分别覆盖：① 写前校验失败：当前读取键有效但其他待写入键（如 `quota-agy-last.json` 或 fetch 失败新 `res.ScopeKey` 键）损坏/超 `1 MiB`；② `SaveArbitrated` 因 V2 损坏返错；③ 写中部分失败：第一键 `quota-agy-last.json` 成功原子落盘后，第二键 `quota-<resolvedScope>.json` 写入失败；④ `update.json` 超 `1 MiB`/损坏或 `OnMirrorAttempt` 续租写失败，以及 `persistPostApplyWarnings`/`runForegroundCheck` 遇损坏 `update.json`
 - **WHEN** 执行 `SyncService`、`UpdateService` 或 `QuotaSnapshotStore.SaveArbitrated`
-- **THEN** 写决策 fail-closed 拒覆既有状态，配额不回落 V1/空快照，`SyncService` 返 `failed` 不虚报 `updated`，`UpdateService` 提交前中止 Stage 1、提交后保留已提交二进制并记告警、`runForegroundCheck` 不以零值覆写原文件；只读 HUD 展示允许降级
+- **THEN** ①② 写前校验失败时相关状态文件全部保持原样不覆写，配额不回落 V1/空快照，`SyncService` 返 `failed` 不虚报 `updated`；③ 第 N 键写盘失败时服务返 `failed`、停止写入后续键，已成功落盘的第一键保持新内容（无跨文件回滚）、失败键保持原有有效内容；④ `UpdateService` 提交前中止 Stage 1、提交后保留已提交二进制并记告警、`runForegroundCheck` 不以零值覆写原文件；只读 HUD 展示允许降级
 
 #### Scenario: `sweeper` 保护清单读取失败时跳过对应清理并递增 `IncompleteDomains`
 - **GIVEN** `<CacheDir>/sync-state/update.json` 或 `<DataDir>/uninstall-journal.json` 超出 `1 MiB` 或损坏，且 `update-stage/` 存在可清理暂存文件
@@ -205,17 +205,17 @@
 加载与恢复 `<DataDir>/uninstall-journal.json` 时 SHALL 通过 `port.ValidateUninstallJournal` 共享 `port.BuildInitialUninstallJournalSteps` 校验顺序映射、必需 `daemon.shutdown` 步骤（`Plan` 与 `Apply` 一致）、从状态转移推导的全量合法状态（含保留检查点的 `blocked_by_prior_failure`）与字段/三元组归属约束，兼顾历史合法 V1 日志并确保 `SaveJournal` 写前 `<= 1 MiB`。
 
 #### Scenario: 合法三次恢复及 `skipped` 检查点日志全部放行而伪装、重排、缺失步骤或非法检查点日志在 `Plan` 与 `Apply` 均被拒绝
-- **GIVEN** 正向集（含连续恢复 `in_progress`+`BinaryDeleteAttempted`→`failed`→`blocked_by_prior_failure`→成功、以及 `in_progress`+`BinaryRemoved`→`resume skipped`→`finalize_failed`→`resume success`、单/部分/全宿主、各 purge 组合、有无 daemonCtrl、历史 V1 缺可选字段、已完成 daemon 留三元组）与负向集（超 `1 MiB` 日志与 `SaveJournal` 超限保旧日志、空步骤、重排 Phase B、`daemon.shutdown` 缺失/改名、非 binary 步骤带 binary 检查点、`BinaryRemoved && !BinaryDeleteAttempted`、半残锁存三元组）
-- **WHEN** 调用 `UninstallService.Plan` 或 `Apply(..., Resume: true)`
-- **THEN** 正向集全部通过（含第 3 次恢复成功）；负向集在 `Plan`（`plan.OK=false, err==nil`）与 `Apply(..., Resume: true)`（非 0 退出）一致拒绝执行、保留磁盘原样
+- **GIVEN** 正向集（含连续恢复 `in_progress`+`BinaryDeleteAttempted`→`failed`→`blocked_by_prior_failure`→成功、以及 `in_progress`+`BinaryRemoved`→`resume skipped`→`finalize_failed`→`resume success`、单/部分/全宿主、各 purge 组合、有无 daemonCtrl、历史 V1 缺可选字段、已完成 daemon 留三元组）与磁盘恢复负向集（磁盘已有超 `1 MiB` 日志、空步骤、重排 Phase B、`daemon.shutdown` 缺失/改名、非 binary 步骤带 binary 检查点、`BinaryRemoved && !BinaryDeleteAttempted`、半残锁存三元组）
+- **WHEN** 调用 `UninstallService.Plan` 或 `Apply(..., Resume: true)`（另独立执行 `SaveJournal` 写入超 `1 MiB` 日志测试）
+- **THEN** 正向集全部通过（含第 3 次恢复成功）；磁盘恢复负向集在 `Plan`（`plan.OK=false, err==nil`）与 `Apply(..., Resume: true)`（非 0 退出）一致拒绝执行、保留磁盘原样；独立 `SaveJournal` 超限写入返回 `ErrFileTooLarge`、保留磁盘原有有效日志字节不变，且该保留的旧有效日志仍可正常加载与恢复
 
 ### Requirement: Pi 内嵌包交换中断歧义拒绝与共享清理器有界错误分类
 `EnsureEmbeddedPiPackage` 与 `EnsureManagedPiPackageForUpdate` SHALL 共用 `.prev*` 候选扫描与 7 态恢复矩阵（含单一合法旧版本自洽恢复与恢复后防降级仲裁、激活+回滚双错上报），且 `paths.CleanManifestOwnedDirDetailed` 与 `cleanupPrevPiPackageDir` SHALL 经 `os.Root` 有界严格读取区分未列用户文件、确认摘要失配文件与读取/超限失败，绝不对校验失败项执行兜底删除。
 
-#### Scenario: Pi 多候选拒绝、单旧/高版本防降级自洽恢复及共享清理器读错不误删
-- **GIVEN** 分别构造：① 活动目录缺失且同时存在 `pi-package.prev` 与 `pi-package.prev-1700000000`；② 活动目录缺失且仅存在合法旧版本（及高于目标版本的合法新版本）自洽 `pi-package.prev-1700000000`；③ 唯一候选缺失 `.manifest.json`；④ 激活与回滚重命名双失败；⑤ `CleanManifestOwnedDirDetailed` 遇到超 `1 MiB` manifest 或不可读/超 `4 MiB` 清单资产
-- **WHEN** 调用 `EnsureEmbeddedPiPackage`、`EnsureManagedPiPackageForUpdate` 或 `cleanupPrevPiPackageDir`
-- **THEN** ①③ 保留全部候选并给人工指引；② 旧版本恢复后再升级、高版本恢复后返 `newer_version_preserved` 不降级；④ 通过 `errors.Join` 同时返回激活错与回滚错；⑤ 返回明确错误且绝不删除读取失败项
+#### Scenario: Pi 多候选拒绝、单旧/高版本分入口恢复与防降级仲裁及共享清理器读错不误删
+- **GIVEN** 分别构造：① 活动目录缺失且同时存在 `pi-package.prev` 与 `pi-package.prev-1700000000`；② 活动目录缺失且仅存在合法旧版本（及高于目标版本的合法高版本）自洽 `pi-package.prev-1700000000`；③ 唯一候选缺失 `.manifest.json`；④ 激活与回滚重命名双失败；⑤ `CleanManifestOwnedDirDetailed` 遇到超 `1 MiB` manifest 或不可读/超 `4 MiB` 清单资产
+- **WHEN** 分别调用 `EnsureEmbeddedPiPackage`、`EnsureManagedPiPackageForUpdate` 或 `cleanupPrevPiPackageDir`
+- **THEN** ①③ 保留全部候选并给人工指引；② 唯一旧版本候选在两入口均恢复后再升级；唯一高版本候选在 `EnsureManagedPiPackageForUpdate`（`preserveNewer=true`）恢复后返 `PostApplyAction{Status: "skipped", Message: "newer_version_preserved"}` 不降级，而在 `EnsureEmbeddedPiPackage`（`preserveNewer=false`）恢复后对齐当前二进制内嵌包并返回 `updated=true`；④ 通过 `errors.Join` 同时返回激活错与回滚错；⑤ 返回明确错误且绝不删除读取失败项
 
 ## MODIFIED Requirements
 
