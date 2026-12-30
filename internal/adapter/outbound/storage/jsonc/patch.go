@@ -308,6 +308,10 @@ func (s *Store) ApplyPatch(req port.ConfigPatchRequest) (port.ConfigPatchResult,
 		return port.ConfigPatchResult{}, evalErr
 	}
 
+	if changed && int64(len(candidateBytes)) > paths.MaxConfigFileBytes {
+		return port.ConfigPatchResult{}, fmt.Errorf("%w: %s (%d > %d)", paths.ErrFileTooLarge, cfgPath, len(candidateBytes), paths.MaxConfigFileBytes)
+	}
+
 	effective, warnings, valErr := s.validateCandidateCrossScope(req, cfgPath, candidateBytes)
 	if valErr != nil {
 		return port.ConfigPatchResult{}, valErr
@@ -340,22 +344,7 @@ func (s *Store) ApplyPatch(req port.ConfigPatchRequest) (port.ConfigPatchResult,
 	}
 
 	if changed {
-		prevUndo, hadPrevUndo, _ := readFileOrEmpty(undoPath)
-		wroteUndo := false
-		if exists {
-			if err := s.writeFile(undoPath, origBytes); err != nil {
-				return port.ConfigPatchResult{}, fmt.Errorf("write undo backup: %w", err)
-			}
-			wroteUndo = true
-		}
-		if err := s.writeFile(cfgPath, candidateBytes); err != nil {
-			if wroteUndo {
-				if hadPrevUndo {
-					_ = writeFileAtomic(undoPath, prevUndo)
-				} else {
-					_ = os.Remove(undoPath)
-				}
-			}
+		if err := s.writeWithUndoRollback(cfgPath, undoPath, exists, origBytes, candidateBytes); err != nil {
 			return port.ConfigPatchResult{}, err
 		}
 		s.invalidateCache()

@@ -15,6 +15,7 @@ import (
 
 	"github.com/FlameMida/agent-hud/internal/adapter/inbound/cli"
 	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/jsonc"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
 	"github.com/FlameMida/agent-hud/internal/domain/config"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
@@ -697,4 +698,281 @@ func TestJSONCLegacyExplicitWideRowsProvenance(t *testing.T) {
 		t.Fatalf("default JSONC provenance = resolved:%v wide:%v narrow:%v, want true/false/false",
 			defProf.ProvenanceResolved, defProf.ExplicitWideRows, defProf.ExplicitNarrowRows)
 	}
+}
+
+func TestOversizedJSONCConfigRejectedWithoutTruncationAndPreservesValidUndoErrorChain(t *testing.T) {
+	const limit = paths.MaxConfigFileBytes
+	prefix := "{\"preset\":\"minimal\"}\n// "
+	oversized := []byte(prefix + strings.Repeat("a", int(limit)-len(prefix)+1))
+	if int64(len(oversized)) != limit+1 {
+		t.Fatalf("oversized len = %d, want %d", len(oversized), limit+1)
+	}
+
+	t.Run("no_valid_undo_rejects_reads_and_writes_without_overwriting", func(t *testing.T) {
+		cfgDir := t.TempDir()
+		cfgPath := filepath.Join(cfgDir, "config.jsonc")
+		if err := os.WriteFile(cfgPath, oversized, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		store := jsonc.NewStore(cfgDir)
+
+		if _, _, err := store.LoadEffective("", ""); !errors.Is(err, paths.ErrFileTooLarge) || errors.Is(err, port.ErrConfigRecoveredFromUndo) {
+			t.Fatalf("LoadEffective oversized without undo: err=%v, want ErrFileTooLarge without undo recovery", err)
+		}
+
+		draft, _ := config.PresetProfile("compact")
+		if _, err := store.SaveDraft(false, "", draft, draft, "", true); !errors.Is(err, paths.ErrFileTooLarge) {
+			t.Fatalf("SaveDraft(force=true) oversized: err=%v, want ErrFileTooLarge", err)
+		}
+		if _, err := store.ApplyPatch(port.ConfigPatchRequest{Set: map[string]string{"preset": "compact"}}); !errors.Is(err, paths.ErrFileTooLarge) {
+			t.Fatalf("ApplyPatch oversized: err=%v, want ErrFileTooLarge", err)
+		}
+		if _, err := store.RestoreCorruptFromUndo(time.Now()); !errors.Is(err, paths.ErrFileTooLarge) {
+			t.Fatalf("RestoreCorruptFromUndo oversized: err=%v, want ErrFileTooLarge", err)
+		}
+
+		fi, err := os.Stat(cfgPath)
+		if err != nil || fi.Size() != limit+1 {
+			t.Fatalf("oversized config.jsonc mutated: err=%v size=%d", err, fi.Size())
+		}
+	})
+
+	t.Run("valid_undo_recovers_with_wrapped_ErrFileTooLarge_and_oversized_undo_rejected_in_restore", func(t *testing.T) {
+		cfgDir := t.TempDir()
+		cfgPath := filepath.Join(cfgDir, "config.jsonc")
+		undoPath := filepath.Join(cfgDir, "config.undo.jsonc")
+		validUndo := []byte("{\"preset\":\"compact\"}\n")
+		if err := os.WriteFile(cfgPath, oversized, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(undoPath, validUndo, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		store := jsonc.NewStore(cfgDir)
+
+		prof, _, err := store.LoadEffective("", "")
+		if !errors.Is(err, port.ErrConfigRecoveredFromUndo) {
+			t.Fatalf("LoadEffective expected ErrConfigRecoveredFromUndo, got %v", err)
+		}
+		if !errors.Is(err, paths.ErrFileTooLarge) {
+			t.Fatalf("LoadEffective lost ErrFileTooLarge error chain: %v", err)
+		}
+		if prof.Preset != "compact" {
+			t.Fatalf("LoadEffective preset = %q, want compact from undo", prof.Preset)
+		}
+
+		// Small corrupt main config + oversized undo -> RestoreCorruptFromUndo rejects with ErrFileTooLarge.
+		corruptMain := []byte("{ broken\n")
+		if err := os.WriteFile(cfgPath, corruptMain, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(undoPath, oversized, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if backupPath, err := store.RestoreCorruptFromUndo(time.Now()); !errors.Is(err, paths.ErrFileTooLarge) || backupPath != "" {
+			t.Fatalf("RestoreCorruptFromUndo with oversized undo: backup=%q err=%v, want ErrFileTooLarge", backupPath, err)
+		}
+		gotMain, _ := os.ReadFile(cfgPath)
+		if !bytes.Equal(gotMain, corruptMain) {
+			t.Fatalf("corrupt config.jsonc mutated on oversized undo rejection")
+		}
+	})
+
+	t.Run("write_side_exceeding_4MiB_rejected_without_touching_main_or_undo", func(t *testing.T) {
+		cfgDir := t.TempDir()
+		cfgPath := filepath.Join(cfgDir, "config.jsonc")
+		undoPath := filepath.Join(cfgDir, "config.undo.jsonc")
+
+		// Build a valid JSONC file right below 4 MiB so adding a key pushes serialized output over 4 MiB.
+		baseBody := "{\n  \"preset\": \"full\"\n}\n// "
+		nearLimit := []byte(baseBody + strings.Repeat("x", int(limit)-len(baseBody)-2) + "\n")
+		if int64(len(nearLimit)) != limit-1 {
+			t.Fatalf("nearLimit len = %d, want %d", len(nearLimit), limit-1)
+		}
+		origUndo := []byte("{\"preset\":\"zen\"}\n")
+		if err := os.WriteFile(cfgPath, nearLimit, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(undoPath, origUndo, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		store := jsonc.NewStore(cfgDir)
+		if err := store.Set(false, "", map[string]string{"theme.name": "catppuccin-mocha"}); !errors.Is(err, paths.ErrFileTooLarge) {
+			t.Fatalf("Set exceeding 4 MiB: err=%v, want ErrFileTooLarge", err)
+		}
+		if _, err := store.ApplyPatch(port.ConfigPatchRequest{Set: map[string]string{"theme.name": "catppuccin-mocha"}}); !errors.Is(err, paths.ErrFileTooLarge) {
+			t.Fatalf("ApplyPatch exceeding 4 MiB: err=%v, want ErrFileTooLarge", err)
+		}
+		ed, err := store.LoadEditable(false, "")
+		if err != nil {
+			t.Fatalf("LoadEditable near limit: %v", err)
+		}
+		draft := config.CloneProfile(ed.Profile)
+		draft.Theme.Name = "catppuccin-mocha"
+		if _, err := store.SaveDraft(false, "", ed.Profile, draft, ed.RawSHA256, false); !errors.Is(err, paths.ErrFileTooLarge) {
+			t.Fatalf("SaveDraft exceeding 4 MiB: err=%v, want ErrFileTooLarge", err)
+		}
+
+		gotCfg, _ := os.ReadFile(cfgPath)
+		gotUndo, _ := os.ReadFile(undoPath)
+		if !bytes.Equal(gotCfg, nearLimit) {
+			t.Fatalf("config.jsonc mutated after oversized write rejection")
+		}
+		if !bytes.Equal(gotUndo, origUndo) {
+			t.Fatalf("config.undo.jsonc mutated after oversized write rejection")
+		}
+	})
+}
+
+func TestJSONCUndoReadErrorAndRollbackDeleteErrorPropagated(t *testing.T) {
+	t.Run("unreadable_or_oversized_existing_undo_aborts_global_and_project_writes", func(t *testing.T) {
+		for _, targetProject := range []bool{false, true} {
+			scopeName := "global"
+			if targetProject {
+				scopeName = "project"
+			}
+			for _, badUndoKind := range []string{"dir", "oversized"} {
+				t.Run(scopeName+"_"+badUndoKind, func(t *testing.T) {
+					cfgDir := t.TempDir()
+					wsDir := t.TempDir()
+					var cfgPath, undoPath string
+					if targetProject {
+						cfgPath = filepath.Join(wsDir, ".agent-hud.jsonc")
+						undoPath = filepath.Join(wsDir, ".agent-hud.undo.jsonc")
+					} else {
+						cfgPath = filepath.Join(cfgDir, "config.jsonc")
+						undoPath = filepath.Join(cfgDir, "config.undo.jsonc")
+					}
+
+					origCfg := []byte("{\n  \"preset\": \"full\"\n}\n")
+					if err := os.WriteFile(cfgPath, origCfg, 0o600); err != nil {
+						t.Fatal(err)
+					}
+					var wantErr error
+					if badUndoKind == "dir" {
+						if err := os.Mkdir(undoPath, 0o700); err != nil {
+							t.Fatal(err)
+						}
+						wantErr = paths.ErrNotRegularFile
+					} else {
+						big := []byte("{\"preset\":\"zen\"}" + strings.Repeat(" ", int(paths.MaxConfigFileBytes)))
+						if err := os.WriteFile(undoPath, big, 0o600); err != nil {
+							t.Fatal(err)
+						}
+						wantErr = paths.ErrFileTooLarge
+					}
+
+					store := jsonc.NewStore(cfgDir)
+					if err := store.Set(targetProject, wsDir, map[string]string{"preset": "compact"}); !errors.Is(err, wantErr) {
+						t.Fatalf("Set: err=%v, want %v", err, wantErr)
+					}
+					if _, err := store.ApplyPatch(port.ConfigPatchRequest{
+						Project: targetProject,
+						CWD:     wsDir,
+						Set:     map[string]string{"preset": "compact"},
+					}); !errors.Is(err, wantErr) {
+						t.Fatalf("ApplyPatch: err=%v, want %v", err, wantErr)
+					}
+					ed, err := store.LoadEditable(targetProject, wsDir)
+					if err != nil {
+						t.Fatalf("LoadEditable: %v", err)
+					}
+					draft := config.CloneProfile(ed.Profile)
+					draft.Preset = "compact"
+					if _, err := store.SaveDraft(targetProject, wsDir, ed.Profile, draft, ed.RawSHA256, false); !errors.Is(err, wantErr) {
+						t.Fatalf("SaveDraft: err=%v, want %v", err, wantErr)
+					}
+
+					gotCfg, _ := os.ReadFile(cfgPath)
+					if !bytes.Equal(gotCfg, origCfg) {
+						t.Fatalf("main config mutated despite bad undo")
+					}
+					if _, statErr := os.Lstat(undoPath); statErr != nil {
+						t.Fatalf("original undo entry deleted or lost: %v", statErr)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("first_time_create_skips_reading_stale_undo_directory", func(t *testing.T) {
+		for _, op := range []string{"Set", "SaveDraft", "ApplyPatch"} {
+			t.Run(op, func(t *testing.T) {
+				cfgDir := t.TempDir()
+				undoPath := filepath.Join(cfgDir, "config.undo.jsonc")
+				if err := os.Mkdir(undoPath, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				store := jsonc.NewStore(cfgDir)
+				switch op {
+				case "Set":
+					if err := store.Set(false, "", map[string]string{"preset": "compact"}); err != nil {
+						t.Fatalf("first-time Set failed due to old undo dir: %v", err)
+					}
+				case "SaveDraft":
+					draft, _ := config.PresetProfile("compact")
+					if _, err := store.SaveDraft(false, "", config.Profile{}, draft, "", false); err != nil {
+						t.Fatalf("first-time SaveDraft failed due to old undo dir: %v", err)
+					}
+				case "ApplyPatch":
+					if _, err := store.ApplyPatch(port.ConfigPatchRequest{Set: map[string]string{"preset": "compact"}}); err != nil {
+						t.Fatalf("first-time ApplyPatch failed due to old undo dir: %v", err)
+					}
+				}
+				fi, err := os.Stat(undoPath)
+				if err != nil || !fi.IsDir() {
+					t.Fatalf("stale undo dir disturbed on first-time create: err=%v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("main_write_failure_with_undo_remove_rollback_failure_returns_joined_error", func(t *testing.T) {
+		for _, op := range []string{"Set", "SaveDraft", "ApplyPatch"} {
+			t.Run(op, func(t *testing.T) {
+				cfgDir := t.TempDir()
+				cfgPath := filepath.Join(cfgDir, "config.jsonc")
+				undoPath := filepath.Join(cfgDir, "config.undo.jsonc")
+				if err := os.WriteFile(cfgPath, []byte("{\n  \"preset\": \"full\"\n}\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				store := jsonc.NewStore(cfgDir)
+				injectedMainErr := errors.New("simulated main config write error")
+
+				store.SetWriteFileHook(func(path string, _ []byte) error {
+					if path == cfgPath {
+						// Replace newly written undo file with a non-empty directory so os.Remove(undoPath) fails portably.
+						_ = os.Remove(undoPath)
+						_ = os.MkdirAll(filepath.Join(undoPath, "child"), 0o700)
+						return injectedMainErr
+					}
+					return nil
+				})
+
+				var err error
+				switch op {
+				case "Set":
+					err = store.Set(false, "", map[string]string{"preset": "compact"})
+				case "SaveDraft":
+					ed, lErr := store.LoadEditable(false, "")
+					if lErr != nil {
+						t.Fatal(lErr)
+					}
+					draft := config.CloneProfile(ed.Profile)
+					draft.Preset = "compact"
+					_, err = store.SaveDraft(false, "", ed.Profile, draft, ed.RawSHA256, false)
+				case "ApplyPatch":
+					_, err = store.ApplyPatch(port.ConfigPatchRequest{Set: map[string]string{"preset": "compact"}})
+				}
+
+				if !errors.Is(err, injectedMainErr) {
+					t.Fatalf("%s: expected error wrapping injectedMainErr, got %v", op, err)
+				}
+				if err == nil || !strings.Contains(err.Error(), "rollback") {
+					t.Fatalf("%s: expected joined rollback error in %v", op, err)
+				}
+			})
+		}
+	})
 }

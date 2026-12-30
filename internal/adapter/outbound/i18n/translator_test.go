@@ -596,3 +596,50 @@ func TestFiveLanguageCLICatalogKeyParityAndNonEmpty(t *testing.T) {
 		}
 	}
 }
+
+func TestCustomLocaleExceeding2MiBIgnoredWithoutOOM(t *testing.T) {
+	const limit = 2 << 20
+
+	customDir := t.TempDir()
+	// 1. Oversized (2 MiB + 1) override for an embedded locale (ja) starting with valid JSON prefix.
+	prefix := `{"hud.ctx":"OVERSIZED_JA_CTX"}`
+	oversized := prefix + strings.Repeat(" ", limit-len(prefix)+1)
+	if len(oversized) != limit+1 {
+		t.Fatalf("oversized len = %d, want %d", len(oversized), limit+1)
+	}
+	if err := os.WriteFile(filepath.Join(customDir, "ja.json"), []byte(oversized), 0o600); err != nil {
+		t.Fatalf("write oversized ja.json: %v", err)
+	}
+
+	// 2. Oversized (2 MiB + 1) custom-only locale (pt-BR) should fall back to built-in en.
+	ptPrefix := `{"hud.ctx":"OVERSIZED_PT_CTX"}`
+	ptOversized := ptPrefix + strings.Repeat(" ", limit-len(ptPrefix)+1)
+	if err := os.WriteFile(filepath.Join(customDir, "pt-BR.json"), []byte(ptOversized), 0o600); err != nil {
+		t.Fatalf("write oversized pt-BR.json: %v", err)
+	}
+
+	// 3. Exact 2 MiB custom locale (fr) must still load cleanly.
+	frPrefix := `{"hud.ctx":"EXACT_2MIB_FR_CTX"}`
+	frExact := frPrefix + strings.Repeat(" ", limit-len(frPrefix))
+	if len(frExact) != limit {
+		t.Fatalf("frExact len = %d, want %d", len(frExact), limit)
+	}
+	if err := os.WriteFile(filepath.Join(customDir, "fr.json"), []byte(frExact), 0o600); err != nil {
+		t.Fatalf("write exact fr.json: %v", err)
+	}
+
+	tr, err := i18n.NewEmbedTranslator(customDir)
+	if err != nil {
+		t.Fatalf("NewEmbedTranslator: %v", err)
+	}
+
+	if got := tr.Text("ja", "hud.ctx", nil); got == "OVERSIZED_JA_CTX" || got != "ctx" {
+		t.Fatalf("oversized ja.json was not ignored: got %q, want built-in \"ctx\"", got)
+	}
+	if got := tr.Text("pt-BR", "hud.ctx", nil); got == "OVERSIZED_PT_CTX" || got != "ctx" {
+		t.Fatalf("oversized pt-BR.json was not ignored: got %q, want built-in en \"ctx\"", got)
+	}
+	if got := tr.Text("fr", "hud.ctx", nil); got != "EXACT_2MIB_FR_CTX" {
+		t.Fatalf("exact 2 MiB fr.json failed to load: got %q, want EXACT_2MIB_FR_CTX", got)
+	}
+}

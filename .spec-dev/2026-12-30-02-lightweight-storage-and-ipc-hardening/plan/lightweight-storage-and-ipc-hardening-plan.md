@@ -74,28 +74,28 @@
 - 消费：无
 - 产出：`paths.MaxConfigFileBytes`、`paths.MaxLocaleFileBytes`、`paths.MaxStateFileBytes`、`paths.ErrFileTooLarge`、`paths.ErrNotRegularFile`、`paths.ErrFileChangedDuringRead`、`paths.ErrSymlinkRejected`、`paths.BoundedReadOptions`、`paths.ReadBoundedRegularFile`、`paths.ReadBoundedRegularFileInRoot`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `paths/bounded_read_test.go`：`TestReadBoundedRegularFileMatrixAndRoot`——覆盖：① 空文件且 `MaxBytes==0` 合法返空切片；② 精确等于 `MaxBytes`（`StrictSnapshot=true/false`）成功；③ `MaxBytes+1` 返 `nil, ErrFileTooLarge`；④ 目录返 `ErrNotRegularFile`；⑤ `RejectSymlink=true` 拒 symlink 返 `ErrSymlinkRejected` 而 `false` 允许合法指向普通文件 symlink；⑥ 不存在返 `os.ErrNotExist`；⑦ `ReadBoundedRegularFileInRoot` 同等表现；⑧ test hook 模拟短读、读取期增长跨上限（返 `ErrFileTooLarge`）、增长未跨上限（返 `ErrFileChangedDuringRead`）与哨兵读遇非 EOF 错。
   - `jsonc/store_test.go`：
     - `TestOversizedJSONCConfigRejectedWithoutTruncationAndPreservesValidUndoErrorChain`（对应 Scenario：合法 JSON 对象前缀 + 尾随空白/注释达 `4 MiB + 1`：① 无合法 `config.undo.jsonc` 时 `LoadEffective`/`SaveDraft`/`ApplyPatch`/`RestoreCorruptFromUndo` 返 `ErrFileTooLarge` 不覆写原文件；② 存在合法 `config.undo.jsonc` 时 `LoadEffective` 返 `ErrConfigRecoveredFromUndo` 且 `errors.Is(err, paths.ErrFileTooLarge)` 为 `true`；③ 双向写侧验证超 `4 MiB` 写入被拒）。
     - `TestJSONCUndoReadErrorAndRollbackDeleteErrorPropagated`（对应 Scenario：① `config.jsonc` + `config.undo.jsonc` 及项目级 `.agent-hud.jsonc` + `.agent-hud.undo.jsonc` 均存在且 undo 不可读/超限时 `SaveDraft`/`Set`/`ApplyPatch` 立即返错且不改主配置、不删原 undo；② `!exists` 首次建配置不因旧 undo 目录而误读；③ 无旧 undo 时主写失败且删除新 undo 失败时返 `errors.Join` 组合错）。
   - `i18n/translator_test.go`：`TestCustomLocaleExceeding2MiBIgnoredWithoutOOM`——构造 `2 MiB + 1` 自定义 locale，验证不解析截断前缀并回退内置词典。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/outbound/storage/paths ./internal/adapter/outbound/storage/jsonc ./internal/adapter/outbound/i18n -run "TestReadBoundedRegularFileMatrixAndRoot|TestOversizedJSONCConfigRejected|TestJSONCUndoReadErrorAndRollback|TestCustomLocaleExceeding2MiB"`
   预期：编译失败或断言失败。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 按 Spec 关键决策第 1 节实现 `paths/bounded_read.go`、`jsonc/{store,patch}.go` 与 `i18n/translator.go`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：同步骤 2 测试命令 + `CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test -count=1 ./internal -run TestASTArchitectureBoundaries`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T01): add bounded regular file readers, harden jsonc undo errors and i18n cap"`
 
-红转绿记录：[执行时填写]
+红转绿记录：先行红绿。红态：`paths`/`jsonc` 缺失 `ReadBoundedRegularFile`/`ErrFileTooLarge` 等新符号编译失败，`i18n` `TestCustomLocaleExceeding2MiBIgnoredWithoutOOM` 断言失败（`got "OVERSIZED_JA_CTX", want built-in "ctx"`）；最小实现后目标测试（`-race` 24/24 与 `CGO_ENABLED=0`）、`go vet ./...`、`TestASTArchitectureBoundaries` 全部通过。
 
 ---
 

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
 	"github.com/FlameMida/agent-hud/internal/domain/layout"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
@@ -57,16 +58,22 @@ type EmbedTranslator struct {
 	readFile      func(string) ([]byte, error)
 }
 
+func readBoundedCustomLocale(path string) ([]byte, error) {
+	return paths.ReadBoundedRegularFile(path, paths.BoundedReadOptions{
+		MaxBytes: paths.MaxLocaleFileBytes,
+	})
+}
+
 // NewEmbedTranslator creates a translator backed by embedded en/zh-CN/zh-TW/ja/ko catalogs
 // and overlays any *.json files found under customLocalesDir.
 func NewEmbedTranslator(customLocalesDir string) (*EmbedTranslator, error) {
-	return NewEmbedTranslatorWithReadFile(customLocalesDir, os.ReadFile)
+	return NewEmbedTranslatorWithReadFile(customLocalesDir, readBoundedCustomLocale)
 }
 
 // NewEmbedTranslatorWithReadFile creates a translator with a custom external pack reader (useful for tests).
 func NewEmbedTranslatorWithReadFile(customLocalesDir string, readFile func(string) ([]byte, error)) (*EmbedTranslator, error) {
 	if readFile == nil {
-		readFile = os.ReadFile
+		readFile = readBoundedCustomLocale
 	}
 	entries, err := fs.ReadDir(embeddedLocales, "locales")
 	if err != nil {

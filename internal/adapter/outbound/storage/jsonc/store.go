@@ -114,7 +114,10 @@ func readFingerprint(path string) readFileSnap {
 	if strings.TrimSpace(path) == "" {
 		return readFileSnap{}
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := paths.ReadBoundedRegularFile(path, paths.BoundedReadOptions{
+		MaxBytes:       paths.MaxConfigFileBytes,
+		StrictSnapshot: true,
+	})
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return readFileSnap{err: err}
@@ -342,7 +345,7 @@ func (s *Store) loadEffectiveFromSnaps(globalPath string, gSnap readFileSnap, un
 				if !isOverride {
 					if recProf, ok := tryLoadValidUndoSnap(base, undoPath, uSnap); ok {
 						effective = recProf
-						recoveryErr = fmt.Errorf("%w: %v", port.ErrConfigRecoveredFromUndo, origErr)
+						recoveryErr = fmt.Errorf("%w: %w", port.ErrConfigRecoveredFromUndo, origErr)
 					} else {
 						return base, nil, origErr
 					}
@@ -360,7 +363,7 @@ func (s *Store) loadEffectiveFromSnaps(globalPath string, gSnap readFileSnap, un
 				if !isOverride {
 					if recProf, ok := tryLoadValidUndoSnap(base, undoPath, uSnap); ok {
 						effective = recProf
-						recoveryErr = fmt.Errorf("%w: %v", port.ErrConfigRecoveredFromUndo, origErr)
+						recoveryErr = fmt.Errorf("%w: %w", port.ErrConfigRecoveredFromUndo, origErr)
 					} else {
 						return base, nil, origErr
 					}
@@ -381,7 +384,7 @@ func (s *Store) loadEffectiveFromSnaps(globalPath string, gSnap readFileSnap, un
 		if errors.Is(wSnap.err, os.ErrNotExist) {
 			return effective, nil, recoveryErr
 		}
-		return effective, nil, fmt.Errorf("%w: read workspace config %s: %v", port.ErrWorkspaceConfigInvalid, wsPath, wSnap.err)
+		return effective, nil, fmt.Errorf("%w: read workspace config %s: %w", port.ErrWorkspaceConfigInvalid, wsPath, wSnap.err)
 	}
 
 	wsProfile, hasCustomKey, pErr := parseProfileJSONC(wSnap.raw)
@@ -822,6 +825,9 @@ func (s *Store) acquireConfigLifecycleSharedLock() (func(), error) {
 }
 
 func (s *Store) writeFile(path string, data []byte) error {
+	if int64(len(data)) > paths.MaxConfigFileBytes {
+		return fmt.Errorf("%w: %s (%d > %d)", paths.ErrFileTooLarge, path, len(data), paths.MaxConfigFileBytes)
+	}
 	s.mu.Lock()
 	hook := s.writeFileHook
 	s.mu.Unlock()
@@ -989,7 +995,10 @@ func (s *Store) Undo(targetProject bool, cwd string) error {
 	}
 	defer unlock()
 
-	backup, err := os.ReadFile(undoPath)
+	backup, err := paths.ReadBoundedRegularFile(undoPath, paths.BoundedReadOptions{
+		MaxBytes:       paths.MaxConfigFileBytes,
+		StrictSnapshot: true,
+	})
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("%w at %s", port.ErrNoUndoBackup, undoPath)
@@ -1059,7 +1068,10 @@ func (s *Store) RestoreCorruptFromUndo(now time.Time) (string, error) {
 		}
 	}
 
-	undoRaw, err := os.ReadFile(undoPath)
+	undoRaw, err := paths.ReadBoundedRegularFile(undoPath, paths.BoundedReadOptions{
+		MaxBytes:       paths.MaxConfigFileBytes,
+		StrictSnapshot: true,
+	})
 	if err != nil {
 		return "", fmt.Errorf("no valid undo backup available at %s: %w", undoPath, err)
 	}
@@ -1298,9 +1310,21 @@ func (s *Store) acquireWriteLocks(targetProject bool, cfgPath string) (func(), e
 }
 
 func (s *Store) writeWithUndoRollback(cfgPath, undoPath string, exists bool, origBytes, newBytes []byte) error {
-	prevUndo, hadPrevUndo, _ := readFileOrEmpty(undoPath)
+	if int64(len(newBytes)) > paths.MaxConfigFileBytes {
+		return fmt.Errorf("%w: %s (%d > %d)", paths.ErrFileTooLarge, cfgPath, len(newBytes), paths.MaxConfigFileBytes)
+	}
+	if exists && int64(len(origBytes)) > paths.MaxConfigFileBytes {
+		return fmt.Errorf("%w: %s (%d > %d)", paths.ErrFileTooLarge, undoPath, len(origBytes), paths.MaxConfigFileBytes)
+	}
+	var prevUndo []byte
+	var hadPrevUndo bool
 	wroteUndo := false
 	if exists {
+		var uErr error
+		prevUndo, hadPrevUndo, uErr = readFileOrEmpty(undoPath)
+		if uErr != nil {
+			return fmt.Errorf("read undo backup %s: %w", undoPath, uErr)
+		}
 		if err := s.writeFile(undoPath, origBytes); err != nil {
 			return fmt.Errorf("write undo backup: %w", err)
 		}
@@ -1308,10 +1332,17 @@ func (s *Store) writeWithUndoRollback(cfgPath, undoPath string, exists bool, ori
 	}
 	if err := s.writeFile(cfgPath, newBytes); err != nil {
 		if wroteUndo {
+			var rbErr error
 			if hadPrevUndo {
-				_ = writeFileAtomic(undoPath, prevUndo)
+				rbErr = writeFileAtomic(undoPath, prevUndo)
 			} else {
-				_ = os.Remove(undoPath)
+				rbErr = os.Remove(undoPath)
+				if errors.Is(rbErr, os.ErrNotExist) {
+					rbErr = nil
+				}
+			}
+			if rbErr != nil {
+				return errors.Join(err, fmt.Errorf("rollback undo backup %s: %w", undoPath, rbErr))
 			}
 		}
 		return err
@@ -1449,7 +1480,10 @@ func splitJSONPointer(ptr string) []string {
 }
 
 func readFileOrEmpty(path string) ([]byte, bool, error) {
-	b, err := os.ReadFile(path)
+	b, err := paths.ReadBoundedRegularFile(path, paths.BoundedReadOptions{
+		MaxBytes:       paths.MaxConfigFileBytes,
+		StrictSnapshot: true,
+	})
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, false, nil
