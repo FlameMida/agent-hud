@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -847,4 +849,291 @@ func TestSharedEndpointStaleSocketNotAutoRemovedAcrossStartupShutdownAndWaitExit
 	if _, ok, err := inCtrl.InspectLastShutdownReceipt(oversizedReqID, ""); ok || !errors.Is(err, paths.ErrFileTooLarge) {
 		t.Fatalf("oversized receipt inspect = (ok=%v, err=%v), want false + ErrFileTooLarge", ok, err)
 	}
+}
+
+func TestRealBlockedLedgerPeriodicFlushFailsReceiptAndBlocksUninstallPhaseB(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket test runs on POSIX")
+	}
+	ctx := context.Background()
+	d := uncondShortTempDir(t)
+	cacheDir := filepath.Join(d, "c")
+	dataDir := filepath.Join(d, "d")
+	_ = os.MkdirAll(cacheDir, 0o700)
+	_ = os.MkdirAll(dataDir, 0o700)
+	sock := filepath.Join(cacheDir, "daemon.sock")
+
+	ledger := cache.NewCostLedger(cacheDir)
+	ledger.SetInMemoryHotPath(true)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enterOnce sync.Once
+	ledger.SetTestBeforeDiskWriteHook(func() {
+		enterOnce.Do(func() { close(entered) })
+		<-release
+	})
+	defer close(release)
+
+	if _, _, err := ledger.RecordAndSummarize("claude:s-block", 2.50, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+
+	stopPeriodic := ledger.StartPeriodicFlushBounded(ctx, 10*time.Millisecond)
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("periodic flush did not block inside testBeforeDiskWriteHook")
+	}
+
+	srv := daemon.NewServer(daemon.ServerConfig{
+		SocketPath:               sock,
+		CacheDir:                 cacheDir,
+		DataDir:                  dataDir,
+		IdleTimeout:              10 * time.Second,
+		Version:                  "2.0.0",
+		Ledger:                   ledger,
+		StopPeriodicFlushBounded: stopPeriodic,
+	})
+	srvDone := make(chan error, 1)
+	go func() { srvDone <- srv.Run(ctx) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if chk, _ := daemon.Probe(ctx, sock, 100*time.Millisecond); chk.Running {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	reqID := "1234567890abcdef1234567890abcdef"
+	ctrl := daemon.NewController(sock, cacheDir)
+	start := time.Now()
+	var latchedTarget port.DaemonTargetInfo
+	res, err := ctrl.Shutdown(ctx, reqID, func(info port.DaemonTargetInfo) error {
+		latchedTarget = info
+		return nil
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("ctrl.Shutdown err=%v", err)
+	}
+	if res.Action != "failed" || res.Reason != "daemon_flush_unverified" {
+		t.Fatalf("blocked ledger Shutdown = %+v, want failed/daemon_flush_unverified", res)
+	}
+
+	// Server must return promptly within explicit uninstall total budget (~1.5s, well under 3s).
+	select {
+	case runErr := <-srvDone:
+		if runErr != nil {
+			t.Fatalf("Server.Run returned unexpected error: %v", runErr)
+		}
+	case <-time.After(2500 * time.Millisecond):
+		t.Fatalf("Server.Run hung despite bounded periodic flush stop (elapsed=%v)", elapsed)
+	}
+
+	rec, ok, rErr := ctrl.InspectLastShutdownReceipt(reqID, latchedTarget.InstanceID)
+	if rErr != nil || !ok {
+		t.Fatalf("expected persisted failure receipt, ok=%v err=%v", ok, rErr)
+	}
+	if rec.OK || !rec.TimedOut {
+		t.Fatalf("expected receipt OK=false TimedOut=true, got %+v", rec)
+	}
+	hasPeriodicErr := false
+	for _, se := range rec.StageErrors {
+		if strings.Contains(se, "periodic_flush") {
+			hasPeriodicErr = true
+		}
+	}
+	if !hasPeriodicErr {
+		t.Fatalf("expected periodic_flush timeout recorded in receipt.StageErrors, got %v", rec.StageErrors)
+	}
+
+	// Verify a replacement daemon instance CANNOT clear the latched failure on --resume!
+	replSrv := daemon.NewServer(daemon.ServerConfig{
+		SocketPath:  sock,
+		CacheDir:    cacheDir,
+		DataDir:     dataDir,
+		IdleTimeout: 5 * time.Second,
+		Version:     "2.0.0",
+	})
+	replCtx, replCancel := context.WithCancel(ctx)
+	defer replCancel()
+	replDone := make(chan error, 1)
+	go func() { replDone <- replSrv.Run(replCtx) }()
+	defer func() { replCancel(); <-replDone }()
+
+	waitRepl := time.Now().Add(2 * time.Second)
+	for time.Now().Before(waitRepl) {
+		if chk, _ := daemon.Probe(ctx, sock, 100*time.Millisecond); chk.Running {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	retryRes, retryErr := ctrl.Shutdown(ctx, "fedcba0987654321fedcba0987654321", func(info port.DaemonTargetInfo) error {
+		if info.InstanceID != latchedTarget.InstanceID {
+			return fmt.Errorf("daemon_flush_unverified: replacement instance %s != latched %s", info.InstanceID, latchedTarget.InstanceID)
+		}
+		return nil
+	})
+	if retryErr == nil || retryRes.Action != "failed" {
+		t.Fatalf("replacement daemon instance MUST NOT clear latched failure, got res=%+v err=%v", retryRes, retryErr)
+	}
+}
+
+func TestLegacyStopPeriodicFlushCallbackBoundedAndReceiptWriteFailureBlocksUninstall(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket test runs on POSIX")
+	}
+	ctx := context.Background()
+
+	// Part A: Hanging legacy StopPeriodicFlush func() is bounded (never hangs forever) and produces OK=false TimedOut=true receipt.
+	t.Run("legacy_callback_bounded", func(t *testing.T) {
+		d := uncondShortTempDir(t)
+		cacheDir := filepath.Join(d, "c")
+		_ = os.MkdirAll(cacheDir, 0o700)
+		sock := filepath.Join(cacheDir, "daemon.sock")
+
+		hangCh := make(chan struct{})
+		defer close(hangCh)
+		var callCount atomic.Int32
+		srv := daemon.NewServer(daemon.ServerConfig{
+			SocketPath:  sock,
+			CacheDir:    cacheDir,
+			IdleTimeout: 10 * time.Second,
+			Version:     "2.0.0",
+			StopPeriodicFlush: func() {
+				callCount.Add(1)
+				<-hangCh
+			},
+		})
+		srvDone := make(chan error, 1)
+		go func() { srvDone <- srv.Run(ctx) }()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if chk, _ := daemon.Probe(ctx, sock, 100*time.Millisecond); chk.Running {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+
+		reqID := "abcdef1234567890"
+		ctrl := daemon.NewController(sock, cacheDir)
+		res, _ := ctrl.Shutdown(ctx, reqID, nil)
+		if res.Action != "failed" || res.Reason != "daemon_flush_unverified" {
+			t.Fatalf("hanging legacy StopPeriodicFlush Shutdown = %+v, want failed/daemon_flush_unverified", res)
+		}
+		select {
+		case err := <-srvDone:
+			if err != nil {
+				t.Fatalf("Server.Run returned unexpected error: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Server.Run hung forever on legacy StopPeriodicFlush callback")
+		}
+		if got := callCount.Load(); got != 1 {
+			t.Fatalf("legacy StopPeriodicFlush called %d times, want 1", got)
+		}
+		rec, ok, rErr := ctrl.InspectLastShutdownReceipt(reqID, "")
+		if rErr != nil || !ok || rec.OK || !rec.TimedOut {
+			t.Fatalf("expected OK=false TimedOut=true receipt, got ok=%v err=%v rec=%+v", ok, rErr, rec)
+		}
+	})
+
+	// Part B: Oversized (> 1 MiB) receipt write fails with ErrFileTooLarge, Server.Run surfaces error, and uninstall blocks!
+	t.Run("oversized_receipt_write_error_propagated_and_blocks_uninstall", func(t *testing.T) {
+		d := uncondShortTempDir(t)
+		cacheDir := filepath.Join(d, "c")
+		_ = os.MkdirAll(cacheDir, 0o700)
+		sock := filepath.Join(cacheDir, "daemon.sock")
+
+		tracker := app.NewPersistenceErrorTracker(64)
+		// Fill PersistenceErrors with > 1 MiB total payload so serialized receipt exceeds MaxStateFileBytes.
+		huge := strings.Repeat("E", 300*1024)
+		for i := 0; i < 4; i++ {
+			tracker.RecordPersistenceError(fmt.Sprintf("stage_%d", i), errors.New(huge))
+		}
+
+		srv := daemon.NewServer(daemon.ServerConfig{
+			SocketPath:        sock,
+			CacheDir:          cacheDir,
+			IdleTimeout:       10 * time.Second,
+			Version:           "2.0.0",
+			PersistenceErrors: tracker,
+		})
+		srvDone := make(chan error, 1)
+		go func() { srvDone <- srv.Run(ctx) }()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if chk, _ := daemon.Probe(ctx, sock, 100*time.Millisecond); chk.Running {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+
+		reqID := "0011223344556677"
+		ctrl := daemon.NewController(sock, cacheDir)
+		res, _ := ctrl.Shutdown(ctx, reqID, nil)
+		if res.Action != "failed" || res.Reason != "daemon_flush_unverified" {
+			t.Fatalf("oversized receipt Shutdown = %+v, want failed/daemon_flush_unverified", res)
+		}
+		select {
+		case runErr := <-srvDone:
+			if !errors.Is(runErr, paths.ErrFileTooLarge) {
+				t.Fatalf("Server.Run err = %v, want wrapped paths.ErrFileTooLarge", runErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Server.Run did not exit")
+		}
+	})
+
+	// Part C: Read-only cacheDir during receipt write -> Server.Run surfaces write error and uninstall blocks!
+	t.Run("readonly_dir_receipt_write_error_propagated", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("chmod 0500 does not block root")
+		}
+		d := uncondShortTempDir(t)
+		cacheDir := filepath.Join(d, "c")
+		_ = os.MkdirAll(cacheDir, 0o700)
+		sock := filepath.Join(cacheDir, "daemon.sock")
+
+		srv := daemon.NewServer(daemon.ServerConfig{
+			SocketPath:  sock,
+			CacheDir:    cacheDir,
+			IdleTimeout: 10 * time.Second,
+			Version:     "2.0.0",
+			CleanupSockHook: func() error {
+				// Make cacheDir read-only right before Step 5 writes receipt.
+				return os.Chmod(cacheDir, 0o500)
+			},
+		})
+		defer func() { _ = os.Chmod(cacheDir, 0o700) }()
+		srvDone := make(chan error, 1)
+		go func() { srvDone <- srv.Run(ctx) }()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if chk, _ := daemon.Probe(ctx, sock, 100*time.Millisecond); chk.Running {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+
+		reqID := "8899aabbccddeeff"
+		ctrl := daemon.NewController(sock, cacheDir)
+		res, _ := ctrl.Shutdown(ctx, reqID, nil)
+		if res.Action != "failed" || res.Reason != "daemon_flush_unverified" {
+			t.Fatalf("readonly receipt Shutdown = %+v, want failed/daemon_flush_unverified", res)
+		}
+		select {
+		case runErr := <-srvDone:
+			if runErr == nil {
+				t.Fatalf("Server.Run returned nil despite receipt write failure; want non-nil diagnostic error")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Server.Run did not exit")
+		}
+	})
 }

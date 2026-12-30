@@ -38,24 +38,25 @@ const (
 
 // ServerConfig configures the local companion IPC daemon.
 type ServerConfig struct {
-	SocketPath          string
-	SocketIsolated      *bool
-	CacheDir            string
-	DataDir             string
-	IdleTimeout         time.Duration
-	ShutdownDrainWait   time.Duration
-	Version             string
-	Render              port.RenderUseCase
-	Ledger              port.LedgerStore
-	CostState           port.CostStateStore
-	SWRFlusher          port.Flusher
-	QueueFlushers       []port.Flusher
-	PersistenceErrors   port.PersistenceErrorRecorder
-	StopPeriodicFlush   func()
-	CleanupSockHook     func() error
-	NowFn               func() time.Time
-	Env                 map[string]string
-	MaxConcurrentRender int
+	SocketPath               string
+	SocketIsolated           *bool
+	CacheDir                 string
+	DataDir                  string
+	IdleTimeout              time.Duration
+	ShutdownDrainWait        time.Duration
+	Version                  string
+	Render                   port.RenderUseCase
+	Ledger                   port.LedgerStore
+	CostState                port.CostStateStore
+	SWRFlusher               port.Flusher
+	QueueFlushers            []port.Flusher
+	PersistenceErrors        port.PersistenceErrorRecorder
+	StopPeriodicFlush        func()
+	StopPeriodicFlushBounded func(timeout time.Duration) error
+	CleanupSockHook          func() error
+	NowFn                    func() time.Time
+	Env                      map[string]string
+	MaxConcurrentRender      int
 }
 
 // Server serves concurrent NDJSON render/hello/ping requests over a local IPC socket or Windows Named Pipe.
@@ -304,16 +305,58 @@ func (s *Server) Run(ctx context.Context) error {
 		}(conn)
 	}
 
+	// Determine total teardown budget BEFORE Step 1 so periodic flush stop, connection drain,
+	// and shutdown coordinator all share one strict bounded budget.
+	s.stateMu.Lock()
+	reqID := s.shutdownRequestID
+	s.stateMu.Unlock()
+	normReqID := strings.ToLower(strings.TrimSpace(reqID))
+	totalBudget := app.DefaultShutdownBudget
+	if isValidShutdownRequestID(normReqID) {
+		// Explicit uninstall shutdown allows up to 1.5s bounded flush so 150ms+ drains do not race the queue cap.
+		totalBudget = 1500 * time.Millisecond
+	}
+	teardownStart := time.Now()
+
 	// Strict teardown order:
-	// 1. Stop and join periodic ledger flusher before collecting final persistence errors.
-	if s.cfg.StopPeriodicFlush != nil {
-		s.cfg.StopPeriodicFlush()
+	// 1. Stop and join periodic ledger flusher within a bounded slice of totalBudget.
+	periodicBudget := totalBudget / 3
+	if periodicBudget > 250*time.Millisecond {
+		periodicBudget = 250 * time.Millisecond
+	}
+	periodicFlushTimedOut := false
+	periodicFlushErr := ""
+	if s.cfg.StopPeriodicFlushBounded != nil {
+		if pErr := s.cfg.StopPeriodicFlushBounded(periodicBudget); pErr != nil {
+			periodicFlushTimedOut = true
+			periodicFlushErr = "periodic_flush: " + pErr.Error()
+		}
+	} else if s.cfg.StopPeriodicFlush != nil {
+		legacyDone := make(chan struct{})
+		go func() {
+			defer close(legacyDone)
+			s.cfg.StopPeriodicFlush()
+		}()
+		timer := time.NewTimer(periodicBudget)
+		select {
+		case <-legacyDone:
+			timer.Stop()
+		case <-timer.C:
+			periodicFlushTimedOut = true
+			periodicFlushErr = "periodic_flush: stop timed out"
+		}
 	}
 
-	// 2. Bounded graceful drain of in-flight connections.
+	// 2. Bounded graceful drain of in-flight connections constrained by remaining totalBudget.
 	drainWait := s.cfg.ShutdownDrainWait
 	if drainWait <= 0 {
 		drainWait = defaultShutdownDrainWait
+	}
+	if rem := totalBudget - time.Since(teardownStart); rem < drainWait {
+		if rem < 0 {
+			rem = 0
+		}
+		drainWait = rem
 	}
 	connDrainTimedOut := false
 	drainDone := make(chan struct{})
@@ -321,10 +364,20 @@ func (s *Server) Run(ctx context.Context) error {
 		connWG.Wait()
 		close(drainDone)
 	}()
-	select {
-	case <-drainDone:
-	case <-time.After(drainWait):
-		connDrainTimedOut = true
+	if drainWait <= 0 {
+		select {
+		case <-drainDone:
+		default:
+			connDrainTimedOut = true
+		}
+	} else {
+		drainTimer := time.NewTimer(drainWait)
+		select {
+		case <-drainDone:
+			drainTimer.Stop()
+		case <-drainTimer.C:
+			connDrainTimedOut = true
+		}
 	}
 
 	// 3. Bounded shutdown coordinator: SWR -> queues/snapshots -> CostLedger flush.
@@ -346,15 +399,25 @@ func (s *Server) Run(ctx context.Context) error {
 			return ledger.Flush(nowFn())
 		})
 	}
-	s.stateMu.Lock()
-	reqID := s.shutdownRequestID
-	s.stateMu.Unlock()
-	budget := app.DefaultShutdownBudget
-	if isValidShutdownRequestID(reqID) {
-		// Explicit uninstall shutdown allows up to 1.5s bounded flush so 150ms+ drains do not race the queue cap.
-		budget = 1500 * time.Millisecond
+	remaining := totalBudget - time.Since(teardownStart)
+	var sdReport app.ShutdownReport
+	if remaining <= 0 {
+		// Never pass <= 0 to RunShutdownCoordinatorWithResult, which would reset it to 450ms.
+		sdReport = app.ShutdownReport{
+			OK:       false,
+			TimedOut: true,
+			Errors:   []string{"shutdown coordinator budget exhausted"},
+		}
+	} else {
+		sdReport = app.RunShutdownCoordinatorWithResult(remaining, s.cfg.SWRFlusher, drainQueues, flushLedger, time.Now)
 	}
-	sdReport := app.RunShutdownCoordinatorWithResult(budget, s.cfg.SWRFlusher, drainQueues, flushLedger, time.Now)
+	if periodicFlushTimedOut {
+		sdReport.OK = false
+		sdReport.TimedOut = true
+		if periodicFlushErr != "" {
+			sdReport.Errors = append(sdReport.Errors, periodicFlushErr)
+		}
+	}
 
 	// 4. Clean up local socket endpoint and capture any non-ENOENT error.
 	cleanupErr := cleanupSock()
@@ -378,13 +441,12 @@ func (s *Server) Run(ctx context.Context) error {
 	if stageErrs == nil {
 		stageErrs = []string{}
 	}
-	normReqID := strings.ToLower(strings.TrimSpace(reqID))
 	receipt := port.DaemonShutdownReceipt{
 		InstanceID:        s.instanceID,
 		PID:               os.Getpid(),
 		RequestID:         normReqID,
-		OK:                sdReport.OK && !connDrainTimedOut && cleanupErrStr == "" && len(pErrs) == 0,
-		TimedOut:          sdReport.TimedOut,
+		OK:                !periodicFlushTimedOut && sdReport.OK && !connDrainTimedOut && cleanupErrStr == "" && len(pErrs) == 0,
+		TimedOut:          periodicFlushTimedOut || sdReport.TimedOut,
 		Panicked:          sdReport.Panicked,
 		ConnDrainTimedOut: connDrainTimedOut,
 		CleanupSockErr:    cleanupErrStr,
@@ -392,7 +454,9 @@ func (s *Server) Run(ctx context.Context) error {
 		PersistenceErrors: pErrs,
 		CompletedAtUnixMs: time.Now().UTC().UnixMilli(),
 	}
-	_ = writeShutdownReceiptAtomic(receiptPathForRequest(lockDir, normReqID), receipt)
+	if rErr := writeShutdownReceiptAtomic(receiptPathForRequest(lockDir, normReqID), receipt); rErr != nil {
+		return fmt.Errorf("write shutdown receipt: %w", rErr)
+	}
 	return nil
 }
 

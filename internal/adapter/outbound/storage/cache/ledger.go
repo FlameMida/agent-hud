@@ -23,6 +23,10 @@ const (
 	overflowSessionKey   = "_overflow"
 )
 
+// ErrPeriodicFlushStopTimeout indicates StartPeriodicFlushBounded's stop function did not observe
+// the background periodic flush goroutine exit within the caller's bounded timeout.
+var ErrPeriodicFlushStopTimeout = errors.New("periodic flush stop timed out")
+
 type pendingCommitEntry struct {
 	seq    uint64
 	commit port.LedgerOutboxCommit
@@ -660,6 +664,9 @@ func (l *CostLedger) flushReturningSummary(ctx context.Context, now time.Time, l
 
 	if hook != nil {
 		hook()
+		if ctx != nil && ctx.Err() != nil {
+			return 0, 0, ctx.Err()
+		}
 	}
 
 	// Phase 2: Acquire L2 shared lifecycle lock (0ms non-blocking degrade on uninstall)
@@ -762,18 +769,14 @@ func (l *CostLedger) FlushContext(ctx context.Context) error {
 	return l.FlushWithContext(ctx, time.Now())
 }
 
-// StartPeriodicFlush runs a low-frequency background ticker flushing dirty state until ctx is canceled.
-func (l *CostLedger) StartPeriodicFlush(ctx context.Context, interval time.Duration) func() {
-	if l == nil || interval <= 0 {
-		return func() {}
-	}
+func (l *CostLedger) startPeriodicFlushLoop(ctx context.Context, interval time.Duration) (cancel func(), done <-chan struct{}) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	flushCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
+	flushCtx, cancelFn := context.WithCancel(ctx)
+	doneCh := make(chan struct{})
 	go func() {
-		defer close(done)
+		defer close(doneCh)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -792,8 +795,48 @@ func (l *CostLedger) StartPeriodicFlush(ctx context.Context, interval time.Durat
 			}
 		}
 	}()
+	return cancelFn, doneCh
+}
+
+// StartPeriodicFlushBounded runs a low-frequency background ticker flushing dirty state until canceled
+// and returns an idempotent bounded stop function. Each invocation triggers cancellation once and waits
+// up to timeout for goroutine exit (timeout <= 0 performs a non-blocking poll).
+func (l *CostLedger) StartPeriodicFlushBounded(ctx context.Context, interval time.Duration) func(timeout time.Duration) error {
+	if l == nil || interval <= 0 {
+		return func(time.Duration) error { return nil }
+	}
+	cancel, done := l.startPeriodicFlushLoop(ctx, interval)
+	var cancelOnce sync.Once
+	return func(timeout time.Duration) error {
+		cancelOnce.Do(cancel)
+		if timeout <= 0 {
+			select {
+			case <-done:
+				return nil
+			default:
+				return ErrPeriodicFlushStopTimeout
+			}
+		}
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-done:
+			return nil
+		case <-timer.C:
+			return ErrPeriodicFlushStopTimeout
+		}
+	}
+}
+
+// StartPeriodicFlush runs a low-frequency background ticker flushing dirty state until ctx is canceled.
+func (l *CostLedger) StartPeriodicFlush(ctx context.Context, interval time.Duration) func() {
+	if l == nil || interval <= 0 {
+		return func() {}
+	}
+	cancel, done := l.startPeriodicFlushLoop(ctx, interval)
+	var cancelOnce sync.Once
 	return func() {
-		cancel()
+		cancelOnce.Do(cancel)
 		<-done
 	}
 }

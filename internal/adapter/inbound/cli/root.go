@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -1380,12 +1381,15 @@ func (r *Runner) runDaemon(ctx context.Context, args []string, stderr io.Writer,
 	sigCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	rawStopPeriodicFlush := startLedgerPeriodicFlush(sigCtx, r.deps.Ledger, 30*time.Second)
-	var stopPeriodicOnce sync.Once
-	stopPeriodicFlush := func() {
-		stopPeriodicOnce.Do(rawStopPeriodicFlush)
-	}
-	defer stopPeriodicFlush()
+	stopPeriodicBounded := startLedgerPeriodicFlushBounded(sigCtx, r.deps.Ledger, 30*time.Second)
+	var serverStoppedPeriodic atomic.Bool
+	defer func() {
+		if serverStoppedPeriodic.Load() {
+			_ = stopPeriodicBounded(0)
+			return
+		}
+		_ = stopPeriodicBounded(250 * time.Millisecond)
+	}()
 
 	queueFlushers := append([]port.Flusher(nil), r.deps.QueueFlushers...)
 	if len(r.deps.Flushers) > 0 {
@@ -1406,8 +1410,11 @@ func (r *Runner) runDaemon(ctx context.Context, args []string, stderr io.Writer,
 		SWRFlusher:        r.deps.SWRFlusher,
 		QueueFlushers:     queueFlushers,
 		PersistenceErrors: r.deps.PersistenceErrors,
-		StopPeriodicFlush: stopPeriodicFlush,
-		Env:               env,
+		StopPeriodicFlushBounded: func(timeout time.Duration) error {
+			serverStoppedPeriodic.Store(true)
+			return stopPeriodicBounded(timeout)
+		},
+		Env: env,
 	})
 	if err := srv.Run(sigCtx); err != nil {
 		if stderr != nil {
@@ -1475,11 +1482,51 @@ type periodicLedgerFlusher interface {
 	StartPeriodicFlush(ctx context.Context, interval time.Duration) func()
 }
 
+type boundedPeriodicLedgerFlusher interface {
+	StartPeriodicFlushBounded(ctx context.Context, interval time.Duration) func(timeout time.Duration) error
+}
+
 func startLedgerPeriodicFlush(ctx context.Context, ledger port.LedgerStore, interval time.Duration) func() {
 	if p, ok := ledger.(periodicLedgerFlusher); ok {
 		return p.StartPeriodicFlush(ctx, interval)
 	}
 	return func() {}
+}
+
+func startLedgerPeriodicFlushBounded(ctx context.Context, ledger port.LedgerStore, interval time.Duration) func(timeout time.Duration) error {
+	if bp, ok := ledger.(boundedPeriodicLedgerFlusher); ok {
+		return bp.StartPeriodicFlushBounded(ctx, interval)
+	}
+	if p, ok := ledger.(periodicLedgerFlusher); ok {
+		rawStop := p.StartPeriodicFlush(ctx, interval)
+		var startOnce sync.Once
+		done := make(chan struct{})
+		return func(timeout time.Duration) error {
+			startOnce.Do(func() {
+				go func() {
+					defer close(done)
+					rawStop()
+				}()
+			})
+			if timeout <= 0 {
+				select {
+				case <-done:
+					return nil
+				default:
+					return cache.ErrPeriodicFlushStopTimeout
+				}
+			}
+			timer := time.NewTimer(timeout)
+			defer timer.Stop()
+			select {
+			case <-done:
+				return nil
+			case <-timer.C:
+				return cache.ErrPeriodicFlushStopTimeout
+			}
+		}
+	}
+	return func(time.Duration) error { return nil }
 }
 
 type daemonProberFunc func(ctx context.Context) (port.DaemonCheck, error)

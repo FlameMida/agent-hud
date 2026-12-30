@@ -217,28 +217,28 @@
 - 消费：`writeShutdownReceiptAtomic`（T03 `1 MiB` 写前上限）
 - 产出：`cache.ErrPeriodicFlushStopTimeout`、`(*cache.CostLedger).StartPeriodicFlushBounded`、`daemon.ServerConfig.StopPeriodicFlushBounded`
 
-- [ ] **步骤 1：写失败测试**
+- [x] **步骤 1：写失败测试**
   - `cache/ledger_test.go`：`TestStartPeriodicFlushBoundedIdempotentZeroWaitAndTimeout`——真实阻塞 `CostLedger` 写盘 hook，验证 `stop(50ms)` 返 `ErrPeriodicFlushStopTimeout`、`stop(0)` 非阻塞立即返回、释放后 `stop(50ms)` 返 `nil`。
   - `daemon/unconditional_shutdown_test.go`：
     - `TestRealBlockedLedgerPeriodicFlushFailsReceiptAndBlocksUninstallPhaseB`（用真实 `CostLedger` 写盘阻塞 hook 触发 `flushMu` 竞争，验证 Server 总预算内返回、`ShutdownReport` 与收据 `OK=false` & `TimedOut=true` & `StageErrors` 含周期超时、卸载返 `daemon_flush_unverified` 阻断 Phase B 且 `--resume` 换新实例无法清除失败）。
     - `TestLegacyStopPeriodicFlushCallbackBoundedAndReceiptWriteFailureBlocksUninstall`（验证仅注入旧 `StopPeriodicFlush func()` 既保留 `periodic_err` 顺序又不无限挂死；只读目录/超 `1 MiB` 致收据写失败返回诊断错误且阻断卸载）。
   - `cli/daemon_cli_test.go`：`TestDaemonCLIOuterDeferDoesNotDoubleBlockAfterBoundedServerStop`（验证 Server 已等待周期刷盘超时后 CLI 外层 `defer` 不再二次阻塞 250ms）。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
   运行：`CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/outbound/storage/cache ./internal/adapter/inbound/daemon ./internal/adapter/inbound/cli -run "TestStartPeriodicFlushBounded|TestRealBlockedLedgerPeriodicFlush|TestLegacyStopPeriodicFlushCallback|TestDaemonCLIOuterDefer"`
   预期：编译或断言失败。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
   - 按 Spec 关键决策第 3 节实现 `cache/ledger.go`、`daemon/server.go` 与 `cli/root.go`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
   运行：同步骤 2 测试命令 + `CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test -count=1 ./internal -run TestASTArchitectureBoundaries`
   预期：全部通过。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
   `git commit -m "feat(T04): add bounded idempotent periodic flush stop with budget-aware fail-closed receipts"`
 
-红转绿记录：[执行时填写]
+红转绿记录：先行红绿。红态：`cache`/`daemon`/`cli` 缺失 `ErrPeriodicFlushStopTimeout`/`StartPeriodicFlushBounded`/`StopPeriodicFlushBounded` 编译失败；最小实现后 3 包 22/22（`-race`，含既有 `TestUnconditionalShutdown*` 与 `periodic_err`）、9/9（`CGO_ENABLED=0`）、`go vet ./...`、`TestASTArchitectureBoundaries` 全部通过。
 
 ---
 
