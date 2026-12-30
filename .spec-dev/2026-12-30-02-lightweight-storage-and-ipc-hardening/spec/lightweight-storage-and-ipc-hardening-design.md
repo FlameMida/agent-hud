@@ -49,12 +49,12 @@
   - `app/sync_service.go`（`syncPricing`、`syncAgyQuota`）：
     - 在锁内对本次涉及的全部去重写入键（`quota-agy-last`、`quota-<scope>`，以及 fetch 成功后 `quota-<resolvedScope>` 与 fetch 失败路径新产生的 `quota-<res.ScopeKey>`）均先执行 `LoadStateChecked`；
     - `pricing/catalog_store.go`、`cache/quota_snapshot.go`、`sync/state_store.go` 在显式同步调用中遇到无法落盘（空目录、L2 卸载排他锁竞争返 `ErrUninstallInProgress` 或磁盘/超限写错）时明确返回非 `nil` 错误（不再静默返回 `nil` 伪装已落盘；热路径非阻塞写继续保持 0ms 降级语义）；
-    - `SyncService` 捕获 `arb.SaveArbitrated`、`quotaStore.Save`、`catalogStore.Save` 与每次 `stateStore.SaveState` 错误；若任意持久化失败（含多键中第一键写成功、第二键写失败的部分失败，不新增跨文件事务），服务层一律返回 `Status: "failed"` 与持久化失败原因，**绝不返回 `updated` 或覆盖成功时间戳**。
-  - `app/update_service.go` 覆盖全部 6 类状态写入路径并明确阶段语义：
-    1. **提交前 Stage 1**（初始加载、首次写 `PendingAttempt`、下载前与各镜像 `OnMirrorAttempt` 续租、提交前续租）：全部走 `LoadStateChecked`，任一关键租约 `SaveState` 失败经 `failStage1` 中止且保留原始持久化错误不被覆盖；
-    2. **Stage 2 验证与早退清理**（`VerifyAttempt`、`cleanupEarlyStage2Failure`）：走 `LoadStateChecked`，遇损坏/超限拒绝覆写；
-    3. **提交后 `OnCommitted` 与 `persistPostApplyWarnings`**：二进制已提交不可回滚，保留已提交二进制真实结果，状态读错/写错记录至 `PostCommitWarnings`（不以零值覆盖损坏 `update.json`）；
-    4. **前台检查 `runForegroundCheck`**：走 `LoadStateChecked`，遇 `update.json` 损坏/超限或 `SaveState` 失败不以零值覆写原文件，并显式返回失败/告警。
+    - `SyncService` 捕获 `arb.SaveArbitrated`、`quotaStore.Save`、`catalogStore.Save` 与每次 `stateStore.SaveState` 错误；若任意关键持久化失败（含多键中第一键已原子落盘、第二键写失败的部分失败），服务层一律立即返回 `Status: "failed"` 并停止写入后续成功状态——**明确不承诺跨文件回滚已完成的单文件原子写入**（ADR-0016 零跨文件事务边界），但服务返回结果绝不虚报 `updated`。
+  - `app/update_service.go` 覆盖全部真实状态写入路径（含 `update/state_store.go:177-180` 空目录显式返错不静默 `nil`）并明确阶段语义：
+    1. **提交前 Stage 1**（初始加载、后台禁用 `371`、`recordBgIneligible` `400`、`failStage1` `471`、`up_to_date` `500`、`update_available` `521`、首次写 `PendingAttempt`、下载前与各镜像 `OnMirrorAttempt` 续租、提交前续租）：均走 `LoadStateChecked` 并检查 `SaveState` 返回值，提交前关键写失败不得虚报保存成功，租约写失败经 `failStage1` 中止且保留原始持久化错误不被覆盖；
+    2. **Stage 2 验证与早退清理**（`VerifyAttempt`、`cleanupEarlyStage2Failure` `802`）：`VerifyAttempt` 读到损坏/超限 `update.json` 必须返回非空 `error`（令 `CommitStagedBinary` 走 `verify_attempt_failed` 而非折成 `false, nil` 的 `attempt_superseded` 跳过）；清理阶段遇损坏不覆写原状态、不掩盖原始提交错误；
+    3. **提交后 `OnCommitted`（`623`）与 `persistPostApplyWarnings`（`730-743`）**：二进制已提交不可回滚，保留已提交二进制真实结果，状态读错/写错记录至 `PostCommitWarnings`（不以零值覆盖损坏 `update.json`）；
+    4. **前台检查 `runForegroundCheck`（`864-890`）**：走 `LoadStateChecked`，遇 `update.json` 损坏/超限或 `SaveState` 失败不以零值覆写原文件，并显式返回失败/告警。
   - `cache/quota_snapshot.go` 内部 `loadV2OrSeedV1Checked` 在 V2 读错/超限/JSON 损坏时返回非空错误，使 `SaveArbitrated` 拒绝覆盖且不回落 V1 迁移种子或空快照；只读 `Load*` 继续允许降级。
   - `paths/sweeper.go` 的 `loadActivePendingAttemptStageFiles` 与 `loadActiveJournalReceipts` 均保留 `os.Root` 并返回 `(map[string]struct{}, error)`：遇不可读/超限/损坏或数据域锁未获时跳过对应保护范围（如 `update-stage/`）并递增 `IncompleteDomains`（不新增收据删除规则）。
 - **`jsonc` undo 统一错误处理（`#2`）**：`Store.SaveDraft`、`Store.Set`、`Store.Unset`、`Store.Reset` 与 `Store.ApplyPatch` 统一走 `writeWithUndoRollback`；仅 `exists == true` 时读取旧 undo（`config.undo.jsonc` / `.agent-hud.undo.jsonc`），非 `os.ErrNotExist` 立即中止写入；主写失败回滚 undo（含 `!hadPrevUndo` 删除新 undo 失败）经 `errors.Join` 透传；`LoadEffective` 在主配置超限且存在合法 undo 触发 `ErrConfigRecoveredFromUndo` 时使用 `%w` 保留 `ErrFileTooLarge` 错误链；`RestoreCorruptFromUndo` 同步使用 `4 MiB` 严格有界读取。
@@ -74,15 +74,15 @@
     - **`render` / `hook` 热路径**：保持恒退出 `0` 不受影响。
 - **区分“默认生成”与“归属已证明（`Isolated`）”、贯通 Pi `explicitSocket` 与 `waitForDaemonExit`**：
   - `ResolvedSocketTarget.Isolated` 仅在以下两种情况为 `true`：① 默认生成路径 **且** 实际运行 `CacheDir`（规范化后）与端点哈希所用的 `endpointCacheDir` 完全一致（例如 `XDG_CACHE_HOME` 无首尾空白分歧且为绝对路径，避免 `/tmp/cache` 与 `/tmp/cache ` 误判为彼此隔离）；② 显式路径的规范父目录位于当前规范 `CacheDir` 之内（兼容缓存内 `stale.sock`）。其余情形（显式共享端点、或 `CacheDir` 与端点哈希存在空白/相对路径分歧）一律 `Isolated=false`。
-  - `Isolated` 贯通全部 5 处陈旧 Socket 删除路径：Server 首次 `Probe`、Server listen 重试 `Probe`、`Controller.Shutdown`、`ShutdownIfOutdated`、以及 `daemon/shutdown.go` 的 `waitForDaemonExit(ctx, sock, lockDir, isolated)`（`!isolated` 时禁止自动 `unlink` 并提示人工清理）。
-  - Pi TS `client.ts` 将 `explicitSocket = Boolean(opts.socketPath || env.AGENT_HUD_SOCKET)`（同时涵盖构造参数与环境变量覆盖）贯通至 `performHandshake`。
+  - `Isolated` 与 `CacheDirHash` 贯通全部 5 处探测与控制路径：Server 首次 `Probe`（及随后的陈旧 Socket 清理）、Server listen 失败后的只读重试 `Probe`（仅做同 `CacheDirHash` 并发启动收敛核对，不新增删除动作）、`Controller.Shutdown`、`ShutdownIfOutdated`、以及 `daemon/shutdown.go` 的 `waitForDaemonExit(ctx, sock, lockDir, isolated)`（凡涉及删除陈旧 Socket 的路径在 `!isolated` 时均禁止自动 `unlink` 并提示人工清理）。
+  - Pi TS `client.ts` 保留既有字符串字段 `explicitSocket: string | undefined`（来自 `opts.socketPath` 供 `spawnDetachedDaemon` 传递 `--socket`）与最终验证后的 `socketPath: string`，新增独立布尔字段 `hasExplicitSocket = Boolean(this.explicitSocket || env.AGENT_HUD_SOCKET)` 贯通至 `performHandshake`（覆盖构造参数、环境变量及两者并存优先级：`opts.socketPath` 优先于 `AGENT_HUD_SOCKET`）。
 - **方案 B 旧端点与历史卸载日志过渡策略**：新启动只用新默认端点；升级前旧日志冻结 `<rt>/agent-hud/daemon.sock` 时，保留 `diffUninstallTargets` 的 `socketPath` 漂移检查（fail-closed）并输出可执行指引（传 `AGENT_HUD_SOCKET=<frozen legacy path>` 沿原环境恢复或手动停止旧 daemon）；`uninstall_cleaner.go` 继续仅清理 `CacheDir` 内旧 `daemon.sock`，绝不通配删除 `XDG_RUNTIME_DIR` 中的 `d-*.sock`。
 - **5 类操作 `matched / missing / mismatched` 兼容矩阵**（`HelloResponse` 与 `PongResponse` 增可选 `cacheDirHash`，`port.DaemonCheck` 与 `port.DaemonTargetInfo` 增 `CacheDirHash` `json:"-"`；Pi 端统一在 `performHandshake` 校验覆盖首次连接与 spawn 后连接）：
   1. **全新显式卸载**：仅 `matched` 放行；`missing`/`mismatched` 均在 `onBeforeIPC` 前拒绝并提示手动停止旧 daemon。
   2. **已锁存 `--resume`**：先按原 `(RequestID, InstanceID, PID)` 核验本 `CacheDir` 既有可信收据（匹配且原 PID 已死即放行）；原实例仍存活需重试时，仅同实例 `(InstanceID, PID)` 且 `matched` 允许先持久化新 `retryReqID` 后重试；`missing`/`mismatched` 拒绝发新关停请求（绝不以替代实例清除旧失败）。
   3. **Go 升级 / `doctor`（`ShutdownIfOutdated`，含 IPC 与旧版 PID fallback）**：仅 `matched` 且满足版本仲裁/对端校验后放行；`missing`/`mismatched` 均拒绝自动关停并提示手动停止旧 daemon。
   4. **Pi 自动升级（`restartOutdatedDaemon`）**：仅 `matched` 且满足版本/能力条件后放行；`missing`/`mismatched` 均拒绝自动关停并提示手动升级。
-  5. **Pi 普通连接（首次与 spawn 后）**：`matched` 放行（保 `pi_usage_v2` 门禁）；`mismatched` 立即拒绝；`missing` 仅在 `!explicitSocket && isCacheIsolatedSocketPath(...)` 且具备 `pi_usage_v2` 能力时允许旧版渲染兼容连接（不触发自动关停升级），否则拒绝。
+  5. **Pi 普通连接（首次与 spawn 后）**：`matched` 放行（保 `pi_usage_v2` 门禁）；`mismatched` 立即拒绝；`missing` 仅在 `!hasExplicitSocket && isCacheIsolatedSocketPath(...)` 且具备 `pi_usage_v2` 能力时允许旧版渲染兼容连接（不触发自动关停升级），否则拒绝。
 
 ### 3. 周期刷盘幂等有界停止与可信失败收据（`#4`）
 
@@ -102,25 +102,28 @@
 |---|---|
 | `wireJSON` / `wireCodex` | `L1a (SH)` → `checkHostCanonicalCollisions` → `settings.lock` → `[agyHooks.lock]` → **`wire-state/<host>.json.lock`**（读验旧备份 → 写前容量校验 → 写备份 → 写配置 → `mergeWireStateUnlocked` → 失败回滚）→ 释放 `wire-state.lock` → `syncManagedSkillLocked`（`skill.lock` → `wire-state.lock`） |
 | `wirePi` | `L1a (SH)` → `checkHostCanonicalCollisions` → `settings.lock` → 若需内嵌包，**在叶锁外**复用既有内部 `ensureEmbeddedPiPackageLocked`（`pi_extract.go:61`，不重取 `L1a`，仅取/放 `pi-package.lock`）→ **`wire-state/pi.json.lock`**（重读验备份与 `settings.json` → 写前容量校验 → 写备份 → 写配置 → `mergeWireStateUnlocked` → 失败回滚）→ 释放 `wire-state/pi.json.lock` |
-| 普通 `unwireJSON` / `unwireCodex` | 先只读 `Lstat` 备份与 `wire-state`：两者皆不存在则走无操作快路径**不取 `wire-state.lock` 也不建空 `wire-state/` 目录**；否则 `L1a (SH)` → `settings.lock` → `[agyHooks.lock]` → **`wire-state/<host>.json.lock`**（锁内复验备份与 `wire-state` 目标归属 → 恢复/写配置 → 删已消费备份）→ 释放 `wire-state.lock` → `removeManagedSkillLocked`（`skill.lock` → `wire-state.lock`）→ 若 `wire-state` 仍存在再取 `wire-state.lock` 核归属并 `removeWireStateUnlocked` |
-| 普通 `unwirePi` | `L1a (SH)` → `settings.lock` →（备份或 `wire-state` 存在时）`wire-state/pi.json.lock`（锁内复验归属 → 恢复/写 `settings.json` → 删备份与 `wire-state`） |
+| 普通 `unwireJSON` / `unwireCodex` | 先只读 `Lstat` 备份与 `wire-state`：两者皆不存在时**仅跳过 `wire-state.lock`（不建空 `wire-state/` 目录），仍须按 `L1a (SH)` → `settings.lock` → `[agyHooks.lock]` 检查并移除宿主实际存在的自有 `statusLine`/Claude hooks**（仅当备份、`wire-state` 与自有宿主条目全部不存在时才做无操作返回）；存在备份或 `wire-state` 时走 `L1a (SH)` → `settings.lock` → `[agyHooks.lock]` → **`wire-state/<host>.json.lock`**（锁内复验归属 → 恢复/写配置 → 删已消费备份）→ 释放 `wire-state.lock` → `removeManagedSkillLocked`（`skill.lock` → `wire-state.lock`）→ 若 `wire-state` 仍存在再取 `wire-state.lock` 核归属并 `removeWireStateUnlocked` |
+| 普通 `unwirePi` | `L1a (SH)` → `settings.lock` →（备份或 `wire-state` 存在时）`wire-state/pi.json.lock`（锁内复验归属 → 恢复/写 `settings.json` → 删备份与 `wire-state`；两者皆不存在时跳过 `wire-state.lock` 仍检查 `settings.json` 自有条目） |
 | `EnsureHooksOnly`（`hooks_settings.go:381`） | `L1a (SH)` → `settings/hooks.lock` → **`wire-state/<host>.json.lock`**（先核验 `wire-state` 目标归属 → 写前容量校验 → 写宿主 hooks → `mergeWireStateUnlocked`） |
 | `EnsureManagedSkillOnly` / `EnsureManagedSkillForUpdate` | 普通 `EnsureManagedSkillOnly`：`L1a (SH)` → `settings.lock` → `[hooks.lock]` → `skill.lock` → `wire-state.lock`；`EnsureManagedSkillForUpdate`：`L1a (SH)` → `L1b (SH)` → `publishLock` → `settings.lock` → `[hooks.lock]` → `skill.lock` → `wire-state.lock`（Agy hooks 锁失败直接返错不继续；先核目标归属再消费 `SkillManaged`/`SkillOptOut`） |
-| `EnsureManagedPiPackageForUpdate` | `L1a (SH)` → `L1b (SH)` → `publishLock` → 复用 `ensureEmbeddedPiPackageLocked`（`pi-package.lock`） |
-| `UnwireForUninstall` / `FinalizeHostUninstall` | 调用方已持 `L1a (EX)`（经 `DataExclusiveLease` 验证，绝不重取 `L1a (SH)`），内部沿既有 `acquireUnwireLock` 获取资产锁（`settings.lock`、`[hooks.lock]`、`[skill.lock]`，不创建缺失父目录），直接核验备份与 `wire-state` 归属后执行 |
+| `EnsureManagedPiPackageForUpdate` | `L1a (SH)` → `L1b (SH)` → `publishLock` → 在单一 `pi-package.lock` 临界区内完成候选恢复、重读活动版本、防降级仲裁与按需交换 |
+| `UnwireForUninstall` | 调用方已持 `L1a (EX)`（经 `DataExclusiveLease` 验证，绝不重取 `L1a (SH)`），内部沿既有 `acquireUnwireLock` 获取资产锁（`settings.lock`、`[hooks.lock]`、`[skill.lock]`，不创建缺失父目录），核验备份与 `wire-state` 归属后执行 |
+| `FinalizeHostUninstall` | 调用方已持 `L1a (EX)`（`uninstall_host.go:754-786`，验证 `DataExclusiveLease` 且不调用 `acquireUnwireLock`），直接核验固定 Pi 备份目标归属后经 `RemoveRegularFilePinned` 删除 |
 
-- **全链路目标归属与错误传播**：4 类备份补 `SettingsPath`/`TargetPath`；`codex_settings.go` 备份反序列化失败不再折为无备份；`isAgentHUDPackageDir(dir) (bool, error)` → `isAgentHUDPiSource` → `matchAgentHUDPiEntry` 全链透传超限/读错至破坏性接线/移除/恢复入口（仅纯诊断提供显式降级包装）；`InspectHostDependencies`、`pi_settings.go` 消费 `wsRec.PiPackageSource`、`EnsureHooksOnly`、`EnsureManagedSkillOnly`、`EnsureManagedSkillForUpdate`、`FinalizeHostUninstall` 均在修改前校验目标归属；失配、损坏或无归属历史备份 fail-closed 保留原备份并输出人工指引。
-- **Pi 共享清理器（`paths/manifest_leaf.go`）与 7 态恢复矩阵（`settings/pi_extract.go`）**：
+- **全链路目标归属与错误传播**：4 类备份补 `SettingsPath`/`TargetPath`；`codex_settings.go` 备份反序列化失败不再折为无备份；`isAgentHUDPackageDir(dir) (bool, error)` 沿全部 3 条破坏性调用链透传超限/读错——① `isAgentHUDPiSource` → `matchAgentHUDPiEntry`（含 `piConflictDigest() (string, error)`）、② `isValidNonManagedUserPiSource` → `wirePi`、③ `findLocalAgentHUDRepo` → `resolvePiPackageSource` → `wirePi`（不因读错退回错误包来源；仅纯诊断提供显式降级包装）；`InspectHostDependencies`、`pi_settings.go` 消费 `wsRec.PiPackageSource`、`EnsureHooksOnly`、`EnsureManagedSkillOnly`、`EnsureManagedSkillForUpdate`、`FinalizeHostUninstall` 均在修改前校验目标归属；失配、损坏或无归属历史备份 fail-closed 保留原备份并输出人工指引。
+- **Pi 共享清理器（`paths/manifest_leaf.go`）与锁内 7 态恢复/版本仲裁矩阵（`settings/pi_extract.go`）**：
   - `paths/manifest_leaf.go` 新增 `CleanManifestOwnedDirDetailed(dir string) (CleanManifestResult, error)`（`type CleanManifestResult struct { Removed, PreservedUnlisted, PreservedModified, FailedPaths []string }`，原 `CleanManifestOwnedDir` 为薄包装并在 manifest/资产读错/超限/删错时返非 `nil` `error`）：保留 `os.Root`，对 `.manifest.json`（`1 MiB`）、`SKILL.md`（`1 MiB`）与其他清单资产（`4 MiB`）执行 `ReadBoundedRegularFileInRoot`（`StrictSnapshot: true, RejectSymlink: true`），严格区分 **正常未列用户文件（`PreservedUnlisted`）**、**已确认读取成功但摘要失配的受管文件（`PreservedModified`）** 与 **读取/超限/symlink 校验失败（`FailedPaths` + `err`）**；
   - `cleanupPrevPiPackageDir` 改返 `error`：仅删已确认属于 `PreservedModified` 且在 `expectedDigests` 中的损坏受管叶文件、搬迁 `PreservedUnlisted` 用户文件，**绝不对 `FailedPaths` 执行兜底删除**，真实读取/删除/搬迁失败显式返回错误；
-  - `ensureEmbeddedPiPackageLocked` 与 `EnsureManagedPiPackageForUpdate` 共用候选扫描 `scanPiPackagePrevCandidates(dataDir)`（扫描 `pi-package.prev` 与 `pi-package.prev-*`）及 7 态规则：
-    1. 活动目录存在且完整 → 快速验证返回（`updated=false`，忽略遗留 `.prev*` 作为激活优先级，不误触发多候选阻断）；
-    2. 活动目录存在但摘要失配 → 保留正常修复能力（先做 `EnsureManagedPiPackageForUpdate` 的防降级检查，且区分真实摘要失配与读取/超限 I/O 失败）；
-    3. 活动目录缺失，仅 1 个同版本 `.prev*` → `verifyManagedPiPackageSelfConsistent` 验清后恢复（`updated=false`）；
-    4. 活动目录缺失，仅 1 个合法旧版本或更高版本 `.prev*` → `verifyManagedPiPackageSelfConsistent`（合法 `.manifest.json`、安全相对路径、逐文件常规文件与 SHA-256 自洽、有效 `agent-hud` `package.json`）恢复后，**在更新入口先执行版本仲裁防降级**（候选版本高于目标版本则返回 `newer_version_preserved` 不降级，低于目标版本再执行正常升级）；
-    5. 唯一候选缺失 `.manifest.json` 或摘要/结构不自洽 → 保留候选并给人工指引；
-    6. 活动目录缺失且存在 `>= 2` 个 `.prev*` 候选 → 全部保留、拒绝自动选择并返回候选路径列表；
-    7. 激活重命名失败且回滚重命名失败 → `errors.Join` 同时返回两项错误并列出剩余恢复目录。
+  - `ensureEmbeddedPiPackageLocked(dataDir string, fsys fs.FS, version string, preserveNewer bool) (pkgDir string, updated bool, preservedNewer bool, err error)` 在**同一个既有 `pi-package.lock` 临界区内**串行执行：`取得 pi-package.lock → 检查活动目录 → 缺失时扫描并校验/恢复唯一候选 → 重读实际活动 manifest 版本 → （若 preserveNewer=true）执行防降级仲裁 → 用 verifyPiPackageDir 验与当前内嵌目标完全一致 → 决定是否交换 → 释放 pi-package.lock`（零新增锁）。两个公开入口明确契约：
+    - `EnsureEmbeddedPiPackage(dataDir, fsys, version)`（`preserveNewer=false`）：面向 `wire`/`init` 对齐当前二进制内嵌包；仅当活动（或刚恢复的）目录与当前内嵌包经 `verifyPiPackageDir`（版本、文件数与逐文件摘要）**完全一致**时返回 `updated=false`，同版本但内容不同的自洽候选恢复后会继续执行正常升级返回 `updated=true`；
+    - `EnsureManagedPiPackageForUpdate(expected)`（`preserveNewer=true`）：当活动目录与全部 `.prev*` 候选均不存在时返 `skipped/not_installed`；当活动目录（或刚恢复的唯一合法高版本候选）manifest 版本严格高于 `expected.Version` 时返 `PostApplyAction{Status: "skipped", Message: "newer_version_preserved"}, nil`；其余 7 态：
+      1. 活动目录存在且完整匹配当前内嵌包 → `updated=false`（忽略遗留 `.prev*` 不误触发多候选阻断）；
+      2. 活动目录存在但摘要失配 → 先做锁内防降级仲裁，再保留正常修复能力（区分真实摘要失配与读取/超限 I/O 失败）；
+      3. 活动目录缺失，仅 1 个同版本 `.prev*` → `verifyManagedPiPackageSelfConsistent` 恢复后再走 `verifyPiPackageDir`（与当前内嵌完全一致则 `updated=false`，内容不同则升级 `updated=true`）；
+      4. 活动目录缺失，仅 1 个合法旧版本或更高版本 `.prev*` → `verifyManagedPiPackageSelfConsistent` 恢复后锁内执行版本仲裁（`preserveNewer=true` 且高于目标版本则返 `newer_version_preserved` 不降级，否则正常升级）；
+      5. 唯一候选缺失 `.manifest.json` 或摘要/结构不自洽 → 保留候选并给人工指引；
+      6. 活动目录缺失且存在 `>= 2` 个 `.prev*` 候选 → 全部保留、拒绝自动选择并返回候选路径列表；
+      7. 激活重命名失败且回滚重命名失败 → `errors.Join` 同时返回两项错误并列出剩余恢复目录。
 
 ### 5. 卸载日志共享步骤校验与 `PreservedPaths` 全路径归属校正（`#6 日志部分` + `#5`）
 
@@ -129,15 +132,15 @@
   - **严格状态与字段归属约束**：
     - `SchemaVersion == 1`、`RunID != ""`、规范宿主集合法无重；步骤切片按顺序与 `BuildInitialUninstallJournalSteps(j.Request, hasDaemonStep)` 的 `(ID, Phase, Target)` 精确一一对应（`requireDaemonStep=true` 必含 `daemon.shutdown`，`requireDaemonStep=false` 允许合法有或无 `daemon.shutdown`）；
     - 允许状态：`host.*` 为 `pending|in_progress|done|skipped|failed|partial_foreign_preserved|blocked_by_prior_failure`；`daemon.shutdown` 为 `pending|in_progress|done|skipped|failed|blocked_by_prior_failure`；`purge.*` 为 `pending|in_progress|done|skipped|failed|blocked_by_prior_failure|manual_required`；
-    - **`purge.binary` 检查点约束**：`BinaryDeleteAttempted`/`BinaryRemoved` 仅允许在 `purge.binary` 为 `true`，满足 `BinaryRemoved => BinaryDeleteAttempted`，且允许在 `in_progress | done | failed | manual_required | blocked_by_prior_failure` 任一状态存在（完整兼容 `markPhaseBBlocked` 将 `failed` 转 `blocked_by_prior_failure` 时保留检查点，**严禁清除有效检查点**）；
+    - **`purge.binary` 检查点约束**：`BinaryDeleteAttempted`/`BinaryRemoved` 仅允许在 `purge.binary` 为 `true`，满足 `BinaryRemoved => BinaryDeleteAttempted`，且允许在 `in_progress | done | skipped | failed | manual_required | blocked_by_prior_failure` 任一状态存在（完整兼容 `markPhaseBBlocked` 的 `blocked_by_prior_failure` 与 binary 已删除后 `--resume` 返回 `skipped` 时保留检查点，**严禁清除有效检查点**）；
     - **`daemon.shutdown` 锁存三元组约束**：`ShutdownRequestID`/`DaemonInstanceID`/`DaemonInstancePID`/`UnresolvedFlushFailure` 仅允许出现在 `daemon.shutdown`；当 `UnresolvedFlushFailure == true` 时，`Status` 必为 `in_progress|failed` 且三元组全有效（`16-64 hex`、非空、`> 0`）；当 `UnresolvedFlushFailure == false` 时，三元组要么全空/零，要么全有效（如 `done` 留存收据清理三元组），拒绝半残三元组或非法格式；兼容省略后期可选字段的历史合法 V1 日志。
   - **`Plan` 与 `Apply` 一致性**：`UninstallService.Plan` 与 `runPreCheck` **均**调用 `port.ValidateUninstallJournal(journal, s.daemonCtrl != nil)`——`Plan` 将失败写入 `plan.BlockingReasons`（`plan.OK=false, err==nil`），`Apply(..., Resume: true)` 返回非 0 退出码与人工指引。
 - **`reconcilePreservedPaths` 归属表与失败契约**：
   - `func reconcilePreservedPaths(steps []port.UninstallJournalStep, trackedByStep map[string][]string, secondResiduals *port.PurgeStepResult, deletedPaths map[string]bool) (reconciled []port.UninstallJournalStep, extraFollowups []string, extraErrs []string)`
-  - 受限追踪来源（从冻结目标 `frozenTargets`、`receiptsToRemove`、`postDeps` 与受控步骤范围重建，绝不按日志任意字符串执行删除）及明确报告归属（零新增公开 JSON 字段）：
-    - 无 purge 的 Pi 延迟备份 → 归属 `host.pi.PreservedPaths`；
-    - 无 purge 的关停收据 → 归属 `daemon.shutdown.PreservedPaths`；
-    - 已有 purge 的受保护路径 → 保持原 `purge.*` 步骤归属；
+  - 受限追踪来源（从冻结目标 `frozenTargets`、`receiptsToRemove`、`postDeps` 与受控步骤范围重建，绝不按日志任意字符串执行删除）及**按目标步骤是否存在决定**的报告归属（统一覆盖无 purge、部分 `--purge-*` 与 `--purge all`，零新增公开 JSON 字段）：
+    - 延迟 Pi 备份 → 若日志含 `purge.data_residuals` 步骤则归属 `purge.data_residuals.PreservedPaths`，否则归属 `host.pi.PreservedPaths`；
+    - 关停收据 → 若日志含 `purge.cache` 步骤则归属 `purge.cache.PreservedPaths`，否则归属 `daemon.shutdown.PreservedPaths`；
+    - 其他已存在 `purge.*` 步骤的受保护路径 → 保持原 `purge.*` 步骤归属；
     - 二次 `data_residuals` 删除路径 → 去重合并进 `purge.data_residuals.AffectedPaths`（保留 `PurgeAll && !preservedHostBackups` 与 `PreserveWireState: true`）；
     - 二次 `data_residuals` 人工指引 → 合并进顶层 `UninstallReport.ManualFollowups`；
     - 仅当 `deletedPaths[p]` 为真或 `os.Lstat(p)` 返 `os.ErrNotExist` 才从对应步骤 `PreservedPaths` 剔除；删除/stat 失败或二次清理失败则保留路径、报告置 `OK=false`（`finalize_failed`）并**保留卸载日志**以便下次 `--resume` 重试；成功与失败报告共用同一校正流程。
@@ -201,8 +204,8 @@
 ### Requirement: 卸载日志纯函数语义一致性校验
 加载与恢复 `<DataDir>/uninstall-journal.json` 时 SHALL 通过 `port.ValidateUninstallJournal` 共享 `port.BuildInitialUninstallJournalSteps` 校验顺序映射、必需 `daemon.shutdown` 步骤（`Plan` 与 `Apply` 一致）、从状态转移推导的全量合法状态（含保留检查点的 `blocked_by_prior_failure`）与字段/三元组归属约束，兼顾历史合法 V1 日志并确保 `SaveJournal` 写前 `<= 1 MiB`。
 
-#### Scenario: 合法三次恢复检查点日志全部放行而伪装、重排、缺失步骤或非法检查点日志在 `Plan` 与 `Apply` 均被拒绝
-- **GIVEN** 正向集（含连续三次恢复 `in_progress`→`failed`→域锁争用 `blocked_by_prior_failure` 保留 `BinaryDeleteAttempted=true`、单/部分/全宿主、各 purge 组合、有无 daemonCtrl、历史 V1 缺可选字段、已完成 daemon 留三元组）与负向集（超 `1 MiB` 日志与 `SaveJournal` 超限保旧日志、空步骤、重排 Phase B、`daemon.shutdown` 缺失/改名、非 binary 步骤带 binary 检查点、`BinaryRemoved && !BinaryDeleteAttempted`、半残锁存三元组）
+#### Scenario: 合法三次恢复及 `skipped` 检查点日志全部放行而伪装、重排、缺失步骤或非法检查点日志在 `Plan` 与 `Apply` 均被拒绝
+- **GIVEN** 正向集（含连续恢复 `in_progress`+`BinaryDeleteAttempted`→`failed`→`blocked_by_prior_failure`→成功、以及 `in_progress`+`BinaryRemoved`→`resume skipped`→`finalize_failed`→`resume success`、单/部分/全宿主、各 purge 组合、有无 daemonCtrl、历史 V1 缺可选字段、已完成 daemon 留三元组）与负向集（超 `1 MiB` 日志与 `SaveJournal` 超限保旧日志、空步骤、重排 Phase B、`daemon.shutdown` 缺失/改名、非 binary 步骤带 binary 检查点、`BinaryRemoved && !BinaryDeleteAttempted`、半残锁存三元组）
 - **WHEN** 调用 `UninstallService.Plan` 或 `Apply(..., Resume: true)`
 - **THEN** 正向集全部通过（含第 3 次恢复成功）；负向集在 `Plan`（`plan.OK=false, err==nil`）与 `Apply(..., Resume: true)`（非 0 退出）一致拒绝执行、保留磁盘原样
 
@@ -226,8 +229,8 @@ POSIX 在 `XDG_RUNTIME_DIR` 非空时 SHALL 生成 `<trim(rt)>/agent-hud/d-<hash
 
 #### Scenario: 非法 `AGENT_HUD_SOCKET` 或 `daemon --socket` 在 `daemon`/`doctor --fix`/`uninstall` 前零副作用阻断
 - **GIVEN** 磁盘存在可清扫孤儿文件与已接线宿主，且 `AGENT_HUD_SOCKET`（或 `daemon --socket`、Pi `opts.socketPath`）含 `\n`/`\r`/`\t`/`\x00`
-- **WHEN** 执行 `agent-hud daemon`、`agent-hud doctor --fix`、`agent-hud uninstall --apply --purge-all --confirm-purge`、只读 `agent-hud doctor` 或构造 Pi `DaemonClient`
-- **THEN** `daemon`/`doctor --fix`/`uninstall` 均返回非 0 与 `invalid_socket_path`（孤儿文件与宿主配置零修改、零日志创建）；只读 `doctor` 输出非阻断告警并退 `0`；Pi 显式抛错；`render`/`hook` 保持退出 `0`
+- **WHEN** 执行 `agent-hud daemon`、`agent-hud doctor --fix`、`agent-hud uninstall --apply --purge all --confirm-purge --json`、只读 `agent-hud doctor` 或构造 Pi `DaemonClient`（并附合法 Socket 的 `--purge all` 对照组）
+- **THEN** `daemon`/`doctor --fix`/`uninstall` 均返回非 0（卸载退出码 `2` 且 JSON 错误码精确为 `invalid_socket_path`，孤儿文件与宿主配置零修改、零日志创建，对照组正常进入卸载）；只读 `doctor` 输出非阻断告警并退 `0`；Pi 显式抛错；`render`/`hook` 保持退出 `0`
 
 ### Requirement: Daemon 周期刷盘有界停止与可信关停收据（修订预算切分、旧回调兼容、外层 `defer` 与收据写错可见性）
 `daemon.Server` 停机 SHALL 在 Step 1 前确定总预算并按有界预算执行 `StopPeriodicFlushBounded`（兼容旧 `StopPeriodicFlush` 单次有界执行，防剩余预算 `<=0` 被重置），`cli/root.go` 外层 `defer` 在 Server 已等待后仅 `0ms` 非阻塞确认；周期刷盘超时或收据写盘失败时 SHALL 使 `ShutdownReport` 与落盘收据强制 `OK=false`/`TimedOut=true`（或显式上报收据写错），确保显式卸载返回 `daemon_flush_unverified` 阻断 Phase B。
@@ -245,10 +248,10 @@ POSIX 在 `XDG_RUNTIME_DIR` 非空时 SHALL 生成 `<trim(rt)>/agent-hud/d-<hash
 - **WHEN** 调用 `Store.SaveDraft`、`Set` 或 `ApplyPatch`
 - **THEN** ① 立即返回 undo 读错且不改主配置、不删原 undo；② 返回同时包含主写错与回滚删除错的组合错误
 
-### Requirement: 卸载报告 `PreservedPaths` 成功、失败与恢复全路径一致性（修订步骤归属与失败保留日志契约）
-`UninstallReport.Steps[].PreservedPaths` SHALL 经 `reconcilePreservedPaths` 从可信追踪来源按确定步骤归属（无 purge 时 Pi 备份归 `host.pi`、收据归 `daemon.shutdown`，有 purge 沿原 `purge.*` 步骤；二次清理删路径合入 `purge.data_residuals.AffectedPaths`、人工指引合入顶层 `ManualFollowups`）重建，仅在确认已删或 `os.Lstat` 返 `os.ErrNotExist` 时剔除；Finalize 任意清理/删收据失败均置 `OK=false`（`finalize_failed`）并保留卸载日志供 `--resume` 重试。
+### Requirement: 卸载报告 `PreservedPaths` 成功、失败与恢复全路径一致性（修订按步骤存在性归属与失败保留日志契约）
+`UninstallReport.Steps[].PreservedPaths` SHALL 经 `reconcilePreservedPaths` 从可信追踪来源按步骤存在性规则（延迟 Pi 备份优先归 `purge.data_residuals`、缺失该步骤时归 `host.pi`；关停收据优先归 `purge.cache`、缺失该步骤时归 `daemon.shutdown`；二次清理删路径合入 `purge.data_residuals.AffectedPaths`、人工指引合入顶层 `ManualFollowups`）重建，仅在确认已删或 `os.Lstat` 返 `os.ErrNotExist` 时剔除；Finalize 任意清理/删收据失败均置 `OK=false`（`finalize_failed`）并保留卸载日志供 `--resume` 重试。
 
-#### Scenario: 延迟备份与关停收据在成功、无 purge 失败、二次残留失败、他宿主跳过与 `--resume` 下均与磁盘状态一致
-- **GIVEN** ① Phase B 暂保 `pi-wire.json` 与关停收据后 Finalize 全删成功；② 无 purge 卸载中删 `pi-wire.json` 或删收据失败；③ 有 purge 卸载中二次 `data_residuals` 失败；④ 他宿主留存备份跳过二次清理；⑤ 删日志失败后 `--resume` 跳过已完成 Phase B 步骤
+#### Scenario: 延迟备份与关停收据在成功、无 purge、部分 purge 失败、二次残留失败、他宿主跳过与 `--resume` 下均与磁盘状态一致
+- **GIVEN** ① Phase B 暂保 `pi-wire.json` 与关停收据后 Finalize 全删成功；② 无 purge 与部分 `--purge-config`（不含 `purge.data_residuals`/`purge.cache`）卸载中删 `pi-wire.json` 或删收据失败；③ `--purge all` 中二次 `data_residuals` 失败；④ 他宿主留存备份跳过二次清理；⑤ 删日志失败后 `--resume` 跳过已完成 Phase B 步骤
 - **WHEN** 生成最终成功或失败 `UninstallReport`
 - **THEN** ① 已删路径从对应步骤 `PreservedPaths` 剔除；②③ 未删路径准确归属对应步骤 `PreservedPaths`、错误上报 `finalize_failed` 且卸载日志保留磁盘；④ 原备份保留在 `PreservedPaths`；⑤ `--resume` 从可信来源重建并校正已追踪暂保路径
