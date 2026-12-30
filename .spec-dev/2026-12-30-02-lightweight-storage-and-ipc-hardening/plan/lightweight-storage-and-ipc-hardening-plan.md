@@ -348,4 +348,4 @@
   | Pi 内嵌包交换中断歧义拒绝与共享清理器有界错误分类（ADDED） | T05 | `TestCleanManifestOwnedDirDetailedSeparatesUnlistedModifiedAndReadErrors`、`TestEnsureEmbeddedPiPackage7StateRecoveryAndUpdateAntiDowngrade`（含锁内 `not_installed` 复现用例） | 已交付 |
   | 卸载日志纯函数语义一致性校验（ADDED） | T06 | `TestUninstallJournalValidationPositiveThreeResumeAndNegativeMatrix`（`port` & `app`）、`TestSaveJournalOversizedPreservesPreviousValidJournal` | 已交付 |
   | 卸载报告 `PreservedPaths` 成功、失败与恢复全路径一致性（MODIFIED） | T06 | `TestUninstallPreservedPathsReconciledAcrossSuccessNoPurgeFailureAndResume`、`TestUninstallPreservedPathsReconciledCLI` | 已交付 |
-- **交付方式**：[收尾询问门后填写]
+- **交付方式**：本地合并至 `main` 并清理隔离工作区与特性分支（受影响范围回归 15 Go 包 1,231/1,231 `-race` & `CGO_ENABLED=0` + Pi TS 48/48 全过；A1–A9 代验 9/9 `pass`，详见 `acceptance/acceptance-report.md`）

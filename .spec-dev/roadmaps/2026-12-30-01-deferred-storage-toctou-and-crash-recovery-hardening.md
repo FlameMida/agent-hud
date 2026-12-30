@@ -2,13 +2,13 @@
 spec_dev_roadmap:
   version: 1
   project: lightweight-storage-and-ipc-hardening
-  status: in-progress
+  status: delivered
   feature_dir: .spec-dev/2026-12-30-02-lightweight-storage-and-ipc-hardening
 ---
 
 # 轻量存储与 IPC 边界加固 Roadmap（原 Deferred Storage Hardening 瘦身版）
 
-**Status**: In Progress — 7 项轻量加固已立项至 [2026-12-30-02-lightweight-storage-and-ipc-hardening](../2026-12-30-02-lightweight-storage-and-ipc-hardening/spec/lightweight-storage-and-ipc-hardening-design.md)（2026-12-30 按 [ADR-0016](../adr/0016-local-single-user-threat-model-and-fail-closed-storage-boundary.md) 收口重定范围并经源码对照复核修订）
+**Status**: Delivered — 7 项轻量加固已全部完成、回归与验收通过并交付至 `main`（Spec：[2026-12-30-02-lightweight-storage-and-ipc-hardening](../2026-12-30-02-lightweight-storage-and-ipc-hardening/spec/lightweight-storage-and-ipc-hardening-design.md)，验收报告：[acceptance-report.md](../2026-12-30-02-lightweight-storage-and-ipc-hardening/acceptance/acceptance-report.md)）
 **Origin**: 原先于 2026-12-30 从 `2026-12-29-02-cobra-cli-and-human-output`（分拆前完整草稿归档于 Git commit `deb77269e91ca46e44d54fce623486aaaba47689`）拆出；`2026-12-29-02` 主线已完成并验收（`bb7d0fa`）。
 
 ## 1. 威胁模型与收口原则
