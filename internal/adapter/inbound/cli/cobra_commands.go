@@ -391,6 +391,9 @@ func newUpdateCmd(r *Runner, cfg *cobraRunConfig) *cobra.Command {
 				CWD:             cwdFlag,
 				CWDExplicit:     c.Flags().Changed("cwd"),
 				AsJSON:          asJSON,
+				Verbose:         cfg.Verbose,
+				Locale:          cfg.Locale,
+				Tr:              cfg.Tr,
 			}, cfg.Stdout, cfg.Stderr, cfg.Env)
 			return nil
 		},

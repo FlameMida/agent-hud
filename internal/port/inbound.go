@@ -882,8 +882,9 @@ type UpdateReport struct {
 	UpdateAvailable  bool              `json:"updateAvailable"`
 	BinaryPath       string            `json:"binaryPath,omitempty"`
 	DownloadSource   string            `json:"downloadSource,omitempty"` // "official"|"mirror"
-	NextAllowedUnix  int64             `json:"nextAllowedUnix"`
-	PostApplyActions []PostApplyAction `json:"postApplyActions"`
+	NextAllowedUnix    int64             `json:"nextAllowedUnix"`
+	PostApplyActions   []PostApplyAction `json:"postApplyActions"`
+	PostCommitWarnings []string          `json:"-"`
 }
 
 // UpdateUseCase orchestrates official-anchored self-update checks, verified downloads, atomic commits, and post-apply reconciliation.

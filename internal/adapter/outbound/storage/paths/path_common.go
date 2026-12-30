@@ -1969,17 +1969,73 @@ func (m *PathManager) repairManagedSymlink(ctx context.Context, env map[string]s
 		return rep, nil
 	}
 
+	var wantSHA string
+	if expected != nil {
+		wantSHA = strings.ToLower(strings.TrimSpace(expected.SHA256))
+		if !isHex64(wantSHA) {
+			err := errors.New("RepairManagedSymlinkForUpdate requires valid 64-hex expected SHA-256")
+			rep.Action = "failed"
+			rep.Reason = "invalid_expected_sha"
+			rep.Error = err.Error()
+			return rep, err
+		}
+	}
+
 	binDir := filepath.Join(dd, "bin")
-	// For doctor --fix (expected == nil), fail fast read-only when PATH is not registered or
-	// stable binary is absent so we never create binDir or contend with locks unnecessarily.
-	if expected == nil {
-		if !isRealDir(binDir) {
+	fiBin, binStatErr := os.Lstat(binDir)
+	if binStatErr != nil {
+		if errors.Is(binStatErr, os.ErrNotExist) {
 			rep.OK = true
 			rep.Action = "skipped"
-			rep.Reason = "not_managed"
+			if expected != nil {
+				rep.Reason = "superseded"
+			} else {
+				rep.Reason = "not_managed"
+			}
 			return rep, nil
 		}
-		if prevMeta, hasPrev, metaErr := readManagedPathMetadata(binDir); metaErr == nil && (!hasPrev || prevMeta.SymlinkPath == "") {
+		rep.Action = "failed"
+		rep.Reason = "bin_dir_inaccessible"
+		rep.Error = binStatErr.Error()
+		return rep, binStatErr
+	}
+	if fiBin.Mode()&os.ModeSymlink != 0 || !fiBin.IsDir() {
+		err := fmt.Errorf("managed bin directory %s is not a real directory", binDir)
+		rep.Action = "failed"
+		rep.Reason = "invalid_bin_dir"
+		rep.Error = err.Error()
+		return rep, err
+	}
+	// Pre-check POSIX directory readability (+r) and traversability (+x) before reading
+	// metadata or acquiring locks so 0000/0100/0600 binDir is accurately classified as
+	// bin_dir_inaccessible rather than corrupt_metadata or stable_binary_missing.
+	if dirF, openErr := os.Open(binDir); openErr != nil {
+		rep.Action = "failed"
+		rep.Reason = "bin_dir_inaccessible"
+		rep.Error = openErr.Error()
+		return rep, openErr
+	} else {
+		_ = dirF.Close()
+	}
+	if _, travErr := os.Lstat(binDir + string(os.PathSeparator) + "."); travErr != nil {
+		rep.Action = "failed"
+		rep.Reason = "bin_dir_inaccessible"
+		rep.Error = travErr.Error()
+		return rep, travErr
+	}
+
+	// For doctor --fix (expected == nil), fail fast read-only when PATH is not registered or
+	// stable binary is absent so we never contend with locks unnecessarily; corrupt/unreadable
+	// metadata fails explicitly rather than collapsing into not_managed.
+	if expected == nil {
+		prevMeta, hasPrev, metaErr := readManagedPathMetadata(binDir)
+		if metaErr != nil {
+			rep.Action = "failed"
+			rep.Reason = "corrupt_metadata"
+			rep.Error = metaErr.Error()
+			return rep, metaErr
+		}
+		if !hasPrev || prevMeta.SymlinkPath == "" {
 			rep.OK = true
 			rep.Action = "skipped"
 			rep.Reason = "not_managed"
@@ -2009,14 +2065,6 @@ func (m *PathManager) repairManagedSymlink(ctx context.Context, env map[string]s
 	// Check stable binary identity & managed ownership inside locks.
 	var stableSHA string
 	if expected != nil {
-		wantSHA := strings.ToLower(strings.TrimSpace(expected.SHA256))
-		if !isHex64(wantSHA) {
-			err := errors.New("RepairManagedSymlinkForUpdate requires valid 64-hex expected SHA-256")
-			rep.Action = "failed"
-			rep.Reason = "invalid_expected_sha"
-			rep.Error = err.Error()
-			return rep, err
-		}
 		matched, vErr := VerifyStableBinaryIdentityLocked(binDir, goos, wantSHA)
 		if vErr != nil || !matched {
 			rep.OK = true
@@ -2044,7 +2092,13 @@ func (m *PathManager) repairManagedSymlink(ctx context.Context, env map[string]s
 	}
 
 	prevMeta, hasPrev, metaErr := readManagedPathMetadata(binDir)
-	if metaErr != nil || !hasPrev || prevMeta.SymlinkPath == "" {
+	if metaErr != nil {
+		rep.Action = "failed"
+		rep.Reason = "corrupt_metadata"
+		rep.Error = metaErr.Error()
+		return rep, metaErr
+	}
+	if !hasPrev || prevMeta.SymlinkPath == "" {
 		rep.OK = true
 		rep.Action = "skipped"
 		rep.Reason = "not_managed"

@@ -672,11 +672,16 @@ func (s *UpdateService) Update(ctx context.Context, req port.UpdateRequest) (por
 	// Stage 3: All locks released -> invoke newly installed binary's bounded 10s --post-apply reconciliation!
 	var postActions []port.PostApplyAction
 	var postWarnings []string
+	var postCommitWarnings []string
 	if commitRes.CleanupErr != nil {
-		postWarnings = append(postWarnings, "stage_cleanup: "+commitRes.CleanupErr.Error())
+		w := "stage_cleanup: " + commitRes.CleanupErr.Error()
+		postWarnings = append(postWarnings, w)
+		postCommitWarnings = append(postCommitWarnings, w)
 	}
 	if commitRes.StateSaveErr != nil {
-		postWarnings = append(postWarnings, "state_save: "+commitRes.StateSaveErr.Error())
+		w := "state_save: " + commitRes.StateSaveErr.Error()
+		postWarnings = append(postWarnings, w)
+		postCommitWarnings = append(postCommitWarnings, w)
 	}
 	if s.postApply != nil {
 		paCtx, paCancel := context.WithTimeout(ctx, postApplyStageTimeout)
@@ -718,6 +723,7 @@ func (s *UpdateService) Update(ctx context.Context, req port.UpdateRequest) (por
 	rep.DownloadSource = dlSource
 	rep.NextAllowedUnix = committedNextAllowed
 	rep.PostApplyActions = postActions
+	rep.PostCommitWarnings = postCommitWarnings
 	return RedactUpdateReport(rep), 0, nil
 }
 
@@ -949,17 +955,31 @@ func (s *UpdateService) runPostApply(ctx context.Context, req port.UpdateRequest
 			superseded = true
 		case pErr != nil || pRep.Action == "failed":
 			act.Status = "failed"
-			if pRep.Error != "" {
-				act.Message = pRep.Error
-			} else if pErr != nil {
-				act.Message = pErr.Error()
+			detail := pRep.Error
+			if detail == "" && pErr != nil {
+				detail = pErr.Error()
+			}
+			if pRep.Reason != "" {
+				if detail != "" && !strings.HasPrefix(detail, pRep.Reason+":") {
+					act.Message = pRep.Reason + ": " + detail
+				} else if detail != "" {
+					act.Message = detail
+				} else {
+					act.Message = pRep.Reason
+				}
+			} else {
+				act.Message = detail
 			}
 		case pRep.Action == "installed" || pRep.Action == "repaired" || pRep.SymlinkAction == "created" || pRep.SymlinkAction == "repaired":
 			act.Status = "fixed"
 			act.Message = pRep.SymlinkAction
 		default:
 			act.Status = "skipped"
-			act.Message = pRep.Reason
+			if pRep.Reason != "" {
+				act.Message = pRep.Reason
+			} else if pRep.Action == "up_to_date" {
+				act.Message = "up_to_date"
+			}
 		}
 		rep.PostApplyActions = append(rep.PostApplyActions, act)
 	}
@@ -1007,7 +1027,10 @@ func (s *UpdateService) runPostApply(ctx context.Context, req port.UpdateRequest
 	// Step 5: Recycle outdated companion daemon (preserves newer daemon versions like 2.1.0!).
 	if s.daemonCtrl != nil {
 		dRes, dErr := s.daemonCtrl.ShutdownIfOutdated(ctx, expected.Version)
-		if errors.Is(dErr, port.ErrUninstallInProgress) {
+		if errors.Is(dErr, port.ErrUninstallInProgress) || dRes.Reason == "uninstall_in_progress" {
+			if dErr == nil {
+				dErr = port.ErrUninstallInProgress
+			}
 			return failUninstall(dErr)
 		}
 		act := port.PostApplyAction{ID: "daemon.recycle"}
@@ -1015,6 +1038,22 @@ func (s *UpdateService) runPostApply(ctx context.Context, req port.UpdateRequest
 		case dErr != nil:
 			act.Status = "failed"
 			act.Message = dErr.Error()
+		case dRes.Action == "failed":
+			act.Status = "failed"
+			switch {
+			case dRes.Reason != "" && dRes.Message != "":
+				if strings.HasPrefix(dRes.Message, dRes.Reason+":") {
+					act.Message = dRes.Message
+				} else {
+					act.Message = dRes.Reason + ": " + dRes.Message
+				}
+			case dRes.Message != "":
+				act.Message = dRes.Message
+			case dRes.Reason != "":
+				act.Message = dRes.Reason
+			default:
+				act.Message = "daemon recycle failed"
+			}
 		case dRes.Action == "shutdown" || dRes.Action == "removed_stale_socket":
 			act.Status = "fixed"
 			act.Message = dRes.Action

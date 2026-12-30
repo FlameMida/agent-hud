@@ -977,3 +977,108 @@ func TestInspectHostDependenciesSnapshotPiCodexPluginAndCanonicalHooks(t *testin
 		t.Fatalf("InspectHostDependencies created data dir: %v", err)
 	}
 }
+
+func TestEnsureManagedSkillAndPiPackageForUpdateSurfaceForeignSkillAndCorruptWireState(t *testing.T) {
+	setupStableBin := func(t *testing.T, env map[string]string) port.ExpectedBinaryIdentity {
+		t.Helper()
+		srcDir := t.TempDir()
+		binName := "agent-hud"
+		if runtime.GOOS == "windows" {
+			binName = "agent-hud.exe"
+		}
+		binBytes := []byte("#!/bin/sh\necho 2.2.0\n")
+		srcBin := filepath.Join(srcDir, binName)
+		if err := os.WriteFile(srcBin, binBytes, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		installEnv := make(map[string]string, len(env)+1)
+		for k, v := range env {
+			installEnv[k] = v
+		}
+		installEnv["AGENT_HUD_NO_MODIFY_PATH"] = "1"
+		bm := paths.NewBinaryManager(paths.WithExecutablePathFn(func() (string, error) { return srcBin, nil }))
+		if res, err := bm.InstallToStable(t.Context(), "2.2.0", installEnv); err != nil {
+			t.Fatalf("InstallToStable: %v (res=%+v)", err, res)
+		}
+		return port.ExpectedBinaryIdentity{
+			Version: "2.2.0",
+			SHA256:  mustSHA256(binBytes),
+		}
+	}
+
+	// (a) Host settings absent, standalone third-party Agy SKILL.md exists -> skipped (foreign_preserved), zero writes.
+	t.Run("standalone_foreign_agy_skill_preserved_zero_writes", func(t *testing.T) {
+		env, _ := isolatedSettingsEnv(t)
+		expected := setupStableBin(t, env)
+		skillDir := filepath.Join(env["ANTIGRAVITY_SKILLS_DIR"], "agent-hud")
+		if err := os.MkdirAll(skillDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		skillFile := filepath.Join(skillDir, "SKILL.md")
+		origSkill := []byte("# custom third-party skill\n")
+		if err := os.WriteFile(skillFile, origSkill, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		store := settings.NewJSONSettingsStore(
+			settings.WithEnv(env),
+			settings.WithEmbeddedPiPackage(agenthud.PiPackageFS, "2.2.0"),
+		)
+		act, err := store.EnsureManagedSkillForUpdate("agy", expected)
+		if err != nil || act.Status != "skipped" || act.Message != "foreign_preserved" {
+			t.Fatalf("EnsureManagedSkillForUpdate(agy) = (%+v, %v), want skipped/foreign_preserved", act, err)
+		}
+		after, _ := os.ReadFile(skillFile)
+		if string(after) != string(origSkill) {
+			t.Fatalf("third-party SKILL.md mutated: %q", string(after))
+		}
+		wsPath := filepath.Join(paths.DataDir(env), "wire-state", "agy.json")
+		if _, sErr := os.Lstat(wsPath); !os.IsNotExist(sErr) {
+			t.Fatalf("expected zero wire-state writes, but %s exists (err=%v)", wsPath, sErr)
+		}
+	})
+
+	// (b) Host settings absent, corrupt wire-state/agy.json -> failed (corrupt_wire_state: ...).
+	t.Run("corrupt_agy_wire_state_surfaces_failure", func(t *testing.T) {
+		env, _ := isolatedSettingsEnv(t)
+		expected := setupStableBin(t, env)
+		wsDir := filepath.Join(paths.DataDir(env), "wire-state")
+		if err := os.MkdirAll(wsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsDir, "agy.json"), []byte("{corrupt wire state"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		store := settings.NewJSONSettingsStore(
+			settings.WithEnv(env),
+			settings.WithEmbeddedPiPackage(agenthud.PiPackageFS, "2.2.0"),
+		)
+		act, err := store.EnsureManagedSkillForUpdate("agy", expected)
+		if err == nil || act.Status != "failed" || !strings.HasPrefix(act.Message, "corrupt_wire_state:") {
+			t.Fatalf("EnsureManagedSkillForUpdate(agy corrupt ws) = (%+v, %v), want failed with corrupt_wire_state: prefix", act, err)
+		}
+	})
+
+	// (c) pi-package absent, corrupt wire-state/pi.json -> failed (corrupt_wire_state: ...).
+	t.Run("corrupt_pi_wire_state_surfaces_failure", func(t *testing.T) {
+		env, _ := isolatedSettingsEnv(t)
+		expected := setupStableBin(t, env)
+		wsDir := filepath.Join(paths.DataDir(env), "wire-state")
+		if err := os.MkdirAll(wsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(wsDir, "pi.json"), []byte("{corrupt pi wire state"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		store := settings.NewJSONSettingsStore(
+			settings.WithEnv(env),
+			settings.WithEmbeddedPiPackage(agenthud.PiPackageFS, "2.2.0"),
+		)
+		act, err := store.EnsureManagedPiPackageForUpdate(expected)
+		if err == nil || act.Status != "failed" || !strings.HasPrefix(act.Message, "corrupt_wire_state:") {
+			t.Fatalf("EnsureManagedPiPackageForUpdate(corrupt ws) = (%+v, %v), want failed with corrupt_wire_state: prefix", act, err)
+		}
+	})
+}

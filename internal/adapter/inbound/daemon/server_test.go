@@ -701,3 +701,68 @@ func TestDaemonEnvAllowlistMonotonicOfflineAndHudNormalHeightForwarding(t *testi
 		}
 	})
 }
+
+func TestProbeDistinguishesMissingEndpointFromRealFailures(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket probe failure matrix runs on POSIX")
+	}
+	sockDir, err := os.MkdirTemp("/tmp", "ahd-prb-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+
+	// 1. Confirmed missing endpoint with valid ctx -> (Running=false, StaleSocket=false, Warning=""), err==nil.
+	missingSock := filepath.Join(sockDir, "missing.sock")
+	res, err := daemon.Probe(context.Background(), missingSock, 150*time.Millisecond)
+	if err != nil {
+		t.Fatalf("Probe on confirmed missing socket returned err=%v, want nil (res=%+v)", err, res)
+	}
+	if res.Running || res.StaleSocket || res.Warning != "" {
+		t.Fatalf("Probe on confirmed missing socket = %+v, want Running=false StaleSocket=false Warning=\"\"", res)
+	}
+
+	// 2. Canceled ctx MUST fail with non-nil err and non-empty Warning (even when socket doesn't exist).
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	resC, errC := daemon.Probe(cancelCtx, missingSock, 150*time.Millisecond)
+	if errC == nil || resC.Warning == "" {
+		t.Fatalf("Probe with canceled ctx expected err!=nil and Warning!=\"\", got res=%+v err=%v", resC, errC)
+	}
+
+	// 3. Regular non-socket file -> real dial failure (err!=nil, Warning!="", StaleSocket=false).
+	nonSock := filepath.Join(sockDir, "regular-file")
+	if err := os.WriteFile(nonSock, []byte("not-a-socket"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resNS, errNS := daemon.Probe(context.Background(), nonSock, 150*time.Millisecond)
+	if errNS == nil || resNS.Warning == "" || resNS.StaleSocket {
+		t.Fatalf("Probe on regular file expected err!=nil Warning!=\"\" StaleSocket=false, got res=%+v err=%v", resNS, errNS)
+	}
+
+	// 4. Listener returning malformed pong -> real failure (err!=nil, Warning!="").
+	badSock := filepath.Join(sockDir, "badpong.sock")
+	ln, err := net.Listen("unix", badSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				r := bufio.NewReader(conn)
+				_, _ = r.ReadBytes('\n')
+				_, _ = conn.Write([]byte("{\"type\":\"not_pong\"}\n"))
+			}(c)
+		}
+	}()
+	resBad, errBad := daemon.Probe(context.Background(), badSock, 200*time.Millisecond)
+	if errBad == nil || resBad.Warning == "" || resBad.Running {
+		t.Fatalf("Probe on malformed pong expected err!=nil Warning!=\"\" Running=false, got res=%+v err=%v", resBad, errBad)
+	}
+}

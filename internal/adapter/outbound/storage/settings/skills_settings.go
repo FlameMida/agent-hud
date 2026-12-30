@@ -685,6 +685,47 @@ func (s *JSONSettingsStore) EnsureManagedSkillForUpdate(host string, expected po
 		return act, nil
 	}
 
+	// Read-only wire-state check BEFORE early exits so corrupt/unreadable wire-state is surfaced.
+	rec, hasRec, wsErr := s.readWireStateReadOnly(h)
+	if wsErr != nil {
+		msg := "corrupt_wire_state: " + wsErr.Error()
+		act.Status = "failed"
+		act.Message = msg
+		return act, errors.New(msg)
+	}
+
+	classifyStandaloneOnMissingHost := func() (port.PostApplyAction, error) {
+		skillPath, status, skillErr := s.classifySkillReadOnly(h, rec, hasRec)
+		switch status {
+		case "foreign_preserved":
+			if skillPath != "" {
+				act.Target = skillPath
+			}
+			act.Status = "skipped"
+			act.Message = "foreign_preserved"
+			return act, nil
+		case "error":
+			if skillPath != "" {
+				act.Target = skillPath
+			}
+			act.Status = "failed"
+			act.Message = skillErr
+			return act, errors.New(skillErr)
+		default:
+			if skillErr != "" {
+				if skillPath != "" {
+					act.Target = skillPath
+				}
+				act.Status = "failed"
+				act.Message = skillErr
+				return act, errors.New(skillErr)
+			}
+			act.Status = "skipped"
+			act.Message = "not_installed"
+			return act, nil
+		}
+	}
+
 	var sp string
 	switch h {
 	case "claude", "agy":
@@ -693,23 +734,13 @@ func (s *JSONSettingsStore) EnsureManagedSkillForUpdate(host string, expected po
 		sp, err = s.codexConfigPath()
 	}
 	if err != nil {
-		act.Status = "skipped"
-		act.Message = "not_installed"
-		return act, nil
+		return classifyStandaloneOnMissingHost()
 	}
 	if _, statErr := os.Lstat(sp); errors.Is(statErr, os.ErrNotExist) {
-		act.Status = "skipped"
-		act.Message = "not_installed"
-		return act, nil
+		return classifyStandaloneOnMissingHost()
 	}
 
 	// Read-only classification before taking host settings locks: only update if already managed & outdated!
-	rec, hasRec, rErr := s.readWireStateReadOnly(h)
-	if rErr != nil {
-		act.Status = "failed"
-		act.Message = rErr.Error()
-		return act, rErr
-	}
 	skillPath, status, skillErr := s.classifySkillReadOnly(h, rec, hasRec)
 	if skillPath != "" {
 		act.Target = skillPath

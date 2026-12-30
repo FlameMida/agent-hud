@@ -710,14 +710,21 @@ func Probe(ctx context.Context, socketPath string, timeout time.Duration) (port.
 	}
 	res := port.DaemonCheck{SocketPath: socketPath}
 	if strings.TrimSpace(socketPath) == "" {
-		return res, errors.New("empty socket path")
+		err := errors.New("empty socket path")
+		res.Warning = err.Error()
+		return res, err
 	}
 
 	conn, err := dialLocal(ctx, socketPath, timeout)
 	if err != nil {
 		if isStaleSocketPath(socketPath, err) {
 			res.StaleSocket = true
+			return res, err
 		}
+		if (ctx == nil || ctx.Err() == nil) && isEndpointMissing(socketPath, err) {
+			return res, nil
+		}
+		res.Warning = fmt.Sprintf("daemon probe dial failed: %v", err)
 		return res, err
 	}
 	defer func() { _ = conn.Close() }()
@@ -725,21 +732,27 @@ func Probe(ctx context.Context, socketPath string, timeout time.Duration) (port.
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 	pingBytes, _ := json.Marshal(Request{ID: "probe", Type: "ping"})
 	if _, wErr := conn.Write(append(pingBytes, '\n')); wErr != nil {
+		res.Warning = fmt.Sprintf("daemon probe write failed: %v", wErr)
 		return res, wErr
 	}
 
 	r := bufio.NewReaderSize(conn, 8*1024)
 	line, oversized, rErr := readBoundedLine(r, 64*1024)
 	if oversized {
-		return res, errors.New("oversized probe response")
+		err := errors.New("oversized probe response")
+		res.Warning = err.Error()
+		return res, err
 	}
 	if rErr != nil {
+		res.Warning = fmt.Sprintf("daemon probe read failed: %v", rErr)
 		return res, rErr
 	}
 
 	var pong PongResponse
 	if uErr := json.Unmarshal(line, &pong); uErr != nil || pong.Type != "pong" {
-		return res, errors.New("invalid pong response")
+		err := errors.New("invalid pong response")
+		res.Warning = err.Error()
+		return res, err
 	}
 	res.Running = true
 	res.Version = pong.Version

@@ -828,3 +828,149 @@ func TestUpdateService_ReviewFixes_CooldownFormulaRules0To5AndWarnings(t *testin
 		}
 	})
 }
+
+type fakePathCfgForUpdateTruth struct {
+	rep port.PathConfigReport
+	err error
+}
+
+func (f *fakePathCfgForUpdateTruth) InspectPath(map[string]string) port.PathConfigReport {
+	return port.PathConfigReport{}
+}
+func (f *fakePathCfgForUpdateTruth) InstallPath(context.Context, map[string]string, port.PathInstallOptions) (port.PathConfigReport, error) {
+	return port.PathConfigReport{}, nil
+}
+func (f *fakePathCfgForUpdateTruth) UninstallPath(context.Context, map[string]string) (port.PathConfigReport, error) {
+	return port.PathConfigReport{}, nil
+}
+func (f *fakePathCfgForUpdateTruth) UninstallPathForUninstall(map[string]string, port.PathUninstallOptions) (port.PathConfigReport, error) {
+	return port.PathConfigReport{}, nil
+}
+func (f *fakePathCfgForUpdateTruth) SnapshotManagedPath(map[string]string) (*port.FrozenPathManifest, bool, error) {
+	return nil, false, nil
+}
+func (f *fakePathCfgForUpdateTruth) RepairManagedSymlinkIfOwned(context.Context, map[string]string) (port.PathConfigReport, error) {
+	return f.rep, f.err
+}
+func (f *fakePathCfgForUpdateTruth) RepairManagedSymlinkForUpdate(context.Context, map[string]string, port.ExpectedBinaryIdentity) (port.PathConfigReport, error) {
+	return f.rep, f.err
+}
+
+func TestUpdatePostApplyPreservesDaemonFailuresPathReasonAndPostCommitWarnings(t *testing.T) {
+	ctx := context.Background()
+	validSHA := strings.Repeat("a", 64)
+
+	// (a) ShutdownIfOutdated returns Action="failed", err=nil -> daemon.recycle maps to Status="failed".
+	t.Run("daemon_failed_action_without_err_maps_to_failed", func(t *testing.T) {
+		dCtrl := &fakeDaemonCtrlForUpdate{
+			shutdownRes: port.DaemonShutdownResult{
+				Action:  "failed",
+				Reason:  "dial_failed",
+				Message: "permission denied",
+			},
+		}
+		svc := app.NewUpdateService("2.2.0", &fakeUpdateConfigStore{}, &fakeReleaseFetcher{}, &fakeArchiveVerifier{}, nil, update.NewStateStore(t.TempDir()), nil, nil, nil, dCtrl, time.Now)
+		rep, code, err := svc.Update(ctx, port.UpdateRequest{
+			PostApply:       true,
+			ExpectedVersion: "2.2.0",
+			ExpectedSHA256:  validSHA,
+		})
+		if err != nil || code != 0 {
+			t.Fatalf("post-apply daemon failed = (%+v, %d, %v)", rep, code, err)
+		}
+		if len(rep.PostApplyActions) != 1 || rep.PostApplyActions[0].ID != "daemon.recycle" || rep.PostApplyActions[0].Status != "failed" {
+			t.Fatalf("expected daemon.recycle Status=failed, got %+v", rep.PostApplyActions)
+		}
+	})
+
+	// (b) ShutdownIfOutdated returns Reason="uninstall_in_progress", err=nil -> failUninstall exit 1 without panic.
+	t.Run("daemon_uninstall_in_progress_nil_err_fails_cleanly", func(t *testing.T) {
+		dCtrl := &fakeDaemonCtrlForUpdate{
+			shutdownRes: port.DaemonShutdownResult{
+				Action:  "failed",
+				Reason:  "uninstall_in_progress",
+				Message: "uninstall is already in progress",
+			},
+		}
+		svc := app.NewUpdateService("2.2.0", &fakeUpdateConfigStore{}, &fakeReleaseFetcher{}, &fakeArchiveVerifier{}, nil, update.NewStateStore(t.TempDir()), nil, nil, nil, dCtrl, time.Now)
+		rep, code, err := svc.Update(ctx, port.UpdateRequest{
+			PostApply:       true,
+			ExpectedVersion: "2.2.0",
+			ExpectedSHA256:  validSHA,
+		})
+		if code != 1 || rep.OK || rep.Action != "failed" || rep.Reason != "uninstall_in_progress" || !errors.Is(err, port.ErrUninstallInProgress) {
+			t.Fatalf("daemon uninstall_in_progress = (%+v, %d, %v), want exit 1 failed/uninstall_in_progress", rep, code, err)
+		}
+	})
+
+	// (c) path.symlink normalizes up_to_date empty reason AND preserves "<reason>: <detail>" on failure.
+	t.Run("path_symlink_up_to_date_and_structured_failure_prefix", func(t *testing.T) {
+		pUpToDate := &fakePathCfgForUpdateTruth{
+			rep: port.PathConfigReport{OK: true, Action: "up_to_date", Reason: "", SymlinkPath: "/tmp/bin/agent-hud"},
+		}
+		svc1 := app.NewUpdateService("2.2.0", &fakeUpdateConfigStore{}, &fakeReleaseFetcher{}, &fakeArchiveVerifier{}, nil, update.NewStateStore(t.TempDir()), nil, pUpToDate, nil, nil, time.Now)
+		rep1, code1, _ := svc1.Update(ctx, port.UpdateRequest{PostApply: true, ExpectedVersion: "2.2.0", ExpectedSHA256: validSHA})
+		if code1 != 0 || len(rep1.PostApplyActions) != 1 || rep1.PostApplyActions[0].Status != "skipped" || rep1.PostApplyActions[0].Message != "up_to_date" {
+			t.Fatalf("path.symlink up_to_date = %+v (code=%d), want skipped/up_to_date", rep1.PostApplyActions, code1)
+		}
+
+		pCorrupt := &fakePathCfgForUpdateTruth{
+			rep: port.PathConfigReport{Action: "failed", Reason: "corrupt_metadata", Error: "unexpected EOF"},
+			err: errors.New("unexpected EOF"),
+		}
+		svc2 := app.NewUpdateService("2.2.0", &fakeUpdateConfigStore{}, &fakeReleaseFetcher{}, &fakeArchiveVerifier{}, nil, update.NewStateStore(t.TempDir()), nil, pCorrupt, nil, nil, time.Now)
+		rep2, code2, _ := svc2.Update(ctx, port.UpdateRequest{PostApply: true, ExpectedVersion: "2.2.0", ExpectedSHA256: validSHA})
+		if code2 != 0 || len(rep2.PostApplyActions) != 1 || rep2.PostApplyActions[0].Status != "failed" || !strings.HasPrefix(rep2.PostApplyActions[0].Message, "corrupt_metadata:") {
+			t.Fatalf("path.symlink corrupt_metadata = %+v (code=%d), want failed with corrupt_metadata: prefix", rep2.PostApplyActions, code2)
+		}
+	})
+
+	// (d) Post-commit CleanupErr/StateSaveErr populate redacted PostCommitWarnings (json:"-"), exit 0.
+	t.Run("post_commit_warnings_populated_redacted_and_hidden_from_json", func(t *testing.T) {
+		binBytes := []byte("new-bin-2.2.0")
+		sum := sha256.Sum256(binBytes)
+		binSHA := hex.EncodeToString(sum[:])
+		stStore := update.NewStateStore(t.TempDir())
+		fetcher := &fakeReleaseFetcher{
+			latestTag: "v2.2.0",
+			checksums: defaultTestChecksums("2.2.0", binSHA),
+		}
+		binInst := &fakeBinaryInstallerForUpdate{
+			eligOK: true,
+			commitFn: func(_ context.Context, req port.BinaryCommitRequest) (port.BinaryCommitResult, error) {
+				u, _, _ := req.AcquireUpdateLock()
+				defer u()
+				if req.OnCommitted != nil {
+					_ = req.OnCommitted()
+				}
+				return port.BinaryCommitResult{
+					Action:          "updated",
+					PreviousVersion: "2.1.0",
+					StablePath:      "/tmp/agent-hud",
+					CommittedSHA256: req.ExpectedSHA256,
+					CleanupErr:      errors.New("remove stage failed token sk-secret123456"),
+					StateSaveErr:    errors.New("save state failed token sk-secret999999"),
+				}, nil
+			},
+		}
+		svc := app.NewUpdateService("2.1.0", &fakeUpdateConfigStore{}, fetcher, &fakeArchiveVerifier{}, binInst, stStore, &fakePostApplyRunner{}, nil, nil, nil, time.Now)
+		rep, code, err := svc.Update(ctx, port.UpdateRequest{})
+		if err != nil || code != 0 || rep.Action != "updated" {
+			t.Fatalf("post-commit warnings update = (%+v, %d, %v)", rep, code, err)
+		}
+		if len(rep.PostCommitWarnings) != 2 {
+			t.Fatalf("expected 2 PostCommitWarnings, got %+v", rep.PostCommitWarnings)
+		}
+		joined := strings.Join(rep.PostCommitWarnings, "\n")
+		if !strings.Contains(joined, "stage_cleanup:") || !strings.Contains(joined, "state_save:") {
+			t.Fatalf("missing stage_cleanup/state_save prefixes: %q", joined)
+		}
+		if strings.Contains(joined, "sk-secret123456") || strings.Contains(joined, "sk-secret999999") {
+			t.Fatalf("PostCommitWarnings leaked secret: %q", joined)
+		}
+		rawJSON, _ := json.Marshal(rep)
+		if strings.Contains(strings.ToLower(string(rawJSON)), "postcommitwarnings") {
+			t.Fatalf("PostCommitWarnings leaked into public JSON: %s", string(rawJSON))
+		}
+	})
+}

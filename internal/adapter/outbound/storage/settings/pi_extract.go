@@ -392,6 +392,13 @@ func (s *JSONSettingsStore) EnsureManagedPiPackageForUpdate(expected port.Expect
 		return act, nil
 	}
 
+	if _, _, wsErr := s.readWireStateReadOnly("pi"); wsErr != nil {
+		msg := "corrupt_wire_state: " + wsErr.Error()
+		act.Status = "failed"
+		act.Message = msg
+		return act, errors.New(msg)
+	}
+
 	pkgDir := filepath.Join(dd, piPackageDirName)
 	prevDir := filepath.Join(dd, piPackageDirName+".prev")
 	_, pkgStatErr := os.Lstat(pkgDir)

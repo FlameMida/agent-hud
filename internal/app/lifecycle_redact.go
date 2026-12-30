@@ -530,5 +530,8 @@ func RedactUpdateReport(r port.UpdateReport) port.UpdateReport {
 			out.PostApplyActions[i] = a
 		}
 	}
+	if len(r.PostCommitWarnings) > 0 {
+		out.PostCommitWarnings = redactStringSliceText(r.PostCommitWarnings)
+	}
 	return out
 }

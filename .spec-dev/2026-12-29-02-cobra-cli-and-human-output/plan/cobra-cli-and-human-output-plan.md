@@ -313,7 +313,7 @@
 - 消费：T02 的 `cli.out.update.*`、T03 的 `newRootCmd` / `cobraRunConfig.Verbose`
 - 产出：权威接口表中 `UpdateReport.PostCommitWarnings`、`daemon.Probe`/`ShutdownIfOutdated`/`waitForDaemonExit`、`repairManagedSymlink`、`EnsureManagedSkillForUpdate`/`EnsureManagedPiPackageForUpdate`、`cliPresenter`、`RenderUpdate`
 
-- [ ] **步骤 1：准备最小可编译字段骨架并编写失败测试**
+- [x] **步骤 1：准备最小可编译字段骨架并编写失败测试**
 
   先仅在 `internal/port/inbound.go` 为 `UpdateReport` 声明 `PostCommitWarnings []string`（`json:"-"`，零行为改动），使全部新增测试直接编译并在真实行为断言处变红：
   1. `internal/adapter/inbound/daemon/server_test.go` 新增 `TestProbeDistinguishesMissingEndpointFromRealFailures`：验证缺失套接字返 `(Running=false, StaleSocket=false, Warning=""), err==nil`；已取消 `ctx`、无权限/非套接字文件或返回畸形 `pong` 的测试监听端均返 `err != nil` 且 `Warning != ""`。
@@ -325,7 +325,7 @@
      - 覆盖 `updated`（`2.1.0 → 2.2.0` 折叠 6 项不含 `windows.old_cleanup`/`action=updated`/`skipped (skipped)`，`--verbose` 展开 6 项；缺失旧版本与同版防御性渲染）、非良性/第三方保护/损坏元数据/语义不明跳过项（默认绝不折叠，对 `skipped`/`skipped` 去复读）、`PostCommitWarnings` 醒目展示、`up_to_date`、`update_available`、全部生产 `skipped` 原因 + 未知中性回退、`post_applied`、`failed` 及前台/后台 `uninstall_in_progress` 退出码透传；
      - 验证独立 `stdout`/`stderr` 着色与 `NO_COLOR=1`、`TERM=dumb`、非 TTY writer 零 `\x1b[`，`NO_COLOR=""` 在模拟 TTY 下允许着色，全部输出与错误经脱敏零泄漏敏感令牌。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   分别运行 5 包测试确认行为断言失败（零编译错误）：
   1. `CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/inbound/daemon -run "TestProbeDistinguishesMissingEndpointFromRealFailures|TestShutdownIfOutdatedPopulatesReasonsAndFailsOnDialOrLiveLockErrors"`
@@ -335,7 +335,7 @@
   5. `CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/inbound/cli -run "TestUpdateHumanOutput|TestPresenterPerStream"`
   预期：五包均在目标行为断言失败。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. `internal/adapter/inbound/daemon/{server,shutdown}.go`：按设计升级 `Probe`、`ShutdownIfOutdated` 与 `waitForDaemonExit`。
   2. `internal/adapter/outbound/storage/paths/path_common.go`：升级 `repairManagedSymlink` 分离 `corrupt_metadata`/`invalid_bin_dir`/`bin_dir_inaccessible` 与 `not_managed`。
@@ -343,22 +343,25 @@
   4. `internal/app/lifecycle_redact.go` 与 `internal/app/update_service.go`：`RedactUpdateReport` 脱敏 `PostCommitWarnings`；`Update` 填充提交后 `stage_cleanup`/`state_save` 至 `rep.PostCommitWarnings`；`runPostApply` 修复 Step 2 与 Step 5 映射。
   5. 创建 `internal/adapter/inbound/cli/presenter.go` 与 `internal/adapter/inbound/cli/presenter_update.go`，在 `update_cmd.go` 接入 `RenderUpdate`，保持 `--json` 与服务退出码透传不变。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/inbound/daemon ./internal/adapter/outbound/storage/paths -run "TestProbe|TestShutdownIfOutdated|TestRepairManagedSymlink|TestDaemon" && CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/outbound/storage/settings -run TestEnsureManagedSkillAndPiPackageForUpdateSurfaceForeignSkillAndCorruptWireState && CGO_ENABLED=1 go test -race -count=1 -v ./internal/app -run "TestUpdate" && CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/inbound/cli -run "TestUpdate|TestPresenterPerStream" && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test -count=1 ./internal -run TestASTArchitectureBoundaries`
   预期：全部通过。
 
-- [ ] **步骤 5：还原自查**
+- [x] **步骤 5：还原自查**
 
   编译 `CGO_ENABLED=0 go build -o /tmp/agent-hud-check ./cmd/agent-hud`，运行并对照定稿 `final-cli-v1.html` 页签 2 核验：
   - `LANG=zh_CN.UTF-8 /tmp/agent-hud-check update --check --offline`、`--verbose`、`LANG=en_US.UTF-8 /tmp/agent-hud-check update --check --offline`、`NO_COLOR=1 /tmp/agent-hud-check update --check --offline`
   验证完毕删除 `/tmp/agent-hud-check`。
 
-- [ ] **步骤 6：提交**
+- [x] **步骤 6：提交**
 
   `git commit -m "feat(T04): add dual-stream CLI presenter, preserve update/daemon/path/skill truth signals, and render update"`
 
 红转绿记录：
+- 路径：先行红绿（五包目标测试先红后绿）。
+- 有效红：`daemon`（缺失套接字 `Probe` 误返 `err`、`ShutdownIfOutdated` 空 `Reason` 与未拦截活跃/损坏锁）、`paths`（损坏元数据/非法/不可访问 `binDir` 均误吞入 `not_managed` 或 `stable_binary_missing`）、`settings`（宿主配置缺失早退吞掉独立第三方 Agy Skill 与损坏 wire-state）、`app`（`daemon.recycle` `Action="failed"` 与 `uninstall_in_progress` 落入 `skipped`、`path.symlink` `up_to_date` 原因置空、`PostCommitWarnings` 为空）、`cli`（仍输出旧版 `update: action=...` logfmt 且无 TTY 色彩控制）。
+- 转绿：全部 5 包目标测试（含 `cli` `Update|Presenter`）、`go vet ./...` 与 `TestASTArchitectureBoundaries` 在 `-race` 下全绿。
 
 ---
 
@@ -503,3 +506,4 @@
 - **任务外发现**：（暂无）
 - **界面还原自查**：
   - T03（定稿 `final-cli-v1.html` 页签 1）：实跑 `zh-CN`/`en`/`ja` 根 `--help`、`update --help`、`config --help`、`NO_COLOR=1 --help`（0 条 ANSI 序列）、`update --bogus`（stderr exit 2）与 `update --bogus --json`（stdout 单行 JSON、stderr 空、exit 2）；自查中修正两处版式细节（共享 `Flags`/`Global Flags` 参数列宽使 `--verbose` 对齐 `-h, --help`，以及中文全角冒号后去除多余空格），已删除 `/tmp/agent-hud-check`。剩余差异：无阻塞差异（用法行占位沿用 Cobra 标准 `[flags]`/`[command]`）。
+  - T04（定稿 `final-cli-v1.html` 页签 2）：实跑 `zh-CN`/`en` `update --check --offline`、`--verbose` 与 `NO_COLOR=1`（0 条 ANSI 序列），输出 `– 已跳过更新  当前处于离线模式` / `– Update skipped  offline mode enabled`，与定稿简洁风格一致，已删除 `/tmp/agent-hud-check`。剩余差异：无。

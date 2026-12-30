@@ -26,6 +26,9 @@ type updateCmdParams struct {
 	CWD             string
 	CWDExplicit     bool
 	AsJSON          bool
+	Verbose         bool
+	Locale          string
+	Tr              port.Translator
 }
 
 func (r *Runner) execUpdate(ctx context.Context, p updateCmdParams, stdout, stderr io.Writer, env map[string]string) int {
@@ -81,25 +84,15 @@ func (r *Runner) execUpdate(ctx context.Context, p updateCmdParams, stdout, stde
 		return exitCode
 	}
 
-	if stdout != nil {
-		_, _ = fmt.Fprintf(stdout, "update: action=%s current=%s", rep.Action, rep.CurrentVersion)
-		if rep.LatestVersion != "" {
-			_, _ = fmt.Fprintf(stdout, " latest=%s", rep.LatestVersion)
-		}
-		if rep.Reason != "" {
-			_, _ = fmt.Fprintf(stdout, " reason=%s", rep.Reason)
-		}
-		_, _ = fmt.Fprintln(stdout)
-		for _, a := range rep.PostApplyActions {
-			_, _ = fmt.Fprintf(stdout, "  %s: %s", a.ID, a.Status)
-			if a.Message != "" {
-				_, _ = fmt.Fprintf(stdout, " (%s)", a.Message)
-			}
-			_, _ = fmt.Fprintln(stdout)
-		}
+	tr := p.Tr
+	if tr == nil {
+		tr = r.deps.Translator
 	}
-	if err != nil && stderr != nil && rep.Error != "" {
-		_, _ = fmt.Fprintln(stderr, rep.Error)
+	loc := p.Locale
+	if loc == "" {
+		loc = resolveCLILocale(env, r.deps.ConfigStore, tr)
 	}
+	pres := newCLIPresenter(stdout, stderr, env, tr, loc, p.Verbose)
+	pres.RenderUpdate(rep, p.Force, err)
 	return exitCode
 }

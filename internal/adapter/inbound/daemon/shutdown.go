@@ -487,6 +487,17 @@ func (c *Controller) IsPIDDead(pid int) bool {
 	return paths.ProbePIDLiveness(pid) == paths.LockDead
 }
 
+// isLockInactive reports true strictly when lockPath is confirmed absent (ENOENT)
+// or exists and CheckLockLiveness confirms LockDead. Existing LockAlive or LockUnknown
+// (corrupt/unparseable/unreadable) locks return false (not confirmed inactive).
+func isLockInactive(lockPath string) bool {
+	if _, err := os.Lstat(lockPath); os.IsNotExist(err) {
+		return true
+	}
+	live, _, _ := paths.CheckLockLiveness(lockPath)
+	return live == paths.LockDead
+}
+
 // ShutdownIfOutdated coordinates daemon-upgrade.lock (never locking daemon-start.lock to prevent
 // startup deadlocks), verifies strict semver ordering (never letting an older client kill a newer
 // daemon or an incomparable "dev" build), prefers capability-negotiated IPC "shutdown", and enforces
@@ -496,6 +507,7 @@ func ShutdownIfOutdated(ctx context.Context, socketPath, cacheDir, expectedVersi
 	if sock == "" {
 		return port.DaemonShutdownResult{
 			Action:  "skipped",
+			Reason:  "empty_socket_path",
 			Message: "empty daemon socket path",
 		}, nil
 	}
@@ -527,18 +539,30 @@ func ShutdownIfOutdated(ctx context.Context, socketPath, cacheDir, expectedVersi
 	if lockErr != nil {
 		return port.DaemonShutdownResult{
 			Action:  "failed",
+			Reason:  "lock_error",
 			Message: fmt.Sprintf("acquire daemon-upgrade.lock: %v", lockErr),
 		}, nil
 	}
 	defer unlockUpgrade()
 
-	// 1. Dial endpoint; clean stale socket if present, or skip cleanly if no daemon is running.
+	liveLockPath := filepath.Join(lockDir, "daemon-live.lock")
+
+	// 1. Dial endpoint; clean stale socket if present, or skip cleanly only when endpoint is
+	// confirmed missing and daemon-live.lock is inactive.
 	conn, dialErr := dialLocal(ctx, sock, 250*time.Millisecond)
 	if dialErr != nil {
 		if isStaleSocketPath(sock, dialErr) {
+			if !isLockInactive(liveLockPath) {
+				return port.DaemonShutdownResult{
+					Action:  "failed",
+					Reason:  "daemon_live_lock_active",
+					Message: "stale socket detected while daemon-live.lock is still active",
+				}, nil
+			}
 			if rmErr := removeStaleSocketPath(sock); rmErr != nil {
 				return port.DaemonShutdownResult{
 					Action:  "failed",
+					Reason:  "remove_stale_socket_failed",
 					Method:  "stale_socket",
 					Message: fmt.Sprintf("remove stale socket: %v", rmErr),
 				}, nil
@@ -549,9 +573,24 @@ func ShutdownIfOutdated(ctx context.Context, socketPath, cacheDir, expectedVersi
 				Message: "removed stale daemon socket",
 			}, nil
 		}
+		if (ctx == nil || ctx.Err() == nil) && isEndpointMissing(sock, dialErr) {
+			if !isLockInactive(liveLockPath) {
+				return port.DaemonShutdownResult{
+					Action:  "failed",
+					Reason:  "daemon_live_lock_active",
+					Message: "daemon socket missing while daemon-live.lock is still active",
+				}, nil
+			}
+			return port.DaemonShutdownResult{
+				Action:  "skipped",
+				Reason:  "not_running",
+				Message: "companion daemon not running",
+			}, nil
+		}
 		return port.DaemonShutdownResult{
-			Action:  "skipped",
-			Message: "companion daemon not running",
+			Action:  "failed",
+			Reason:  "dial_failed",
+			Message: fmt.Sprintf("dial daemon endpoint: %v", dialErr),
 		}, nil
 	}
 	defer func() { _ = conn.Close() }()
@@ -596,6 +635,7 @@ func ShutdownIfOutdated(ctx context.Context, socketPath, cacheDir, expectedVersi
 	if !comparable {
 		return port.DaemonShutdownResult{
 			Action:        "skipped",
+			Reason:        "incomparable_version",
 			RunningBefore: true,
 			DaemonVersion: hello.Version,
 			PID:           hello.PID,
@@ -605,6 +645,7 @@ func ShutdownIfOutdated(ctx context.Context, socketPath, cacheDir, expectedVersi
 	if cmp == 0 {
 		return port.DaemonShutdownResult{
 			Action:        "skipped",
+			Reason:        "up_to_date",
 			RunningBefore: true,
 			DaemonVersion: hello.Version,
 			PID:           hello.PID,
@@ -614,6 +655,7 @@ func ShutdownIfOutdated(ctx context.Context, socketPath, cacheDir, expectedVersi
 	if cmp > 0 {
 		return port.DaemonShutdownResult{
 			Action:        "skipped",
+			Reason:        "newer_daemon_running",
 			RunningBefore: true,
 			DaemonVersion: hello.Version,
 			PID:           hello.PID,
@@ -764,23 +806,20 @@ func ShutdownIfOutdated(ctx context.Context, socketPath, cacheDir, expectedVersi
 func waitForDaemonExit(ctx context.Context, sock, lockDir string) bool {
 	deadline := time.Now().Add(shutdownExitWait)
 	startLockPath := filepath.Join(lockDir, "daemon-start.lock")
+	liveLockPath := filepath.Join(lockDir, "daemon-live.lock")
 	for time.Now().Before(deadline) {
 		if ctx != nil && ctx.Err() != nil {
 			return false
 		}
-		chk, _ := Probe(ctx, sock, 80*time.Millisecond)
-		if !chk.Running {
-			if chk.StaleSocket {
-				_ = removeStaleSocketPath(sock)
-			}
-			// Also ensure daemon-start.lock is no longer held by the exiting process.
-			if _, statErr := os.Stat(startLockPath); os.IsNotExist(statErr) {
-				return true
-			}
-			// If start lock file exists, check whether it's dead/absent on next tick.
-			if live, _, _ := paths.CheckLockLiveness(startLockPath); live != paths.LockAlive {
-				return true
-			}
+		chk, pErr := Probe(ctx, sock, 80*time.Millisecond)
+		if chk.StaleSocket {
+			_ = removeStaleSocketPath(sock)
+			time.Sleep(25 * time.Millisecond)
+			continue
+		}
+		if pErr == nil && !chk.Running && !chk.StaleSocket &&
+			isLockInactive(startLockPath) && isLockInactive(liveLockPath) {
+			return true
 		}
 		time.Sleep(25 * time.Millisecond)
 	}

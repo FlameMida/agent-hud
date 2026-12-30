@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/FlameMida/agent-hud/internal/adapter/inbound/daemon"
+	"github.com/FlameMida/agent-hud/internal/adapter/outbound/storage/paths"
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
@@ -398,4 +399,221 @@ func TestDaemonLegacyFallbackRejectsSpoofedPIDAndNonDaemonProcesses(t *testing.T
 	if resTO.Action != "failed" {
 		t.Fatalf("shutdown request timeout MUST NOT trigger PID termination, got %+v", resTO)
 	}
+}
+
+func TestShutdownIfOutdatedPopulatesReasonsAndFailsOnDialOrLiveLockErrors(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket shutdown matrix runs on POSIX")
+	}
+	tmp := shortTempDir(t)
+
+	// 1. Empty socket path -> skipped (empty_socket_path)
+	resEmpty, err := daemon.ShutdownIfOutdated(context.Background(), "", tmp, "2.0.0")
+	if err != nil || resEmpty.Action != "skipped" || resEmpty.Reason != "empty_socket_path" {
+		t.Fatalf("empty socket = (%+v, %v), want skipped/empty_socket_path", resEmpty, err)
+	}
+
+	// 2. Confirmed missing socket -> skipped (not_running)
+	resMiss, err := daemon.ShutdownIfOutdated(context.Background(), filepath.Join(tmp, "absent.sock"), filepath.Join(tmp, "c-miss"), "2.0.0")
+	if err != nil || resMiss.Action != "skipped" || resMiss.Reason != "not_running" {
+		t.Fatalf("missing socket = (%+v, %v), want skipped/not_running", resMiss, err)
+	}
+
+	// 3. Same-version, newer-version, and incomparable-version daemons -> exact skipped Reasons.
+	sockSame := testShutdownEndpoint(tmp, "same")
+	cSame := filepath.Join(tmp, "c-same")
+	cancelSame, doneSame := startTestDaemonServer(t, sockSame, cSame, "2.0.0", &spyShutdownLedger{}, &metaStubRenderer{out: []byte("OK\n")})
+	defer func() { cancelSame(); <-doneSame }()
+
+	resSame, err := daemon.ShutdownIfOutdated(context.Background(), sockSame, cSame, "2.0.0")
+	if err != nil || resSame.Action != "skipped" || resSame.Reason != "up_to_date" {
+		t.Fatalf("same version = (%+v, %v), want skipped/up_to_date", resSame, err)
+	}
+
+	resNewer, err := daemon.ShutdownIfOutdated(context.Background(), sockSame, cSame, "1.5.0")
+	if err != nil || resNewer.Action != "skipped" || resNewer.Reason != "newer_daemon_running" {
+		t.Fatalf("newer daemon = (%+v, %v), want skipped/newer_daemon_running", resNewer, err)
+	}
+
+	resIncomp, err := daemon.ShutdownIfOutdated(context.Background(), sockSame, cSame, "dev")
+	if err != nil || resIncomp.Action != "skipped" || resIncomp.Reason != "incomparable_version" {
+		t.Fatalf("incomparable version = (%+v, %v), want skipped/incomparable_version", resIncomp, err)
+	}
+
+	// 4. Non-missing dial failures: canceled ctx, regular file, active/corrupt daemon-live.lock.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	resCancel, _ := daemon.ShutdownIfOutdated(cancelCtx, filepath.Join(tmp, "absent2.sock"), filepath.Join(tmp, "c-cancel"), "2.0.0")
+	if resCancel.Action != "failed" {
+		t.Fatalf("canceled ctx dial = %+v, want Action=failed", resCancel)
+	}
+
+	regFile := filepath.Join(tmp, "not-a-sock")
+	_ = os.WriteFile(regFile, []byte("x"), 0o600)
+	resReg, _ := daemon.ShutdownIfOutdated(context.Background(), regFile, filepath.Join(tmp, "c-reg"), "2.0.0")
+	if resReg.Action != "failed" {
+		t.Fatalf("regular file dial = %+v, want Action=failed", resReg)
+	}
+
+	// Active daemon-live.lock + missing socket -> failed (daemon_live_lock_active)
+	cLive := filepath.Join(tmp, "c-live")
+	_ = os.MkdirAll(cLive, 0o700)
+	unlockLive, lockErr := paths.AcquireFileLock(filepath.Join(cLive, "daemon-live.lock"), time.Hour, time.Second)
+	if lockErr != nil {
+		t.Fatal(lockErr)
+	}
+	resLive, _ := daemon.ShutdownIfOutdated(context.Background(), filepath.Join(tmp, "no-sock-live.sock"), cLive, "2.0.0")
+	unlockLive()
+	if resLive.Action != "failed" || resLive.Reason != "daemon_live_lock_active" {
+		t.Fatalf("active daemon-live.lock + missing sock = %+v, want failed/daemon_live_lock_active", resLive)
+	}
+
+	// Malformed daemon-live.lock (LockUnknown) + missing socket -> failed (daemon_live_lock_active)
+	cMalLive := filepath.Join(tmp, "c-mallive")
+	_ = os.MkdirAll(cMalLive, 0o700)
+	_ = os.WriteFile(filepath.Join(cMalLive, "daemon-live.lock"), []byte("corrupt-not-json"), 0o600)
+	resMalLive, _ := daemon.ShutdownIfOutdated(context.Background(), filepath.Join(tmp, "no-sock-mal.sock"), cMalLive, "2.0.0")
+	if resMalLive.Action != "failed" || resMalLive.Reason != "daemon_live_lock_active" {
+		t.Fatalf("corrupt daemon-live.lock + missing sock = %+v, want failed/daemon_live_lock_active", resMalLive)
+	}
+
+	// Malformed daemon-live.lock (LockUnknown) + stale socket -> failed (daemon_live_lock_active)
+	staleSock := filepath.Join(tmp, "stale-mallive.sock")
+	lnStale, err := net.Listen("unix", staleSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Close raw listener without unlinking by using syscall/FileListener trick? Actually net.UnixListener.SetUnlinkOnClose(false)!
+	lnStale.(*net.UnixListener).SetUnlinkOnClose(false)
+	_ = lnStale.Close()
+	resStaleLive, _ := daemon.ShutdownIfOutdated(context.Background(), staleSock, cMalLive, "2.0.0")
+	if resStaleLive.Action != "failed" || resStaleLive.Reason != "daemon_live_lock_active" {
+		t.Fatalf("corrupt daemon-live.lock + stale sock = %+v, want failed/daemon_live_lock_active", resStaleLive)
+	}
+
+	// 5. waitForDaemonExit verification via fake IPC listener that ACKs shutdown and closes.
+	startFakeAckListener := func(t *testing.T, sock string, replaceWithFile bool) {
+		t.Helper()
+		ln, err := net.Listen("unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		go func() {
+			c, aErr := ln.Accept()
+			if aErr != nil {
+				return
+			}
+			r := bufio.NewReader(c)
+			for {
+				line, rErr := r.ReadBytes('\n')
+				if rErr != nil {
+					break
+				}
+				var req daemon.Request
+				if json.Unmarshal(line, &req) != nil {
+					break
+				}
+				switch req.Type {
+				case "hello":
+					resp, _ := json.Marshal(daemon.HelloResponse{
+						ID:           req.ID,
+						Type:         "hello_ok",
+						Protocol:     1,
+						Version:      "1.0.0",
+						PID:          os.Getpid(),
+						Capabilities: []string{"render", "ping", "shutdown"},
+					})
+					_, _ = c.Write(append(resp, '\n'))
+				case "shutdown":
+					if replaceWithFile {
+						ln.(*net.UnixListener).SetUnlinkOnClose(false)
+						tmpFile := sock + ".reg"
+						_ = os.WriteFile(tmpFile, []byte("not-a-socket"), 0o600)
+						_ = os.Rename(tmpFile, sock)
+					}
+					_, _ = c.Write([]byte("{\"id\":\"sd-stop\",\"type\":\"ok\"}\n"))
+					_ = c.Close()
+					_ = ln.Close()
+					return
+				}
+			}
+			_ = c.Close()
+		}()
+	}
+
+	t.Run("waitForDaemonExit_blocks_on_corrupt_start_lock", func(t *testing.T) {
+		t.Parallel()
+		d := shortTempDir(t)
+		sock := testShutdownEndpoint(d, "w-start")
+		cdir := filepath.Join(d, "cache")
+		_ = os.MkdirAll(cdir, 0o700)
+		_ = os.WriteFile(filepath.Join(cdir, "daemon-start.lock"), []byte("corrupt-start-lock"), 0o600)
+		startFakeAckListener(t, sock, false)
+		res, _ := daemon.ShutdownIfOutdated(context.Background(), sock, cdir, "2.0.0")
+		if res.Action != "failed" {
+			t.Fatalf("corrupt daemon-start.lock (LockUnknown) must not confirm exit, got %+v", res)
+		}
+	})
+
+	t.Run("waitForDaemonExit_blocks_on_corrupt_live_lock", func(t *testing.T) {
+		t.Parallel()
+		d := shortTempDir(t)
+		sock := testShutdownEndpoint(d, "w-live-corrupt")
+		cdir := filepath.Join(d, "cache")
+		_ = os.MkdirAll(cdir, 0o700)
+		_ = os.WriteFile(filepath.Join(cdir, "daemon-live.lock"), []byte("corrupt-live-lock"), 0o600)
+		startFakeAckListener(t, sock, false)
+		res, _ := daemon.ShutdownIfOutdated(context.Background(), sock, cdir, "2.0.0")
+		if res.Action != "failed" {
+			t.Fatalf("corrupt daemon-live.lock (LockUnknown) must not confirm exit, got %+v", res)
+		}
+	})
+
+	t.Run("waitForDaemonExit_blocks_on_active_live_lock", func(t *testing.T) {
+		t.Parallel()
+		d := shortTempDir(t)
+		sock := testShutdownEndpoint(d, "w-live-active")
+		cdir := filepath.Join(d, "cache")
+		_ = os.MkdirAll(cdir, 0o700)
+		u, err := paths.AcquireFileLock(filepath.Join(cdir, "daemon-live.lock"), time.Hour, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer u()
+		startFakeAckListener(t, sock, false)
+		res, _ := daemon.ShutdownIfOutdated(context.Background(), sock, cdir, "2.0.0")
+		if res.Action != "failed" {
+			t.Fatalf("active daemon-live.lock must not confirm exit, got %+v", res)
+		}
+	})
+
+	t.Run("waitForDaemonExit_blocks_on_probe_error", func(t *testing.T) {
+		t.Parallel()
+		d := shortTempDir(t)
+		sock := testShutdownEndpoint(d, "w-probe-err")
+		cdir := filepath.Join(d, "cache")
+		_ = os.MkdirAll(cdir, 0o700)
+		startFakeAckListener(t, sock, true)
+		res, _ := daemon.ShutdownIfOutdated(context.Background(), sock, cdir, "2.0.0")
+		if res.Action != "failed" {
+			t.Fatalf("Probe failure (non-socket file) must not confirm exit, got %+v", res)
+		}
+	})
+
+	t.Run("waitForDaemonExit_confirms_on_dead_dual_locks", func(t *testing.T) {
+		t.Parallel()
+		d := shortTempDir(t)
+		sock := testShutdownEndpoint(d, "w-dead")
+		cdir := filepath.Join(d, "cache")
+		_ = os.MkdirAll(cdir, 0o700)
+		deadLock := []byte("pid=99999999-1000\n")
+		_ = os.WriteFile(filepath.Join(cdir, "daemon-start.lock"), deadLock, 0o600)
+		_ = os.WriteFile(filepath.Join(cdir, "daemon-live.lock"), deadLock, 0o600)
+		startFakeAckListener(t, sock, false)
+		res, _ := daemon.ShutdownIfOutdated(context.Background(), sock, cdir, "2.0.0")
+		if res.Action != "shutdown" {
+			t.Fatalf("dead dual locks + missing socket expected Action=shutdown, got %+v", res)
+		}
+	})
 }
