@@ -750,3 +750,205 @@ func TestInspectBidirectionalReprojectionCatalogDriftFullPrefixContinuityAndReda
 		}
 	})
 }
+
+func TestInspectOfflineReprojectionPreservesBothAgySwitchedStatesAndCodexBoundary(t *testing.T) {
+	now := time.Date(2026, 12, 29, 19, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	t.Run("offline_agy_ordinary_model_preserves_switched_false_and_true", func(t *testing.T) {
+		tmp := t.TempDir()
+		snapStore := cache.NewSessionSnapshotStoreWithClock(filepath.Join(tmp, "cache"), nowFn)
+
+		// 1. Ordinary model snapshot with AgyDBModelSwitched=false -> autoCompact (479601/512000) <-> physical (479601/1048576).
+		snapFalse := port.SessionSnapshot{
+			HostID: "agy", SessionID: "agy-off-false", CWD: tmp,
+			State: hud.CanonicalState{
+				HostID: "agy",
+				Model:  hud.ModelInfo{ID: "gemini-4-neon-xhigh", DisplayName: "Gemini Neon (XHigh)"},
+				ContextDiagnostics: &hud.ContextDiagnostics{
+					BudgetMode: "autoCompact",
+					Evidence: &hud.ContextSourceEvidence{
+						SchemaVersion:     1,
+						ProvenanceVersion: 2,
+						ModelID:           "gemini-4-neon-xhigh",
+						HostLimit:         1_048_576,
+						HostLimitSource:   "host",
+						HostUsedPct:       93.8,
+						HasHostUsedPct:    true,
+						ObservedUsed:      479_601,
+						Hints: &hud.SanitizedHostBudgetHints{
+							AgyDBAvailable:      true,
+							AgyDBUsableGenCount: 1,
+							AgyDBCtxUsed:        479_601,
+							AgyDBCtxMax:         512_000,
+							AgyDBModelSwitched:  false,
+						},
+					},
+				},
+			},
+		}
+		if err := snapStore.SaveIfChanged(snapFalse, now); err != nil {
+			t.Fatal(err)
+		}
+
+		// 2. Ordinary model snapshot with AgyDBModelSwitched=true -> preserves AgyDBAvailable=true & AgyDBModelSwitched=true in both modes!
+		snapTrue := port.SessionSnapshot{
+			HostID: "agy", SessionID: "agy-off-true", CWD: tmp,
+			State: hud.CanonicalState{
+				HostID: "agy",
+				Model:  hud.ModelInfo{ID: "gemini-5-neon-xhigh", DisplayName: "Gemini Neon (XHigh)"},
+				ContextDiagnostics: &hud.ContextDiagnostics{
+					BudgetMode: "autoCompact",
+					Evidence: &hud.ContextSourceEvidence{
+						SchemaVersion:     1,
+						ProvenanceVersion: 2,
+						ModelID:           "gemini-5-neon-xhigh",
+						HostLimit:         1_048_576,
+						HostLimitSource:   "host",
+						HostUsedPct:       61.0,
+						HasHostUsedPct:    true,
+						Hints: &hud.SanitizedHostBudgetHints{
+							AgyDBAvailable:      true,
+							AgyDBUsableGenCount: 1,
+							AgyDBCtxUsed:        479_601,
+							AgyDBCtxMax:         512_000,
+							AgyDBModelSwitched:  true,
+						},
+					},
+				},
+			},
+		}
+		if err := snapStore.SaveIfChanged(snapTrue, now); err != nil {
+			t.Fatal(err)
+		}
+
+		profAuto, _ := config.PresetProfile("full")
+		profAuto.Context.BudgetMode = "autoCompact"
+		inspectAuto := app.NewInspectService(snapStore, nil, nil, nil)
+		inspectAuto.SetConfigStore(staticConfigStore{profile: profAuto})
+		inspectAuto.SetNowFn(nowFn)
+
+		profPhys, _ := config.PresetProfile("full")
+		profPhys.Context.BudgetMode = "physical"
+		inspectPhys := app.NewInspectService(snapStore, nil, nil, nil)
+		inspectPhys.SetConfigStore(staticConfigStore{profile: profPhys})
+		inspectPhys.SetNowFn(nowFn)
+
+		// Verify AgyDBModelSwitched=false bidirectional reprojection
+		rFalseAuto, err := inspectAuto.Inspect(context.Background(), port.InspectRequest{HostID: "agy", SessionID: "agy-off-false", CWD: tmp})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rFalseAuto.State.Context.Used != 479_601 || rFalseAuto.State.Context.Limit != 512_000 ||
+			rFalseAuto.State.ContextDiagnostics.Evidence.Hints.AgyDBModelSwitched {
+			t.Fatalf("offline switched=false autoCompact mismatch: ctx=%+v diag=%+v", rFalseAuto.State.Context, rFalseAuto.State.ContextDiagnostics)
+		}
+		rFalsePhys, err := inspectPhys.Inspect(context.Background(), port.InspectRequest{HostID: "agy", SessionID: "agy-off-false", CWD: tmp})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rFalsePhys.State.Context.Used != 479_601 || rFalsePhys.State.Context.Limit != 1_048_576 ||
+			rFalsePhys.State.ContextDiagnostics.Evidence.Hints.AgyDBModelSwitched {
+			t.Fatalf("offline switched=false physical mismatch: ctx=%+v diag=%+v", rFalsePhys.State.Context, rFalsePhys.State.ContextDiagnostics)
+		}
+
+		// Verify AgyDBModelSwitched=true bidirectional reprojection preserves AgyDBAvailable=true & AgyDBModelSwitched=true!
+		for _, pair := range []struct {
+			name string
+			svc  *app.InspectService
+		}{
+			{"autoCompact", inspectAuto},
+			{"physical", inspectPhys},
+		} {
+			rep, err := pair.svc.Inspect(context.Background(), port.InspectRequest{HostID: "agy", SessionID: "agy-off-true", CWD: tmp})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rep.State.ContextDiagnostics == nil || rep.State.ContextDiagnostics.Evidence == nil ||
+				rep.State.ContextDiagnostics.Evidence.Hints == nil ||
+				!rep.State.ContextDiagnostics.Evidence.Hints.AgyDBAvailable ||
+				!rep.State.ContextDiagnostics.Evidence.Hints.AgyDBModelSwitched {
+				t.Fatalf("offline switched=true (%s) lost AgyDBAvailable/AgyDBModelSwitched: %+v", pair.name, rep.State.ContextDiagnostics)
+			}
+			if rep.State.Context.Used != 0 {
+				t.Fatalf("offline switched=true (%s) leaked stale DB used: %+v", pair.name, rep.State.Context)
+			}
+		}
+	})
+
+	t.Run("codex_snapshot_custom_model_rejects_live_rollout_custom_model_fast", func(t *testing.T) {
+		tmp := t.TempDir()
+		cacheDir := filepath.Join(tmp, "cache")
+		rolloutPath := filepath.Join(tmp, "rollout-fast.jsonl")
+
+		prefix := "" +
+			`{"ordinal":1,"type":"session_meta","timestamp":"2026-12-29T10:00:00Z","payload":{"id":"thr-fast"}}` + "\n" +
+			`{"ordinal":2,"type":"turn_context","timestamp":"2026-12-29T10:00:01Z","payload":{"turn_id":"t1","model":"custom-model"}}` + "\n" +
+			`{"ordinal":3,"type":"event_msg","timestamp":"2026-12-29T10:00:02Z","payload":{"type":"context_compacted"}}` + "\n" +
+			`{"ordinal":4,"type":"event_msg","timestamp":"2026-12-29T10:00:03Z","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":42000},"model_context_window":258400}}}` + "\n"
+		origSum := sha256.Sum256([]byte(prefix))
+		origHex := hex.EncodeToString(origSum[:])
+
+		appended := "" +
+			`{"ordinal":5,"type":"turn_context","timestamp":"2026-12-29T10:01:00Z","payload":{"turn_id":"t2","model":"custom-model-fast"}}` + "\n" +
+			`{"ordinal":6,"type":"event_msg","timestamp":"2026-12-29T10:01:01Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":88000,"output_tokens":500},"last_token_usage":{"input_tokens":88000,"output_tokens":500,"total_tokens":88500},"model_context_window":258400}}}` + "\n"
+		if err := os.WriteFile(rolloutPath, []byte(prefix+appended), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		snapStore := cache.NewSessionSnapshotStoreWithClock(cacheDir, nowFn)
+		if err := snapStore.SaveIfChanged(port.SessionSnapshot{
+			HostID: "codex", SessionID: "thr-fast", CWD: tmp,
+			State: hud.CanonicalState{
+				HostID:    "codex",
+				Model:     hud.ModelInfo{ID: "custom-model", DisplayName: "Custom Model"},
+				Workspace: hud.WorkspaceInfo{SessionID: "thr-fast", TranscriptPath: rolloutPath, CWD: tmp},
+				Context:   hud.MetricRatio{Used: 42_000, Limit: 360_000, HasLimit: true, UsedPct: 11.7, HasPct: true, Estimated: true},
+				ContextDiagnostics: &hud.ContextDiagnostics{
+					BudgetMode: "autoCompact",
+					Evidence: &hud.ContextSourceEvidence{
+						SchemaVersion:           1,
+						ModelID:                 "custom-model",
+						HostUsed:                42_000,
+						HasHostUsed:             true,
+						HostLimit:               258_400,
+						HostLimitSource:         "host",
+						ObservedUsed:            42_000,
+						ObservedEstimated:       true,
+						RolloutUsed:             42_000,
+						RolloutLimit:            258_400,
+						RolloutEstimated:        true,
+						RolloutModel:            "custom-model",
+						RolloutCompactions:      1,
+						RolloutOffset:           int64(len(prefix)),
+						RolloutSourceGen:        1,
+						RolloutPrefixFullSHA256: origHex,
+						Hints: &hud.SanitizedHostBudgetHints{
+							CodexConfigWindow:   400_000,
+							CodexWindowIsUsable: true,
+						},
+					},
+				},
+			},
+		}, now); err != nil {
+			t.Fatal(err)
+		}
+
+		fc := cache.NewFileCache(t.TempDir())
+		trCol := transcript.NewCollector(fc, transcript.WithNowFn(nowFn))
+		profAuto, _ := config.PresetProfile("full")
+		profAuto.Context.BudgetMode = "autoCompact"
+		svc := app.NewInspectService(snapStore, []port.Collector{trCol}, nil, nil)
+		svc.SetReadOnlyCacheStore(cache.NewReadOnlyCacheStore(fc))
+		svc.SetConfigStore(staticConfigStore{profile: profAuto})
+		svc.SetNowFn(nowFn)
+
+		rep, err := svc.Inspect(context.Background(), port.InspectRequest{HostID: "codex", SessionID: "thr-fast", CWD: tmp})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rep.State.Context.Used != 42_000 || !rep.State.Context.Estimated {
+			t.Fatalf("Codex custom-model must reject custom-model-fast rollout replacement: got %+v", rep.State.Context)
+		}
+	})
+}

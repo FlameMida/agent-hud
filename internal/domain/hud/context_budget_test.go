@@ -595,3 +595,351 @@ func TestReconcileContextBudgetUnifiedPrecedenceAllFourHosts(t *testing.T) {
 		}
 	})
 }
+
+func TestAgyTieredModelMatchSuffixNormalizationAndClone(t *testing.T) {
+	t.Run("CanonicalAgyModelFamily_and_SharedCanonicalUnchanged", func(t *testing.T) {
+		cases := []struct {
+			in   string
+			want string
+		}{
+			{"gemini-4-neon-xhigh", "gemini-4-neon"},
+			{"model-20261229-xhigh", "model"},
+			{"model-xhigh-20261229", "model"},
+			{"claude-sonnet-4-5", "claude-sonnet-4-5"},
+			{"gemini-2.5-flash", "gemini-2-5-flash"},
+			{"custom-fast", "custom-fast"},
+			{"custom-none", "custom-none"},
+			{"redacted-model-0123456789ab", ""},
+			{"redacted-model-0123456789ab/gemini-2.5-pro", ""},
+			{"ext-model-0123456789ab/gemini-2.5-pro", ""},
+			{"Gemini Neon (XHigh)", "gemini-neon"},
+		}
+		for _, tc := range cases {
+			if got := hud.CanonicalAgyModelFamily(tc.in); got != tc.want {
+				t.Errorf("CanonicalAgyModelFamily(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		}
+		if hud.CanonicalModelFamily("custom-model-fast") == hud.CanonicalModelFamily("custom-model") {
+			t.Fatalf("shared CanonicalModelFamily must not strip -fast suffix")
+		}
+		if !hud.IsRedactedOrEscapedModelID("redacted-model-0123456789ab/gemini-2.5-pro") ||
+			!hud.IsRedactedOrEscapedModelID("EXT-MODEL-0123456789ab/gemini-2.5-pro") ||
+			hud.IsRedactedOrEscapedModelID("gemini-4-neon-xhigh") {
+			t.Fatalf("IsRedactedOrEscapedModelID classification mismatch")
+		}
+	})
+
+	t.Run("CloneAgyDBTelemetry_DeepCopiesTriStatePreEvaluatedSwitched", func(t *testing.T) {
+		tVal := true
+		fVal := false
+		for _, tc := range []struct {
+			name string
+			ptr  *bool
+		}{
+			{"nil", nil},
+			{"true", &tVal},
+			{"false", &fVal},
+		} {
+			orig := &hud.AgyDBTelemetry{
+				Available:               true,
+				LastResponseModelFamily: "gemini-4-neon",
+				LastModelRedacted:       tc.name == "true",
+				PreEvaluatedSwitched:    tc.ptr,
+			}
+			cp := hud.CloneAgyDBTelemetry(orig)
+			if tc.ptr == nil {
+				if cp.PreEvaluatedSwitched != nil {
+					t.Fatalf("nil PreEvaluatedSwitched cloned as non-nil")
+				}
+				continue
+			}
+			if cp.PreEvaluatedSwitched == nil || *cp.PreEvaluatedSwitched != *tc.ptr {
+				t.Fatalf("%s PreEvaluatedSwitched clone mismatch: got %v", tc.name, cp.PreEvaluatedSwitched)
+			}
+			if cp.PreEvaluatedSwitched == orig.PreEvaluatedSwitched {
+				t.Fatalf("%s PreEvaluatedSwitched shares pointer with original", tc.name)
+			}
+			*cp.PreEvaluatedSwitched = !*cp.PreEvaluatedSwitched
+			if *orig.PreEvaluatedSwitched != *tc.ptr {
+				t.Fatalf("%s mutating clone mutated original PreEvaluatedSwitched", tc.name)
+			}
+		}
+	})
+
+	t.Run("PositiveFourVariants", func(t *testing.T) {
+		variants := []struct {
+			name        string
+			activeID    string
+			activeDisp  string
+			dbRespFam   string
+			dbModelFam  string
+			wantModelID string
+		}{
+			{"id_xhigh_vs_resp_family", "gemini-4-neon-xhigh", "Gemini Neon (XHigh)", "gemini-4-neon", "gemini-neon", "gemini-4-neon-xhigh"},
+			{"id_xhigh_vs_display_family_fallback", "gemini-4-neon-xhigh", "Gemini Neon (XHigh)", "", "gemini-neon", "gemini-4-neon-xhigh"},
+			{"date_and_xhigh_stripped", "model-20261229-xhigh", "Model (XHigh)", "model", "model", "model-20261229-xhigh"},
+			{"missing_active_id_matches_display", "", "Gemini Neon (XHigh)", "gemini-4-neon", "gemini-neon", ""},
+		}
+		for _, tc := range variants {
+			t.Run(tc.name, func(t *testing.T) {
+				m, d := hud.ReconcileContextBudget(hud.ContextReconcileInput{
+					HostID:              "agy",
+					BudgetMode:          "autoCompact",
+					ActiveModelID:       tc.activeID,
+					ActiveModelDisplay:  tc.activeDisp,
+					Current:             hud.MetricRatio{UsedUnknown: true, HostUsedPct: 93.8, HasHostUsedPct: true},
+					PhysicalLimit:       1_048_576,
+					PhysicalLimitSource: "host",
+					AgyLocalDbEnabled:   true,
+					AgyDB: &hud.AgyDBTelemetry{
+						Available:               true,
+						UsableGenCount:          1,
+						CtxUsed:                 479_601,
+						CtxMax:                  512_000,
+						LastModelName:           "Gemini Neon (XHigh)",
+						LastModelFamily:         tc.dbModelFam,
+						LastResponseModelFamily: tc.dbRespFam,
+					},
+				})
+				if d.Evidence == nil || d.Evidence.Hints == nil || d.Evidence.Hints.AgyDBModelSwitched {
+					t.Fatalf("%s: expected AgyDBModelSwitched=false, diag=%+v", tc.name, d)
+				}
+				if d.ReconcileState != "authoritative" || !m.HasLimit || m.Limit != 512_000 || m.Used != 479_601 {
+					t.Fatalf("%s: got (m=%+v, d=%+v), want authoritative 479601/512000", tc.name, m, d)
+				}
+				if d.Evidence.ModelID != tc.wantModelID {
+					t.Fatalf("%s: Evidence.ModelID = %q, want %q", tc.name, d.Evidence.ModelID, tc.wantModelID)
+				}
+			})
+		}
+	})
+
+	t.Run("NegativeStrongMachineIDConflict_8ScenarioMatrix", func(t *testing.T) {
+		conflictDB := &hud.AgyDBTelemetry{
+			Available:               true,
+			UsableGenCount:          1,
+			CtxUsed:                 479_601,
+			CtxMax:                  512_000,
+			LastModelName:           "Gemini Neon (XHigh)",
+			LastModelFamily:         "gemini-neon",
+			LastResponseModelFamily: "gemini-4-neon",
+		}
+		cases := []struct {
+			name        string
+			mode        string
+			current     hud.MetricRatio
+			physLim     int64
+			physSrc     string
+			hints       *hud.HostContextHints
+			wantState   string
+			wantEffSrc  string
+			wantHasLim  bool
+			wantLim     int64
+			wantHasPct  bool
+		}{
+			{
+				name:       "1_autoCompact_no_override_pct_only",
+				mode:       "autoCompact",
+				current:    hud.MetricRatio{UsedUnknown: true, HostUsedPct: 61, HasHostUsedPct: true},
+				physLim:    1_048_576,
+				physSrc:    "host",
+				wantState:  "stdin_pct_only",
+				wantEffSrc: "unknown",
+				wantHasLim: false,
+				wantLim:    0,
+				wantHasPct: true,
+			},
+			{
+				name:       "2_autoCompact_no_override_no_pct",
+				mode:       "autoCompact",
+				current:    hud.MetricRatio{UsedUnknown: true},
+				physLim:    1_048_576,
+				physSrc:    "host",
+				wantState:  "degraded",
+				wantEffSrc: "unknown",
+				wantHasLim: false,
+				wantLim:    0,
+				wantHasPct: false,
+			},
+			{
+				name:       "3_autoCompact_pricing_override_with_host_used",
+				mode:       "autoCompact",
+				current:    hud.MetricRatio{Used: 120_000, HasHostUsed: true, UsedUnknown: false},
+				physLim:    300_000,
+				physSrc:    "override",
+				wantState:  "override",
+				wantEffSrc: "override",
+				wantHasLim: true,
+				wantLim:    300_000,
+				wantHasPct: true,
+			},
+			{
+				name:       "4_autoCompact_pricing_override_no_used_pct_only",
+				mode:       "autoCompact",
+				current:    hud.MetricRatio{UsedUnknown: true, HostUsedPct: 30, HasHostUsedPct: true},
+				physLim:    300_000,
+				physSrc:    "override",
+				wantState:  "stdin_pct_only",
+				wantEffSrc: "override",
+				wantHasLim: false,
+				wantLim:    0,
+				wantHasPct: true,
+			},
+			{
+				name:       "5_autoCompact_agy_override_with_host_used",
+				mode:       "autoCompact",
+				current:    hud.MetricRatio{Used: 120_000, HasHostUsed: true, UsedUnknown: false},
+				physLim:    1_048_576,
+				physSrc:    "host",
+				hints:      &hud.HostContextHints{AgyOverrideRaw: "400000"},
+				wantState:  "authoritative",
+				wantEffSrc: "agy_override",
+				wantHasLim: true,
+				wantLim:    400_000,
+				wantHasPct: true,
+			},
+			{
+				name:       "6_autoCompact_agy_override_no_used_pct_only",
+				mode:       "autoCompact",
+				current:    hud.MetricRatio{UsedUnknown: true, HostUsedPct: 30, HasHostUsedPct: true},
+				physLim:    1_048_576,
+				physSrc:    "host",
+				hints:      &hud.HostContextHints{AgyOverrideRaw: "400000"},
+				wantState:  "stdin_pct_only",
+				wantEffSrc: "agy_override",
+				wantHasLim: false,
+				wantLim:    0,
+				wantHasPct: true,
+			},
+			{
+				name:       "7_physical_with_host_used",
+				mode:       "physical",
+				current:    hud.MetricRatio{Used: 200_000, HasHostUsed: true, UsedUnknown: false},
+				physLim:    1_048_576,
+				physSrc:    "host",
+				wantState:  "physical_mode",
+				wantEffSrc: "host",
+				wantHasLim: true,
+				wantLim:    1_048_576,
+				wantHasPct: true,
+			},
+			{
+				name:       "8_physical_no_used",
+				mode:       "physical",
+				current:    hud.MetricRatio{UsedUnknown: true, HostUsedPct: 30, HasHostUsedPct: true},
+				physLim:    1_048_576,
+				physSrc:    "host",
+				wantState:  "degraded",
+				wantEffSrc: "host",
+				wantHasLim: true,
+				wantLim:    1_048_576,
+				wantHasPct: false,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				m, d := hud.ReconcileContextBudget(hud.ContextReconcileInput{
+					HostID:              "agy",
+					BudgetMode:          tc.mode,
+					ActiveModelID:       "gemini-5-neon-xhigh",
+					ActiveModelDisplay:  "Gemini Neon (XHigh)",
+					Current:             tc.current,
+					PhysicalLimit:       tc.physLim,
+					PhysicalLimitSource: tc.physSrc,
+					AgyLocalDbEnabled:   true,
+					Hints:               tc.hints,
+					AgyDB:               hud.CloneAgyDBTelemetry(conflictDB),
+				})
+				if d.Evidence == nil || d.Evidence.Hints == nil || !d.Evidence.Hints.AgyDBModelSwitched {
+					t.Fatalf("%s: expected AgyDBModelSwitched=true, diag=%+v", tc.name, d)
+				}
+				if d.ReconcileState != tc.wantState || d.EffectiveLimitSource != tc.wantEffSrc ||
+					m.HasLimit != tc.wantHasLim || m.Limit != tc.wantLim || m.HasPct != tc.wantHasPct {
+					t.Fatalf("%s: got (m=%+v, d=%+v), want state=%q effSrc=%q hasLim=%v lim=%d hasPct=%v",
+						tc.name, m, d, tc.wantState, tc.wantEffSrc, tc.wantHasLim, tc.wantLim, tc.wantHasPct)
+				}
+			})
+		}
+	})
+
+	t.Run("NegativeRedactedAtVStaleDisplayOrchestratorAndIsAgyModelCompatible", func(t *testing.T) {
+		// Redacted @v version conflict -> fail-closed switched=true
+		if !hud.EvaluateAgyDBModelSwitched(
+			"redacted-model-0123456789ab/gemini-2.5-pro",
+			"Gemini 2.5 Pro",
+			&hud.AgyDBTelemetry{Available: true, UsableGenCount: 1, LastResponseModelFamily: "gemini-2-5-pro", LastModelFamily: "gemini-2-5-pro"},
+		) {
+			t.Fatalf("redacted active ID with /tail must fail-closed to switched=true")
+		}
+		if !hud.EvaluateAgyDBModelSwitched(
+			"gemini-2.5-pro",
+			"Gemini 2.5 Pro",
+			&hud.AgyDBTelemetry{Available: true, UsableGenCount: 1, LastModelRedacted: true},
+		) {
+			t.Fatalf("LastModelRedacted=true must fail-closed to switched=true")
+		}
+		// Ordinary stale display cross-family conflict (active ID claude-opus-4-6 + stale display Gemini Neon vs DB gemini-neon)
+		if !hud.EvaluateAgyDBModelSwitched(
+			"claude-opus-4-6",
+			"Gemini Neon (XHigh)",
+			&hud.AgyDBTelemetry{Available: true, UsableGenCount: 1, LastModelFamily: "gemini-neon"},
+		) {
+			t.Fatalf("stale display cross-family must be rejected as switched=true")
+		}
+		// DB stale display cross-family conflict (active display Gemini Neon vs DB resp claude-opus-4-6 + stale display Gemini Neon)
+		if !hud.EvaluateAgyDBModelSwitched(
+			"",
+			"Gemini Neon (XHigh)",
+			&hud.AgyDBTelemetry{Available: true, UsableGenCount: 1, LastResponseModelFamily: "claude-opus-4-6", LastModelFamily: "gemini-neon"},
+		) {
+			t.Fatalf("DB stale display cross-family must be rejected as switched=true")
+		}
+		// Orchestrator stale display conflict: active ID claude-opus-4-6 with stale display Orchestrator -> switched=true
+		if !hud.EvaluateAgyDBModelSwitched(
+			"claude-opus-4-6",
+			"Orchestrator (Neon)",
+			&hud.AgyDBTelemetry{Available: true, UsableGenCount: 1, IsOrchestrator: true, LastModelFamily: "orchestrator"},
+		) {
+			t.Fatalf("Orchestrator with switched active machine ID must fail-closed")
+		}
+
+		// IsAgyModelCompatible 5-category adjudication table
+		compatCases := []struct {
+			name   string
+			actID  string
+			actDis string
+			cand   string
+			want   bool
+		}{
+			{"1_empty_candidate_fail_closed", "gemini-4-neon", "Gemini Neon", "", false},
+			{"2_redacted_candidate_fail_closed", "gemini-2.5-pro", "Gemini 2.5 Pro", "redacted-model-0123456789ab/gemini-2.5-pro", false},
+			{"2_redacted_active_fail_closed", "ext-model-0123456789ab/gemini-2.5-pro", "Gemini 2.5 Pro", "gemini-2.5-pro", false},
+			{"3_tier1_exact_match", "gemini-4-neon-xhigh", "Claude Opus", "gemini-4-neon", true},
+			{"3_tier1_mismatch_ignores_stale_display", "gemini-5-neon-xhigh", "Gemini Neon (XHigh)", "gemini-4-neon", false},
+			{"4_tier2_display_fallback_exact", "", "Gemini 4 Neon (XHigh)", "gemini-4-neon-xhigh", true},
+			{"4_tier2_display_fallback_omitted_digit", "", "Gemini Neon (XHigh)", "gemini-4-neon", true},
+			{"4_tier2_display_fallback_cross_family_reject", "", "Gemini Neon (XHigh)", "claude-opus-4-6", false},
+			{"4_tier2_display_fallback_single_word_reject", "", "Gemini", "gemini-4", false},
+			{"5_both_active_empty_fail_closed", "", "", "gemini-4-neon", false},
+		}
+		for _, tc := range compatCases {
+			if got := hud.IsAgyModelCompatible(tc.actID, tc.actDis, tc.cand); got != tc.want {
+				t.Errorf("IsAgyModelCompatible(%q, %q, %q) [%s] = %v, want %v", tc.actID, tc.actDis, tc.cand, tc.name, got, tc.want)
+			}
+		}
+
+		// TranscriptConflictsWithAgyDB
+		if !hud.TranscriptConflictsWithAgyDB("", "gemini-4-neon", "gemini-5-neon", false) {
+			t.Fatalf("expected conflict for missing active ID with v4 transcript vs v5 DB")
+		}
+		if hud.TranscriptConflictsWithAgyDB("", "gemini-4-neon", "gemini-4-neon", false) {
+			t.Fatalf("same strong family should not conflict")
+		}
+		if !hud.TranscriptConflictsWithAgyDB("", "gemini-4-neon", "", true) {
+			t.Fatalf("dbRedacted=true must conflict")
+		}
+		if hud.TranscriptConflictsWithAgyDB("gemini-4-neon", "gemini-4-neon", "gemini-5-neon", false) {
+			t.Fatalf("non-empty activeID handled by Tier 1, not missing-ID cross-source helper")
+		}
+	})
+}

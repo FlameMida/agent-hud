@@ -2289,48 +2289,67 @@ func mergeCollectorResult(dst, src *hud.CanonicalState) {
 		}
 		dst.HostContextHints.CodexWindowIsUsable = true
 	}
-	if (dst.Context.UsedUnknown || dst.Context.Used == 0) && src.Context.Estimated && !src.Context.UsedUnknown && src.Context.Used > 0 {
-		dst.Context.Used = src.Context.Used
-		dst.Context.UsedUnknown = false
-		dst.Context.Estimated = true
-		dst.Context.HasHostUsed = src.Context.HasHostUsed
-		if src.Context.HasPct && src.Context.PctSource == "derived" {
+	if strings.EqualFold(dst.HostID, "agy") {
+		// For Agy, skip the entire generic src.Context copy block so SWR-cached
+		// Used/Limit/UsedPct/HasPct/PctSource/LimitSource never leak across models/requests.
+		isExplicitHostZero := (dst.Context.HasHostUsed && dst.Context.Used == 0) ||
+			(dst.Context.HasHostUsedPct && dst.Context.HostUsedPct == 0) ||
+			(dst.Context.HasPct && dst.Context.PctSource == "host" && dst.Context.UsedPct == 0)
+		if !isExplicitHostZero &&
+			!dst.Context.HasHostUsed &&
+			(dst.Context.UsedUnknown || (dst.Context.Used == 0 && !dst.Context.HasPct)) &&
+			src.TranscriptContextUsed > 0 &&
+			hud.IsAgyModelCompatible(dst.Model.ID, dst.Model.DisplayName, src.TranscriptContextModel) {
+			dst.Context.Used = src.TranscriptContextUsed
+			dst.Context.UsedUnknown = false
+			dst.Context.Estimated = src.TranscriptContextEstimated
+			dst.Context.UsedSource = "transcript"
+			dst.Context.TranscriptModelFamily = hud.CanonicalAgyModelFamily(src.TranscriptContextModel)
+		}
+	} else {
+		if (dst.Context.UsedUnknown || dst.Context.Used == 0) && src.Context.Estimated && !src.Context.UsedUnknown && src.Context.Used > 0 {
+			dst.Context.Used = src.Context.Used
+			dst.Context.UsedUnknown = false
+			dst.Context.Estimated = true
+			dst.Context.HasHostUsed = src.Context.HasHostUsed
+			if src.Context.HasPct && src.Context.PctSource == "derived" {
+				dst.Context.UsedPct = src.Context.UsedPct
+				dst.Context.HasPct = true
+				dst.Context.PctSource = "derived"
+			}
+		} else if (dst.Context.UsedUnknown || (dst.Context.Used == 0 && !dst.Context.HasPct)) && !src.Context.UsedUnknown && src.Context.Used > 0 {
+			wasUnknown := dst.Context.UsedUnknown
+			dst.Context.Used = src.Context.Used
+			dst.Context.UsedUnknown = false
+			dst.Context.Estimated = src.Context.Estimated
+			if wasUnknown && src.Context.HasPct && src.Context.PctSource == "derived" {
+				dst.Context.UsedPct = src.Context.UsedPct
+				dst.Context.HasPct = true
+				dst.Context.PctSource = "derived"
+			}
+		}
+		if src.Context.Limit > 0 && (dst.Context.Limit == 0 || ((dst.Context.LimitSource == "builtin" || dst.Context.LimitSource == "provisional") && src.Context.LimitSource == "host")) {
+			dst.Context.Limit = src.Context.Limit
+			dst.Context.HasLimit = src.Context.HasLimit
+			if src.Context.LimitSource != "" {
+				dst.Context.LimitSource = src.Context.LimitSource
+			}
+			if dst.Context.PctSource != "host" && src.Context.HasPct && src.Context.PctSource == "derived" {
+				dst.Context.UsedPct = src.Context.UsedPct
+				dst.Context.HasPct = true
+				dst.Context.PctSource = "derived"
+			}
+		}
+		if !dst.Context.HasPct && src.Context.HasPct {
 			dst.Context.UsedPct = src.Context.UsedPct
 			dst.Context.HasPct = true
-			dst.Context.PctSource = "derived"
+			if dst.Context.PctSource == "" && src.Context.PctSource != "" {
+				dst.Context.PctSource = src.Context.PctSource
+			}
 		}
-	} else if (dst.Context.UsedUnknown || (dst.Context.Used == 0 && !dst.Context.HasPct)) && !src.Context.UsedUnknown && src.Context.Used > 0 {
-		wasUnknown := dst.Context.UsedUnknown
-		dst.Context.Used = src.Context.Used
-		dst.Context.UsedUnknown = false
-		dst.Context.Estimated = src.Context.Estimated
-		if wasUnknown && src.Context.HasPct && src.Context.PctSource == "derived" {
-			dst.Context.UsedPct = src.Context.UsedPct
-			dst.Context.HasPct = true
-			dst.Context.PctSource = "derived"
+		if dst.Context.Unit == "" && src.Context.Unit != "" {
+			dst.Context.Unit = src.Context.Unit
 		}
-	}
-	if src.Context.Limit > 0 && (dst.Context.Limit == 0 || ((dst.Context.LimitSource == "builtin" || dst.Context.LimitSource == "provisional") && src.Context.LimitSource == "host")) {
-		dst.Context.Limit = src.Context.Limit
-		dst.Context.HasLimit = src.Context.HasLimit
-		if src.Context.LimitSource != "" {
-			dst.Context.LimitSource = src.Context.LimitSource
-		}
-		if dst.Context.PctSource != "host" && src.Context.HasPct && src.Context.PctSource == "derived" {
-			dst.Context.UsedPct = src.Context.UsedPct
-			dst.Context.HasPct = true
-			dst.Context.PctSource = "derived"
-		}
-	}
-	if !dst.Context.HasPct && src.Context.HasPct {
-		dst.Context.UsedPct = src.Context.UsedPct
-		dst.Context.HasPct = true
-		if dst.Context.PctSource == "" && src.Context.PctSource != "" {
-			dst.Context.PctSource = src.Context.PctSource
-		}
-	}
-	if dst.Context.Unit == "" && src.Context.Unit != "" {
-		dst.Context.Unit = src.Context.Unit
 	}
 	if src.Model.EffortSource == "transcript" && dst.Model.EffortSource != "stdin" {
 		dst.Model.EffortSource = "transcript"

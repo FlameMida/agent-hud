@@ -82,7 +82,7 @@
 - 消费：无
 - 产出：权威接口表中 `internal/domain/hud`、`internal/adapter/outbound/storage/cache`、`internal/adapter/outbound/collector/agydb` 与 `internal/adapter/outbound/collector/transcript` 全部条目
 
-- [ ] **步骤 1：准备最小可编译接口骨架并编写失败测试**
+- [x] **步骤 1：准备最小可编译接口骨架并编写失败测试**
 
   先在 `internal/domain/hud/state.go` 添加 `MetricRatio.UsedSource`/`TranscriptModelFamily` 与 `CanonicalState.TranscriptContext*`（均 `json:"-"`），在 `internal/domain/hud/context_budget.go` 添加 `ContextSourceEvidence.TranscriptUsed`/`TranscriptModelFamily`/`ProvenanceVersion`（均 `json:"-"`）、`AgyDBTelemetry` 的 3 个新字段（`LastResponseModelFamily` 与 `LastModelRedacted` 带 `omitempty` 供私有 v2 缓存往返，`PreEvaluatedSwitched *bool` 标 `json:"-"`）及沿用旧行为的最小桩函数（`IsRedactedOrEscapedModelID` 暂返 `false`、`CanonicalAgyModelFamily` 暂转发 `CanonicalModelFamily`、`IsAgyModelCompatible` 暂返 `true`、`EvaluateAgyDBModelSwitched` 暂返 `false`、`TranscriptConflictsWithAgyDB` 暂返 `false`），并在 `internal/app/swr_coordinator.go` 与 `internal/app/export_test.go` 添加并发安全的测试观测钩子（`onFreshHit`/`onStaleHit` 及 `SetSWRHitObserverForTest`），使 `package app_test` 全部新增测试直接编译并通过断言验证真实行为红态：
   1. `internal/domain/hud/context_budget_test.go` 新增 `TestAgyTieredModelMatchSuffixNormalizationAndClone`：
@@ -116,7 +116,7 @@
      - 经公开 `InspectService.Inspect` 验证普通模型离线快照在 `autoCompact ↔ physical` 重投影下同时保真 `AgyDBModelSwitched=false`（`479601/512000 ↔ 479601/1048576`）与 `AgyDBModelSwitched=true`（全程保留 `AgyDBAvailable=true, AgyDBModelSwitched=true`）；
      - 验证 Codex 快照 `custom-model` 遇实时 rollout `custom-model-fast` 时拒绝替换。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   先确认 `command -v sqlite3` 可用，再分别独立运行四包目标测试并确认均为行为断言失败（零编译错误、零 `--- SKIP:`）：
   1. `CGO_ENABLED=1 go test -race -count=1 -v ./internal/domain/hud -run TestAgyTieredModelMatchSuffixNormalizationAndClone`
@@ -125,7 +125,7 @@
   4. `CGO_ENABLED=1 go test -race -count=1 -v ./internal/app -run "TestAgyRenderAndLiveInspectEndToEndModelMatching|TestInspectOfflineReprojectionPreservesBothAgySwitchedStatesAndCodexBoundary"`
   预期：四包均顺利编译并分别在目标行为断言失败。
 
-- [ ] **步骤 3：最小实现**
+- [x] **步骤 3：最小实现**
 
   1. `internal/domain/hud/state.go` 与 `internal/domain/hud/context_budget.go`：保持 `CanonicalModelFamily` 原样不动，所有新增出处字段（含 `TranscriptModelFamily`）均标注 `json:"-"`；实现 `IsRedactedOrEscapedModelID`、`CanonicalAgyModelFamily`、`agyMachineAndDisplayCompatible`、`IsAgyModelCompatible`、`EvaluateAgyDBModelSwitched`、`TranscriptConflictsWithAgyDB`、`CloneAgyDBTelemetry` 深拷贝 `PreEvaluatedSwitched`；按 spec 五步分级规则更新 `ReconcileContextBudget`（复用 `EvaluateAgyDBModelSwitched` 与 `TranscriptConflictsWithAgyDB`；`diag.Evidence.ProvenanceVersion = 2` 并记录规范 `Evidence.TranscriptModelFamily`；Agy 判切换或跨源强机器族冲突即拒绝消费 `UsedSource=="transcript"` 或 `"legacy_unverified"` 并清零 `used`/`hasUsed` 且不回填至 `diag.ObservedUsed`）。
   2. `internal/adapter/outbound/storage/cache/session_snapshot.go`：仅在磁盘信封 `storedSessionSnapshot`/`rawStoredSessionSnapshot`/`sessionHashPayload` 持久化与还原 `EvidenceProvenanceVersion`/`EvidenceTranscriptUsed`/`EvidenceTranscriptModelFamily`。
@@ -134,16 +134,19 @@
   5. `internal/adapter/outbound/collector/agydb/collector.go`：升 `agyDBCacheSchemaVersion = 2`；先经 `layout.SanitizeExternalModelIdentifier` 脱敏 `latest.DisplayName` 与 `latest.ResponseModel`，再填充 `LastModelName`、`LastModelFamily`、`LastResponseModelFamily`、`LastModelRedacted`。
   6. `internal/app/inspect_service.go`：`reconstructStateFromEvidence` 对 `strings.EqualFold(state.HostID, "agy")` 跳过 `ev.ModelID → state.Model.ID` 回填；`buildRawContextFromEvidence(hostID, ...)` 两处调用对 Agy 严禁提升 `ev.ObservedUsed` 并按四态表设置 `HasHostUsed`/`UsedUnknown` 与 `TranscriptModelFamily`；离线重投影对 `true`/`false` 均写入三态 `PreEvaluatedSwitched *bool`。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`command -v sqlite3 && CGO_ENABLED=1 go test -race -count=1 -v ./internal/domain/hud -run "TestAgyTieredModelMatchSuffixNormalizationAndClone|TestReconcileContextBudgetUnifiedPrecedenceAllFourHosts" && CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/outbound/collector/agydb -run TestAgyDBCacheV2InvalidatesV1AndSanitizesModelFields && CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/outbound/collector/transcript && CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/outbound/storage/cache -run TestSessionSnapshot && CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/outbound/host/claude -run TestClaudeAutoCompactLookupDoesNotMergeFastSuffixModel && CGO_ENABLED=1 go test -race -count=1 -v ./internal/app -run "TestAgyRenderAndLiveInspectEndToEndModelMatching|TestInspectOfflineReprojectionPreservesBothAgySwitchedStatesAndCodexBoundary|TestAgyLiveRealTranscriptOverridesHostCompactionPctAndFallbackShowsPctOnly" && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test -count=1 ./internal -run TestASTArchitectureBoundaries`
   预期：全部通过，核对 `-v` 输出中所有目标测试零 `--- SKIP:`。
 
-- [ ] **步骤 5：提交**
+- [x] **步骤 5：提交**
 
   `git commit -m "fix(T01): isolate Agy machine ID end-to-end, add cache v2 sanitization and tri-state offline reprojection"`
 
 红转绿记录：
+- 路径：先行红绿（`sqlite3` 可用，零 `SKIP`）。
+- 有效红：`hud`（`TestAgyTieredModelMatchSuffixNormalizationAndClone` 9 失败：后缀未剥离/脱敏未返回空/`PreEvaluatedSwitched` 指针共享/正例误判切换）、`agydb`（`TestAgyDBCacheV2InvalidatesV1AndSanitizesModelFields` 6 失败：v1 缓存未淘汰、敏感与 `@v` 模型未置 `LastModelRedacted`）、`transcript`（`TestAgyTranscriptCliPathCorrectionPlannerResponseAndTraversalGuard` 跨模型族回填未拦截）、`app`（`TestAgyRenderAndLiveInspectEndToEndModelMatching` 与 `TestInspectOfflineReprojectionPreservesBothAgySwitchedStatesAndCodexBoundary` 21 失败：Render 降级纯 `%`、缺 v2 信封、旧快照/SWR/无模型响应/v4-v5 冲突隔离与离线 `switched=true` 保真均断言失败）。
+- 转绿：全部 6 包目标测试（134 用例，`-race`）与 `go vet ./...`、`TestASTArchitectureBoundaries` 全通过，`-v` 核验零 `SKIP`。
 
 ---
 

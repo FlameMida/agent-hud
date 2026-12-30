@@ -21,7 +21,7 @@ import (
 
 const (
 	agyDBCacheBucket        = "agydb"
-	agyDBCacheSchemaVersion = 1
+	agyDBCacheSchemaVersion = 2
 	stepTypePlanner         = 15
 	stepTypeCheckpoint      = 23
 	stepStatusPending       = 0
@@ -628,13 +628,35 @@ func buildAgyDBTelemetry(summary *ScanSummary, sink *agyTelemetrySink) (*hud.Agy
 	}
 	tel.ProviderInputTokens = provIn
 
-	rawModel := strings.TrimSpace(latest.DisplayName)
-	if rawModel == "" {
-		rawModel = strings.TrimSpace(latest.ResponseModel)
+	rawDisp := strings.TrimSpace(latest.DisplayName)
+	rawResp := strings.TrimSpace(latest.ResponseModel)
+	sanDisp := ""
+	if rawDisp != "" {
+		sanDisp = layout.SanitizeExternalModelIdentifier(rawDisp, "model")
 	}
-	if rawModel != "" {
-		tel.LastModelName = layout.SanitizeExternalModelIdentifier(rawModel, "model")
-		tel.LastModelFamily = hud.CanonicalModelFamily(rawModel)
+	sanResp := ""
+	if rawResp != "" {
+		sanResp = layout.SanitizeExternalModelIdentifier(rawResp, "model")
+	}
+	if (sanDisp != "" && hud.IsRedactedOrEscapedModelID(sanDisp)) ||
+		(sanResp != "" && hud.IsRedactedOrEscapedModelID(sanResp)) {
+		tel.LastModelRedacted = true
+	}
+	switch {
+	case sanDisp != "":
+		tel.LastModelName = sanDisp
+	case sanResp != "":
+		tel.LastModelName = sanResp
+	}
+	if !tel.LastModelRedacted {
+		if sanDisp != "" {
+			tel.LastModelFamily = hud.CanonicalAgyModelFamily(sanDisp)
+		} else if sanResp != "" {
+			tel.LastModelFamily = hud.CanonicalAgyModelFamily(sanResp)
+		}
+		if sanResp != "" {
+			tel.LastResponseModelFamily = hud.CanonicalAgyModelFamily(sanResp)
+		}
 	}
 
 	// Orchestrator dual-role limit reconciliation.

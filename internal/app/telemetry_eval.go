@@ -64,8 +64,10 @@ func EvaluateTelemetryReadOnly(
 		mergeAgyDBMetricsOrderIndependent(state, state.AgyDB)
 	}
 
-	// Capture pre-reconciliation raw context before CostResolver or ReconcileContextBudget mutates it.
-	rawCtx := state.Context
+	// Capture pre-reconciliation raw context and filter rejected Agy transcript/legacy numerators
+	// BEFORE CostResolver or ReconcileContextBudget consumes state.Context.
+	rawCtx := filterRejectedAgyContext(state, state.Context, deps.AgyLocalDbEnabled)
+	state.Context = rawCtx
 
 	// 2. Cost & catalog lookup (when CostResolver is wired).
 	var catalogRawLimit int64
@@ -104,6 +106,46 @@ func EvaluateTelemetryReadOnly(
 	return res
 }
 
+// filterRejectedAgyContext strips rejected non-host Agy transcript or legacy_unverified numerators
+// before CostResolver or ResolvePhysicalContextWindow evaluates context windows or percentages.
+func filterRejectedAgyContext(state *hud.CanonicalState, rawCtx hud.MetricRatio, agyLocalDbEnabled bool) hud.MetricRatio {
+	if state == nil || !agyLocalDbEnabled || state.AgyDB == nil || !state.AgyDB.Available {
+		return rawCtx
+	}
+	if !strings.EqualFold(strings.TrimSpace(state.HostID), "agy") {
+		return rawCtx
+	}
+	if rawCtx.HasHostUsed || (rawCtx.UsedSource != "transcript" && rawCtx.UsedSource != "legacy_unverified") {
+		return rawCtx
+	}
+	rawMachineID := layout.EnsureInternalModelSanitized(strings.TrimSpace(state.Model.ID), "model")
+	switched := state.AgyDB.UsableGenCount > 0 && hud.EvaluateAgyDBModelSwitched(rawMachineID, state.Model.DisplayName, state.AgyDB)
+	txConflict := rawCtx.UsedSource == "transcript" && hud.TranscriptConflictsWithAgyDB(
+		rawMachineID,
+		rawCtx.TranscriptModelFamily,
+		state.AgyDB.LastResponseModelFamily,
+		state.AgyDB.LastModelRedacted,
+	)
+	if !switched && !txConflict {
+		return rawCtx
+	}
+	rawCtx.Used = 0
+	rawCtx.UsedUnknown = true
+	rawCtx.Estimated = false
+	rawCtx.UsedSource = ""
+	rawCtx.TranscriptModelFamily = ""
+	if rawCtx.HasHostUsedPct {
+		rawCtx.UsedPct = rawCtx.HostUsedPct
+		rawCtx.HasPct = true
+		rawCtx.PctSource = "host"
+	} else if rawCtx.PctSource != "host" {
+		rawCtx.UsedPct = 0
+		rawCtx.HasPct = false
+		rawCtx.PctSource = ""
+	}
+	return rawCtx
+}
+
 // reconcileStateContextPure resolves PhysicalLimit via shared hud.ResolvePhysicalContextWindow
 // and reconciles Context + ContextDiagnostics via shared hud.ReconcileContextBudget with zero IO.
 // Shared across RenderService, InspectService, RenderFallback, and PreviewService.
@@ -117,14 +159,17 @@ func reconcileStateContextPure(
 	if state == nil {
 		return
 	}
-	modelID := layout.EnsureInternalModelSanitized(strings.TrimSpace(state.Model.ID), "model")
-	if modelID == "" {
-		modelID = layout.EnsureInternalModelSanitized(strings.TrimSpace(state.Model.DisplayName), "model")
+	rawCtx = filterRejectedAgyContext(state, rawCtx, agyLocalDbEnabled)
+
+	rawMachineID := layout.EnsureInternalModelSanitized(strings.TrimSpace(state.Model.ID), "model")
+	lookupModelID := rawMachineID
+	if lookupModelID == "" {
+		lookupModelID = layout.EnsureInternalModelSanitized(strings.TrimSpace(state.Model.DisplayName), "model")
 	}
 
 	domainOverrides := configOverridesToDomain(prof.Pricing.Overrides)
 	var overrideWin int64
-	if ov, ok := pricing.FindOverride(domainOverrides, modelID); ok && ov.ContextWindow != nil && *ov.ContextWindow > 0 {
+	if ov, ok := pricing.FindOverride(domainOverrides, lookupModelID); ok && ov.ContextWindow != nil && *ov.ContextWindow > 0 {
 		overrideWin = *ov.ContextWindow
 	}
 
@@ -149,7 +194,7 @@ func reconcileStateContextPure(
 		hostLimit,
 		hostLimitSource,
 		hostLimitIsUsable,
-		modelID,
+		lookupModelID,
 		catalogRawLimit,
 		rawCtx.Used,
 		rawCtx.UsedUnknown,
@@ -163,7 +208,7 @@ func reconcileStateContextPure(
 	reconciled, diag := hud.ReconcileContextBudget(hud.ContextReconcileInput{
 		HostID:              state.HostID,
 		BudgetMode:          prof.ContextBudgetMode(),
-		ActiveModelID:       modelID,
+		ActiveModelID:       rawMachineID,
 		ActiveModelDisplay:  state.Model.DisplayName,
 		Current:             rawCtx,
 		PhysicalLimit:       physLimit,

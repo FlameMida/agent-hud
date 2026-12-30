@@ -226,3 +226,33 @@ func TestClaudeT05SettingsIndependentOfStdinEffortAutoCompactAndEnvOverrides(t *
 		}
 	})
 }
+
+func TestClaudeAutoCompactLookupDoesNotMergeFastSuffixModel(t *testing.T) {
+	norm := claude.NewNormalizer()
+	tmpDir := t.TempDir()
+	cfgJSON := `{
+		"modelSettings": {
+			"custom-model": { "autoCompactWindow": 350000 }
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(tmpDir, "settings.json"), []byte(cfgJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"CLAUDE_CONFIG_DIR": tmpDir}
+
+	stExact, err := norm.Normalize([]byte(`{"model":{"id":"custom-model"},"context_window":{"context_window_size":1000000}}`), env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stExact.HostContextHints == nil || stExact.HostContextHints.ClaudeSettingsWindow != 350_000 {
+		t.Fatalf("exact custom-model expected 350000, got %+v", stExact.HostContextHints)
+	}
+
+	stFast, err := norm.Normalize([]byte(`{"model":{"id":"custom-model-fast"},"context_window":{"context_window_size":1000000}}`), env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stFast.HostContextHints != nil && stFast.HostContextHints.ClaudeSettingsWindow != 0 {
+		t.Fatalf("custom-model-fast must NOT match modelSettings[custom-model], got %+v", stFast.HostContextHints)
+	}
+}

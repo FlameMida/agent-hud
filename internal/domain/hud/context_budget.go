@@ -3,6 +3,7 @@ package hud
 import (
 	"math"
 	"math/big"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -40,9 +41,12 @@ type AgyDBTelemetry struct {
 	CtxUsed               int64
 	CtxMax                int64
 	ProviderInputTokens   int64
-	LastModelName         string // sanitized via SanitizeExternalModelIdentifier
-	LastModelFamily       string
-	IsOrchestrator        bool
+	LastModelName           string // sanitized via SanitizeExternalModelIdentifier
+	LastModelFamily         string
+	LastResponseModelFamily string `json:"lastResponseModelFamily,omitempty"`
+	LastModelRedacted       bool   `json:"lastModelRedacted,omitempty"`
+	PreEvaluatedSwitched    *bool  `json:"-"`
+	IsOrchestrator          bool
 	PlannerLimit          int64
 	ExecutorLimit         int64
 	ActiveRole            string // "planner" | "executor" | ""
@@ -97,6 +101,9 @@ type ContextSourceEvidence struct {
 	ModelID                 string                    `json:"modelId,omitempty"`
 	HostUsed                int64                     `json:"hostUsed,omitempty"`
 	HasHostUsed             bool                      `json:"hasHostUsed,omitempty"`
+	TranscriptUsed          int64                     `json:"-"`
+	TranscriptModelFamily   string                    `json:"-"`
+	ProvenanceVersion       int                       `json:"-"`
 	HostLimit               int64                     `json:"hostLimit,omitempty"`
 	HostLimitSource         string                    `json:"hostLimitSource,omitempty"`
 	HostUsedPct             float64                   `json:"hostUsedPct,omitempty"`
@@ -216,6 +223,10 @@ func CloneAgyDBTelemetry(in *AgyDBTelemetry) *AgyDBTelemetry {
 	if in.Speed != nil {
 		sp := *in.Speed
 		cp.Speed = &sp
+	}
+	if in.PreEvaluatedSwitched != nil {
+		sw := *in.PreEvaluatedSwitched
+		cp.PreEvaluatedSwitched = &sw
 	}
 	return &cp
 }
@@ -643,6 +654,220 @@ func CanonicalModelFamily(raw string) string {
 	return out
 }
 
+// IsRedactedOrEscapedModelID reports whether raw is a sanitized redacted/escaped model identifier
+// (e.g. "redacted-model-<hash>" or "ext-model-<hash>/...").
+func IsRedactedOrEscapedModelID(raw string) bool {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(s, "redacted-model-") || strings.HasPrefix(s, "ext-model-")
+}
+
+// CanonicalAgyModelFamily normalizes an Agy model identifier or display name into a family slug.
+// Returns "" for empty or redacted/escaped identifiers (never strips redacted prefix /tail),
+// and iteratively strips trailing -YYYYMMDD dates and Agy thinking-tier suffixes only
+// (-xhigh, -high, -medium, -low, -minimal, -thinking). Never strips -fast, -none, or -flash.
+func CanonicalAgyModelFamily(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || IsRedactedOrEscapedModelID(trimmed) {
+		return ""
+	}
+	s := strings.ToLower(trimmed)
+	if idx := strings.LastIndex(s, "/"); idx >= 0 && idx+1 < len(s) {
+		s = s[idx+1:]
+	}
+	s = stripDelimited(s, '(', ')')
+	s = stripDelimited(s, '[', ']')
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "orchestrator") {
+		return "orchestrator"
+	}
+
+	var b strings.Builder
+	b.Grow(len(s))
+	prevDash := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		switch {
+		case (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'):
+			b.WriteByte(ch)
+			prevDash = false
+		case ch == '.' || ch == '_' || ch == '-' || ch == ' ' || ch == ':':
+			if !prevDash && b.Len() > 0 {
+				b.WriteByte('-')
+				prevDash = true
+			}
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	for _, pfx := range []string{"model-google-", "model-anthropic-", "model-openai-", "model-placeholder-"} {
+		out = strings.TrimPrefix(out, pfx)
+	}
+
+	agyEffortSuffixes := []string{"-xhigh", "-high", "-medium", "-low", "-minimal", "-thinking"}
+	for {
+		changed := false
+		// Strip trailing 8-digit release date suffix (-YYYYMMDD).
+		if len(out) > 9 && out[len(out)-9] == '-' && isAllASCIIDigits(out[len(out)-8:]) {
+			out = out[:len(out)-9]
+			changed = true
+		}
+		for _, sfx := range agyEffortSuffixes {
+			if strings.HasSuffix(out, sfx) && len(out) > len(sfx) {
+				out = out[:len(out)-len(sfx)]
+				changed = true
+				break
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	return out
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func agyMachineAndDisplayCompatible(machineFam, dispFam string) bool {
+	if machineFam == "" || dispFam == "" {
+		return false
+	}
+	if machineFam == dispFam {
+		return true
+	}
+	mParts := strings.Split(machineFam, "-")
+	mNonDigit := make([]string, 0, len(mParts))
+	for _, tok := range mParts {
+		if tok != "" && !isAllASCIIDigits(tok) {
+			mNonDigit = append(mNonDigit, tok)
+		}
+	}
+	if len(mNonDigit) < 2 {
+		return false
+	}
+	dParts := strings.Split(dispFam, "-")
+	return slices.Equal(mNonDigit, dParts)
+}
+
+// IsAgyModelCompatible adjudicates whether candidateModel (e.g. from Agy transcript) is compatible
+// with the active Agy model identity (strong machine activeID > activeDisplay fallback, fail-closed).
+func IsAgyModelCompatible(activeID, activeDisplay, candidateModel string) bool {
+	candRaw := strings.TrimSpace(candidateModel)
+	if candRaw == "" || IsRedactedOrEscapedModelID(candRaw) || IsRedactedOrEscapedModelID(activeID) {
+		return false
+	}
+	candFam := CanonicalAgyModelFamily(candRaw)
+	if candFam == "" {
+		return false
+	}
+	if actRaw := strings.TrimSpace(activeID); actRaw != "" {
+		actFam := CanonicalAgyModelFamily(actRaw)
+		return actFam != "" && candFam == actFam
+	}
+	if dispRaw := strings.TrimSpace(activeDisplay); dispRaw != "" {
+		if IsRedactedOrEscapedModelID(dispRaw) {
+			return false
+		}
+		dispFam := CanonicalAgyModelFamily(dispRaw)
+		return dispFam != "" && (candFam == dispFam || agyMachineAndDisplayCompatible(candFam, dispFam))
+	}
+	return false
+}
+
+// EvaluateAgyDBModelSwitched runs the five-step tiered model-switch adjudication between active Agy
+// identity and Agy local DB telemetry.
+func EvaluateAgyDBModelSwitched(rawActiveID, activeDisplay string, agyDB *AgyDBTelemetry) bool {
+	if agyDB == nil || !agyDB.Available || agyDB.UsableGenCount <= 0 {
+		return false
+	}
+	// Step 1: Tri-state offline frozen conclusion.
+	if agyDB.PreEvaluatedSwitched != nil {
+		return *agyDB.PreEvaluatedSwitched
+	}
+	// Step 2: Tier 0 (Orchestrator).
+	if agyDB.IsOrchestrator {
+		primary := CanonicalModelFamily(rawActiveID)
+		if strings.TrimSpace(rawActiveID) == "" {
+			primary = CanonicalModelFamily(activeDisplay)
+		}
+		if primary != "" && !strings.Contains(primary, "orchestrator") {
+			return true
+		}
+		// Still enforce Step 3 redaction guard for Orchestrator.
+		return IsRedactedOrEscapedModelID(rawActiveID) || IsRedactedOrEscapedModelID(activeDisplay) || agyDB.LastModelRedacted
+	}
+	// Step 3: Redaction / version-distortion fail-closed guard.
+	if IsRedactedOrEscapedModelID(rawActiveID) || IsRedactedOrEscapedModelID(activeDisplay) || agyDB.LastModelRedacted {
+		return true
+	}
+	// Step 4: Tier 1 (strong machine ID vs strong machine ID).
+	activeIDFam := CanonicalAgyModelFamily(rawActiveID)
+	activeDispFam := CanonicalAgyModelFamily(activeDisplay)
+	dbRespFam := CanonicalAgyModelFamily(agyDB.LastResponseModelFamily)
+	dbDispFam := CanonicalAgyModelFamily(agyDB.LastModelFamily)
+	if dbDispFam == "" {
+		dbDispFam = CanonicalAgyModelFamily(agyDB.LastModelName)
+	}
+	if activeIDFam != "" && dbRespFam != "" {
+		return activeIDFam != dbRespFam
+	}
+	// Step 5: Tier 2 (missing one side's strong machine ID, with contradiction pruning).
+	if activeIDFam != "" && activeDispFam != "" && !agyMachineAndDisplayCompatible(activeIDFam, activeDispFam) {
+		activeDispFam = ""
+	}
+	if dbRespFam != "" && dbDispFam != "" && !agyMachineAndDisplayCompatible(dbRespFam, dbDispFam) {
+		dbDispFam = ""
+	}
+	switch {
+	case activeIDFam != "" && dbRespFam == "":
+		if dbDispFam == "" {
+			return false
+		}
+		matched := activeIDFam == dbDispFam ||
+			(activeDispFam != "" && activeDispFam == dbDispFam) ||
+			agyMachineAndDisplayCompatible(activeIDFam, dbDispFam)
+		return !matched
+	case activeIDFam == "" && dbRespFam != "":
+		if activeDispFam == "" {
+			return false
+		}
+		matched := activeDispFam == dbRespFam ||
+			(dbDispFam != "" && activeDispFam == dbDispFam) ||
+			agyMachineAndDisplayCompatible(dbRespFam, activeDispFam)
+		return !matched
+	default:
+		if activeDispFam != "" && dbDispFam != "" {
+			return activeDispFam != dbDispFam
+		}
+		return false
+	}
+}
+
+// TranscriptConflictsWithAgyDB reports whether a transcript model family conflicts with Agy DB's
+// strong machine model family when rawActiveID is absent.
+func TranscriptConflictsWithAgyDB(rawActiveID, transcriptModel, dbRespModel string, dbRedacted bool) bool {
+	if strings.TrimSpace(rawActiveID) != "" {
+		return false
+	}
+	if dbRedacted || IsRedactedOrEscapedModelID(transcriptModel) || IsRedactedOrEscapedModelID(dbRespModel) {
+		return true
+	}
+	txFam := CanonicalAgyModelFamily(transcriptModel)
+	dbFam := CanonicalAgyModelFamily(dbRespModel)
+	return txFam != "" && dbFam != "" && txFam != dbFam
+}
+
 func stripDelimited(s string, openCh, closeCh byte) string {
 	var b strings.Builder
 	b.Grow(len(s))
@@ -708,8 +933,9 @@ func ReconcileContextBudget(in ContextReconcileInput) (MetricRatio, ContextDiagn
 		budgetMode = "autoCompact"
 	}
 
-	modelID := strings.TrimSpace(in.ActiveModelID)
-	if modelID == "" {
+	rawActiveID := strings.TrimSpace(in.ActiveModelID)
+	modelID := rawActiveID
+	if hostID != "agy" && modelID == "" {
 		modelID = strings.TrimSpace(in.ActiveModelDisplay)
 	}
 
@@ -767,92 +993,94 @@ func ReconcileContextBudget(in ContextReconcileInput) (MetricRatio, ContextDiagn
 		PhysicalLimitSource: physSrc,
 	}
 
-	// Evaluate Agy DB eligibility & model switch detection.
+	// Evaluate Agy DB eligibility, tiered model-switch detection, and cross-source transcript conflict.
 	agyDBUsable := false
 	agyDBSwitched := false
+	txConflictsWithDB := false
+	rejectedNonHostNumerator := false
 	agyDBCompactedActive := false
 	var agyDBCompactionEst int64
 	var agyDBEffLimit int64
 	var agyDBEffSrc string
 
-	if hostID == "agy" && in.AgyLocalDbEnabled && in.AgyDB != nil && in.AgyDB.Available && in.AgyDB.UsableGenCount > 0 {
-		activeFam := CanonicalModelFamily(modelID)
-		if activeFam == "" {
-			activeFam = CanonicalModelFamily(in.ActiveModelDisplay)
+	if hostID == "agy" && in.AgyLocalDbEnabled && in.AgyDB != nil && in.AgyDB.Available {
+		if !in.Current.HasHostUsed && in.Current.UsedSource == "transcript" {
+			txConflictsWithDB = TranscriptConflictsWithAgyDB(rawActiveID, in.Current.TranscriptModelFamily, in.AgyDB.LastResponseModelFamily, in.AgyDB.LastModelRedacted)
 		}
-		dbFam := in.AgyDB.LastModelFamily
-		if dbFam == "" {
-			dbFam = CanonicalModelFamily(in.AgyDB.LastModelName)
+		if in.AgyDB.UsableGenCount > 0 {
+			agyDBSwitched = EvaluateAgyDBModelSwitched(rawActiveID, in.ActiveModelDisplay, in.AgyDB)
 		}
+	}
+
+	if hostID == "agy" && !in.Current.HasHostUsed &&
+		(in.Current.UsedSource == "transcript" || in.Current.UsedSource == "legacy_unverified") &&
+		(agyDBSwitched || txConflictsWithDB) {
+		used = 0
+		hasUsed = false
+		estimated = false
+		rejectedNonHostNumerator = true
+	}
+
+	if hostID == "agy" && in.AgyLocalDbEnabled && in.AgyDB != nil && in.AgyDB.Available && in.AgyDB.UsableGenCount > 0 && !agyDBSwitched {
+		agyDBUsable = true
+		diag.ProviderInputTokens = in.AgyDB.ProviderInputTokens
+		diag.TokenBreakdown = CloneContextTokenBreakdown(in.AgyDB.TokenBreakdown)
 		if in.AgyDB.IsOrchestrator {
-			if activeFam != "" && !strings.Contains(activeFam, "orchestrator") {
-				agyDBSwitched = true
+			diag.Orchestrator = &OrchestratorContextInfo{
+				PlannerLimit:  in.AgyDB.PlannerLimit,
+				ExecutorLimit: in.AgyDB.ExecutorLimit,
+				ActiveRole:    in.AgyDB.ActiveRole,
 			}
-		} else if activeFam != "" && dbFam != "" && activeFam != dbFam {
-			agyDBSwitched = true
+			switch {
+			case in.AgyDB.PlannerLimit > 0 && in.AgyDB.ExecutorLimit > 0:
+				if in.AgyDB.PlannerLimit < in.AgyDB.ExecutorLimit {
+					agyDBEffLimit = in.AgyDB.PlannerLimit
+				} else {
+					agyDBEffLimit = in.AgyDB.ExecutorLimit
+				}
+			case in.AgyDB.PlannerLimit > 0:
+				agyDBEffLimit = in.AgyDB.PlannerLimit
+			case in.AgyDB.ExecutorLimit > 0:
+				agyDBEffLimit = in.AgyDB.ExecutorLimit
+			default:
+				agyDBEffLimit = in.AgyDB.CtxMax
+			}
+			if agyDBEffLimit > 0 {
+				agyDBEffSrc = "agy_db_orchestrator"
+			}
+		} else if in.AgyDB.CtxMax > 0 {
+			agyDBEffLimit = in.AgyDB.CtxMax
+			agyDBEffSrc = "agy_db"
 		}
 
-		if !agyDBSwitched {
-			agyDBUsable = true
-			diag.ProviderInputTokens = in.AgyDB.ProviderInputTokens
-			diag.TokenBreakdown = CloneContextTokenBreakdown(in.AgyDB.TokenBreakdown)
-			if in.AgyDB.IsOrchestrator {
-				diag.Orchestrator = &OrchestratorContextInfo{
-					PlannerLimit:  in.AgyDB.PlannerLimit,
-					ExecutorLimit: in.AgyDB.ExecutorLimit,
-					ActiveRole:    in.AgyDB.ActiveRole,
-				}
-				switch {
-				case in.AgyDB.PlannerLimit > 0 && in.AgyDB.ExecutorLimit > 0:
-					if in.AgyDB.PlannerLimit < in.AgyDB.ExecutorLimit {
-						agyDBEffLimit = in.AgyDB.PlannerLimit
-					} else {
-						agyDBEffLimit = in.AgyDB.ExecutorLimit
-					}
-				case in.AgyDB.PlannerLimit > 0:
-					agyDBEffLimit = in.AgyDB.PlannerLimit
-				case in.AgyDB.ExecutorLimit > 0:
-					agyDBEffLimit = in.AgyDB.ExecutorLimit
-				default:
-					agyDBEffLimit = in.AgyDB.CtxMax
-				}
-				if agyDBEffLimit > 0 {
-					agyDBEffSrc = "agy_db_orchestrator"
-				}
-			} else if in.AgyDB.CtxMax > 0 {
-				agyDBEffLimit = in.AgyDB.CtxMax
-				agyDBEffSrc = "agy_db"
+		if in.AgyDB.CompactionActive {
+			agyDBCompactedActive = true
+			diag.CompactedActive = true
+			var fixedOverhead int64
+			if in.AgyDB.TokenBreakdown != nil && in.AgyDB.TokenBreakdown.FixedOverhead > 0 {
+				fixedOverhead = in.AgyDB.TokenBreakdown.FixedOverhead
 			}
-
-			if in.AgyDB.CompactionActive {
-				agyDBCompactedActive = true
-				diag.CompactedActive = true
-				var fixedOverhead int64
-				if in.AgyDB.TokenBreakdown != nil && in.AgyDB.TokenBreakdown.FixedOverhead > 0 {
-					fixedOverhead = in.AgyDB.TokenBreakdown.FixedOverhead
-				}
-				estUsed := fixedOverhead + in.AgyDB.CompactionSummaryEst
-				agyDBCompactionEst = estUsed
-				diag.CompactionEstimatedUsed = estUsed
-				if estUsed > 0 {
-					used = estUsed
-					hasUsed = true
-					estimated = true
-				} else {
-					used = 0
-					hasUsed = false
-					estimated = true
-				}
+			estUsed := fixedOverhead + in.AgyDB.CompactionSummaryEst
+			agyDBCompactionEst = estUsed
+			diag.CompactionEstimatedUsed = estUsed
+			if estUsed > 0 {
+				used = estUsed
+				hasUsed = true
+				estimated = true
 			} else {
-				dbUsed := in.AgyDB.CtxUsed
-				if in.AgyDB.ProviderInputTokens > dbUsed {
-					dbUsed = in.AgyDB.ProviderInputTokens
-				}
-				if dbUsed > 0 {
-					used = dbUsed
-					hasUsed = true
-					estimated = false
-				}
+				used = 0
+				hasUsed = false
+				estimated = true
+			}
+		} else {
+			dbUsed := in.AgyDB.CtxUsed
+			if in.AgyDB.ProviderInputTokens > dbUsed {
+				dbUsed = in.AgyDB.ProviderInputTokens
+			}
+			if dbUsed > 0 {
+				used = dbUsed
+				hasUsed = true
+				estimated = false
 			}
 		}
 	}
@@ -864,7 +1092,7 @@ func ReconcileContextBudget(in ContextReconcileInput) (MetricRatio, ContextDiagn
 
 	if hasUsed {
 		diag.ObservedUsed = used
-	} else if in.Current.Used > 0 {
+	} else if in.Current.Used > 0 && !rejectedNonHostNumerator {
 		diag.ObservedUsed = in.Current.Used
 	}
 
@@ -903,19 +1131,43 @@ func ReconcileContextBudget(in ContextReconcileInput) (MetricRatio, ContextDiagn
 		sh.AgyDBCompactionEst = agyDBCompactionEst
 		sh.AgyDBIsOrchestrator = in.AgyDB.IsOrchestrator
 	}
+	evHasHostUsed := false
+	var evHostUsed int64
+	var evTranscriptUsed int64
+	evTranscriptModelFamily := ""
+	switch {
+	case in.Current.HasHostUsed:
+		evHasHostUsed = true
+		evHostUsed = in.Current.Used
+	case in.Current.UsedSource == "transcript":
+		if !rejectedNonHostNumerator && !in.Current.UsedUnknown && in.Current.Used > 0 {
+			evTranscriptUsed = in.Current.Used
+			evTranscriptModelFamily = CanonicalAgyModelFamily(in.Current.TranscriptModelFamily)
+		}
+	case in.Current.UsedSource == "legacy_unverified":
+		// Preserve HasHostUsed=false so legacy unverified numerators are never promoted as trusted stdin.
+	default:
+		if !in.Current.UsedUnknown && in.Current.Used > 0 {
+			evHasHostUsed = true
+			evHostUsed = in.Current.Used
+		}
+	}
 	diag.Evidence = &ContextSourceEvidence{
-		SchemaVersion:     1,
-		ModelID:           modelID,
-		HostUsed:          in.Current.Used,
-		HasHostUsed:       in.Current.HasHostUsed || (!in.Current.UsedUnknown && in.Current.Used > 0),
-		HostLimit:         in.Current.Limit,
-		HostLimitSource:   in.Current.LimitSource,
-		HostUsedPct:       hostPct,
-		HasHostUsedPct:    hasHostPct,
-		CatalogRawLimit:   in.CatalogRawLimit,
-		ObservedUsed:      diag.ObservedUsed,
-		ObservedEstimated: estimated,
-		Hints:             sh,
+		SchemaVersion:         1,
+		ProvenanceVersion:     2,
+		ModelID:               modelID,
+		HostUsed:              evHostUsed,
+		HasHostUsed:           evHasHostUsed,
+		TranscriptUsed:        evTranscriptUsed,
+		TranscriptModelFamily: evTranscriptModelFamily,
+		HostLimit:             in.Current.Limit,
+		HostLimitSource:       in.Current.LimitSource,
+		HostUsedPct:           hostPct,
+		HasHostUsedPct:        hasHostPct,
+		CatalogRawLimit:       in.CatalogRawLimit,
+		ObservedUsed:          diag.ObservedUsed,
+		ObservedEstimated:     estimated,
+		Hints:                 sh,
 	}
 
 	// Physical mode: unified across all four hosts; preserves Estimated (~) on compacted numerators.

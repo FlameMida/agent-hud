@@ -20,7 +20,7 @@ const (
 	cursorSchemaVersion          = 3
 	cursorCorrelationEncodingVer = 1
 	cursorSanitizationVer        = 1
-	cursorTelemetryFieldsVersion = 1
+	cursorTelemetryFieldsVersion = 2
 	anonToolIDPrefix             = "__hud_anon:"
 	prefixHashSize               = 4096
 	maxInspectDetail             = 32
@@ -425,6 +425,7 @@ func (cs *CursorState) applyLineWithContext(line []byte, expectedSessionID strin
 		cs.Compactions++
 		cs.LatestContextUsed = 0
 		cs.LatestContextEstimated = false
+		cs.LatestContextModel = ""
 		return
 	}
 	if strings.EqualFold(rec.Type, "PLANNER_RESPONSE") {
@@ -620,7 +621,8 @@ func (cs *CursorState) applyAgyPlannerResponse(rec *rawTranscriptLine, tsMs int6
 			cs.SawBYOM = true
 		}
 	}
-	model := layout.SanitizeExternalModelIdentifier(rawModel, "model")
+	modelFromThisResponse := layout.SanitizeExternalModelIdentifier(rawModel, "model")
+	model := modelFromThisResponse
 	if model != "" {
 		cs.LatestModel = model
 	} else {
@@ -638,6 +640,8 @@ func (cs *CursorState) applyAgyPlannerResponse(rec *rawTranscriptLine, tsMs int6
 	ctxUsed := inTok + cacheRead + cacheWrite
 	if ctxUsed > 0 {
 		cs.LatestContextUsed = ctxUsed
+		// Strictly bind LatestContextModel to THIS response's model (never inherit cs.LatestModel).
+		cs.LatestContextModel = modelFromThisResponse
 	}
 	if turnTot := inTok + outTok; turnTot > 0 {
 		cs.TurnDelta = turnTot
@@ -1419,9 +1423,17 @@ func (cs *CursorState) applyToState(state *hud.CanonicalState, sub agySubagentSu
 		state.Quotas = nil
 	}
 
+	// Independently expose Agy transcript context numerator & model attribution for mergeCollectorResult / SWR.
+	if strings.EqualFold(state.HostID, "agy") && cs.LatestContextUsed > 0 {
+		state.TranscriptContextUsed = cs.LatestContextUsed
+		state.TranscriptContextModel = cs.LatestContextModel
+		state.TranscriptContextEstimated = cs.LatestContextEstimated
+	}
+
 	// Context window backfill when Used is unknown/missing or Limit is missing.
-	// Explicit host 0% blocks old transcript backfill (e.g. Claude current_usage=null & used_percentage=0).
-	isExplicitHostZero := (state.Context.HasHostUsedPct && state.Context.HostUsedPct == 0) ||
+	// Explicit host 0% or explicit host 0 tokens blocks old transcript backfill.
+	isExplicitHostZero := (state.Context.HasHostUsed && state.Context.Used == 0) ||
+		(state.Context.HasHostUsedPct && state.Context.HostUsedPct == 0) ||
 		(state.Context.HasPct && state.Context.PctSource == "host" && state.Context.UsedPct == 0)
 	usedBackfilled := false
 	if strings.EqualFold(state.HostID, "codex") && cs.LatestContextEstimated && cs.LatestContextUsed > 0 &&
@@ -1432,6 +1444,18 @@ func (cs *CursorState) applyToState(state *hud.CanonicalState, sub agySubagentSu
 			state.Context.UsedUnknown = false
 			state.Context.Estimated = true
 			state.Context.HasHostUsed = true
+			usedBackfilled = true
+		}
+	} else if strings.EqualFold(state.HostID, "agy") {
+		if !isExplicitHostZero && !state.Context.HasHostUsed &&
+			(state.Context.UsedUnknown || (state.Context.Used == 0 && !state.Context.HasPct)) &&
+			cs.LatestContextUsed > 0 &&
+			hud.IsAgyModelCompatible(state.Model.ID, state.Model.DisplayName, cs.LatestContextModel) {
+			state.Context.Used = cs.LatestContextUsed
+			state.Context.UsedUnknown = false
+			state.Context.Estimated = cs.LatestContextEstimated
+			state.Context.UsedSource = "transcript"
+			state.Context.TranscriptModelFamily = hud.CanonicalAgyModelFamily(cs.LatestContextModel)
 			usedBackfilled = true
 		}
 	} else if !isExplicitHostZero && (state.Context.UsedUnknown || (state.Context.Used == 0 && !state.Context.HasPct)) && cs.LatestContextUsed > 0 {

@@ -34,36 +34,45 @@ const (
 
 type storedSessionSnapshot struct {
 	port.SessionSnapshot
-	ContentHash string `json:"contentHash"`
+	EvidenceProvenanceVersion     int    `json:"evidenceProvenanceVersion,omitempty"`
+	EvidenceTranscriptUsed        int64  `json:"evidenceTranscriptUsed,omitempty"`
+	EvidenceTranscriptModelFamily string `json:"evidenceTranscriptModelFamily,omitempty"`
+	ContentHash                   string `json:"contentHash"`
 }
 
 // rawStoredSessionSnapshot decodes persisted snapshots while capturing privacyPolicy as raw JSON
 // so malformed, null, or wrong-typed policy fields clear PrivacyPolicy to nil without dropping the body.
 type rawStoredSessionSnapshot struct {
-	SchemaVersion          int                `json:"schemaVersion"`
-	CapturedAtUnix         int64              `json:"capturedAtUnix"`
-	HostID                 string             `json:"hostId"`
-	SessionID              string             `json:"sessionId"`
-	CWD                    string             `json:"cwd,omitempty"`
-	CWDDigest              string             `json:"cwdDigest,omitempty"`
-	CWDWasRedacted         bool               `json:"cwdWasRedacted,omitempty"`
-	TranscriptPathRedacted bool               `json:"transcriptPathRedacted,omitempty"`
-	NoWorkspace            bool               `json:"noWorkspace,omitempty"`
-	PrivacyPolicy          json.RawMessage    `json:"privacyPolicy,omitempty"`
-	State                  hud.CanonicalState `json:"state"`
-	ContentHash            string             `json:"contentHash"`
+	SchemaVersion                 int                `json:"schemaVersion"`
+	CapturedAtUnix                int64              `json:"capturedAtUnix"`
+	HostID                        string             `json:"hostId"`
+	SessionID                     string             `json:"sessionId"`
+	CWD                           string             `json:"cwd,omitempty"`
+	CWDDigest                     string             `json:"cwdDigest,omitempty"`
+	CWDWasRedacted                bool               `json:"cwdWasRedacted,omitempty"`
+	TranscriptPathRedacted        bool               `json:"transcriptPathRedacted,omitempty"`
+	NoWorkspace                   bool               `json:"noWorkspace,omitempty"`
+	PrivacyPolicy                 json.RawMessage    `json:"privacyPolicy,omitempty"`
+	State                         hud.CanonicalState `json:"state"`
+	EvidenceProvenanceVersion     int                `json:"evidenceProvenanceVersion,omitempty"`
+	EvidenceTranscriptUsed        int64              `json:"evidenceTranscriptUsed,omitempty"`
+	EvidenceTranscriptModelFamily string             `json:"evidenceTranscriptModelFamily,omitempty"`
+	ContentHash                   string             `json:"contentHash"`
 }
 
 type sessionHashPayload struct {
-	HostID                 string                      `json:"hostId"`
-	SessionID              string                      `json:"sessionId"`
-	CWD                    string                      `json:"cwd,omitempty"`
-	CWDDigest              string                      `json:"cwdDigest,omitempty"`
-	CWDWasRedacted         bool                        `json:"cwdWasRedacted,omitempty"`
-	TranscriptPathRedacted bool                        `json:"transcriptPathRedacted,omitempty"`
-	NoWorkspace            bool                        `json:"noWorkspace,omitempty"`
-	PrivacyPolicy          *port.SnapshotPrivacyPolicy `json:"privacyPolicy,omitempty"`
-	State                  hud.CanonicalState          `json:"state"`
+	HostID                        string                      `json:"hostId"`
+	SessionID                     string                      `json:"sessionId"`
+	CWD                           string                      `json:"cwd,omitempty"`
+	CWDDigest                     string                      `json:"cwdDigest,omitempty"`
+	CWDWasRedacted                bool                        `json:"cwdWasRedacted,omitempty"`
+	TranscriptPathRedacted        bool                        `json:"transcriptPathRedacted,omitempty"`
+	NoWorkspace                   bool                        `json:"noWorkspace,omitempty"`
+	PrivacyPolicy                 *port.SnapshotPrivacyPolicy `json:"privacyPolicy,omitempty"`
+	State                         hud.CanonicalState          `json:"state"`
+	EvidenceProvenanceVersion     int                         `json:"evidenceProvenanceVersion,omitempty"`
+	EvidenceTranscriptUsed        int64                       `json:"evidenceTranscriptUsed,omitempty"`
+	EvidenceTranscriptModelFamily string                      `json:"evidenceTranscriptModelFamily,omitempty"`
 }
 
 // SessionSnapshotStore persists recent render snapshots under <cacheDir>/sessions/
@@ -299,17 +308,35 @@ var (
 	_ port.SnapshotAgyConvRootVerifier = (*SessionSnapshotStore)(nil)
 )
 
+func extractEvidenceEnvelopeFields(snap port.SessionSnapshot) (provVer int, txUsed int64, txFam string) {
+	if snap.State.ContextDiagnostics == nil || snap.State.ContextDiagnostics.Evidence == nil {
+		return 0, 0, ""
+	}
+	ev := snap.State.ContextDiagnostics.Evidence
+	provVer = ev.ProvenanceVersion
+	txUsed = ev.TranscriptUsed
+	if strings.TrimSpace(ev.TranscriptModelFamily) != "" {
+		san := layout.EnsureInternalModelSanitized(ev.TranscriptModelFamily, "model")
+		txFam = hud.CanonicalAgyModelFamily(san)
+	}
+	return provVer, txUsed, txFam
+}
+
 func computeSnapshotContentHash(snap port.SessionSnapshot) string {
+	provVer, txUsed, txFam := extractEvidenceEnvelopeFields(snap)
 	b, _ := json.Marshal(sessionHashPayload{
-		HostID:                 snap.HostID,
-		SessionID:              snap.SessionID,
-		CWD:                    snap.CWD,
-		CWDDigest:              snap.CWDDigest,
-		CWDWasRedacted:         snap.CWDWasRedacted,
-		TranscriptPathRedacted: snap.TranscriptPathRedacted,
-		NoWorkspace:            snap.NoWorkspace,
-		PrivacyPolicy:          snap.PrivacyPolicy,
-		State:                  snap.State,
+		HostID:                        snap.HostID,
+		SessionID:                     snap.SessionID,
+		CWD:                           snap.CWD,
+		CWDDigest:                     snap.CWDDigest,
+		CWDWasRedacted:                snap.CWDWasRedacted,
+		TranscriptPathRedacted:        snap.TranscriptPathRedacted,
+		NoWorkspace:                   snap.NoWorkspace,
+		PrivacyPolicy:                 snap.PrivacyPolicy,
+		State:                         snap.State,
+		EvidenceProvenanceVersion:     provVer,
+		EvidenceTranscriptUsed:        txUsed,
+		EvidenceTranscriptModelFamily: txFam,
 	})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
@@ -396,6 +423,14 @@ func decodeStoredSessionSnapshot(raw []byte) (storedSessionSnapshot, bool) {
 	if err := json.Unmarshal(raw, &rs); err != nil || rs.HostID == "" {
 		return storedSessionSnapshot{}, false
 	}
+	if rs.State.ContextDiagnostics != nil && rs.State.ContextDiagnostics.Evidence != nil {
+		rs.State.ContextDiagnostics.Evidence.ProvenanceVersion = rs.EvidenceProvenanceVersion
+		rs.State.ContextDiagnostics.Evidence.TranscriptUsed = rs.EvidenceTranscriptUsed
+		if strings.TrimSpace(rs.EvidenceTranscriptModelFamily) != "" {
+			san := layout.EnsureInternalModelSanitized(rs.EvidenceTranscriptModelFamily, "model")
+			rs.State.ContextDiagnostics.Evidence.TranscriptModelFamily = hud.CanonicalAgyModelFamily(san)
+		}
+	}
 	return storedSessionSnapshot{
 		SessionSnapshot: port.SessionSnapshot{
 			SchemaVersion:          rs.SchemaVersion,
@@ -410,7 +445,10 @@ func decodeStoredSessionSnapshot(raw []byte) (storedSessionSnapshot, bool) {
 			PrivacyPolicy:          parseStrictPrivacyPolicy(rs.PrivacyPolicy),
 			State:                  rs.State,
 		},
-		ContentHash: rs.ContentHash,
+		EvidenceProvenanceVersion:     rs.EvidenceProvenanceVersion,
+		EvidenceTranscriptUsed:        rs.EvidenceTranscriptUsed,
+		EvidenceTranscriptModelFamily: rs.EvidenceTranscriptModelFamily,
+		ContentHash:                   rs.ContentHash,
 	}, true
 }
 
@@ -466,9 +504,13 @@ func (s *SessionSnapshotStore) SaveIfChanged(snap port.SessionSnapshot, now time
 		}
 	}
 
+	provVer, txUsed, txFam := extractEvidenceEnvelopeFields(snap)
 	record := storedSessionSnapshot{
-		SessionSnapshot: snap,
-		ContentHash:     contentHash,
+		SessionSnapshot:               snap,
+		EvidenceProvenanceVersion:     provVer,
+		EvidenceTranscriptUsed:        txUsed,
+		EvidenceTranscriptModelFamily: txFam,
+		ContentHash:                   contentHash,
 	}
 	encoded, err := json.Marshal(record)
 	if err != nil {
@@ -878,6 +920,10 @@ func redactContextDiagnostics(d *hud.ContextDiagnostics) {
 		}
 		if strings.TrimSpace(d.Evidence.RolloutModel) != "" {
 			d.Evidence.RolloutModel = layout.EnsureInternalModelSanitized(d.Evidence.RolloutModel, "model")
+		}
+		if strings.TrimSpace(d.Evidence.TranscriptModelFamily) != "" {
+			san := layout.EnsureInternalModelSanitized(d.Evidence.TranscriptModelFamily, "model")
+			d.Evidence.TranscriptModelFamily = hud.CanonicalAgyModelFamily(san)
 		}
 		if d.Evidence.Hints != nil {
 			d.Evidence.Hints.AgyOverrideRaw = layout.RedactSensitive(d.Evidence.Hints.AgyOverrideRaw)

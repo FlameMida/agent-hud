@@ -36,9 +36,11 @@ type MetricRatio struct {
 	Unit           string  `json:"unit,omitempty"`
 	LimitSource    string  `json:"limitSource,omitempty"` // "override" | "host" | "host_usable" | "provisional" | "model_tag" | "catalog" | "builtin" | ""
 	PctSource      string  `json:"pctSource,omitempty"`   // "host" | "derived" | ""
-	HostUsedPct    float64 `json:"-"`
-	HasHostUsedPct bool    `json:"-"`
-	HasHostUsed    bool    `json:"-"`
+	HostUsedPct           float64 `json:"-"`
+	HasHostUsedPct        bool    `json:"-"`
+	HasHostUsed           bool    `json:"-"`
+	UsedSource            string  `json:"-"` // internal provenance: "host" | "transcript" | "legacy_unverified" | ""
+	TranscriptModelFamily string  `json:"-"` // internal normalized Agy transcript model family
 }
 
 // WorkspaceInfo holds normalized workspace/session file paths.
@@ -275,8 +277,11 @@ type CanonicalState struct {
 	Context                   MetricRatio                `json:"context"`
 	ContextDiagnostics        *ContextDiagnostics        `json:"contextDiagnostics,omitempty"`
 	HostContextHints          *HostContextHints          `json:"-"`
-	AgyDB                     *AgyDBTelemetry            `json:"-"`
-	RolloutContextUsed        int64                      `json:"-"`
+	AgyDB                      *AgyDBTelemetry            `json:"-"`
+	TranscriptContextUsed      int64                      `json:"-"`
+	TranscriptContextModel     string                     `json:"-"`
+	TranscriptContextEstimated bool                       `json:"-"`
+	RolloutContextUsed         int64                      `json:"-"`
 	RolloutContextLimit       int64                      `json:"-"`
 	RolloutContextEstimated   bool                       `json:"-"`
 	RolloutContextModel       string                     `json:"-"`

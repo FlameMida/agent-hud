@@ -520,7 +520,7 @@ func (s *InspectService) evaluateInspectTelemetry(
 	// (including when snapshot was captured with CatalogRawLimit==0 before a catalog entry was added),
 	// re-reconcile with snapshot's immutable CatalogRawLimit to stay immune to offline catalog drift!
 	if hasEvidence && evalRes.CostCandidate.CatalogRawLimit != reproCatalogRawLimit {
-		rawCtx := buildRawContextFromEvidence(snapDiag.Evidence, snapCtx, codexRolloutUpgraded, codexLiveState)
+		rawCtx := buildRawContextFromEvidence(state.HostID, snapDiag.Evidence, snapCtx, codexRolloutUpgraded, codexLiveState)
 		reconcileStateContextPure(state, rawCtx, effProfile, reproCatalogRawLimit, reproAgyEnabled)
 	}
 
@@ -546,6 +546,7 @@ func (s *InspectService) evaluateInspectTelemetry(
 }
 
 func buildRawContextFromEvidence(
+	hostID string,
 	ev *hud.ContextSourceEvidence,
 	snapCtx hud.MetricRatio,
 	codexRolloutUpgraded bool,
@@ -569,6 +570,57 @@ func buildRawContextFromEvidence(
 			HostUsedPct:    ev.HostUsedPct,
 			HasHostUsedPct: ev.HasHostUsedPct,
 			Unit:           "tokens",
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(hostID), "agy") {
+		var used int64
+		var hasHostUsed bool
+		var usedUnknown bool
+		var usedSource string
+		var txModelFamily string
+		switch {
+		case ev.HasHostUsed && ev.ProvenanceVersion >= 2:
+			used = ev.HostUsed
+			hasHostUsed = true
+			usedUnknown = false
+			usedSource = "host"
+		case !ev.HasHostUsed && ev.TranscriptUsed > 0:
+			used = ev.TranscriptUsed
+			hasHostUsed = false
+			usedUnknown = false
+			usedSource = "transcript"
+			txModelFamily = ev.TranscriptModelFamily
+		case ev.HasHostUsed && ev.ProvenanceVersion < 2 && ev.HostUsed > 0:
+			used = ev.HostUsed
+			hasHostUsed = false
+			usedUnknown = false
+			usedSource = "legacy_unverified"
+		default:
+			used = 0
+			hasHostUsed = false
+			usedUnknown = ev.HasHostUsedPct || ev.HostLimit > 0 || snapCtx.UsedUnknown
+		}
+		return hud.MetricRatio{
+			Used:                  used,
+			HasHostUsed:           hasHostUsed,
+			UsedUnknown:           usedUnknown,
+			Estimated:             false,
+			UsedSource:            usedSource,
+			TranscriptModelFamily: txModelFamily,
+			Limit:                 ev.HostLimit,
+			HasLimit:              ev.HostLimit > 0,
+			LimitSource:           ev.HostLimitSource,
+			HostUsedPct:           ev.HostUsedPct,
+			HasHostUsedPct:        ev.HasHostUsedPct,
+			UsedPct:               ev.HostUsedPct,
+			HasPct:                ev.HasHostUsedPct,
+			PctSource: func() string {
+				if ev.HasHostUsedPct {
+					return "host"
+				}
+				return ""
+			}(),
+			Unit: "tokens",
 		}
 	}
 	used := ev.HostUsed
@@ -614,7 +666,9 @@ func reconstructStateFromEvidence(
 		return
 	}
 	ev := snapDiag.Evidence
-	if strings.TrimSpace(state.Model.ID) == "" && strings.TrimSpace(ev.ModelID) != "" {
+	if !strings.EqualFold(strings.TrimSpace(state.HostID), "agy") &&
+		strings.TrimSpace(state.Model.ID) == "" &&
+		strings.TrimSpace(ev.ModelID) != "" {
 		state.Model.ID = ev.ModelID
 	}
 
@@ -646,8 +700,10 @@ func reconstructStateFromEvidence(
 		state.HostContextHints = hints
 
 		// Reconstruct read-only snapshot AgyDBTelemetry when live DB was not re-fetched
-		// and current config allows agyLocalDb, so autoCompact <-> physical reprojection is lossless.
-		if !liveAgyReady && configAllowsAgyDB && sh.AgyDBAvailable && !sh.AgyDBModelSwitched {
+		// and current config allows agyLocalDb, preserving BOTH switched=false and switched=true
+		// via tri-state PreEvaluatedSwitched so autoCompact <-> physical reprojection is lossless.
+		if !liveAgyReady && configAllowsAgyDB && sh.AgyDBAvailable {
+			sw := sh.AgyDBModelSwitched
 			var fixedOverhead int64
 			if snapDiag.TokenBreakdown != nil {
 				fixedOverhead = snapDiag.TokenBreakdown.FixedOverhead
@@ -666,6 +722,7 @@ func reconstructStateFromEvidence(
 				CompactionActive:     sh.AgyDBCompactedActive,
 				CompactionSummaryEst: summaryEst,
 				TokenBreakdown:       hud.CloneContextTokenBreakdown(snapDiag.TokenBreakdown),
+				PreEvaluatedSwitched: &sw,
 			}
 			if snapDiag.Orchestrator != nil {
 				db.PlannerLimit = snapDiag.Orchestrator.PlannerLimit
@@ -677,7 +734,7 @@ func reconstructStateFromEvidence(
 	}
 
 	// Restore pre-reconcile raw context so EvaluateTelemetryReadOnly reprojects cleanly.
-	state.Context = buildRawContextFromEvidence(ev, snapCtx, codexRolloutUpgraded, codexLiveState)
+	state.Context = buildRawContextFromEvidence(state.HostID, ev, snapCtx, codexRolloutUpgraded, codexLiveState)
 	if codexRolloutUpgraded && codexLiveState.HasRolloutContext {
 		state.HasRolloutContext = true
 		state.RolloutContextUsed = codexLiveState.RolloutContextUsed

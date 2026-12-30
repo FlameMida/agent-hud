@@ -2,7 +2,10 @@ package app_test
 
 import (
 	"context"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -971,6 +974,1158 @@ func TestSWRCoordinatorAgyDBOversized16MiBScanCircuitBreakerAndRevokedZeroSlot(t
 		stub.mu.Unlock()
 		if _, roHit := swr.Collect(context.Background(), stub, inBreak, true); roHit {
 			t.Fatal("invalidated entry survived ChangeSigInvalidate under open circuit!")
+		}
+	})
+}
+
+func appendProtoVarintField(dst []byte, fieldNum uint64, val uint64) []byte {
+	dst = binary.AppendUvarint(dst, (fieldNum<<3)|0)
+	return binary.AppendUvarint(dst, val)
+}
+
+func appendProtoBytesField(dst []byte, fieldNum uint64, payload []byte) []byte {
+	dst = binary.AppendUvarint(dst, (fieldNum<<3)|2)
+	dst = binary.AppendUvarint(dst, uint64(len(payload)))
+	return append(dst, payload...)
+}
+
+func makeAgyGenBlob(displayName, responseModel string, ctxUsed, ctxMax int64) []byte {
+	var cw []byte
+	if ctxUsed > 0 {
+		cw = appendProtoVarintField(cw, 1, uint64(ctxUsed))
+	}
+	if ctxMax > 0 {
+		cw = appendProtoVarintField(cw, 4, uint64(ctxMax))
+	}
+	var cm []byte
+	if len(cw) > 0 {
+		wrap := appendProtoBytesField(nil, 10, cw)
+		cm = appendProtoBytesField(cm, 9, wrap)
+	}
+	if responseModel != "" {
+		cm = appendProtoBytesField(cm, 19, []byte(responseModel))
+	}
+	if displayName != "" {
+		cm = appendProtoBytesField(cm, 21, []byte(displayName))
+	}
+	return appendProtoBytesField(nil, 1, cm)
+}
+
+func seedSQLiteAgyDBBlobs(t *testing.T, dbPath string, blobs [][]byte) {
+	t.Helper()
+	sqliteBin, err := exec.LookPath("sqlite3")
+	if err != nil {
+		t.Skip("sqlite3 CLI not available")
+	}
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var sql strings.Builder
+	sql.WriteString("PRAGMA journal_mode=WAL;\nPRAGMA wal_autocheckpoint=0;\n")
+	sql.WriteString("DROP TABLE IF EXISTS gen_metadata;\nDROP TABLE IF EXISTS steps;\n")
+	sql.WriteString("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);\n")
+	sql.WriteString("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB);\n")
+	for i, blob := range blobs {
+		sql.WriteString(fmt.Sprintf("INSERT INTO gen_metadata(idx, data) VALUES(%d, X'%s');\n", i+1, strings.ToUpper(hex.EncodeToString(blob))))
+	}
+	cmd := exec.Command(sqliteBin, dbPath)
+	cmd.Stdin = strings.NewReader(sql.String())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("sqlite3 seed blobs failed: %v\n%s", err, string(out))
+	}
+}
+
+func assertNoForbiddenEvidenceJSONKeys(t *testing.T, rep port.InspectReport) map[string]any {
+	t.Helper()
+	raw, err := json.Marshal(rep)
+	if err != nil {
+		t.Fatalf("json.Marshal InspectReport: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("json.Unmarshal InspectReport: %v", err)
+	}
+	forbidden := map[string]bool{
+		"usedSource": true, "UsedSource": true,
+		"transcriptModelFamily": true, "TranscriptModelFamily": true,
+		"transcriptUsed": true, "TranscriptUsed": true,
+		"provenanceVersion": true, "ProvenanceVersion": true,
+		"transcriptContextUsed": true, "TranscriptContextUsed": true,
+		"transcriptContextModel": true, "TranscriptContextModel": true,
+		"transcriptContextEstimated": true, "TranscriptContextEstimated": true,
+		"preEvaluatedSwitched": true, "PreEvaluatedSwitched": true,
+		"lastResponseModelFamily": true, "LastResponseModelFamily": true,
+		"lastModelRedacted": true, "LastModelRedacted": true,
+	}
+	var walk func(v any, path string)
+	walk = func(v any, path string) {
+		switch x := v.(type) {
+		case map[string]any:
+			for k, val := range x {
+				if forbidden[k] {
+					t.Fatalf("public inspect JSON leaked forbidden internal key %q at %s.%s", k, path, k)
+				}
+				walk(val, path+"."+k)
+			}
+		case []any:
+			for i, val := range x {
+				walk(val, fmt.Sprintf("%s[%d]", path, i))
+			}
+		}
+	}
+	walk(doc, "$")
+
+	allowedEvidenceKeys := map[string]bool{
+		"schemaVersion": true, "modelId": true, "hostUsed": true, "hasHostUsed": true,
+		"hostLimit": true, "hostLimitSource": true, "hostUsedPct": true, "hasHostUsedPct": true,
+		"catalogRawLimit": true, "observedUsed": true, "observedEstimated": true,
+		"rolloutUsed": true, "rolloutLimit": true, "rolloutEstimated": true,
+		"rolloutModel": true, "rolloutCompactions": true, "rolloutOffset": true,
+		"rolloutSourceGen": true, "rolloutPrefixFullSha256": true, "hints": true,
+	}
+	stMap, _ := doc["state"].(map[string]any)
+	diagMap, _ := stMap["contextDiagnostics"].(map[string]any)
+	evMap, _ := diagMap["evidence"].(map[string]any)
+	for k := range evMap {
+		if !allowedEvidenceKeys[k] {
+			t.Fatalf("public inspect JSON evidence exposed unexpected key %q: %v", k, evMap)
+		}
+	}
+	return evMap
+}
+
+type swrCountingTranscriptCollector struct {
+	inner port.Collector
+	calls *atomic.Int32
+}
+
+func (c *swrCountingTranscriptCollector) Name() string         { return c.inner.Name() }
+func (c *swrCountingTranscriptCollector) RequiredBy() []string { return c.inner.RequiredBy() }
+func (c *swrCountingTranscriptCollector) Collect(ctx context.Context, st *hud.CanonicalState) error {
+	c.calls.Add(1)
+	return c.inner.Collect(ctx, st)
+}
+func (c *swrCountingTranscriptCollector) CollectWithStatus(ctx context.Context, st *hud.CanonicalState) (port.CollectStatus, error) {
+	c.calls.Add(1)
+	if sc, ok := c.inner.(port.StatusCollector); ok {
+		return sc.CollectWithStatus(ctx, st)
+	}
+	if err := c.inner.Collect(ctx, st); err != nil {
+		return port.CollectStatusFailedOrTimeout, err
+	}
+	return port.CollectStatusOK, nil
+}
+func (c *swrCountingTranscriptCollector) WithCacheStore(store port.CacheStore) port.Collector {
+	if sc, ok := c.inner.(port.CacheScopedCollector); ok {
+		return &swrCountingTranscriptCollector{inner: sc.WithCacheStore(store), calls: c.calls}
+	}
+	return c
+}
+
+func TestAgyRenderAndLiveInspectEndToEndModelMatching(t *testing.T) {
+	now := time.Date(2026, 12, 29, 18, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+	tr, _ := i18n.NewEmbedTranslator("")
+
+	// (a) Full RenderService.Render with xhigh ID & missing ID against matching DB -> renders 94% & 479.6k/512k.
+	t.Run("a_render_matching_id_and_missing_id_shows_fraction", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			id   string
+		}{
+			{"with_xhigh_id", "gemini-4-neon-xhigh"},
+			{"missing_id", ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tmp := t.TempDir()
+				cacheDir := filepath.Join(tmp, "cache")
+				cliDir := filepath.Join(tmp, "agy-cli")
+				convID := "conv-a-" + tc.name
+				seedSQLiteAgyDBBlobs(t, filepath.Join(cliDir, "conversations", convID+".db"), [][]byte{
+					makeAgyGenBlob("Gemini Neon (XHigh)", "gemini-4-neon", 479_601, 512_000),
+				})
+
+				fc := cache.NewFileCache(cacheDir)
+				prof, _ := config.PresetProfile("zen")
+				prof.Layout.Rows = []config.RowSpec{{Left: []string{"model", "context"}}}
+				svc := app.NewRenderService(
+					map[string]port.HostNormalizer{"agy": agy.NewNormalizer()},
+					staticConfigStore{profile: prof},
+					[]port.Collector{agydb.NewCollector(fc, agydb.WithCLIDirOverride(cliDir))},
+					nil, nil, layout.NewBuilder(tr), ansi.NewEmitter(), tr,
+				)
+				svc.SetStagingFactory(func() port.StagingCacheStore { return cache.NewStagingCacheStore(fc) })
+				svc.SetNowFn(nowFn)
+
+				raw, _ := json.Marshal(map[string]any{
+					"conversation_id": convID,
+					"model":           map[string]any{"id": tc.id, "display_name": "Gemini Neon (XHigh)"},
+					"context_window":  map[string]any{"context_window_size": 1_048_576, "used_percentage": 93.8},
+				})
+				out, err := svc.Render(context.Background(), port.RenderRequest{
+					HostID: "agy", RawStdin: raw, WidthOverride: 140, CWD: tmp,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				plain := stripTestANSI(string(out))
+				if !strings.Contains(plain, "94%") || !strings.Contains(plain, "479.6k/512k") {
+					t.Fatalf("%s: expected 94%% and 479.6k/512k, got:\n%s", tc.name, plain)
+				}
+			})
+		}
+	})
+
+	// (b) Missing ID Render -> persist snapshot (including legacy ev.ModelID variant) -> update live DB to 491234/512000 -> live Inspect reads 491234/512000.
+	t.Run("b_missing_id_render_to_live_inspect_reads_updated_db", func(t *testing.T) {
+		for _, legacyModelID := range []bool{false, true} {
+			subName := "clean_v2_snapshot"
+			if legacyModelID {
+				subName = "legacy_ev_model_id_variant"
+			}
+			t.Run(subName, func(t *testing.T) {
+				tmp := t.TempDir()
+				cfgDir := filepath.Join(tmp, "cfg")
+				cacheDir := filepath.Join(tmp, "cache")
+				cliDir := filepath.Join(tmp, "agy-cli")
+				wsDir := filepath.Join(tmp, "ws")
+				for _, d := range []string{cfgDir, cacheDir, cliDir, wsDir} {
+					_ = os.MkdirAll(d, 0o700)
+				}
+				convDir := filepath.Join(cliDir, "conversations")
+				convID := "conv-b-" + subName
+				dbPath := filepath.Join(convDir, convID+".db")
+				seedSQLiteAgyDBBlobs(t, dbPath, [][]byte{
+					makeAgyGenBlob("Gemini Neon (XHigh)", "gemini-4-neon", 479_601, 512_000),
+				})
+
+				cfgStore := jsonc.NewStore(cfgDir)
+				fc := cache.NewFileCache(cacheDir)
+				snapStore := cache.NewSessionSnapshotStoreWithClock(cacheDir, nowFn)
+				resolverFn := func(_ map[string]string) (string, bool) { return convDir, true }
+
+				renderSvc := app.NewRenderService(
+					map[string]port.HostNormalizer{"agy": agy.NewNormalizer()},
+					cfgStore,
+					[]port.Collector{agydb.NewCollector(fc, agydb.WithCLIDirOverride(cliDir))},
+					nil, nil, layout.NewBuilder(tr), ansi.NewEmitter(), tr,
+				)
+				renderSvc.SetSessionSnapshotStore(snapStore)
+				renderSvc.SetStagingFactory(func() port.StagingCacheStore { return cache.NewStagingCacheStore(fc) })
+				renderSvc.SetAgyConvRootResolver(resolverFn)
+				renderSvc.SetNowFn(nowFn)
+
+				raw, _ := json.Marshal(map[string]any{
+					"conversation_id": convID,
+					"model":           map[string]any{"id": "", "display_name": "Gemini Neon (XHigh)"},
+					"context_window":  map[string]any{"context_window_size": 1_048_576, "used_percentage": 93.8},
+				})
+				if _, err := renderSvc.Render(context.Background(), port.RenderRequest{
+					HostID: "agy", RawStdin: raw, WidthOverride: 140, CWD: wsDir,
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				if legacyModelID {
+					// Simulate a legacy persisted snapshot whose ev.ModelID held the DisplayName.
+					snap, ok := snapStore.LoadLatest("agy", convID)
+					if !ok {
+						t.Fatal("missing persisted snapshot")
+					}
+					snap.State.ContextDiagnostics.Evidence.ModelID = "Gemini Neon (XHigh)"
+					snap.AgyConvRoot = convDir
+					if err := snapStore.SaveIfChanged(snap, now.Add(10*time.Second)); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				// Advance live DB to 491234/512000.
+				seedSQLiteAgyDBBlobs(t, dbPath, [][]byte{
+					makeAgyGenBlob("Gemini Neon (XHigh)", "gemini-4-neon", 491_234, 512_000),
+				})
+
+				var colCnt, sigCnt atomic.Int32
+				spyCol := &spyAgyDBCollector{
+					inner:       agydb.NewCollector(fc, agydb.WithCLIDirOverride(cliDir)),
+					collectCnt:  &colCnt,
+					sigProbeCnt: &sigCnt,
+				}
+				inspectSvc := app.NewInspectService(snapStore, []port.Collector{spyCol}, nil, nil)
+				inspectSvc.SetReadOnlyCacheStore(cache.NewReadOnlyCacheStore(fc))
+				inspectSvc.SetConfigStore(cfgStore)
+				inspectSvc.SetAgyConvRootResolver(resolverFn)
+				inspectSvc.SetNowFn(nowFn)
+
+				rep, err := inspectSvc.Inspect(context.Background(), port.InspectRequest{
+					HostID: "agy", SessionID: convID, CWD: wsDir,
+				})
+				if err != nil {
+					t.Fatalf("Inspect failed: %v", err)
+				}
+				if colCnt.Load() != 1 {
+					t.Fatalf("expected live agydb collector called 1 time, got %d", colCnt.Load())
+				}
+				if rep.State.ContextDiagnostics == nil || rep.State.ContextDiagnostics.ReconcileState != "authoritative" ||
+					rep.State.ContextDiagnostics.Evidence == nil || rep.State.ContextDiagnostics.Evidence.Hints == nil ||
+					rep.State.ContextDiagnostics.Evidence.Hints.AgyDBModelSwitched {
+					t.Fatalf("unexpected live Inspect diagnostics: %+v", rep.State.ContextDiagnostics)
+				}
+				if rep.State.Context.Used != 491_234 || rep.State.Context.Limit != 512_000 {
+					t.Fatalf("expected updated live DB 491234/512000, got %+v", rep.State.Context)
+				}
+			})
+		}
+	})
+
+	// (c1)-(c3) Live Inspect three-source provenance isolation, v1 cursor migration, CostCandidate consistency,
+	//           provisional 512k -> catalog 200k convergence, 50% Agy override, public JSON Schema allowlist, and disk v2 envelope.
+	t.Run("c1_c3_live_inspect_provenance_isolation_cursor_migration_and_public_json_schema", func(t *testing.T) {
+		for _, modeCase := range []string{"c1_db_only", "c2_old_model_tx_with_v1_cursor", "c3_same_model_tx"} {
+			t.Run(modeCase, func(t *testing.T) {
+				tmp := t.TempDir()
+				cfgDir := filepath.Join(tmp, "cfg")
+				cacheDir := filepath.Join(tmp, "cache")
+				cliDir := filepath.Join(tmp, "agy-cli")
+				wsDir := filepath.Join(tmp, "ws")
+				for _, d := range []string{cfgDir, cacheDir, cliDir, wsDir} {
+					_ = os.MkdirAll(d, 0o700)
+				}
+				convDir := filepath.Join(cliDir, "conversations")
+				convID := "conv-" + modeCase
+				dbPath := filepath.Join(convDir, convID+".db")
+				seedSQLiteAgyDBBlobs(t, dbPath, [][]byte{
+					makeAgyGenBlob("Gemini Neon (XHigh)", "gemini-4-neon", 479_601, 512_000),
+				})
+
+				fc := cache.NewFileCache(cacheDir)
+				txPath := ""
+				var cols []port.Collector
+				cols = append(cols, agydb.NewCollector(fc, agydb.WithCLIDirOverride(cliDir)))
+				if modeCase != "c1_db_only" {
+					txPath = filepath.Join(tmp, "agy.jsonl")
+					txModel := "gemini-4-neon"
+					if modeCase == "c2_old_model_tx_with_v1_cursor" {
+						txModel = "claude-sonnet-4-5"
+					}
+					txLine := fmt.Sprintf(`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-29T18:00:00Z","model":%q,"input_tokens":5762,"cache_read_tokens":244521,"output_tokens":908}`+"\n", txModel)
+					if err := os.WriteFile(txPath, []byte(txLine), 0o600); err != nil {
+						t.Fatal(err)
+					}
+					trCol := transcript.NewCollector(fc, transcript.WithNowFn(nowFn))
+					if modeCase == "c2_old_model_tx_with_v1_cursor" {
+						// Pre-seed a v1 disk cursor (telemetryFieldsVersion=1, lacking latestContextModel) to verify auto-migration!
+						seedSt := &hud.CanonicalState{HostID: "agy", Model: hud.ModelInfo{ID: txModel}, Workspace: hud.WorkspaceInfo{TranscriptPath: txPath, SessionID: convID}}
+						_ = trCol.Collect(context.Background(), seedSt)
+						rawCur, _, hit := fc.Read("transcript", txPath)
+						if !hit {
+							t.Fatal("failed to seed initial transcript cursor")
+						}
+						var curMap map[string]any
+						if err := json.Unmarshal(rawCur, &curMap); err != nil {
+							t.Fatal(err)
+						}
+						curMap["telemetryFieldsVersion"] = 1
+						delete(curMap, "latestContextModel")
+						v1CurBytes, _ := json.Marshal(curMap)
+						if err := fc.WriteAtomic("transcript", txPath, v1CurBytes); err != nil {
+							t.Fatal(err)
+						}
+					}
+					cols = append(cols, trCol)
+				}
+
+				cfgStore := jsonc.NewStore(cfgDir)
+				snapStore := cache.NewSessionSnapshotStoreWithClock(cacheDir, nowFn)
+				resolverFn := func(_ map[string]string) (string, bool) { return convDir, true }
+
+				renderSvc := app.NewRenderService(
+					map[string]port.HostNormalizer{"agy": agy.NewNormalizer()},
+					cfgStore, cols, nil, nil, layout.NewBuilder(tr), ansi.NewEmitter(), tr,
+				)
+				renderSvc.SetSessionSnapshotStore(snapStore)
+				renderSvc.SetStagingFactory(func() port.StagingCacheStore { return cache.NewStagingCacheStore(fc) })
+				renderSvc.SetAgyConvRootResolver(resolverFn)
+				renderSvc.SetNowFn(nowFn)
+
+				payloadMap := map[string]any{
+					"conversation_id": convID,
+					"model":           map[string]any{"id": "gemini-4-neon-xhigh", "display_name": "Gemini Neon (XHigh)"},
+					"context_window":  map[string]any{"context_window_size": 512_000, "used_percentage": 93.8},
+				}
+				if txPath != "" {
+					payloadMap["transcript_path"] = txPath
+				}
+				raw, _ := json.Marshal(payloadMap)
+				if _, err := renderSvc.Render(context.Background(), port.RenderRequest{
+					HostID: "agy", RawStdin: raw, WidthOverride: 140, CWD: wsDir,
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				// Verify disk snapshot persists evidenceProvenanceVersion=2 in envelope.
+				ents, _ := os.ReadDir(filepath.Join(cacheDir, "sessions"))
+				foundV2 := false
+				for _, ent := range ents {
+					if strings.HasSuffix(ent.Name(), ".json") {
+						b, _ := os.ReadFile(filepath.Join(cacheDir, "sessions", ent.Name()))
+						if strings.Contains(string(b), `"evidenceProvenanceVersion":2`) {
+							foundV2 = true
+						}
+					}
+				}
+				if !foundV2 {
+					t.Fatalf("%s: persisted snapshot envelope missing evidenceProvenanceVersion=2", modeCase)
+				}
+				if modeCase == "c2_old_model_tx_with_v1_cursor" {
+					// Verify v1 cursor was migrated to telemetryFieldsVersion=2 with latestContextModel populated!
+					rawCur, _, hit := fc.Read("transcript", txPath)
+					if !hit || !strings.Contains(string(rawCur), `"telemetryFieldsVersion":2`) || !strings.Contains(string(rawCur), `"latestContextModel":"claude-sonnet-4-5"`) {
+						t.Fatalf("v1 cursor did not auto-migrate to v2 with latestContextModel: hit=%v raw=%s", hit, string(rawCur))
+					}
+				}
+
+				// Switch live DB to claude-opus-4-6!
+				seedSQLiteAgyDBBlobs(t, dbPath, [][]byte{
+					makeAgyGenBlob("Claude Opus 4.6", "claude-opus-4-6", 180_000, 200_000),
+				})
+
+				// Verify live Inspect across: (1) pricing override, (2) Agy 50% override + catalog 200k over provisional 512k, (3) physical mode + CatalogRawLimit 2nd reconcile.
+				cat200k := &stubCatalogStore{
+					ok: true,
+					cat: domainpricing.Catalog{
+						SchemaVersion: 1,
+						Source:        "catalog",
+						Models:        map[string]domainpricing.ModelPrice{"gemini-4-neon-xhigh": {ContextWindow: 200_000}},
+					},
+				}
+				costResolver := app.NewCostResolver(cat200k, nil, nil)
+
+				// Direct EvaluateTelemetryReadOnly check: CostCandidate must NOT be polluted by rejected transcript numerator!
+				snapNow, ok := snapStore.LoadLatest("agy", convID)
+				if !ok {
+					t.Fatal("missing snapshot")
+				}
+				evalSt := snapNow.State
+				evalSt.Context = hud.MetricRatio{
+					Used:                  250_283,
+					HasHostUsed:           false,
+					UsedUnknown:           false,
+					UsedSource:            "transcript",
+					TranscriptModelFamily: "gemini-4-neon",
+					Limit:                 512_000,
+					HasLimit:              true,
+					LimitSource:           "provisional",
+					HostUsedPct:           93.8,
+					HasHostUsedPct:        true,
+					UsedPct:               48.9,
+					HasPct:                true,
+					PctSource:             "derived",
+				}
+				evalSt.AgyDB = &hud.AgyDBTelemetry{
+					Available:               true,
+					UsableGenCount:          1,
+					CtxUsed:                 180_000,
+					CtxMax:                  200_000,
+					LastModelName:           "Claude Opus 4.6",
+					LastModelFamily:         "claude-opus-4-6",
+					LastResponseModelFamily: "claude-opus-4-6",
+				}
+				evalProf, _ := config.PresetProfile("full")
+				evalRes := app.EvaluateTelemetryReadOnly(&evalSt, evalProf, app.TelemetryReadOnlyDeps{
+					CostResolver:      costResolver,
+					AgyLocalDbEnabled: true,
+				}, now)
+				if evalRes.CostCandidate.ContextLimit != 200_000 || evalRes.CostCandidate.ResolvedContextPct != 93.8 || evalSt.ContextDiagnostics.PhysicalLimit != 200_000 {
+					t.Fatalf("EvaluateTelemetryReadOnly CostCandidate polluted by rejected transcript: cand=%+v diag=%+v", evalRes.CostCandidate, evalSt.ContextDiagnostics)
+				}
+
+				runInspect := func(prof config.Profile, env map[string]string, withCatalog bool) port.InspectReport {
+					var cCnt, sCnt atomic.Int32
+					spy := &spyAgyDBCollector{
+						inner:       agydb.NewCollector(fc, agydb.WithCLIDirOverride(cliDir)),
+						collectCnt:  &cCnt,
+						sigProbeCnt: &sCnt,
+					}
+					svc := app.NewInspectService(snapStore, []port.Collector{spy}, nil, nil)
+					svc.SetReadOnlyCacheStore(cache.NewReadOnlyCacheStore(fc))
+					svc.SetConfigStore(staticConfigStore{profile: prof})
+					svc.SetAgyConvRootResolver(resolverFn)
+					if withCatalog {
+						svc.SetCostResolver(costResolver)
+					}
+					svc.SetNowFn(nowFn)
+					rep, err := svc.Inspect(context.Background(), port.InspectRequest{
+						HostID: "agy", SessionID: convID, CWD: wsDir, Env: env,
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if cCnt.Load() != 1 {
+						t.Fatalf("expected 1 live agydb call, got %d", cCnt.Load())
+					}
+					evMap := assertNoForbiddenEvidenceJSONKeys(t, rep)
+					if _, hasHost := evMap["hasHostUsed"]; hasHost {
+						t.Fatalf("non-host render must not expose hasHostUsed=true in public JSON: %v", evMap)
+					}
+					if _, hasHostUsed := evMap["hostUsed"]; hasHostUsed {
+						t.Fatalf("non-host render must omit hostUsed in public JSON: %v", evMap)
+					}
+					return rep
+				}
+
+				// 1. Pricing override (300k) -> stdin_pct_only, Used==0, ObservedUsed==0.
+				ovWin := int64(300_000)
+				profOv, _ := config.PresetProfile("full")
+				profOv.Pricing.Overrides = map[string]config.PricingOverrideSpec{"gemini-4-neon-xhigh": {ContextWindow: &ovWin}}
+				repOv := runInspect(profOv, nil, true)
+				if repOv.State.ContextDiagnostics.ReconcileState != "stdin_pct_only" || repOv.State.Context.Used != 0 || repOv.State.ContextDiagnostics.ObservedUsed != 0 {
+					t.Fatalf("%s pricing override leaked stale numerator: ctx=%+v diag=%+v", modeCase, repOv.State.Context, repOv.State.ContextDiagnostics)
+				}
+
+				// 2. Provisional 512k + Catalog 200k + 50% Agy override -> converges PhysicalLimit=200000, EffectiveLimit=100000, stdin_pct_only, Used==0!
+				snapMut, _ := snapStore.LoadLatest("agy", convID)
+				snapMut.State.ContextDiagnostics.Evidence.CatalogRawLimit = 200_000
+				snapMut.State.ContextDiagnostics.Evidence.Hints.AgyOverrideRaw = "50%"
+				snapMut.AgyConvRoot = convDir
+				_ = snapStore.SaveIfChanged(snapMut, now.Add(15*time.Second))
+
+				profAuto, _ := config.PresetProfile("full")
+				repPctOv := runInspect(profAuto, nil, true)
+				if repPctOv.State.ContextDiagnostics.PhysicalLimit != 200_000 ||
+					repPctOv.State.ContextDiagnostics.PhysicalLimitSource != "catalog" ||
+					repPctOv.State.ContextDiagnostics.EffectiveLimit != 100_000 ||
+					repPctOv.State.ContextDiagnostics.ReconcileState != "stdin_pct_only" ||
+					repPctOv.State.Context.Used != 0 || repPctOv.State.ContextDiagnostics.ObservedUsed != 0 {
+					t.Fatalf("%s catalog convergence + 50%% Agy override failed: ctx=%+v diag=%+v", modeCase, repPctOv.State.Context, repPctOv.State.ContextDiagnostics)
+				}
+
+				// 3. Physical mode (with CatalogRawLimit=200k and different live catalog=0 triggering 2nd reconcile) -> degraded, Used==0, ObservedUsed==0.
+				profPhys, _ := config.PresetProfile("full")
+				profPhys.Context.BudgetMode = "physical"
+				repPhys := runInspect(profPhys, nil, false)
+				if repPhys.State.ContextDiagnostics.ReconcileState != "degraded" || repPhys.State.Context.Used != 0 || repPhys.State.ContextDiagnostics.ObservedUsed != 0 {
+					t.Fatalf("%s physical mode leaked stale numerator: ctx=%+v diag=%+v", modeCase, repPhys.State.Context, repPhys.State.ContextDiagnostics)
+				}
+			})
+		}
+
+		// Measured 0 token public JSON check: hasHostUsed=true coexists with omitted 0 hostUsed!
+		t.Run("measured_zero_token_public_json_schema", func(t *testing.T) {
+			tmp := t.TempDir()
+			snapStore := cache.NewSessionSnapshotStoreWithClock(filepath.Join(tmp, "cache"), nowFn)
+			prof, _ := config.PresetProfile("full")
+			renderSvc := app.NewRenderService(
+				map[string]port.HostNormalizer{"agy": agy.NewNormalizer()},
+				staticConfigStore{profile: prof}, nil, nil, nil, layout.NewBuilder(tr), ansi.NewEmitter(), tr,
+			)
+			renderSvc.SetSessionSnapshotStore(snapStore)
+			renderSvc.SetNowFn(nowFn)
+			raw, _ := json.Marshal(map[string]any{
+				"conversation_id": "conv-zero",
+				"model":           map[string]any{"id": "gemini-4-neon-xhigh", "display_name": "Gemini Neon (XHigh)"},
+				"context_window":  map[string]any{"context_window_size": 1_048_576, "used_tokens": 0, "used_percentage": 0.0},
+			})
+			if _, err := renderSvc.Render(context.Background(), port.RenderRequest{
+				HostID: "agy", RawStdin: raw, WidthOverride: 140, CWD: tmp,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			inspectSvc := app.NewInspectService(snapStore, nil, nil, nil)
+			inspectSvc.SetConfigStore(staticConfigStore{profile: prof})
+			inspectSvc.SetNowFn(nowFn)
+			rep, err := inspectSvc.Inspect(context.Background(), port.InspectRequest{HostID: "agy", SessionID: "conv-zero", CWD: tmp})
+			if err != nil {
+				t.Fatal(err)
+			}
+			evMap := assertNoForbiddenEvidenceJSONKeys(t, rep)
+			if v, ok := evMap["hasHostUsed"].(bool); !ok || !v {
+				t.Fatalf("measured 0 token must preserve hasHostUsed=true: %v", evMap)
+			}
+			if _, exists := evMap["hostUsed"]; exists {
+				t.Fatalf("measured 0 token must omit 0-value hostUsed (omitempty): %v", evMap)
+			}
+		})
+	})
+
+	// (c4) Legacy unverified snapshot upgrade (valid PrivacyPolicy + AgyConvRootDigest, no evidenceProvenanceVersion).
+	t.Run("c4_legacy_unverified_snapshot_fail_closed_on_switch_compatible_without_switch", func(t *testing.T) {
+		tmp := t.TempDir()
+		cfgDir := filepath.Join(tmp, "cfg")
+		cacheDir := filepath.Join(tmp, "cache")
+		cliDir := filepath.Join(tmp, "agy-cli")
+		wsDir := filepath.Join(tmp, "ws")
+		for _, d := range []string{cfgDir, cacheDir, cliDir, wsDir} {
+			_ = os.MkdirAll(d, 0o700)
+		}
+		convDir := filepath.Join(cliDir, "conversations")
+		convID := "conv-legacy-c4"
+		dbPath := filepath.Join(convDir, convID+".db")
+		seedSQLiteAgyDBBlobs(t, dbPath, [][]byte{
+			makeAgyGenBlob("Claude Opus 4.6", "claude-opus-4-6", 180_000, 200_000),
+		})
+
+		snapStore := cache.NewSessionSnapshotStoreWithClock(cacheDir, nowFn)
+		bFalse := false
+		legacySnap := port.SessionSnapshot{
+			HostID: "agy", SessionID: convID, CWD: wsDir, AgyConvRoot: convDir,
+			PrivacyPolicy: &port.SnapshotPrivacyPolicy{
+				Version:                 1,
+				AgyLocalDbDenied:        &bFalse,
+				ExplicitConfigUsed:      &bFalse,
+				WorkspaceConfigMayApply: &bFalse,
+			},
+			State: hud.CanonicalState{
+				HostID:    "agy",
+				Model:     hud.ModelInfo{ID: "gemini-4-neon-xhigh", DisplayName: "Gemini Neon (XHigh)"},
+				Workspace: hud.WorkspaceInfo{ConversationID: convID, SessionID: convID, CWD: wsDir},
+				ContextDiagnostics: &hud.ContextDiagnostics{
+					BudgetMode: "autoCompact",
+					Evidence: &hud.ContextSourceEvidence{
+						SchemaVersion:     1,
+						ProvenanceVersion: 0, // legacy pre-upgrade snapshot!
+						ModelID:           "gemini-4-neon-xhigh",
+						HostUsed:          250_283,
+						HasHostUsed:       true,
+						HostLimit:         512_000,
+						HostLimitSource:   "provisional",
+						HostUsedPct:       93.8,
+						HasHostUsedPct:    true,
+						CatalogRawLimit:   200_000,
+						ObservedUsed:      479_601,
+						Hints: &hud.SanitizedHostBudgetHints{
+							AgyOverrideRaw: "50%",
+							AgyDBAvailable: true,
+						},
+					},
+				},
+			},
+		}
+		if err := snapStore.SaveIfChanged(legacySnap, now); err != nil {
+			t.Fatal(err)
+		}
+
+		fc := cache.NewFileCache(cacheDir)
+		var cCnt, sCnt atomic.Int32
+		spy := &spyAgyDBCollector{
+			inner:       agydb.NewCollector(fc, agydb.WithCLIDirOverride(cliDir)),
+			collectCnt:  &cCnt,
+			sigProbeCnt: &sCnt,
+		}
+		inspectSvc := app.NewInspectService(snapStore, []port.Collector{spy}, nil, nil)
+		inspectSvc.SetReadOnlyCacheStore(cache.NewReadOnlyCacheStore(fc))
+		inspectSvc.SetConfigStore(jsonc.NewStore(cfgDir))
+		inspectSvc.SetAgyConvRootResolver(func(_ map[string]string) (string, bool) { return convDir, true })
+		inspectSvc.SetNowFn(nowFn)
+
+		rep, err := inspectSvc.Inspect(context.Background(), port.InspectRequest{HostID: "agy", SessionID: convID, CWD: wsDir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cCnt.Load() != 1 {
+			t.Fatalf("legacy snapshot with valid PrivacyPolicy must run live agydb once, got %d", cCnt.Load())
+		}
+		if rep.State.ContextDiagnostics.PhysicalLimit != 200_000 ||
+			rep.State.ContextDiagnostics.PhysicalLimitSource != "catalog" ||
+			rep.State.ContextDiagnostics.EffectiveLimit != 100_000 ||
+			rep.State.Context.Used != 0 || rep.State.ContextDiagnostics.ObservedUsed != 0 {
+			t.Fatalf("legacy unverified snapshot failed to fail-closed on DB switch: ctx=%+v diag=%+v", rep.State.Context, rep.State.ContextDiagnostics)
+		}
+
+		// Without DB switch (offline, no live DB): legacy positive numerator remains compatible in physical mode.
+		profPhys, _ := config.PresetProfile("full")
+		profPhys.Context.BudgetMode = "physical"
+		inspectNoSwitch := app.NewInspectService(snapStore, nil, nil, nil)
+		inspectNoSwitch.SetConfigStore(staticConfigStore{profile: profPhys})
+		inspectNoSwitch.SetNowFn(nowFn)
+		repNoSw, err := inspectNoSwitch.Inspect(context.Background(), port.InspectRequest{HostID: "agy", SessionID: convID, CWD: wsDir})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if repNoSw.State.Context.Used != 250_283 {
+			t.Fatalf("legacy unverified snapshot without DB switch should keep Used=250283, got %+v", repNoSw.State.Context)
+		}
+	})
+
+	// (c5) Real SWRCoordinator consecutive render full-context isolation (4 groups).
+	t.Run("c5_swr_coordinator_consecutive_render_full_context_isolation", func(t *testing.T) {
+		newSWREnv := func(t *testing.T, txContent string) (
+			svc *app.RenderService,
+			snapStore *cache.SessionSnapshotStore,
+			txPath string,
+			advance func(time.Duration),
+			calls *atomic.Int32,
+			getHits func() (fresh, stale int),
+		) {
+			t.Helper()
+			tmp := t.TempDir()
+			cacheDir := filepath.Join(tmp, "cache")
+			txPath = filepath.Join(tmp, "agy.jsonl")
+			if err := os.WriteFile(txPath, []byte(txContent), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var clkMu sync.Mutex
+			clk := now
+			clkFn := func() time.Time {
+				clkMu.Lock()
+				defer clkMu.Unlock()
+				return clk
+			}
+			advance = func(d time.Duration) {
+				clkMu.Lock()
+				clk = clk.Add(d)
+				clkMu.Unlock()
+			}
+			fc := cache.NewFileCache(cacheDir)
+			calls = new(atomic.Int32)
+			trCol := &swrCountingTranscriptCollector{
+				inner: transcript.NewCollector(fc, transcript.WithNowFn(clkFn)),
+				calls: calls,
+			}
+			swr := app.NewSWRCoordinator([]port.Collector{trCol}, clkFn)
+			t.Cleanup(func() { _ = swr.Close(context.Background()) })
+
+			var hitMu sync.Mutex
+			freshHits := map[string]int{}
+			staleHits := map[string]int{}
+			app.SetSWRHitObserverForTest(swr,
+				func(dom string) {
+					hitMu.Lock()
+					freshHits[dom]++
+					hitMu.Unlock()
+				},
+				func(dom string) {
+					hitMu.Lock()
+					staleHits[dom]++
+					hitMu.Unlock()
+				},
+			)
+			getHits = func() (int, int) {
+				hitMu.Lock()
+				defer hitMu.Unlock()
+				return freshHits["transcript"], staleHits["transcript"]
+			}
+
+			snapStore = cache.NewSessionSnapshotStoreWithClock(cacheDir, clkFn)
+			prof, _ := config.PresetProfile("full")
+			prof.Context.BudgetMode = "physical"
+			prof.Layout.Rows = []config.RowSpec{{Left: []string{"model", "context", "tokens"}}}
+			off := false
+			prof.Behavior.AgyLocalDb = &off
+
+			svc = app.NewRenderService(
+				map[string]port.HostNormalizer{"agy": agy.NewNormalizer()},
+				staticConfigStore{profile: prof},
+				[]port.Collector{trCol},
+				nil, nil, layout.NewBuilder(tr), ansi.NewEmitter(), tr,
+			)
+			svc.SetSWRCoordinator(swr)
+			svc.SetSessionSnapshotStore(snapStore)
+			svc.SetNowFn(clkFn)
+			return svc, snapStore, txPath, advance, calls, getHits
+		}
+
+		// Group 1: Model A (pct=93.8, limit=512000, tx=250283) -> Model B (missing pct, limit, used, no DB).
+		t.Run("1_model_a_to_model_b_no_context_leak", func(t *testing.T) {
+			tx := `{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-29T18:00:00Z","model":"gemini-4-neon","input_tokens":5762,"cache_read_tokens":244521,"output_tokens":908}` + "\n"
+			svc, snapStore, txPath, advance, calls, getHits := newSWREnv(t, tx)
+
+			r1, _ := json.Marshal(map[string]any{
+				"conversation_id": "swr-g1",
+				"transcript_path": txPath,
+				"model":           map[string]any{"id": "gemini-4-neon-xhigh", "display_name": "Gemini Neon (XHigh)"},
+				"context_window":  map[string]any{"context_window_size": 512_000, "used_percentage": 93.8},
+			})
+			if _, err := svc.Render(context.Background(), port.RenderRequest{HostID: "agy", RawStdin: r1, WidthOverride: 140, CWD: t.TempDir()}); err != nil {
+				t.Fatal(err)
+			}
+			advance(200 * time.Millisecond)
+
+			r2, _ := json.Marshal(map[string]any{
+				"conversation_id": "swr-g1",
+				"transcript_path": txPath,
+				"model":           map[string]any{"id": "claude-opus-4-6", "display_name": "Claude Opus 4.6"},
+			})
+			if _, err := svc.Render(context.Background(), port.RenderRequest{HostID: "agy", RawStdin: r2, WidthOverride: 140, CWD: t.TempDir()}); err != nil {
+				t.Fatal(err)
+			}
+			fh, sh := getHits()
+			if calls.Load() != 1 || fh != 1 || sh != 0 {
+				t.Fatalf("SWR hit assertion failed: calls=%d fresh=%d stale=%d, want 1/1/0", calls.Load(), fh, sh)
+			}
+			snap, ok := snapStore.LoadLatest("agy", "swr-g1")
+			if !ok {
+				t.Fatal("missing snapshot")
+			}
+			if snap.State.Context.Used != 0 || snap.State.Context.HasPct || snap.State.Context.Limit == 512_000 ||
+				snap.State.ContextDiagnostics.ObservedUsed != 0 {
+				t.Fatalf("Model A context leaked into Model B via SWR: ctx=%+v diag=%+v", snap.State.Context, snap.State.ContextDiagnostics)
+			}
+		})
+
+		// Group 2: Explicit stdin 120000 -> missing stdin numerator (no transcript ctxUsed).
+		t.Run("2_explicit_stdin_to_missing_stdin_no_leak", func(t *testing.T) {
+			tx := `{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-29T18:00:00Z","model":"gemini-4-neon","input_tokens":0,"output_tokens":50}` + "\n"
+			svc, snapStore, txPath, advance, calls, getHits := newSWREnv(t, tx)
+
+			r1, _ := json.Marshal(map[string]any{
+				"conversation_id": "swr-g2",
+				"transcript_path": txPath,
+				"model":           map[string]any{"id": "gemini-4-neon-xhigh", "display_name": "Gemini Neon (XHigh)"},
+				"context_window":  map[string]any{"context_window_size": 1_048_576, "used_tokens": 120_000},
+			})
+			if _, err := svc.Render(context.Background(), port.RenderRequest{HostID: "agy", RawStdin: r1, WidthOverride: 140, CWD: t.TempDir()}); err != nil {
+				t.Fatal(err)
+			}
+			advance(200 * time.Millisecond)
+
+			r2, _ := json.Marshal(map[string]any{
+				"conversation_id": "swr-g2",
+				"transcript_path": txPath,
+				"model":           map[string]any{"id": "gemini-4-neon-xhigh", "display_name": "Gemini Neon (XHigh)"},
+				"context_window":  map[string]any{"context_window_size": 1_048_576},
+			})
+			if _, err := svc.Render(context.Background(), port.RenderRequest{HostID: "agy", RawStdin: r2, WidthOverride: 140, CWD: t.TempDir()}); err != nil {
+				t.Fatal(err)
+			}
+			fh, sh := getHits()
+			if calls.Load() != 1 || fh != 1 || sh != 0 {
+				t.Fatalf("SWR hit assertion failed: calls=%d fresh=%d stale=%d, want 1/1/0", calls.Load(), fh, sh)
+			}
+			snap, _ := snapStore.LoadLatest("agy", "swr-g2")
+			if snap.State.Context.Used != 0 || snap.State.ContextDiagnostics.ObservedUsed != 0 {
+				t.Fatalf("previous explicit stdin 120000 leaked via SWR: ctx=%+v diag=%+v", snap.State.Context, snap.State.ContextDiagnostics)
+			}
+		})
+
+		// Group 3: Current explicit host zero (used_tokens=0 and used_percentage=0) vs cached transcript 250283.
+		t.Run("3_explicit_host_zero_blocks_cached_transcript", func(t *testing.T) {
+			for _, zeroKind := range []string{"used_tokens_zero", "used_pct_zero"} {
+				t.Run(zeroKind, func(t *testing.T) {
+					tx := `{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-29T18:00:00Z","model":"gemini-4-neon","input_tokens":5762,"cache_read_tokens":244521,"output_tokens":908}` + "\n"
+					svc, snapStore, txPath, advance, calls, getHits := newSWREnv(t, tx)
+
+					r1, _ := json.Marshal(map[string]any{
+						"conversation_id": "swr-g3-" + zeroKind,
+						"transcript_path": txPath,
+						"model":           map[string]any{"id": "gemini-4-neon-xhigh", "display_name": "Gemini Neon (XHigh)"},
+						"context_window":  map[string]any{"context_window_size": 1_048_576, "used_percentage": 45.0},
+					})
+					if _, err := svc.Render(context.Background(), port.RenderRequest{HostID: "agy", RawStdin: r1, WidthOverride: 140, CWD: t.TempDir()}); err != nil {
+						t.Fatal(err)
+					}
+					advance(200 * time.Millisecond)
+
+					cw2 := map[string]any{"context_window_size": 1_048_576}
+					if zeroKind == "used_tokens_zero" {
+						cw2["used_tokens"] = 0
+					} else {
+						cw2["used_percentage"] = 0.0
+					}
+					r2, _ := json.Marshal(map[string]any{
+						"conversation_id": "swr-g3-" + zeroKind,
+						"transcript_path": txPath,
+						"model":           map[string]any{"id": "gemini-4-neon-xhigh", "display_name": "Gemini Neon (XHigh)"},
+						"context_window":  cw2,
+					})
+					if _, err := svc.Render(context.Background(), port.RenderRequest{HostID: "agy", RawStdin: r2, WidthOverride: 140, CWD: t.TempDir()}); err != nil {
+						t.Fatal(err)
+					}
+					fh, sh := getHits()
+					if calls.Load() != 1 || fh != 1 || sh != 0 {
+						t.Fatalf("SWR hit assertion failed: calls=%d fresh=%d stale=%d, want 1/1/0", calls.Load(), fh, sh)
+					}
+					snap, _ := snapStore.LoadLatest("agy", "swr-g3-"+zeroKind)
+					if snap.State.Context.Used != 0 || snap.State.ContextDiagnostics.ObservedUsed != 0 {
+						t.Fatalf("%s: cached transcript 250283 leaked past explicit host zero: ctx=%+v diag=%+v", zeroKind, snap.State.Context, snap.State.ContextDiagnostics)
+					}
+				})
+			}
+		})
+
+		// Group 4: Current explicit non-zero stdin 120000 beats cached transcript 250283 and keeps Evidence.HasHostUsed=true.
+		t.Run("4_explicit_nonzero_stdin_beats_cached_transcript", func(t *testing.T) {
+			tx := `{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-29T18:00:00Z","model":"gemini-4-neon","input_tokens":5762,"cache_read_tokens":244521,"output_tokens":908}` + "\n"
+			svc, snapStore, txPath, advance, calls, getHits := newSWREnv(t, tx)
+
+			r1, _ := json.Marshal(map[string]any{
+				"conversation_id": "swr-g4",
+				"transcript_path": txPath,
+				"model":           map[string]any{"id": "gemini-4-neon-xhigh", "display_name": "Gemini Neon (XHigh)"},
+				"context_window":  map[string]any{"context_window_size": 1_048_576, "used_percentage": 45.0},
+			})
+			if _, err := svc.Render(context.Background(), port.RenderRequest{HostID: "agy", RawStdin: r1, WidthOverride: 140, CWD: t.TempDir()}); err != nil {
+				t.Fatal(err)
+			}
+			advance(200 * time.Millisecond)
+
+			r2, _ := json.Marshal(map[string]any{
+				"conversation_id": "swr-g4",
+				"transcript_path": txPath,
+				"model":           map[string]any{"id": "gemini-4-neon-xhigh", "display_name": "Gemini Neon (XHigh)"},
+				"context_window":  map[string]any{"context_window_size": 1_048_576, "used_tokens": 120_000},
+			})
+			if _, err := svc.Render(context.Background(), port.RenderRequest{HostID: "agy", RawStdin: r2, WidthOverride: 140, CWD: t.TempDir()}); err != nil {
+				t.Fatal(err)
+			}
+			fh, sh := getHits()
+			if calls.Load() != 1 || fh != 1 || sh != 0 {
+				t.Fatalf("SWR hit assertion failed: calls=%d fresh=%d stale=%d, want 1/1/0", calls.Load(), fh, sh)
+			}
+			snap, _ := snapStore.LoadLatest("agy", "swr-g4")
+			if snap.State.Context.Used != 120_000 || snap.State.ContextDiagnostics == nil || snap.State.ContextDiagnostics.Evidence == nil || !snap.State.ContextDiagnostics.Evidence.HasHostUsed {
+				t.Fatalf("explicit stdin 120000 must win with HasHostUsed=true: ctx=%+v diag=%+v", snap.State.Context, snap.State.ContextDiagnostics)
+			}
+		})
+	})
+
+	// (c5b) No-DB model switch followed by modelless planner response: LatestContextModel cleared to "" & rejected.
+	t.Run("c5b_modelless_planner_response_rejected_after_model_switch", func(t *testing.T) {
+		tmp := t.TempDir()
+		cacheDir := filepath.Join(tmp, "cache")
+		txPath := filepath.Join(tmp, "agy-modelless.jsonl")
+		lines := "" +
+			`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-29T18:00:00Z","model":"claude-opus-4-6","input_tokens":100000,"output_tokens":500}` + "\n" +
+			`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-29T18:01:00Z","input_tokens":250283,"output_tokens":500}` + "\n"
+		if err := os.WriteFile(txPath, []byte(lines), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fc := cache.NewFileCache(cacheDir)
+		trCol := transcript.NewCollector(fc, transcript.WithNowFn(nowFn))
+
+		// Direct applyToState must reject unattributed numerator even if active model matches Turn 1 or new model.
+		stDirect := &hud.CanonicalState{
+			HostID:    "agy",
+			Model:     hud.ModelInfo{ID: "claude-opus-4-6"},
+			Workspace: hud.WorkspaceInfo{TranscriptPath: txPath, SessionID: "c5b"},
+			Context:   hud.MetricRatio{UsedUnknown: true, Limit: 1_048_576, HasLimit: true, LimitSource: "host"},
+		}
+		if err := trCol.Collect(context.Background(), stDirect); err != nil {
+			t.Fatal(err)
+		}
+		if stDirect.Context.Used != 0 || stDirect.TranscriptContextModel != "" {
+			t.Fatalf("direct applyToState must clear LatestContextModel & reject modelless response: ctx=%+v txModel=%q", stDirect.Context, stDirect.TranscriptContextModel)
+		}
+		cur, ok := trCol.LoadCachedCursor(txPath)
+		if !ok || cur.LatestContextModel != "" {
+			t.Fatalf("expected cached cursor LatestContextModel==\"\", got ok=%v model=%q", ok, cur.LatestContextModel)
+		}
+
+		// RenderService mergeCollectorResult must also reject.
+		snapStore := cache.NewSessionSnapshotStoreWithClock(cacheDir, nowFn)
+		prof, _ := config.PresetProfile("zen")
+		prof.Context.BudgetMode = "physical"
+		prof.Layout.Rows = []config.RowSpec{{Left: []string{"model", "context"}}}
+		off := false
+		prof.Behavior.AgyLocalDb = &off
+		svc := app.NewRenderService(
+			map[string]port.HostNormalizer{"agy": agy.NewNormalizer()},
+			staticConfigStore{profile: prof}, []port.Collector{trCol}, nil, nil, layout.NewBuilder(tr), ansi.NewEmitter(), tr,
+		)
+		svc.SetSessionSnapshotStore(snapStore)
+		svc.SetNowFn(nowFn)
+		raw, _ := json.Marshal(map[string]any{
+			"conversation_id": "c5b",
+			"transcript_path": txPath,
+			"model":           map[string]any{"id": "gemini-4-neon-xhigh", "display_name": "Gemini Neon (XHigh)"},
+			"context_window":  map[string]any{"context_window_size": 1_048_576, "used_percentage": 45.0},
+		})
+		if _, err := svc.Render(context.Background(), port.RenderRequest{HostID: "agy", RawStdin: raw, WidthOverride: 140, CWD: tmp}); err != nil {
+			t.Fatal(err)
+		}
+		snap, _ := snapStore.LoadLatest("agy", "c5b")
+		if snap.State.Context.Used != 0 || snap.State.ContextDiagnostics.ObservedUsed != 0 {
+			t.Fatalf("RenderService leaked modelless planner response: ctx=%+v diag=%+v", snap.State.Context, snap.State.ContextDiagnostics)
+		}
+	})
+
+	// (c5c)-(c5d) Missing active machine ID: v4 transcript 250283 persisted -> live v4 Inspect control (Used==250283) ->
+	//             switch ONLY live DB to v5 (same display name, dbUsed=0 and dbUsed=100000 + different catalog 2nd reconcile).
+	t.Run("c5c_c5d_missing_active_id_v4_transcript_vs_v5_live_db_transition", func(t *testing.T) {
+		tmp := t.TempDir()
+		cfgDir := filepath.Join(tmp, "cfg")
+		cacheDir := filepath.Join(tmp, "cache")
+		cliDir := filepath.Join(tmp, "agy-cli")
+		wsDir := filepath.Join(tmp, "ws")
+		for _, d := range []string{cfgDir, cacheDir, cliDir, wsDir} {
+			_ = os.MkdirAll(d, 0o700)
+		}
+		convDir := filepath.Join(cliDir, "conversations")
+		convID := "conv-c5cd"
+		dbPath := filepath.Join(convDir, convID+".db")
+		seedSQLiteAgyDBBlobs(t, dbPath, [][]byte{
+			makeAgyGenBlob("Gemini Neon (XHigh)", "gemini-4-neon", 479_601, 512_000),
+		})
+
+		txPath := filepath.Join(tmp, "agy-v4.jsonl")
+		txLine := `{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-29T18:00:00Z","model":"gemini-4-neon","input_tokens":5762,"cache_read_tokens":244521,"output_tokens":908}` + "\n"
+		if err := os.WriteFile(txPath, []byte(txLine), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		cfgStore := jsonc.NewStore(cfgDir)
+		fc := cache.NewFileCache(cacheDir)
+		snapStore := cache.NewSessionSnapshotStoreWithClock(cacheDir, nowFn)
+		resolverFn := func(_ map[string]string) (string, bool) { return convDir, true }
+
+		// Catalog gives 200k for Gemini Neon during Render -> Evidence.CatalogRawLimit = 200_000.
+		catRender := &stubCatalogStore{
+			ok: true,
+			cat: domainpricing.Catalog{
+				SchemaVersion: 1,
+				Source:        "catalog",
+				Models:        map[string]domainpricing.ModelPrice{"Gemini Neon (XHigh)": {ContextWindow: 200_000}},
+			},
+		}
+		renderResolver := app.NewCostResolver(catRender, nil, nil)
+
+		renderSvc := app.NewRenderService(
+			map[string]port.HostNormalizer{"agy": agy.NewNormalizer()},
+			cfgStore,
+			[]port.Collector{
+				agydb.NewCollector(fc, agydb.WithCLIDirOverride(cliDir)),
+				transcript.NewCollector(fc, transcript.WithNowFn(nowFn)),
+			},
+			nil, nil, layout.NewBuilder(tr), ansi.NewEmitter(), tr,
+		)
+		renderSvc.SetSessionSnapshotStore(snapStore)
+		renderSvc.SetStagingFactory(func() port.StagingCacheStore { return cache.NewStagingCacheStore(fc) })
+		renderSvc.SetAgyConvRootResolver(resolverFn)
+		renderSvc.SetCostResolver(renderResolver)
+		renderSvc.SetNowFn(nowFn)
+
+		raw, _ := json.Marshal(map[string]any{
+			"conversation_id": convID,
+			"transcript_path": txPath,
+			"model":           map[string]any{"id": "", "display_name": "Gemini Neon (XHigh)"},
+			"context_window":  map[string]any{"context_window_size": 512_000, "used_percentage": 93.8},
+		})
+		if _, err := renderSvc.Render(context.Background(), port.RenderRequest{
+			HostID: "agy", RawStdin: raw, WidthOverride: 140, CWD: wsDir,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Confirm disk envelope persisted evidenceTranscriptModelFamily="gemini-4-neon" & restored on new reader.
+		freshSnapStore := cache.NewSessionSnapshotStoreWithClock(cacheDir, nowFn)
+		restored, ok := freshSnapStore.LoadLatest("agy", convID)
+		if !ok || restored.State.ContextDiagnostics == nil || restored.State.ContextDiagnostics.Evidence == nil ||
+			restored.State.ContextDiagnostics.Evidence.TranscriptUsed != 250_283 ||
+			restored.State.ContextDiagnostics.Evidence.TranscriptModelFamily != "gemini-4-neon" {
+			t.Fatalf("new reader failed to restore TranscriptUsed/TranscriptModelFamily: %+v", restored.State.ContextDiagnostics)
+		}
+
+		// Different live catalog (900k != 200k) forces 2nd CatalogRawLimit drift reconciliation!
+		catLiveDiff := &stubCatalogStore{
+			ok: true,
+			cat: domainpricing.Catalog{
+				SchemaVersion: 1,
+				Source:        "catalog",
+				Models:        map[string]domainpricing.ModelPrice{"Gemini Neon (XHigh)": {ContextWindow: 900_000}},
+			},
+		}
+		liveResolver := app.NewCostResolver(catLiveDiff, nil, nil)
+
+		runLive := func(dbResp string, dbUsed int64) port.InspectReport {
+			seedSQLiteAgyDBBlobs(t, dbPath, [][]byte{
+				makeAgyGenBlob("Gemini Neon (XHigh)", dbResp, dbUsed, 512_000),
+			})
+			var cCnt, sCnt atomic.Int32
+			spy := &spyAgyDBCollector{
+				inner:       agydb.NewCollector(fc, agydb.WithCLIDirOverride(cliDir)),
+				collectCnt:  &cCnt,
+				sigProbeCnt: &sCnt,
+			}
+			svc := app.NewInspectService(freshSnapStore, []port.Collector{spy}, nil, nil)
+			svc.SetReadOnlyCacheStore(cache.NewReadOnlyCacheStore(fc))
+			svc.SetConfigStore(cfgStore)
+			svc.SetAgyConvRootResolver(resolverFn)
+			svc.SetCostResolver(liveResolver)
+			svc.SetNowFn(nowFn)
+			rep, err := svc.Inspect(context.Background(), port.InspectRequest{HostID: "agy", SessionID: convID, CWD: wsDir})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cCnt.Load() != 1 {
+				t.Fatalf("expected 1 live agydb call, got %d", cCnt.Load())
+			}
+			return rep
+		}
+
+		// Positive control: matching v4 live DB with dbUsed==0 -> consumes restored compatible transcript Used==250283!
+		repV4 := runLive("gemini-4-neon", 0)
+		if repV4.State.Context.Used != 250_283 || repV4.State.ContextDiagnostics.ReconcileState != "authoritative" {
+			t.Fatalf("v4 positive control expected Used=250283 authoritative, got ctx=%+v diag=%+v", repV4.State.Context, repV4.State.ContextDiagnostics)
+		}
+
+		// Switch ONLY live DB to v5 with dbUsed==0 ->普通 agyDBSwitched==false, yet TranscriptConflictsWithAgyDB rejects 250283!
+		repV5Zero := runLive("gemini-5-neon", 0)
+		if repV5Zero.State.ContextDiagnostics.Evidence.Hints.AgyDBModelSwitched {
+			t.Fatalf("v5 display match should have AgyDBModelSwitched=false, got true")
+		}
+		if repV5Zero.State.Context.Used != 0 || repV5Zero.State.ContextDiagnostics.ObservedUsed != 0 ||
+			repV5Zero.State.ContextDiagnostics.ReconcileState == "authoritative" ||
+			repV5Zero.State.ContextDiagnostics.PhysicalLimit != 200_000 {
+			t.Fatalf("v5 dbUsed=0 must reject v4 transcript 250283 and converge physical limit to 200k: ctx=%+v diag=%+v",
+				repV5Zero.State.Context, repV5Zero.State.ContextDiagnostics)
+		}
+
+		// Switch ONLY live DB to v5 with dbUsed==100000 -> rejects 250283, emits DB's 100000, AND allows provisional 512k -> catalog 200k convergence!
+		repV5Val := runLive("gemini-5-neon", 100_000)
+		if repV5Val.State.Context.Used != 100_000 || repV5Val.State.ContextDiagnostics.PhysicalLimit != 200_000 ||
+			repV5Val.State.ContextDiagnostics.PhysicalLimitSource != "catalog" {
+			t.Fatalf("v5 dbUsed=100000 expected Used=100000 & PhysicalLimit=200000(catalog), got ctx=%+v diag=%+v",
+				repV5Val.State.Context, repV5Val.State.ContextDiagnostics)
+		}
+	})
+
+	// (d) Same display name different version ID & @v conflict both degrade to pure % (no /512k).
+	t.Run("d_version_id_and_at_v_conflicts_degrade_to_pure_pct", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			activeID string
+			disp     string
+			dbResp   string
+		}{
+			{"v5_id_vs_v4_db", "gemini-5-neon-xhigh", "Gemini Neon (XHigh)", "gemini-4-neon"},
+			{"at_v_conflict", "gemini-2.5-pro@v1.2", "Gemini 2.5 Pro", "gemini-2.5-pro@v2.0"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tmp := t.TempDir()
+				cacheDir := filepath.Join(tmp, "cache")
+				cliDir := filepath.Join(tmp, "agy-cli")
+				convID := "conv-d-" + tc.name
+				seedSQLiteAgyDBBlobs(t, filepath.Join(cliDir, "conversations", convID+".db"), [][]byte{
+					makeAgyGenBlob(tc.disp, tc.dbResp, 479_601, 512_000),
+				})
+
+				fc := cache.NewFileCache(cacheDir)
+				prof, _ := config.PresetProfile("zen")
+				prof.Layout.Rows = []config.RowSpec{{Left: []string{"model", "context"}}}
+				svc := app.NewRenderService(
+					map[string]port.HostNormalizer{"agy": agy.NewNormalizer()},
+					staticConfigStore{profile: prof},
+					[]port.Collector{agydb.NewCollector(fc, agydb.WithCLIDirOverride(cliDir))},
+					nil, nil, layout.NewBuilder(tr), ansi.NewEmitter(), tr,
+				)
+				svc.SetStagingFactory(func() port.StagingCacheStore { return cache.NewStagingCacheStore(fc) })
+				svc.SetNowFn(nowFn)
+
+				raw, _ := json.Marshal(map[string]any{
+					"conversation_id": convID,
+					"model":           map[string]any{"id": tc.activeID, "display_name": tc.disp},
+					"context_window":  map[string]any{"context_window_size": 1_048_576, "used_percentage": 61.0},
+				})
+				out, err := svc.Render(context.Background(), port.RenderRequest{
+					HostID: "agy", RawStdin: raw, WidthOverride: 140, CWD: tmp,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				plain := stripTestANSI(string(out))
+				if !strings.Contains(plain, "61%") || strings.Contains(plain, "/512k") || strings.Contains(plain, "479.6k") {
+					t.Fatalf("%s: expected pure 61%% without /512k, got:\n%s", tc.name, plain)
+				}
+			})
 		}
 	})
 }

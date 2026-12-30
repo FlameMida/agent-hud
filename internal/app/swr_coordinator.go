@@ -90,6 +90,8 @@ type SWRCoordinator struct {
 	domains      map[string]map[string]*swrEntry
 	activeBg     int
 	bgIdleCh     chan struct{}
+	onFreshHit   func(domain string)
+	onStaleHit   func(domain string)
 }
 
 // NewSWRCoordinator constructs a domain-scoped SWRCoordinator with an injectable clock.
@@ -337,7 +339,11 @@ func (c *SWRCoordinator) CollectWithOptions(
 		// 1. Fresh hit (does not touch circuit breaker counters).
 		if hasData && anchorCompatible && !changed && age >= 0 && age <= freshTTL {
 			out := cloneCanonicalState(ent.state)
+			freshFn := c.onFreshHit
 			c.mu.Unlock()
+			if freshFn != nil {
+				freshFn(domain)
+			}
 			return out, nil, true
 		}
 
@@ -348,12 +354,16 @@ func (c *SWRCoordinator) CollectWithOptions(
 			penetrate := opts.BypassStaleOnChange && changed && !opts.ReadOnly && circuitClosed && hasRemainingBudget(ctx, swrMinPenetrateBudget)
 			if !penetrate {
 				out := cloneCanonicalState(ent.state)
+				staleFn := c.onStaleHit
 				if !opts.ReadOnly && ent.activeProbe == nil {
 					if opts.DeferBackground || opts.DeferPublication {
 						// Do NOT mutate breaker or spawn bgCtx goroutine yet; defer until validated Commit().
 						probeInput := cloneCanonicalState(input)
 						watchedPath := effFilePath
 						c.mu.Unlock()
+						if staleFn != nil {
+							staleFn(domain)
+						}
 						deferFn := func() {
 							c.triggerDeferredBackgroundRefresh(bgCol, domain, key, probeInput, watchedPath)
 						}
@@ -372,11 +382,17 @@ func (c *SWRCoordinator) CollectWithOptions(
 						probeInput := cloneCanonicalState(input)
 						watchedPath := effFilePath
 						c.mu.Unlock()
+						if staleFn != nil {
+							staleFn(domain)
+						}
 						go c.runBackgroundRefresh(bgCol, ent, probe, probeInput, ver, watchedPath)
 						return out, nil, true
 					}
 				}
 				c.mu.Unlock()
+				if staleFn != nil {
+					staleFn(domain)
+				}
 				return out, nil, true
 			}
 		}

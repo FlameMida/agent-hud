@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"math"
 	"os"
@@ -508,5 +509,184 @@ func FuzzProtoDecoder(f *testing.F) {
 		b.MaxProtoFields = 256
 		_, _ = DecodeGenMetadataBlob(b, data)
 		_, _ = DecodeCheckpointPayloadBytes(b, data)
+	})
+}
+
+func makeGenMetadataBlob(displayName, responseModel string, ctxUsed, ctxMax int64) []byte {
+	appendVar := func(dst []byte, field uint64, val uint64) []byte {
+		dst = binary.AppendUvarint(dst, (field<<3)|0)
+		return binary.AppendUvarint(dst, val)
+	}
+	appendBytes := func(dst []byte, field uint64, val []byte) []byte {
+		dst = binary.AppendUvarint(dst, (field<<3)|2)
+		dst = binary.AppendUvarint(dst, uint64(len(val)))
+		return append(dst, val...)
+	}
+	var cw []byte
+	if ctxUsed > 0 {
+		cw = appendVar(cw, 1, uint64(ctxUsed))
+	}
+	if ctxMax > 0 {
+		cw = appendVar(cw, 4, uint64(ctxMax))
+	}
+	var cm []byte
+	if len(cw) > 0 {
+		wrap := appendBytes(nil, 10, cw)
+		cm = appendBytes(cm, 9, wrap)
+	}
+	if responseModel != "" {
+		cm = appendBytes(cm, 19, []byte(responseModel))
+	}
+	if displayName != "" {
+		cm = appendBytes(cm, 21, []byte(displayName))
+	}
+	return appendBytes(nil, 1, cm)
+}
+
+func TestAgyDBCacheV2InvalidatesV1AndSanitizesModelFields(t *testing.T) {
+	// 1. Pre-seed schemaVersion=1 cache -> must invalidate, rescan, write schemaVersion=2,
+	//    and then hit v2 cache with 0 B-tree reads preserving LastResponseModelFamily & LastModelRedacted=false.
+	t.Run("v1_cache_invalidated_and_normal_v2_roundtrip", func(t *testing.T) {
+		cliDir, convDir := makeConvLayout(t)
+		cacheDir := t.TempDir()
+		fc := cache.NewFileCache(cacheDir)
+
+		convID := "conv-v2-normal"
+		dbPath := filepath.Join(convDir, convID+".db")
+		blob := makeGenMetadataBlob("Gemini Neon (XHigh)", "gemini-4-neon", 479_601, 512_000)
+		ls := openLiveSQLite(t, dbPath)
+		ls.exec(t, fmt.Sprintf(`
+			PRAGMA journal_mode=WAL;
+			PRAGMA wal_autocheckpoint=0;
+			CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+			CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB);
+			INSERT INTO gen_metadata VALUES (1, X'%s');
+		`, hex.EncodeToString(blob)))
+
+		col := NewCollector(fc, WithCLIDirOverride(cliDir))
+		_, convRoot, _, ok := col.resolveTarget(makeAgyState(convID))
+		if !ok {
+			t.Fatal("resolveTarget failed")
+		}
+		id, err := ReadFileVersionTag(NewOperationBudget(context.Background()), cliDir, convID)
+		if err != nil {
+			t.Fatalf("ReadFileVersionTag: %v", err)
+		}
+		v1Snap := cachedAgyDBSnapshot{
+			SchemaVersion: 1,
+			Identity:      id,
+			Telemetry: hud.AgyDBTelemetry{
+				Available:       true,
+				UsableGenCount:  1,
+				CtxUsed:         111_111,
+				CtxMax:          512_000,
+				LastModelName:   "Gemini Neon (XHigh)",
+				LastModelFamily: "gemini-neon",
+			},
+		}
+		v1Bytes, _ := json.Marshal(v1Snap)
+		key := agyDBCacheKey(convRoot, convID)
+		if err := fc.WriteAtomic(agyDBCacheBucket, key, v1Bytes); err != nil {
+			t.Fatal(err)
+		}
+
+		// First collect must miss v1 cache, rescan DB, populate LastResponseModelFamily, and persist v2.
+		st1 := makeAgyState(convID)
+		status, err := col.CollectWithStatus(context.Background(), st1)
+		if err != nil || status != port.CollectStatusOK {
+			t.Fatalf("first collect = (%v, %v)", status, err)
+		}
+		if col.LastBTreePagesRead() == 0 {
+			t.Fatalf("expected v1 cache invalidation to trigger B-tree scan, got 0 pages read")
+		}
+		if st1.AgyDB == nil || st1.AgyDB.CtxUsed != 479_601 || st1.AgyDB.LastResponseModelFamily != "gemini-4-neon" || st1.AgyDB.LastModelRedacted {
+			t.Fatalf("unexpected v2 scan telemetry: %+v", st1.AgyDB)
+		}
+
+		// Check persisted cache JSON has schemaVersion=2.
+		rawCached, _, hit := fc.Read(agyDBCacheBucket, key)
+		if !hit || !strings.Contains(string(rawCached), `"schemaVersion":2`) {
+			t.Fatalf("expected persisted schemaVersion=2 cache, hit=%v raw=%s", hit, string(rawCached))
+		}
+
+		// Second collect hits v2 cache with 0 B-tree reads and preserves fields + PreEvaluatedSwitched==nil.
+		st2 := makeAgyState(convID)
+		status, err = col.CollectWithStatus(context.Background(), st2)
+		if err != nil || status != port.CollectStatusOK {
+			t.Fatalf("second collect = (%v, %v)", status, err)
+		}
+		if col.LastBTreePagesRead() != 0 {
+			t.Fatalf("expected 0 B-tree reads on v2 cache hit, got %d", col.LastBTreePagesRead())
+		}
+		if st2.AgyDB == nil || st2.AgyDB.LastResponseModelFamily != "gemini-4-neon" || st2.AgyDB.LastModelRedacted || st2.AgyDB.PreEvaluatedSwitched != nil {
+			t.Fatalf("v2 cache roundtrip lost fields: %+v", st2.AgyDB)
+		}
+	})
+
+	// 2. Redacted / secret / @v model inputs -> zero secrets in cache JSON & telemetry,
+	//    LastModelRedacted=true, LastResponseModelFamily="", preserved across v2 cache roundtrip.
+	t.Run("sanitizes_secrets_and_at_version_and_roundtrips_redacted_v2", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			disp    string
+			resp    string
+			forbid  []string
+		}{
+			{"secret_display", "sk-secret123456", "gemini-4-neon", []string{"sk-secret123456"}},
+			{"secret_url_response", "Gemini Neon (XHigh)", "https://user:pass@host/sk-secret123456", []string{"sk-secret123456", "user:pass"}},
+			{"at_version_response", "Gemini 2.5 Pro", "gemini-2.5-pro@v1.2", []string{"@v1.2"}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cliDir, convDir := makeConvLayout(t)
+				cacheDir := t.TempDir()
+				fc := cache.NewFileCache(cacheDir)
+
+				convID := "conv-" + tc.name
+				dbPath := filepath.Join(convDir, convID+".db")
+				blob := makeGenMetadataBlob(tc.disp, tc.resp, 123_456, 512_000)
+				ls := openLiveSQLite(t, dbPath)
+				ls.exec(t, fmt.Sprintf(`
+					PRAGMA journal_mode=WAL;
+					PRAGMA wal_autocheckpoint=0;
+					CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+					CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB);
+					INSERT INTO gen_metadata VALUES (1, X'%s');
+				`, hex.EncodeToString(blob)))
+
+				col := NewCollector(fc, WithCLIDirOverride(cliDir))
+				st1 := makeAgyState(convID)
+				status, err := col.CollectWithStatus(context.Background(), st1)
+				if err != nil || status != port.CollectStatusOK {
+					t.Fatalf("first collect = (%v, %v)", status, err)
+				}
+				if st1.AgyDB == nil || !st1.AgyDB.LastModelRedacted || st1.AgyDB.LastResponseModelFamily != "" {
+					t.Fatalf("expected LastModelRedacted=true & LastResponseModelFamily=\"\", got %+v", st1.AgyDB)
+				}
+				_, convRoot, _, _ := col.resolveTarget(st1)
+				rawCached, _, hit := fc.Read(agyDBCacheBucket, agyDBCacheKey(convRoot, convID))
+				if !hit {
+					t.Fatalf("expected v2 cache written for %s", tc.name)
+				}
+				for _, bad := range tc.forbid {
+					if strings.Contains(string(rawCached), bad) || strings.Contains(st1.AgyDB.LastModelName, bad) {
+						t.Fatalf("leaked sensitive token %q in cache/telemetry: name=%q cache=%s", bad, st1.AgyDB.LastModelName, string(rawCached))
+					}
+				}
+
+				// Second collect hits v2 cache with 0 B-tree reads and preserves LastModelRedacted=true & PreEvaluatedSwitched==nil.
+				st2 := makeAgyState(convID)
+				status, err = col.CollectWithStatus(context.Background(), st2)
+				if err != nil || status != port.CollectStatusOK {
+					t.Fatalf("second collect = (%v, %v)", status, err)
+				}
+				if col.LastBTreePagesRead() != 0 {
+					t.Fatalf("expected 0 B-tree reads on redacted v2 cache hit, got %d", col.LastBTreePagesRead())
+				}
+				if st2.AgyDB == nil || !st2.AgyDB.LastModelRedacted || st2.AgyDB.LastResponseModelFamily != "" || st2.AgyDB.PreEvaluatedSwitched != nil {
+					t.Fatalf("redacted v2 cache roundtrip mismatch: %+v", st2.AgyDB)
+				}
+			})
+		}
 	})
 }

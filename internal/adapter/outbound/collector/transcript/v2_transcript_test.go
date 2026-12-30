@@ -34,7 +34,7 @@ func TestAgyTranscriptCliPathCorrectionPlannerResponseAndTraversalGuard(t *testi
 	missingCliPath := filepath.Join(home, ".gemini", "antigravity", "brain", sessionID, ".system_generated", "logs", "transcript.jsonl")
 	st := &hud.CanonicalState{
 		HostID: "agy",
-		Model:  hud.ModelInfo{ID: "magpie/google/models/gemini-4-neon"},
+		Model:  hud.ModelInfo{ID: "MODEL_GOOGLE_GEMINI_INTERNAL_BYOM"},
 		Workspace: hud.WorkspaceInfo{
 			TranscriptPath: missingCliPath,
 			SessionID:      sessionID,
@@ -54,6 +54,27 @@ func TestAgyTranscriptCliPathCorrectionPlannerResponseAndTraversalGuard(t *testi
 	}
 	if st.BillingMode != "api" {
 		t.Errorf("BillingMode = %q, want api from MODEL_GOOGLE_GEMINI_INTERNAL_BYOM", st.BillingMode)
+	}
+
+	// 1b. Cross-family mismatch (active gemini-4-neon vs planner MODEL_GOOGLE_GEMINI_INTERNAL_BYOM):
+	//     MUST reject context backfill while independently preserving BYOM BillingMode="api" & Quotas=nil.
+	stMismatch := &hud.CanonicalState{
+		HostID: "agy",
+		Model:  hud.ModelInfo{ID: "magpie/google/models/gemini-4-neon"},
+		Quotas: []hud.QuotaBucket{{ID: "5h", Label: "5h"}},
+		Workspace: hud.WorkspaceInfo{
+			TranscriptPath: missingCliPath,
+			SessionID:      sessionID,
+		},
+	}
+	if err := col.Collect(context.Background(), stMismatch); err != nil {
+		t.Fatalf("Collect agy mismatch failed: %v", err)
+	}
+	if stMismatch.Context.Used != 0 || stMismatch.Context.HasPct {
+		t.Errorf("cross-family transcript must reject context backfill, got %+v", stMismatch.Context)
+	}
+	if stMismatch.BillingMode != "api" || stMismatch.Quotas != nil {
+		t.Errorf("cross-family mismatch must preserve BYOM api billing & clear quotas, got billing=%q quotas=%+v", stMismatch.BillingMode, stMismatch.Quotas)
 	}
 
 	// 2. Directory traversal session_id="../../etc/passwd" MUST be safely ignored with nil error.
