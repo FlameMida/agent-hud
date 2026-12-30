@@ -116,12 +116,12 @@ type stubConfigAll struct {
 	editable   port.EditableConfig
 }
 
-func (s *stubConfigAll) Get(_ string, _ string) (string, error) { return s.getVal, nil }
-func (s *stubConfigAll) Set(_ string, _ bool, _ []string) error { return nil }
+func (s *stubConfigAll) Get(_ string, _ string) (string, error)   { return s.getVal, nil }
+func (s *stubConfigAll) Set(_ string, _ bool, _ []string) error   { return nil }
 func (s *stubConfigAll) Unset(_ string, _ bool, _ []string) error { return nil }
-func (s *stubConfigAll) Undo(_ string, _ bool) error            { return s.undoErr }
-func (s *stubConfigAll) Reset(_ string, _ bool) error           { return s.resetErr }
-func (s *stubConfigAll) Schema() []byte                         { return s.schemaRaw }
+func (s *stubConfigAll) Undo(_ string, _ bool) error              { return s.undoErr }
+func (s *stubConfigAll) Reset(_ string, _ bool) error             { return s.resetErr }
+func (s *stubConfigAll) Schema() []byte                           { return s.schemaRaw }
 func (s *stubConfigAll) LoadEditable(_ string, _ bool) (port.EditableConfig, error) {
 	return s.editable, nil
 }

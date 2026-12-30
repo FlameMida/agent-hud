@@ -25,17 +25,17 @@ type ModelInfo struct {
 
 // MetricRatio represents a ratio or capacity metric (context, quota, cache, memory).
 type MetricRatio struct {
-	Used           int64   `json:"used,omitempty"`
-	Limit          int64   `json:"limit,omitempty"`
-	HasLimit       bool    `json:"hasLimit,omitempty"`
-	UsedPct        float64 `json:"usedPct,omitempty"` // 0..100
-	HasPct         bool    `json:"hasPct,omitempty"`
-	UsedUnknown    bool    `json:"usedUnknown,omitempty"` // true when host omitted/nulled used tokens (e.g. post-compaction or Agy pct-only stdin)
-	Estimated      bool    `json:"estimated,omitempty"`   // orthogonal to BudgetMode; renders "~" whenever numerator is estimated
-	LeftText       string  `json:"leftText,omitempty"`
-	Unit           string  `json:"unit,omitempty"`
-	LimitSource    string  `json:"limitSource,omitempty"` // "override" | "host" | "host_usable" | "provisional" | "model_tag" | "catalog" | "builtin" | ""
-	PctSource      string  `json:"pctSource,omitempty"`   // "host" | "derived" | ""
+	Used                  int64   `json:"used,omitempty"`
+	Limit                 int64   `json:"limit,omitempty"`
+	HasLimit              bool    `json:"hasLimit,omitempty"`
+	UsedPct               float64 `json:"usedPct,omitempty"` // 0..100
+	HasPct                bool    `json:"hasPct,omitempty"`
+	UsedUnknown           bool    `json:"usedUnknown,omitempty"` // true when host omitted/nulled used tokens (e.g. post-compaction or Agy pct-only stdin)
+	Estimated             bool    `json:"estimated,omitempty"`   // orthogonal to BudgetMode; renders "~" whenever numerator is estimated
+	LeftText              string  `json:"leftText,omitempty"`
+	Unit                  string  `json:"unit,omitempty"`
+	LimitSource           string  `json:"limitSource,omitempty"` // "override" | "host" | "host_usable" | "provisional" | "model_tag" | "catalog" | "builtin" | ""
+	PctSource             string  `json:"pctSource,omitempty"`   // "host" | "derived" | ""
 	HostUsedPct           float64 `json:"-"`
 	HasHostUsedPct        bool    `json:"-"`
 	HasHostUsed           bool    `json:"-"`
@@ -255,57 +255,57 @@ type SessionMeta struct {
 
 // CanonicalState is the host-agnostic session snapshot aggregate.
 type CanonicalState struct {
-	HostID                    string                     `json:"hostId,omitempty"`
-	WidthBudget               int                        `json:"widthBudget,omitempty"`
-	BillingMode               string                     `json:"billingMode,omitempty"` // "" | "subscription" | "api"
-	NowUnixMs                 int64                      `json:"-"`                     // render-time clock anchor (ms), never persisted
-	QuotaObservedAtUnix       int64                      `json:"quotaObservedAtUnix,omitempty"`
-	GatewayHost               string                     `json:"-"` // internal normalized gateway hostname for pricing/channel lookup
-	TranscriptComplete        bool                       `json:"-"` // internal proof that scan covered all complete lines on disk
-	SourceGen                 uint64                     `json:"-"` // internal transcript/session source generation for CostResolver
-	CostEnabled               bool                       `json:"-"` // internal read-only cost.enabled hint for collectors
-	PersistedSourceGen        uint64                     `json:"-"` // internal persisted SourceGen hint for evicted-cursor continuity
-	SourceGenUnanchored       bool                       `json:"-"` // internal return marker when transcript rebuilt while cost.enabled=false
-	ModelUsageIncomplete      bool                       `json:"modelUsageIncomplete,omitempty"`
-	BranchProof               *PiBranchProof             `json:"-"` // internal Pi session-tree ancestry proof for CostResolver
-	Surface                   string                     `json:"-"` // internal host surface slot (e.g. "footer" | "below" | "above")
-	HeightBudget              int                        `json:"-"` // internal terminal height in rows (0 = unknown)
-	NoColor                   bool                       `json:"-"` // internal NO_COLOR / TERM=dumb indicator
-	HasExtensionStatus        bool                       `json:"-"` // internal visible third-party extension status row indicator
-	Status                    AgentStatus                `json:"status"`
-	Model                     ModelInfo                  `json:"model"`
-	Context                   MetricRatio                `json:"context"`
-	ContextDiagnostics        *ContextDiagnostics        `json:"contextDiagnostics,omitempty"`
-	HostContextHints          *HostContextHints          `json:"-"`
+	HostID                     string                     `json:"hostId,omitempty"`
+	WidthBudget                int                        `json:"widthBudget,omitempty"`
+	BillingMode                string                     `json:"billingMode,omitempty"` // "" | "subscription" | "api"
+	NowUnixMs                  int64                      `json:"-"`                     // render-time clock anchor (ms), never persisted
+	QuotaObservedAtUnix        int64                      `json:"quotaObservedAtUnix,omitempty"`
+	GatewayHost                string                     `json:"-"` // internal normalized gateway hostname for pricing/channel lookup
+	TranscriptComplete         bool                       `json:"-"` // internal proof that scan covered all complete lines on disk
+	SourceGen                  uint64                     `json:"-"` // internal transcript/session source generation for CostResolver
+	CostEnabled                bool                       `json:"-"` // internal read-only cost.enabled hint for collectors
+	PersistedSourceGen         uint64                     `json:"-"` // internal persisted SourceGen hint for evicted-cursor continuity
+	SourceGenUnanchored        bool                       `json:"-"` // internal return marker when transcript rebuilt while cost.enabled=false
+	ModelUsageIncomplete       bool                       `json:"modelUsageIncomplete,omitempty"`
+	BranchProof                *PiBranchProof             `json:"-"` // internal Pi session-tree ancestry proof for CostResolver
+	Surface                    string                     `json:"-"` // internal host surface slot (e.g. "footer" | "below" | "above")
+	HeightBudget               int                        `json:"-"` // internal terminal height in rows (0 = unknown)
+	NoColor                    bool                       `json:"-"` // internal NO_COLOR / TERM=dumb indicator
+	HasExtensionStatus         bool                       `json:"-"` // internal visible third-party extension status row indicator
+	Status                     AgentStatus                `json:"status"`
+	Model                      ModelInfo                  `json:"model"`
+	Context                    MetricRatio                `json:"context"`
+	ContextDiagnostics         *ContextDiagnostics        `json:"contextDiagnostics,omitempty"`
+	HostContextHints           *HostContextHints          `json:"-"`
 	AgyDB                      *AgyDBTelemetry            `json:"-"`
 	TranscriptContextUsed      int64                      `json:"-"`
 	TranscriptContextModel     string                     `json:"-"`
 	TranscriptContextEstimated bool                       `json:"-"`
 	RolloutContextUsed         int64                      `json:"-"`
-	RolloutContextLimit       int64                      `json:"-"`
-	RolloutContextEstimated   bool                       `json:"-"`
-	RolloutContextModel       string                     `json:"-"`
-	RolloutContextCompactions int                        `json:"-"`
-	RolloutContextOffset      int64                      `json:"-"`
-	RolloutPrefixFullSHA256   string                     `json:"-"`
-	HasRolloutContext         bool                       `json:"-"`
-	PiUsageAccountingVersion  int                        `json:"-"`
-	PiMigration               *PiMigrationEvidence       `json:"-"`
-	Workspace                 WorkspaceInfo              `json:"workspace"`
-	Quotas                    []QuotaBucket              `json:"quotas,omitempty"`
-	Git                       *GitInfo                   `json:"git,omitempty"`
-	Tokens                    *TokenStats                `json:"tokens,omitempty"`
-	Speed                     *SpeedInfo                 `json:"speed,omitempty"`
-	ModelUsage                map[string]ModelTokenUsage `json:"modelUsage,omitempty"`
-	Cost                      *CostInfo                  `json:"cost,omitempty"`
-	DurationSec               int64                      `json:"durationSec,omitempty"`
-	Tools                     []ToolChip                 `json:"tools,omitempty"`
-	Activity                  *ActivitySummary           `json:"activity,omitempty"`
-	Agents                    *AgentCounts               `json:"agents,omitempty"`
-	Tasks                     *TaskCounts                `json:"tasks,omitempty"`
-	MCP                       *MCPInfo                   `json:"mcp,omitempty"`
-	Env                       *EnvInfo                   `json:"env,omitempty"`
-	Memory                    *MetricRatio               `json:"memory,omitempty"`
-	Session                   *SessionMeta               `json:"session,omitempty"`
-	Custom                    map[string]string          `json:"custom,omitempty"`
+	RolloutContextLimit        int64                      `json:"-"`
+	RolloutContextEstimated    bool                       `json:"-"`
+	RolloutContextModel        string                     `json:"-"`
+	RolloutContextCompactions  int                        `json:"-"`
+	RolloutContextOffset       int64                      `json:"-"`
+	RolloutPrefixFullSHA256    string                     `json:"-"`
+	HasRolloutContext          bool                       `json:"-"`
+	PiUsageAccountingVersion   int                        `json:"-"`
+	PiMigration                *PiMigrationEvidence       `json:"-"`
+	Workspace                  WorkspaceInfo              `json:"workspace"`
+	Quotas                     []QuotaBucket              `json:"quotas,omitempty"`
+	Git                        *GitInfo                   `json:"git,omitempty"`
+	Tokens                     *TokenStats                `json:"tokens,omitempty"`
+	Speed                      *SpeedInfo                 `json:"speed,omitempty"`
+	ModelUsage                 map[string]ModelTokenUsage `json:"modelUsage,omitempty"`
+	Cost                       *CostInfo                  `json:"cost,omitempty"`
+	DurationSec                int64                      `json:"durationSec,omitempty"`
+	Tools                      []ToolChip                 `json:"tools,omitempty"`
+	Activity                   *ActivitySummary           `json:"activity,omitempty"`
+	Agents                     *AgentCounts               `json:"agents,omitempty"`
+	Tasks                      *TaskCounts                `json:"tasks,omitempty"`
+	MCP                        *MCPInfo                   `json:"mcp,omitempty"`
+	Env                        *EnvInfo                   `json:"env,omitempty"`
+	Memory                     *MetricRatio               `json:"memory,omitempty"`
+	Session                    *SessionMeta               `json:"session,omitempty"`
+	Custom                     map[string]string          `json:"custom,omitempty"`
 }

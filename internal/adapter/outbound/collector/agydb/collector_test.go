@@ -514,7 +514,7 @@ func FuzzProtoDecoder(f *testing.F) {
 
 func makeGenMetadataBlob(displayName, responseModel string, ctxUsed, ctxMax int64) []byte {
 	appendVar := func(dst []byte, field uint64, val uint64) []byte {
-		dst = binary.AppendUvarint(dst, (field<<3)|0)
+		dst = binary.AppendUvarint(dst, field<<3) // wire type 0 (varint)
 		return binary.AppendUvarint(dst, val)
 	}
 	appendBytes := func(dst []byte, field uint64, val []byte) []byte {
@@ -627,10 +627,10 @@ func TestAgyDBCacheV2InvalidatesV1AndSanitizesModelFields(t *testing.T) {
 	//    LastModelRedacted=true, LastResponseModelFamily="", preserved across v2 cache roundtrip.
 	t.Run("sanitizes_secrets_and_at_version_and_roundtrips_redacted_v2", func(t *testing.T) {
 		cases := []struct {
-			name    string
-			disp    string
-			resp    string
-			forbid  []string
+			name   string
+			disp   string
+			resp   string
+			forbid []string
 		}{
 			{"secret_display", "sk-secret123456", "gemini-4-neon", []string{"sk-secret123456"}},
 			{"secret_url_response", "Gemini Neon (XHigh)", "https://user:pass@host/sk-secret123456", []string{"sk-secret123456", "user:pass"}},

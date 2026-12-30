@@ -555,7 +555,8 @@ func TestFreshUninstallRejectsMissingOrMismatchedCacheDirHashBeforeOnBeforeIPC(t
 							if json.Unmarshal(line, &req) != nil {
 								return
 							}
-							if req.Type == "hello" {
+							switch req.Type {
+							case "hello":
 								resp, _ := json.Marshal(daemon.HelloResponse{
 									ID:           req.ID,
 									Type:         "hello_ok",
@@ -567,7 +568,7 @@ func TestFreshUninstallRejectsMissingOrMismatchedCacheDirHashBeforeOnBeforeIPC(t
 									Capabilities: []string{"render", "ping", "shutdown", "pi_usage_v2"},
 								})
 								_, _ = conn.Write(append(resp, '\n'))
-							} else if req.Type == "shutdown" {
+							case "shutdown":
 								shutdownCalled = true
 								_, _ = conn.Write([]byte(`{"type":"ok"}` + "\n"))
 							}
@@ -797,13 +798,14 @@ func TestSharedEndpointStaleSocketNotAutoRemovedAcrossStartupShutdownAndWaitExit
 			if json.Unmarshal(line, &req) != nil {
 				break
 			}
-			if req.Type == "hello" {
+			switch req.Type {
+			case "hello":
 				resp, _ := json.Marshal(daemon.HelloResponse{
 					ID: req.ID, Type: "hello_ok", Protocol: 1, Version: "1.0.0",
 					PID: os.Getpid(), CacheDirHash: myHash, Capabilities: []string{"render", "ping", "shutdown"},
 				})
 				_, _ = c.Write(append(resp, '\n'))
-			} else if req.Type == "shutdown" {
+			case "shutdown":
 				ln.(*net.UnixListener).SetUnlinkOnClose(false)
 				_, _ = c.Write([]byte(`{"id":"sd-stop","type":"ok"}` + "\n"))
 				_ = c.Close()

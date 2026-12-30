@@ -31,40 +31,40 @@ type HostContextHints struct {
 // AgyDBTelemetry holds read-only numeric and sanitized conversation metrics extracted from
 // Antigravity CLI conversations/<convId>.db (never serialized directly).
 type AgyDBTelemetry struct {
-	Available             bool
-	DBReadFailed          bool
-	ScanChangeSig         string // validated pre/post snapshot signature for SWR publication
-	PhysicalRowCount      int64
-	MaxSQLIdx             int64
-	UsableGenCount        int64
-	LatestUsableGenIdx    int64
-	CtxUsed               int64
-	CtxMax                int64
-	ProviderInputTokens   int64
+	Available               bool
+	DBReadFailed            bool
+	ScanChangeSig           string // validated pre/post snapshot signature for SWR publication
+	PhysicalRowCount        int64
+	MaxSQLIdx               int64
+	UsableGenCount          int64
+	LatestUsableGenIdx      int64
+	CtxUsed                 int64
+	CtxMax                  int64
+	ProviderInputTokens     int64
 	LastModelName           string // sanitized via SanitizeExternalModelIdentifier
 	LastModelFamily         string
 	LastResponseModelFamily string `json:"lastResponseModelFamily,omitempty"`
 	LastModelRedacted       bool   `json:"lastModelRedacted,omitempty"`
 	PreEvaluatedSwitched    *bool  `json:"-"`
 	IsOrchestrator          bool
-	PlannerLimit          int64
-	ExecutorLimit         int64
-	ActiveRole            string // "planner" | "executor" | ""
-	CompactionActive      bool
-	CompactionCount       int
-	CompactionSummaryEst  int64
-	PreCompactionIn       int64
-	PreCompactionUsed     int64
-	TokenBreakdown        *ContextTokenBreakdown
-	Speed                 *SpeedInfo // nil if neither throughput nor TTFT is eligible
-	HasMeasuredThroughput bool       // independent of TTFT eligibility
-	MeasuredTTFTMs        int64
-	HasMeasuredTTFT       bool // allows merging DB TTFT with Hook throughput when output==0
-	CumulativeReasoning   int64
-	CumulativeUncached    int64
-	CumulativeCacheRead   int64
-	CumulativeCacheWrite  int64
-	CumulativeOutput      int64
+	PlannerLimit            int64
+	ExecutorLimit           int64
+	ActiveRole              string // "planner" | "executor" | ""
+	CompactionActive        bool
+	CompactionCount         int
+	CompactionSummaryEst    int64
+	PreCompactionIn         int64
+	PreCompactionUsed       int64
+	TokenBreakdown          *ContextTokenBreakdown
+	Speed                   *SpeedInfo // nil if neither throughput nor TTFT is eligible
+	HasMeasuredThroughput   bool       // independent of TTFT eligibility
+	MeasuredTTFTMs          int64
+	HasMeasuredTTFT         bool // allows merging DB TTFT with Hook throughput when output==0
+	CumulativeReasoning     int64
+	CumulativeUncached      int64
+	CumulativeCacheRead     int64
+	CumulativeCacheWrite    int64
+	CumulativeOutput        int64
 }
 
 // SanitizedHostBudgetHints persists redacted host hints inside ContextSourceEvidence for

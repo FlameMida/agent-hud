@@ -979,7 +979,7 @@ func TestSWRCoordinatorAgyDBOversized16MiBScanCircuitBreakerAndRevokedZeroSlot(t
 }
 
 func appendProtoVarintField(dst []byte, fieldNum uint64, val uint64) []byte {
-	dst = binary.AppendUvarint(dst, (fieldNum<<3)|0)
+	dst = binary.AppendUvarint(dst, fieldNum<<3) // wire type 0 (varint)
 	return binary.AppendUvarint(dst, val)
 }
 
@@ -1026,7 +1026,7 @@ func seedSQLiteAgyDBBlobs(t *testing.T, dbPath string, blobs [][]byte) {
 	sql.WriteString("CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);\n")
 	sql.WriteString("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB);\n")
 	for i, blob := range blobs {
-		sql.WriteString(fmt.Sprintf("INSERT INTO gen_metadata(idx, data) VALUES(%d, X'%s');\n", i+1, strings.ToUpper(hex.EncodeToString(blob))))
+		fmt.Fprintf(&sql, "INSERT INTO gen_metadata(idx, data) VALUES(%d, X'%s');\n", i+1, strings.ToUpper(hex.EncodeToString(blob)))
 	}
 	cmd := exec.Command(sqliteBin, dbPath)
 	cmd.Stdin = strings.NewReader(sql.String())

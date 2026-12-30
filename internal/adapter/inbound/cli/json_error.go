@@ -165,10 +165,6 @@ func wantsJSONEnvelope(args []string) bool {
 	return want
 }
 
-func hasJSONFlag(args []string) bool {
-	return wantsJSONEnvelope(args)
-}
-
 func writeJSONError(stdout io.Writer, code, msg string) {
 	if stdout == nil {
 		return

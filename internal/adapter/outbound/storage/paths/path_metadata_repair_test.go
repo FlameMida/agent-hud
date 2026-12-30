@@ -31,10 +31,10 @@ func makeManagedBinEnv(t *testing.T) (env map[string]string, binDir, stableBin, 
 	sum := sha256.Sum256(binBytes)
 	sha = hex.EncodeToString(sum[:])
 	env = map[string]string{
-		"HOME":                   tmp,
-		"XDG_DATA_HOME":          dataHome,
-		"SHELL":                  "/bin/zsh",
-		"PATH":                   filepath.Join(tmp, ".local", "bin") + ":/usr/bin:/bin",
+		"HOME":                     tmp,
+		"XDG_DATA_HOME":            dataHome,
+		"SHELL":                    "/bin/zsh",
+		"PATH":                     filepath.Join(tmp, ".local", "bin") + ":/usr/bin:/bin",
 		"AGENT_HUD_NO_MODIFY_PATH": "1",
 	}
 	bm := paths.NewBinaryManager(paths.WithExecutablePathFn(func() (string, error) { return srcBin, nil }))

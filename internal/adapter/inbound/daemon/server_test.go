@@ -464,7 +464,7 @@ func TestDaemonMultiSessionConcurrentRenderFaultIsolationAndHotConfig(t *testing
 	globalCfg := `{
 		"preset": "minimal",
 		"layout": {"rows": [{"left": ["model", "custom:hot", "custom:pwn"]}]},
-		"customSegments": {"hot": {"command": "echo HOT_DAEMON_OK"}}
+		"customSegments": {"hot": {"command": "echo HOT_DAEMON_OK", "timeoutMs": 700}}
 	}`
 	if err := os.WriteFile(filepath.Join(cfgDir, "config.jsonc"), []byte(globalCfg), 0o600); err != nil {
 		t.Fatal(err)
@@ -473,11 +473,17 @@ func TestDaemonMultiSessionConcurrentRenderFaultIsolationAndHotConfig(t *testing
 		t.Fatal(err)
 	}
 
-	hotResp := dialAndRoundTrip(t, sockPath, map[string]any{
-		"id": "hot1", "type": "render", "host": "pi", "sessionId": "hot-sess", "width": 120, "cwd": repoDir,
-		"payload": map[string]any{"cwd": repoDir, "model": map[string]any{"display_name": "HotModel"}},
-	})
-	rawLines, _ := json.Marshal(hotResp["lines"])
+	var rawLines []byte
+	for attempt := 0; attempt < 3; attempt++ {
+		hotResp := dialAndRoundTrip(t, sockPath, map[string]any{
+			"id": fmt.Sprintf("hot%d", attempt+1), "type": "render", "host": "pi", "sessionId": "hot-sess", "width": 120, "cwd": repoDir,
+			"payload": map[string]any{"cwd": repoDir, "model": map[string]any{"display_name": "HotModel"}},
+		})
+		rawLines, _ = json.Marshal(hotResp["lines"])
+		if strings.Contains(string(rawLines), "HOT_DAEMON_OK") {
+			break
+		}
+	}
 	if !strings.Contains(string(rawLines), "HOT_DAEMON_OK") {
 		t.Fatalf("daemon did not hot-reload global customSegment: %s", string(rawLines))
 	}

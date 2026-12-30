@@ -53,13 +53,13 @@ func streamSupportsColor(w io.Writer, env map[string]string) bool {
 }
 
 type helpStylePalette struct {
-	color   bool
-	bold    lipgloss.Style
-	badge   lipgloss.Style
-	accent  lipgloss.Style
-	cyan    lipgloss.Style
-	muted   lipgloss.Style
-	crit    lipgloss.Style
+	color  bool
+	bold   lipgloss.Style
+	badge  lipgloss.Style
+	accent lipgloss.Style
+	cyan   lipgloss.Style
+	muted  lipgloss.Style
+	crit   lipgloss.Style
 }
 
 func newHelpStylePalette(w io.Writer, env map[string]string) helpStylePalette {

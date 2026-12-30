@@ -641,13 +641,6 @@ func loadActiveJournalReceipts(dataCanon string) (map[string]struct{}, error) {
 	return out, nil
 }
 
-func isSafeManagedRoot(dir string) bool {
-	if strings.TrimSpace(dir) == "" || !filepath.IsAbs(dir) {
-		return false
-	}
-	return isRealDir(filepath.Clean(dir))
-}
-
 func isRealDir(path string) bool {
 	fi, err := os.Lstat(path)
 	if err != nil {
@@ -657,14 +650,6 @@ func isRealDir(path string) bool {
 		return false
 	}
 	return fi.IsDir()
-}
-
-func isSymlink(path string) bool {
-	fi, err := os.Lstat(path)
-	if err != nil {
-		return false
-	}
-	return fi.Mode()&os.ModeSymlink != 0
 }
 
 func (r sweepRule) matchesTemp(name string) bool {

@@ -725,17 +725,17 @@ func TestAgyTieredModelMatchSuffixNormalizationAndClone(t *testing.T) {
 			LastResponseModelFamily: "gemini-4-neon",
 		}
 		cases := []struct {
-			name        string
-			mode        string
-			current     hud.MetricRatio
-			physLim     int64
-			physSrc     string
-			hints       *hud.HostContextHints
-			wantState   string
-			wantEffSrc  string
-			wantHasLim  bool
-			wantLim     int64
-			wantHasPct  bool
+			name       string
+			mode       string
+			current    hud.MetricRatio
+			physLim    int64
+			physSrc    string
+			hints      *hud.HostContextHints
+			wantState  string
+			wantEffSrc string
+			wantHasLim bool
+			wantLim    int64
+			wantHasPct bool
 		}{
 			{
 				name:       "1_autoCompact_no_override_pct_only",
