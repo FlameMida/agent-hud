@@ -488,4 +488,8 @@
 
 ## 执行记录
 
-（待执行时填写）
+- **隔离工作区**：`/Users/maverick/workspace/agent-hud/.worktrees/plan/2026-12-29-02-cobra-cli-and-human-output`
+- **分支**：`plan/2026-12-29-02-cobra-cli-and-human-output`（分支起点：`374b255`）
+- **偏差记录**：（暂无）
+- **任务外发现**：（暂无）
+- **界面还原自查**：（待执行）
