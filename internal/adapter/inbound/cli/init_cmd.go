@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"encoding/json"
-	"flag"
 	"fmt"
 	"io"
 	"strings"
@@ -12,39 +11,38 @@ import (
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
-func (r *Runner) runInit(ctx context.Context, args []string, stdout, stderr io.Writer, env map[string]string) int {
-	wantJSON := hasJSONFlag(args)
-	fs := flag.NewFlagSet("init", flag.ContinueOnError)
-	if wantJSON {
-		fs.SetOutput(io.Discard)
-	} else if stderr != nil {
-		fs.SetOutput(stderr)
-	}
+type initCmdParams struct {
+	Detect              bool
+	Apply               bool
+	HostFilter          string
+	HostsFlag           string
+	HostsChanged        bool
+	ReplaceHostsFlag    string
+	ReplaceHostsChanged bool
+	Preset              string
+	Theme               string
+	PathStyle           string
+	Locale              string
+	HUDLocale           string
+	Icons               string
+	ValueFormat         string
+	BarStyle            string
+	Currency            string
+	PackageDir          string
+	NoInstallBin        bool
+	NoModifyPath        bool
+	NoSkill             bool
+	ExpectedSHA         string
+	CheckSHA256         bool
+	ExplicitConfigFlags bool
+	CWDFlag             string
+	CWD                 string
+	AsJSON              bool
+}
 
-	detect := fs.Bool("detect", false, "inspect binary, config, and hosts without writing to disk")
-	apply := fs.Bool("apply", false, "apply idempotent initialization")
-	hostFilter := fs.String("host", "all", "host filter for --detect (all|claude|agy|pi|codex)")
-	hostsFlag := fs.String("hosts", "", "target hosts for --apply (detected|all|none|<h1,h2>)")
-	replaceHostsFlag := fs.String("replace-hosts", "", "comma-separated target hosts authorized to replace foreign statusLine")
-	preset := fs.String("preset", "", "initial preset (full|compact|minimal|zen)")
-	theme := fs.String("theme", "", "initial theme name")
-	pathStyle := fs.String("path-style", "", "initial workspace path style")
-	locale := fs.String("locale", "", "initial CLI locale")
-	hudLocale := fs.String("hud-locale", "", "initial HUD display locale")
-	icons := fs.String("icons", "", "initial icon style (unicode|nerd|ascii)")
-	valueFormat := fs.String("value-format", "", "initial metrics value format")
-	barStyle := fs.String("bar-style", "", "initial metrics bar style")
-	currency := fs.String("currency", "", "initial cost currency")
-	pkgDir := fs.String("package-dir", "", "local package path or source for pi wiring")
-	noInstallBin := fs.Bool("no-install-binary", false, "skip installing the binary into the stable data directory")
-	noModifyPath := fs.Bool("no-modify-path", false, "skip modifying symlink, shell rc files, or Windows PATH")
-	noSkill := fs.Bool("no-skill", false, "skip installing or updating managed SKILL.md copies")
-	expectedSHA := fs.String("expected-sha256", "", "optimistic-lock expected SHA-256 of global config.jsonc")
-	cwdFlag := fs.String("cwd", "", "workspace working directory")
-	asJSON := fs.Bool("json", false, "output structured JSON")
-
+func (r *Runner) execInit(ctx context.Context, p initCmdParams, stdout, stderr io.Writer, env map[string]string) int {
 	emitErr := func(code, msg string, exitCode int) int {
-		if wantJSON || *asJSON {
+		if p.AsJSON {
 			writeJSONError(stdout, code, msg)
 		} else if stderr != nil {
 			_, _ = fmt.Fprintln(stderr, layout.RedactText(msg))
@@ -52,31 +50,23 @@ func (r *Runner) runInit(ctx context.Context, args []string, stdout, stderr io.W
 		return exitCode
 	}
 
-	if err := fs.Parse(args); err != nil {
-		return emitErr("invalid_args", err.Error(), 2)
-	}
-	if fs.NArg() > 0 {
-		return emitErr("invalid_args", fmt.Sprintf("unexpected arguments: %v", fs.Args()), 2)
-	}
-	if *detect == *apply {
+	if p.Detect == p.Apply {
 		return emitErr("invalid_args", "exactly one of --detect or --apply must be specified", 2)
 	}
 	if r.deps.Init == nil {
 		return emitErr("unavailable", "init service unavailable", 1)
 	}
 
-	cwd := resolveCLICWD(fs, *cwdFlag, env)
-
-	if *detect {
+	if p.Detect {
 		rep, err := r.deps.Init.Detect(ctx, port.InitDetectRequest{
-			HostFilter: *hostFilter,
-			CWD:        cwd,
+			HostFilter: p.HostFilter,
+			CWD:        p.CWD,
 			Env:        env,
 		})
 		if err != nil {
 			return emitErr("invalid_args", err.Error(), 2)
 		}
-		if *asJSON {
+		if p.AsJSON {
 			enc, _ := json.MarshalIndent(rep, "", "  ")
 			if stdout != nil {
 				_, _ = fmt.Fprintln(stdout, string(enc))
@@ -99,57 +89,48 @@ func (r *Runner) runInit(ctx context.Context, args []string, stdout, stderr io.W
 		return 0
 	}
 
-	visited := make(map[string]bool)
-	fs.Visit(func(f *flag.Flag) {
-		visited[f.Name] = true
-	})
-
-	explicitCfg := visited["preset"] || visited["theme"] || visited["path-style"] ||
-		visited["locale"] || visited["hud-locale"] || visited["icons"] ||
-		visited["value-format"] || visited["bar-style"] || visited["currency"]
-
 	selector := "detected"
 	var hosts []string
-	if visited["hosts"] {
-		raw := strings.ToLower(strings.TrimSpace(*hostsFlag))
+	if p.HostsChanged {
+		raw := strings.ToLower(strings.TrimSpace(p.HostsFlag))
 		switch raw {
 		case "detected", "all", "none":
 			selector = raw
 		default:
 			selector = "explicit"
-			hosts = splitCSVHosts(*hostsFlag)
+			hosts = splitCSVHosts(p.HostsFlag)
 		}
 	}
 	var replaceHosts []string
-	if visited["replace-hosts"] {
-		replaceHosts = splitCSVHosts(*replaceHostsFlag)
+	if p.ReplaceHostsChanged {
+		replaceHosts = splitCSVHosts(p.ReplaceHostsFlag)
 	}
 
 	rep, exitCode, err := r.deps.Init.Apply(ctx, port.InitApplyRequest{
 		Hosts:               hosts,
 		HostSelector:        selector,
 		ReplaceHosts:        replaceHosts,
-		Preset:              *preset,
-		Theme:               *theme,
-		PathStyle:           *pathStyle,
-		Locale:              *locale,
-		HUDLocale:           *hudLocale,
-		Icons:               *icons,
-		ValueFormat:         *valueFormat,
-		BarStyle:            *barStyle,
-		Currency:            *currency,
-		PackageDir:          *pkgDir,
-		NoInstallBinary:     *noInstallBin,
-		NoModifyPath:        *noModifyPath,
-		NoSkill:             *noSkill,
-		CheckSHA256:         visited["expected-sha256"],
-		ExpectedSHA256:      *expectedSHA,
-		CWD:                 cwd,
+		Preset:              p.Preset,
+		Theme:               p.Theme,
+		PathStyle:           p.PathStyle,
+		Locale:              p.Locale,
+		HUDLocale:           p.HUDLocale,
+		Icons:               p.Icons,
+		ValueFormat:         p.ValueFormat,
+		BarStyle:            p.BarStyle,
+		Currency:            p.Currency,
+		PackageDir:          p.PackageDir,
+		NoInstallBinary:     p.NoInstallBin,
+		NoModifyPath:        p.NoModifyPath,
+		NoSkill:             p.NoSkill,
+		CheckSHA256:         p.CheckSHA256,
+		ExpectedSHA256:      p.ExpectedSHA,
+		CWD:                 p.CWD,
 		Env:                 env,
-		ExplicitConfigFlags: explicitCfg,
+		ExplicitConfigFlags: p.ExplicitConfigFlags,
 	})
 
-	if *asJSON {
+	if p.AsJSON {
 		if exitCode == 2 {
 			code := rep.ErrorCode
 			if code == "" {

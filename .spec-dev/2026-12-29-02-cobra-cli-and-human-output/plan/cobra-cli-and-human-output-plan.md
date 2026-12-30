@@ -234,7 +234,7 @@
 - 消费：T02 的 `ResolveLocale`、`cli.help.*`/`cli.flag.*`/`cli.err.*`
 - 产出：权威接口表中 `cobraRunConfig`、`newRootCmd`、`normalizeRootArgs`、`normalizeCompatFlags`、`strictHelpValue`、`wantsJSONEnvelope`、`resolveCLILocale`
 
-- [ ] **步骤 1：写公共入口行为失败测试（零编译错误直接可跑）**
+- [x] **步骤 1：写公共入口行为失败测试（零编译错误直接可跑）**
 
   在 `internal/adapter/inbound/cli/cobra_cli_test.go` 基于现有公开入口（`cli.Run` / `Runner.Run`）编写以下行为红测（不引用尚未创建的内部符号，确保在引入 Cobra 前即可直接编译并产出有效行为红态）：
   1. `TestCobraRootHelpGroupsHiddenAndAllCommandsFiveLocales`：
@@ -252,12 +252,12 @@
   4. `TestCobraLocaleAutoDetectAutoOverrideAndInspectNoWorkspaceIsolation`：
      - 无配置文件或损坏全局配置文件下 `LANG=zh_CN.UTF-8`、`LANGUAGE=:C.UTF-8:ja_JP.UTF-8:en`、`AGENT_HUD_SYSTEM_LOCALE=zh-Hant-HK`、`AGENT_HUD_LOCALE=auto` + `LANG=ja_JP.UTF-8`、`AGENT_HUD_LOCALE=auto` + 全局 `locale=ko` + `LANG=ja_JP.UTF-8`、`AGENT_HUD_LOCALE=C.UTF-8` + 全局 `locale=ko` + `LANG=ja_JP.UTF-8`、`AGENT_HUD_LOCALE=zz_ZZ.UTF-8` + 全局 `locale=ko` + `LANG=ja_JP.UTF-8`、`AGENT_HUD_LOCALE=auto` + `AGENT_HUD_SYSTEM_LOCALE=zh-CN` 均展示预期语言；`AGENT_HUD_LOCALE=ko` 覆盖全局 `zh-CN`；空 `env` 回退英文；带 `PWD` 指向 `ja` 工作区的 `inspect --plain`（`NoWorkspace`）不触发非空 `cwd` 配置读取。
 
-- [ ] **步骤 2：确认有效红**
+- [x] **步骤 2：确认有效红**
 
   运行：`CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/inbound/cli -run "TestCobra"`
   预期：零编译错误；当前手写 CLI 对 `--help` 返回 `exit 2 ("unknown command: --help")`，对 `completion`、`__complete`、位置/帮助防误写等行为断言失败。
 
-- [ ] **步骤 3：最小实现并补齐构造计数与全量 Flag 完整性白盒测试**
+- [x] **步骤 3：最小实现并补齐构造计数与全量 Flag 完整性白盒测试**
 
   1. 编写 `cobra_root.go`、`cobra_help.go`、`cobra_commands.go`（直接导入 `github.com/spf13/cobra` 与 `github.com/spf13/pflag`，零 `func init()`，并在 `cobra_root.go` 提供基于 `context.Context` 的并发安全包内观测器 `withRootCmdBuildObserver(ctx, fn)` 供 `newRootCmd(r, cfg)` 通知，同时覆盖 `cli.Run` 与 `Runner.Run` 双入口），随后运行 `go get github.com/spf13/cobra@v1.10.2 github.com/spf13/pflag@v1.1.0 && go mod tidy && go list -m github.com/spf13/cobra github.com/spf13/pflag` 确认精确版本。
   2. 在 `root.go` 中确保 `cli.Run` 与 `Runner.Run` 双层对 `render`/`hook`/`daemon`/`mcp`/精确 1 参 `-v`/`--version`/`version` 直接分派（保持 `TestRunDispatchesHotPathToFastRunner` AST 字面量 `case` 与 `newFastRenderRunner` 调用）。
@@ -269,12 +269,12 @@
      - `TestCobraStrictHelpValueDirectParserBypassingPreflight`：绕过预检直接调 `cmd.ParseFlags` 与 `cmd.Flags().GetBool("help")` 验证 `strictHelpValue` 契约；
      - `TestCobraHelpFlagCompletenessAllCommandsFiveLocales`：递归遍历 `newRootCmd` 全部非隐藏命令与 5 语言，核对每个命令 `LocalFlags()` 与 `InheritedFlags()` 中每条非隐藏 flag（含 `-h`/`--help` 与继承 `--verbose`）均非空、已本地化且完整出现在实际渲染的 `--help` 输出中。
 
-- [ ] **步骤 4：确认绿并跑快检**
+- [x] **步骤 4：确认绿并跑快检**
 
   运行：`CGO_ENABLED=1 go test -race -count=1 -v ./internal/adapter/inbound/cli ./cmd/agent-hud && CGO_ENABLED=0 go test -count=1 ./internal/adapter/inbound/cli ./cmd/agent-hud && GOOS=windows CGO_ENABLED=0 go test -c -o /dev/null ./internal/adapter/inbound/cli && CGO_ENABLED=0 go vet ./... && CGO_ENABLED=0 go test -count=1 ./internal -run TestASTArchitectureBoundaries`
   预期：新增 `TestCobra*`、全部既有 CLI 测试、AST 架构守卫与热路径守卫全绿。
 
-- [ ] **步骤 5：还原自查**
+- [x] **步骤 5：还原自查**
 
   编译 `CGO_ENABLED=0 go build -o /tmp/agent-hud-check ./cmd/agent-hud`，运行并对照定稿 `final-cli-v1.html` 页签 1 核验：
   - `LANG=zh_CN.UTF-8 /tmp/agent-hud-check --help`、`LANG=en_US.UTF-8 /tmp/agent-hud-check --help`、`LANG=ja_JP.UTF-8 /tmp/agent-hud-check --help`
@@ -282,11 +282,14 @@
   - `NO_COLOR=1 /tmp/agent-hud-check --help`、`/tmp/agent-hud-check update --bogus`、`/tmp/agent-hud-check update --bogus --json`
   验证完毕删除 `/tmp/agent-hud-check`。
 
-- [ ] **步骤 6：提交**
+- [x] **步骤 6：提交**
 
   `git commit -m "feat(T03): adopt zero-init Cobra command tree with dual-layer hot-path bypass and 5-locale help"`
 
 红转绿记录：
+- 路径：先行红绿（步骤 1 零 Cobra 依赖公共入口测试先红，步骤 3 接入 Cobra v1.10.2 + pflag v1.1.0 后补齐 4 项白盒测试并全绿）。
+- 有效红：`TestCobraRootHelpGroupsHiddenAndAllCommandsFiveLocales`（`--help` 退 2 `unknown command: --help`、空参退 2）、`TestCobraShortcutsCompatGuardsAndJSONBool`（`--verbose -p --json` 退 2、错位 `--json=true path uninstall` 未输出纯净 JSON 信封、`doctor -- --json` 误走 JSON）、`TestCobraCompletionScriptsAndHiddenIsolation`（`completion bash` 退 2）、`TestCobraLocaleAutoDetectAutoOverrideAndInspectNoWorkspaceIsolation`（`--help` 退 2）。
+- 转绿：`cli` + `cmd/agent-hud` 共 231 项测试在 `-race` 与 `CGO_ENABLED=0` 双模式全通过，`GOOS=windows` 编译检查、`go vet ./...` 与 `TestASTArchitectureBoundaries` 全绿。
 
 ---
 
@@ -498,4 +501,5 @@
 - **分支**：`plan/2026-12-29-02-cobra-cli-and-human-output`（分支起点：`374b255`）
 - **偏差记录**：（暂无）
 - **任务外发现**：（暂无）
-- **界面还原自查**：（待执行）
+- **界面还原自查**：
+  - T03（定稿 `final-cli-v1.html` 页签 1）：实跑 `zh-CN`/`en`/`ja` 根 `--help`、`update --help`、`config --help`、`NO_COLOR=1 --help`（0 条 ANSI 序列）、`update --bogus`（stderr exit 2）与 `update --bogus --json`（stdout 单行 JSON、stderr 空、exit 2）；自查中修正两处版式细节（共享 `Flags`/`Global Flags` 参数列宽使 `--verbose` 对齐 `-h, --help`，以及中文全角冒号后去除多余空格），已删除 `/tmp/agent-hud-check`。剩余差异：无阻塞差异（用法行占位沿用 Cobra 标准 `[flags]`/`[command]`）。

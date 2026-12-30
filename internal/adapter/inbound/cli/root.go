@@ -577,11 +577,17 @@ func normalizeHostID(host string) string {
 
 // Run executes the CLI command with default dependencies constructed from env.
 func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
-	if len(args) > 0 {
+	if len(args) == 1 {
 		switch args[0] {
 		case "--version", "-v", "version":
-			_, _ = fmt.Fprintf(stdout, "agent-hud %s\n", Version)
+			if stdout != nil {
+				_, _ = fmt.Fprintf(stdout, "agent-hud %s\n", Version)
+			}
 			return 0
+		}
+	}
+	if len(args) > 0 {
+		switch args[0] {
 		case "render":
 			return newFastRenderRunner(env, extractHostFlag(args[1:]), false).Run(ctx, args, stdin, stdout, stderr, env)
 		case "hook":
@@ -590,8 +596,6 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 			return newFastRenderRunner(env, "", true).Run(ctx, args, stdin, stdout, stderr, env)
 		case "mcp":
 			return newFastRenderRunner(env, "codex", true).Run(ctx, args, stdin, stdout, stderr, env)
-		case "sync":
-			return NewDefaultRunner(env).Run(ctx, args, stdin, stdout, stderr, env)
 		}
 	}
 	return NewDefaultRunner(env).Run(ctx, args, stdin, stdout, stderr, env)
@@ -599,51 +603,28 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 
 // Run executes the parsed command against the configured use cases.
 func (r *Runner) Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
-	if len(args) == 0 {
-		_, _ = fmt.Fprintln(stderr, "usage: agent-hud <render|hook|preview|init|setup|config|inspect|-p|sync|path|update|wire|unwire|uninstall|doctor|daemon|mcp> [flags]")
-		return 2
+	if len(args) == 1 {
+		switch args[0] {
+		case "--version", "-v", "version":
+			if stdout != nil {
+				_, _ = fmt.Fprintf(stdout, "agent-hud %s\n", Version)
+			}
+			return 0
+		}
 	}
-
-	switch args[0] {
-	case "--version", "-v", "version":
-		_, _ = fmt.Fprintf(stdout, "agent-hud %s\n", Version)
-		return 0
-	case "render":
-		return r.runRender(ctx, args[1:], stdin, stdout, env)
-	case "hook":
-		return runHook(ctx, args[1:], stdin, stdout, env)
-	case "preview":
-		return r.runPreview(ctx, args[1:], stdout, stderr, env)
-	case "init":
-		return r.runInit(ctx, args[1:], stdout, stderr, env)
-	case "setup":
-		return r.runSetup(ctx, args[1:], stdin, stdout, stderr, env)
-	case "config":
-		return r.runConfig(ctx, args[1:], stdin, stdout, stderr, env)
-	case "inspect", "-p":
-		return r.runInspect(ctx, args[1:], stdin, stdout, stderr, env)
-	case "sync":
-		return r.runSync(ctx, args[1:], stdout, stderr, env)
-	case "path":
-		return r.runPath(ctx, args[1:], stdout, stderr, env)
-	case "update":
-		return r.runUpdate(ctx, args[1:], stdout, stderr, env)
-	case "doctor":
-		return r.runDoctor(ctx, args[1:], stdout, stderr, env)
-	case "wire":
-		return r.runWire(ctx, args[1:], stdout, stderr, env)
-	case "unwire":
-		return r.runUnwire(ctx, args[1:], stdout, stderr, env)
-	case "uninstall":
-		return r.runUninstall(ctx, args[1:], stdout, stderr, env)
-	case "daemon":
-		return r.runDaemon(ctx, args[1:], stderr, env)
-	case "mcp":
-		return r.runMCP(ctx, args[1:], stdin, stdout, stderr, env)
-	default:
-		_, _ = fmt.Fprintf(stderr, "unknown command: %s\n", args[0])
-		return 2
+	if len(args) > 0 {
+		switch args[0] {
+		case "render":
+			return r.runRender(ctx, args[1:], stdin, stdout, env)
+		case "hook":
+			return runHook(ctx, args[1:], stdin, stdout, env)
+		case "daemon":
+			return r.runDaemon(ctx, args[1:], stderr, env)
+		case "mcp":
+			return r.runMCP(ctx, args[1:], stdin, stdout, stderr, env)
+		}
 	}
+	return r.executeCobra(ctx, args, stdin, stdout, stderr, env)
 }
 
 func (r *Runner) runRender(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer, env map[string]string) (exitCode int) {
@@ -693,33 +674,20 @@ func (r *Runner) runRender(ctx context.Context, args []string, stdin io.Reader, 
 	return 0
 }
 
-func (r *Runner) runPreview(ctx context.Context, args []string, stdout, stderr io.Writer, env map[string]string) int {
-	fs := flag.NewFlagSet("preview", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	host := fs.String("host", "claude", "host identifier (claude|agy|pi|codex)")
-	width := fs.Int("width", 120, "preview width in columns")
-	preset := fs.String("preset", "", "override preset name (full|compact|minimal|zen)")
-	theme := fs.String("theme", "", "override theme name (default|tokyo-night|catppuccin-mocha|nord|minimal-mono|capsule)")
-	locale := fs.String("locale", "", "override locale")
-	hudLocale := fs.String("hud-locale", "", "override HUD short-label locale")
-	icons := fs.String("icons", "", "override icon set (nerd|unicode|ascii)")
-	format := fs.String("format", "ansi", "output format (ansi|uitree)")
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-	if fs.NArg() > 0 {
-		_, _ = fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
-		return 2
-	}
-	themeVal := strings.ToLower(strings.TrimSpace(*theme))
+func (r *Runner) execPreview(ctx context.Context, host string, width int, preset, theme, locale, hudLocale, icons, format string, stdout, stderr io.Writer, env map[string]string) int {
+	themeVal := strings.ToLower(strings.TrimSpace(theme))
 	if themeVal != "" {
 		if _, ok := config.ThemePreset(themeVal); !ok {
-			_, _ = fmt.Fprintf(stderr, "invalid --theme %q (expected one of: %s)\n", *theme, strings.Join(config.ThemeNames(), ", "))
+			if stderr != nil {
+				_, _ = fmt.Fprintf(stderr, "invalid --theme %q (expected one of: %s)\n", theme, strings.Join(config.ThemeNames(), ", "))
+			}
 			return 2
 		}
 	}
 	if r.deps.Preview == nil {
-		_, _ = fmt.Fprintln(stderr, "preview service unavailable")
+		if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, "preview service unavailable")
+		}
 		return 1
 	}
 
@@ -728,19 +696,21 @@ func (r *Runner) runPreview(ctx context.Context, args []string, stdout, stderr i
 		cwd = env["PWD"]
 	}
 	out, err := r.deps.Preview.Preview(ctx, port.PreviewRequest{
-		HostID:    *host,
-		Width:     *width,
-		Preset:    *preset,
+		HostID:    host,
+		Width:     width,
+		Preset:    preset,
 		Theme:     themeVal,
-		Locale:    *locale,
-		HUDLocale: *hudLocale,
-		Icons:     *icons,
-		Format:    *format,
+		Locale:    locale,
+		HUDLocale: hudLocale,
+		Icons:     icons,
+		Format:    format,
 		CWD:       cwd,
 		Env:       env,
 	})
 	if err != nil {
-		_, _ = fmt.Fprintln(stderr, err.Error())
+		if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+		}
 		return 2
 	}
 	if len(out) > 0 && stdout != nil {
@@ -846,33 +816,68 @@ func (r *Runner) launchStudio(ctx context.Context, cwd string, project bool, std
 	return 0
 }
 
-func (r *Runner) runSetup(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
-	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	noModifyPath := fs.Bool("no-modify-path", false, "skip modifying symlink, shell rc files, or Windows PATH")
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-	if fs.NArg() > 0 {
-		_, _ = fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
-		return 2
-	}
+func (r *Runner) execSetup(ctx context.Context, noModifyPath bool, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
 	if !r.checkTTY(stdin, stdout) {
-		_, _ = fmt.Fprintln(stderr, "agent-hud setup requires an interactive TTY; use 'agent-hud init --detect/--apply' or 'agent-hud config inspect/apply' in non-interactive environments.")
+		if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, "agent-hud setup requires an interactive TTY; use 'agent-hud init --detect/--apply' or 'agent-hud config inspect/apply' in non-interactive environments.")
+		}
 		return 2
 	}
 	cwd := ""
 	if env != nil {
 		cwd = env["PWD"]
 	}
-	return r.launchWizard(ctx, cwd, *noModifyPath, stdin, stdout, stderr, env)
+	return r.launchWizard(ctx, cwd, noModifyPath, stdin, stdout, stderr, env)
 }
 
-func (r *Runner) runConfig(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
+func (r *Runner) execConfigInteractive(ctx context.Context, project, wizard, noModifyPath bool, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
 	if r.deps.Config == nil {
-		if hasJSONFlag(args) {
-			writeJSONError(stdout, "unavailable", "config service unavailable")
-		} else if stderr != nil {
+		if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, "config service unavailable")
+		}
+		return 1
+	}
+	if project && wizard {
+		if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, "error: --project and --wizard cannot be used together")
+		}
+		return 2
+	}
+	if noModifyPath && !wizard {
+		if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, "error: --no-modify-path requires --wizard")
+		}
+		return 2
+	}
+	if !r.checkTTY(stdin, stdout) {
+		if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, "interactive 'agent-hud config' requires a TTY; use 'agent-hud config inspect/apply' or 'agent-hud init --detect/--apply' in scripts.")
+		}
+		return 2
+	}
+	cwd := ""
+	if env != nil {
+		cwd = env["PWD"]
+	}
+	if wizard {
+		return r.launchWizard(ctx, cwd, noModifyPath, stdin, stdout, stderr, env)
+	}
+	ed, err := r.deps.Config.LoadEditable(cwd, project)
+	if err != nil {
+		if stderr != nil {
+			_, _ = fmt.Fprintf(stderr, "config file is corrupted (%v); fix the JSONC syntax or run 'agent-hud config reset' before opening Config Studio.\n", err)
+		}
+		return 2
+	}
+	if !project && !ed.Exists {
+		return r.launchWizard(ctx, cwd, false, stdin, stdout, stderr, env)
+	}
+	return r.launchStudio(ctx, cwd, project, stdin, stdout, stderr, env)
+}
+
+func (r *Runner) execConfigGet(dotPath string, stdout, stderr io.Writer, env map[string]string) int {
+	if r.deps.Config == nil {
+		if stderr != nil {
 			_, _ = fmt.Fprintln(stderr, "config service unavailable")
 		}
 		return 1
@@ -881,158 +886,91 @@ func (r *Runner) runConfig(ctx context.Context, args []string, stdin io.Reader, 
 	if env != nil {
 		cwd = env["PWD"]
 	}
-
-	// Interactive mode: `agent-hud config [--project] [--wizard] [--no-modify-path]`
-	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
-		project := false
-		wizard := false
-		noModifyPath := false
-		for _, arg := range args {
-			switch arg {
-			case "--project", "-project":
-				project = true
-			case "--wizard", "-wizard":
-				wizard = true
-			case "--no-modify-path", "-no-modify-path":
-				noModifyPath = true
-			default:
-				_, _ = fmt.Fprintf(stderr, "unknown flag %q\nusage: agent-hud config [--project] [--wizard] [--no-modify-path] | <get|set|unset|undo|reset|schema>\n", arg)
-				return 2
-			}
-		}
-		if project && wizard {
-			_, _ = fmt.Fprintln(stderr, "error: --project and --wizard cannot be used together")
-			return 2
-		}
-		if noModifyPath && !wizard {
-			_, _ = fmt.Fprintln(stderr, "error: --no-modify-path requires --wizard")
-			return 2
-		}
-		if !r.checkTTY(stdin, stdout) {
-			_, _ = fmt.Fprintln(stderr, "interactive 'agent-hud config' requires a TTY; use 'agent-hud config inspect/apply' or 'agent-hud init --detect/--apply' in scripts.")
-			return 2
-		}
-		if wizard {
-			return r.launchWizard(ctx, cwd, noModifyPath, stdin, stdout, stderr, env)
-		}
-		ed, err := r.deps.Config.LoadEditable(cwd, project)
-		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "config file is corrupted (%v); fix the JSONC syntax or run 'agent-hud config reset' before opening Config Studio.\n", err)
-			return 2
-		}
-		if !project && !ed.Exists {
-			return r.launchWizard(ctx, cwd, false, stdin, stdout, stderr, env)
-		}
-		return r.launchStudio(ctx, cwd, project, stdin, stdout, stderr, env)
-	}
-
-	sub := args[0]
-	switch sub {
-	case "inspect":
-		return r.runConfigInspect(args[1:], stdout, stderr, env)
-	case "apply":
-		return r.runConfigApply(args[1:], stdin, stdout, stderr, env)
-	case "themes":
-		return r.runConfigThemes(args[1:], stdout, stderr)
-	case "preview":
-		return r.runConfigPreview(ctx, args[1:], stdout, stderr, env)
-	case "undo":
-		return r.runConfigUndoReset("undo", args[1:], stdout, stderr, env)
-	case "reset":
-		return r.runConfigUndoReset("reset", args[1:], stdout, stderr, env)
-	}
-
-	var rest []string
-	project := false
-	for _, arg := range args[1:] {
-		if arg == "--project" || arg == "-project" {
-			project = true
-			continue
-		}
-		if strings.HasPrefix(arg, "-") {
-			_, _ = fmt.Fprintf(stderr, "unknown flag %q\n", arg)
-			return 2
-		}
-		rest = append(rest, arg)
-	}
-
-	switch sub {
-	case "get":
-		dotPath := ""
-		if len(rest) > 1 {
-			_, _ = fmt.Fprintln(stderr, "usage: agent-hud config get [path]")
-			return 2
-		}
-		if len(rest) == 1 {
-			dotPath = rest[0]
-		}
-		val, err := r.deps.Config.Get(cwd, dotPath)
-		if err != nil {
+	val, err := r.deps.Config.Get(cwd, dotPath)
+	if err != nil {
+		if stderr != nil {
 			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 2
 		}
-		_, _ = fmt.Fprintln(stdout, val)
-		return 0
-
-	case "set":
-		if err := r.deps.Config.Set(cwd, project, rest); err != nil {
-			if stderr != nil {
-				_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
-			}
-			if errors.Is(err, port.ErrUninstallInProgress) {
-				return 1
-			}
-			return 2
-		}
-		return 0
-
-	case "unset":
-		if err := r.deps.Config.Unset(cwd, project, rest); err != nil {
-			if stderr != nil {
-				_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
-			}
-			if errors.Is(err, port.ErrUninstallInProgress) {
-				return 1
-			}
-			return 2
-		}
-		return 0
-
-	case "schema":
-		data := r.deps.Config.Schema()
-		if len(data) > 0 && stdout != nil {
-			_, _ = stdout.Write(data)
-		}
-		return 0
-
-	default:
-		_, _ = fmt.Fprintf(stderr, "unknown config subcommand: %s\n", sub)
 		return 2
 	}
+	if stdout != nil {
+		_, _ = fmt.Fprintln(stdout, val)
+	}
+	return 0
 }
 
-func (r *Runner) runInspect(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
-	if r.deps.Inspect == nil {
-		_, _ = fmt.Fprintln(stderr, "inspect service unavailable")
+func (r *Runner) execConfigSet(project bool, assignments []string, stderr io.Writer, env map[string]string) int {
+	if r.deps.Config == nil {
+		if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, "config service unavailable")
+		}
 		return 1
 	}
-	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	host := fs.String("host", "", "filter by host (claude|agy|pi|codex)")
-	session := fs.String("session", "", "filter by session ID")
-	listSessions := fs.Bool("sessions", false, "list recent cached sessions")
-	asJSON := fs.Bool("json", false, "output structured JSON")
-	asPlain := fs.Bool("plain", false, "output structured plain text without TUI")
-	if err := fs.Parse(args); err != nil {
+	cwd := ""
+	if env != nil {
+		cwd = env["PWD"]
+	}
+	if err := r.deps.Config.Set(cwd, project, assignments); err != nil {
+		if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
+		}
+		if errors.Is(err, port.ErrUninstallInProgress) {
+			return 1
+		}
 		return 2
 	}
-	if fs.NArg() > 0 {
-		_, _ = fmt.Fprintf(stderr, "unexpected arguments: %v\n", fs.Args())
+	return 0
+}
+
+func (r *Runner) execConfigUnset(project bool, keys []string, stderr io.Writer, env map[string]string) int {
+	if r.deps.Config == nil {
+		if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, "config service unavailable")
+		}
+		return 1
+	}
+	cwd := ""
+	if env != nil {
+		cwd = env["PWD"]
+	}
+	if err := r.deps.Config.Unset(cwd, project, keys); err != nil {
+		if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
+		}
+		if errors.Is(err, port.ErrUninstallInProgress) {
+			return 1
+		}
 		return 2
 	}
-	h := strings.ToLower(strings.TrimSpace(*host))
+	return 0
+}
+
+func (r *Runner) execConfigSchema(stdout, stderr io.Writer) int {
+	if r.deps.Config == nil {
+		if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, "config service unavailable")
+		}
+		return 1
+	}
+	data := r.deps.Config.Schema()
+	if len(data) > 0 && stdout != nil {
+		_, _ = stdout.Write(data)
+	}
+	return 0
+}
+
+func (r *Runner) execInspect(ctx context.Context, host, session string, listSessions, asJSON, asPlain bool, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
+	if r.deps.Inspect == nil {
+		if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, "inspect service unavailable")
+		}
+		return 1
+	}
+	h := strings.ToLower(strings.TrimSpace(host))
 	if h != "" && h != "claude" && h != "agy" && h != "pi" && h != "codex" {
-		_, _ = fmt.Fprintf(stderr, "invalid --host %q (expected claude, agy, pi, or codex)\n", *host)
+		if stderr != nil {
+			_, _ = fmt.Fprintf(stderr, "invalid --host %q (expected claude, agy, pi, or codex)\n", host)
+		}
 		return 2
 	}
 
@@ -1041,76 +979,90 @@ func (r *Runner) runInspect(ctx context.Context, args []string, stdin io.Reader,
 		cwd = env["PWD"]
 	}
 
-	if *listSessions {
+	if listSessions {
 		sessions, err := r.deps.Inspect.ListSessions(ctx)
 		if err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
+			if stderr != nil {
+				_, _ = fmt.Fprintln(stderr, err.Error())
+			}
 			return 1
 		}
-		if *asJSON {
+		if asJSON {
 			if sessions == nil {
 				sessions = []port.SessionSummary{}
 			}
 			enc, _ := json.MarshalIndent(sessions, "", "  ")
-			_, _ = fmt.Fprintln(stdout, string(enc))
+			if stdout != nil {
+				_, _ = fmt.Fprintln(stdout, string(enc))
+			}
 			return 0
 		}
-		if len(sessions) == 0 {
-			_, _ = fmt.Fprintln(stdout, "no cached sessions")
-			return 0
-		}
-		for _, s := range sessions {
-			_, _ = fmt.Fprintf(stdout, "%s:%s\tmodel=%s\tage=%ds\tcwd=%s\n", s.HostID, s.SessionID, s.Model, s.AgeSec, s.CWD)
+		if stdout != nil {
+			if len(sessions) == 0 {
+				_, _ = fmt.Fprintln(stdout, "no cached sessions")
+				return 0
+			}
+			for _, s := range sessions {
+				_, _ = fmt.Fprintf(stdout, "%s:%s\tmodel=%s\tage=%ds\tcwd=%s\n", s.HostID, s.SessionID, s.Model, s.AgeSec, s.CWD)
+			}
 		}
 		return 0
 	}
 
-	if *asJSON {
+	if asJSON {
 		rep, err := r.deps.Inspect.Inspect(ctx, port.InspectRequest{
 			HostID:    h,
-			SessionID: strings.TrimSpace(*session),
+			SessionID: strings.TrimSpace(session),
 			CWD:       cwd,
 			Env:       env,
 		})
 		if err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
+			if stderr != nil {
+				_, _ = fmt.Fprintln(stderr, err.Error())
+			}
 			return 1
 		}
 		enc, _ := json.MarshalIndent(rep, "", "  ")
-		_, _ = fmt.Fprintln(stdout, string(enc))
+		if stdout != nil {
+			_, _ = fmt.Fprintln(stdout, string(enc))
+		}
 		return 0
 	}
 
-	if *asPlain || !r.checkTTY(stdin, stdout) {
+	if asPlain || !r.checkTTY(stdin, stdout) {
 		rep, err := r.deps.Inspect.Inspect(ctx, port.InspectRequest{
 			HostID:    h,
-			SessionID: strings.TrimSpace(*session),
+			SessionID: strings.TrimSpace(session),
 			CWD:       cwd,
 			Env:       env,
 		})
 		if err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
+			if stderr != nil {
+				_, _ = fmt.Fprintln(stderr, err.Error())
+			}
 			return 1
 		}
 		loc := strings.TrimSpace(rep.EffectiveLocale)
 		if loc == "" {
-			loc = r.resolveConfiguredLocale("", env)
+			loc = resolveCLILocale(env, r.deps.ConfigStore, r.deps.Translator)
 		}
-		_, _ = fmt.Fprint(stdout, tui.FormatInspectPlain(rep, r.deps.Translator, loc))
+		if stdout != nil {
+			_, _ = fmt.Fprint(stdout, tui.FormatInspectPlain(rep, r.deps.Translator, loc))
+		}
 		return 0
 	}
 
 	loc := ""
 	if rep, err := r.deps.Inspect.Inspect(ctx, port.InspectRequest{
 		HostID:    h,
-		SessionID: strings.TrimSpace(*session),
+		SessionID: strings.TrimSpace(session),
 		CWD:       cwd,
 		Env:       env,
 	}); err == nil {
 		loc = strings.TrimSpace(rep.EffectiveLocale)
 	}
 	if loc == "" {
-		loc = r.resolveConfiguredLocale("", env)
+		loc = resolveCLILocale(env, r.deps.ConfigStore, r.deps.Translator)
 	}
 
 	inspFn := r.deps.RunInspect
@@ -1120,21 +1072,32 @@ func (r *Runner) runInspect(ctx context.Context, args []string, stdin io.Reader,
 	if err := inspFn(ctx, r.tuiDeps(), tui.InspectOptions{
 		CWD:           cwd,
 		Host:          h,
-		SessionID:     strings.TrimSpace(*session),
+		SessionID:     strings.TrimSpace(session),
 		Locale:        loc,
 		Env:           env,
 		ReducedMotion: tui.IsReducedMotion(env),
 	}, stdin, stdout); err != nil {
-		_, _ = fmt.Fprintln(stderr, err.Error())
+		if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+		}
 		return 1
 	}
 	return 0
 }
 
 func (r *Runner) resolveConfiguredLocale(cwd string, env map[string]string) string {
+	if cwd == "" {
+		return resolveCLILocale(env, r.deps.ConfigStore, r.deps.Translator)
+	}
+	if exp := explicitCLIEnvLocale(env, r.deps.Translator); exp != "" {
+		if r.deps.Translator != nil {
+			return r.deps.Translator.ResolveLocale(exp, env)
+		}
+		return exp
+	}
 	configured := "auto"
 	if r.deps.ConfigStore != nil {
-		if prof, _, err := r.deps.ConfigStore.LoadEffective(cwd, ""); err == nil && prof.Locale != "" {
+		if prof, _, err := r.deps.ConfigStore.LoadEffective(cwd, ""); err == nil && strings.TrimSpace(prof.Locale) != "" {
 			configured = prof.Locale
 		}
 	}
@@ -1144,72 +1107,31 @@ func (r *Runner) resolveConfiguredLocale(cwd string, env map[string]string) stri
 	return "en"
 }
 
-func (r *Runner) runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer, env map[string]string) int {
-	wantJSON := hasJSONFlag(args)
-
-	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
-	if wantJSON {
-		fs.SetOutput(io.Discard)
-	} else {
-		fs.SetOutput(stderr)
-	}
-	host := fs.String("host", "all", "host filter (claude|agy|pi|codex|all)")
-	cwdFlag := fs.String("cwd", "", "workspace working directory")
-	asJSON := fs.Bool("json", false, "output report as JSON")
-	fix := fs.Bool("fix", false, "run safe idempotent runtime repairs with post-condition verification")
-	if err := fs.Parse(args); err != nil {
-		if wantJSON {
-			writeJSONError(stdout, "invalid_args", err.Error())
-		}
-		return 2
-	}
-	if fs.NArg() > 0 {
-		msg := fmt.Sprintf("unexpected arguments: %v", fs.Args())
-		if *asJSON || wantJSON {
-			writeJSONError(stdout, "invalid_args", msg)
-		} else if stderr != nil {
-			_, _ = fmt.Fprintln(stderr, layout.RedactText(msg))
-		}
-		return 2
-	}
-
-	cwdExplicit := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "cwd" {
-			cwdExplicit = true
-		}
-	})
-	cwd := ""
-	if cwdExplicit {
-		if strings.TrimSpace(*cwdFlag) != "" {
-			cwd = *cwdFlag
-		}
-	} else if env != nil && strings.TrimSpace(env["PWD"]) != "" {
-		cwd = env["PWD"]
-	}
-
-	if *fix {
+func (r *Runner) execDoctor(ctx context.Context, host, cwd string, asJSON, fix bool, stdout, stderr io.Writer, env map[string]string) int {
+	if fix {
 		if r.deps.Repair == nil {
-			if *asJSON {
+			if asJSON {
 				writeJSONError(stdout, "unavailable", "repair service unavailable")
 			} else if stderr != nil {
 				_, _ = fmt.Fprintln(stderr, "repair service unavailable")
 			}
 			return 1
 		}
-		rep, err := r.deps.Repair.Repair(ctx, *host, cwd)
+		rep, err := r.deps.Repair.Repair(ctx, host, cwd)
 		if err != nil {
-			if *asJSON {
+			if asJSON {
 				writeJSONError(stdout, "invalid_args", err.Error())
 			} else if stderr != nil {
 				_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
 			}
 			return 2
 		}
-		if *asJSON {
+		if asJSON {
 			enc, _ := json.MarshalIndent(rep, "", "  ")
-			_, _ = fmt.Fprintln(stdout, string(enc))
-		} else {
+			if stdout != nil {
+				_, _ = fmt.Fprintln(stdout, string(enc))
+			}
+		} else if stdout != nil {
 			r.printRepairReport(rep, cwd, stdout, env)
 		}
 		for _, a := range rep.Actions {
@@ -1224,7 +1146,7 @@ func (r *Runner) runDoctor(ctx context.Context, args []string, stdout, stderr io
 	}
 
 	if r.deps.Doctor == nil {
-		if *asJSON {
+		if asJSON {
 			writeJSONError(stdout, "unavailable", "doctor service unavailable")
 		} else if stderr != nil {
 			_, _ = fmt.Fprintln(stderr, "doctor service unavailable")
@@ -1232,9 +1154,9 @@ func (r *Runner) runDoctor(ctx context.Context, args []string, stdout, stderr io
 		return 1
 	}
 
-	report, err := r.deps.Doctor.Diagnose(ctx, *host, cwd)
+	report, err := r.deps.Doctor.Diagnose(ctx, host, cwd)
 	if err != nil {
-		if *asJSON {
+		if asJSON {
 			writeJSONError(stdout, "invalid_args", err.Error())
 		} else if stderr != nil {
 			_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
@@ -1242,10 +1164,12 @@ func (r *Runner) runDoctor(ctx context.Context, args []string, stdout, stderr io
 		return 2
 	}
 
-	if *asJSON {
+	if asJSON {
 		enc, _ := json.MarshalIndent(report, "", "  ")
-		_, _ = fmt.Fprintln(stdout, string(enc))
-	} else {
+		if stdout != nil {
+			_, _ = fmt.Fprintln(stdout, string(enc))
+		}
+	} else if stdout != nil {
 		loc := r.resolveConfiguredLocale(cwd, env)
 		title := "agent-hud doctor"
 		summary := "All checks passed."
@@ -1371,22 +1295,17 @@ func (r *Runner) printRepairReport(rep port.RepairReport, cwd string, stdout io.
 	_, _ = fmt.Fprintln(stdout, summary)
 }
 
-func (r *Runner) runWire(ctx context.Context, args []string, stdout, stderr io.Writer, env map[string]string) int {
+func (r *Runner) execWire(ctx context.Context, host, pkgDir string, replace, noSkill bool, stdout, stderr io.Writer, env map[string]string) int {
 	if r.deps.Wire == nil {
-		_, _ = fmt.Fprintln(stderr, "wire service unavailable")
+		if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, "wire service unavailable")
+		}
 		return 1
 	}
-	fs := flag.NewFlagSet("wire", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	host := fs.String("host", "", "host identifier (claude|agy|pi|codex)")
-	replace := fs.Bool("replace", false, "back up and replace existing third-party statusLine")
-	pkgDir := fs.String("package-dir", "", "local package path or source for pi wiring")
-	noSkill := fs.Bool("no-skill", false, "skip installing or updating the managed SKILL.md for this host")
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-	if fs.NArg() > 0 || strings.TrimSpace(*host) == "" {
-		_, _ = fmt.Fprintln(stderr, "usage: agent-hud wire --host <claude|agy|pi|codex> [--package-dir <path>] [--replace] [--no-skill]")
+	if strings.TrimSpace(host) == "" {
+		if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, "usage: agent-hud wire --host <claude|agy|pi|codex> [--package-dir <path>] [--replace] [--no-skill]")
+		}
 		return 2
 	}
 
@@ -1395,18 +1314,63 @@ func (r *Runner) runWire(ctx context.Context, args []string, stdout, stderr io.W
 		cwd = env["PWD"]
 	}
 
-	res, err := r.deps.Wire.WireWithOptions(ctx, *host, port.WireOptions{
-		Replace:    *replace,
-		PackageDir: *pkgDir,
+	res, err := r.deps.Wire.WireWithOptions(ctx, host, port.WireOptions{
+		Replace:    replace,
+		PackageDir: pkgDir,
 		CWD:        cwd,
-		SkipSkill:  *noSkill,
+		SkipSkill:  noSkill,
 	})
 	if err != nil {
 		if errors.Is(err, port.ErrForeignStatusLine) {
-			if r.deps.Translator != nil {
-				loc := r.resolveConfiguredLocale(cwd, env)
-				_, _ = fmt.Fprintln(stderr, r.deps.Translator.Text(loc, "wire.conflict", map[string]any{"Host": *host}))
-			} else {
+			if stderr != nil {
+				if r.deps.Translator != nil {
+					loc := r.resolveConfiguredLocale(cwd, env)
+					_, _ = fmt.Fprintln(stderr, r.deps.Translator.Text(loc, "wire.conflict", map[string]any{"Host": host}))
+				} else {
+					_, _ = fmt.Fprintln(stderr, err.Error())
+				}
+			}
+			return 3
+		}
+		if errors.Is(err, port.ErrUninstallInProgress) {
+			if stderr != nil {
+				_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
+			}
+			return 1
+		}
+		if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+		}
+		return 2
+	}
+
+	if stdout != nil {
+		_, _ = fmt.Fprintf(stdout, "wired %s (%s) -> %s\n", res.Host, res.SettingsPath, res.Command)
+	}
+	if res.SkillStatus == "error" && stderr != nil {
+		_, _ = fmt.Fprintf(stderr, "warning: managed skill sync failed for %s: %s\n", res.Host, layout.RedactText(res.SkillError))
+	}
+	return 0
+}
+
+func (r *Runner) execUnwire(ctx context.Context, host string, stdout, stderr io.Writer) int {
+	if r.deps.Wire == nil {
+		if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, "wire service unavailable")
+		}
+		return 1
+	}
+	if strings.TrimSpace(host) == "" {
+		if stderr != nil {
+			_, _ = fmt.Fprintln(stderr, "usage: agent-hud unwire --host <claude|agy|pi|codex>")
+		}
+		return 2
+	}
+
+	res, err := r.deps.Wire.Unwire(ctx, host)
+	if err != nil {
+		if errors.Is(err, port.ErrForeignStatusLine) {
+			if stderr != nil {
 				_, _ = fmt.Fprintln(stderr, err.Error())
 			}
 			return 3
@@ -1417,52 +1381,17 @@ func (r *Runner) runWire(ctx context.Context, args []string, stdout, stderr io.W
 			}
 			return 1
 		}
-		_, _ = fmt.Fprintln(stderr, err.Error())
-		return 2
-	}
-
-	_, _ = fmt.Fprintf(stdout, "wired %s (%s) -> %s\n", res.Host, res.SettingsPath, res.Command)
-	if res.SkillStatus == "error" {
-		_, _ = fmt.Fprintf(stderr, "warning: managed skill sync failed for %s: %s\n", res.Host, layout.RedactText(res.SkillError))
-	}
-	return 0
-}
-
-func (r *Runner) runUnwire(ctx context.Context, args []string, stdout, stderr io.Writer, _ map[string]string) int {
-	if r.deps.Wire == nil {
-		_, _ = fmt.Fprintln(stderr, "wire service unavailable")
-		return 1
-	}
-	fs := flag.NewFlagSet("unwire", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	host := fs.String("host", "", "host identifier (claude|agy|pi|codex)")
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-	if fs.NArg() > 0 || strings.TrimSpace(*host) == "" {
-		_, _ = fmt.Fprintln(stderr, "usage: agent-hud unwire --host <claude|agy|pi|codex>")
-		return 2
-	}
-
-	res, err := r.deps.Wire.Unwire(ctx, *host)
-	if err != nil {
-		if errors.Is(err, port.ErrForeignStatusLine) {
+		if stderr != nil {
 			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 3
 		}
-		if errors.Is(err, port.ErrUninstallInProgress) {
-			if stderr != nil {
-				_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
-			}
-			return 1
-		}
-		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 2
 	}
-	if res.RestoredBackup {
-		_, _ = fmt.Fprintf(stdout, "unwired %s and restored previous statusLine: %s\n", res.Host, res.RestoredCommand)
-	} else {
-		_, _ = fmt.Fprintf(stdout, "unwired %s (%s)\n", res.Host, res.SettingsPath)
+	if stdout != nil {
+		if res.RestoredBackup {
+			_, _ = fmt.Fprintf(stdout, "unwired %s and restored previous statusLine: %s\n", res.Host, res.RestoredCommand)
+		} else {
+			_, _ = fmt.Fprintf(stdout, "unwired %s (%s)\n", res.Host, res.SettingsPath)
+		}
 	}
 	return 0
 }

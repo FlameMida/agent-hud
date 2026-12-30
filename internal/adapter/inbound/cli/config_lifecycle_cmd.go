@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"math"
@@ -22,36 +21,6 @@ import (
 
 const maxPatchStdinBytes = 256 * 1024 // exact 256 KiB = 262144 bytes
 
-type stringSliceFlag []string
-
-func (s *stringSliceFlag) String() string {
-	return strings.Join(*s, ",")
-}
-
-func (s *stringSliceFlag) Set(v string) error {
-	*s = append(*s, v)
-	return nil
-}
-
-func resolveCLICWD(fs *flag.FlagSet, cwdFlag string, env map[string]string) string {
-	cwdExplicit := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "cwd" {
-			cwdExplicit = true
-		}
-	})
-	if cwdExplicit {
-		if strings.TrimSpace(cwdFlag) != "" {
-			return cwdFlag
-		}
-		return ""
-	}
-	if env != nil && strings.TrimSpace(env["PWD"]) != "" {
-		return env["PWD"]
-	}
-	return ""
-}
-
 func (r *Runner) configLifecycle() (port.ConfigLifecycleUseCase, bool) {
 	if r.deps.Config == nil {
 		return nil, false
@@ -60,37 +29,18 @@ func (r *Runner) configLifecycle() (port.ConfigLifecycleUseCase, bool) {
 	return lc, ok
 }
 
-func (r *Runner) runConfigInspect(args []string, stdout, stderr io.Writer, env map[string]string) int {
-	wantJSON := hasJSONFlag(args)
-	fs := flag.NewFlagSet("config inspect", flag.ContinueOnError)
-	if wantJSON {
-		fs.SetOutput(io.Discard)
-	} else {
-		fs.SetOutput(stderr)
-	}
-	project := fs.Bool("project", false, "inspect workspace .agent-hud.jsonc")
-	cwdFlag := fs.String("cwd", "", "workspace working directory")
-	asJSON := fs.Bool("json", false, "output structured JSON")
-
-	if err := fs.Parse(args); err != nil {
-		if wantJSON {
-			writeJSONError(stdout, "invalid_args", err.Error())
-		}
-		return 2
-	}
-	if fs.NArg() > 0 {
-		msg := fmt.Sprintf("unexpected arguments: %v", fs.Args())
-		if *asJSON || wantJSON {
-			writeJSONError(stdout, "invalid_args", msg)
+func (r *Runner) execConfigInspect(project bool, cwd string, asJSON bool, stdout, stderr io.Writer) int {
+	if r.deps.Config == nil {
+		if asJSON {
+			writeJSONError(stdout, "unavailable", "config service unavailable")
 		} else if stderr != nil {
-			_, _ = fmt.Fprintln(stderr, layout.RedactText(msg))
+			_, _ = fmt.Fprintln(stderr, "config service unavailable")
 		}
-		return 2
+		return 1
 	}
-
 	lc, ok := r.configLifecycle()
 	if !ok {
-		if *asJSON {
+		if asJSON {
 			writeJSONError(stdout, "unavailable", "config lifecycle service unavailable")
 		} else if stderr != nil {
 			_, _ = fmt.Fprintln(stderr, "config lifecycle service unavailable")
@@ -98,10 +48,9 @@ func (r *Runner) runConfigInspect(args []string, stdout, stderr io.Writer, env m
 		return 1
 	}
 
-	cwd := resolveCLICWD(fs, *cwdFlag, env)
-	rep, err := lc.Inspect(cwd, *project)
+	rep, err := lc.Inspect(cwd, project)
 	if err != nil {
-		if *asJSON {
+		if asJSON {
 			if rep.ErrorCode != "" {
 				enc, _ := json.MarshalIndent(rep, "", "  ")
 				if stdout != nil {
@@ -119,7 +68,7 @@ func (r *Runner) runConfigInspect(args []string, stdout, stderr io.Writer, env m
 		return 2
 	}
 
-	if *asJSON {
+	if asJSON {
 		enc, _ := json.MarshalIndent(rep, "", "  ")
 		if stdout != nil {
 			_, _ = fmt.Fprintln(stdout, string(enc))
@@ -133,67 +82,44 @@ func (r *Runner) runConfigInspect(args []string, stdout, stderr io.Writer, env m
 	return 0
 }
 
-func (r *Runner) runConfigApply(args []string, stdin io.Reader, stdout, stderr io.Writer, env map[string]string) int {
-	wantJSON := hasJSONFlag(args)
-	fs := flag.NewFlagSet("config apply", flag.ContinueOnError)
-	if wantJSON {
-		fs.SetOutput(io.Discard)
-	} else {
-		fs.SetOutput(stderr)
-	}
-	project := fs.Bool("project", false, "apply patch to workspace .agent-hud.jsonc")
-	cwdFlag := fs.String("cwd", "", "workspace working directory")
-	var setFlags stringSliceFlag
-	var unsetFlags stringSliceFlag
-	fs.Var(&setFlags, "set", "set config key=value (repeatable)")
-	fs.Var(&unsetFlags, "unset", "unset config key (repeatable)")
-	patchJSON := fs.String("patch-json", "", "JSON patch document {set?, unset?}")
-	patchStdin := fs.Bool("patch-stdin", false, "read JSON patch document from stdin (max 256 KiB)")
-	expectedSHA := fs.String("expected-sha256", "", "optimistic-lock expected SHA-256")
-	dryRun := fs.Bool("dry-run", false, "validate and compute merged effective preview without locking or writing")
-	asJSON := fs.Bool("json", false, "output structured JSON")
+type configApplyParams struct {
+	Project      bool
+	CWD          string
+	SetFlags     []string
+	UnsetFlags   []string
+	PatchJSON    string
+	PatchJSONSet bool
+	PatchStdin   bool
+	ExpectedSHA  string
+	CheckSHA     bool
+	DryRun       bool
+	AsJSON       bool
+}
 
-	if err := fs.Parse(args); err != nil {
-		if wantJSON {
-			writeJSONError(stdout, "invalid_args", err.Error())
-		}
-		return 2
-	}
-	if fs.NArg() > 0 {
-		msg := fmt.Sprintf("unexpected arguments: %v", fs.Args())
-		if *asJSON || wantJSON {
-			writeJSONError(stdout, "invalid_args", msg)
+func (r *Runner) execConfigApply(p configApplyParams, stdin io.Reader, stdout, stderr io.Writer) int {
+	if r.deps.Config == nil {
+		if p.AsJSON {
+			writeJSONError(stdout, "unavailable", "config service unavailable")
 		} else if stderr != nil {
-			_, _ = fmt.Fprintln(stderr, layout.RedactText(msg))
+			_, _ = fmt.Fprintln(stderr, "config service unavailable")
 		}
-		return 2
+		return 1
 	}
 
-	patchJSONSet := false
-	checkSHA := false
-	fs.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "patch-json":
-			patchJSONSet = true
-		case "expected-sha256":
-			checkSHA = true
-		}
-	})
-
-	hasInlineFlags := len(setFlags) > 0 || len(unsetFlags) > 0
+	hasInlineFlags := len(p.SetFlags) > 0 || len(p.UnsetFlags) > 0
 	modes := 0
 	if hasInlineFlags {
 		modes++
 	}
-	if patchJSONSet {
+	if p.PatchJSONSet {
 		modes++
 	}
-	if *patchStdin {
+	if p.PatchStdin {
 		modes++
 	}
 	if modes == 0 {
 		msg := "must provide --set/--unset, --patch-json, or --patch-stdin"
-		if *asJSON {
+		if p.AsJSON {
 			writeJSONError(stdout, "invalid_args", msg)
 		} else if stderr != nil {
 			_, _ = fmt.Fprintln(stderr, layout.RedactText(msg))
@@ -202,7 +128,7 @@ func (r *Runner) runConfigApply(args []string, stdin io.Reader, stdout, stderr i
 	}
 	if modes > 1 {
 		msg := "--patch-json, --patch-stdin, and --set/--unset are mutually exclusive"
-		if *asJSON {
+		if p.AsJSON {
 			writeJSONError(stdout, "invalid_args", msg)
 		} else if stderr != nil {
 			_, _ = fmt.Fprintln(stderr, layout.RedactText(msg))
@@ -214,13 +140,13 @@ func (r *Runner) runConfigApply(args []string, stdin io.Reader, stdout, stderr i
 	var unsetList []string
 
 	if hasInlineFlags {
-		setMap = make(map[string]string, len(setFlags))
-		for _, a := range setFlags {
+		setMap = make(map[string]string, len(p.SetFlags))
+		for _, a := range p.SetFlags {
 			k, v, ok := strings.Cut(a, "=")
 			k = strings.TrimSpace(k)
 			if !ok || k == "" {
 				msg := fmt.Sprintf("invalid --set assignment %q (expected key=value)", a)
-				if *asJSON {
+				if p.AsJSON {
 					writeJSONError(stdout, "invalid_args", msg)
 				} else if stderr != nil {
 					_, _ = fmt.Fprintln(stderr, msg)
@@ -229,7 +155,7 @@ func (r *Runner) runConfigApply(args []string, stdin io.Reader, stdout, stderr i
 			}
 			if _, dup := setMap[k]; dup {
 				msg := fmt.Sprintf("duplicate --set key %q", k)
-				if *asJSON {
+				if p.AsJSON {
 					writeJSONError(stdout, "validation_error", msg)
 				} else if stderr != nil {
 					_, _ = fmt.Fprintln(stderr, msg)
@@ -238,12 +164,12 @@ func (r *Runner) runConfigApply(args []string, stdin io.Reader, stdout, stderr i
 			}
 			setMap[k] = v
 		}
-		unsetList = make([]string, 0, len(unsetFlags))
-		for _, k := range unsetFlags {
+		unsetList = make([]string, 0, len(p.UnsetFlags))
+		for _, k := range p.UnsetFlags {
 			k = strings.TrimSpace(k)
 			if k == "" {
 				msg := "--unset key cannot be empty"
-				if *asJSON {
+				if p.AsJSON {
 					writeJSONError(stdout, "invalid_args", msg)
 				} else if stderr != nil {
 					_, _ = fmt.Fprintln(stderr, msg)
@@ -254,10 +180,10 @@ func (r *Runner) runConfigApply(args []string, stdin io.Reader, stdout, stderr i
 		}
 	} else {
 		var rawPatch []byte
-		if *patchStdin {
+		if p.PatchStdin {
 			if stdin == nil {
 				msg := "stdin is empty for --patch-stdin"
-				if *asJSON {
+				if p.AsJSON {
 					writeJSONError(stdout, "invalid_args", msg)
 				} else if stderr != nil {
 					_, _ = fmt.Fprintln(stderr, msg)
@@ -266,7 +192,7 @@ func (r *Runner) runConfigApply(args []string, stdin io.Reader, stdout, stderr i
 			}
 			b, rErr := io.ReadAll(io.LimitReader(stdin, maxPatchStdinBytes+1))
 			if rErr != nil {
-				if *asJSON {
+				if p.AsJSON {
 					writeJSONError(stdout, "invalid_args", rErr.Error())
 				} else if stderr != nil {
 					_, _ = fmt.Fprintln(stderr, layout.RedactText(rErr.Error()))
@@ -275,7 +201,7 @@ func (r *Runner) runConfigApply(args []string, stdin io.Reader, stdout, stderr i
 			}
 			if len(b) > maxPatchStdinBytes {
 				msg := fmt.Sprintf("--patch-stdin exceeds maximum allowed size of %d bytes", maxPatchStdinBytes)
-				if *asJSON {
+				if p.AsJSON {
 					writeJSONError(stdout, "validation_error", msg)
 				} else if stderr != nil {
 					_, _ = fmt.Fprintln(stderr, msg)
@@ -284,22 +210,22 @@ func (r *Runner) runConfigApply(args []string, stdin io.Reader, stdout, stderr i
 			}
 			rawPatch = b
 		} else {
-			if len(*patchJSON) > maxPatchStdinBytes {
+			if len(p.PatchJSON) > maxPatchStdinBytes {
 				msg := fmt.Sprintf("--patch-json exceeds maximum allowed size of %d bytes", maxPatchStdinBytes)
-				if *asJSON {
+				if p.AsJSON {
 					writeJSONError(stdout, "validation_error", msg)
 				} else if stderr != nil {
 					_, _ = fmt.Fprintln(stderr, layout.RedactText(msg))
 				}
 				return 2
 			}
-			rawPatch = []byte(*patchJSON)
+			rawPatch = []byte(p.PatchJSON)
 		}
 
 		var pErr error
-		setMap, unsetList, pErr = parseNativeJSONPatch(rawPatch, *project)
+		setMap, unsetList, pErr = parseNativeJSONPatch(rawPatch, p.Project)
 		if pErr != nil {
-			if *asJSON {
+			if p.AsJSON {
 				writeJSONError(stdout, "validation_error", pErr.Error())
 			} else if stderr != nil {
 				_, _ = fmt.Fprintln(stderr, layout.RedactText(pErr.Error()))
@@ -310,7 +236,7 @@ func (r *Runner) runConfigApply(args []string, stdin io.Reader, stdout, stderr i
 
 	lc, ok := r.configLifecycle()
 	if !ok {
-		if *asJSON {
+		if p.AsJSON {
 			writeJSONError(stdout, "unavailable", "config lifecycle service unavailable")
 		} else if stderr != nil {
 			_, _ = fmt.Fprintln(stderr, "config lifecycle service unavailable")
@@ -318,19 +244,18 @@ func (r *Runner) runConfigApply(args []string, stdin io.Reader, stdout, stderr i
 		return 1
 	}
 
-	cwd := resolveCLICWD(fs, *cwdFlag, env)
 	res, err := lc.Apply(port.ConfigPatchRequest{
-		Project:        *project,
-		CWD:            cwd,
+		Project:        p.Project,
+		CWD:            p.CWD,
 		Set:            setMap,
 		Unset:          unsetList,
-		CheckSHA256:    checkSHA,
-		ExpectedSHA256: *expectedSHA,
-		DryRun:         *dryRun,
+		CheckSHA256:    p.CheckSHA,
+		ExpectedSHA256: p.ExpectedSHA,
+		DryRun:         p.DryRun,
 	})
 	if err != nil {
 		code, errCode := classifyConfigError(err)
-		if *asJSON {
+		if p.AsJSON {
 			writeJSONError(stdout, errCode, err.Error())
 		} else if stderr != nil {
 			_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
@@ -338,7 +263,7 @@ func (r *Runner) runConfigApply(args []string, stdin io.Reader, stdout, stderr i
 		return code
 	}
 
-	if *asJSON {
+	if p.AsJSON {
 		enc, _ := json.MarshalIndent(res, "", "  ")
 		if stdout != nil {
 			_, _ = fmt.Fprintln(stdout, string(enc))
@@ -379,35 +304,18 @@ func classifyConfigError(err error) (exitCode int, errCode string) {
 	}
 }
 
-func (r *Runner) runConfigThemes(args []string, stdout, stderr io.Writer) int {
-	wantJSON := hasJSONFlag(args)
-	fs := flag.NewFlagSet("config themes", flag.ContinueOnError)
-	if wantJSON {
-		fs.SetOutput(io.Discard)
-	} else {
-		fs.SetOutput(stderr)
-	}
-	asJSON := fs.Bool("json", false, "output structured JSON")
-
-	if err := fs.Parse(args); err != nil {
-		if wantJSON {
-			writeJSONError(stdout, "invalid_args", err.Error())
-		}
-		return 2
-	}
-	if fs.NArg() > 0 {
-		msg := fmt.Sprintf("unexpected arguments: %v", fs.Args())
-		if *asJSON || wantJSON {
-			writeJSONError(stdout, "invalid_args", msg)
+func (r *Runner) execConfigThemes(asJSON bool, stdout, stderr io.Writer) int {
+	if r.deps.Config == nil {
+		if asJSON {
+			writeJSONError(stdout, "unavailable", "config service unavailable")
 		} else if stderr != nil {
-			_, _ = fmt.Fprintln(stderr, layout.RedactText(msg))
+			_, _ = fmt.Fprintln(stderr, "config service unavailable")
 		}
-		return 2
+		return 1
 	}
-
 	lc, ok := r.configLifecycle()
 	if !ok {
-		if *asJSON {
+		if asJSON {
 			writeJSONError(stdout, "unavailable", "config lifecycle service unavailable")
 		} else if stderr != nil {
 			_, _ = fmt.Fprintln(stderr, "config lifecycle service unavailable")
@@ -416,7 +324,7 @@ func (r *Runner) runConfigThemes(args []string, stdout, stderr io.Writer) int {
 	}
 
 	rep := lc.Themes()
-	if *asJSON {
+	if asJSON {
 		enc, _ := json.MarshalIndent(rep, "", "  ")
 		if stdout != nil {
 			_, _ = fmt.Fprintln(stdout, string(enc))
@@ -431,54 +339,39 @@ func (r *Runner) runConfigThemes(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func (r *Runner) runConfigPreview(ctx context.Context, args []string, stdout, stderr io.Writer, env map[string]string) int {
-	wantJSON := hasJSONFlag(args)
-	fs := flag.NewFlagSet("config preview", flag.ContinueOnError)
-	if wantJSON {
-		fs.SetOutput(io.Discard)
-	} else {
-		fs.SetOutput(stderr)
-	}
-	host := fs.String("host", "claude", "host identifier (claude|agy|pi|codex)")
-	width := fs.Int("width", 120, "preview width in columns")
-	format := fs.String("format", "ansi", "output format (ansi|uitree)")
-	preset := fs.String("preset", "", "override preset name")
-	theme := fs.String("theme", "", "override theme name")
-	pathStyle := fs.String("path-style", "", "override layout.path.style")
-	locale := fs.String("locale", "", "override locale")
-	hudLocale := fs.String("hud-locale", "", "override hudLocale")
-	icons := fs.String("icons", "", "override icons")
-	var setFlags stringSliceFlag
-	var unsetFlags stringSliceFlag
-	fs.Var(&setFlags, "set", "set draft key=value (repeatable)")
-	fs.Var(&unsetFlags, "unset", "unset draft key (repeatable)")
-	project := fs.Bool("project", false, "apply draft overrides on workspace layer")
-	cwdFlag := fs.String("cwd", "", "workspace working directory")
-	asJSON := fs.Bool("json", false, "output structured JSON")
+type configPreviewParams struct {
+	Host       string
+	Width      int
+	Format     string
+	Preset     string
+	Theme      string
+	PathStyle  string
+	Locale     string
+	HUDLocale  string
+	Icons      string
+	SetFlags   []string
+	UnsetFlags []string
+	Project    bool
+	CWD        string
+	AsJSON     bool
+}
 
-	if err := fs.Parse(args); err != nil {
-		if wantJSON {
-			writeJSONError(stdout, "invalid_args", err.Error())
-		}
-		return 2
-	}
-	if fs.NArg() > 0 {
-		msg := fmt.Sprintf("unexpected arguments: %v", fs.Args())
-		if *asJSON || wantJSON {
-			writeJSONError(stdout, "invalid_args", msg)
+func (r *Runner) execConfigPreview(ctx context.Context, p configPreviewParams, stdout, stderr io.Writer, env map[string]string) int {
+	if r.deps.Config == nil {
+		if p.AsJSON {
+			writeJSONError(stdout, "unavailable", "config service unavailable")
 		} else if stderr != nil {
-			_, _ = fmt.Fprintln(stderr, layout.RedactText(msg))
+			_, _ = fmt.Fprintln(stderr, "config service unavailable")
 		}
-		return 2
+		return 1
 	}
-
-	setMap := make(map[string]string, len(setFlags))
-	for _, a := range setFlags {
+	setMap := make(map[string]string, len(p.SetFlags))
+	for _, a := range p.SetFlags {
 		k, v, ok := strings.Cut(a, "=")
 		k = strings.TrimSpace(k)
 		if !ok || k == "" {
 			msg := fmt.Sprintf("invalid --set assignment %q (expected key=value)", a)
-			if *asJSON {
+			if p.AsJSON {
 				writeJSONError(stdout, "invalid_args", msg)
 			} else if stderr != nil {
 				_, _ = fmt.Fprintln(stderr, msg)
@@ -490,7 +383,7 @@ func (r *Runner) runConfigPreview(ctx context.Context, args []string, stdout, st
 
 	lc, ok := r.configLifecycle()
 	if !ok {
-		if *asJSON {
+		if p.AsJSON {
 			writeJSONError(stdout, "unavailable", "config lifecycle service unavailable")
 		} else if stderr != nil {
 			_, _ = fmt.Fprintln(stderr, "config lifecycle service unavailable")
@@ -498,26 +391,25 @@ func (r *Runner) runConfigPreview(ctx context.Context, args []string, stdout, st
 		return 1
 	}
 
-	cwd := resolveCLICWD(fs, *cwdFlag, env)
 	rep, err := lc.PreviewDraft(ctx, port.ConfigPreviewRequest{
-		HostID:    *host,
-		Width:     *width,
-		Format:    *format,
-		Preset:    *preset,
-		Theme:     *theme,
-		PathStyle: *pathStyle,
-		Locale:    *locale,
-		HUDLocale: *hudLocale,
-		Icons:     *icons,
+		HostID:    p.Host,
+		Width:     p.Width,
+		Format:    p.Format,
+		Preset:    p.Preset,
+		Theme:     p.Theme,
+		PathStyle: p.PathStyle,
+		Locale:    p.Locale,
+		HUDLocale: p.HUDLocale,
+		Icons:     p.Icons,
 		Set:       setMap,
-		Unset:     []string(unsetFlags),
-		Project:   *project,
-		CWD:       cwd,
+		Unset:     p.UnsetFlags,
+		Project:   p.Project,
+		CWD:       p.CWD,
 		Env:       env,
 	})
 	if err != nil {
 		code, errCode := classifyConfigError(err)
-		if *asJSON {
+		if p.AsJSON {
 			writeJSONError(stdout, errCode, err.Error())
 		} else if stderr != nil {
 			_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
@@ -525,7 +417,7 @@ func (r *Runner) runConfigPreview(ctx context.Context, args []string, stdout, st
 		return code
 	}
 
-	if *asJSON {
+	if p.AsJSON {
 		enc, _ := json.MarshalIndent(rep, "", "  ")
 		if stdout != nil {
 			_, _ = fmt.Fprintln(stdout, string(enc))
@@ -538,44 +430,24 @@ func (r *Runner) runConfigPreview(ctx context.Context, args []string, stdout, st
 	return 0
 }
 
-func (r *Runner) runConfigUndoReset(action string, args []string, stdout, stderr io.Writer, env map[string]string) int {
-	wantJSON := hasJSONFlag(args)
-	fs := flag.NewFlagSet("config "+action, flag.ContinueOnError)
-	if wantJSON {
-		fs.SetOutput(io.Discard)
-	} else {
-		fs.SetOutput(stderr)
-	}
-	project := fs.Bool("project", false, "target workspace .agent-hud.jsonc")
-	cwdFlag := fs.String("cwd", "", "workspace working directory")
-	asJSON := fs.Bool("json", false, "output structured JSON")
-
-	if err := fs.Parse(args); err != nil {
-		if wantJSON {
-			writeJSONError(stdout, "invalid_args", err.Error())
-		}
-		return 2
-	}
-	if fs.NArg() > 0 {
-		msg := fmt.Sprintf("usage: agent-hud config %s [--project] [--cwd <dir>] [--json]", action)
-		if *asJSON || wantJSON {
-			writeJSONError(stdout, "invalid_args", msg)
+func (r *Runner) execConfigUndoReset(action string, project bool, cwd string, asJSON bool, stdout, stderr io.Writer) int {
+	if r.deps.Config == nil {
+		if asJSON {
+			writeJSONError(stdout, "unavailable", "config service unavailable")
 		} else if stderr != nil {
-			_, _ = fmt.Fprintln(stderr, layout.RedactText(msg))
+			_, _ = fmt.Fprintln(stderr, "config service unavailable")
 		}
-		return 2
+		return 1
 	}
-
-	cwd := resolveCLICWD(fs, *cwdFlag, env)
 	var err error
 	if action == "undo" {
-		err = r.deps.Config.Undo(cwd, *project)
+		err = r.deps.Config.Undo(cwd, project)
 	} else {
-		err = r.deps.Config.Reset(cwd, *project)
+		err = r.deps.Config.Reset(cwd, project)
 	}
 	if err != nil {
 		code, errCode := classifyConfigError(err)
-		if *asJSON {
+		if asJSON {
 			writeJSONError(stdout, errCode, err.Error())
 		} else if stderr != nil {
 			_, _ = fmt.Fprintln(stderr, layout.RedactText(err.Error()))
@@ -583,22 +455,22 @@ func (r *Runner) runConfigUndoReset(action string, args []string, stdout, stderr
 		return code
 	}
 
-	if !*asJSON {
+	if !asJSON {
 		return 0
 	}
 
 	scope := "global"
-	if *project {
+	if project {
 		scope = "project"
 	}
-	ed, loadErr := r.deps.Config.LoadEditable(cwd, *project)
+	ed, loadErr := r.deps.Config.LoadEditable(cwd, project)
 	if loadErr != nil {
 		writeJSONError(stdout, "runtime_error", loadErr.Error())
 		return 1
 	}
 	undoAvail := false
 	if ps, ok := r.deps.ConfigStore.(port.ConfigPatchStore); ok {
-		undoAvail = ps.HasUndo(*project, cwd)
+		undoAvail = ps.HasUndo(project, cwd)
 	}
 	redactedPath, _ := layout.RedactPathSensitive(ed.Path)
 	rep := port.ConfigMutationReport{

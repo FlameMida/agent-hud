@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"encoding/json"
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -12,10 +11,26 @@ import (
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
-func (r *Runner) runUpdate(ctx context.Context, args []string, stdout, stderr io.Writer, env map[string]string) int {
-	wantJSON := hasJSONFlag(args)
+type updateCmdParams struct {
+	Check           bool
+	Force           bool
+	Background      bool
+	PostApply       bool
+	FromVersion     string
+	ExpectedVersion string
+	ExpectedSHA256  string
+	Host            string
+	Offline         bool
+	ConfigPath      string
+	ConfigExplicit  bool
+	CWD             string
+	CWDExplicit     bool
+	AsJSON          bool
+}
+
+func (r *Runner) execUpdate(ctx context.Context, p updateCmdParams, stdout, stderr io.Writer, env map[string]string) int {
 	emitErr := func(code, msg string, exitCode int) int {
-		if wantJSON {
+		if p.AsJSON {
 			writeJSONError(stdout, code, msg)
 		} else if stderr != nil {
 			_, _ = fmt.Fprintln(stderr, layout.RedactText(msg))
@@ -23,46 +38,8 @@ func (r *Runner) runUpdate(ctx context.Context, args []string, stdout, stderr io
 		return exitCode
 	}
 
-	fs := flag.NewFlagSet("update", flag.ContinueOnError)
-	if wantJSON {
-		fs.SetOutput(io.Discard)
-	} else if stderr != nil {
-		fs.SetOutput(stderr)
-	}
-
-	check := fs.Bool("check", false, "check latest release version without downloading or modifying binary")
-	force := fs.Bool("force", false, "force update even when update.mode is off")
-	background := fs.Bool("background", false, "run in silent background mode respecting cooldown and update.mode")
-	postApply := fs.Bool("post-apply", false, "internal stage-3 reconciliation invoked by newly installed binary")
-	fromVersion := fs.String("from-version", "", "previous version before update (requires --post-apply)")
-	expectedVersion := fs.String("expected-version", "", "expected target SemVer version (required with --post-apply)")
-	expectedSHA256 := fs.String("expected-sha256", "", "expected 64-hex SHA-256 of stable binary (required with --post-apply)")
-	host := fs.String("host", "", "host identifier for hostOverrides network policy (claude|agy|pi|codex)")
-	offline := fs.Bool("offline", false, "disable all outbound network requests")
-	cfgPath := fs.String("config", "", "explicit configuration file path")
-	cwdFlag := fs.String("cwd", "", "workspace directory for project config policy")
-	asJSON := fs.Bool("json", false, "output structured JSON")
-
-	if err := fs.Parse(args); err != nil {
-		return emitErr("invalid_args", err.Error(), 2)
-	}
-	if fs.NArg() > 0 {
-		return emitErr("invalid_args", fmt.Sprintf("unexpected arguments: %v", fs.Args()), 2)
-	}
-
-	cwdExplicit := false
-	cfgExplicit := false
-	fs.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "cwd":
-			cwdExplicit = true
-		case "config":
-			cfgExplicit = true
-		}
-	})
-
-	cwd := *cwdFlag
-	if !cwdExplicit {
+	cwd := p.CWD
+	if !p.CWDExplicit {
 		if wd, err := os.Getwd(); err == nil {
 			cwd = wd
 		}
@@ -73,17 +50,17 @@ func (r *Runner) runUpdate(ctx context.Context, args []string, stdout, stderr io
 	}
 
 	rep, exitCode, err := r.deps.Update.Update(ctx, port.UpdateRequest{
-		Check:               *check,
-		Force:               *force,
-		Background:          *background,
-		PostApply:           *postApply,
-		FromVersion:         *fromVersion,
-		ExpectedVersion:     *expectedVersion,
-		ExpectedSHA256:      *expectedSHA256,
-		HostID:              *host,
-		Offline:             *offline,
-		ConfigPath:          *cfgPath,
-		IsCLIExplicitConfig: cfgExplicit,
+		Check:               p.Check,
+		Force:               p.Force,
+		Background:          p.Background,
+		PostApply:           p.PostApply,
+		FromVersion:         p.FromVersion,
+		ExpectedVersion:     p.ExpectedVersion,
+		ExpectedSHA256:      p.ExpectedSHA256,
+		HostID:              p.Host,
+		Offline:             p.Offline,
+		ConfigPath:          p.ConfigPath,
+		IsCLIExplicitConfig: p.ConfigExplicit,
 		CWD:                 cwd,
 		Env:                 env,
 	})
@@ -96,7 +73,7 @@ func (r *Runner) runUpdate(ctx context.Context, args []string, stdout, stderr io
 		return emitErr("invalid_args", msg, 2)
 	}
 
-	if *asJSON || wantJSON {
+	if p.AsJSON {
 		enc, _ := json.MarshalIndent(rep, "", "  ")
 		if stdout != nil {
 			_, _ = fmt.Fprintln(stdout, string(enc))

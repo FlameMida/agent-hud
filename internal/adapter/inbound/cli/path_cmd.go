@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"encoding/json"
-	"flag"
 	"fmt"
 	"io"
 
@@ -11,10 +10,9 @@ import (
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
-func (r *Runner) runPath(ctx context.Context, args []string, stdout, stderr io.Writer, env map[string]string) int {
-	wantJSON := hasJSONFlag(args)
+func (r *Runner) execPath(ctx context.Context, sub string, noModifyPath, asJSON bool, stdout, stderr io.Writer, env map[string]string) int {
 	emitErr := func(code, msg string, exitCode int) int {
-		if wantJSON {
+		if asJSON {
 			writeJSONError(stdout, code, msg)
 		} else if stderr != nil {
 			_, _ = fmt.Fprintln(stderr, layout.RedactText(msg))
@@ -22,32 +20,7 @@ func (r *Runner) runPath(ctx context.Context, args []string, stdout, stderr io.W
 		return exitCode
 	}
 
-	if len(args) == 0 {
-		return emitErr("invalid_args", "usage: agent-hud path <status|install|uninstall> [--no-modify-path] [--json]", 2)
-	}
-	sub := args[0]
-	switch sub {
-	case "status", "install", "uninstall":
-	default:
-		return emitErr("invalid_args", fmt.Sprintf("unknown path action %q (expected status, install, or uninstall)", sub), 2)
-	}
-
-	fs := flag.NewFlagSet("path "+sub, flag.ContinueOnError)
-	if wantJSON {
-		fs.SetOutput(io.Discard)
-	} else if stderr != nil {
-		fs.SetOutput(stderr)
-	}
-	noModifyPath := fs.Bool("no-modify-path", false, "skip modifying symlink, shell rc files, or Windows PATH")
-	asJSON := fs.Bool("json", false, "output structured JSON")
-
-	if err := fs.Parse(args[1:]); err != nil {
-		return emitErr("invalid_args", err.Error(), 2)
-	}
-	if fs.NArg() > 0 {
-		return emitErr("invalid_args", fmt.Sprintf("unexpected arguments: %v", fs.Args()), 2)
-	}
-	if *noModifyPath && sub != "install" {
+	if noModifyPath && sub != "install" {
 		return emitErr("invalid_args", "--no-modify-path is only valid with 'agent-hud path install'", 2)
 	}
 	if r.deps.Path == nil {
@@ -66,12 +39,12 @@ func (r *Runner) runPath(ctx context.Context, args []string, stdout, stderr io.W
 			exitCode = 1
 		}
 	case "install":
-		rep, exitCode, err = r.deps.Path.Install(ctx, env, port.PathInstallOptions{NoModifyPath: *noModifyPath})
+		rep, exitCode, err = r.deps.Path.Install(ctx, env, port.PathInstallOptions{NoModifyPath: noModifyPath})
 	case "uninstall":
 		rep, exitCode, err = r.deps.Path.Uninstall(ctx, env)
 	}
 
-	if *asJSON || wantJSON {
+	if asJSON {
 		enc, _ := json.MarshalIndent(rep, "", "  ")
 		if stdout != nil {
 			_, _ = fmt.Fprintln(stdout, string(enc))

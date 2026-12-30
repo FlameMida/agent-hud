@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"encoding/json"
-	"flag"
 	"fmt"
 	"io"
 	"strings"
@@ -22,42 +21,21 @@ func redactSyncReport(rep port.SyncReport) port.SyncReport {
 	return rep
 }
 
-func (r *Runner) runSync(ctx context.Context, args []string, stdout, stderr io.Writer, env map[string]string) int {
-	wantJSON := hasJSONFlag(args)
+type syncCmdParams struct {
+	Target     string
+	Scope      string
+	ConfigPath string
+	CWD        string
+	Host       string
+	Force      bool
+	Background bool
+	AsJSON     bool
+	Offline    bool
+}
 
-	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
-	if wantJSON {
-		fs.SetOutput(io.Discard)
-	} else {
-		fs.SetOutput(stderr)
-	}
-	target := fs.String("target", "all", "sync target (all|quota|pricing)")
-	scope := fs.String("scope", "", "target quota scope token (for --target quota)")
-	cfgPath := fs.String("config", "", "explicit config path")
-	cwdFlag := fs.String("cwd", "", "workspace working directory")
-	hostFlag := fs.String("host", "", "host identifier")
-	force := fs.Bool("force", false, "bypass cooldown/staleness (never bypasses offline or active flock)")
-	background := fs.Bool("background", false, "background detached mode")
-	asJSON := fs.Bool("json", false, "output structured redacted JSON")
-	offline := fs.Bool("offline", false, "enforce fail-closed offline mode")
-
-	if err := fs.Parse(args); err != nil {
-		if wantJSON {
-			writeJSONError(stdout, "invalid_args", err.Error())
-		}
-		return 2
-	}
-	if fs.NArg() > 0 {
-		msg := fmt.Sprintf("unexpected arguments: %v", fs.Args())
-		if *asJSON || wantJSON {
-			writeJSONError(stdout, "invalid_args", msg)
-		} else if stderr != nil {
-			_, _ = fmt.Fprintln(stderr, msg)
-		}
-		return 2
-	}
+func (r *Runner) execSync(ctx context.Context, p syncCmdParams, stdout, stderr io.Writer, env map[string]string) int {
 	if r.deps.Sync == nil {
-		if *asJSON {
+		if p.AsJSON {
 			writeJSONError(stdout, "unavailable", "sync service unavailable")
 		} else if stderr != nil {
 			_, _ = fmt.Fprintln(stderr, "sync service unavailable")
@@ -65,40 +43,26 @@ func (r *Runner) runSync(ctx context.Context, args []string, stdout, stderr io.W
 		return 1
 	}
 
-	cwdExplicit := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "cwd" {
-			cwdExplicit = true
-		}
-	})
-	var cwd string
-	if cwdExplicit {
-		if strings.TrimSpace(*cwdFlag) != "" {
-			cwd = *cwdFlag
-		}
-	} else if env != nil && strings.TrimSpace(env["PWD"]) != "" {
-		cwd = env["PWD"]
-	}
-	explicitCfg := strings.TrimSpace(*cfgPath)
+	explicitCfg := strings.TrimSpace(p.ConfigPath)
 
 	rep, code, err := r.deps.Sync.Sync(ctx, port.SyncRequest{
-		Target:              strings.TrimSpace(*target),
-		Scope:               strings.TrimSpace(*scope),
+		Target:              strings.TrimSpace(p.Target),
+		Scope:               strings.TrimSpace(p.Scope),
 		ConfigPath:          explicitCfg,
 		IsCLIExplicitConfig: explicitCfg != "",
-		CWD:                 cwd,
-		HostID:              strings.TrimSpace(*hostFlag),
+		CWD:                 p.CWD,
+		HostID:              strings.TrimSpace(p.Host),
 		Env:                 env,
-		Force:               *force,
-		Background:          *background,
-		Offline:             *offline,
+		Force:               p.Force,
+		Background:          p.Background,
+		Offline:             p.Offline,
 	})
 	if code == 2 {
 		msg := "invalid arguments"
 		if err != nil {
 			msg = err.Error()
 		}
-		if *asJSON {
+		if p.AsJSON {
 			writeJSONError(stdout, "invalid_args", msg)
 		} else if stderr != nil {
 			_, _ = fmt.Fprintln(stderr, layout.RedactText(msg))
@@ -107,7 +71,7 @@ func (r *Runner) runSync(ctx context.Context, args []string, stdout, stderr io.W
 	}
 
 	rep = redactSyncReport(rep)
-	if *asJSON {
+	if p.AsJSON {
 		enc, _ := json.Marshal(rep)
 		if stdout != nil {
 			_, _ = fmt.Fprintln(stdout, string(enc))

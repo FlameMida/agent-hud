@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"encoding/json"
-	"flag"
 	"fmt"
 	"io"
 	"strings"
@@ -12,31 +11,29 @@ import (
 	"github.com/FlameMida/agent-hud/internal/port"
 )
 
-func (r *Runner) runUninstall(ctx context.Context, args []string, stdout, stderr io.Writer, env map[string]string) int {
-	wantJSON := hasJSONFlag(args)
-	fs := flag.NewFlagSet("uninstall", flag.ContinueOnError)
-	if wantJSON {
-		fs.SetOutput(io.Discard)
-	} else if stderr != nil {
-		fs.SetOutput(stderr)
-	}
+type uninstallCmdParams struct {
+	Plan          bool
+	Apply         bool
+	HostsFlag     string
+	HostsChanged  bool
+	PurgeCache    bool
+	PurgeConfig   bool
+	PurgePiPkg    bool
+	PurgeBinary   bool
+	PurgeMode     string
+	PurgeChanged  bool
+	PurgeExplicit bool
+	ConfirmPurge  bool
+	Resume        bool
+	ExpectedRunID string
+	CWDFlag       string
+	CWD           string
+	AsJSON        bool
+}
 
-	planFlag := fs.Bool("plan", false, "preview uninstall plan without acquiring locks or modifying disk")
-	applyFlag := fs.Bool("apply", false, "execute recoverable two-phase uninstall")
-	hostsFlag := fs.String("hosts", "", "target hosts (all|<h1,h2>)")
-	purgeCache := fs.Bool("purge-cache", false, "purge whitelisted cache files in Phase B")
-	purgeConfig := fs.Bool("purge-config", false, "purge whitelisted config files in Phase B")
-	purgePiPkg := fs.Bool("purge-pi-package", false, "purge manifest-owned extracted pi-package files in Phase B")
-	purgeBinary := fs.Bool("purge-binary", false, "purge managed stable binary in Phase B")
-	purgeMode := fs.String("purge", "", "purge preset (only 'all' is supported)")
-	confirmPurge := fs.Bool("confirm-purge", false, "explicitly confirm irreversible Phase B purge options")
-	resume := fs.Bool("resume", false, "resume an unfinished uninstall journal")
-	expectedRunID := fs.String("expected-run-id", "", "require the unfinished uninstall journal runId to match before resuming")
-	cwdFlag := fs.String("cwd", "", "workspace working directory")
-	asJSON := fs.Bool("json", false, "output structured JSON")
-
+func (r *Runner) execUninstall(ctx context.Context, p uninstallCmdParams, stdout, stderr io.Writer, env map[string]string) int {
 	emitErr := func(code, msg string, exitCode int) int {
-		if wantJSON || *asJSON {
+		if p.AsJSON {
 			writeJSONError(stdout, code, msg)
 		} else if stderr != nil {
 			_, _ = fmt.Fprintln(stderr, layout.RedactText(msg))
@@ -44,66 +41,53 @@ func (r *Runner) runUninstall(ctx context.Context, args []string, stdout, stderr
 		return exitCode
 	}
 
-	if err := fs.Parse(args); err != nil {
-		return emitErr("invalid_args", err.Error(), 2)
-	}
-	if fs.NArg() > 0 {
-		return emitErr("invalid_args", fmt.Sprintf("unexpected arguments: %v", fs.Args()), 2)
-	}
-	if *planFlag == *applyFlag {
+	if p.Plan == p.Apply {
 		return emitErr("invalid_args", "exactly one of --plan or --apply must be specified", 2)
 	}
 	if r.deps.Uninstall == nil {
 		return emitErr("unavailable", "uninstall service unavailable", 1)
 	}
 
-	visited := make(map[string]bool)
-	fs.Visit(func(f *flag.Flag) {
-		visited[f.Name] = true
-	})
-
 	purgeAll := false
-	if visited["purge"] {
-		if strings.ToLower(strings.TrimSpace(*purgeMode)) != "all" {
-			return emitErr("invalid_args", fmt.Sprintf("invalid --purge value %q (expected 'all')", *purgeMode), 2)
+	if p.PurgeChanged {
+		if strings.ToLower(strings.TrimSpace(p.PurgeMode)) != "all" {
+			return emitErr("invalid_args", fmt.Sprintf("invalid --purge value %q (expected 'all')", p.PurgeMode), 2)
 		}
 		purgeAll = true
 	}
-	purgeExplicit := visited["purge-cache"] || visited["purge-config"] ||
-		visited["purge-pi-package"] || visited["purge-binary"] || visited["purge"]
 
 	var hosts []string
-	if visited["hosts"] {
-		raw := strings.ToLower(strings.TrimSpace(*hostsFlag))
+	if p.HostsChanged {
+		raw := strings.ToLower(strings.TrimSpace(p.HostsFlag))
 		if raw == "all" {
 			hosts = []string{"claude", "agy", "pi", "codex"}
 		} else {
-			hosts = splitCSVHosts(*hostsFlag)
+			hosts = splitCSVHosts(p.HostsFlag)
 		}
 	}
 
 	req := port.UninstallRequest{
 		Hosts:          hosts,
-		HostsExplicit:  visited["hosts"],
-		PurgeCache:     *purgeCache,
-		PurgeConfig:    *purgeConfig,
-		PurgePiPackage: *purgePiPkg,
-		PurgeBinary:    *purgeBinary,
+		HostsExplicit:  p.HostsChanged,
+		PurgeCache:     p.PurgeCache,
+		PurgeConfig:    p.PurgeConfig,
+		PurgePiPackage: p.PurgePiPkg,
+		PurgeBinary:    p.PurgeBinary,
 		PurgeAll:       purgeAll,
-		PurgeExplicit:  purgeExplicit,
-		ConfirmPurge:   *confirmPurge,
-		Resume:         *resume,
-		ExpectedRunID:  strings.TrimSpace(*expectedRunID),
-		CWD:            resolveCLICWD(fs, *cwdFlag, env),
+		PurgeExplicit:  p.PurgeExplicit,
+		ConfirmPurge:   p.ConfirmPurge,
+		Resume:         p.Resume,
+		ExpectedRunID:  strings.TrimSpace(p.ExpectedRunID),
+		CWD:            p.CWD,
 		Env:            env,
 	}
 
-	if *planFlag {
+	if p.Plan {
 		plan, err := r.deps.Uninstall.Plan(ctx, req)
 		if err != nil {
 			return emitErr("invalid_args", err.Error(), 2)
 		}
-		if *asJSON {
+		if p.AsJSON {
 			enc, _ := json.MarshalIndent(plan, "", "  ")
 			if stdout != nil {
 				_, _ = fmt.Fprintln(stdout, string(enc))
@@ -127,7 +111,7 @@ func (r *Runner) runUninstall(ctx context.Context, args []string, stdout, stderr
 	}
 
 	rep, exitCode, err := r.deps.Uninstall.Apply(ctx, req)
-	if *asJSON {
+	if p.AsJSON {
 		if exitCode == 2 {
 			code := rep.ErrorCode
 			if code == "" {
